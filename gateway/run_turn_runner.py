@@ -899,7 +899,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
         from gateway.run_turn_runner_clarify_delivery import (
-            UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, headless_reply)
+            UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, has_skip_button, headless_reply)
         from approval.clarify_gateway import CANCELLED, SKIPPED
         if (headless := headless_reply(self, finite=_finite_viewer_turn())) is not None:
             return headless
@@ -912,9 +912,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         reply: dict[str, Any] = {"answers": answers, "outcome": "submitted"}
         last = len(questions) - 1
         # The typed-"skip" hint is for messaging adapters, where a chat reply answers the card. A local
-        # viewer (TUI / Desktop / CLI) renders main's modal with its own skip control, unhinted.
+        # viewer (TUI / Desktop / CLI) and a card with a Skip button have their own skip control, unhinted.
         platform = getattr(getattr(self._ctx, "source", None), "platform", None)
-        hint = "" if platform == Platform.LOCAL else f"\n{t('gateway.clarify.skip_hint')}"
+        hint = "" if platform == Platform.LOCAL or has_skip_button(self._status_adapter_now()) else f"\n{t('gateway.clarify.skip_hint')}"
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
             self._asked = Asked([entry])

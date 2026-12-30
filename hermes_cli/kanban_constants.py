@@ -109,6 +109,13 @@ HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
     "rehome", "sendback",
 })
 
+# Rest of a ``SELECT <column>`` subquery that reads a card's first ``created`` event; ``.format`` takes the
+# outer query's card id. ``+kind`` keeps SQLite off ``idx_events_kind_created``, which reads every card's
+# ``created`` events for each card (t_a5dfbca5). The heartbeat term is always true here and lets it use the
+# partial index ``idx_events_non_heartbeat``; a board without that index falls back to ``idx_events_task``.
+FROM_FIRST_CREATED_EVENT = ("FROM task_events WHERE task_id = {} AND +kind = 'created' AND kind != 'heartbeat' "
+                            "ORDER BY id LIMIT 1")
+
 __all__ = [
     "BOOMERANG_REQUEST_MODES",
     "CARD_BRAIN_ALLOWED",
@@ -120,6 +127,7 @@ __all__ = [
     "DEFAULT_CLAIM_TTL_SECONDS",
     "DEFAULT_FAILURE_LIMIT",
     "DEFAULT_LINK_KIND",
+    "FROM_FIRST_CREATED_EVENT",
     "HOME_GUARDED_ACTIONS",
     "LINK_KIND_AFTER_MERGE",
     "LINK_KIND_BLOCKS",
