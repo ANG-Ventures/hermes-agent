@@ -77,7 +77,7 @@ rec = sys.argv[1]
 for name in ("SIGINT", "SIGPIPE"):
     if hasattr(signal, name):
         signal.signal(getattr(signal, name), signal.SIG_DFL)
-with open(rec + ".pid", "w") as fh:
+with open(rec + ".pid", "w", encoding="utf-8") as fh:
     fh.write("%d\n" % os.getpid())
 try:
     with open(rec + ".out", "wb") as out, open(rec + ".err", "wb") as err:
@@ -87,7 +87,7 @@ except OSError as exc:
         err.write(("%s\n" % exc).encode())
     code = 127
 rc = 128 - code if code < 0 else code
-with open(rec + ".rc.tmp", "w") as fh:
+with open(rec + ".rc.tmp", "w", encoding="utf-8") as fh:
     fh.write("%d\n" % rc)
 os.replace(rec + ".rc.tmp", rec + ".rc")
 for suffix, fd in ((".out", 1), (".err", 2)):
