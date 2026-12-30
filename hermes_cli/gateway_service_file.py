@@ -28,7 +28,7 @@ class ServiceFileWriteError(OSError):
     """A service definition, or the launcher it names, could not be written. *path* is as it was."""
 
     def __init__(self, path: Path, cause: OSError):
-        kept = "the installed service definition is unchanged" if path.exists() else "no service definition was written"
+        kept = f"{path.name} is unchanged" if path.exists() else "no service definition was written"
         what = path if cause.errno is None or not isinstance(cause.filename, str) else cause.filename
         super().__init__(f"Could not write {what} ({cause.strerror or cause}); {kept}. "
                          f"{_advice(str(what), cause.errno)}, then run this command again.")
@@ -68,7 +68,9 @@ def write_service_file(path: Path, data: bytes) -> None:
             # A rename ignores the file's own read-only bit, which an operator may have set to keep the file.
             os.close(os.open(real, os.O_WRONLY))
         try:
-            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            # Never wider than the file it replaces, whose Environment= lines can hold secrets.
+            mode = 0o600 if installed is None else stat.S_IMODE(installed.st_mode)
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
@@ -77,7 +79,10 @@ def write_service_file(path: Path, data: bytes) -> None:
                     if (new.st_uid, new.st_gid) != (installed.st_uid, installed.st_gid):
                         with contextlib.suppress(PermissionError):  # only root can give a file away
                             os.chown(staged, installed.st_uid, installed.st_gid)
-                    os.chmod(staged, stat.S_IMODE(installed.st_mode))
+                    os.chmod(staged, mode)  # the umask narrowed it, a chown can clear bits
+                else:  # a new definition ends as any new file does: `gateway status` reads a system unit without sudo
+                    os.umask(umask := os.umask(0o077))
+                    os.chmod(staged, 0o666 & ~umask)
                 os.fsync(handle.fileno())
             os.replace(staged, real)
         except BaseException:

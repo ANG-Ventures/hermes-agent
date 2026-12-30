@@ -136,6 +136,36 @@ def test_the_writer_keeps_mode_and_link_and_never_replaces_a_device(tmp_path):
     assert stat.S_ISCHR(os.stat("/dev/null").st_mode)
 
 
+@posix
+@pytest.mark.parametrize("installed, final", [(0o600, 0o600), (0o640, 0o640), (None, 0o644)])
+def test_the_temp_file_is_never_wider_than_the_file_it_replaces(tmp_path, monkeypatch, installed, final):
+    """Read at every step on disk: the text can hold a private ``Environment=`` line."""
+    path = tmp_path / "hermes-gateway.service"
+    if installed is not None:
+        path.write_text(OLD_UNIT, encoding="utf-8")
+        path.chmod(installed)
+    seen = []
+
+    def watch(name):
+        real = getattr(os, name)
+
+        def step(*args, **kw):
+            result = real(*args, **kw)
+            seen.extend(stat.S_IMODE(p.stat().st_mode) for p in tmp_path.glob(".*.tmp"))
+            return result
+        monkeypatch.setattr(os, name, step)
+    for name in ("open", "fdopen", "fstat", "chmod", "fsync"):
+        watch(name)
+    before = os.umask(0o022)
+    try:
+        gateway_service_file.write_service_file(path, NEW_UNIT.encode())
+        assert os.umask(0o022) == 0o022, "the writer left the umask as it was"
+    finally:
+        os.umask(before)
+    assert seen[0] & ~(installed or 0o600) == 0 and all(mode & ~final == 0 for mode in seen), [oct(m) for m in seen]
+    assert stat.S_IMODE(path.stat().st_mode) == final and path.read_text(encoding="utf-8") == NEW_UNIT
+
+
 # ---------------------------------------------------------------- launchd
 @pytest.fixture
 def launchd(tmp_path, monkeypatch):
@@ -324,18 +354,48 @@ def test_a_systemd_install_that_cannot_write_exits_1(systemd, break_writes, caps
     assert "✓" not in out
 
 
-@posix
-def test_a_replace_dropin_that_cannot_be_removed_does_not_stop_a_restart(systemd, monkeypatch, capsys):
-    dropin = systemd.unit.parent / f"{systemd.unit.name}.d" / "20-replace.conf"
-    dropin.parent.mkdir()
-    dropin.write_text("# Added to end the gateway respawn storm\n[Service]\nExecStart=\nExecStart=x --replace\n", encoding="utf-8")
+@pytest.fixture
+def dropin(systemd):
+    """The ``--replace`` drop-in an older Hermes wrote beside the stale unit."""
+    path = systemd.unit.parent / f"{systemd.unit.name}.d" / "20-replace.conf"
+    path.parent.mkdir()
+    path.write_text("# Added to end the gateway respawn storm\n[Service]\nExecStart=\nExecStart=x --replace\n", encoding="utf-8")
+    return path
 
+
+@pytest.mark.parametrize("reason", UNIT_REASONS)
+@pytest.mark.parametrize("verb", ["start", "restart"])
+def test_a_unit_that_cannot_be_written_keeps_its_replace_dropin(systemd, dropin, break_writes, capsys, verb, reason):
+    """The old unit goes on with everything it ran with: the drop-in can be what makes it start."""
+    before = dropin.read_bytes()
+    break_writes(systemd.unit, reason)
+    getattr(gw, f"systemd_{verb}")()
+    assert dropin.read_bytes() == before and systemd.unit.read_text(encoding="utf-8") == OLD_UNIT
+    assert "daemon-reload" not in systemd.calls and systemd.calls[-1] == verb
+    out = capsys.readouterr().out
+    _assert_reported(out, systemd.unit, reason)
+    assert "Removed" not in out
+
+
+@posix
+@pytest.mark.parametrize("refused", [False, True])
+def test_the_replace_dropin_goes_after_the_unit_is_written_or_kept_on_purpose(systemd, dropin, monkeypatch, refused):
+    monkeypatch.setattr(gw, "_refuse_foreign_service_overwrite", lambda *a, **k: refused)
+    assert gw.refresh_systemd_unit_if_needed() is not refused
+    assert not dropin.exists() and systemd.calls[-1] == "daemon-reload"
+    assert systemd.unit.read_text(encoding="utf-8") == (OLD_UNIT if refused else NEW_UNIT)
+
+
+@posix
+def test_a_replace_dropin_that_cannot_be_removed_does_not_stop_a_restart(systemd, dropin, monkeypatch, capsys):
     def unlink(self, *a, **k):
         raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
     monkeypatch.setattr(Path, "unlink", unlink)
     gw.systemd_restart()
-    assert systemd.calls[-1] == "restart" and systemd.unit.read_text(encoding="utf-8") == OLD_UNIT
-    assert str(dropin) in capsys.readouterr().out
+    assert systemd.calls[0] == "daemon-reload" and systemd.calls[-1] == "restart"
+    assert systemd.unit.read_text(encoding="utf-8") == NEW_UNIT and dropin.exists()
+    out = capsys.readouterr().out
+    assert str(dropin) in out and "20-replace.conf is unchanged" in out
 
 
 # ---------------------------------------------------------------- the update's own steps
