@@ -233,3 +233,24 @@ def test_a_chat_follows_its_profile_to_the_gateway_that_serves_it_now(two_gatewa
     after = rig.row()
     assert (after.conversation_id, after.session_key) == (before.conversation_id, new.session_key)
     assert work.get_or_create_session(rig.source).session_id == new.session_id
+
+
+def test_a_move_waits_until_the_owner_of_its_address_is_known(two_gateways):
+    """Prism 8588b32eac14: dropped, the two rows would stay two conversations for good."""
+    rig = two_gateways
+    rig.work().get_or_create_session(rig.source)
+    root = rig.root()
+    kept = root.get_or_create_session(replace(rig.source, profile="work"))
+    gone = root.get_or_create_session(replace(rig.source, chat_id="old-chat", profile="work"))
+    rig.switch("on")
+    rig.serving = {rig.root_home}
+    rig.sync(root)
+    one, other = (db.of_key(entry.session_key, profile="work") for entry in (kept, gone))
+    assert one and other and one != other
+    rig.serving = set()
+    root._conversations.moved(kept.session_key, [(gone.session_key, gone), (kept.session_key, kept)])
+    rig.sync(root), rig.sync(root)
+    assert db.of_key(gone.session_key, profile="work") == other
+    rig.serving = {rig.root_home}
+    rig.sync(root)
+    assert db.get(one).conversation_id == db.get(other).conversation_id

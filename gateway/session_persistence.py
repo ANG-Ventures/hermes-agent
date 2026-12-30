@@ -451,7 +451,9 @@ class ConversationWriter:
             with self._cv:
                 if item not in self._waiting:
                     continue  # dropped from a full list, or told anew under a new name: the next pass has that one
-            if isinstance(item, _Moved) and item.new_key not in skip:
+            if isinstance(item, _Moved):
+                if item.new_key in skip:
+                    continue  # it waits: no later pass can tell from the routes which rows are one conversation
                 self._attempt(self._fold, item, routes)
             elif isinstance(item, _Renamed):
                 self._attempt(self._rename, item.rename, True)
