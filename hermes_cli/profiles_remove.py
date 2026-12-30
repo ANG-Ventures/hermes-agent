@@ -99,17 +99,23 @@ def _lock_unheld_read_only(path: Path) -> bool:
 
 def _rmtree_make_writable(func, path, exc):
     """onexc/onerror handler: add +w on PermissionError so rmtree can proceed. Covers NixOS-
-    style read-only copies where the path itself (0444) or its parent (0555) isn't writable."""
+    style read-only copies where the path itself (0444) or its parent (0555) isn't writable,
+    and a directory its owner cannot read (0000), which needs +rwx."""
     # onexc(func, path, exc_instance) on 3.12+; onerror(func, path, exc_info_tuple) on 3.11.
     if isinstance(exc, tuple):
         exc = exc[1]
     if not isinstance(exc, PermissionError):
         raise exc
+    add = stat.S_IRWXU if func is os.open else stat.S_IWUSR
     for target in (path, os.path.dirname(path)):  # parent needed for unlink/rmdir
         if target:
             with contextlib.suppress(OSError):
-                os.chmod(target, os.stat(target).st_mode | stat.S_IWUSR)
-    func(path)
+                os.chmod(target, os.stat(target).st_mode | add)
+    if func is os.open:  # an unreadable directory: rmtree skips it after this hook, so delete it here
+        os.close(os.open(path, os.O_RDONLY))  # still unreadable: raise, do not recurse
+        shutil.rmtree(path, onerror=_rmtree_make_writable)
+    else:
+        func(path)
 
 
 def _rmtree_with_retry(profile_dir: Path, onexc_handler) -> None:

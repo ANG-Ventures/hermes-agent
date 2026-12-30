@@ -182,6 +182,18 @@ class SQLiteTurnFacts:
         rows = self._read('SELECT * FROM turn_facts WHERE turn_id=?', (turn_id,))
         return TurnFacts(**dict(rows[0])) if rows else None
 
+    def execution(self, *, session_id, generation, head_admission_id):
+        rows = self._read("""SELECT t.*, a.transcript_mark FROM turn_facts t JOIN session_admissions a
+                             ON a.admission_id=t.head_admission_id AND a.generation=t.generation
+                             AND a.target_session_id=t.session_id
+                             WHERE t.session_id=? AND t.generation=? AND t.head_admission_id=?
+                             ORDER BY t.owner_epoch DESC LIMIT 1""", (session_id, generation, head_admission_id))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        mark = row.pop('transcript_mark')
+        return TurnFacts(**row), mark
+
     def cut(self, *, before_epoch):
         rows = self._read("""SELECT * FROM turn_facts t WHERE ended_at IS NULL AND owner_epoch < ? AND NOT EXISTS (
                              SELECT 1 FROM session_admissions a WHERE a.admission_id=t.head_admission_id

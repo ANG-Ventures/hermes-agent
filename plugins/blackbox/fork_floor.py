@@ -27,8 +27,13 @@ def check_route_pair(requested: Any, got: Any, session_id: Any) -> None:
         logger.warning("%s child=%s requested=fork got=%s", ROUTE_MISMATCH_TOKEN, session_id or "-", got or "-")
 
 
-def first_call_fault(read: int, prompt: int) -> Optional[str]:
-    """The floor a fork's first call missed (``uncached_bound`` | ``share``), or None."""
+def first_call_fault(read: int, prompt: int, cached: Optional[int] = None) -> Optional[str]:
+    """The floor a fork's first call missed (``uncached_bound`` | ``share``), or None. ``cached``: what the parent's
+    recorded call had cached. A child that read all of it missed nothing, however long the parent's last answer, the
+    frame and the brief after it are (t_13861fa4: 10 of 36 "misses" on 12-29). None or 0 says nothing (OpenAI seats
+    report no cache write): the floors alone decide."""
+    if cached and read >= cached:
+        return None
     if prompt - read > UNCACHED_BOUND:
         return "uncached_bound"
     if prompt >= SHARE_MIN_PROMPT and read < SHARE_FLOOR * prompt:
@@ -100,7 +105,7 @@ def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any,
             return
         agent._fork_first_call_seen = True
         parent = getattr(agent, "_fork_parent", None) or {}
-        test = first_call_fault(read, prompt) if known else "unmeasured"
+        test = first_call_fault(read, prompt, parent.get("cached")) if known else "unmeasured"
         if test is not None:
             logger.warning(
                 "%s child=%s parent_session=%s parent_seat=%s child_seat=%s read=%d prompt=%d share=%s "

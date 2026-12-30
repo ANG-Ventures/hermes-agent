@@ -35,8 +35,11 @@ from .._backend import SQLiteStore, register_repository, translated
 from .._last_active import _collect_orphan_effective_last_active_targets, _recompute_effective_last_active_many
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
+from .._state.keys import prefix_range
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.retirement import FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable
+from ..conversation._store.retirement import (
+    CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable,
+)
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
@@ -667,6 +670,22 @@ class SQLiteSessionMaintenance(SessionPortability):
                                "in %d tries in a row, because other connections keep the store busy or the disk is short of "
                                "room. It goes on by itself when that ends", holder.db_path, INDEX_SCRUB_STALLED_CALLS)
             return done
+
+    def context_forget_due(self) -> dict[SessionId, str]:
+        with translated():
+            rows = self._store.holder()._read_all(
+                "SELECT substr(m.key, ?) AS sid, m.value, EXISTS (SELECT 1 FROM sessions WHERE id=substr(m.key, ?))"
+                " AS back FROM state_meta m WHERE m.key >= ? AND m.key < ?",
+                (*(len(CONTEXT_FORGET_PREFIX) + 1,) * 2, *prefix_range(CONTEXT_FORGET_PREFIX)))
+        if back := {SessionId(row["sid"]): row["value"] for row in rows if row["back"]}:
+            self.settle_context_forget(back)
+        return {SessionId(row["sid"]): row["value"] for row in rows if not row["back"]}
+
+    def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
+        with translated():
+            self._store.holder()._execute_write(lambda conn: conn.executemany(
+                "DELETE FROM state_meta WHERE key=? AND value=?",
+                [(CONTEXT_FORGET_PREFIX + sid, token) for sid, token in due.items()]))
 
     def compact_settled_results(self) -> int:
         with translated():
