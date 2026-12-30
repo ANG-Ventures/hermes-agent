@@ -24,7 +24,7 @@ from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_topics import TopicLinkedElsewhere
-from gateway.session import SessionEntry, SessionSource, build_session_key, is_shared_multi_user_session
+from gateway.session import SessionEntry, SessionSource, is_shared_multi_user_session
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_branch_thread import (
@@ -841,9 +841,9 @@ class GatewaySessionCommandsMixin:
         session_entry.last_prompt_tokens = 0  # transcript was truncated
         self._record_model_friction("undo", source, session_entry.session_id, result.get("turns_undone") or 1)
         try:
-            # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
+            # The cache is keyed by the route's own key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
         target_text = result["target_text"]

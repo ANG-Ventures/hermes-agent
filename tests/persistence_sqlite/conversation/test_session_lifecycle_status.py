@@ -8,6 +8,7 @@ the delete wiring the picker's 'd' key relies on.
 import pytest
 
 from persistence.conversation.sessions import SessionLifecycleStatus
+from persistence.sqlite.conversation._store.deleted_rows import drop_deleted_rows
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import (
     SESSION_STATUS_COMPLETE,
@@ -192,6 +193,7 @@ def test_delete_session_removes_session_and_messages(db, tmp_path):
     media_root = str(tmp_path / "media")
     assert delete_session(db, "doomed", sessions_dir=tmp_path / "sessions", media_root=media_root) == ("doomed",)
     assert get_session(db, "doomed") is None
+    assert drop_deleted_rows(db, 60)
     remaining = db._read_one(
         "SELECT COUNT(*) FROM messages WHERE session_id = ?", ("doomed",)
     )[0]

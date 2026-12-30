@@ -4150,7 +4150,7 @@ class GatewayKanbanWatchersMixin:
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
             from hermes_cli import kanban_tick_steps as _kts
-            with _kbc_tick.count_statements() as _queries, _kts.scope() as _steps:
+            with _kbc_tick.count_statements() as _queries, _kts.tick_scope() as _steps:
                 out = _tick_body(boards)
             _series_tick["steps"] = _steps
             _write_gate_series(boards, out, time.thread_time() - _t_cpu0,

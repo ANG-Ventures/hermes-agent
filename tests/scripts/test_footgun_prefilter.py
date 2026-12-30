@@ -24,9 +24,9 @@ def linter():
 @pytest.mark.parametrize("source,rule", [
     # re.IGNORECASE matches U+017F LATIN SMALL LETTER LONG S to "s"; str.lower() does not.
     ("open(path, 'w', encoding='utf-8-\u017fig')", WRITE),
-    # ... and U+0130 / U+0131 (dotted/dotless I) to "i".
-    ("data = path.read_text(encod\u0131ng='utf-8')", READ),
-    ("data = path.read_text(encod\u0130ng='utf-8')", READ),
+    # ... and U+0130 / U+0131 (dotted/dotless I) to "i". Only the line patterns see that, so the file must not parse.
+    ("data = path.read_text(encod\u0131ng='utf-8'", READ),
+    ("data = path.read_text(encod\u0130ng='utf-8'", READ),
     # A one-line triple-quoted string is cut out of the scanned code, joining what surrounds it.
     ('os.k"""x"""ill(pid, 0)', KILL),
     # Leading UTF-8 BOM is decoded identically standalone and under RepoIndex (utf-8-sig).

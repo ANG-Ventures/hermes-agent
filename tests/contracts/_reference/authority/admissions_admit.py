@@ -112,7 +112,7 @@ class AdmitMixin:
                 return rows.record(old), False
             queue = turn_facts.queued_rows(self._tables(), authority, session_id)
             depth = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
-            if depth >= (ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX):
+            if inherits_hold_from is None and depth >= (ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX):
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
             self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
