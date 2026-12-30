@@ -212,6 +212,46 @@ def test_a_persons_move_after_a_write_of_the_title_alone_is_not_written_over(b):
     n = len(b.sent("IssueUpdate"))
     assert b.sync()["exit"] == 3 and b.held == ["status_request local=ready linear=Blocked"]
     assert b.fake.issues[b.iid]["state"] == "state-blocked" and len(b.sent("IssueUpdate")) == n
+    # Prism 574a453aa3ca: a listed person's move is judged against the receipt too, so it is taken and not undone
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + f"        person_moves: [{PERSON}]\n")
+    step = b.sync()
+    assert f"applied as linear:{PERSON}" in step["stdout"] and _state(b)[:2] == ("blocked", "state-blocked"), step
+    assert b.sync()["exit"] == 0 and _state(b) == ("blocked", "state-blocked", lo.CONFIRMED, [])
+
+
+@pytest.mark.parametrize("record", [True, False], ids=["with_record", "first_record_lost"])
+@pytest.mark.parametrize("theirs,held", [("done", ["status_request local=blocked linear=Done"]), ("blocked", [])])
+def test_a_move_between_the_judged_read_and_the_sends_own_is_not_written_over(b, record, theirs, held):
+    """Prism cb7fcbd96e4c: a flush of one card reads again before it sends. That read is judged by the same rule."""
+    card, iid = b.card, b.iid
+    if record:
+        _set(b, "ready")
+    else:
+        card = _id(b.run("create", "new card", "--body", "first note", "--assignee", "lane-a", "--json"))
+    _no_record(b)
+    assert b.sync()["exit"] == 3
+    (iid, status), = b.rows("SELECT linear_id, status FROM kanban_linear_out_issue_ack")
+    assert status == "Ready"
+    answer, reads = b.fake._Issue, []
+
+    def moved_after_the_first(v):
+        got = copy.deepcopy(answer(v))
+        reads.append(v)
+        if len(reads) == 1:
+            b.fake.person_edit(iid, state=f"state-{theirs}")
+        return got
+    with contextlib.closing(kb.connect()) as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+        lt._MEMO.clear()
+        tr = lo.linear_gate(conn).transport.bind(conn)
+        n = len(b.sent("IssueUpdate"))
+        with b.monkeypatch.context() as m:
+            m.setattr(b.fake, "_Issue", moved_after_the_first)
+            out = lo.flush(conn, card, tr)
+    assert len(reads) > 1 and len(b.sent("IssueUpdate")) == n, out
+    assert b.fake.issues[iid]["state"] == f"state-{theirs}" and b.held == held, out
 
 
 def test_a_late_look_at_who_moved_a_card_settles_nothing(b):

@@ -68,11 +68,14 @@ class WriteBatch:
         changes = [] if behind else [f for f, i in (("title", 0), ("body", 1), ("priority", 3)) if got[i] != ack[i]]
         return {"ack_issue": issue["id"], "ack_changes": changes, "ack_observed": actual, **({"ack_behind": True} if behind else {})}
 
-    def _receipt_now(self: Any, issue: Optional[dict], ack: tuple) -> Optional[tuple]:
-        """The receipt with the status Linear has now, for a send over it. None: another field is off it, or nothing says
-        what Linear has."""
+    def _receipt_now(self: Any, issue: Optional[dict], ack: tuple, meta: Optional[dict], rev: lo.Revision) -> Optional[tuple]:
+        """The receipt with the status Linear has now, for a send over it. None: another field is off it, nothing says what
+        Linear has, or a person's move is not decided yet (it may have come after the read the send was decided on)."""
         live = issue and not self._behind(issue, ack) and self._issue_tuple(issue)
-        return (*live, ack[4]) if live and (live[0], live[1], live[3]) == (ack[0], ack[1], ack[3]) else None
+        if not live or (live[0], live[1], live[3]) != (ack[0], ack[1], ack[3]):
+            return None
+        asked = self._status_request(issue, meta or {}, rev.payload["state"]["status"])
+        return (*live, ack[4]) if asked in (None, lo.write_back(self.conn, rev.key)) else None
 
     def _status_request(self: Any, issue: dict, meta: dict, local: Any) -> Optional[str]:
         """A native state off both the last projection and the local target is a request."""

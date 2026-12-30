@@ -743,7 +743,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                            if isinstance(h, dict) and h.get("toStateId")]
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
-                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                sent = ack[2].lower() if ack and ("stateId" in ack[4].split() or state.get("name") != ack[2]) else (
+                    meta["card"]["status"])   # what ``_status_request`` judges the live state against
                 kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(
                     state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
@@ -1420,7 +1421,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if self.large and previous is not None and self._card_record(issue, rev.key) is None:
             raise TransportRefused("card_record_unverified")
         ack = self._issue_ack(iid)
-        if ack is not None and (ack := self._receipt_now(issue, ack)) is None:
+        if ack is not None and (ack := self._receipt_now(issue, ack, previous, rev)) is None:
             raise TransportRefused("acknowledged_issue_changed")
         if native and issue is not None and not self.person_edits:   # there ``judge`` or a release has decided on its texts
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
