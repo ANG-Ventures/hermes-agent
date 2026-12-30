@@ -553,7 +553,7 @@ def quick_walk(folder: Path, home: Path, is_rollback_copy: Callable[[Path, Path]
         yield path, rel.as_posix()
     if rollback_copies:
         print(f"  Snapshot: rollback copies of a database left out of {folder.relative_to(home).as_posix()}: "
-              f"{rollback_copies} (kanban.db.bak-* and the like); the files themselves stay where they are")
+              f"{rollback_copies} (*.db.bak-* and the like); the files themselves stay where they are")
 
 
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
