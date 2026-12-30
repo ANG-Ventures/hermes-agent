@@ -888,11 +888,10 @@ def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None
 
 
 def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
-    """``person_edit`` and every held field; priority with both values (``local=<L> linear=<bucket>``)."""
-    parts = [f if f != "priority" else
-             f"priority local={rev.payload['state'].get('priority')} linear={_guard(f, _guarded(remote)[f])}"
-             for f in fields]
-    return " ".join(["person_edit", *parts])
+    """``person_edit`` and every held field; priority with both values (``local=<L> linear=<bucket>``). No field: a mismatch."""
+    local = rev.payload["state"].get("priority")
+    parts = [f if f != "priority" else f"priority local={local} linear={_guard(f, _guarded(remote)[f])}" for f in fields]
+    return " ".join(["person_edit", *parts]) if parts else "readback_mismatch"
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
@@ -1034,8 +1033,9 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
-    _hold(conn, rev, remote, "readback_mismatch", comments)
-    return CONFLICT, "readback_mismatch"
+    alone = before is None and _matches(remote, rev.payload, ("priority",))   # a first record: named, for a release to decide on
+    _hold(conn, rev, remote, why := _hold_reason(rev, remote, ["priority"] if alone else []), comments)
+    return CONFLICT, why.partition(" ")[0]
 
 
 def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> str:

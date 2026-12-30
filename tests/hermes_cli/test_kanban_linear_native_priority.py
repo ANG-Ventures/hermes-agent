@@ -150,8 +150,8 @@ def _lose_the_record(fake):
     fake.issues[NATIVE]["attachments"].clear()
 
 
-@pytest.mark.parametrize("agreed,moved,stands", [(None, None, "agent"), (None, None, "person"), (1, None, "agent"),
-                                                 (None, 0, "agent")])
+@pytest.mark.parametrize("stands", ["agent", "person"])
+@pytest.mark.parametrize("agreed,moved", [(None, None), (1, None), (None, 0)], ids=["never", "agreed", "moved"])
 def test_a_boards_priority_is_held_when_the_record_was_lost(bound, agreed, moved, stands):
     """Only the lost record said whether the confirmed bucket was ever Linear's: that of an untouched card is the board's
     alone, and Linear may have it by a person's later move (``moved``, Prism 558e2ac5ca1f). So nothing is sent over it."""
@@ -166,11 +166,11 @@ def test_a_boards_priority_is_held_when_the_record_was_lost(bound, agreed, moved
     theirs = fake.issues[NATIVE]["priority"]
     _edit(card, priority=10)
     steps = _settle()
-    assert _state(card) == (10, lo.CONFLICT, "readback_mismatch"), steps
+    assert _state(card) == (10, lo.CONFLICT, f"person_edit priority local=10 linear={theirs}"), steps
     assert fake.issues[NATIVE]["priority"] == theirs and "IssueUpdate" not in fake.ops()
     assert cli("linear-release", card, "--stands", stands)["exit"] == 0
     steps = _settle()
-    local, bucket = (10, 4) if stands == "agent" else (70, 2)
+    local, bucket = (10, 4) if stands == "agent" else ({0: 0, 1: 90, 2: 70}[theirs], theirs)
     assert _state(card) == (local, lo.CONFIRMED, None), steps
     assert fake.issues[NATIVE]["priority"] == bucket
 
