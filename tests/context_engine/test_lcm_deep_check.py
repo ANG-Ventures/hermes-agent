@@ -60,6 +60,11 @@ def _copy(engine, path, *, damaged=False):
     return path
 
 
+def _files(engine):
+    root = os.path.dirname(engine._store.db_path)
+    return sorted(os.path.join(at, name) for at, _dirs, names in os.walk(root) for name in names)
+
+
 def _check_copy(path):
     parser = argparse.ArgumentParser()
     cli.register_cli(parser)
@@ -78,13 +83,13 @@ def test_a_plain_doctor_makes_no_clone_and_reports_the_last_check(engine, monkey
     monkeypatch.setattr(fts_integrity, "_clone_file", refuse)
     _forget(engine)
     text = handle_lcm_command("doctor", engine)
-    assert "messages_fts: unchecked: no deep check on record" in text and "hermes lcm check-copy" in text
+    assert "messages_fts: unchecked: index not checked here; last check-copy: none on record; `hermes lcm check-copy FILE`" in text
     assert _tool(engine)["status"] == "warn"
 
     db_bootstrap._record_integrity_checked(engine._store._conn, SPEC, now=time.time() - 5 * 3600)
     engine._store._conn.commit()
-    assert "messages_fts: ok: last deep check 5.0 hours ago" in handle_lcm_command("doctor", engine)
-    assert _tool(engine) == {"check": "messages_fts_integrity", "status": "pass", "detail": "last deep check 5.0 hours ago"}
+    assert "messages_fts: ok: index not checked here; last deep check: 5.0 hours ago, pass\n" in handle_lcm_command("doctor", engine)
+    assert _tool(engine) == {"check": "messages_fts_integrity", "status": "pass", "detail": "index not checked here; last deep check: 5.0 hours ago, pass"}
     assert clones == []
 
     handle_lcm_command("doctor deep", engine)
@@ -94,7 +99,7 @@ def test_a_plain_doctor_makes_no_clone_and_reports_the_last_check(engine, monkey
 def test_a_deep_check_asked_for_is_kept_for_the_next_plain_doctor(engine):
     _forget(engine)
     assert "messages_fts: ok\n" in handle_lcm_command("doctor deep", engine)
-    assert "messages_fts: ok: last deep check 0.0 hours ago" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: ok: index not checked here; last deep check: 0.0 hours ago, pass\n" in handle_lcm_command("doctor", engine)
 
 
 def test_a_plain_doctor_still_sees_a_broken_or_lagging_index(engine):
@@ -119,13 +124,13 @@ def test_a_copy_is_checked_and_the_doctor_reads_the_result(engine, tmp_path, cap
 
     word = "ok" if status == "pass" else "fail"
     text = handle_lcm_command("doctor", engine)
-    assert f"messages_fts: {word}: last deep check on the copy {copy.resolve()} from 2.0 hours ago" in text
+    assert f"messages_fts: {word}: index not checked here; last check-copy: 2.0 hours ago, {status} ({copy.resolve()})" in text
     assert _tool(engine)["status"] == status
     assert db_bootstrap.load_integrity_failed(engine._store._conn, SPEC) is None, "search keeps using the live index"
 
     db_bootstrap._record_integrity_checked(engine._store._conn, SPEC)  # as a rebuild after the copy was made does
     engine._store._conn.commit()
-    assert "messages_fts: ok: last deep check 0.0 hours ago" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: ok: index not checked here; last deep check: 0.0 hours ago, pass\n" in handle_lcm_command("doctor", engine)
 
 
 def test_a_copy_with_its_wal_is_checked_whole_and_left_alone(engine, tmp_path):
@@ -180,7 +185,7 @@ def test_an_older_copy_does_not_hide_a_newer_failure(engine, tmp_path, capsys):
     deep_check.record(str(tmp_path / "home" / "lcm.db"), SPEC, failed, data_at=time.time() - 3600)
     assert _check_copy(old) == 0  # its mtime is now
     assert "a check of newer data, or a failure of equally old data, is on record" in capsys.readouterr().out
-    assert "messages_fts: fail: last deep check 1.0 hours ago" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: fail: index not checked here; last deep check: 1.0 hours ago, fail: checksum mismatch" in handle_lcm_command("doctor", engine)
 
 
 def test_of_two_equally_old_copies_the_failure_stays_in_either_order(engine, tmp_path):
@@ -191,7 +196,7 @@ def test_of_two_equally_old_copies_the_failure_stays_in_either_order(engine, tmp
     for order in ((damaged, healthy), (healthy, damaged)):
         _forget(engine)
         assert sorted(_check_copy(copy) for copy in order) == [0, 1]
-        assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+        assert "messages_fts: fail: index not checked here; last check-copy: " in handle_lcm_command("doctor", engine)
 
 
 def test_a_replayed_message_does_not_make_a_newer_copy_look_older(engine, tmp_path):
@@ -202,7 +207,7 @@ def test_a_replayed_message_does_not_make_a_newer_copy_look_older(engine, tmp_pa
     engine._store.append_batch("s", [yesterday])
     assert _check_copy(_copy(engine, tmp_path / "new.db", damaged=True)) == 1
     assert _check_copy(old) == 0
-    assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: fail: index not checked here; last check-copy: " in handle_lcm_command("doctor", engine)
 
 
 def test_a_copy_from_before_write_times_is_as_old_as_its_last_message(engine, tmp_path):
@@ -221,7 +226,7 @@ def test_a_failing_copy_made_after_a_passed_check_counts_without_newer_messages(
     db_bootstrap._record_integrity_checked(engine._store._conn, SPEC, now=time.time() - 3600)
     engine._store._conn.commit()
     assert _check_copy(_copy(engine, tmp_path / "copy.db", damaged=True)) == 1
-    assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: fail: index not checked here; last check-copy: " in handle_lcm_command("doctor", engine)
 
 
 def test_checking_a_copy_deletes_nothing_beside_it(engine, tmp_path):
@@ -244,3 +249,38 @@ def test_a_file_that_is_no_copy_of_lcm_db_is_refused(engine, tmp_path, capsys):
         assert _check_copy(tmp_path / name) == 2
         assert "Refused" in capsys.readouterr().out
     assert deep_check.last_deep_check(engine._store._conn, SPEC) is None
+
+
+@pytest.mark.parametrize("command, does", [("doctor deep", "clones"), ("doctor repair", "clones"),
+                                           ("doctor repair apply", "full copy"), ("backup", "full copy")])
+def test_a_command_that_copies_the_live_file_stops_while_a_gateway_runs(engine, monkeypatch, command, does):
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda _home: 4242)
+    before = _files(engine)
+    text = handle_lcm_command(command, engine)
+    assert text.startswith(f"LCM {command}\nstatus: refused\nreason: a gateway is running (pid 4242) and this ")
+    assert does in text and f"`/lcm {command} --i-know`" in text
+    assert _files(engine) == before
+    assert "refused" not in handle_lcm_command(f"{command} --i-know", engine)
+
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda _home: None)
+    assert "refused" not in handle_lcm_command(command, engine)
+
+
+def test_the_gateway_of_the_root_counts_for_a_profile_it_may_serve(engine, monkeypatch):
+    from hermes_constants import get_default_hermes_root
+
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: 7 if home == get_default_hermes_root() else None)
+    assert "pid 7" in handle_lcm_command("backup", engine)
+
+
+def test_an_engine_start_long_after_the_last_check_makes_no_clone_at_default_settings(engine, tmp_path, monkeypatch):
+    """Red on base: the daily check cloned the live file once per index."""
+    monkeypatch.delenv(INTEGRITY_CHECK_INTERVAL_ENV)
+    db_bootstrap._record_integrity_checked(engine._store._conn, SPEC, now=time.time() - 25 * 3600)
+    engine._store._conn.commit()
+    checked = []
+    monkeypatch.setattr(db_bootstrap, "check_external_content_fts_integrity",
+                        lambda _conn, spec: checked.append(spec.table_name) or {"status": "pass", "detail": "ok"})
+    LCMEngine(config=LCMConfig(), hermes_home=str(tmp_path / "home")).shutdown()
+    db_bootstrap.join_background_integrity_scans(30)
+    assert checked == []

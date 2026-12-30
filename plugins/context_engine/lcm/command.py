@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 import dataclasses
 import json
+import logging
 import math
 import os
 import re
@@ -51,7 +52,7 @@ from .presets import (
     unsupported_runtime_fields_text,
 )
 from .fts_index import ExternalContentFtsSpec
-from .deep_check import HOW_TO_CHECK, doctor_row
+from .deep_check import HOW_TO_CHECK, doctor_row, live_gateway
 from .fts_integrity import check_for_repair, index_note, repair_apply_lines, repair_state
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
@@ -453,6 +454,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
         "- /lcm doctor deep: the same with a deep check of the search indexes now; saves may wait for seconds",
+        "- `--i-know` after `doctor deep`, `doctor repair`, `doctor repair apply` or `backup`: run it although a gateway is running",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
@@ -4980,10 +4982,44 @@ def _embedding_backfill_status(
     return "partial"
 
 
+logger = logging.getLogger(__name__)
+
+_CLONES = "clones the whole live lcm.db, once per search index; the next save can wait for seconds"
+_COPIES_THE_LIVE_FILE = {
+    "doctor deep": _CLONES,
+    "doctor repair": f"{_CLONES}. Where nothing can clone, it checks the live file itself, which blocks every save meanwhile",
+    "doctor repair apply": f"writes a full copy of the live lcm.db first, as large as the file. Then it {_CLONES}",
+    "backup": "writes a full copy of the live lcm.db, as large as the file",
+}
+
+
+def _stopped_by_a_gateway(command: str, engine) -> str:
+    """What a command that copies the live file says instead of starting while a gateway is running, else ``""``."""
+    pid = live_gateway()
+    if pid is None:
+        logger.warning("/lcm %s starts: it %s", command, _COPIES_THE_LIVE_FILE[command])
+        return ""
+    size = Path(engine._store.db_path).stat().st_size
+    return "\n".join([
+        f"LCM {command}",
+        "status: refused",
+        f"reason: a gateway is running (pid {pid}) and this {_COPIES_THE_LIVE_FILE[command]}",
+        f"database_size: {_fmt_size(size)}",
+        f"note: nothing was done; `/lcm {command} --i-know` runs it anyway",
+    ])
+
+
 def handle_lcm_command(raw_args: str | None, engine) -> str:
     tokens = [part.strip() for part in (raw_args or "").strip().split() if part.strip()]
     if not tokens:
         return _status_text(engine)
+    confirmed = tokens[-1].lower() == "--i-know"
+    command = " ".join(tokens[:-1] if confirmed else tokens).lower()
+    if command in _COPIES_THE_LIVE_FILE:
+        if confirmed:
+            tokens.pop()
+        elif refusal := _stopped_by_a_gateway(command, engine):
+            return refusal
 
     head = tokens[0].lower()
     rest = tokens[1:]

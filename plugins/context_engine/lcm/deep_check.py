@@ -2,7 +2,7 @@
 
 The deep check needs a private copy of lcm.db, and cloning a hot file held the next save back for 3.3 to 3.5 s. So
 ``/lcm doctor`` and the ``lcm_doctor`` tool compare structure and row counts, which only reads, and report the last deep
-check on record with its age. A deep check runs in the background scan (``lcm.fts_integrity_check_interval_hours``), on
+check on record with its age. A deep check runs in the background scan when ``lcm.fts_integrity_check_interval_hours`` turns that on, on
 ``/lcm doctor deep``, and on a backup's copy with ``hermes lcm check-copy FILE``.
 """
 
@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 HOW_TO_CHECK = ("`hermes lcm check-copy FILE` checks a backup of lcm.db and leaves the live file alone; "
                 "`/lcm doctor deep` checks now, and saves may wait for seconds")
+NOT_CHECKED_HERE = "index not checked here"
 
 
 def _key(spec: ExternalContentFtsSpec) -> str:
@@ -90,9 +91,10 @@ def report(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, 
         return {"status": "fail", "detail": problem}
     last = last_deep_check(conn, spec)
     if last is None:
-        return {"status": "unchecked", "detail": f"no deep check on record; {HOW_TO_CHECK}"}
-    when = f"last deep check{' on the copy ' + last['source'] + ' from' if last['source'] else ''} {_age(last['at'])}"
-    return {"status": last["status"], "detail": when if last["status"] == "pass" else f"{when}: {last['detail']}"}
+        return {"status": "unchecked", "detail": f"{NOT_CHECKED_HERE}; last check-copy: none on record; {HOW_TO_CHECK}"}
+    which, copy = ("check-copy", f" ({last['source']})") if last["source"] else ("deep check", "")
+    said = f"{NOT_CHECKED_HERE}; last {which}: {_age(last['at'])}, {last['status']}{copy}"
+    return {"status": last["status"], "detail": said if last["status"] == "pass" else f"{said}: {last['detail']}"}
 
 
 def _visible_problem(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> str:
@@ -129,6 +131,14 @@ def doctor_row(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, deep: 
             return f"error: {exc}", "unchecked", {"status": "unchecked", "detail": str(exc)}
         return f"error: {exc}", f"error: {exc}", {"status": "fail", "detail": str(exc)}
     return count, "ok" if result["status"] == "pass" else result["status"], result
+
+
+def live_gateway() -> int | None:
+    """The pid of a gateway that may have this profile's lcm.db open: its own, or the root's, which can serve it too."""
+    from gateway.status import live_gateway_pid_for_home
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+
+    return next((pid for home in (get_hermes_home(), get_default_hermes_root()) if (pid := live_gateway_pid_for_home(home))), None)
 
 
 def _live_databases(home: Path) -> list[Path]:

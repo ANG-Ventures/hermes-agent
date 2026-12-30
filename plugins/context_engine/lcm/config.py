@@ -164,16 +164,11 @@ def _config_bool_disabled(value) -> bool:
 
 
 def _hermes_config_path() -> Path:
-    """config.yaml of the profile this turn runs for. A gateway serving several profiles binds that home in a context
-    variable; the environment names the launch profile's."""
-    try:
-        from hermes_constants import get_hermes_home
-    except ImportError:  # LCM outside Hermes
-        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes") / "config.yaml"
-    return get_hermes_home() / "config.yaml"
+    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    return home / "config.yaml"
 
 
-# Parsed config.yaml per path (one per profile served), valid for the exact file text. Card t_90850d58:
+# Parsed config.yaml, keyed on (path, exact file text). Card t_90850d58:
 # LCMConfig.from_env resolves ~12 config-file knobs, each through its own
 # helper; when every helper re-parsed the file, one engine load under
 # plugins/context_engine/__init__.py::_LOAD_LOCK cost 12 pure-Python parses
@@ -185,12 +180,13 @@ _CONFIG_YAML_CACHE_LOCK = threading.Lock()
 # Serializes the miss path (check -> parse -> store): concurrent misses parse
 # once, and a slow parse of older text can never overwrite a newer entry.
 _CONFIG_YAML_PARSE_LOCK = threading.Lock()
-_config_yaml_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+_config_yaml_cache: tuple[str, str, dict[str, Any]] | None = None
 
 
 def _reset_config_yaml_cache() -> None:
+    global _config_yaml_cache
     with _CONFIG_YAML_CACHE_LOCK:
-        _config_yaml_cache.clear()
+        _config_yaml_cache = None
 
 
 # While one engine is built: config path -> what it held at the first look. Emptied and marked done at the end,
@@ -226,6 +222,7 @@ def _hermes_config_yaml() -> dict[str, Any]:
 
 def _read_config_yaml() -> dict[str, Any]:
     """Return the parsed config.yaml (a private copy); parse only on change."""
+    global _config_yaml_cache
     cfg_path = _hermes_config_path()
     try:
         text = cfg_path.read_text(encoding="utf-8-sig")  # config-reader: ok — vendored hermes-lcm: also runs without hermes_cli
@@ -233,8 +230,8 @@ def _read_config_yaml() -> dict[str, Any]:
         return {}
     key_path = str(cfg_path)
     with _CONFIG_YAML_CACHE_LOCK:
-        cached = _config_yaml_cache.get(key_path)
-    if cached is None or cached[0] != text:
+        cached = _config_yaml_cache
+    if cached is None or cached[0] != key_path or cached[1] != text:
         with _CONFIG_YAML_PARSE_LOCK:
             # Re-read under the lock: text read before it may predate an edit
             # another thread already cached; parsing that would store (and
@@ -244,14 +241,15 @@ def _read_config_yaml() -> dict[str, Any]:
             except Exception:
                 return {}
             with _CONFIG_YAML_CACHE_LOCK:
-                cached = _config_yaml_cache.get(key_path)
-            if cached is None or cached[0] != text:
+                cached = _config_yaml_cache
+            if cached is None or cached[0] != key_path or cached[1] != text:
                 parsed = _load_hermes_config_yaml(text)
                 with _CONFIG_YAML_CACHE_LOCK:
-                    _config_yaml_cache[key_path] = cached = (text, parsed)
+                    _config_yaml_cache = (key_path, text, parsed)
+                cached = (key_path, text, parsed)
     # Callers only read today; the copy keeps one caller's mutation from
     # leaking into every later engine load.
-    return copy.deepcopy(cached[1])
+    return copy.deepcopy(cached[2])
 
 
 def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
@@ -415,7 +413,7 @@ def _hermes_parallel_chunks(
 
 
 def _hermes_lcm_value(key: str):
-    """Read ``lcm.<key>`` from the bound profile's config.yaml; None on absence/failure."""
+    """Read ``lcm.<key>`` from ~/.hermes/config.yaml; None on absence/failure."""
     # fork-parity: same single-read-path rule as above.
     try:
         cfg = _hermes_config_yaml()
@@ -436,13 +434,15 @@ def side_checkpoint_enabled() -> bool:
 
 
 INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
-DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
+# Off: the check clones a large live lcm.db, and a save after that waited for seconds. ``hermes lcm check-copy`` checks a
+# backup's copy instead.
+DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = -1.0
 
 
 def integrity_check_interval() -> tuple[float, str]:
     """``(hours between automatic deep checks of the search index, where that came from)``.
 
-    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then 24. ``0`` checks at every engine start, a
+    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then never (-1). ``0`` checks at every engine start, a
     negative value never. A source without a finite number is passed over: ``nan`` would stop the checks unnoticed, and
     YAML's ``off`` is ``False``, which as a number would mean a check at every start.
     """

@@ -8,7 +8,6 @@ example the session-end timeout budget).
 
 from __future__ import annotations
 
-import contextvars
 import functools
 import logging
 import re
@@ -18,15 +17,9 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, List
+from typing import Iterator, List
 
 logger = logging.getLogger(__name__)
-
-
-def as_this_turn(job: Callable[..., Any]) -> Callable[..., Any]:
-    """*job* for a worker thread that opens a store. A new thread has no profile bound and would read the launch
-    profile's ``lcm.*`` settings; this binds what the caller has bound."""
-    return functools.partial(contextvars.copy_context().run, job)
 
 
 def _is_sqlite_locked_error(exc: BaseException) -> bool:

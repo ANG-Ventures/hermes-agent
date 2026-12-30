@@ -251,7 +251,7 @@ def test_a_large_database_that_cannot_be_cloned_is_not_checked_and_the_doctors_s
     engine._store._conn.commit()
     checks = {c["check"]: c for c in json.loads(lcm_tools.lcm_doctor({}, engine=engine))["checks"]}
     assert checks["messages_fts_integrity"]["status"] == "warn"
-    assert "no deep check on record" in checks["messages_fts_integrity"]["detail"]["detail"]
+    assert "last check-copy: none on record" in checks["messages_fts_integrity"]["detail"]["detail"]
     db_bootstrap._run_background_integrity_scan(str(db), SPEC, time.time())
     assert db_bootstrap._load_integrity_checked_at(engine._store._conn, SPEC) is None
     assert db_bootstrap.load_integrity_failed(engine._store._conn, SPEC) is None

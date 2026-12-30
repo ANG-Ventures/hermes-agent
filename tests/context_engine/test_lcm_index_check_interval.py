@@ -33,11 +33,11 @@ def interval(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("key,env,hours", [
-    (None, None, 24), (None, "-1", -1), (None, "nan", 24), (None, "junk", 24),  # as before the key existed
+    (None, None, -1), (None, "24", 24), (None, "nan", -1), (None, "junk", -1),  # only the older env var
     ("-1", None, -1), ("-1", "6", -1), ("6", "-1", 6), ("0", "-1", 0),  # the key goes first
-    ("junk", "-1", -1), ("nan", None, 24), ("off", None, 24),  # no number: passed over, never "at every start"
+    ("junk", "6", 6), ("nan", None, -1), ("off", None, -1),  # no number: passed over, never "at every start"
 ])
-def test_the_key_goes_before_the_env_var_and_24_hours_is_the_default(interval, key, env, hours):
+def test_the_key_goes_before_the_env_var_and_never_is_the_default(interval, key, env, hours):
     interval(key, env)
     assert lcm_config.integrity_check_interval()[0] == hours
 
@@ -48,7 +48,7 @@ def test_config_set_knows_the_key(interval, capsys):
 
 
 @pytest.mark.parametrize("key,env,checked", [("-1", None, False), ("-1", "0", False), (None, "-1", False),
-                                             ("0", "-1", True), (None, None, True)])
+                                             ("0", "-1", True), (None, None, False)])
 def test_opening_the_store_checks_the_index_only_when_the_interval_allows(tmp_path, monkeypatch, interval, key, env, checked):
     ran = []
     monkeypatch.setattr(db_bootstrap, "check_external_content_fts_integrity",
@@ -67,7 +67,8 @@ def test_opening_the_store_checks_the_index_only_when_the_interval_allows(tmp_pa
 
 @pytest.mark.parametrize("key,env,line", [("-1", "6", f"search_index_daily_check: off ({KEY}=-1)"),
                                           (None, "-1", f"search_index_daily_check: off ({ENV}=-1)"),
-                                          (None, None, None)])
+                                          (None, None, "search_index_daily_check: off (default=-1)"),
+                                          ("24", None, None)])
 def test_lcm_status_says_when_the_check_is_off_and_which_setting_did_it(tmp_path, interval, key, env, line):
     interval(key, env)
     engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")))

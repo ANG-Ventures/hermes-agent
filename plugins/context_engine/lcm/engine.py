@@ -146,7 +146,11 @@ from .message_content import (
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
-from .sqlite_util import _is_sqlite_locked_error, _temporary_sqlite_busy_timeout, as_this_turn, connect_read
+from .sqlite_util import (
+    _is_sqlite_locked_error,
+    _temporary_sqlite_busy_timeout,
+    connect_read,
+)
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
 from .tokens import (
@@ -3090,7 +3094,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
             _ROLLUP_MAINTENANCE_SCHEDULER.schedule(
                 key,
-                as_this_turn(maintain),
+                maintain,
                 owner=self._rollup_maintenance_owner,
             )
         except Exception:
@@ -6826,7 +6830,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._assertion_extraction_sources_scheduled += len(snapshots)
         self._assertion_extraction_idle.clear()
         worker = threading.Thread(
-            target=as_this_turn(self._run_assertion_extraction_batch),
+            target=self._run_assertion_extraction_batch,
             args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
             name="lcm-assertion-extraction",
             daemon=True,
