@@ -153,10 +153,12 @@ def _share_merged(target: Any, others: tuple) -> None:
     the messages keep their own source."""
     said = [(e.source.shared_session, e.source.shared_unproven) for e in (target, *others)]
     flags = (True, (True, False) not in said) if any(shared for shared, _unproven in said) else said[0]
-    if flags != said[0]:
-        counts = [at for e in (target, *others) if (at := e.source.members_counted_at) is not None]
+    # As new as the newest count that says the same: a newer one of two is news the next message still brings.
+    counts = [at for e in (target, *others) if e.source.shared_session == flags[0]
+              and (at := e.source.members_counted_at) is not None]
+    if (*flags, counted := max(counts, default=None)) != (*said[0], target.source.members_counted_at):
         target.source = replace_source(target.source, shared_session=flags[0], shared_unproven=flags[1],
-                                       members_counted_at=max(counts, default=None))
+                                       members_counted_at=counted)
 
 
 def recounted(live: Any, source: Any) -> None:

@@ -683,7 +683,7 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event), **_event_meta}
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
-        if event is not None and inbound_record.shared_chat(event.source):
+        if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source):
             mark_shared(_user_entry)   # as the agent does for the turns it stores (open_turn)
         return _user_entry
 
