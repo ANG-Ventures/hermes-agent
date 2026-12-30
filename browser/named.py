@@ -13,13 +13,14 @@ turn only, in memory, until the chat's next ``browser_navigate``.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from agent.aux_accounting import get_blackbox_turn
 from agent.delegation_context import current_delegation_id, delegation_root_session_id, is_delegated_child_context
-from agent.proxy_bypass import is_loopback_host, loopback_request_kwargs
+from agent.proxy_bypass import LOOPBACK_HOSTS, is_loopback_host, loopback_request_kwargs, split_host_port
 from browser.session_cloud import browser_cfg
 from gateway.session_context import get_session_env, resolve_current_session_id
 from hermes_constants import get_hermes_home
@@ -71,6 +72,23 @@ def _loopback_url(address: str) -> str:
     return f"http://{parts.netloc}"
 
 
+def _address(url: str) -> str:
+    """``host:port`` of an endpoint, "" for none. ``localhost``, ``127.0.0.1`` and ``::1`` are one host: a browser may
+    advertise another of them than its configured one. Every comparison of two endpoints goes through here."""
+    host, port = split_host_port(url)
+    return f"{'localhost' if host in LOOPBACK_HOSTS else host}:{port}" if host else ""
+
+
+def same_address(a: str, b: str) -> bool:
+    """Both endpoints are on one host and port, whichever browser answers there."""
+    return _address(a) == _address(b)
+
+
+def same_endpoint(a: str, b: str) -> bool:
+    """Both URLs are one browser: the same address, and the same browser id in the path."""
+    return same_address(a, b) and urlsplit(a).path == urlsplit(b).path
+
+
 def _chats() -> list[str]:
     """Whose choice applies here, nearest first. A delegated child follows its chat until it chooses for
     itself; its own choice never moves the chat."""
@@ -110,6 +128,42 @@ def end_pick() -> None:
     """The chat navigates without naming a browser: its turn's explicit-only pick is over."""
     if chats := _chats():
         _turn_picks.pop(_choice_file(chats[0]), None)
+
+
+def add_note(out: Any, note: str) -> Any:
+    """``out``, a tool's answer, with ``note`` for the model as well; None if it is no answer that can carry one."""
+    if isinstance(out, dict):  # a native screenshot: its text part and the summary for text-only providers
+        # health: allow PLC0415 -- startup cost: the dispatch module, already loaded wherever a screenshot is returned
+        from agent.tool_dispatch_helpers import _append_subdir_hint_to_multimodal
+        _append_subdir_hint_to_multimodal(out, f"\n\nNote: {note}")
+        return out
+    try:
+        res = json.loads(out)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(res, dict):
+        return None
+    return json.dumps({**res, "browser_note": " ".join(filter(None, (res.get("browser_note"), note)))}, ensure_ascii=False)
+
+
+def note_ended_pick(out: Any) -> Any:
+    """``out``, a tool's answer, saying once that the chat's explicit-only pick was another turn's: the call ran in
+    the browser ``chosen`` gives without it."""
+    chats = _chats()
+    if not chats:
+        return out
+    path = _choice_file(chats[0])
+    pick = _turn_picks.get(path)
+    if pick is None or pick[0] == _turn():
+        return out
+    used = f"browser {now!r}" if (now := chosen()) else "the ordinary browser"
+    noted = add_note(out, f"The pick of browser {pick[1]!r} ended with the last turn; this ran in {used}; "
+                          "name it again with browser_navigate to go back.")
+    if noted is None:
+        return out
+    if _turn_picks.get(path) is pick:  # a parallel navigate may have picked anew
+        _turn_picks.pop(path, None)
+    return noted
 
 
 def end_call() -> None:
@@ -218,19 +272,18 @@ def current() -> Current:
 def is_left_behind(cdp_url: str, ordinary: str) -> bool:
     """``cdp_url`` is on a configured named browser while the chat has none chosen (it went back to the ordinary
     browser, or asked for an identity lease) and ``ordinary``, the override in force, is not that browser."""
-    address = urlsplit(cdp_url).netloc
-    named_addresses = {urlsplit(_loopback_url(a)).netloc for a in named_browsers().values()}
-    return address in named_addresses and address != urlsplit(ordinary).netloc
+    named_addresses = {_address(_loopback_url(a)) for a in named_browsers().values()} - {""}
+    return _address(cdp_url) in named_addresses and not same_address(cdp_url, ordinary)
 
 
-def is_barred(cdp_url: str, opened_as: str, ordinary: str) -> bool:
-    """The same for an explicit-only browser. ``opened_as`` is the name the chat was on when it reached ``cdp_url``:
-    a browser may advertise another loopback address than its configured one, so the URL alone does not tell."""
-    addresses = {name: urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()}
+def is_barred(cdp_url: str, opened_as: str) -> bool:
+    """``cdp_url`` is on an explicit-only browser, so only a chat that is on that very browser now may act there.
+    ``opened_as`` is the name the chat was on when it reached ``cdp_url``: a browser may advertise another loopback
+    address than its configured one, so the URL alone does not tell."""
+    addresses = {name: _address(_loopback_url(a)) for name, a in named_browsers().items()}
     barred = explicit_only()
-    here = {urlsplit(cdp_url).netloc, addresses.get(opened_as, "")} - {""}
-    return urlsplit(ordinary).netloc not in here and (
-        opened_as in barred or any(address in here for name, address in addresses.items() if name in barred))
+    here = {_address(cdp_url), addresses.get(opened_as, "")} - {""}
+    return opened_as in barred or any(address in here for name, address in addresses.items() if name in barred)
 
 
 def unavailable_error() -> Optional[str]:

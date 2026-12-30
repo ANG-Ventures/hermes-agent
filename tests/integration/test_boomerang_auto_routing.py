@@ -62,6 +62,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
                 api_key="ALR-KEY", base_url=base + "/primary/anthropic", fallback_model=chain,
                 enabled_toolsets=[], quiet_mode=True, skip_memory=True, skip_context_files=True, session_id=home.session_id)
             parent._session_messages = [{"role": "assistant", "content": "busy context"}]
+            parent.last_served_by = "sub-vps-16"   # the answer above named its seat; without one a busy parent is not cut
             runner = GatewayRunner.__new__(GatewayRunner)
             runner.config, runner.session_store = config, store
             runner._session_model_overrides = {}

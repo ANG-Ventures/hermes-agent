@@ -362,7 +362,7 @@ def test_a_changed_key_and_a_failed_probe_do_not_take_read_file_or_terminal(two_
 
 def test_a_session_that_could_not_read_the_env_keeps_its_tool(two_turns, monkeypatch):
     """An unreadable file is not an empty one: what it holds is not known, so the last success counts."""
-    from hermes_cli import profile_env
+    from hermes_cli import profile_env, secret_snapshot
 
     monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
     two_turns.edit("REFRESH_PROBE_KEY=k\n")
@@ -372,7 +372,8 @@ def test_a_session_that_could_not_read_the_env_keeps_its_tool(two_turns, monkeyp
         raise PermissionError(13, "Permission denied")
 
     with monkeypatch.context() as patch:
-        patch.setattr(profile_env, "open", refused, raising=False)
+        for reader in (profile_env, secret_snapshot):  # the build, and the cache that asks whether the file changed
+            patch.setattr(reader, "open", refused, raising=False)
         secrets = two_turns.start()
     assert "REFRESH_PROBE_KEY" not in secrets
     assert two_turns.read(secrets) is True

@@ -29,13 +29,20 @@ def _scoped(before: str, after: str = "", *, alias: str = "s.") -> tuple[str, st
 _LEDGER_COUNTERS = ("api_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens",
                     "estimated_cost_usd", "actual_cost_usd")
 _LEDGER_SESSION_KEYS = ("session_id", "day", "started_at", "model", "billing_provider", "tool_call_count", *_LEDGER_COUNTERS)
-_LEDGER_USAGE_KEYS = ("model", "billing_provider", "task", *_LEDGER_COUNTERS, "last_seen")
+_LEDGER_USAGE_KEYS = ("model", "billing_provider", "billing_name", "task", *_LEDGER_COUNTERS, "last_seen")
 _LEDGER_SESSION_COLUMNS = ("s.id, date(s.started_at, 'unixepoch', 'localtime'), "
                            + ", ".join(f"s.{key}" for key in _LEDGER_SESSION_KEYS[2:]))
 _LEDGER_SESSIONS_SQL = f"SELECT {_LEDGER_SESSION_COLUMNS} FROM sessions s WHERE s.started_at > ?"
 # One statement, so the sessions and their per-call rows are one snapshot.
 _LEDGER_SQL = (f"SELECT {_LEDGER_SESSION_COLUMNS}, {', '.join(f'u.{key}' for key in _LEDGER_USAGE_KEYS)}"
                " FROM sessions s LEFT JOIN session_model_usage u ON u.session_id = s.id WHERE s.started_at > ?")
+
+
+def _named(conn: sqlite3.Connection, sql: str) -> str:
+    """*sql* with a NULL ``u.billing_name`` on a store from before the column: a read-only open adds none, and the
+    missing-column fallback below would drop every per-call row."""
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(session_model_usage)")]
+    return sql if "billing_name" in columns else sql.replace("u.billing_name", "NULL AS billing_name")
 
 
 class _InsightQueries:
@@ -97,7 +104,7 @@ class _InsightQueries:
         " u.api_call_count, u.input_tokens, u.output_tokens,"
         " u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,"
         " u.estimated_cost_usd, u.actual_cost_usd, u.cost_status,"
-        " u.cost_source, u.billing_mode"
+        " u.cost_source, u.billing_mode, u.billing_name"
         " FROM session_model_usage u"
         " JOIN sessions s ON s.id = u.session_id"
         " WHERE s.started_at >= ?",
@@ -130,10 +137,13 @@ class _InsightQueries:
 
     def _query(self, conn: sqlite3.Connection, base: str, cutoff: float, source: Optional[str]) -> list:
         """Rows of ``<base>_WITH_SOURCE`` or ``<base>_ALL`` (instance attributes, so the unpinned fallback applies)."""
+        sql = getattr(self, base + ("_WITH_SOURCE" if source else "_ALL"))
+        if base == "_GET_MODEL_USAGE":
+            sql = _named(conn, sql)
         if not source:
-            return conn.execute(getattr(self, base + "_ALL"), (cutoff,)).fetchall()
+            return conn.execute(sql, (cutoff,)).fetchall()
         params = (cutoff, source, source) if self._local_surfaces else (cutoff, source)
-        return conn.execute(getattr(self, base + "_WITH_SOURCE"), params).fetchall()
+        return conn.execute(sql, params).fetchall()
 
 
 class SQLiteUsageAnalytics:
@@ -168,7 +178,7 @@ class SQLiteUsageAnalytics:
         holder = self._store.holder()
         with refusals(holder), holder._read_ctx() as conn:
             try:
-                rows = conn.execute(_LEDGER_SQL, (started_after,)).fetchall()
+                rows = conn.execute(_named(conn, _LEDGER_SQL), (started_after,)).fetchall()
             except sqlite3.OperationalError as exc:
                 if not schema_not_built(exc):
                     raise

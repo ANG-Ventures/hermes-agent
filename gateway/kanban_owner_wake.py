@@ -73,6 +73,7 @@ from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
 from gateway import wake_digest
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
+from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -439,15 +440,6 @@ def _all_zero(labels: Optional[dict]) -> bool:
 
 # The Prism review check (app ang-prism). It is not CI: hermes-home's red labeller never counts it.
 _PRISM_CHECK_RE = re.compile(r"^(?:.+ / )?prism$", re.IGNORECASE)
-# The check-run title Prism writes when its round cap is spent at this head (home#12163 @ 94859564).
-_PRISM_CAP_RE = re.compile(r"no further review|round cap", re.IGNORECASE)
-
-
-def _prism_text(title: Any) -> str:
-    """t_265197b1: a failing Prism check at a head the labeller graded all-zero is not a red of the PR."""
-    if _PRISM_CAP_RE.search(str(title or "")):
-        return "Prism: no further review at this head (operator finalizes)"
-    return "Prism check failed"
 
 
 def _labelled_red(labels: dict) -> str:
@@ -487,6 +479,7 @@ def pr_is_red_or_dirty(health: Optional[dict], labels: Optional[dict] = None) ->
     elif failing:
         parts.append("red: " + ", ".join(failing[:6]))
     parts.extend(prism)
+    parts.extend(health.get("review") or [])
     if str(health.get("mergeable_state") or "").lower() == "dirty":
         parts.append("dirty (merge conflict)")
     return "; ".join(parts) or None
@@ -734,6 +727,7 @@ def query_pr_health(repo: str, number: int) -> Optional[dict]:
             return None  # unknown: retried, never read as green (Prism P1)
         wf, superseded = _workflow_runs(repo, sha) if _needs_workflow_map(runs) else ({}, frozenset())
         red = red_check_runs(runs, wf, superseded)
+        red, out["review"] = split_review(red)  # an open Prism finding is a review, never red CI (t_ba39110a)
         out["failing"] = [str(r.get("name") or "?") for r in red]
         # the run each verdict came from, so the wake is verifiable in one click (t_121bd42e)
         out["failing_urls"] = [str(r.get("html_url") or "") for r in red]

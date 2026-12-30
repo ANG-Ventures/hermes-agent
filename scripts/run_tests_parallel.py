@@ -3235,6 +3235,11 @@ def main() -> int:
                 unit_rcs[idx] = 0  # only this entry: another failure of the same file still counts
                 healthy_times[idx] = (fpath, wall2)  # the stopped time is no healthy duration
                 slow_rescued.append((fpath, _stop_cause(old_summary), wall2))
+                if os.environ.get("GITHUB_ACTIONS") == "true":
+                    # Green with nothing on the run page hid a file stopped on every run (t_c066af23).
+                    print(f"::warning title=SLOW test file::{_format_file(fpath, repo_root)} "
+                          f"{_stop_cause(old_summary)} beside other files and passed alone in {wall2:.0f}s: "
+                          "make it faster or split it", flush=True)
             else:
                 failures.append((fpath, f"{old_output}\n--- isolated retry ---\n{out2}", summ2))
 
