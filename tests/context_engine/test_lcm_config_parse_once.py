@@ -223,3 +223,23 @@ def test_without_hermes_the_environment_names_the_home(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "hermes_constants", None)  # its import raises ImportError
     assert LCMConfig.from_env().context_threshold == 0.66
+
+
+def test_a_worker_thread_opens_its_stores_with_the_settings_of_the_turn_that_started_it(tmp_path, monkeypatch):
+    """A new thread starts with an empty context, so the rollup worker opened another profile's lcm.db by the launch
+    profile's ``lcm.side_checkpoint``."""
+    from plugins.context_engine.lcm.engine import _RollupMaintenanceScheduler
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _home(tmp_path, monkeypatch, "lcm:\n  side_checkpoint: false\n")
+    scheduler, seen = _RollupMaintenanceScheduler(), []
+    for name, value in (("one", "true"), ("two", "false"), ("three", "true")):  # one worker serves them all
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(f"lcm:\n  side_checkpoint: {value}\n")
+        token = set_hermes_home_override(tmp_path / name)
+        try:
+            assert scheduler.schedule((name, "s"), lambda: seen.append(lcm_config.side_checkpoint_enabled()))
+        finally:
+            reset_hermes_home_override(token)
+        assert scheduler.drain({(name, "s")}, timeout=10)
+    assert seen == [True, False, True]

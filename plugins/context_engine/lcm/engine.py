@@ -5,7 +5,9 @@ with a DAG-based summarization system that preserves every message.
 """
 
 import asyncio
+import contextvars
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -268,6 +270,8 @@ class _RollupMaintenanceScheduler:
         *,
         owner: object | None = None,
     ) -> bool:
+        # The worker serves every profile and has none bound: the job runs as the turn that asked for it.
+        job = functools.partial(contextvars.copy_context().run, job)
         with self._condition:
             if key in self._exclusive_keys:
                 logger.info(
@@ -6830,8 +6834,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._assertion_extraction_sources_scheduled += len(snapshots)
         self._assertion_extraction_idle.clear()
         worker = threading.Thread(
-            target=self._run_assertion_extraction_batch,
-            args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
+            target=contextvars.copy_context().run,
+            args=(self._run_assertion_extraction_batch, str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
             name="lcm-assertion-extraction",
             daemon=True,
         )

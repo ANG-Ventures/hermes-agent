@@ -6,6 +6,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 
 from __future__ import annotations
 
+import contextvars
 import json
 from contextlib import closing
 from functools import lru_cache
@@ -2836,8 +2837,8 @@ def _dispatch_background_integrity_scan(
             pass
 
         thread = threading.Thread(
-            target=_run_background_integrity_scan,
-            args=(db_path, spec, current, deep, parity),
+            target=contextvars.copy_context().run,
+            args=(_run_background_integrity_scan, db_path, spec, current, deep, parity),
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
@@ -3293,7 +3294,7 @@ def _run_background_fts_rebuild(
 
 def _start_background_fts_rebuild(key: tuple[str, str], spec: ExternalContentFtsSpec, now: float) -> None:
     """Caller holds ``_integrity_scan_lock``."""
-    thread = threading.Thread(target=_run_background_fts_rebuild, args=(key[0], spec, now),
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(_run_background_fts_rebuild, key[0], spec, now),
                               name=f"lcm-fts-rebuild-{spec.table_name}", daemon=True)
     _integrity_scan_threads[key] = thread
     thread.start()
