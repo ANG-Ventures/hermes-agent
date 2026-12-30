@@ -668,16 +668,20 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL. An ``abandoned`` row is left alone."""
         ...
 
-    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
-        """An ``attempting`` row stamped exactly to ``owner`` returns to ``failed`` with one attempt refunded (not below 0) and the error; ``owner.started_at`` None is False with no store access."""
+    def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp, refund: bool = True) -> bool:
+        """An ``attempting`` row stamped exactly to ``owner`` returns to ``failed`` with the error and, with ``refund``, one attempt refunded (not below 0); ``owner.started_at`` None is False with no store access."""
         ...
 
-    def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner]) -> tuple[ClaimedObligation, ...]:
-        """One write: the sweep loop, with ``dead_owners`` as the owner probe (a stamp not in the set counts as live); exhausted rows abandoned, a flood row inside its wait adopted, else a claim guarded on the previous owner."""
+    def spend_obligation_attempt(self, *, obligation_id: str, owner: OwnerStamp) -> bool:
+        """One more attempt on an ``attempting`` or ``failed`` row stamped exactly to ``owner``, nothing else; ``owner.started_at`` None is False with no store access."""
         ...
 
-    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue]) -> tuple[ClaimedObligation, ...]:
-        """``owner.started_at`` None returns () without store access; one write over ``due`` in order, each row re-checked unchanged (state, platform, profile, exact owner, ``updated_at``, ``last_error``, ``attempts``), exhausted abandoned, not yet due skipped, else claimed with the reconnect (or flood) marker."""
+    def sweep_recoverable_obligations(self, *, now: Optional[float] = None, deliverable_platforms: Optional[frozenset[str]] = None, deliverable_targets: Optional[frozenset[tuple[str, str]]] = None, owner: OwnerStamp, dead_owners: frozenset[RecordedOwner], spend: bool = True) -> tuple[ClaimedObligation, ...]:
+        """One write: the sweep loop, with ``dead_owners`` as the owner probe (a stamp not in the set counts as live); exhausted rows abandoned, a flood row inside its wait adopted, else a claim guarded on the previous owner; without ``spend`` the claim leaves the stored ``attempts`` alone."""
+        ...
+
+    def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None, profile: Optional[str] = None, owner: OwnerStamp, due: Sequence[RetryDue], spend: bool = True) -> tuple[ClaimedObligation, ...]:
+        """``owner.started_at`` None returns () without store access; one write over ``due`` in order, each row re-checked unchanged (state, platform, profile, exact owner, ``updated_at``, ``last_error``, ``attempts``), exhausted abandoned, not yet due skipped, else claimed with the reconnect (or flood) marker; ``spend`` as in ``sweep_recoverable_obligations``."""
         ...
 
     # ── reads ──

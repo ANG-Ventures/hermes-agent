@@ -733,12 +733,12 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
         ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
         untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
-        its agent latches the Stop for adopt_agent), last cancels the sender of a reply still on its way out."""
+        its agent latches the Stop for adopt_agent), last cancels the sender of a reply on its way out (True: there was one)."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
@@ -746,8 +746,8 @@ class GatewayInboundMixin(
             if authority is not None:
                 # The chat's first input, and a command's turn, not committed yet never commit.
                 authority.fence_route(_quick_key, arrival)
-                session_ingress.cancel_owed_reply(authority, _quick_key)
-            return
+                return session_ingress.cancel_owed_reply(authority, _quick_key)
+            return False
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
         from persistence.core.errors import AuthorityRefusal, StoreUnavailable
@@ -783,7 +783,7 @@ class GatewayInboundMixin(
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
             with suppress(AuthorityRefusal):
                 await authority.interrupt(actor, ref, handle.execution_generation, cause=cause)
-        session_ingress.cancel_owed_reply(authority, _quick_key)
+        return session_ingress.cancel_owed_reply(authority, _quick_key)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).
