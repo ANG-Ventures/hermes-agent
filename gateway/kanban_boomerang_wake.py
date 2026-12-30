@@ -4646,17 +4646,11 @@ async def _lost(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     if entry.get("row") == "blocked_assess":
         await _fail(runner, entry, f"blocked assessment lost: {reason}; owner assessment required", state)
         return
-    # Commits with the terminal claim; a failed send stays pending for the next reconcile drain (t_525de3f0).
+    # The re-surface commits with the terminal claim; a failed send stays pending for the next
+    # reconcile drain instead of being dropped (t_525de3f0).
     # action "resurface" keeps the stale guard off this row, as before the queue (Prism f0e927560d38).
     did, row = handback_row(entry, {"action": "resurface"}, turn_text=str(entry.get("wake_text") or ""))
-    why = reason.removeprefix("gateway restart, ")
-    cut = why != reason
-    row["line"] = (f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason})"
-                   + ("; the wake was NOT delivered" if cut else ""))
-    # t_42fb9f29: posted instead once the turn part is delivered (_deliver_one): nothing was lost then.
-    row["delivered_line"] = (f"boomerang-wake {entry['task_id']}: "
-                             f"{'helper cut by a gateway restart' if cut else 'no helper result'} ({why}); "
-                             f"the wake was delivered to this session")
+    row.update(wake_queue.lost_lines(entry["task_id"], reason))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="lost",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=(did, row))
     await deliver_handbacks(runner, state, delegation_id=did)

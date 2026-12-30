@@ -534,6 +534,17 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
         return set()
 
 
+def lost_lines(task_id: str, reason: str) -> dict:
+    """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
+    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``."""
+    why = reason.removeprefix("gateway restart, ")
+    cut = why != reason
+    return {
+        "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
+        "delivered_line": f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
+                          f"({why}); the wake was delivered to this session"}
+
+
 async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
                     turn_failed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
