@@ -289,9 +289,16 @@ def _launched_child(pid: int, task_id: str, run_id: int) -> Optional[subprocess.
 
 
 def reservation_replaced(conn: sqlite3.Connection, run_id: int, old: str, new: str) -> None:
-    """The run's lease was re-admitted under a new id. Call it in the transaction that appends the event."""
-    _write(conn, lambda: conn.execute("UPDATE run_workers SET reservation_id = ? WHERE run_id = ? "
-                                      "AND reservation_id = ?", (new, run_id, old)))
+    """The run's lease was re-admitted under a new id. Call it in the transaction that appends the event, before the
+    event. A row that missed an earlier replacement (the switch was off then) is found by where its id leads now."""
+    from hermes_cli import kanban_headroom as kh
+
+    def rows() -> None:
+        for w in for_run(conn, run_id):
+            # In shadow this runs after the commit, so the event of this replacement already leads to ``new``.
+            if w.reservation_id and kh._replaced_rid(conn, w.task_id, run_id, w.reservation_id) in (old, new):
+                conn.execute("UPDATE run_workers SET reservation_id = ? WHERE id = ?", (new, w.id))
+    _write(conn, rows)
 
 
 # --- what an end leaves ---------------------------------------------------------------------------
@@ -545,7 +552,8 @@ def run_reservation(conn: sqlite3.Connection, task_id: str,
 
 def compare_reservation(conn: sqlite3.Connection, task_id: str, run_id: int,
                         old: tuple[Optional[str], Optional[str]]) -> None:
-    """``shadow``: log where the run's row differs from ``old``, what its events say. After the caller's commit."""
+    """``shadow``: log where the run's row differs from ``old``, what its events say. After the caller's commit. A run
+    with rows of which none names a reservation differs too; a run without a row started before the switch."""
     if record_switch.mode(NAME) != "shadow":
         return
     from hermes_cli.kanban_db_connect import on_commit
@@ -557,6 +565,9 @@ def compare_reservation(conn: sqlite3.Connection, task_id: str, run_id: int,
                 pid, new = found
                 _mismatch(run_id, pid, "reservation_id", old[0], new[0])
                 _mismatch(run_id, pid, "reservation_via", old[1], new[1])
+                return
+            for row in for_run(conn, run_id)[-1:]:
+                _mismatch(run_id, row.pid, "reservation_id", old[0], None)
     on_commit(conn, compare)
 
 
@@ -590,8 +601,25 @@ def running_reservations(conn: sqlite3.Connection,
 def last_pool_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """``on``: the pool host of the card's latest run that had a worker on one, from ``task_runs.host``. None: ask the
     event."""
-    if record_switch.mode(NAME) != "on":
-        return None
+    return _run_pool_host(conn, task_id) if record_switch.mode(NAME) == "on" else None
+
+
+def compare_pool_host(conn: sqlite3.Connection, task_id: str, old: Optional[str]) -> None:
+    """``shadow``: log where :func:`last_pool_host` would differ from ``old``, the host of the newest placement event.
+    Meant to differ: a run placed on a host where no worker started has the event, and its row names no host. A run on
+    the Studio is no difference: it writes no placement event, and its row is passed over."""
+    if record_switch.mode(NAME) != "shadow":
+        return
+    try:
+        new = _run_pool_host(conn, task_id)
+    except sqlite3.Error as exc:
+        _log.warning("kanban records: last pool host of %s not compared: %s", task_id, exc)
+        return
+    if old != new:
+        _log.warning("record_mismatch name=%s key=%s field=last_pool_host old=%r new=%r", NAME, task_id, old, new)
+
+
+def _run_pool_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
 
     row = conn.execute(f"SELECT {RUN_HOST_SQL} AS h FROM task_runs r WHERE r.task_id = ? AND h <> '{STUDIO}' "

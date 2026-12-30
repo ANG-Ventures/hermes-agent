@@ -111,6 +111,22 @@ def test_a_row_that_missed_its_replacement_still_leads_to_the_live_lease(home, r
     assert kh.running_reservations(conn) == [(tid, new, VIA)]
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_row_that_missed_a_replacement_takes_the_next_one(home, allocd, run, mode):  # health: allow F811 -- pytest fixture
+    conn, tid, run_id, first = run("shadow")
+    rec.switch(home, run_workers="off")
+    second = _readmitted(home, conn, tid, first)
+    assert _row_ids(conn, run_id) == [first]
+    rec.switch(home, run_workers=mode)
+    third = _readmitted(home, conn, tid, second)
+    assert _row_ids(conn, run_id) == [third]
+    rec.switch(home, run_workers="on")
+    _forget(conn, tid, kh.RESERVATION_REPLACED_EVENT)
+    assert kb.complete_task(conn, tid, summary="done")
+    assert [len(_releases(allocd, rid)) for rid in (first, second, third)] == [0, 0, 1]
+    assert not _live(home)
+
+
 def test_an_unreadable_row_keeps_the_lease(home, allocd, run, caplog):  # health: allow F811 -- pytest fixture
     conn, tid, run_id, rid = run("on")
     conn.execute("DROP TABLE run_workers")
@@ -177,6 +193,27 @@ def test_shadow_uses_the_event_and_names_the_difference(home, allocd, run, caplo
                                                               f"reservation_via old=None new={VIA!r}"]
 
 
+def test_shadow_names_a_row_without_the_reservation_its_event_has(run, caplog):
+    conn, tid, run_id, rid = run("shadow")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE run_workers SET reservation_id = NULL, reservation_via = NULL")
+    pid = krw.for_run(conn, run_id)[0].pid
+    assert kh.run_reservation(conn, tid, run_id) == (rid, VIA)
+    line = f"record_mismatch name=run_workers key={run_id}:{pid} field=reservation_id old={rid!r} new=None"
+    assert _said(caplog) == [line]
+    assert kh.running_reservations(conn) == [(tid, rid, VIA)] and _said(caplog) == [line, line]
+    caplog.clear()
+    _forget(conn, tid)   # neither side names one
+    assert kh.run_reservation(conn, tid, run_id) == (None, None) and _said(caplog) == []
+
+
+def test_shadow_says_nothing_of_a_run_from_before_the_switch(home, run, caplog):  # health: allow F811 -- pytest fixture
+    conn, tid, run_id, rid = run("off")
+    rec.switch(home, run_workers="shadow")
+    assert krw.for_run(conn, run_id) == [] and kh.run_reservation(conn, tid, run_id) == (rid, VIA)
+    assert kh.running_reservations(conn) == [(tid, rid, VIA)] and _said(caplog) == []
+
+
 def test_off_reads_and_writes_no_row(run):
     conn, tid, run_id, rid = run("off")
     said = []
@@ -202,3 +239,42 @@ def test_the_last_placed_host_is_the_run_s(home):  # health: allow F811 -- pytes
         assert kh.previous_host(conn, tid) == "ace-media"   # not the local run, nor the one no worker started on
         rec.switch(home, run_workers="off")
         assert kh.previous_host(conn, tid) is None          # today's source: the event
+
+
+def _ran(conn, tid, host, *, refused=None):
+    """An ended run on ``host``; a pool placement also left its event, a local start leaves none."""
+    with kb.write_txn(conn):
+        run_id = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, host, "
+                              "no_worker_class) VALUES (?, 'alpha', 'blocked', ?, ?, ?, ?)",
+                              (tid, int(time.time()), int(time.time()), host, refused)).lastrowid
+        if host != "studio":
+            kb._append_event(conn, tid, "worker_allocated", {"host": host}, run_id=run_id)
+
+
+def test_shadow_compares_the_last_placed_host(home, caplog):  # health: allow F811 -- pytest fixture
+    rec.switch(home, run_workers="shadow")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha")
+        assert kh.previous_host(conn, tid) is None and _said(caplog) == []      # never ran
+        _ran(conn, tid, "ace-media")
+        assert kh.previous_host(conn, tid) == "ace-media" and _said(caplog) == []
+        _ran(conn, tid, "studio")   # the newest run was local: both sides still name the last pool host
+        assert kh.previous_host(conn, tid) == "ace-media" and _said(caplog) == []
+        _ran(conn, tid, "ace-ai", refused="refused")   # placed, and no worker started: the intended difference
+        assert kh.previous_host(conn, tid) == "ace-ai"                          # shadow answers from the event
+        assert _said(caplog) == [f"record_mismatch name=run_workers key={tid} field=last_pool_host "
+                                 "old='ace-ai' new='ace-media'"]
+        caplog.clear()
+        rec.switch(home, run_workers="on")
+        assert kh.previous_host(conn, tid) == "ace-media" and _said(caplog) == []
+        rec.switch(home, run_workers="off")
+        assert kh.previous_host(conn, tid) == "ace-ai" and _said(caplog) == []
+
+
+def test_a_failed_host_comparison_leaves_the_event_s_answer(home, caplog):  # health: allow F811 -- pytest fixture
+    rec.switch(home, run_workers="shadow")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha")
+        _ran(conn, tid, "ace-media")
+        conn.execute("ALTER TABLE task_runs RENAME COLUMN no_worker_class TO gone")
+        assert kh.previous_host(conn, tid) == "ace-media" and _said(caplog, "not compared")
