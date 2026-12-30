@@ -174,7 +174,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
 
 
 def _is_failsafe(event: Any) -> bool:
-    return "FAILSAFE" in (getattr(event, "text", None) or "")
+    return (getattr(event, "metadata", None) or {}).get("wake_sub") == "deadman-failsafe"
 
 
 def _keeps_full_text(event: Any) -> bool:
@@ -1031,8 +1031,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        if getattr(event_or_text, "_goal_round", None):
-            return True
         from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 

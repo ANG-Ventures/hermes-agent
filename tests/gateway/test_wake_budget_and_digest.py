@@ -66,12 +66,15 @@ async def _kanban(adapter, source, card, sub, text):
 
 
 async def _deadman(adapter, source, card, tier=2):
-    """The deadman's control wake: no card_id param, the card named in its own fixed words."""
+    """The deadman's control wake: the sender supplies both card and tier."""
     text = (f"[kanban review deadman] review deadman FAILSAFE (tier 2): card {card} \"t\" (board default) has waited "
             f"190m in review on you (human:apollo), 2h past threshold" if tier == 2 else
             f"[kanban review deadman] review deadman tier 1: act on this card or comment why it waits. Card {card} "
             "\"t\" (board default) has waited 20m")
-    kind, detail = control_wake_identity({"human_owner": True}, text)
+    kind, detail = control_wake_identity({
+        "human_owner": True, "wake_name": "kanban review deadman", "card_id": card,
+        "wake_sub": "deadman-failsafe" if tier == 2 else "deadman",
+    }, text)
     await deliver_wake(adapter, text=text, source=source, wake_kind=kind, metadata=detail)
 
 
@@ -197,8 +200,8 @@ async def test_a_plugin_wake_past_the_budget_is_still_refused_once_per_episode(t
 
 
 def test_deadman_card_is_read_only_from_the_deadmans_own_wake():
-    """The card id comes from the deadman's fixed grammar, never from another caller's prose."""
-    _, d = control_wake_identity({}, "[kanban review deadman] review deadman tier 1: ... Card t_1234abcd \"x\"")
+    """The card id comes from the deadman's fields, never from another caller's prose."""
+    _, d = control_wake_identity({"card_id": "t_1234abcd"}, "[kanban review deadman] review deadman tier 1: ... Card t_1234abcd \"x\"")
     assert d.get("card_id") == "t_1234abcd"
     _, d = control_wake_identity({}, "[goal] keep going on card t_1234abcd")
     assert "card_id" not in d
@@ -349,7 +352,7 @@ def test_digest_keeps_the_childs_read_whole_and_the_failsafe_tier():
     read = "[boomerang-wake] child surfaced t_0000000a\nfinding 1\nfinding 2"
     out = digest_released_wakes([_ev(read, "t_0000000a", wake_sub="boomerang"),
                                  _ev("[kanban review deadman] review deadman FAILSAFE (tier 2): card t_0000000a",
-                                     "t_0000000a", wake_name="kanban review deadman"),
+                                     "t_0000000a", wake_name="kanban review deadman", wake_sub="deadman-failsafe"),
                                  _ev("[kanban] t_0000000b handback\nsecond line", "t_0000000b", wake_sub="handback")])
     [digest] = out
     assert read in digest.text

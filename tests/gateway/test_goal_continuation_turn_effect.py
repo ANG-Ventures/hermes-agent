@@ -211,7 +211,9 @@ async def test_loop_own_read_only_continuation_keeps_going_with_checkins_on(herm
     """The hold targets wakes/pages, not the loop's heartbeat: a read-only continuation turn continues."""
     runner, adapter, entry, src = _runner({"checkin_minutes": 30})
     continuation = await asyncio.to_thread(lambda: _set_goal(entry.session_id).next_continuation_prompt())
-    await _run_turn(runner, adapter, entry, src, _event(continuation, _READ_TURN, internal=True))
+    event = _event(continuation, _READ_TURN, internal=True)
+    event.wake_kind = "goal"
+    await _run_turn(runner, adapter, entry, src, event)
     assert len(_queued(adapter)) == 1
 
 

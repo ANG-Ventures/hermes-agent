@@ -119,13 +119,9 @@ def is_goal_synthetic_text(text: Any) -> bool:
     return t.startswith(("[Continuing toward your standing goal]\nGoal:", GOAL_GATE_FAILED_PREFIX, GOAL_CHECKIN_PREFIX))
 
 
-def is_goal_synthetic_event(event_or_text: Any) -> bool:
-    """``is_goal_synthetic_text`` for a gateway event. The gateway enqueues every gate retry as internal, so
-    a person's message that pastes its header is not one (it would be dropped from the queue as stale)."""
-    text = getattr(event_or_text, "text", event_or_text)
-    if str(text or "").startswith(GOAL_GATE_FAILED_PREFIX) and not getattr(event_or_text, "internal", False):
-        return False
-    return is_goal_synthetic_text(text)
+def is_goal_synthetic_event(event: Any) -> bool:
+    """Gateway turns carry producer identity. A pasted prompt is still a person's message."""
+    return getattr(event, "wake_kind", None) == "goal" or bool(getattr(event, "_goal_round", None))
 
 
 # With a completion contract: the block tells the agent what "done" means, how to prove it, what

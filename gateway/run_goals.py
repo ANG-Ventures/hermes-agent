@@ -443,8 +443,8 @@ class GatewayGoalsMixin:
         """True for a status-due turn, which is not progress on the goal: judging its text could pause the goal on a
         "needs the owner" line or queue a turn per status. Its goal status still moves the floor, as in a judged
         turn. A person or an event drained into it is judged."""
-        from hermes_cli.goals import GOAL_REPORT_PREFIX
-        if (not str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
+        if (getattr(event, "wake_kind", None) != "goal"
+                or (getattr(event, "metadata", None) or {}).get("wake_sub") != "status due"
                 or getattr(event, "_absorbed_person_input", False)
                 or getattr(event, "_goal_chain_real_event", False)
                 or getattr(event, "_goal_chain_not_self", False)):
@@ -779,6 +779,9 @@ class GatewayGoalsMixin:
             is_goal, row_round = goal_wake_round(getattr(event, "message_id", None))
             if not is_goal:
                 return True
+            # Durable route admissions restore the producer and round in the request id.
+            event.wake_kind = "goal"
+            event._goal_round = row_round
         if row_round is None:  # Only old builds could stack duplicates; never cancel a newer round.
             await self._cancel_waiting_goal_wakes(session_entry.session_key)
         sid = session_entry.session_id
