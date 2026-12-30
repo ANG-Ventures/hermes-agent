@@ -607,11 +607,6 @@
    "why": "git object ids are hex and case-insensitive; lowercasing canonicalizes the PR head sha before the exact == compare against the resolved seen sha, so byte-exact would split one commit in two.",
    "where": "hermes_cli/kanban_handback_new_head.py:195 read_view (no-op handback, t_f716021d)"
   },
-  "hermes_cli/kanban_pr_freshness.py::_owns_draft::fold::repo::return branch_names_card(head_ref, task_id) and ref.repo.casefold() in worker_draft_repos()": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), and worker_draft_repos() folds its set the same way, so the folded repo IS the canonical key; byte-exact would miss a worker-draft repo written in another case.",
-   "where": "hermes_cli/kanban_pr_freshness.py:309 _owns_draft"
-  },
   "hermes_cli/kanban_pr_freshness.py::_unread_refuses::fold::repo::if ref.repo.casefold() not in worker_draft_repos():": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive, and worker_draft_repos() casefolds its set, so the casefolded repo is the canonical key (same as _owns_draft). A byte-exact compare would let an unreadable PR in a listed repo written in another case (o/r vs O/R) fail open, which is the hermes-home#8231 draft-to-review hole this refusal closes.",
@@ -626,11 +621,6 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
    "where": "hermes_cli/kanban_sign_grants.py:145 _pr_keys"
-  },
-  "hermes_cli/kanban_sign_grants.py::card_pr_keys::fold::repo::return {f\"{repo.lower()}#{number}\" for repo, number in card_prs(card)}": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
-   "where": "hermes_cli/kanban_sign_grants.py:168 card_pr_keys"
   },
   "hermes_cli/kanban_sign_grants.py::authored_pr_keys::sql::metadata LIKE::f\"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?\",": {
    "verdict": "kept",
