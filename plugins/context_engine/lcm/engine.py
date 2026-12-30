@@ -1072,6 +1072,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             # Fork: SummaryDAG needs ingest_protection_config for summary-node redaction.
             self._dag = SummaryDAG(db_path, ingest_protection_config=self._config)
+            self._note_home(hermes_home)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
@@ -1112,6 +1113,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # along with the helpers, so the guard fires only once the owner AND every copy are gone.
         self._storage_guard = _StorageGuard(
             [getattr(self, a, None) for a in _STORAGE_HELPER_ATTRS])
+
+    def _note_home(self, hermes_home: str) -> None:
+        if not hermes_home:
+            from hermes_constants import get_hermes_home
+            hermes_home = str(get_hermes_home())
+        self._dag.note_home(hermes_home)
 
     def _close_storage(self) -> bool:
         """Best-effort close of currently bound SQLite helpers; ``True`` when every close succeeded."""
@@ -1210,6 +1217,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             store = getattr(self, "_store", None)
             if store is not None:
                 store._hermes_home = hermes_home
+            self._note_home(hermes_home)
             self._reset_profile_runtime_state()
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True

@@ -456,9 +456,17 @@ def _cmd_export(args, *, persistence=None):
         # A backup includes protected rows; prune's keep rules must not omit them.
         filters["archived"] = None
         filters["include_pinned"] = True
-    resolve = partial(_resolve_living, store=persistence) if getattr(args, "delete_after_verified", False) else persistence.sessions.resolve_id
-    if args.session_id and not resolve(args.session_id):
-        return _not_found(args.session_id)
+    if args.session_id:
+        # Looked up once: another process can delete the session, and then the same words fit another one.
+        if getattr(args, "delete_after_verified", False):
+            resolved = _living_full_id(persistence, args.session_id)
+            if not resolved and _refused_as_prefix(persistence, args.session_id):
+                return 1
+        else:
+            resolved = persistence.sessions.resolve_id(args.session_id)
+        if not resolved:
+            return _not_found(args.session_id)
+        args.session_id = resolved
 
     def _redact(data):
         if not args.redact or data is None:
@@ -502,10 +510,9 @@ def _cmd_export(args, *, persistence=None):
             export = persistence.maintenance.export_session(session_id, **projection)
             return _redact(to_legacy_export_dict(export) if export else None)
         if args.session_id:
-            resolved = persistence.sessions.resolve_id(args.session_id)
-            if resolved and _too_large([resolved]):
+            if _too_large([args.session_id]):
                 return 1
-            data = _one(resolved) if resolved else None
+            data = _one(args.session_id)
             if not data:
                 return _not_found(args.session_id)
             return [data]
@@ -597,12 +604,11 @@ def _export_trace(store, args, filters):
         if not session_id:
             print("--upload exports one session: pass --session-id (or drop filters to use the most recent).")
             return 1
-        resolved = store.sessions.resolve_id(session_id)
         store.close()
-        print(upload_session_trace(resolved, cwd="", redact=redact_trace, private=not getattr(args, "public", False)))
+        print(upload_session_trace(session_id, cwd="", redact=redact_trace, private=not getattr(args, "public", False)))
         return
     if session_id:
-        ids = [store.sessions.resolve_id(session_id)]
+        ids = [session_id]
     else:
         bounds, criteria = _prune_args(filters)
         candidates = store.maintenance.list_prune_candidates(**bounds, criteria=criteria)
@@ -695,9 +701,10 @@ def _export_markdown(store, args, filters, redact):
 
 
 def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logical):
-    """--session-id markdown export, optionally + verified delete of it and its delegates."""
+    """--session-id markdown export, optionally + verified delete of it and its delegates. ``args.session_id`` is a
+    full id by now."""
     from hermes_cli.session_export_md import verify_export_file
-    resolved_session_id = store.sessions.resolve_id(args.session_id)
+    resolved_session_id = args.session_id
     delete_target_ids = (
         list(store.sessions.delete_targets(resolved_session_id)) if args.delete_after_verified
         else [resolved_session_id]
@@ -746,11 +753,42 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
+def _living_full_id(store, typed):
+    """*typed* when it is a living session's full id. A delete that asks nobody takes no other word for a session: the
+    typed id may be that of a chat a prune removed, which leaves no trace after a week, or be in the wrong case, which
+    a prefix ignores."""
+    return typed if store.sessions.get(typed) is not None else None
+
+
 def _resolve_living(id_or_prefix, store):
-    """``resolve_id`` for a verb that deletes. The full id of a deleted chat can be the start of a living chat's: it
+    """``resolve_id`` for a delete that shows the user what it found and asks. The full id of a deleted chat can be the start of a living chat's: it
     never means that one."""
     resolved = store.sessions.resolve_id(id_or_prefix)
     return None if resolved != id_or_prefix and store.runtime.retired_session(id_or_prefix) else resolved
+
+
+#: A refusal names this many of the sessions a prefix fits.
+_NAMED_MATCHES = 10
+
+
+def _refused_as_prefix(store, typed) -> bool:
+    """Whether *typed*, which is no living session's full id, fits the start of one; the user is told of which."""
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+    if store.runtime.retired_session(typed):
+        return False
+    rows = store.sessions.list_sessions(
+        SessionQuery(id_query=typed, order=SessionOrder.LAST_ACTIVE, include_children=True, project_compression_tips=False,
+                     include_archived=True, include_hidden=True, include_subagents=True), SessionWindow(limit=100))
+    fits = {row.session.session_id for row in rows if row.session.session_id.lower().startswith(typed.lower())}
+    if (only := store.sessions.resolve_id(typed)) is not None:
+        fits.add(only)
+    if not fits:
+        return False
+    names = [repr(sid) for sid in sorted(fits)] + [f"{sid!r} (just deleted)" for sid in _owed_ids(store, typed)]
+    more = f" and {len(names) - _NAMED_MATCHES} more" if len(names) > _NAMED_MATCHES else ""
+    print(f"'{typed}' is not the full id of a session. It fits: {', '.join(names[:_NAMED_MATCHES])}{more}. "
+          "Nothing was deleted; with --yes, type the full id.")
+    return True
 
 
 def _owed_ids(store, prefix) -> list[str]:
@@ -771,14 +809,11 @@ def _go_on_with_delete(store, id_or_prefix):
 
 
 def _cmd_delete(args, *, persistence=None):
-    resolved_session_id = _resolve_living(args.session_id, persistence)
+    resolved_session_id = _living_full_id(persistence, args.session_id) if args.yes else _resolve_living(args.session_id, persistence)
     if not resolved_session_id:
+        if args.yes and _refused_as_prefix(persistence, args.session_id):
+            return 1
         return _go_on_with_delete(persistence, args.session_id)
-    if args.yes and resolved_session_id != args.session_id and (owed := _owed_ids(persistence, args.session_id)):
-        # Nobody is asked, and the same command may have meant the deleted chat a minute ago.
-        print(f"'{args.session_id}' is ambiguous: session '{resolved_session_id}' exists, and {', '.join(map(repr, owed))} "
-              "was just deleted. Nothing was deleted; use the full id.")
-        return 1
     # The delete is honored (explicit id), but a pin is a "keep" flag: say so instead of silently destroying it.
     record = persistence.sessions.get(resolved_session_id)
     _pinned_note = " (this session is PINNED)" if record is not None and record.pinned else ""

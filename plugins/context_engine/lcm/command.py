@@ -39,6 +39,7 @@ from .ingest_protection import (
 )
 from .config import integrity_check_off_note
 from .dag import SummaryDAG, build_nodes_fts_spec
+from .moved_rows import delete_in_steps
 from .presets import (
     explicit_operator_overrides,
     get_preset,
@@ -1831,6 +1832,22 @@ def _doctor_retention_text(engine) -> str:
     lines.append("note: read-only analysis only — no rows were deleted")
     lines.append("note: if you prune later, create a safety snapshot first with `/lcm backup`")
     return "\n".join(lines)
+
+
+def _delete_messages_in_steps(engine, session_ids: set[str], budget_s: float, still_deleted) -> bool:
+    """Delete these chats' messages, in writes of about ``moved_rows.STEP_S`` -> whether none is left. One write held
+    the lock on ``lcm.db`` for over 4 s with 400,000 of them. Each write notes the ids it took, which is all that
+    ``_delete_clean_candidates_atomically`` needs to know afterwards whose a summary is, also when it runs much later."""
+    conn = engine._store.connection
+
+    def delete_some(session_id: str, limit: int) -> int:
+        store_ids = [row[0] for row in conn.execute(
+            "SELECT store_id FROM messages WHERE session_id = ? ORDER BY store_id LIMIT ?", (session_id, limit))]
+        conn.execute("DELETE FROM messages WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps(store_ids),))
+        engine._archive_chunks_for_messages(store_ids, connection=conn)
+        SummaryDAG.note_deleted_messages(conn, store_ids)
+        return len(store_ids)
+    return delete_in_steps(conn, "messages", session_ids, budget_s, still_deleted, delete_some)
 
 
 def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, moved=None, still_deleted=None) -> dict[str, int]:

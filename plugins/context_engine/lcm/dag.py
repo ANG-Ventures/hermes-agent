@@ -13,6 +13,7 @@ Depth semantics:
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -36,6 +37,16 @@ _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
 _SHARED_NODES_TABLE = "temp_lcm_shared_nodes"
 _NODE_SOURCES_TABLE = "temp_lcm_node_sources"
+_NAMED_MESSAGES_TABLE = "temp_lcm_named_messages"
+#: ``metadata`` keys: when ``lcm_deleted_messages`` last got an id, and how many ids its last trim left.
+_IDS_NOTED_AT, _IDS_KEPT = "deleted_messages_noted_at", "deleted_messages_kept"
+#: The ids are trimmed when there are this many more than twice what the last trim left: it reads every summary's sources.
+_TRIM_FROM_IDS = 100_000
+#: ... and none was added for this long. The host's last look at a deleted chat comes 120 s after the last id at the
+#: earliest (``session_retention.CONTEXT_FORGET_CONFIRM_S``), so a summary that was being written meanwhile is there.
+_TRIM_AFTER_S = 120.0
+_TRIM_STEP_IDS = 20_000
+_HOMES_NOTED: set[tuple[int, int, str, str]] = set()
 from .search_query import (
     AGE_DECAY_RATE,
     compute_search_candidate_cap,
@@ -227,6 +238,9 @@ class SummaryDAG:
             CREATE TABLE IF NOT EXISTS lcm_deleted_messages (store_id INTEGER PRIMARY KEY);
             -- The deleted chats that still have a node here, because it also covers a living chat.
             CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
+            -- The homes whose engines opened this file, and under which path: a row of a copied file names another path.
+            CREATE TABLE IF NOT EXISTS lcm_homes (
+                home TEXT NOT NULL, store_path TEXT NOT NULL, PRIMARY KEY (home, store_path)) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -263,6 +277,29 @@ class SummaryDAG:
             "CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node "
             "ON summary_nodes(session_id, depth, node_id)"
         )
+
+    # -- Whose file this is ---------------------------------------------------
+
+    def note_home(self, hermes_home: str) -> None:
+        """Every engine names its home before it writes a message, so ``other_homes`` misses none."""
+        home, path = os.path.realpath(hermes_home), os.path.realpath(self.db_path)
+        if not os.path.exists(path):  # an in-memory database has no second home
+            return
+        st = os.stat(path)
+        key = (st.st_dev, st.st_ino, home, path)
+        if key in _HOMES_NOTED:
+            return
+        with self._db_lock:
+            if not self._conn.execute("SELECT 1 FROM lcm_homes WHERE home = ? AND store_path = ?", (home, path)).fetchone():
+                self._conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES(?, ?)", (home, path))
+                self._conn.commit()
+        _HOMES_NOTED.add(key)
+
+    @staticmethod
+    def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
+        return [row[0] for row in conn.execute(
+            "SELECT home FROM lcm_homes WHERE store_path = ? AND home <> ? ORDER BY home",
+            (os.path.realpath(db_path), os.path.realpath(hermes_home)))]
 
     # -- Write --------------------------------------------------------------
 
@@ -363,7 +400,64 @@ class SummaryDAG:
 
     @staticmethod
     def note_deleted_messages(conn: sqlite3.Connection, store_ids: Collection[int]) -> None:
-        conn.executemany("INSERT OR IGNORE INTO lcm_deleted_messages(store_id) VALUES(?)", ((i,) for i in store_ids))
+        if store_ids:
+            conn.executemany("INSERT OR IGNORE INTO lcm_deleted_messages(store_id) VALUES(?)", ((i,) for i in store_ids))
+            SummaryDAG._set_number(conn, _IDS_NOTED_AT, time.time())
+
+    @staticmethod
+    def _number(conn: sqlite3.Connection, key: str) -> float:
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    @staticmethod
+    def _set_number(conn: sqlite3.Connection, key: str, value: float) -> None:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)", (key, str(value)))
+
+    @staticmethod
+    def trim_deleted_messages(conn: sqlite3.Connection) -> int:
+        """Drop the ids of deleted messages that no summary names, here or in ``lcm_gone_nodes`` -> how many went. The
+        summaries are read off the write lock; those written since are read under it, before each short delete."""
+        noted_at = SummaryDAG._number(conn, _IDS_NOTED_AT)
+        count = conn.execute("SELECT COUNT(*) FROM lcm_deleted_messages").fetchone()[0]
+        if count <= 2 * SummaryDAG._number(conn, _IDS_KEPT) + _TRIM_FROM_IDS or time.time() - noted_at < _TRIM_AFTER_S:
+            return 0
+        name_messages = (f"INSERT OR IGNORE INTO {_NAMED_MESSAGES_TABLE}(store_id) SELECT CAST(j.value AS INTEGER) "
+                         "FROM {} AS n JOIN json_each(n.source_ids) AS j WHERE n.source_type = 'messages' AND n.node_id > ?")
+        last_node = "SELECT COALESCE(MAX(node_id), 0) FROM summary_nodes"
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_NAMED_MESSAGES_TABLE}(store_id INTEGER PRIMARY KEY)")
+        conn.execute(f"DELETE FROM {_NAMED_MESSAGES_TABLE}")
+        conn.commit()
+        try:
+            conn.execute("BEGIN")
+            read_to = conn.execute(last_node).fetchone()[0]
+            for table in ("summary_nodes", "lcm_gone_nodes"):
+                conn.execute(name_messages.format(table), (-1,))
+            conn.commit()
+            done_to, more = -1, True
+            while more:
+                conn.execute("BEGIN IMMEDIATE")
+                if SummaryDAG._number(conn, _IDS_NOTED_AT) != noted_at:  # another delete is at it
+                    conn.rollback()
+                    break
+                conn.execute(name_messages.format("summary_nodes"), (read_to,))
+                read_to = max(read_to, conn.execute(last_node).fetchone()[0])
+                step_to, more = conn.execute(
+                    "SELECT MAX(store_id), COUNT(*) = ? FROM (SELECT store_id FROM lcm_deleted_messages "
+                    "WHERE store_id > ? ORDER BY store_id LIMIT ?)", (_TRIM_STEP_IDS, done_to, _TRIM_STEP_IDS)).fetchone()
+                conn.execute("DELETE FROM lcm_deleted_messages WHERE store_id > ? AND store_id <= ? "
+                             f"AND store_id NOT IN (SELECT store_id FROM {_NAMED_MESSAGES_TABLE})", (done_to, step_to))
+                done_to = step_to
+                if not more:
+                    SummaryDAG._set_number(conn, _IDS_KEPT, conn.execute(
+                        "SELECT COUNT(*) FROM lcm_deleted_messages").fetchone()[0])
+                conn.commit()
+            return count - conn.execute("SELECT COUNT(*) FROM lcm_deleted_messages").fetchone()[0]
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute(f"DELETE FROM {_NAMED_MESSAGES_TABLE}")
+            conn.commit()
 
     @staticmethod
     def note_shared_leftovers(conn: sqlite3.Connection, *, sure: bool) -> None:
