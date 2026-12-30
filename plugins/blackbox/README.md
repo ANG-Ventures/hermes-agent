@@ -44,9 +44,11 @@ is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
 An entry named `spark-*` on our own network is a model we serve ourselves, so no
-account seat exists. Its call rows carry `sub_key` `local:<host>`, the host the
-call was sent to, and a `route_id` the harness mints for every attempt and sends
-as `x-hermes-route-id`. `spark-glm53` keeps its `call_id` as the attempt id.
+account seat exists. A main-lane call row carries `sub_key` `local:<host>` and a
+`route_id` the harness mints per attempt and sends as `x-hermes-route-id`, when
+exactly one request left under that id and went to the entry's own address. Every
+other call there (a delegated child, an auxiliary call, a resend, `spark-glm53`)
+has neither.
 
 ## Which route a turn row names
 
@@ -57,7 +59,10 @@ with no accepted call names the live route. When a turn's billed calls ran on
 more than one route, `lane_family`, `vendor` and `served_provider` read `mixed`
 where the calls disagree. `reasoning_effort` is the effort that same accepted
 call carried (after any clamp to a level its route takes); when the request names
-none, the effort the session was set to at that call.
+none, the effort the session was set to at that call. The one-shot "answer
+without thinking" continuation does not count: the row keeps the effort of the
+call before it, also when that reply was cut at the length limit. With no accepted
+call it is the effort last sent on the live route, else the live one.
 
 A turn cut short by an exit (quit, session close, a signal) is stored under its
 own id as interrupted, until the turn's own row replaces it. A session closed

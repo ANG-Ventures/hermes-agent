@@ -183,10 +183,10 @@ def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = Fa
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
         # (request header sent? relay x-pool-route-id?), not from kwargs intent. Inert outside
         # an aux_route_scope.
-        from agent.fork_ext.relay_headers import aux_http_hooks
+        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
         client = lane_door.openai_http_client(
             base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
-            event_hooks=aux_http_hooks(async_mode),
+            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]},
         )
     except (ImportError, AttributeError):
         # Version-skewed install (Desktop runtime lagging a git tree) lacks this helper:
@@ -8688,7 +8688,7 @@ def call_llm(
         _record_aux_call_cost(response, route_info, streamed=bool(stream))
         if not stream:
             from agent.aux_accounting import record_aux_api_call
-            record_aux_api_call(response, task, aux_route.receipt(route_info),
+            record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
                                 route_id=aux_route.id_for(route_info.get("provider")),
                                 pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response
@@ -9028,7 +9028,7 @@ async def async_call_llm(
             )
         outcome = "ok"
         from agent.aux_accounting import record_aux_api_call
-        record_aux_api_call(response, task, aux_route.receipt(route_info),
+        record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
                             route_id=aux_route.id_for(route_info.get("provider")),
                             pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response

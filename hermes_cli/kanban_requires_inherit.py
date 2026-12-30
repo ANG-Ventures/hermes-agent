@@ -15,10 +15,12 @@ from __future__ import annotations
 import sys
 from typing import Iterable, List, Optional, Tuple
 
+from hermes_cli import kanban_db_attrs as attrs, record_switch
+
 NOT_INHERITED_PREFIX = "requires not inherited: "
 
 
-def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Optional[str] = None
+def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Optional[str] = None, origins=None
                    ) -> Tuple[Optional[str], List[Tuple[str, str]]]:
     """``(line or None, [(word, parent), ...] not inherited)`` for a child of ``parents``.
 
@@ -34,14 +36,16 @@ def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Option
         row = conn.execute("SELECT body, skills FROM tasks WHERE id=?", (parent,)).fetchone()
         if not row:
             continue
-        found = {w for w in khc.declared_words(row[0]) if w != khc.NONE_WORD}
+        req = attrs.requirements(conn, parent) if record_switch.mode('placement') == 'on' else None
+        declared = req.hard if req is not None else khc.declared_words(row[0])
+        found = {w for w in declared if w != khc.NONE_WORD}
         if cmap is not None:
             import json
             try:
                 skills = json.loads(row[1]) if row[1] else []
             except (TypeError, ValueError):
                 skills = []
-            reqs, _none = khc.derive(row[0], skills or [], cmap)
+            reqs, _none = khc.derive(row[0], skills or [], cmap, requirements=req)
             found.update(r.cap.removeprefix("unknown:") for r in reqs if r.strength == "hard")
         for w in sorted(found):
             if only and w in only:
@@ -49,12 +53,46 @@ def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Option
                     dropped.append((w, parent))
             else:
                 words.add(w)
+                if origins is not None:
+                    origins.setdefault(w, []).append(parent)
     if not words:
         return None, dropped
     line = "requires: " + ", ".join(sorted(words))
     if continues:
         line += f" (inherited from {continues} by --continues)"
     return line, dropped
+
+
+def prepare_create(conn, body, parents, fleet_dir, continues, pending_pin):
+    """Resolve generated declarations under the task insert lock, also on a birth retry."""
+    from hermes_cli.kanban_host_capabilities import declared_words
+    from hermes_cli.kanban_studio_pin import add_studio_reason
+
+    rows_only = record_switch.mode('placement') == 'on'
+    origins = {}
+    line, dropped = inherited_line(conn, parents, fleet_dir, continues=continues, origins=origins) if parents else (None, [])
+    pending = []
+    if pending_pin:
+        pending.append(('studio-state', 'reroute', pending_pin[0]))
+        if not rows_only:
+            body = add_studio_reason(body, pending_pin[0])
+    if line:
+        existing = set(declared_words(body)) | {item[0] for item in pending}
+        for word in sorted(origins):
+            if word in existing:
+                continue
+            if not rows_only:
+                # The body projection retains even malformed legacy words as unknown.
+                # Do not reject the birth just to relabel that row as inherited.
+                try:
+                    attrs._check('requires', word)
+                except attrs.AttrRefused:
+                    continue
+            reason = 'inherited from ' + (continues or ', '.join(origins[word]))
+            pending.append((word, 'inherited', reason))
+        if not rows_only:
+            body = (body or '') + '\n' + line
+    return body, pending if rows_only or record_switch.mode('attrs') != 'off' else [], dropped
 
 
 def report_not_inherited(conn, task_id: str, dropped: List[Tuple[str, str]]) -> None:

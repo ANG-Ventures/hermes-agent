@@ -48,6 +48,8 @@ POOL_HEADER_NAMES = (
     # t_c706fd1e / t_a782a840: upstream request id of each billed empty
     # attempt; feeds fallback_events.request_ids. Optional.
     "x-pool-empty-content-request-ids",
+    # t_eaf51086: the conversation's seat binding, sent back as x-hermes-seat-hint (seat_hint.py).
+    "x-pool-binding",
     CPA_TRACE_HEADER,
 )
 
@@ -722,15 +724,10 @@ def _direct_face_of(agent, provider) -> bool:
         return False
 
 
-def _self_served(agent, provider) -> bool:
-    from agent.fork_ext.self_served import route_seat
-    return (provider == "custom" or provider.startswith(("spark-", "custom:spark-"))) and bool(route_seat(agent))
-
-
 def stamp_correlation_headers(agent, api_kwargs):
     """Per HTTP attempt: a FRESH harness route id on pinned claude lanes and on
-    the lanes we serve ourselves, and the lane-src classifier string on bpr +
-    pinned lanes.
+    a self-served lane's own entry (:mod:`self_served`), and the lane-src
+    classifier string on bpr + pinned lanes.
 
     A pooled call never gets a harness id (the relay mints, and its id wins).
     Out-of-scope providers have both headers removed so a reused kwargs dict
@@ -745,11 +742,13 @@ def stamp_correlation_headers(agent, api_kwargs):
     except (TypeError, ValueError):
         return None
     route_id = None
-    # A call id (spark-glm53) already is the attempt's id: the usage ledger joins that gate by it alone.
     if _plain_box_face(provider) == "pin" or (
-            provider and _direct_face_of(agent, provider)) or (
-            CALL_ID_HEADER not in eh and _self_served(agent, provider)):
+            provider and _direct_face_of(agent, provider)):
         route_id = mint_harness_route_id()
+    elif CALL_ID_HEADER not in eh:   # the usage ledger joins spark-glm53's gate by the call id alone
+        from agent.fork_ext import self_served
+        route_id = self_served.mint(agent)
+    if route_id:
         eh[ROUTE_ID_HEADER] = route_id
     else:
         eh.pop(ROUTE_ID_HEADER, None)
@@ -1121,12 +1120,16 @@ def messages_call_keeps_receipt(provider, base_url) -> bool:
 
 
 def route_id_of(api_kwargs):
-    """The harness route id stamped on ``api_kwargs`` (validated), else None."""
+    """The harness route id stamped on ``api_kwargs`` (validated), else None. Also None for a self-served id the sent
+    request does not prove."""
     if not isinstance(api_kwargs, dict):
         return None
     eh = api_kwargs.get("extra_headers")
     value = eh.get(ROUTE_ID_HEADER) if isinstance(eh, dict) else None
-    return value if isinstance(value, str) and ROUTE_ID_RE.fullmatch(value) else None
+    if not (isinstance(value, str) and ROUTE_ID_RE.fullmatch(value)):
+        return None
+    from agent.fork_ext.self_served import unproven
+    return None if unproven(value) else value
 
 
 class _AuxRoute:
@@ -1140,7 +1143,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id", "own")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -1152,7 +1155,6 @@ class _AuxRoute:
         # t_0f6922db: the origin the served request was SENT to (request URL), same rule.
         self.origin = None
         self.cpa_trace_id = None   # X-Cpa-Trace-Id of the served response, same rule
-        self.own = None   # self_served.AuxAttempts while the attempt goes to a lane we serve ourselves
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
@@ -1174,8 +1176,6 @@ class _AuxRoute:
         if not p or not self.wire:
             return None
         sent, relay_id = self.wire
-        if self.own:   # no relay in front: only the id that attempt carried
-            return self.own.route_id if sent else None
         if p not in self.offered_to:
             # t_0f6922db: a pooled relay we never offered our id to (claude-alr, 4692 aux rows
             # lost) still minted and returned its own: take it, but only from the relay the
@@ -1184,11 +1184,6 @@ class _AuxRoute:
         if relay_id and (p != GEMINI_BRIDGE_LANE or self._trusted_relay(p)):
             return relay_id
         return self.route_id if sent else None
-
-    def receipt(self, route_info):
-        """``route_info`` with what the served response proves: the origin, and the seat of a lane we serve."""
-        seat = self.own.seat if self.own and self.origin == self.own.origin else None
-        return dict(route_info, receipt_origin=self.origin, receipt_seat=seat)
 
     def pool_headers(self, provider):
         """``x-pool-served-by`` and ``x-cpa-trace-id``, each only if the served response carried it.
@@ -1239,27 +1234,12 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.origin = None
         route.cpa_trace_id = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        from agent.fork_ext.self_served import AuxAttempts
-        route.own = None
-        route.own = AuxAttempts.of(p, base_url)   # its ids are minted as each request leaves: stamp_aux_http_request
         if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
             return {}
         route.offered_to.add(p)
         return {ROUTE_ID_HEADER: route.route_id}
     except Exception:
         return {}
-
-
-def stamp_aux_http_request(request) -> None:
-    """httpx request hook: the attempt id of an aux call to a lane we serve ourselves."""
-    route = _AUX_ROUTE.get()
-    if route is not None and route.own:
-        route.own.stamp(request)
-
-
-async def astamp_aux_http_request(request) -> None:
-    """Async httpx event-hook form of :func:`stamp_aux_http_request`."""
-    stamp_aux_http_request(request)
 
 
 def note_aux_http_response(response) -> None:
@@ -1276,7 +1256,7 @@ def note_aux_http_response(response) -> None:
             return
         request = getattr(response, "request", None)
         req_headers = getattr(request, "headers", None) or {}
-        sent = req_headers.get(ROUTE_ID_HEADER) == (route.own.route_id if route.own else route.route_id)
+        sent = req_headers.get(ROUTE_ID_HEADER) == route.route_id
         relay_id = (getattr(response, "headers", None) or {}).get(_POOL_ROUTE_ID_HEADER)
         if not (isinstance(relay_id, str) and _RELAY_ROUTE_ID_RE.fullmatch(relay_id)):
             relay_id = None
@@ -1291,13 +1271,6 @@ def note_aux_http_response(response) -> None:
 async def anote_aux_http_response(response) -> None:
     """Async httpx event-hook form of :func:`note_aux_http_response`."""
     note_aux_http_response(response)
-
-
-def aux_http_hooks(async_mode) -> dict:
-    """The httpx ``event_hooks`` of an auxiliary client."""
-    if async_mode:
-        return {"request": [astamp_aux_http_request], "response": [anote_aux_http_response]}
-    return {"request": [stamp_aux_http_request], "response": [note_aux_http_response]}
 
 
 # Boomerang v2 P1 (spec D-3 / INV-3): the relay serves a request carrying this header

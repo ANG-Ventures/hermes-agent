@@ -1,9 +1,8 @@
-"""A lane we serve ourselves (``spark-*``) has no account seat: its receipt is ``local:<host dialled>`` and an
-attempt id the agent mints per upstream attempt (t_8b61acb4).
+"""A main-lane call on a lane we serve ourselves (``spark-*``) has no account seat: its receipt is ``local:<host>`` and
+an attempt id, both proven by the one HTTP request that carried the id (t_8b61acb4).
 
-As in ``test_named_custom_billing``, a turn starts at config.yaml and ends in the real Blackbox store.
+Every call goes from config.yaml over a real socket, with the real SDK client, to the real Blackbox store.
 """
-import asyncio
 import json
 import sqlite3
 import threading
@@ -12,19 +11,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import httpx
 import pytest
 
-from agent import aux_accounting, auxiliary_client as ac, chat_completion_helpers as cch
+from agent import aux_accounting, auxiliary_client as ac
 from agent.fork_ext import relay_headers as rh, self_served
 from tests.run_agent import test_named_custom_billing as billing
-from tests.run_agent.test_named_custom_billing import MODEL, URL, _agent, _configure, _response
+from tests.run_agent.test_named_custom_billing import MODEL, URL, _configure
 
-OTHER_COPY = "http://10.0.0.8:8010/v1"
 home = billing.home   # the fixture: a temporary home with the real Blackbox hooks
+SPARK = "spark-ds41f"
 
 
-def _entry(url=URL, **extra):
+def _entry(url, **extra):
     return {"base_url": url, "api_key": "k-spark-1234", **extra}
 
 
@@ -32,63 +30,6 @@ def _calls(home):
     with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
         return conn.execute("SELECT provider, sub_key, attribution, route_id, route_id_origin, http_status"
                             " FROM turn_api_calls ORDER BY turn_id, seq").fetchall()
-
-
-def _sent_ids(agent):
-    return [(c.kwargs.get("extra_headers") or {}).get(rh.ROUTE_ID_HEADER)
-            for c in agent.client.chat.completions.create.call_args_list]
-
-
-@pytest.mark.parametrize("requested,entry,url", [
-    ("spark-ds41f", {}, URL),
-    ("custom:spark-ds41f", {}, OTHER_COPY),   # the same lane on another host: the address decides, not the name
-    ("Spark DS", {"name": "Spark DS"}, URL),
-])
-def test_each_call_records_the_dialled_host_and_its_own_attempt_id(home, requested, entry, url):
-    _configure(home, {"spark-ds41f": _entry(url, **entry)})
-    agent = _agent(requested)
-    replies = iter([True, False])
-    agent.client.chat.completions.create.side_effect = lambda *_a, **_k: _response(tool=next(replies))
-    agent.run_conversation("hello")
-    rows, seat = _calls(home), f"local:{httpx.URL(url).host}"
-    assert [(r[0], r[1], r[2], r[4]) for r in rows] == [("spark-ds41f", seat, "wire", "harness")] * 2
-    ids = [r[3] for r in rows]
-    assert len(set(ids)) == 2 and all(rh.ROUTE_ID_RE.fullmatch(i) for i in ids)
-    assert ids == _sent_ids(agent)
-
-
-@pytest.mark.parametrize("name,url", [
-    ("my-box", URL),                              # a private address alone does not say we serve it
-    ("spark-ds41f", "https://api.example.com/v1"),   # nor does the name on somebody else's host
-    ("sparkling", URL),
-])
-def test_any_other_named_endpoint_gets_neither(home, name, url):
-    _configure(home, {name: _entry(url)})
-    agent = _agent(name)
-    agent.run_conversation("hello")
-    assert [(r[0], r[1], r[3]) for r in _calls(home)] == [(name, None, None)]
-    assert _sent_ids(agent) == [None]
-
-
-def test_an_entry_dialled_at_an_address_it_does_not_name_gets_neither(home):
-    _configure(home, {"spark-ds41f": _entry()})
-    agent = _agent("spark-ds41f", explicit_base_url=OTHER_COPY)
-    agent.run_conversation("hello")
-    assert [(r[0], r[1], r[3]) for r in _calls(home)] == [("custom", None, None)]
-    assert _sent_ids(agent) == [None]
-
-
-def test_a_switch_away_mid_call_keeps_the_host_that_was_dialled(home):
-    _configure(home, {"spark-ds41f": _entry()})
-    agent = _agent("spark-ds41f")
-
-    def _create(*_a, **_k):
-        agent.base_url = OTHER_COPY
-        return _response()
-
-    agent.client.chat.completions.create.side_effect = _create
-    agent.run_conversation("hello")
-    assert _calls(home)[0][:2] == ("spark-ds41f", "local:10.0.0.7")
 
 
 class _Gate(BaseHTTPRequestHandler):
@@ -123,7 +64,7 @@ class _Gate(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _gate(refusals):
+def _gate(refusals=0):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Gate)
     server.seen, server.refusals = [], refusals
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -134,63 +75,134 @@ def _gate(refusals):
         server.server_close()
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_the_gate_receives_the_id_each_attempt_is_recorded_under(home, monkeypatch, streaming):
-    """Over a real socket with the real SDK client: the refused attempt has its own row, id and host."""
+def _turn(runtime, streaming=False, before=None):
+    """One main-lane turn on a resolved ``runtime``."""
     from run_agent import AIAgent
 
+    with patch("tools.schemas.get_tool_definitions", return_value=[]):
+        agent = AIAgent(model=MODEL, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
+                        **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode")})
+    agent._disable_streaming = not streaming
+    if before:
+        before(agent)
+    assert agent.run_conversation("hello")["final_response"] == "done"
+
+
+def _resolved(requested, **kwargs):
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    return resolve_runtime_provider(requested=requested, target_model=MODEL, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
     monkeypatch.setattr("agent.turn_api_error.jittered_backoff", lambda *_a, **_k: 0.0, raising=False)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("requested", [SPARK, "custom:spark-ds41f", "Spark DS"])
+def test_each_attempt_is_recorded_under_the_id_the_gate_received(home, requested, streaming):
+    """The refused attempt has its own row, id and host."""
     with _gate(refusals=1) as (url, seen):
-        _configure(home, {"spark-ds41f": _entry(url)})
-        with patch("tools.schemas.get_tool_definitions", return_value=[]):
-            agent = AIAgent(model=MODEL, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s",
-                            platform="cli", api_key="k-spark-1234", base_url=url, provider="custom",
-                            requested_provider="spark-ds41f", api_mode="chat_completions")
-        agent._disable_streaming = not streaming
-        assert agent.run_conversation("hello")["final_response"] == "done"
+        _configure(home, {SPARK: _entry(url, name="Spark DS")})
+        _turn(_resolved(requested), streaming)
     rows = _calls(home)
-    assert [(r[1], r[5]) for r in rows] == [("local:127.0.0.1", 503), ("local:127.0.0.1", 200)]
-    assert [r[3] for r in rows] == seen and len(set(seen)) == 2
+    assert [(r[0], r[1], r[2], r[4], r[5]) for r in rows] == [
+        (SPARK, "local:127.0.0.1", "wire", "harness", status) for status in (503, 200)]
+    assert [r[3] for r in rows] == seen and len(set(seen)) == 2 and all(rh.ROUTE_ID_RE.fullmatch(i) for i in seen)
 
 
-def _aux_call(use_async=False, **route):
-    """One auxiliary call inside a turn, from the public entry point to the Blackbox row."""
-    ask = {"task": "title_generation", "provider": "spark-ds41f", "model": MODEL,
-           "messages": [{"role": "user", "content": "hello"}], **route}
-    token = aux_accounting.set_blackbox_turn(SimpleNamespace(session_id="s"), "t1")
-    try:
-        return asyncio.run(ac.async_call_llm(**ask)) if use_async else ac.call_llm(**ask)
-    finally:
-        aux_accounting.reset_blackbox_turn(token)
+def _assert_nothing_recorded(home):
+    rows = _calls(home)
+    assert rows and [(r[1], r[3]) for r in rows] == [(None, None)] * len(rows)
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_an_auxiliary_retry_sends_a_new_id_and_records_the_one_that_was_served(home, monkeypatch, use_async):
-    monkeypatch.setattr(ac, "_TRANSIENT_RETRY_BACKOFF_BASE", 0.0)
-    with _gate(refusals=1) as (url, seen):
-        _configure(home, {"spark-ds41f": _entry(url)})
-        _aux_call(use_async)
-    assert len(set(seen)) == 2 and all(rh.ROUTE_ID_RE.fullmatch(i or "") for i in seen)
-    (row,) = _calls(home)
-    assert (row[0], row[1], row[3], row[4]) == ("spark-ds41f", "local:127.0.0.1", seen[1], "harness")
-
-
-def test_an_auxiliary_call_at_an_address_the_entry_does_not_name_gets_neither(home):
-    with _gate(refusals=0) as (url, seen):
-        _configure(home, {"spark-ds41f": _entry()})
-        _aux_call(base_url=url)
+@pytest.mark.parametrize("key,display", [("my-box", "my-box"), ("my-box", SPARK), ("sparkling", "sparkling")])
+def test_an_entry_whose_key_is_not_a_spark_lane_gets_neither(home, key, display):
+    with _gate() as (url, seen):
+        _configure(home, {key: _entry(url, name=display)})
+        _turn(_resolved(display))
+    _assert_nothing_recorded(home)
     assert seen == [None]
-    (row,) = _calls(home)
-    assert (row[0], row[1], row[3]) == ("spark-ds41f", None, None)
 
 
-def test_an_ipv6_host_is_named_whole():
-    assert self_served.self_served_seat("spark-ds41f", "http://[fd00::7]:8010/v1") == "local:fd00::7"
+def test_an_entry_dialled_at_an_address_it_does_not_name_gets_neither(home):
+    with _gate() as (url, seen):
+        _configure(home, {SPARK: _entry(URL)})
+        _turn(_resolved(SPARK, explicit_base_url=url))
+    _assert_nothing_recorded(home)
+    assert seen == [None]
+
+
+@pytest.mark.parametrize("own_address", [True, False])
+def test_a_delegated_child_gets_neither(home, own_address):
+    from agent.subagents.config import _resolve_delegation_credentials
+
+    with _gate() as (url, seen):
+        _configure(home, {SPARK: _entry(url if own_address else URL)})
+        creds = _resolve_delegation_credentials({"provider": SPARK, "base_url": url, "model": MODEL}, None)
+        _turn(creds, before=lambda agent: setattr(agent, "_delegate_depth", 1))
+    _assert_nothing_recorded(home)
+    assert seen == [None]
+
+
+def test_a_child_that_inherits_the_route_gets_neither(home):
+    with _gate() as (url, seen):
+        _configure(home, {SPARK: _entry(url)})
+        _turn(_resolved(SPARK), before=lambda agent: setattr(agent, "_delegate_depth", 1))
+    _assert_nothing_recorded(home)
+    assert seen == [None]
+
+
+@pytest.mark.parametrize("own_address", [True, False])
+def test_an_auxiliary_call_gets_neither(home, own_address):
+    with _gate() as (url, seen):
+        _configure(home, {SPARK: _entry(url if own_address else URL)})
+        token = aux_accounting.set_blackbox_turn(SimpleNamespace(session_id="s"), "t1")
+        try:
+            ac.call_llm(task="title_generation", provider=SPARK, model=MODEL, base_url=url,
+                        messages=[{"role": "user", "content": "hello"}])
+        finally:
+            aux_accounting.reset_blackbox_turn(token)
+    _assert_nothing_recorded(home)
+    assert seen == [None]
+
+
+def test_a_request_that_went_elsewhere_records_neither(home):
+    """The agent's own base_url still names the entry: only the request shows where the call went."""
+    def _dial_elsewhere(agent):
+        agent._client_kwargs = {**agent._client_kwargs, "base_url": other}
+
+    with _gate() as (other, seen), _gate() as (url, unused):
+        _configure(home, {SPARK: _entry(url)})
+        _turn(_resolved(SPARK), before=_dial_elsewhere)
+    assert rh.ROUTE_ID_RE.fullmatch(seen[0]) and not unused
+    _assert_nothing_recorded(home)
+
+
+@pytest.mark.parametrize("sent,seat", [
+    ([], None),                                                           # it never left
+    (["http://10.0.0.7:8010/v1/chat/completions"], "local:10.0.0.7"),
+    (["http://10.0.0.7:8010/v1/chat/completions"] * 2, None),             # resent under the same id
+    (["http://10.0.0.8:8010/v1/chat/completions"], None),
+    (["http://10.0.0.7:8011/v1/chat/completions"], None),
+    (["http://10.0.0.7:8010/v2/chat/completions"], None),
+])
+def test_only_one_request_to_the_entrys_own_address_is_a_receipt(sent, seat):
+    assert self_served._Attempt(URL, sent).seat() == seat
+
+
+@pytest.mark.parametrize("base,seat", [
+    ("http://[fd00::7]:8010/v1", "local:fd00::7"),
+    ("https://api.example.com/v1", None),   # the name on somebody else's host proves nothing
+])
+def test_the_host_is_named_whole_and_only_on_our_own_network(base, seat):
+    assert self_served._Attempt(base, [f"{base}/chat/completions"]).seat() == seat
 
 
 def test_the_glm_gate_keeps_the_call_id_as_its_one_attempt_id():
     """The usage ledger joins that gate's rows by the call id, and only while the row has no route id."""
-    agent, kwargs = SimpleNamespace(provider="spark-glm53", base_url=URL, model="glm", api_mode="chat_completions"), {}
-    assert cch.stamp_call_id(agent, kwargs)
-    assert cch.stamp_correlation_headers(agent, kwargs) is None
+    agent, kwargs = SimpleNamespace(provider="custom", requested_provider="spark-glm53", base_url=URL, model="glm",
+                                    api_mode="chat_completions"), {}
+    assert rh.stamp_call_id(agent, kwargs)
+    assert rh.stamp_correlation_headers(agent, kwargs) is None
     assert rh.ROUTE_ID_HEADER not in kwargs["extra_headers"]
