@@ -91,3 +91,40 @@ def test_unreadable_is_not_absence_and_off_never_reads(home):
     rec.switch(home, conversation_address="off")
     assert record_switch.mode("conversation_address", fresh=True) == "off"
     assert build_session_key(room()) == "agent:main:matrix:dm:!room:example.org"
+
+@pytest.mark.parametrize("owner", [None, "work", "default"])
+def test_backfill_checks_both_stores_before_writing(home, monkeypatch, caplog, owner):
+    from gateway import status
+
+    peer = home / "profiles" / "work"
+    peer.mkdir(parents=True)
+    (peer / "config.yaml").write_text("{}")
+    rec.switch(home, conversations="off", conversation_address="off")
+    record_switch.mode("conversations", fresh=True)
+    root = SessionStore(home / "sessions", GatewayConfig(multiplex_profiles=True))
+    source = SessionSource(Platform.TELEGRAM, "private-chat")
+    old = root.get_or_create_session(replace(source, profile="work"))
+    monkeypatch.setenv("HERMES_HOME", str(peer))
+    standalone = SessionStore(peer / "sessions", GatewayConfig(multiplex_profiles=False))
+    new = standalone.get_or_create_session(source)
+    assert old.session_key != new.session_key
+    for path in (home, peer):
+        rec.switch(path, conversations="on", conversation_address="on")
+    record_switch.mode("conversations", fresh=True)
+    serving = {"work": peer, "default": home}.get(owner)
+    monkeypatch.setattr(status, "live_gateway_pid_for_home", lambda path: 42 if path == serving else None)
+    monkeypatch.setattr(status, "read_runtime_status", lambda path: {"pid": 42, "served_profiles": ["work"]})
+    for store in (root, standalone, root):
+        store._conversations.kick()
+        assert store._conversations.drain()
+    row = db.by_address("work", db.address_of(source, shared=True))
+    if owner is None:
+        assert row is None and not db.live()
+    else:
+        winner = new if owner == "work" else old
+        assert (row.session_key, row.current_session_id) == (winner.session_key, winner.session_id)
+        assert len(db.live()) == 1
+    assert old.session_id in caplog.text and new.session_id in caplog.text
+    assert "private-chat" not in caplog.text
+    assert root.peek_session_id(old.session_key) == old.session_id
+    assert standalone.peek_session_id(new.session_key) == new.session_id

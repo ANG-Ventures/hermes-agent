@@ -156,7 +156,7 @@ def test_an_api_conversation_has_a_row(owner, monkeypatch):
     from gateway.session_api import bind_api_session
     from hermes_cli import record_switch
 
-    monkeypatch.setattr(record_switch, "mode", lambda name: "on")
+    monkeypatch.setattr(record_switch, "mode", lambda name: "on" if name == "conversations" else "off")
     bind_api_session(owner, "api-stable")
     store = _settled(owner.runner.session_store)
     route = owner.sessions["api-stable"].route

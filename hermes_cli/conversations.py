@@ -15,6 +15,7 @@ now, or that two profiles have the same chats, proves none.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,8 @@ from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
-from hermes_constants import fleet_home_for, get_process_hermes_home
+from hermes_constants import fleet_home_for, get_process_hermes_home, profile_name_for_home
+from hermes_cli import record_switch
 
 if TYPE_CHECKING:
     from gateway.session import SessionSource
@@ -259,6 +261,30 @@ def by_address(profile: str, address: Address) -> Optional[Conversation]:
     return Conversation(**dict(row)) if row else None
 
 
+def conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
+    """Resolve before admission, so the adapter, single-flight and route writer use the same key."""
+    mode = record_switch.mode("conversation_address")
+    if mode == "off" or not source.chat_id or source.platform.value == "local":
+        return legacy
+    owner = profile or profile_name_for_home(get_process_hermes_home()) or "default"
+    address = address_of(source, shared=shared)
+    try:
+        row = by_address(owner, address)
+    except ConversationStoreUnavailable:
+        if mode == "on":
+            raise
+        _log.warning("conversation_address shadow: store unavailable", exc_info=True)
+        return legacy
+    if row is None:
+        return legacy  # D3-08 records the new route once its save succeeds.
+    key = row.session_key
+    if mode == "on" and (not key or key.split(":", 3)[:3] != legacy.split(":", 3)[:3]):
+        raise ConversationStoreUnavailable("conversation_address: wrong route namespace or platform")
+    if key != legacy:
+        _log.warning("conversation_address %s: %s differs for %s", mode, address.platform, row.conversation_id)
+    return key if mode == "on" else legacy
+
+
 def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Optional[str]]:
     """The row's columns that come from *source*. Local and keyless conversations have no address."""
     from gateway.session_identity import transport_profile_of  # here: `kanban show` reads this store and loads no gateway
@@ -276,7 +302,6 @@ def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Op
     participant = _key_participant(session_key, chat, thread)
     if source.platform.value == "discord" and thread:
         chat, thread = thread, ""  # a thread is a channel, named with or without its parent (routing_owner_identity)
-    from hermes_cli import record_switch
     if record_switch.mode("conversation_address") == "off":
         row.update(scope_id=str(source.scope_id or ""), chat_id=chat, thread_id=thread)
     else:
@@ -287,6 +312,73 @@ def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Op
         ids = (str(i) for i in (source.user_id_alt, source.user_id) if i)
         row["participant_alt_id"] = next((i for i in ids if i != participant), None)
     return row
+
+
+def _serves(home: Path, profile: str) -> bool:
+    from gateway.status import live_gateway_pid_for_home, read_runtime_status
+
+    pid = live_gateway_pid_for_home(home)
+    status = read_runtime_status(home / "gateway_state.json") or {}
+    if not pid or status.get("pid") != pid:
+        return False
+    return profile in (status.get("served_profiles") or [profile_name_for_home(home) or "default"])
+
+
+def _peer_claims(home: Path, profiles: set[str]):
+    from gateway.session import SessionSource
+    from persistence_assembly import open_persistence_reader
+    from session_keys import profile_from_session_key
+
+    root = fleet_home_for(home)
+    for peer in (root, *(root / "profiles").glob("*")):
+        if peer.resolve() == home.resolve() or not (peer / "state.db").is_file():
+            continue
+        with open_persistence_reader(peer) as reader:
+            rows = reader.routing.load_routing_entries(routing_scope=str((peer / "sessions").resolve()))
+        for key, raw in rows.items():
+            profile = profile_from_session_key(key)
+            if not profile or profile == "default":
+                profile = profile_name_for_home(peer) or "default"
+            if profile not in profiles:
+                continue
+            entry = json.loads(raw)
+            origin = entry.get("origin")
+            if origin and origin["platform"] != "local":
+                yield peer, profile, key, SessionSource.from_dict(origin), entry["session_id"]
+
+
+def _claim(profile, key, origin):
+    row = _describe(origin, key)
+    return profile, Address(**{f.name: row[f.name] for f in fields(Address)})
+
+
+def backfill_skips(home: Path, candidates) -> set[str]:
+    """Preflight both writers before the first upsert; a missing holder in this process proves nothing."""
+    if not home or record_switch.mode("conversation_address") == "off":
+        return set()
+    local = {}
+    for profile, key, route in candidates:
+        if route and route.origin.chat_id and route.origin.platform.value != "local":
+            local.setdefault(_claim(profile, key, route.origin), {})[key] = route.session_id
+    if not local:
+        return set()
+    peers = {}
+    for peer, profile, key, origin, sid in _peer_claims(home, {profile for profile, _ in local}):
+        claim = _claim(profile, key, origin)
+        if claim in local:
+            peers.setdefault(claim, {})[peer] = sid
+    skip = set()
+    for (profile, address), others in peers.items():
+        owners = [path for path in (home, *others) if _serves(path, profile)]
+        if owners == [home]:
+            continue
+        sessions = local[profile, address]
+        digest = hashlib.sha256(repr(address).encode()).hexdigest()[:12]
+        _log.warning("conversation_address: skipping profile=%s platform=%s address=%s sessions=%s peers=%s owner=%s",
+                     profile, address.platform, digest, list(sessions.values()), list(others.values()),
+                     owners[0].name if len(owners) == 1 else "unresolved")
+        skip.update(sessions)
+    return skip
 
 
 def _update(conn: sqlite3.Connection, conversation_id: str, **columns: object) -> None:
