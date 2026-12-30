@@ -27,6 +27,7 @@ from agent.message_metadata import (
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
 from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
+from session_rules.shared_turns import SHARED_TURN
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
@@ -335,15 +336,31 @@ def _origin_spans_apart(agent, batch_rows: list[dict], batch_msgs: list[dict]) -
             _set_origin_spans(msg, spans)
 
 
+def _db_flush_shared_mark(agent, flushed_row_ids: dict[int, int]) -> None:
+    """Store the mark a stored row got when words of a shared chat joined its turn (``_join_shared_words``). A row not
+    stored yet is written with it."""
+    row = vars(agent).get("_shared_mark_unsaved")
+    if row is None:
+        return
+    row_id = row.get("_row_id") or row.get("_db_persisted_row_id") or flushed_row_ids.get(id(row))
+    if not row.get(_DB_PERSISTED_MARKER) or _merge_row_metadata(agent, row_id, {SHARED_TURN: True}):
+        agent._shared_mark_unsaved = None
+
+
 def _merge_origin_spans(agent, row_id: Any, spans: Optional[list]) -> bool:
     """Merge a layout into its stored row (``None`` removes the stored one); whether it landed."""
+    return _merge_row_metadata(agent, row_id, {ORIGIN_SPANS: spans})
+
+
+def _merge_row_metadata(agent, row_id: Any, patch: dict[str, Any]) -> bool:
+    """Merge *patch* into a stored row's ``display_metadata``; whether it landed."""
     merge = getattr(_user_row_verbs(agent), "merge_message_display_metadata", None)
     if not isinstance(row_id, int) or not callable(merge):
         return False
     try:
-        return bool(merge(agent.session_id, row_id, display_kind=None, display_metadata={ORIGIN_SPANS: spans}))
+        return bool(merge(agent.session_id, row_id, display_kind=None, display_metadata=patch))
     except Exception:
-        logger.warning("origin spans of row %s were not stored", row_id, exc_info=True)
+        logger.warning("%s of row %s was not stored", "/".join(patch), row_id, exc_info=True)
         return False
 
 
@@ -853,6 +870,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
     batch_msgs: list[dict] = []
     tool_uid_owners: dict = {}  # tool_call_uid_from_history memo; the scanned dicts outlive this loop
     flushed_row_ids, content_refs, repersisted_ids = _db_flush_fork_state(agent)
+    _db_flush_shared_mark(agent, flushed_row_ids)
     # Superseded-turn write gate (/stop, /new, stale-agent eviction — see ``_persist_superseded``): resolved
     # ONCE, fail-open (any error reading it leaves suppression OFF — a dropped real row is data loss, I5).
     try:

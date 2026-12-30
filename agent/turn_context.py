@@ -1882,6 +1882,7 @@ def build_turn_context(
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
     open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
+    agent._shared_mark_unsaved = None
     # Append the user message now that close persistence is safe.
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1

@@ -204,7 +204,8 @@ async def test_a_turn_an_uncounted_message_corrects_is_left_out(chat, source, tu
     assert len(provider.turns) == turns and provider.turns[-1] == "CHARLIE"
     manager.on_session_end(history)
     for text in (provider.transcripts[-1], provider.ends[0]):
-        assert ("BRAVO" in text, "REPLY1" in text, "CHARLIE" in text) == (turns == 2, turns == 2, True)
+        assert _found(text, "ALPHA", "BRAVO", "REPLY1", "CHARLIE") == (
+            ["ALPHA", "BRAVO", "REPLY1", "CHARLIE"] if turns == 2 else ["CHARLIE"])
 
 
 @pytest.mark.parametrize("source, uncounted", [(COUNTED, None), (UNCOUNTED, True)])

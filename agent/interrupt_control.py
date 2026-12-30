@@ -430,15 +430,20 @@ def reconcile_steer_tickets(agent) -> dict:
     return states
 
 
-def _join_shared_words(agent, row: Optional[dict]) -> None:
-    """*row* brings words from a shared chat into the running turn. In a turn of a private one, memory then leaves out
-    the turn, and the transcript from *row* to the turn's end."""
-    if not turn_is_shared(agent):
-        agent._turn_uncounted = True
-        if manager := vars(agent).get("_memory_manager"):
-            manager.note_turn(shared=False, uncounted=True)
-        if row is not None:
-            mark_shared(row)
+def _join_shared_words(agent, row: Optional[dict] = None) -> None:
+    """Words from a shared chat reached the running turn (*row*, None when no row holds them: Codex). In a turn of a
+    private one, memory then leaves out the whole turn: the reply answers both. So the row that opened it is marked; it
+    is stored already, and the next flush, on the turn's own thread, stores the mark (``_db_flush_shared_mark``)."""
+    if turn_is_shared(agent):
+        return
+    agent._turn_uncounted = True
+    if manager := vars(agent).get("_memory_manager"):
+        manager.note_turn(shared=False, uncounted=True)
+    opener = vars(agent).get("_turn_user_row")
+    for marked in (opener, row):
+        if marked is not None:
+            mark_shared(marked)
+    agent._shared_mark_unsaved = opener
 
 
 def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:
@@ -908,8 +913,8 @@ class InterruptControlMixin:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     _note_input_joined(self)
-                    if current_steer_senders()[2]:   # Codex writes no row for it: the whole turn is left out
-                        _join_shared_words(self, vars(self).get("_turn_user_row"))
+                    if current_steer_senders()[2]:
+                        _join_shared_words(self)
                     return True
             except Exception as exc:
                 from agent.transports.codex_app_server import CodexAppServerTransportError
@@ -920,6 +925,8 @@ class InterruptControlMixin:
                     # transport closed after write: delivery is ambiguous, so keep conservative
                     # evidence and never fall back to replay.
                     _note_input_joined(self)
+                    if current_steer_senders()[2]:
+                        _join_shared_words(self)
                     logger.debug("Codex app-server turn/steer outcome ambiguous; keeping ticket unconfirmed", exc_info=True)
                     return True
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
