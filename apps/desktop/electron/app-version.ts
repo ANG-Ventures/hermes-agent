@@ -1,3 +1,4 @@
+import { adminManagesUpdates, assertUpdatesAllowed } from './admin-managed-updates'
 import { isCanaryTag } from './feature-flags'
 import type { InstallStamp } from './install-stamp'
 import { COMMIT_BUILD_UPDATE_MESSAGE } from './updater/external'
@@ -92,7 +93,8 @@ export function appVersionInfo(
   return {
     appVersion: build
       ? `${build.sourceVersion} (${build.channel} #${build.sequence}, ${build.commit.slice(0, 8)})`
-      : stamp.payload === 'bootstrap'
+      : // `hermes update` moves the checkout but never a managed app, which stays the version it was built as.
+        stamp.payload === 'bootstrap' && !adminManagesUpdates(stamp)
         ? firstRealVersion([clientVersion, stamp.displayVersion, stamp.baseVersion, packageVersion])
         : firstRealVersion([stamp.displayVersion, stamp.baseVersion, packageVersion, clientVersion]),
     baseVersion: build?.sourceVersion ?? stamp.baseVersion ?? undefined,
@@ -125,6 +127,8 @@ export function desktopVersionInfo(
 }
 
 export function assertSourceUpdateChannel(stamp: Readonly<InstallStamp> | null): void {
+  assertUpdatesAllowed(stamp)
+
   if (stamp?.source === 'commit-build') {
     throw new Error(COMMIT_BUILD_UPDATE_MESSAGE)
   }

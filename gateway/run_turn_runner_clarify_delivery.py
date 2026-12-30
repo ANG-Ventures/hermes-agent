@@ -89,6 +89,18 @@ def text_fallback_coro(adapter, **send_kwargs):
     return BasePlatformAdapter.send_clarify(adapter, metadata=metadata, **send_kwargs)
 
 
+def retire_card(adapter, clarify_id: str, response: str, answered: bool):
+    """The coroutine that ends *adapter*'s native card once its wait is over, or None when it keeps no card. Also after an
+    answer: one given in another viewer reached no button here. The adapter ignores a card a tap already ended."""
+    from approval.clarify_gateway import SKIP_WORD, SKIPPED
+    retire = getattr(type(adapter), "retire_clarify_card", None)
+    if not callable(retire):
+        return None
+    notice = (t("gateway.clarify.answered", response=SKIP_WORD if response == SKIPPED else response) if answered
+              else t("gateway.clarify.expired"))
+    return retire(adapter, clarify_id, notice)
+
+
 def _abort_for_outcome(outcome: str, *, session_key: str, clarify_mod) -> Optional[str]:
     """Map a send outcome to the abort sentinel (registration torn down) or ``None`` (proceed to wait).
 

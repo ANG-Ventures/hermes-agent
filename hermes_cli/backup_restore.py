@@ -201,11 +201,8 @@ def before_store_publish(fn: Callable[[], None]):
         _before_store_publish.reset(token)
 
 
-_RESTORE_BUSY_SECONDS = 5.0  # sqlite3's own default: how long a restore waits for another connection's lock
-
-
-def held_db_message(db: Path, waited_seconds: float) -> str:
-    """Why *db* could not be written for *waited_seconds*, naming the processes that have it open and what to do."""
+def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore") -> str:
+    """Why *action* could not use *db* for *waited_seconds*, naming the processes that have it open and what to do."""
     from sqlite_support import describe_holder_pid
 
     try:
@@ -217,7 +214,7 @@ def held_db_message(db: Path, waited_seconds: float) -> str:
     named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
     who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
     return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
-            "and run the restore again")
+            f"and run the {action} again")
 
 
 def _safe_restore_db(src: Path, dst: Path) -> bool:
@@ -295,15 +292,16 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
     Callers go through ``_safe_restore_db``, which validates *src* and holds
     the maintenance reservation around this publication.
     """
-    from hermes_cli.backup_sqlite import _copy_progress_guard, _SQLiteBackupTimeout
+    from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _lock_wait_guard, _SQLiteBackupTimeout
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     dst_conn: Optional[sqlite3.Connection] = None
     try:
-        dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=_RESTORE_BUSY_SECONDS)
+        dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=LOCK_WAIT_SECONDS)
         # This connection checkpoints (TRUNCATE, then again at close) and rewrites every page of a possibly
         # live state.db: it needs the same macOS F_FULLFSYNC barrier as the owner's writer (t_e8c62e86).
-        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
+        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, zero_freed_pages
+        zero_freed_pages(dst_conn)  # as the stores' own connections: the pages it frees may hold a deleted chat's text
         _apply_macos_checkpoint_barrier(dst_conn)
         _enforce_macos_synchronous_full(dst_conn)
         try:
@@ -315,12 +313,11 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             logger.debug("Pre-restore WAL checkpoint of %s skipped: %s", dst, exc)
         src_conn = sqlite3.connect(read_only_db_uri(src), uri=True)  # health: allow HX015 -- the backup being restored, not a live store
         try:
-            # backup() alone retries a locked destination for ever.
             try:
-                src_conn.backup(dst_conn, progress=_copy_progress_guard(src, _RESTORE_BUSY_SECONDS))
-            except (_SQLiteBackupTimeout, TimeoutError):  # no fallback: it would replace a file that is in use
+                src_conn.backup(dst_conn, progress=_lock_wait_guard())
+            except _SQLiteBackupTimeout:  # no fallback: it would replace a file that is in use
                 dst_conn.close()
-                logger.error("Restore refused: %s", held_db_message(dst, _RESTORE_BUSY_SECONDS))
+                logger.error("Restore refused: %s", held_db_message(dst, LOCK_WAIT_SECONDS))
                 return False
         finally:
             src_conn.close()
@@ -720,7 +717,7 @@ def restore_session_files(meta: dict, entry_paths, home: Path, *, state_restored
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
-    """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
+    """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
     try:
         if dst.suffix == ".db":
             # Restore through SQLite backup API so live connections
@@ -731,6 +728,7 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
+                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
                 return False
         elif rel == "auth.json":
             # Refresh tokens for these OAuth providers rotate on use. A historical

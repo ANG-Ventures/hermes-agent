@@ -16,6 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import {
+  adminManagedBuild,
   appIdentity,
   channelBuildRequest,
   embedAutoUpdateManifest,
@@ -97,7 +98,8 @@ export function stageReleaseManifest(desktop, tag, env = process.env) {
     light: identity.light,
     channelRequest: env._HERMES_CHANNEL_REQUEST_JSON ? channelBuildRequest(env) : null,
     publicUrl: env.CLOUDFLARE_R2_PUBLIC_URL,
-    variant: env.HERMES_DESKTOP_VARIANT || ''
+    variant: env.HERMES_DESKTOP_VARIANT || '',
+    adminManaged: adminManagedBuild(env)
   })
   fs.mkdirSync(path.dirname(generated), { recursive: true })
   if (feed) {

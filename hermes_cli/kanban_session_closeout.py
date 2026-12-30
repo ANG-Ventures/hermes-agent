@@ -37,6 +37,7 @@ from typing import Callable, Iterable, Optional
 from hermes_cli import kanban_db
 from hermes_cli import kanban_open_pr as _opr
 from hermes_cli import kanban_pr_gate as _prg
+from hermes_cli import kanban_records_prs as _prs
 
 TERMINAL = ("done", "archived", "cancelled")
 STATUS_ORDER = ("done", "archived", "cancelled", "review", "running", "blocked", "external",
@@ -157,7 +158,7 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
             from hermes_cli import kanban_db as kb
             parents = collections.defaultdict(list)
             for r in _chunked(conn, "SELECT l.child_id AS task_id, l.parent_id, p.status FROM task_links l "
-                                    f"LEFT JOIN tasks p ON p.id = l.parent_id WHERE l.kind IN ('blocks','after-merge'){kb.unreleased_sql(conn)} "
+                                    f"LEFT JOIN tasks p ON p.id = l.parent_id WHERE l.kind IN ('blocks','after-merge'){kb.unreleased_sql(conn, home=root)} "
                                     "AND l.child_id IN ({}) ORDER BY l.parent_id", ids, order="parent_id"):
                 if (r["status"] or "") not in TERMINAL:
                     parents[r["task_id"]].append(r["parent_id"])
@@ -169,6 +170,8 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
                 d["block_reason"] = blocked.get(d["id"], "")
                 d["open_parents"] = parents.get(d["id"], [])
                 d["dependency_waits"] = sorted(waits.get(d["id"], ()))
+                d["_pr_refs"] = card_prs(d, home=root, read_rows=lambda task_id: _prs.prs_for_card(
+                    task_id, open_only=False, conn=conn))
                 cards.append(d)
             conn.close()
         except sqlite3.Error:
@@ -351,7 +354,16 @@ def resolve_pr_states(refs: Iterable[tuple[str, int]], query: Optional[PrQuery] 
 
 # --------------------------------------------------------------------------- per-card facts
 
-def card_prs(card: dict) -> list[tuple[str, int]]:
+def card_prs(card: dict, *, home=None, read_rows=None) -> list[tuple[str, int]]:
+    def refs():
+        task_id = card["id"]
+        rows = read_rows(task_id) if read_rows else _prs.prs_for_card(task_id, open_only=False)
+        return [(r.repo, r.number) for r in _opr.implementation_refs_from(rows)]
+
+    return _opr.read_prs(card.get("id"), "closeout", lambda: _legacy_prs(card), refs, home=home)
+
+
+def _legacy_prs(card: dict) -> list[tuple[str, int]]:
     """The card's own PRs: every key kanban_open_pr.recorded_pr_refs reads from run metadata, else
     qualified refs in the result."""
     found = []
@@ -498,8 +510,7 @@ def build(root: Path, sids: list[str], *, pr_query: Optional[PrQuery] = None, ne
     open_ids = {c["id"] for c in cards if c["status"] not in TERMINAL}
 
     # PRs
-    pr_map = {c["id"]: card_prs(c) for c in cards}
-    all_refs = {r for refs in pr_map.values() for r in refs}
+    all_refs = {r for c in cards for r in c["_pr_refs"]}
     states = resolve_pr_states(all_refs, pr_query) if (network and all_refs) else {r: None for r in all_refs}
 
     # per-card outcome flags
@@ -510,7 +521,7 @@ def build(root: Path, sids: list[str], *, pr_query: Optional[PrQuery] = None, ne
             _PROOF.search(_FILE_TOKEN.sub("<file>", ln)) and not _NEGATED.search(ln) and not _ABSENT_VALUE.search(ln)
             for t in texts for ln in t.splitlines())
         c["retracted"] = any(_RETRACT.search(x.get("body") or "") for x in c["comments"])
-        c["prs"] = [(r, states.get(r)) for r in pr_map[c["id"]]]
+        c["prs"] = [(r, states.get(r)) for r in c.pop("_pr_refs")]
 
     # waves
     groups = collections.defaultdict(list)

@@ -243,6 +243,8 @@ records:
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
+To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
+
 `records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
 
 For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.

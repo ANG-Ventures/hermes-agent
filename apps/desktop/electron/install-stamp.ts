@@ -83,6 +83,8 @@ export interface InstallStamp {
   distribution: string | null
   /** Who applies the next update. Required in every stamp. */
   updateMechanism: 'self' | 'app-installer' | 'electron-updater' | 'external' | 'microsoft-store'
+  /** Built with HERMES_DESKTOP_MANAGED=1: no update check, notice or control anywhere in the app. */
+  adminManagedUpdates?: true
   baseVersion: string | null
   displayVersion: string | null
   distance: number | null

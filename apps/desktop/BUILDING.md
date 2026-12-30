@@ -36,6 +36,25 @@ Windows desktop packaging uses MSIX, not NSIS or MSI.
 Partner Center's package identity. `light` is a remote-only client without
 Python or a local agent. Light has build/feed support but no release matrix leg.
 
+### Administrator-managed builds
+
+Set `HERMES_DESKTOP_MANAGED=1` for the build when an administrator, not the user,
+installs updates on the target machines. It works with every variant except
+`store` and channel builds, which own their update path:
+
+```sh
+HERMES_DESKTOP_MANAGED=1 pnpm run dist:mac
+```
+
+The stamp then records `adminManagedUpdates: true` and `updateMechanism: external`,
+and both are baked into the app. The app never checks for an update (its own or a
+connected machine's), shows no update notice, button or menu entry, and refuses
+an update request in Electron. Settings ▸ About says who installs updates. Because
+the mechanism is `external`, `hermes update` does not replace the app and the app
+does not uninstall itself. A Windows release package carries no App Installer
+auto-update registration. No setting, runtime variable or file turns updates back
+on; build again without the variable. Plugin and skill updates are not affected.
+
 ## Payload contents
 
 The bundled payload contains:

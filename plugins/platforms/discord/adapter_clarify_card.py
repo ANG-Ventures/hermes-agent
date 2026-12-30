@@ -10,8 +10,10 @@ reads this card back from Discord, matches the text of an open question and its 
 that was edited. A change to ``card_body``, ``small`` or the open card's button needs a change there first, and an open
 card is edited only by a tap on Skip.
 
-A card lives as long as the agent waits: the gateway ends it through ``DiscordAdapter.retire_clarify_card``.
+A card lives as long as the agent waits: a tap or ``DiscordAdapter.retire_clarify_card`` ends it, never a timer of
+its own, because discord.py stops answering the buttons of a view whose timer fired.
 """
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -33,6 +35,7 @@ MAX_CHOICES = 23  # 5 rows of 5 buttons, less Other and Skip
 _FOOTER_ROOM = 200  # kept free under the body for the hint, or for how the question ended
 _BOLD_LIMIT = 200  # a whole paragraph in bold is harder to read, not easier
 _NOT_A_PLAIN_LINE = re.compile(r"\s*(?:[-+*>#|]|\d+[.)]\s)|\s{4}")
+_BLOCK_START = re.compile(r"```|(?:[-+*]|>(?:>>)?|#{1,3}|-#|\d+[.)])\s")  # Markdown only at the start of a line
 
 
 def choice_text(choice: Any) -> str:
@@ -80,8 +83,8 @@ def card_body(question: str, choices: list[str]) -> str:
     at = _question_line(lines)
     line = lines[at].strip()
     plain = line and "*" not in line and len(line) <= _BOLD_LIMIT and not _NOT_A_PLAIN_LINE.match(line)
-    if line.startswith("```"):
-        lines.insert(at, "\u2753")  # a fence opens only at the start of its line
+    if _BLOCK_START.match(line):
+        lines.insert(at, "\u2753")
     else:
         lines[at] = f"\u2753 **{line}**" if plain else f"\u2753 {line}"
     return "\n".join(lines) + tail
@@ -104,7 +107,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
         def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
                      asks_dir: Optional[Path] = None, body: str = ""):
             self.choices = list(choices)[:MAX_CHOICES]
-            super().__init__(allowed_user_ids, allowed_role_ids, timeout=_wait_timeout())
+            super().__init__(allowed_user_ids, allowed_role_ids, timeout=None)
             self.clarify_id = clarify_id
             self.asks_dir = asks_dir  # where the adapter keeps its questions; who tapped is saved beside them
             self.body = body  # the card's text without its last line, which every edit writes anew
@@ -169,7 +172,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                     logger.debug("Discord clarify defer failed for %s", self.clarify_id, exc_info=True)
 
         async def _finish(self, interaction: discord.Interaction, key: str, **said: str) -> None:
-            """Disable the buttons, say how it ended and release the view with its timeout."""
+            """Disable the buttons, say how it ended and release the view."""
             self.resolved = True
             self._disable_all()
             try:
@@ -186,8 +189,10 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 return
             self.resolved = True
             if not self.choices:  # an edited card would void the owner's reply to it
-                if self.timeout is None:
-                    self.stop()  # with a timeout it stays until then, to tell a late tap it was answered
+                if (linger := _wait_timeout()) is None:
+                    self.stop()
+                else:  # it stays a while, to tell a late tap it was answered
+                    asyncio.get_running_loop().call_later(linger, self.stop)
                 return
             self.stop()
             self._disable_all()
@@ -196,10 +201,10 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             except Exception:
                 logger.debug("[Discord] Could not stamp prompt card", exc_info=True)  # deleted / too old
 
-        async def on_timeout(self) -> None:
-            # This clock starts just before the agent's: while the question is still open, its end retires the card.
-            if clarify_gateway.get_pending(self.clarify_id) is None:
-                await self.retire(t("platform.discord.prompt.expired_footer"))
+        async def sent(self) -> None:
+            """The card is up; the question may have ended meanwhile, even before this view existed to be retired."""
+            if self.pending_retire or clarify_gateway.get_pending(self.clarify_id) is None:
+                await self.retire(self.pending_retire or t("platform.discord.prompt.expired_footer"))
 
         async def _resolve_choice(self, interaction: discord.Interaction, index: int, choice: str) -> None:
             """Resolve the clarify with a chosen option."""
@@ -259,6 +264,6 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
 
 
 def _wait_timeout() -> Optional[float]:
-    """The buttons work as long as the agent waits for the answer (None: no limit)."""
+    """How long the agent waits for an answer (None: no limit)."""
     seconds = clarify_gateway.get_clarify_timeout()
     return seconds if seconds > 0 else None

@@ -1293,6 +1293,7 @@ async def test_patch_session_still_rejects_unknown_fields(adapter, session_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("home_state_db")
 async def test_session_stream_records_reply_text_for_post_disconnect_recovery(
     adapter, session_db
 ):

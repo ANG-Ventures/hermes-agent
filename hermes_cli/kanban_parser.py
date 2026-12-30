@@ -608,7 +608,9 @@ _SPECS = [
              help="Home the card on the fleet operator pseudo-session (operator:apollo) that "
                   "any operator-profile session may act on. For cron/script minters with no "
                   "session of their own: create REFUSES a card that would be born unhomed. "
-                  "Accepts 'operator' or 'operator:<name>'; exclusive with --session."),
+                  "Accepts 'operator' or 'operator:<name>'; exclusive with --session. "
+                  "With --created-by <an operator agent on another host> it homes on the live "
+                  "operator session instead."),
         _arg("--home-with-parent", action="store_true", default=False, dest="home_with_parent",
              help="Home the child on its --parent's session even when that is ANOTHER session's "
                   "home. Without it a caller with a session keeps a child of a foreign parent in "

@@ -206,6 +206,10 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             return _runtime_retirement.expiring_retirements(self._store.holder(), session_ids)
 
+    def deleted_sessions(self, session_ids: Sequence[str]) -> set[str]:
+        with refused():
+            return _runtime_retirement.deleted_sessions(self._store.holder(), session_ids)
+
     def viewer_close(self, session_id: str) -> str | None:
         with refused():
             return _runtime_ends.stored_close(self._store.holder(), session_id)

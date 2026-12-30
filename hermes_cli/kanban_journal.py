@@ -205,6 +205,7 @@ def append(
     actor: Optional[str] = None,
     run_id: Optional[int] = None,
     ts: Optional[float] = None,
+    seq: Optional[int] = None,
     into: Optional[OpenJournal] = None,
 ) -> bool:
     """Append one mutation record. Returns True when it reached the disk (with ``into``: when ``into`` has the
@@ -217,12 +218,13 @@ def append(
 
     ``ts``: the clock reading the event row was stamped with. Replay matches rows by their second, so a
     second reading taken here could fall into the next one and restore the event twice.
+    ``seq``: its place in the commit order, for a caller that took it under the lock and writes the line later.
     """
     if disabled():
         return False
     record = {
         "ts": time.time() if ts is None else ts,
-        "seq": time.time_ns(),
+        "seq": time.time_ns() if seq is None else seq,
         "board": (board or "default"),
         "kind": kind,
         "task_id": task_id,

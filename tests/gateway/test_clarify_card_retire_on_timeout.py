@@ -1,4 +1,4 @@
-"""A clarify that ends without a click retires the adapter's native card (#110821, #111019).
+"""Every end of a clarify retires the adapter's native card (#110821, #111019).
 
 Drives the real ``TurnRunner._clarify_callback_sync`` against a duck-typed adapter with a
 persistent card: on timeout the gateway schedules ``retire_clarify_card`` with the expired
@@ -107,12 +107,12 @@ def test_timeout_schedules_nothing_for_adapters_without_a_card():
 
 
 def test_real_answer_starting_with_a_bracket_is_not_mistaken_for_a_sentinel():
-    """'[A] staging' is a user answer, not a timeout: no card retirement, typing re-armed."""
+    """'[A] staging' is a user answer, not a timeout: the card says so, typing re-armed."""
     adapter = _CardAdapter()
     reply, labels = _run_clarify(adapter, answers=("[A] staging",))
     assert reply == {"answers": {"q0": "[A] staging"}, "outcome": "submitted"}
-    assert adapter.retired == []
-    assert labels == ["Clarify send failed to schedule"]
+    assert [notice for _id, notice in adapter.retired] == ["✅ answered: [A] staging"]
+    assert labels == ["Clarify send failed to schedule", "Clarify card retire failed to schedule"]
     assert adapter.resumed == 1  # a lone card re-arms typing the moment it is answered
 
 
@@ -141,8 +141,8 @@ def test_batch_routing(answers, asked, payload, resumed):
     assert _asked(adapter) == asked
     assert reply == payload
     assert adapter.resumed == resumed
-    if payload["outcome"] == "timed_out":
-        assert len(adapter.retired) == 1  # the card that expired is retired
+    ends = ["expired" if "expired" in notice else "answered" for _id, notice in adapter.retired]
+    assert ends == ["answered"] * len(answers) + ["expired"] * (payload["outcome"] == "timed_out")
 
 
 class _UndeliverableAdapter(_CardAdapter):
