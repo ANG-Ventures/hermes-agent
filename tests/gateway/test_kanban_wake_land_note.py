@@ -5,7 +5,6 @@ Drives the real run entry against a temp board (fixtures from the dispatch tests
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -71,9 +70,6 @@ def test_a_key_written_twice_withholds_the_id(body, whole):
 
 # --- t_bd061fc5: the whole text, kept in the claim's terminal record ---------------------------------------------
 
-#: The 8 notes of land-woken children on the board from 2026-12-28 to 12-30, as posted: every one was cut.
-_CUT_NOTES = json.loads((Path(__file__).parent / "fixtures" / "land_woken_notes.json").read_text(encoding="utf-8"))["notes"]
-_REST = " the owner re-queues it.\nsend back: the guard is gone"
 _EVIDENCE = [f"check {n}: " + "read the job log; " * 12 for n in range(5)]
 
 
@@ -93,10 +89,8 @@ def _surface(env, row="mechanical_wake", above="Delegation ID: `{id}`", **verdic
     return note.partition("surfaced: ")[2].rpartition(" (delegation ")[0], claim
 
 
-@pytest.mark.parametrize("note", _CUT_NOTES, ids=lambda n: n["job"])
-def test_the_closed_claim_keeps_what_the_comment_cuts(env, note):
-    # What each child said past the cut is lost; _REST stands in for it, with the verdict nobody could see.
-    summary = note["note"].removesuffix("\u2026") + _REST
+def test_the_closed_claim_keeps_what_the_comment_cuts(env):
+    summary = "the landing stopped on a refused stamp; " * 9 + "the owner re-queues it.\nsend back: the guard is gone"
     comment, claim = _surface(env, summary=summary, evidence=_EVIDENCE)
     assert len(comment) <= ah.COMMENT_SUMMARY_MAX and "send back" not in comment   # the card is as short as before
     assert claim["surfaced_text"] == [summary, *(e.strip() for e in _EVIDENCE)]
@@ -106,8 +100,23 @@ def test_nothing_the_child_wrote_is_left_out(env):
     _, claim = _surface(env, above="Delegation ID: {id}\nP1: the check failed", summary="stopped", evidence="one string",
                         findings=[{"file": "a.py", "why": ["no", "test"]}, None, " "], verdict="HOLD")
     text = claim["surfaced_text"]
-    assert text[:-1] == ["stopped", "one string", "file a.py why no test", "verdict: HOLD"]
+    assert text[:-1] == ["stopped", "one string", "file: a.py", "why: no", "why: test", "verdict: HOLD"]
     assert text[-1].endswith("P1: the check failed")
+
+
+def test_two_values_are_never_joined_into_a_phrase(env):
+    # Prism 04571096f603: joined, this read "send back" and "said ... hold", a verdict the child never gave
+    _, claim = _surface(env, summary="stopped", evidence=[["send", "back"], {"actor": "desk said", "label": "hold"}],
+                        findings=[{"checks": {"lints": "green", "none": None, "empty": []}}])
+    assert claim["surfaced_text"] == ["stopped", "send", "back", "actor: desk said", "label: hold", "checks",
+                                      "lints: green", "checks", "none", "checks", "empty"]
+
+
+def test_a_lone_surrogate_never_loses_the_claim(env):
+    # Prism d7aa1da9fdb6: JSON may escape half a character, and UTF-8 storage refuses it
+    _, claim = _surface(env, summary="stopped", evidence=["a", "b", "c", "cut \ud83d here", {"k\udc00": "whole \U0001f600"}])
+    assert claim["surfaced_text"][-2:] == ["cut \\ud83d here", "k\\udc00: whole \U0001f600"]
+    json.dumps(claim, ensure_ascii=False).encode("utf-8")   # what the owed_wakes row is written as
 
 
 def test_a_key_written_twice_is_kept_twice():

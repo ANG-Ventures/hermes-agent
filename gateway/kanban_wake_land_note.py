@@ -63,28 +63,31 @@ def is_whole(verdict: dict, comment: str, message: str, delegation_id: str) -> b
             and not verdict.get("evidence") and not verdict.get("findings"))
 
 
-def _words(value: Any) -> str:
-    """Every string in a verdict value, nested ones and their keys included."""
-    if isinstance(value, (list, tuple)):
-        return " ".join(filter(None, map(_words, value)))
-    return "" if value is None else str(value).strip()
+def _said(value: Any, name: str = "") -> list[str]:
+    """Every value in a verdict value, one string each, under its own key (``name: value``). Two values are never joined:
+    ``["send", "back"]`` is no send-back (Prism 04571096f603). A pair of the block is a tuple (``_split``)."""
+    if isinstance(value, tuple):
+        return ([name] if name else []) + _said(value[1], value[0])
+    if isinstance(value, list) and value:
+        return [text for item in value for text in _said(item, name)]
+    text = "" if value is None or value == [] else str(value).strip()
+    # A lone surrogate stays escaped: stored as is, the claim and its handback would be lost (Prism d7aa1da9fdb6).
+    text = (f"{name}: {text}" if name and text else name or text).encode("utf-8", "backslashreplace").decode("utf-8")
+    return [text] if text.strip() else []
 
 
 def surfaced_text(action: str, message: str, delegation_id: str) -> Optional[list[str]]:
-    """Everything the child said, for the claim's terminal record: the summary with all its lines, each evidence item and
-    each finding, any other key, and the text outside the block. One string each, so that a reader never joins words of
-    two items into a phrase nobody wrote. None when it is longer than ``SURFACED_TEXT_MAX``. ``message`` has passed
+    """Everything the child said, for the claim's terminal record: the summary with all its lines, each value of the
+    evidence and the findings, any other key, and the text outside the block. One string each (``_said``), so that a
+    reader never joins words of two values into a phrase nobody wrote. None when it is longer than ``SURFACED_TEXT_MAX``. ``message`` has passed
     ``parse_verdict``."""
     pairs, outside = _split(message, delegation_id)
     said = []
     for key, value in sorted(pairs, key=lambda pair: pair[0] != "summary"):   # stable: the summary first
         if key == "action" and value == action:
             continue
-        if key in ("summary", "evidence", "findings"):
-            said += [_words(item) for item in (value if isinstance(value, list) else [value])]
-        else:
-            said.append(f"{key}: {_words(value)}")
-    said = [text for text in [*said, outside] if text]
+        said += _said(value, "" if key in ("summary", "evidence", "findings") else key)
+    said += _said(outside)
     return said if said and sum(map(len, said)) <= SURFACED_TEXT_MAX else None
 
 
