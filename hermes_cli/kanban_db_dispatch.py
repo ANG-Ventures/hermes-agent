@@ -7541,7 +7541,7 @@ def _dispatch_once_locked(
         _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
     from hermes_cli import kanban_continuation as _kcont_unplanned
-    if spillover is None and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+    if spillover is None and _kcont_unplanned.resolves_unplanned(_root_kanban_cfg(), _kb.kanban_home()):
         # Resolve every origin even without a pool plan: registry failures
         # refuse immediately and absent-host waits retain their timeout.
         from hermes_cli import kanban_worker_pool as _kwp_origin

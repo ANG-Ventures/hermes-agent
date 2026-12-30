@@ -348,6 +348,8 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
     admitted on, not the declared footprint (Prism 8e0e895ec5d4), as admit() does."""
     sig = plan.signal
     table = sig.placement_table
+    if plan_allocd_mode(plan) == ALLOCD_ON and not _ledger_is_here(table):
+        return _book_pin_allocd(plan, name, job_id, job)
     rpath = Path(sig.placement_reservations)
     fp = table.footprint(CONSUMER, job.footprint if job is not None else None,
                          profile=job.profile if job is not None else None)
@@ -367,6 +369,33 @@ def book_pin(plan, name: str, job_id: Optional[str], job: Optional[placement.Job
                                      gpu_mb=need.gpu_mib)
         return placement._reserve_unlocked(rpath, hid, CONSUMER, booked, ttl_s=RESERVE_TTL_S, job_id=job_id,
                                            now=now, admissions_path=aps, decision=None, job_class=ctx.job_class)
+
+
+def _ledger_is_here(table) -> bool:
+    from hermes_cli.fleet_placement import alloc_client
+    return alloc_client.ledger_is_local(table)
+
+
+def _book_pin_allocd(plan, name: str, job_id: Optional[str], job: Optional[placement.Job]) -> str:
+    """A pinned take on a dispatcher that is not on the allocator's computer (a home the board moved to,
+    t_91a5a276): the ledger file under this root is read by nobody, so the pin is booked by allocd with the pin as
+    its one candidate. The row is then the allocator's like any unpinned take's, renewed and released through it.
+    A pin keeps its place in the queue; it is admitted by the allocator's rule, as ``check`` admits it by the same
+    rule on the allocator's own computer. Refusal = ClassRefusal; no answer = PlacementError (both fail closed)."""
+    try:
+        r = allocd_admit(plan, [name], job, job_id)
+    except Exception as exc:        # alloc_client.Refused / Unreachable
+        raise placement.PlacementError(f"allocd {type(exc).__name__}: {exc}") from exc
+    rid = getattr(r, "reservation_id", None)
+    if not getattr(r, "host", None) or not rid:
+        raise ClassRefusal(f"allocd: {getattr(r, 'reason', None) or 'no host'}")
+    why = confirm_class(plan, name, job, rid, via_alloc=True, decision=r) \
+        if pool_key(plan.signal.placement_table, [name], r.host) else f"allocd picked {r.host}, not the pin"
+    if why:
+        release_alloc(rid)
+        raise ClassRefusal(why)
+    plan._alloc[rid] = True         # the take counts the pin on its host itself; release() undoes that and asks allocd
+    return rid
 
 
 def confirm_class(plan, name: str, job: Optional[placement.Job], rid: Optional[str], *,

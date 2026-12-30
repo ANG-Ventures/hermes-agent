@@ -1,0 +1,315 @@
+"""What a board's dispatcher reads that only the board's first home writes (t_91a5a276).
+
+``hermes kanban coordinator move`` carries the boards and their attachments. The dispatcher places cards by more
+than those, and the jobs that write the rest stay on the computer the board was first on (the Studio):
+
+    fleet/fleet-roles.json               each pool host's roles and state     fleet-host / fleet-pause, on a change
+    var/placement/host-inventory.json    cores and threads as discovered      placement-collector, each collection
+    state/loop-host-readiness.txt        the pool hosts that run a loop       loop-host-readiness, about every 9 min
+    profiles/<worker>/                   what a loop is sent of a profile     the operator
+
+They keep one writer. The first home sends them to the board's home: once in the move, before the new home is asked
+whether it is fit, and then from its gateway on every dispatcher tick, over the route its own pointer names
+(:func:`feed`, ``kanban_coordinator.READERS["home-files"]``). Only what changed is sent; every answered tick is the
+proof that the rest still equals the first home's (:func:`take` stamps it in ``kanban/home-files.json``).
+
+A home the board moved to places cards only while that stamp is fresh (:func:`fault`): without one, with a unit it
+still waits for, or :data:`STALE_S` after the last, its pool reads as refused, the tick line and ``hermes kanban
+coordinator status`` say why, and no card is placed. The same holds while such a home would book its placements
+anywhere but in the allocator (``kanban.placement.allocd`` not ``on``): its own ledger files are read by nobody.
+
+A profile is sent as a loop is sent it (``kanban_loop_stub.home_tar``) with its ``config.yaml`` and ``.env``, both
+without their messaging-channel settings (``profile_channels``, as ``profile create --clone``): the home's gateway
+must never answer as the first home's bots. Its memory settings go whole, for the key a loop is sent from them.
+``auth.json`` is never sent (a copied login forks its grant). A profile directory the home made itself is not
+written over. The ``default`` profile is the home's own root and is never sent.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import shutil
+import socket
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt")
+STAMP = "home-files.json"           # <root>/kanban/: what this home was sent, and when it was last confirmed
+SENT = "home-files-sent.json"       # <root>/kanban/: this computer's last send to the board's home
+STALE_S = 300.0                     # a home not confirmed for this long places nothing
+PROFILES_EVERY_S = 600.0            # a profile is read again this often; the files are read every tick
+MARK = ".carried-from"              # in a profile directory this module wrote: the computer it came from
+SENT_FILES = ".carried-files"       # there too: the files the last send wrote, one path a line
+_PROFILE = "profile:"
+_PROFILE_TEXT = ("config.yaml", ".env")
+
+_feeding = threading.Lock()
+_profiles_read: tuple[float, dict] = (float("-inf"), {})
+_home_has: dict = {}                # unit -> the digest the home confirmed, as this process last heard
+_said = ""                          # the last thing :func:`feed` logged about the home
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _profile_dir(name: str) -> Path:
+    from hermes_cli.profiles import get_profile_dir
+    return Path(get_profile_dir(name))
+
+
+def _worker_profiles(root: Path) -> list[str]:
+    """The profiles a pool host of this home's pool serves, that exist here."""
+    from hermes_cli import kanban_worker_pool as kwp
+    from hermes_cli.profiles import profile_exists
+    return sorted(n for n in kwp.read_pool(root / "fleet").profiles if n != "default" and profile_exists(n))
+
+
+def _profile_unit(home: Path) -> dict:
+    """One profile as a loop is sent it, with the two texts the dispatcher itself reads."""
+    from hermes_cli.kanban_loop_stub import MEMORY, _memory_settings, home_tar
+    from hermes_cli.profile_channels import strip_channel_settings
+    with tempfile.TemporaryDirectory(prefix="kanban-home-files-") as tmp:
+        for name in _PROFILE_TEXT:
+            if (home / name).is_file():
+                shutil.copy2(home / name, Path(tmp) / name)
+        strip_channel_settings(Path(tmp), include_state=False, source_dir=home)
+        texts = {name: base64.b64encode((Path(tmp) / name).read_bytes()).decode()
+                 for name in _PROFILE_TEXT if (Path(tmp) / name).is_file()}
+    if _memory_settings(home) is not None:      # whole: the loop is sent the store's key from it (``memory_env``)
+        texts[MEMORY] = base64.b64encode((home / MEMORY).read_bytes()).decode()
+    packed = home_tar(home)
+    with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as tar:      # the gzip bytes carry the time it was made
+        members = sorted((m.name, _sha(fh.read())) for m in tar if m.isfile() for fh in [tar.extractfile(m)] if fh)
+    digest = _sha(json.dumps([sorted(texts.items()), members]).encode())
+    return {"digest": digest, "texts": texts, "tar": base64.b64encode(packed).decode()}
+
+
+def _units(root: Path, *, profiles: bool) -> dict:
+    """``{unit: {"digest", ...content}}`` of this computer; a file that is not here has digest None."""
+    global _profiles_read
+    units: dict[str, dict] = {}
+    for rel in FILES:
+        try:
+            data = (root / rel).read_bytes()
+        except FileNotFoundError:       # any other failure to read is no proof that the file is gone: the send fails
+            units[rel] = {"digest": None}
+            continue
+        units[rel] = {"digest": _sha(data), "b64": base64.b64encode(data).decode()}
+    read_at, read = _profiles_read
+    if profiles or time.monotonic() - read_at >= PROFILES_EVERY_S:
+        read = {_PROFILE + name: _profile_unit(_profile_dir(name)) for name in _worker_profiles(root)}
+        _profiles_read = (time.monotonic(), read)
+    return {**units, **read}
+
+
+def bundle(root: Path, have: Optional[dict] = None) -> dict:
+    """What :func:`take` reads: every unit's digest, and the content of those ``have`` (the home's digests) lacks.
+    ``have`` None reads the profiles again and sends everything."""
+    units = _units(root, profiles=have is None)
+    have = have or {}
+    return {"from": socket.gethostname(), "digests": {unit: u["digest"] for unit, u in units.items()},
+            "content": {unit: {k: v for k, v in u.items() if k != "digest"} for unit, u in units.items()
+                        if u["digest"] is not None and have.get(unit) != u["digest"]}}
+
+
+# -- the board's home ---------------------------------------------------------------------------------------------
+
+def _write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def _take_profile(root: Path, name: str, sent: dict, sender: str) -> str:
+    """Write one sent profile under ``root``; returns why it was not written, or ""."""
+    from hermes_cli.kanban_loop_stub import MEMORY
+    home = root / "profiles" / _profile_dir(name).name      # the name as a checked profile id, under this home
+    if home.exists() and not (home / MARK).is_file():
+        return f"{home} is a profile of this computer's own (no {MARK}); it is not written over"
+    home.mkdir(parents=True, exist_ok=True)
+    _write(home / MARK, (sender + "\n").encode())
+    try:
+        before = set((home / SENT_FILES).read_text(encoding="utf-8-sig").splitlines())
+    except OSError:
+        before = set()
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(sent["tar"])), mode="r:gz") as tar:
+        members = [m for m in tar if m.name not in (*_PROFILE_TEXT, MEMORY)]
+        now = {m.name for m in members if not m.isdir()}
+        for gone in before - now:       # the first home no longer has it: a loop sent from here must not get it
+            if gone and (home / gone).resolve().is_relative_to(home.resolve()):
+                (home / gone).unlink(missing_ok=True)
+        tar.extractall(home, members=members, filter="data")
+    _write(home / SENT_FILES, "".join(name + "\n" for name in sorted(now)).encode())
+    for text in (*_PROFILE_TEXT, MEMORY):
+        if text in sent["texts"]:
+            _write(home / text, base64.b64decode(sent["texts"][text]), 0o600)
+        else:
+            (home / text).unlink(missing_ok=True)
+    return ""
+
+
+def take(root: Path, sent: dict) -> dict:
+    """On the board's home (or the computer about to be it): write what was sent and stamp what is confirmed.
+    ``want``: the units this home lacks and was not sent, with why; the sender sends them with its next call."""
+    stamp = read_stamp(root)
+    held, want = dict(stamp.get("units") or {}), {}
+    for unit, digest in sent["digests"].items():
+        content = sent["content"].get(unit)
+        if digest is None:
+            if unit in FILES:
+                (root / unit).unlink(missing_ok=True)       # the first home has none: an old copy is not its answer
+        elif content is None:
+            if held.get(unit) != digest:
+                want[unit] = "not sent"
+        elif unit.startswith(_PROFILE):
+            why = _take_profile(root, unit[len(_PROFILE):], content, str(sent.get("from") or ""))
+            if why:
+                want[unit] = why
+            else:
+                held[unit] = digest
+        elif unit in FILES:
+            _write(root / unit, base64.b64decode(content["b64"]))
+            held[unit] = digest
+    held = {unit: digest for unit, digest in held.items() if sent["digests"].get(unit)}
+    stamp = {"from": sent.get("from") or "", "at": time.time(), "units": held, "want": want}
+    _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
+    return {"units": held, "want": want}
+
+
+def read_stamp(root: Path) -> dict:
+    try:
+        doc = json.loads((root / "kanban" / STAMP).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _books_in_allocd() -> str:
+    """Why this home's placements would not be the allocator's rows, or ""."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_headroom as kh
+    try:
+        cfg = kb._board_home_kanban_cfg()
+        mode = kh.allocd_mode(cfg)
+    except (OSError, ValueError, RuntimeError) as exc:      # an unreadable config is not `on`
+        return f"kanban.placement.allocd cannot be read ({type(exc).__name__}: {exc})"
+    if mode != kh.ALLOCD_ON:
+        return (f"kanban.placement.allocd is {mode}, so placements would be booked in this computer's own ledger "
+                "files, which no other consumer reads; set it to on")
+    placement = cfg.get("placement")
+    if isinstance(placement, dict) and placement.get("read_signal", True) is False:
+        return ("kanban.placement.read_signal is false, so a take has no host table and is booked nowhere; "
+                "set it to true")
+    return ""
+
+
+def fault(root: Path) -> str:
+    """Why the dispatcher of the kanban home ``root`` places nothing, or "" when it may: always "" on the board's
+    first home and on a computer that does not have the board."""
+    from hermes_cli.kanban_coordinator import guest_home
+    try:
+        guest = guest_home(root)
+    except (OSError, ValueError):
+        return ""                   # the pointer cannot be read: the dispatcher starts nothing and says so itself
+    if not guest:
+        return ""
+    stamp = read_stamp(root)
+    if not stamp:
+        return f"{guest}, and it was never sent the files its dispatcher reads (kanban/{STAMP} is absent)"
+    age = time.time() - float(stamp.get("at") or 0)
+    sender = stamp.get("from") or "the first home"
+    if stamp.get("want"):
+        return (f"{guest}, and it waits for {sender} to send " +
+                "; ".join(f"{unit} ({why})" for unit, why in sorted(stamp["want"].items())))
+    if age > STALE_S:
+        at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(stamp.get("at") or 0)))    # no age: one log line
+        return (f"{guest}, and {sender} last confirmed the files its dispatcher reads at {at}, over "
+                f"{STALE_S:.0f} s ago (kanban/{STAMP})")
+    book = _books_in_allocd()
+    return f"{guest}, and {book}" if book else ""
+
+
+def taken(sent: dict) -> dict:
+    """``kanban_coordinator.READERS["home-files"]``: :func:`take` on this computer's kanban home, when the board
+    moved here from the sender. Any other computer a route happens to end on (a second ``--reach`` alias, a home
+    with a board of its own) writes nothing."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_coordinator import guest_home, read_pointer, same_host
+    root, sender = kb.kanban_home(), str(sent.get("from") or "")
+    if not guest_home(root) or not same_host(read_pointer(root).origin, sender, root):
+        raise RuntimeError(f"{socket.gethostname()} does not hold a board that moved here from {sender or 'the sender'}; "
+                           "nothing was written")
+    return take(root, sent)
+
+
+def report(root: Path) -> dict:
+    """For ``coordinator status``: the home's stamp with its age and fault, and this computer's last send."""
+    stamp, out = read_stamp(root), {}
+    if stamp:
+        out["received"] = {"from": stamp.get("from"), "age_s": round(time.time() - float(stamp.get("at") or 0), 1),
+                           "units": sorted(stamp.get("units") or {}), "want": stamp.get("want") or {}}
+    try:
+        sent = json.loads((root / "kanban" / SENT).read_text(encoding="utf-8-sig"))
+        out["sent"] = {**{k: v for k, v in sent.items() if k != "at"},
+                       "age_s": round(time.time() - float(sent.get("at") or 0), 1)}
+    except (OSError, ValueError):
+        pass
+    why = fault(root)
+    return {**out, **({"fault": why} if why else {})}
+
+
+# -- the first home, while the board is away ----------------------------------------------------------------------
+
+def feeds(pointer: Any, root: Path) -> bool:
+    """Whether this computer is the one that sends: the board is away, reachable, and was first here."""
+    from hermes_cli.kanban_coordinator import AWAY, same_host
+    return bool(pointer is not None and pointer.state == AWAY and pointer.ssh and pointer.origin
+                and same_host(pointer.origin, socket.gethostname(), root))
+
+
+def feed(pointer: Any, root: Path) -> None:
+    """One send to the board's home; a second caller while one runs returns at once. Never raises: what went wrong
+    is logged once per text, written to ``kanban/home-files-sent.json``, and tried again on the next tick."""
+    global _home_has, _said
+    if not _feeding.acquire(blocking=False):
+        return
+    try:
+        from hermes_cli.kanban_coordinator import at_home
+        try:
+            got = at_home("home-files", pointer, sent=bundle(root, _home_has))
+            _home_has = got["units"]            # what it lacks or wants is not in there, and is sent again
+            result = {"to": pointer.home, "units": sorted(got["units"]), "want": got["want"]}
+        except (RuntimeError, OSError, ValueError, KeyError, tarfile.TarError) as exc:
+            # the home did not answer, or a profile here cannot be read: the home goes stale and says so
+            _home_has = {}
+            result = {"to": pointer.home, "error": f"{type(exc).__name__}: {exc}"}
+        said = result.get("error") or (result["want"] and f"it waits for {result['want']}") or ""
+        if said != _said:
+            (logger.warning if said else logger.info)(
+                "kanban home files: %s", f"not sent to {pointer.home}: {said}" if said
+                else f"{pointer.home} has what its dispatcher reads")
+        _said = said
+        _write(root / "kanban" / SENT, (json.dumps({**result, "at": time.time()}) + "\n").encode())
+    finally:
+        _feeding.release()
+
+
+def feed_soon(pointer: Any, root: Path) -> None:
+    """:func:`feed` on a thread of its own, when this computer is the one that sends (a dispatcher tick calls it)."""
+    if feeds(pointer, root):
+        from agent.memory_provider import spawn_context_thread
+        spawn_context_thread(feed, args=(pointer, root), name="kanban-home-files").start()

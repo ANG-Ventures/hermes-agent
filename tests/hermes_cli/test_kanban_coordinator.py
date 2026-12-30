@@ -366,7 +366,7 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
     (b / "kanban" / "operator-token").unlink()
     kb.remove_board("temporary", archive=False)
     hosts("a")
-    kco.move(kco.MovePlan(to="here", reach="a"))
+    kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
     assert not kb.board_exists("temporary") and not (a / "kanban" / "operator-token").exists()
     assert _attachment(task)[1].id == task
 
@@ -634,7 +634,7 @@ def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, mon
     assert Path(row.stored_path).read_bytes() == b"named board file"
 
     hosts("a")
-    back = kco.move(kco.MovePlan(to="here", reach="a"))
+    back = kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
     assert back["epoch"] == 2 and back["to"] == there["from"]
     row, card = _attachment(task)
     assert card.status == "done"

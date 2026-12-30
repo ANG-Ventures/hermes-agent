@@ -4547,7 +4547,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     try:   # the one retry loop for undelivered handbacks (paced: t_827d5940 backoff)
         await wake_queue.drain(runner, state)
     except Exception as exc:
-        logger.warning("kanban boomerang-wake: handback drain failed: %s", exc)
+        wake_queue._tick_step_failed(logger, "kanban boomerang-wake: handback drain failed: %s", exc)
     if _gateway_stopping(runner):
         return 0   # a draining gateway's open claims belong to the next boot (t_abf5cae7)
     now = _time.time() if now is None else now

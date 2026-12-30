@@ -62,7 +62,7 @@ from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
-from hermes_cli.kanban_coordinator import key_here
+from hermes_cli.kanban_coordinator import fed, key_here
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
@@ -429,7 +429,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     pool plus a warning."""
     fleet_dir = Path(fleet_dir)
     try:
-        roles_doc = _read_json(fleet_dir / ROLES_FILE)
+        roles_doc = _read_json(fed(fleet_dir / ROLES_FILE))
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
