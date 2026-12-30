@@ -9,7 +9,7 @@ from typing import Optional
 def cmd_import_unit(args) -> int:
     from persistence_assembly import profile_scope
     from tools.delegation_unit_store import (
-        import_pending, left_note, only_leftovers, unit_store_dir, waits_for_import)
+        import_pending, left_note, only_leftovers, reopen_leftover, unit_store_dir, waits_for_import)
 
     home = profile_scope().profile_dir
     if args.list or not args.attempt:
@@ -18,13 +18,15 @@ def cmd_import_unit(args) -> int:
     if import_pending(home, {"attempt_id": args.attempt}) and not args.set_aside:
         print(f"✗ {directory.name} was not left: the gateway imports it when the unit has ended. To give up on it: --set-aside.")
         return 1
+    leftover = None
     if only_leftovers(directory):
-        if (code := _leftovers(home, directory, args)) is not None:
-            return code
+        leftover = _leftovers(home, directory, args)
+        if isinstance(leftover, int):
+            return leftover
     elif not waits_for_import(directory) and not left_note(directory).exists():
         print(f"✗ No background unit's store at {directory}.")
         return 1
-    if (why := _may_be_written(home, directory)) and not args.force:
+    if (why := _may_be_written(home, directory, leftover or directory)) and not args.force:
         print(f"✗ {directory} was not touched: {why}. Stop the unit first, then run this again. --force goes "
               "on anyway, unless a process has the store open.")
         return 1
@@ -34,25 +36,34 @@ def cmd_import_unit(args) -> int:
         print(f"! {why[0].upper()}{why[1:]}. Going on because of --force: what a running unit writes from now on is "
               "refused or lost.")
     if args.set_aside:
-        return _set_aside(home, directory, args.yes)
+        return _set_aside(home, directory, args.yes, leftover)
+    if leftover is not None:
+        try:
+            reopen_leftover(directory, leftover)
+        except OSError as exc:
+            print(f"✗ {leftover} was not touched; run this again: {exc}")
+            return 1
     return _import(home, directory, args.even_if_held)
 
 
-def _leftovers(home: Path, directory: Path, args) -> Optional[int]:
-    """Delete what a finished import left. None: it holds what the session store does not, so it is a store to import
-    (or to set aside) again."""
-    from tools.delegation_unit_store import HOME_STORE_FAILURES, delete_imported, reopen_leftover
+def _leftovers(home: Path, directory: Path, args) -> int | Path:
+    """Delete what a finished import left. A path: that leftover holds what the session store does not, so it is a store
+    to import (or to set aside) again; it is not touched here."""
+    from tools.delegation_unit_store import HOME_STORE_FAILURES, delete_imported, leftover_to_import, refused_leftovers
 
+    if refused := refused_leftovers(directory):
+        print(f"✗ Nothing of {directory.name} was read or changed: {refused}.")
+        return 1
     if _is_held(directory, args):
         return 1
     try:
-        more = reopen_leftover(home, directory)
+        found = leftover_to_import(home, directory)
     except (*HOME_STORE_FAILURES, OSError) as exc:
         print(f"✗ What is left of {directory.name} was not touched; run this again: {exc}")
         return 1
-    if more:
-        print(f"! {directory.name} was imported, but its files were written afterwards: {more}.")
-        return None
+    if found is not None:
+        print(f"! {directory.name} was imported, but its files were written afterwards: {found[1]}.")
+        return found[0]
     if args.set_aside:
         print(f"✗ Nothing to set aside: the sessions of {directory.name} are in the session store. Its leftover files "
               "were not touched; without --set-aside this deletes them.")
@@ -79,12 +90,12 @@ def _is_held(directory: Path, args) -> bool:
     return False
 
 
-def _set_aside(home: Path, directory: Path, yes: bool) -> int:
+def _set_aside(home: Path, directory: Path, yes: bool, leftover: Optional[Path]) -> int:
     from hermes_cli.sessions_cmd import _confirm_or_exit_code
     from tools.delegation_unit_store import HOME_STORE_FAILURES, RenameLockHeld, set_aside, stays_out
 
     try:
-        lines = stays_out(home, directory)
+        lines = stays_out(home, leftover or directory)
     except HOME_STORE_FAILURES as exc:
         print(f"✗ The session store cannot be read, so nothing says what it lacks; nothing was changed, run this again: {exc}")
         return 1
@@ -95,7 +106,7 @@ def _set_aside(home: Path, directory: Path, yes: bool) -> int:
     if not yes and (code := _confirm_or_exit_code("Set it aside? [y/N] ")) is not None:
         return code
     try:
-        kept = set_aside(directory)
+        kept = set_aside(directory, leftover)
     except FileNotFoundError:
         print("✗ The gateway has just moved it; nothing was set aside. See --list.")
         return 1
@@ -106,17 +117,17 @@ def _set_aside(home: Path, directory: Path, yes: bool) -> int:
     return 0
 
 
-def _may_be_written(home: Path, directory: Path) -> str:
-    """Why nothing proves that the unit's process has ended; "" when that is proven."""
+def _may_be_written(home: Path, directory: Path, store: Path) -> str:
+    """Why nothing proves that the unit's process has ended; "" when that is proven. *store*: where its files are."""
     from tools.async_delegation_kanban import cards_of_unit, runner_gone
-    from tools.delegation_unit_store import proves_owner
+    from tools.delegation_unit_store import card_of_store, proves_owner
 
-    if not proves_owner(directory):
+    if not proves_owner(store):
         return "it belongs to another user, so the unit ran as that user and this one cannot tell whether it has ended"
-    cards = sorted(cards_of_unit(home, directory))
+    cards = sorted((cards_of_unit(home, directory) | {card_of_store(store)}) - {""})
     if not cards:
         return "neither the store nor the registry names its card, so nothing proves that its process has ended"
-    if not all(runner_gone(card, directory) for card in cards):
+    if not all(runner_gone(card, store) for card in cards):
         return f"a process of card {', '.join(cards)} may still write it"
     return ""
 

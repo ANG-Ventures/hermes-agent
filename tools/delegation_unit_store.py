@@ -49,6 +49,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -190,7 +191,7 @@ def store_holders(directory: Path) -> list[str]:
 
 def leftover_holders(directory: Path) -> list[str]:
     """``store_holders`` of what a finished import of the attempt left behind."""
-    return [line for done in _leftovers(directory) for line in _holders_of(done)]
+    return [line for done in _leftovers(directory) if not _refused(done) for line in _holders_of(done)]
 
 
 def _holders_of(path: Path) -> list[str]:
@@ -391,11 +392,12 @@ def unit_stores(home: Path) -> dict[str, str]:
     return out
 
 
-def set_aside(directory: Path) -> Path:
-    """Give up on a store: its files are kept under a name that nothing reads. ``FileNotFoundError``: it is gone.
+def set_aside(directory: Path, leftover: Optional[Path] = None) -> Path:
+    """Give up on a store, or on what *leftover* (``leftover_to_import``) holds more than the home store: its files are
+    kept under a name that nothing reads. ``FileNotFoundError``: it is gone.
     ``RenameLockHeld``: another importer did not let go of the lock on renames; nothing was changed."""
     with _renaming(directory, _rename_until()):
-        kept = (_present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
+        kept = (leftover or _present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
     _resolve_left(directory, f"The transcripts of background unit {directory.name} were set aside in {kept}.")
     return kept
 
@@ -647,6 +649,20 @@ def _leftovers(directory: Path) -> list[Path]:
     return sorted(directory.parent.glob(f"{directory.name}.*.done"))
 
 
+def _refused(done: Path) -> str:
+    """Why *done* is not a leftover, whatever its name says: only a real directory in ``delegation-units/`` is one.
+    Through a link its files would be another store's, the profile's own for one: nothing in it is read or deleted."""
+    try:
+        real = stat.S_ISDIR(os.lstat(done).st_mode) and done.resolve() == done.parent.resolve() / done.name
+    except FileNotFoundError:
+        return ""  # another importer has deleted it
+    return "" if real else f"{done} is a link or a file, not a directory that an import left; remove it by hand"
+
+
+def refused_leftovers(directory: Path) -> str:
+    return "; ".join(filter(None, map(_refused, _leftovers(directory))))
+
+
 def only_leftovers(directory: Path) -> bool:
     """Nothing of the attempt is there but what finished imports have not deleted."""
     return _present(directory) is None and bool(_leftovers(directory))
@@ -661,7 +677,7 @@ def delete_imported(home: Path, directory: Path, *, even_if_held: bool = False) 
     """Delete what imports of the attempt have finished with, also when an earlier delete was cut short. Why some of
     it stays, "" when none does."""
     for done in _leftovers(directory):
-        why = _still_needed(home, done, even_if_held)
+        why = _refused(done) or _still_needed(home, done, even_if_held) or _refused(done)  # as it is at the delete
         if not why:
             with contextlib.suppress(OSError):  # first: a delete that is cut short leaves nothing to compare
                 (done / "state.db").unlink()
@@ -713,17 +729,22 @@ def _not_at_home(home: Path, done: Path) -> str:
     return f"the session store does not have all of it ({_reasons(gaps)})" if gaps else ""
 
 
-def reopen_leftover(home: Path, directory: Path) -> str:
-    """Make a leftover that holds what the home store does not a store to be imported again, for the operator's verb.
-    What it holds more, "" when there is none. Raises one of ``HOME_STORE_FAILURES``, or ``OSError``."""
+def leftover_to_import(home: Path, directory: Path) -> Optional[tuple[Path, str]]:
+    """The first leftover that holds what the home store does not, and what that is, for the operator's verb. Changes
+    nothing. Raises one of ``HOME_STORE_FAILURES``, or ``OSError``."""
     for done in _leftovers(directory):
-        if (done / "state.db").is_file() and (why := _not_at_home(home, done)):
-            with _renaming(directory, _rename_until()):
-                if _present(directory) is not None:
-                    raise FileExistsError(f"{directory} was opened again meanwhile")
-                done.rename(f"{directory}.closing")
-            return why
-    return ""
+        if not _refused(done) and (done / "state.db").is_file() and (why := _not_at_home(home, done)):
+            return done, why
+    return None
+
+
+def reopen_leftover(directory: Path, done: Path) -> None:
+    """Make the leftover *done* a store to be imported again. From then on the gateway imports it too, so only when
+    the operator's verb is about to. Raises ``OSError``."""
+    with _renaming(directory, _rename_until()):
+        if _present(directory) is not None:
+            raise FileExistsError(f"{directory} was opened again meanwhile")
+        done.rename(f"{directory}.closing")
 
 
 class _CannotLand(Exception):

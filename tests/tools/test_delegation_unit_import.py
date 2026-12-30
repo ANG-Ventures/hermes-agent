@@ -888,6 +888,47 @@ def test_a_row_written_to_a_leftover_is_not_deleted_when_its_writer_closes(home,
     assert (_late_rows(home), kept) == (([], [dus.SET_ASIDE]) if flags else (["late"], []))
 
 
+@pytest.mark.parametrize("answer", ["n", KeyboardInterrupt, EOFError, None], ids=["n", "ctrl-c", "closed stdin", "refused"])
+def test_a_leftover_the_verb_did_not_take_stays_one_the_gateway_does_not_import(home, unit, monkeypatch, capsys, answer):
+    """Prism c18bb3c13ac7: the verb renamed it to a store to be imported before it asked."""
+    done, name = _cut_short(home, unit, monkeypatch), unit_store_dir(home, unit.attempt).name
+    with _writer(done / "state.db") as commit:
+        commit("late")
+    before = os.listdir(done.parent)
+    if answer is None:
+        with _live_runner(unit.task_id):
+            assert _import_unit(name) == 1 and f"card {unit.task_id} may still write it" in capsys.readouterr().out
+    else:
+        def _asked(prompt):
+            assert os.listdir(done.parent) == before and _drain(home) == [] == _late_rows(home), "nor while it asks"
+            if answer != "n":
+                raise answer
+            return answer
+        monkeypatch.setattr("builtins.input", _asked)
+        with contextlib.suppress(KeyboardInterrupt, EOFError):
+            _import_unit(name, "--set-aside")
+        assert "Stays out: its message 4" in capsys.readouterr().out
+    assert os.listdir(done.parent) == before
+    assert _drain(home) == [] == _late_rows(home) and done.is_dir()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("flags", [None, (), ("--set-aside", "--yes"), ("--even-if-held", "--force")],
+                         ids=["gateway", "verb", "set aside", "forced"])
+def test_a_link_named_like_a_leftover_is_neither_read_nor_deleted_through(home, unit, monkeypatch, capsys, flags):
+    """Prism 35d76ad5e5b7: compared with itself the home store lacks nothing, and its file was unlinked."""
+    done, own = _cut_short(home, unit, monkeypatch), unit_store_dir(home, unit.attempt)
+    shutil.rmtree(done)
+    done.symlink_to(home, target_is_directory=True)
+    read = []
+    for reader in ("_holders_of", "_against_home"):
+        monkeypatch.setattr(dus, reader, lambda *a, _was=getattr(dus, reader): (read.append(a), _was(*a))[1])
+    answer = _drain(home) if flags is None else _import_unit(own.name, *flags)
+    assert (home / "state.db").is_file() and _landed(home) == _LANDED
+    assert (answer, read, done.is_symlink()) == ([] if flags is None else 1, [], True)
+    assert f"{done} is a link" in (dus.why_kept(own) if flags is None else capsys.readouterr().out)
+
+
 def test_a_note_does_not_lead_the_gateway_past_the_leftovers_holder(home, unit, monkeypatch):
     """Prism b463295c6a1d: the note of a store left for its runner outlived the import, and following it deleted what
     the sweep keeps."""
