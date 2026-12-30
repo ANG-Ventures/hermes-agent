@@ -216,7 +216,7 @@ def _row_authored(conn, profiles, task_id, candidates):
     rows = prs.prs_for_card(task_id, open_only=False, conn=conn) if task_id else []
     for key in candidates:
         for ref in parse_pr_refs(key, default_repo=None):
-            rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False))
+            rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False, conn=conn))
     out = set()
     for row in rows:
         # A transfer ends ownership, not authorship. Repeated handbacks do

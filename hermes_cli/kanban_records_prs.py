@@ -57,20 +57,25 @@ def prs_for_card(task_id: str, *, open_only: bool = True,
                  conn: Optional[sqlite3.Connection] = None) -> list[CardPr]:
     """Search every board unless the caller supplies its own transaction or snapshot."""
     tail = "WHERE task_id = ?" + (" AND ended_at IS NULL" if open_only else "") + " ORDER BY id"
+    return _read_links(conn, tail, (task_id,))
+
+
+def _read_links(conn, tail, params):
     if conn is None:
-        return rec.read_everywhere(CardPr, "card_prs", tail, (task_id,))
+        return rec.read_everywhere(CardPr, "card_prs", tail, params)
     from hermes_cli.kanban_db_board_registry import board_for_conn
 
-    with rec._reading(task_id):
+    with rec._reading(str(params)):
         board = board_for_conn(conn) or "snapshot"
-        cur = conn.execute(f"SELECT * FROM card_prs {tail}", (task_id,))
+        cur = conn.execute(f"SELECT * FROM card_prs {tail}", params)
         names = [col[0] for col in cur.description]
         return [CardPr(**dict(zip(names, row)), board=board) for row in cur]
 
 
-def cards_for_pr(repo: str, number: int, *, open_only: bool = True) -> list[CardPr]:
+def cards_for_pr(repo: str, number: int, *, open_only: bool = True,
+                 conn: Optional[sqlite3.Connection] = None) -> list[CardPr]:
     tail = "WHERE repo = ? AND number = ?" + (" AND ended_at IS NULL" if open_only else "") + " ORDER BY id"
-    return rec.read_everywhere(CardPr, "card_prs", tail, _key(repo, number))
+    return _read_links(conn, tail, _key(repo, number))
 
 
 def implementer_card(repo: str, number: int) -> Optional[CardPr]:

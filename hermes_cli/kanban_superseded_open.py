@@ -280,8 +280,15 @@ def honour_successors(conn: sqlite3.Connection, task_id: str, refs: list) -> lis
     """``refs`` (recorded PR strings) with every PR a park superseded filtered out per reference, so the
     historical readers (closed-unmerged gates, after-merge release) judge the successor, not the closed PR."""
     from hermes_cli import kanban_open_pr as _open_pr
-    return _open_pr.read_prs(task_id, "recorded", lambda: _legacy_successors(conn, task_id, refs),
-                              lambda: [str(r) for r in _open_pr.implementing_refs(task_id, conn=conn)])
+
+    def prerequisites():
+        # A verified park can require a successor implemented by a different card.
+        successors = {}
+        closed = superseded_prs(conn, task_id, successors=successors)
+        own = [str(r) for r in _open_pr.implementing_refs(task_id, conn=conn)]
+        return list(dict.fromkeys([*(ref for ref in own if ref not in closed), *successors]))
+
+    return _open_pr.read_prs(task_id, "recorded", lambda: _legacy_successors(conn, task_id, refs), prerequisites)
 
 
 def _legacy_successors(conn, task_id, refs):

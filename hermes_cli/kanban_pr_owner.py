@@ -353,7 +353,7 @@ def pr_cards(conn: sqlite3.Connection, target: tuple) -> list:
     mode = record_switch.mode("prs")
     ids = set()
     if mode != "off":
-        ids = {r.task_id for r in prs.cards_for_pr(*target)
+        ids = {r.task_id for r in prs.cards_for_pr(*target, conn=conn)
                if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)}
     rows, archived = [], set()
     if mode != "on":

@@ -352,15 +352,23 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
 
     from hermes_cli.kanban_open_pr import implementing_refs, read_prs
 
-    def legacy():
+    def latest(active=None):
         for run in reversed(kb.list_runs(conn, task_id)):
             refs = split_fleet(extract_pr_refs(*recorded_pr_refs(run.metadata)))[0]
+            if active is not None:
+                refs = [active[key] for ref in refs if (key := (ref.repo.lower(), ref.number)) in active]
             if refs:
                 return refs
         return []
 
-    refs = read_prs(task_id, "routed", legacy, lambda: split_fleet(reversed(
-        implementing_refs(task_id, conn=conn, open_only=True)))[0])
+    def routed():
+        # Repeated handbacks reuse the link. Runs rank eligible rows, never add one.
+        active = split_fleet(reversed(implementing_refs(task_id, conn=conn, open_only=True)))[0]
+        if len(active) < 2:
+            return active
+        return latest({(ref.repo, ref.number): ref for ref in active}) or active
+
+    refs = read_prs(task_id, "routed", latest, routed)
     if not refs:
         return None, None
     ref = refs[0]

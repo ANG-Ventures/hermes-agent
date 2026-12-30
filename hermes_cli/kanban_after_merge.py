@@ -170,14 +170,13 @@ def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> Optional[list]:
             rows = landing.implementing(conn, parent_id)
         except records.RecordsUnreadable:
             return None  # not evidence of a PR-less parent
-        # Never lose a legacy prerequisite during partial records coverage.
-        refs = _sopen.honour_successors(conn, parent_id, [*refs, *(str(ref) for ref, _ in rows)])
-    if record_switch.mode("prs") == "on":
-        # A verified park is a merge prerequisite even when another card
-        # implements the successor. Never infer one from a works_on row.
-        successors = {}
-        _sopen.superseded_prs(conn, parent_id, successors=successors)
-        refs = [*refs, *successors]
+        if record_switch.mode("prs") == "on":
+            # Landing still gates abandoned implementations unless a park replaced them.
+            closed = _sopen.superseded_prs(conn, parent_id)
+            refs.extend(str(ref) for ref, reason in rows if reason == "abandoned" and str(ref) not in closed)
+        else:
+            # Never lose a legacy prerequisite during partial records coverage.
+            refs = _sopen.honour_successors(conn, parent_id, [*refs, *(str(ref) for ref, _ in rows)])
     return _open_pr.split_fleet(_open_pr.extract_pr_refs(survivor_pr=refs))[0]
 
 

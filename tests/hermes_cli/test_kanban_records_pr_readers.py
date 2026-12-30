@@ -155,6 +155,36 @@ def test_parked_dependency_is_not_ownership(board):
     assert prs.implementer_card(REPO, 22).task_id == tid
     assert grants.card_pr_keys(c, parent) == {str(keep)}
     assert set(after._fleet_refs(c, parent)) == {keep, OWN}
+    states = gate._own_pr_states(kb, c, parent, lambda repo, n: {"state": "open", "head_sha": str(n)})
+    assert set(states) == {("OPEN", "22"), ("OPEN", "33")}
+
+
+@pytest.mark.parametrize("reader", ["owner", "grant"])
+def test_reverse_lookup_uses_transaction(board, reader):
+    c, tid, _, _ = board
+    c.execute("BEGIN")
+    prs._link(c, tid, OTHER, role="implements", source="handback")
+    assert not prs.cards_for_pr(REPO, 11)
+    if reader == "owner":
+        assert owner.pr_cards(c, (REPO, 11)) == [(tid, "done", "worker")]
+    else:
+        assert grants.authored_pr_keys(c, ["worker"], task_id="review", candidates=[str(OTHER)]) == {str(OTHER)}
+
+
+def test_abandoned_parent_is_not_prless(board):
+    c, tid, _, home = board
+    boards.switch(home, prs="on", landing="on")
+    c.execute("UPDATE card_prs SET ended_at=2, end_reason='abandoned'")
+    assert after._fleet_refs(c, tid) == [OWN]
+
+
+def test_repeated_handback_routes_existing_link(board):
+    c, tid, _, _ = board
+    for ref in (OWN, OTHER, OWN):
+        meta = {"pr_url": str(ref)}
+        c.execute("UPDATE task_runs SET metadata=? WHERE task_id=?", (json.dumps(meta), tid))
+        prs.record_handback(c, tid, meta, run_id=kb.latest_run(c, tid).id)
+    assert verb._routed_pr_head(c, tid) == ("22", str(OWN))
 
 
 def test_routed_head_prefers_latest_active(board):
