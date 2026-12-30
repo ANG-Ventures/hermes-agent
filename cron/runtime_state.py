@@ -985,6 +985,9 @@ def apply_pending(conn: sqlite3.Connection, gen: str) -> int:
     current = {jid: row for jid, row in ((str(e[0]), read_row(conn, str(e[0]))) for e in entries)
                if row is not None}
     plan = _apply_entries(current, entries)
+    # Recovery has no occurrence notes. The committed generation's runtime
+    # must seed these slots again, not be overwritten by the pre-rename rows.
+    conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + str(e[0]),) for e in entries])
     written = upsert_rows(conn, plan["upsert"], delete_ids=plan["delete"])  # dirty=True
     for text, staged_at in conn.execute("SELECT fields, staged_at FROM pending_runtime WHERE gen=? AND job_id=?",
                                         (gen, _RECORDS_ENTRY)).fetchall():

@@ -194,3 +194,110 @@ def test_cutover_rolls_back_every_job_on_error(store, monkeypatch):
     assert not jobs.get_due_jobs()
     with runtime_state.transaction(directory) as conn:
         assert all(occurrence_store.open_for(conn, k) for k in (jid, other))
+
+
+def test_recover_renamed_generation(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    def crash(*args):
+        raise RuntimeError('after rename')
+    with monkeypatch.context() as m:
+        m.setattr(runtime_state, 'apply_pending', crash)
+        with pytest.raises(RuntimeError, match='after rename'):
+            jobs.update_job(jid, {'schedule': 'every 2h'})
+    jobs.get_due_jobs()
+    assert jobs.get_job(jid)['next_run_at'] == (now + timedelta(hours=2)).isoformat()
+
+
+def test_off_does_not_replay_done_once(store, monkeypatch):
+    directory, _, now = store
+    at = now + timedelta(minutes=10)
+    jid = jobs.create_job('x', at.isoformat(), name='done')['id']
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    with runtime_state.transaction(directory) as conn:
+        row, = occurrence_store.open_for(conn, jid)
+        assert occurrence_store.move(conn, row.id, expect='due', to='done')
+    switch(directory, 'off')
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: at)
+    assert not jobs.get_due_jobs()
+    assert not jobs.claim_job_for_fire(jid)
+
+
+def test_replaced_callback(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    jobs.update_job(jid, {'schedule': 'every 2h'})
+    at = now + timedelta(hours=1)
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: at)
+    assert not jobs.claim_job_for_fire(jid, occurrence=at.isoformat())
+
+
+def test_dispatch_deadline_is_not_schedule(store, monkeypatch):
+    directory, jid, now = store
+    jobs.update_job(jid, {'schedule': '0 9 * * *'})
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    until = now + timedelta(minutes=65)
+    with runtime_state.transaction(directory) as conn:
+        row, = occurrence_store.open_for(conn, jid)
+        occurrence_store.set_hold(conn, row.id, 'dispatch', until.isoformat())
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: until)
+    assert [job['next_run_at'] for job in jobs.get_due_jobs()] == [row.due_at]
+
+
+def test_missed_advances_without_replay(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    with runtime_state.transaction(directory) as conn:
+        row, = occurrence_store.open_for(conn, jid)
+        assert occurrence_store.move(conn, row.id, expect='due', to='missed')
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(hours=2))
+    assert [job['next_run_at'] for job in jobs.get_due_jobs()] == [(now + timedelta(hours=2)).isoformat()]
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_unrelated_write_before_scan(store, monkeypatch, mode):
+    directory, jid, now = store
+    switch(directory, 'on')
+    jobs.get_due_jobs()
+    at = now + timedelta(minutes=30)
+    with runtime_state.transaction(directory) as conn:
+        conn.execute('UPDATE occurrences SET due_at=?', (at.isoformat(),))
+    switch(directory, mode)
+    assert jobs.note_fire_forward_failure(jid, 'transient failure')
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: at)
+    assert [job['id'] for job in jobs.get_due_jobs()] == [jid]
+
+
+def test_shadow_quota_edit_survives_cutover(store, monkeypatch):
+    directory, jid, now = store
+    from cron import quota_hold
+    monkeypatch.setattr(quota_hold, '_hermes_now', lambda: jobs._hermes_now())
+    jobs.update_job(jid, {'schedule': '*/5 * * * *'})
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(minutes=5))
+    assert jobs.get_due_jobs()
+    jobs.advance_next_runs([jid])
+    owner = jobs.claim_job_for_fire(jid, return_job=True)['fire_claim']['by']
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=owner, quota_hold_seconds=3600)
+    jobs.update_job(jid, {'schedule': '*/2 * * * *'})
+    switch(directory, 'on')
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: now + timedelta(minutes=6))
+    assert not jobs.get_due_jobs()
+
+
+def test_failed_callback_can_retry(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, 'on')
+    at = now + timedelta(hours=1)
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: at)
+    owner = jobs.claim_job_for_fire(jid, occurrence=at.isoformat(), return_job=True)['fire_claim']['by']
+    from cron import executions
+    run = executions.create_execution(jid, source='tick', scheduled_instant=at.isoformat())
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=owner)
+    executions.finish_execution(run['id'], success=False, error='failed')
+    monkeypatch.setattr(jobs, '_hermes_now', lambda: at + timedelta(minutes=2))
+    assert jobs.claim_job_for_fire(jid, occurrence=at.isoformat())

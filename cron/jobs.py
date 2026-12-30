@@ -3578,6 +3578,8 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
     job = definition
     _rs.apply_runtime(job, copy.deepcopy(base_runtime))
     _normalize_repeat_completed(job)  # same view load_jobs hands out (a73bd19ead9a)
+    _before_job_edit(job)
+    base_runtime = _rs.split_job(job)[1]
     original_def = _rs.strip_runtime(copy.deepcopy(job))
     original_job = copy.deepcopy(job)  # the baseline *fn* started from (definition + row)
     jobs = [job]
@@ -3803,13 +3805,16 @@ def _commit_occurrences(conn, records):
             conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + jid,) for jid in records])
         return False
     if getattr(_jobs_lock_state, "occ_unavailable", False):
+        conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + jid,) for jid in records])
         return True
     local = {str(j['id']) for j in rows_for_this_host([j for j in records.values() if j])}
     for jid, job in records.items():
         if job is None or jid in local:
             _follow_slots(conn, jid, _slots_of(job), _jobs_lock_state.occ_notes.pop(jid, {}), job or {})
-            if job is None:
-                conn.execute("DELETE FROM mirror_state WHERE k=?", ('occ:' + jid,))
+            if job is not None:
+                conn.execute("INSERT OR IGNORE INTO mirror_state(k,v) VALUES (?,1)", ('occ:' + jid,))
+        if job is None or jid not in local:
+            conn.execute("DELETE FROM mirror_state WHERE k=?", ('occ:' + jid,))
     return True
 
 
@@ -3995,7 +4000,7 @@ def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any
     return [pair for pair in pairs if pair[1] != pair[2]]
 
 
-def _read_slots(local, enabled):
+def _read_slots(local, enabled, *, named=None):
     if not local or not _split_store() or (not enabled and not _runtime_db_path().exists()):
         return {}
     try:
@@ -4004,7 +4009,7 @@ def _read_slots(local, enabled):
                 if not conn or not conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
                     return {}
         with _runtime_txn() as conn:
-            changed, done = occurrence_store.reconcile(conn, local, enabled=enabled)
+            changed, done = occurrence_store.reconcile(conn, local, enabled=enabled, named=named)
         for job in local:
             if str(job['id']) in changed:
                 merged = _rs.overlay_row(job, changed[str(job['id'])])
@@ -5063,6 +5068,14 @@ def _warn_json_mode_with_runtime_db() -> None:
 _MISSING = object()
 
 
+def _before_job_edit(job):
+    # An edit can be the first operation after rollback. Start from the
+    # authoritative slot, not the possibly stale runtime copy.
+    from cron.runs_on import rows_for_this_host
+    if rows_for_this_host([job]):
+        _read_slots([job], _occurrence_mode() == 'on')
+
+
 def _with_job(
     job_id: Any, fn: Callable[[list[dict[str, Any]], int, dict[str, Any]], Any], missing: Any = None
 ) -> Any:
@@ -5076,6 +5089,7 @@ def _with_job(
         jobs = load_jobs()
         for i, job in enumerate(jobs):
             if job.get("id") == job_id:
+                _before_job_edit(job)
                 return fn(jobs, i, job)
     return missing
 
@@ -6955,17 +6969,19 @@ def claim_job_for_fire(
         # scheduler tick ``next_run_at`` is the NEXT occurrence, not the one being run, so
         # stamping it would make completed_occurrence() skip that slot when it arrives.
         from cron.runs_on import rows_for_this_host
-        if _occurrence_mode() != "on":
-            _read_slots(rows_for_this_host([job]), False)
-        else:
+        if _folded_once(job):
+            return False
+        if _occurrence_mode() == "on":
             if not rows_for_this_host([job]):
                 return False
-            decision = _read_slots([job], True).get(str(job_id))
+            decision = _read_slots([job], True, named=scheduled_instant(occurrence)).get(str(job_id))
             if decision and decision.blocked and not (force or manual):
                 return False
             latest = decision.latest if decision else None
             if latest and (named := scheduled_instant(occurrence)) and named <= latest:
-                return False
+                if named < latest or not occurrence_store.retryable_attempt(str(job_id), named):
+                    return False
+                latest = None  # the execution ledger below still vetoes completed and in-flight runs
             if _jobs_lock_state.occ_unavailable and job.get("schedule", {}).get("kind") == "once":
                 return False
             slot, cause = extra_fire.slot_used(job, now, force or manual)
@@ -7664,6 +7680,11 @@ def _warn_oneshot_ledger_unavailable(job: dict[str, Any]) -> None:
         "retiring it this tick", job.get("name"), jid, job.get("next_run_at"))
 
 
+def _folded_once(job):
+    return ((job.get('schedule') or {}).get('kind') == 'once' and not job.get('next_run_at')
+            and job.get('last_run_at') and not job.get('fire_claim'))
+
+
 def _settle_completed_oneshot(job: dict[str, Any], scan: _DueScan, completed_at: str) -> None:
     """Persist terminal completion for a one-shot the ledger proves ran, so the record stops
     re-evaluating every tick and the retention sweep can prune it. Idempotent: a finite budget
@@ -7894,6 +7915,9 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
             # A run killed by the gateway restart drain re-fires once, staggered (#1301/#1548).
             if getattr(_jobs_lock_state, "occ_unavailable", False) and job.get("schedule", {}).get("kind") == "once":
                 _warn_oneshot_ledger_unavailable(job)
+                continue
+            if _folded_once(job) and not job.get('replay_pending'):
+                _settle_completed_oneshot(job, scan, job['last_run_at'])
                 continue
             if _apply_restart_requeue(job, raw_jobs, scan.now, requeue_fired):
                 scan.needs_save = True

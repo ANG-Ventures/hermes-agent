@@ -248,6 +248,15 @@ class ClaimLost(Exception):
     """The conditional update lost; roll back the job fields with it."""
 
 
+def retryable_attempt(jid, instant):
+    # A finished attempt is not necessarily a successful execution.
+    from cron.executions import _transaction
+    with _transaction() as ledger:
+        return ledger.execute(
+            "SELECT 1 FROM executions WHERE job_id=? AND scheduled_instant=? "
+            "AND status IN ('failed','unknown','cancelled') LIMIT 1", (jid, instant)).fetchone() is not None
+
+
 def newest_done(conn: sqlite3.Connection, jid: str) -> Optional[str]:
     # An extra manual run (including its retries) never consumes a scheduled slot.
     with _store_errors():
@@ -295,7 +304,8 @@ def _project(job, rows):
     if not waiting:
         return
     row = next((r for r in waiting if r.cause in ('manual', 'requeue', 'replay')), waiting[0])
-    at = row.not_before or row.due_at
+    # Dispatch and spread delay eligibility, never the nominal cron instant.
+    at = row.not_before if row.hold_reason == 'quota' and row.not_before else row.due_at
     if scheduled_instant(job.get('next_run_at')) != at:
         job['next_run_at'] = at
     if row.cause in ('manual', 'requeue', 'replay'):
@@ -320,23 +330,51 @@ def _adopt(conn, job, jid):
             if row.cause != slots.cause and row.cause not in ('requeue', 'replay'):
                 move(conn, row.id, expect=row.state, to='cancelled')
                 continue
-        if row.state == 'held' and not job.get('quota_hold_until') and not job.get('unreachable_retry'):
+        if row.state == 'held' and row.hold_reason != 'quota' and not job.get('unreachable_retry'):
             move(conn, row.id, expect='held', to='due')
     _follow_slots(conn, jid, slots, {}, job)
 
 
-def reconcile(conn, local, *, enabled):
+def _advance_closed(conn, job, jid, latest, enabled):
+    from cron.jobs import _stamp_next_run_expr, compute_next_run, _follow_slots, _slots_of
+
+    slots = _slots_of(job)
+    at = slots.next_at
+    if not at or slots.cause != 'schedule' or slots.owner:
+        return
+    schedule = job.get('schedule') or {}
+    if not enabled and latest and latest >= at:
+        if schedule.get('kind') == 'once':
+            # enabled/state are definitions, not SQLite runtime fields. Persist
+            # the consumed slot first, even if the definition save is interrupted.
+            job['next_run_at'] = None
+            job['last_run_at'] = job.get('last_run_at') or latest
+            _follow_slots(conn, jid, _slots_of(job), {}, job)
+            return
+        after = latest
+    elif schedule.get('kind') in ('interval', 'cron') and conn.execute(
+            "SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule' AND state='missed'",
+            (jid, at)).fetchone():
+        after = at
+    else:
+        return
+    if nxt := compute_next_run(schedule, after, timezone=job.get('timezone')):
+        job['next_run_at'] = nxt
+        _stamp_next_run_expr(job)
+        _follow_slots(conn, jid, _slots_of(job), {}, job)
+
+
+def reconcile(conn, local, *, enabled, named=None):
     """Per-job authority survives process restarts and partial (runs_on) scans.
     Publish the direction together with all repairs, never before them.
     """
     from cron import runtime_state as rs
     changed = {}
     done = {}
-    active = {k for k, in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*'")} if len(local) > 1 else None
     for job in local:
         jid = str(job['id'])
         marker = 'occ:' + jid
-        known = marker in active if active is not None else conn.execute(
+        known = conn.execute(
             "SELECT 1 FROM mirror_state WHERE k=?", (marker,)).fetchone()
         if not known:
             if not enabled:
@@ -346,11 +384,17 @@ def reconcile(conn, local, *, enabled):
         rows = open_for(conn, jid)
         copy = dict(job)
         _project(copy, rows)
+        latest = newest_done(conn, jid)
+        if not rows or not enabled:
+            _advance_closed(conn, copy, jid, latest, enabled)
+            rows = open_for(conn, jid)
         if copy != job:
             changed[jid] = rs.split_job(copy)[1]
         if enabled:
-            latest = newest_done(conn, jid)
-            done[jid] = Decision(latest, _blocked(copy, rows, latest))
+            stale = named and conn.execute(
+                "SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule' "
+                "AND state IN ('cancelled','missed')", (jid, named)).fetchone()
+            done[jid] = Decision(latest, bool(stale) or _blocked(copy, rows, latest))
         else:
             conn.execute('DELETE FROM mirror_state WHERE k=?', (marker,))
     if changed:
