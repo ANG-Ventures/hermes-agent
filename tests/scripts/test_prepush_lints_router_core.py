@@ -67,6 +67,14 @@ def test_a_push_that_adds_a_router_core_finding_is_refused(repo, files, check, s
     assert f"=== {check} ===" in done.stderr and said in done.stderr, done.stderr
 
 
+@pytest.mark.parametrize(("name", "said"), [("lint-registry-parity.py", "FAIL lint-registry-parity.py"), ("PIN.json", "FAIL PIN.json")])
+def test_a_push_that_deletes_a_pinned_file_is_refused(repo, name, said):
+    _git(repo, "rm", "-q", f"{_CORE}/{name}")
+    _git(repo, "commit", "-q", "-m", "delete")
+    done = _push(repo, _git(repo, "rev-parse", "HEAD").strip())
+    assert done.returncode == 1 and said in done.stderr, done.stderr
+
+
 def test_mains_own_finding_does_not_refuse_a_push_that_moves_or_shrinks_it(repo):
     two = _SPAWN.format("old") + "    subprocess.run(['ssh', host, 'x'])\n"
     _commit(repo, {"agent/red.py": two})

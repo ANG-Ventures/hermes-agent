@@ -40,7 +40,9 @@ WHY_MIN = 20  # limit-reason: hermes-home scripts/prepush-lints.py WHY_MIN
 WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
 _CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
 _BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
-_SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
+_SNAPSHOT = re.compile(r"\S*hermes-check-(?:tree-[^/\\\s]+[/\\]tree|slice-[^/\\\s]+)[/\\]?")
+# Any other temp path: a lint's self-test prints the random names it made, and main can be red on one.
+_TEMP = re.compile(re.escape(tempfile.gettempdir()) + r"[/\\][^\s'\":;,)]*")
 # ``:27:5`` or ``:27,31`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits
 # inside a name, a rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+|(?:,\d+)+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
@@ -165,7 +167,7 @@ def _comparable(lines):
         counts = [int(number) for number in over.groups() if number] if over else []
         weight = max(1, abs(counts[0] - counts[1])) if over else \
             int(unlisted.group(1) or unlisted.group(2)) if unlisted else 1
-        line = _UNLISTED.sub("unlisted", _OVER_CAP.sub("over", _SNAPSHOT.sub("", line)))
+        line = _UNLISTED.sub("unlisted", _OVER_CAP.sub("over", _TEMP.sub("TEMP", _SNAPSHOT.sub("", line))))
         out[_POSITION.sub("N", line).strip()] += weight
     return out
 

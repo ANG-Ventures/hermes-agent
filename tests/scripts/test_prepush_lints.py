@@ -7,12 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from tests.scripts.test_code_health_cli import REPO, _add_engine, _commit, _env, _git, _init, _load_checker, _write
 
+_TMP = tempfile.gettempdir()
 _KEY = "def same(task_id, other):\n    return task_id.lower() == other\n"
 _BAD_SHEBANG = "#!/bin/" + "bash\n"  # split: the shebang guard reads this file too
 _EXTRA = ("scripts/prepush-lints.py", "scripts/check_identifier_key_compare.py")
@@ -103,6 +105,9 @@ def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
     ("  a.py: 2 host-load comparisons, baseline 3 (lower it)", "  a.py: 1 host-load comparisons, baseline 3 (lower it)", False),
     ("a.py: f ssh: row is stale (count 3, 1 ungated now): x", "a.py: f ssh: row is stale (count 3, 2 ungated now): x", True),
     ("a.py: f ssh: row is stale (count 3, 2 ungated now): x", "a.py: f ssh: row is stale (count 3, 1 ungated now): x", False),
+    # the random names a self-test makes are not the finding
+    (f"FAIL {_TMP}/lint-ab12cd34/x.sh: denied", f"FAIL {_TMP}/lint-zz98yy76/x.sh: denied", False),
+    (f"FAIL {_TMP}/hermes-check-slice-ab12/a.py: x", f"FAIL {_TMP}/hermes-check-slice-zz98/b.py: x", True),
     # advice a cleanup sets off is not a finding
     ("FAIL b.py: x\nnote: a.py: 2 < baseline 3; lower the row", "FAIL b.py: x", False),
     ("b.py:1: x\nadvisory: a.py: baseline says 3, now 2: shrink", "b.py:1: x", False),
