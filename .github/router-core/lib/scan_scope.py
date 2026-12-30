@@ -20,12 +20,18 @@ from __future__ import annotations
 NON_LIVE_PREFIXES = ("scripts/retired/", "scripts/attic/")
 
 
-def is_live_source(relpath) -> bool:
-    """False for a path under a non-live tree. `relpath` is repo-relative (os.sep or '/', leading './' ok)."""
+def is_live_source(relpath, retired_dirs=False) -> bool:
+    """False for a path under a non-live tree. `relpath` is repo-relative (os.sep or '/', leading './' ok).
+
+    retired_dirs=True also drops a path under a `retired/` directory below the top level (launchd-mirror/retired/,
+    fleet/retired/, fleet/launchd/mem0/retired/): for a lint that walks plist or fleet trees (apple-sqlite-reader-lint,
+    t_73737411). Off by default: the other callers' verdicts on those paths are unchanged."""
     rel = str(relpath).replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
     rel = rel.lstrip("/")
+    if retired_dirs and "/retired/" in rel:
+        return False
     return not any(rel == p.rstrip("/") or rel.startswith(p) for p in NON_LIVE_PREFIXES)
 
 

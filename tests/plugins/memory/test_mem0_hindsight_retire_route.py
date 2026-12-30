@@ -8,6 +8,15 @@ from tests.plugins.memory.test_mem0_hindsight_backend import NEW, OLD, _call, _r
 stores, make, turn = backend.stores, backend.make, backend.turn   # its fixtures
 
 
+FORGOTTEN = ("[FORGOTTEN]", "[SCRUBBED]", "[secret-scrubbed]")   # fleet_records.TOMBSTONES; all but the first are scrub marks
+
+
+def _scrubbed(fact):
+    """fleet_ops.scrubbed"""
+    return (any(mark in (fact["invalidation_reason"] or "") for mark in FORGOTTEN[1:])
+            or str(fact["metadata"].get("capture_scrubbed") or "").strip().lower() not in ("", "false", "0", "no", "off", "null", "none"))
+
+
 class _Typed(backend._Hindsight):
     typed = True   # FLEET_RECORDS=read: the route is there. What it hides has no reason text here
 
@@ -17,7 +26,9 @@ class _Typed(backend._Hindsight):
         if body.get("restore"):
             if body["document_id"] not in self.docs:
                 return 404, {"detail": "Document not found"}
-            back = [k for k, f in mine.items() if f["state"] == "invalidated" and f.get("kind") == "forgotten"]
+            # what has no row is typed by its reason text, and what says that a secret was scrubbed stays hidden
+            back = [k for k, f in mine.items() if f["state"] == "invalidated" and not _scrubbed(f)
+                    and (f.get("kind") or ("forgotten" if (f["invalidation_reason"] or "").startswith(FORGOTTEN) else "")) == "forgotten"]
             for k in back:
                 self.facts[k].update(state="valid", kind=None, successor=None, note=None)
             return 200, {"document_id": body["document_id"], "restored": back}
@@ -111,6 +122,47 @@ def test_what_the_route_refuses_is_forgotten_as_before(stores, make, reason, fac
     hs.retain({"document_id": "d", "content": "\n".join(f"fact {i}" for i in range(facts))})
     assert _call(make("hindsight"), "memory_forget", memory_id="d", reason=reason)["results"][0]["facts"] == facts
     assert _asked(hs) == ["PATCH"] * facts and _reasons(hs) == {f"[FORGOTTEN] {reason}"}
+
+
+@pytest.mark.parametrize("route_was, reason, facts", [(False, "moved", 2), (True, "superseded_by:x", 2), (True, "moved", 501)])
+def test_what_was_hidden_by_patch_comes_back_through_the_route(stores, make, route_was, reason, facts):
+    """Such a fact has no typed row: the route reads its reason text."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "\n".join(f"fact {i}" for i in range(facts))})
+    p, hs.typed = make("hindsight"), route_was
+    _call(p, "memory_forget", memory_id="d", reason=reason)
+    assert _asked(hs)[-facts:] == ["PATCH"] * facts and hs.live("d") == []
+    hs.typed = True
+    hs.calls.clear()
+    out = _call(p, "memory_forget", memory_id="d", restore=True)
+    assert (out["result"], out["facts"], len(hs.live("d"))) == ("restored", facts, facts)
+    assert _asked(hs) == [{"bank_id": "ace", "document_id": "d", "restore": True}]
+
+
+def test_a_restore_that_brings_nothing_back_says_so(stores, make):
+    """The store keeps a fact hidden whose reason holds a scrub mark."""
+    _, hs, home = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo"})
+    p = make("hindsight")
+    _call(p, "memory_forget", memory_id="d", reason="was [secret-scrubbed]")
+    out = _call(p, "memory_forget", memory_id="d", restore=True)
+    assert out == {"tool": "memory_forget", "result": "nothing eligible to restore", "id": "d", "facts": 0} and hs.live("d") == []
+    row = backend._ledger(home)[-1]
+    assert (row["op"], row["rows"], row["facts"], row["outcome"]) == ("restore", 0, 0, "noop")
+
+
+@pytest.mark.parametrize("ids", ["x", {"x": 1}, None, [1], [["x"]], ["not asked"]])
+def test_a_malformed_200_is_no_clear_answer(stores, make, monkeypatch, ids):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "one\ntwo"})
+    p, asked = make("hindsight"), [f"fact:{k}" for k in hs.facts]
+    monkeypatch.setattr(hs, "retire", lambda body: (200, {"document_id": "d", "retired": ids, "restored": ids}))
+    row, = _call(p, "memory_forget", memory_id="d")["results"]
+    assert (row["outcome"], row["facts_unknown"]) == ("fail", asked) and "no clear answer" in row["error"]
+    if ids != ["not asked"]:   # a restore of a document names no facts, so any id may be one of its
+        hs.facts[asked[0][5:]].update(state="invalidated", invalidation_reason="[FORGOTTEN]")
+        assert "may NOT have been" in _call(p, "memory_forget", memory_id="d", restore=True)["error"]
+    assert "PATCH" not in _asked(hs)
 
 
 def test_a_fact_that_is_gone_does_not_keep_the_others_live(stores, make, monkeypatch):

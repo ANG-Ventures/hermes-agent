@@ -6,6 +6,7 @@ fixture).
 """
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -13,7 +14,8 @@ import pytest
 from gateway import kanban_boomerang_yes as yes
 from hermes_cli import kanban_db as kb
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    REPO, _card, _claims, _green, _human_handback, _sub, _tick, _turn_kinds, _verdict, ah, env as wake_env,
+    REPO, _card, _claims, _green, _human_handback, _kill, _reconcile, _run, _sub, _tick, _turn_kinds,
+    _verdict, ah, env as wake_env,
 )
 
 HEAD = "c" * 40
@@ -112,4 +114,46 @@ def test_the_executor_refuses_approve_under_a_hold_the_claim_never_saw(env, comm
     _comment(tid, "apollo", comment)
     res = ah.execute_verdict(entry, _verdict(entry, "approve", head=HEAD, summary="read passes"))
     assert len(stamps) == stamped and res["action"] == ("approve" if stamped else "surface"), res
-    assert stamped or "merge-hold" in res["degraded"]
+    assert stamped or ("merge-hold" in res["degraded"] and res.get("surface") and not res.get("stale")), res
+
+
+def _hold_after_handback(tid, body) -> None:
+    """The operator's comment a second after the handback, as the board stores it: the row and its event."""
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        at = conn.execute("SELECT MAX(created_at) FROM task_events WHERE task_id = ? AND kind = 'review_requested'",
+                          (tid,)).fetchone()[0] + 1
+        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                     (tid, "apollo", body, at))
+        conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+                     (tid, "commented", json.dumps({"author": "apollo", "len": len(body)}), at))
+
+
+@pytest.mark.parametrize("bodies, stale", [
+    (["merge-hold: I read it first"], False),
+    (["merge-hold: I read it first", "The deploy window is Thursday."], False),
+    (["merge-hold: I read it first", "close-on: the readback"], True),   # the owner's own close line still answers it
+])
+def test_a_hold_posted_while_the_gateway_was_down_wakes_the_owner_once(env, bodies, stale):
+    """t_6586667c (Prism 8ad8031bb120): the restarted claim's cursor is past the hold, so the executor's own read of
+    the comments refuses the approve; the hold was then read as the owner's answer and the wake was dropped."""
+    stamps = []
+    mp = env["monkeypatch"]
+    mp.setattr(ah.wake_queue, "read_cap", lambda: 0)   # kanban max_concurrent 0: no wait, so no second classification
+    mp.setattr(yes, "pr_read_fn", lambda _repo, _n: {"state": "open", "draft": False, "head": HEAD})
+    mp.setattr(yes, "stamp_fn", lambda *a: (stamps.append(a) or True, "RELEASE=merged"))
+    tid, turns = _held_handback(env, 3226)
+    [first] = env["dispatched"]
+    assert turns == []
+    _kill(env, first)   # the gateway stops during the child run
+    for body in bodies:
+        _hold_after_handback(tid, body)
+    _reconcile(env)
+    retry = env["dispatched"][-1]
+    assert retry["restart_redispatch"] and retry["cursor_event_id"] > first["cursor_event_id"]
+    _run(env, retry, "completed", _verdict(retry, "approve", head=HEAD, summary="read passes"))
+    claim = _claims()[retry["key"]]
+    assert stamps == [] and claim["outcome"] == ("stale" if stale else "surfaced"), claim
+    delivered = [t.text for t in env["adapter"].handled]
+    assert len(delivered) == (0 if stale else 1), delivered
+    assert stale or (tid in delivered[0] and "merge-hold" in delivered[0] and "read passes" in delivered[0])
+    assert ah.BoomerangWakeState().handbacks() == {}

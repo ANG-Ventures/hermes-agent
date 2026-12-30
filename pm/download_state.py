@@ -33,10 +33,12 @@ def partial_lock(root: Path, key: str, *, cancelled=None, wait: bool = True):
 GC_GRACE_SECONDS = 6 * 60 * 60
 
 
-def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS) -> None:
-    """Do not let a GC snapshot race a downloader acquiring ownership."""
+def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry_run: bool = False) -> list[Path]:
+    """Do not let a GC snapshot race a downloader acquiring ownership. Returns the files removed,
+    or with ``dry_run`` the files that would be."""
+    removed: list[Path] = []
     if not root.is_dir():
-        return
+        return removed
     keys = {path.stem for path in root.iterdir() if path.suffix in {".part", ".ranges"}}
     now = time.time()
     for key in sorted(keys):
@@ -48,6 +50,10 @@ def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS) -> 
                 if any(path.exists() and grace_seconds > 0 and now - path.stat().st_mtime < grace_seconds for path in pair):
                     continue
                 for path in pair:
-                    path.unlink(missing_ok=True)
+                    if path.exists():
+                        if not dry_run:
+                            path.unlink(missing_ok=True)
+                        removed.append(path)
             except OSError:
                 continue  # An inaccessible partial is not evidence it is unused.
+    return removed
