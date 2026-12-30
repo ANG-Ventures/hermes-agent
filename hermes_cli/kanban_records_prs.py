@@ -69,7 +69,7 @@ def _read_links(conn, tail, params):
         board = board_for_conn(conn) or "snapshot"
         cur = conn.execute(f"SELECT * FROM card_prs {tail}", params)
         names = [col[0] for col in cur.description]
-        return [CardPr(**dict(zip(names, row)), board=board) for row in cur]
+        return [rec.typed(CardPr, names, row, board=board) for row in cur]
 
 
 def cards_for_pr(repo: str, number: int, *, open_only: bool = True,

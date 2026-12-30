@@ -470,6 +470,7 @@ def test_replay_into_a_board_without_the_table_says_so(conn, monkeypatch, tmp_pa
     assert _cli("records", "close", "waive", tid, "cancelled") == 0
     result = _recover(conn, snapshot)
     assert (result.closes_restored, result.closes_dropped) == (0, 1)
+    assert "0 close conditions restored (1 dropped)" in str(result)
 
 
 def test_granted_settlement_outlives_the_grant(conn, monkeypatch):
@@ -704,9 +705,8 @@ def test_a_gate_rebuilt_from_its_comment(conn, monkeypatch, tmp_path, version):
     db.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "Prism 32d81436b704: replay skips a close written while the clock is set back behind the snapshot's newest timestamp"))
 def test_replay_applies_a_close_written_while_the_clock_was_set_back(conn, monkeypatch, tmp_path):
+    """Prism 32d81436b704: the line is older than the snapshot's newest second, and stands after it in the file."""
     monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
     now = int(kb.time.time()) + 5
 
@@ -718,12 +718,88 @@ def test_replay_applies_a_close_written_while_the_clock_was_set_back(conn, monke
     tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
     snapshot = _snapshot(conn, tmp_path)
     clock(now - 0.5)
+    kb.add_comment(conn, tid, "worker", "it loads")
     assert _cli("records", "close", "met", tid, "page loaded") == 0
     before, events = close.close_condition(tid), _close_events(conn)
     if (before.state, len(events)) != ("met", 1):
         raise RuntimeError("the live board must be met before the recovery")   # not the expected failure
     _recover(conn, snapshot)
     assert (close.close_condition(tid), _close_events(conn)) == (before, events)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["it loads"]
+
+
+@pytest.mark.parametrize("journaled", [True, False])
+def test_a_lost_close_stays_lost_with_the_clock_set_back(conn, monkeypatch, tmp_path, journaled):
+    """The board was restored without its journal and used again. The lost close stands before what came next, and when
+    the journal was off then, nothing tells the two histories apart but the time."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    first = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(kb.time, "time", lambda: now - 9.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    with sqlite3.connect(first) as copy:
+        copy.backup(conn)
+    copy.close()
+    with monkeypatch.context() as m:
+        if not journaled:
+            m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        kb.add_comment(conn, tid, "worker", "still working on it")
+    _recover(conn, _snapshot(conn, tmp_path))
+    assert close.close_condition(tid).state == "open" and not _close_events(conn)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["still working on it"]
+
+
+def test_a_comment_an_older_replay_renumbered_does_not_come_twice(conn, monkeypatch, tmp_path):
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    tid, lost = kb.create_task(conn, title="live"), kb.create_task(conn, title="lost")
+    for n in range(3):
+        kb.add_comment(conn, lost, "worker", f"note {n}")
+    cid = kb.add_comment(conn, tid, "worker", "looks fine")
+    conn.execute("DELETE FROM task_comments WHERE task_id=?", (lost,))
+    conn.execute("UPDATE task_comments SET id=1 WHERE id=?", (cid,))   # as a replay before #2306 left it
+    snapshot = _snapshot(conn, tmp_path)
+    twin = kb.add_comment(conn, tid, "worker", "looks fine")   # a second post in that second is no copy
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [1, twin]
+
+
+def test_an_older_build_reads_a_board_a_newer_one_opened(conn, monkeypatch):
+    from hermes_cli import kanban_db_waits as waits, kanban_records_decisions as decisions
+    from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs, kanban_run_workers as workers
+
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    pr = {"repo": "a/b", "number": 1}
+    for table, row in {
+        "card_prs": {**pr, "task_id": tid, "role": "implements", "source": "verb", "created_at": 1},
+        "pr_holds": {**pr, "task_id": tid, "blocks": "all", "cause": "label", "reason": "r", "set_by": "a",
+                     "set_proof": "operator", "set_at": 1},
+        "decisions": {**pr, "task_id": tid, "kind": "ruling", "subject": "s", "value": "v", "by_actor": "a",
+                      "proof": "operator", "created_at": 1},
+        "task_waits": {"task_id": tid, "scope": "park", "kind": "ruling", "release_by": "operator", "source": "event",
+                       "opened_at": 1},
+        "run_workers": {"run_id": 1, "task_id": tid, "process_host": "h", "pid": 1, "fingerprint": "f",
+                        "recorded_by": "worker", "state": "live", "spawned_at": 1},
+        "pr_changes": {**pr, "head_sha": "c" * 40, "base_ref": "main", "merge_base": "b", "change_id": "i",
+                       "proof": "first", "computed_at": 1},
+    }.items():
+        conn.execute(f"INSERT INTO {table}({', '.join(row)}) VALUES({', '.join('?' * len(row))})", list(row.values()))
+    reads = {
+        "close_conditions": lambda: [close.close_condition(tid)],
+        "card_prs": lambda: prs.prs_for_card(tid) + prs.prs_for_card(tid, conn=conn),
+        "pr_holds": lambda: state.active_holds("a/b", 1, "c" * 40, approval_kind="operator"),
+        "decisions": lambda: decisions.decisions(task_id=tid) + decisions.decisions(task_id=tid, conn=conn),
+        "task_waits": lambda: waits.open_waits(conn, tid),
+        "run_workers": lambda: workers.for_run(conn, 1),
+        "pr_changes": lambda: [state.change_of("a/b", 1, "c" * 40)],
+    }
+    before = {table: read() for table, read in reads.items()}
+    for table in reads:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN from_a_newer_build TEXT DEFAULT 'x'")
+    assert {table: read() for table, read in reads.items()} == before
+    assert all(rows and None not in rows for rows in before.values()), before
 
 
 def test_replay_does_not_bring_back_a_close_the_live_board_lost(conn, monkeypatch, tmp_path):
@@ -759,13 +835,21 @@ _ROW = {"task_id": "x", "kind": "manual", "state": "met", "set_by": "apollo", "p
     (0, "close_record", {"action": ["met"], "through_comment": [7]}, ["good"], 0),
     (0, "close_condition", {k: v for k, v in _ROW.items() if k != "set_by"}, ["good"], 1),
     (0, "close_condition", "met", ["good"], 1),
+    (0, "close_condition", {**_ROW, "state": "bogus"}, ["good"], 1),
+    (0, "close_condition", {**_ROW, "kind": ["merge"]}, ["good"], 1),
+    (0, "close_condition", {**_ROW, "evidence": {"a": 1}}, ["good"], 1),
+    (0, "close_condition", {**_ROW, "set_at": 2**70}, ["good"], 1),
 ])
 def test_one_odd_journal_line_costs_only_itself(conn, home, tmp_path, age, kind, payload, bodies, dropped):
     rec.switch(home)
     tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
-    snapshot = _snapshot(conn, tmp_path)
     now = kb.time.time() + 5   # later than the snapshot's newest second
-    journal.append("default", tid, kind, payload, ts=now - age)
+    if age:
+        journal.append("default", tid, kind, payload, ts=now - age)
+        kb.create_task(conn, title="after that line")
+    snapshot = _snapshot(conn, tmp_path)
+    if not age:
+        journal.append("default", tid, kind, payload, ts=now)
     journal.append("default", other, "close_condition", {**_ROW, "task_id": other}, ts=now)
     journal.append("default", tid, "comment_body", {"comment_id": 7, "author": "a", "body": "good"}, ts=now)
     result = _recover(conn, snapshot)
@@ -773,3 +857,14 @@ def test_one_odd_journal_line_costs_only_itself(conn, home, tmp_path, age, kind,
     assert conn.execute("SELECT id FROM task_comments WHERE body='good'").fetchone()[0] == 7
     assert [tuple(r) for r in conn.execute("SELECT task_id, state FROM close_conditions")] == [(other, "met")]
     assert (result.closes_restored, result.closes_dropped) == (1, dropped)
+
+
+def test_a_full_disk_ends_the_recovery(conn, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    with sqlite3.connect(_snapshot(conn, tmp_path)) as db:
+        replay = close.Replay(db, [])
+        assert replay.took("close_condition", tid, {**_ROW, "evidence": "x" * 10**6})
+        db.execute(f"PRAGMA max_page_count={db.execute('PRAGMA page_count').fetchone()[0]}")
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            replay.finish()
+    db.close()

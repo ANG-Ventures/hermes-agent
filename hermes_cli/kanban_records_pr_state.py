@@ -89,7 +89,7 @@ def active_holds(repo, number, head, *, carried_from=None, approval_kind):
                      WHERE repo=? AND number=? AND role='implements' AND ended_at IS NULL)) ORDER BY h.id''',
                                  (*key, slug == kb.DEFAULT_BOARD, *key))
                 for row in rows:
-                    h = Hold(**dict(row), board=slug)
+                    h = rec.typed(Hold, row.keys(), row, board=slug)
                     if h.blocks == 'derived' and approval_kind not in ('derived', 'pipeline', 'owner', 'verifier'):
                         continue
                     heads = (head, carried_from) if h.held_head else (head,)
@@ -113,7 +113,7 @@ def _default_rows(cls, table, tail, args):
         with kb.connect_closing(path, readonly=True) as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise rec.RecordsAbsent(f'{path}: no {table}')
-            return [cls(**dict(row), board=kb.DEFAULT_BOARD) for row in
+            return [rec.typed(cls, row.keys(), row, board=kb.DEFAULT_BOARD) for row in
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 

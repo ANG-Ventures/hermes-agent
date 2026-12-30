@@ -46,6 +46,15 @@ order in the file: a board write puts its lines there once the lock is free. :fu
 the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order.
 ``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
+
+``close_condition`` lines carry a whole row of ``close_conditions``, and only a build that has hermes-agent#2306
+(dbb7b9fc8aa) writes or understands them:
+
+* Replay a journal that has such lines with a build that has #2306. An older one restores each line as an audit event
+  and leaves the row as the snapshot had it.
+* For close rows a journal is complete only from the time on when every process that writes the board runs #2306.
+  Older builds wrote the row and no line, with ``records.close`` in ``shadow`` or ``on``, so nothing restores a gate
+  or a settlement of that time: take a snapshot after the last process was updated, and restore from that or a newer one.
 """
 
 from __future__ import annotations
@@ -256,10 +265,20 @@ def _note_failure(exc: BaseException, lost: int = 0) -> None:
         _stats["last_error"] = exc.__class__.__name__ + ": " + str(exc)
 
 
+def stamp(record: dict) -> float:
+    """The ``ts`` of a line; 0 when it has none that can be read."""
+    try:
+        return float(record.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
     """Yield journal records for ``board``, oldest first: in ``seq`` order, which is the commit order. A record
     without a ``seq`` (older code wrote it) keeps its place in the file, and so does one that got there more than
     60 s after its commit (``_REORDER_NS``): sorting those too would mean holding the whole file.
+
+    Each record gets its place in the file as ``pos``: the only order that no clock can turn round.
 
     A torn line -- the expected shape after a crash mid-write or a short write --
     is skipped, not raised on. Anything else malformed is skipped too: a
@@ -269,6 +288,7 @@ def read_entries(board: Optional[str], *, since: float = 0.0) -> Iterator[dict]:
     late: List[Tuple[int, int, dict]] = []      # a heap; the count keeps equal keys in file order
     newest = 0
     for n, record in enumerate(_file_entries(board, since)):
+        record["pos"] = n
         seq = record.get("seq")
         if not late and not isinstance(seq, int):       # the lines from before ``seq``, gigabytes of them: not held here
             yield record

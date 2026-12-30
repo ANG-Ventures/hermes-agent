@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
-from hermes_cli import kanban_close_on_guard as guard
+from hermes_cli import kanban_close_on_guard as guard, kanban_journal
 
 _CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
 _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
@@ -21,6 +22,11 @@ _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
 _CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
 JOURNAL_KIND = "close_condition"
 EVENT_KIND = "close_record"
+_KINDS, _STATES = ("merge", "manual", "evidence"), ("open", "met", "waived")
+# What one odd row can raise: a constraint, a value SQLite cannot take, text that is not UTF-8 (a ValueError). Anything
+# else is a fault of the file or the disk.
+_ODD_ROW = (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError, sqlite3.ProgrammingError, OverflowError,
+            ValueError)
 
 
 @dataclass(frozen=True)
@@ -175,18 +181,58 @@ class Replay:
 
     def __init__(self, conn: sqlite3.Connection, entries: Iterable[dict]) -> None:
         self._conn = conn
-        last_id = max((self._named_id(r) for r in entries), default=0)
-        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
-            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
-        self._rows: dict[str, dict] = {}
-        self._dropped = 0
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
                          if "seq" in self._columns else ())
+        self._newest = self._newest_event()
+        self._matched, self._end = False, -1
+        self._own: set[int] = set()   # comments that have the id their journal line names
+        last_id = 0
+        for record in entries:
+            last_id = max(last_id, self._named_id(record))
+            self._look(record)
+        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
+        self._rows: dict[str, dict] = {}
+        self._dropped = 0
         self._had_events = Counter((r[0], r[1], str(r[2]), _id(r[3])) for r in conn.execute(
             "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
             "FROM task_events WHERE kind=?", (EVENT_KIND,)))
+
+    def _newest_event(self) -> tuple | None:
+        row = self._conn.execute(
+            "SELECT task_id, kind, created_at, payload FROM task_events ORDER BY id DESC LIMIT 1").fetchone()
+        try:
+            payload = json.loads(row[3] or "{}") if row else None
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        payload.pop("replayed", None)   # an earlier recovery added it
+        return row[0], row[1], row[2], payload
+
+    def _look(self, record: dict) -> None:
+        """Find where in the file the snapshot ends, and which comments kept their id."""
+        tid, kind, payload = record.get("task_id"), record.get("kind"), record.get("payload") or {}
+        if not isinstance(payload, dict):
+            return
+        event = (tid, kind) == (self._newest or ())[:2] and payload == self._newest[3] and (
+            self._newest[2] <= kanban_journal.stamp(record) < self._newest[2] + 1)
+        self._matched = self._matched or event
+        if event or kind == JOURNAL_KIND and isinstance(tid, str) and tid in self._had and payload.get("seq") == self._had[tid]:
+            self._end = max(self._end, record.get("pos", -1))
+        if kind == "comment_body" and (cid := _id(payload.get("comment_id"))):
+            row = self._conn.execute("SELECT task_id, body, created_at FROM task_comments WHERE id=?", (cid,)).fetchone()
+            if row and tuple(row) == (tid, payload.get("body"), payload.get("created_at") or row[2]):
+                self._own.add(cid)
+
+    def after_snapshot(self, record: dict) -> bool:
+        """Was the line written after the last one the snapshot has? By its place in the file, so a clock that was set
+        back does not hide it. A write that a restore without the journal took away stands before the lines of what the
+        board did next, so it stays away. No answer (False) when the snapshot's newest event has no line: the journal
+        was off, or something wrote past it, and then only the time is left to go by."""
+        return self._matched and record.get("pos", -1) > self._end
 
     @staticmethod
     def _named_id(record: dict) -> int:
@@ -203,10 +249,24 @@ class Replay:
         cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
+    def has_comment(self, payload: dict, equal: list[int]) -> bool:
+        """Is the comment on the board? ``equal``: the ids of the comments with its card, author, text and second. One
+        under an id that is not its own is the copy an earlier recovery renumbered, and stands for one line. One under
+        its own id is another post, unless this line's id is not free."""
+        if _id(payload.get("comment_id")) in equal:
+            return True
+        if copies := [cid for cid in equal if cid not in self._own]:
+            self._own.add(copies[0])
+            return True
+        return bool(equal) and self.comment_id(payload) is None
+
+    def restored(self, cid: int) -> None:
+        self._own.add(cid)
+
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:
             return False
-        if not isinstance(payload.get("seq"), int):
+        if not (isinstance(payload.get("seq"), int) and payload.get("kind") in _KINDS and payload.get("state") in _STATES):
             self._drop(tid, "not a row")
         elif tid:
             self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
@@ -223,7 +283,8 @@ class Replay:
         return self._had_events[key] >= 0
 
     def finish(self) -> tuple[int, int]:
-        """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
+        """``(restored, dropped)``. A snapshot from before the table has no place for the rows. A fault of the file or
+        the disk ends the recovery: it is not the row's."""
         if not self._columns:
             if self._rows:
                 logging.getLogger(__name__).warning(
@@ -238,11 +299,10 @@ class Replay:
                                    f"VALUES({', '.join('?' * len(self._columns))})",
                                    [{**row, "task_id": tid}.get(c) for c in self._columns])
                 restored += 1
-            except (sqlite3.Error, OverflowError, ValueError) as exc:   # ValueError: text that is not UTF-8
+            except _ODD_ROW as exc:
                 self._conn.execute("ROLLBACK TO close_row")
                 self._drop(tid, exc)
-            finally:
-                self._conn.execute("RELEASE close_row")
+            self._conn.execute("RELEASE close_row")
         return restored, self._dropped
 
 
