@@ -10270,7 +10270,7 @@ def _landing_mode(conn, *, refresh=False) -> str:
         return cached
     mode = record_switch.mode("landing")
     if hasattr(batch, "__dict__"):
-        batch._landing_mode = mode
+        vars(batch)["_landing_mode"] = mode
     return mode
 
 
@@ -10335,16 +10335,16 @@ def _creation_dependency_released(conn: sqlite3.Connection, task_id: str) -> boo
         try:
             released = conn.execute(
                 "SELECT 1 FROM task_links l JOIN task_link_releases r USING(parent_id,child_id) "
-                "WHERE l.child_id=? AND l.kind='after-merge' AND r.released_why NOT LIKE 'shadow:%' LIMIT 1",
+                "WHERE l.child_id=? AND l.kind='after-merge' AND substr(r.released_why,1,7) != 'shadow:' LIMIT 1",
                 (task_id,),
             ).fetchone() is not None
+            if mode == "on":
+                return released
         except sqlite3.Error as exc:
             if mode == "on":
                 raise
             _krec.failed("landing", exc)
             released = None
-        if mode == "on":
-            return released
     else:
         released = None
     legacy = conn.execute(

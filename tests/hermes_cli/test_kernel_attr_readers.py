@@ -3,7 +3,10 @@ import pytest
 
 from hermes_cli import kanban_after_merge as am, kanban_branch_base as base
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_records as records
-from tests.hermes_cli.test_kanban_after_merge import kanban_home, _oracle, _parent_with_pr
+from tests.hermes_cli import test_kanban_after_merge as after_merge
+from tests.hermes_cli.test_kanban_after_merge import _oracle, _parent_with_pr
+
+kanban_home = after_merge.kanban_home
 
 
 @pytest.fixture
