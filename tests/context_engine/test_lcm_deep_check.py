@@ -39,6 +39,11 @@ def _forget(engine):
     engine._store._conn.commit()
 
 
+def _age_messages(engine, seconds):
+    engine._store._conn.execute("UPDATE messages SET timestamp = ?", (time.time() - seconds,))
+    engine._store._conn.commit()
+
+
 def _tool(engine):
     checks = {c["check"]: c for c in json.loads(lcm_tools.lcm_doctor({}, engine=engine))["checks"]}
     return checks["messages_fts_integrity"]
@@ -102,8 +107,8 @@ def test_a_plain_doctor_still_sees_a_broken_or_lagging_index(engine):
 @pytest.mark.parametrize("damaged, status, code", [(False, "pass", 0), (True, "fail", 1)])
 def test_a_copy_is_checked_and_the_doctor_reads_the_result(engine, tmp_path, capsys, damaged, status, code):
     _forget(engine)
+    _age_messages(engine, 7200)
     copy = _copy(engine, tmp_path / "lcm.snapshot.db", damaged=damaged)
-    os.utime(copy, (time.time() - 7200,) * 2)
     os.chmod(copy, 0o400)
     before = hashlib.sha256(copy.read_bytes()).hexdigest()
     assert _check_copy(copy) == code
@@ -151,6 +156,51 @@ def test_a_live_database_is_refused_by_every_name(engine, tmp_path, monkeypatch,
     for name in (live, tmp_path / "link.db", tmp_path / "hard.db", other):
         assert _check_copy(name) == 2
         assert "this is a live database" in capsys.readouterr().out
+
+
+def test_another_profiles_database_at_a_path_of_its_own_is_refused(engine, tmp_path, monkeypatch, capsys):
+    """Prism 4fb3d65f79c5: only this profile's LCM_DATABASE_PATH was looked at."""
+    from hermes_constants import get_default_hermes_root
+
+    monkeypatch.setattr(deep_check, "check_still_file", lambda *_: pytest.fail("checked a live database"))
+    moved = _copy(engine, tmp_path / "moved.sqlite")
+    other = get_default_hermes_root() / "profiles" / "other"
+    other.mkdir(parents=True)
+    (other / ".env").write_text(f"LCM_DATABASE_PATH={moved}\n")
+    assert _check_copy(moved) == 2
+    assert "this is a live database" in capsys.readouterr().out
+
+
+def test_an_older_copy_does_not_hide_a_newer_failure(engine, tmp_path, capsys):
+    """Prism 471d42f31e08 and 4ccc89b82a82: the last check run won, and a plain ``cp`` made an old backup look new."""
+    _forget(engine)
+    _age_messages(engine, 7200)
+    old = _copy(engine, tmp_path / "old.db")
+    failed = {"status": "fail", "detail": "checksum mismatch"}
+    deep_check.record(str(tmp_path / "home" / "lcm.db"), SPEC, failed, data_at=time.time() - 3600)
+    assert _check_copy(old) == 0  # its mtime is now
+    assert "a check of newer data is on record" in capsys.readouterr().out
+    assert "messages_fts: fail: last deep check 1.0 hours ago" in handle_lcm_command("doctor", engine)
+
+
+def test_a_failing_copy_made_after_a_passed_check_counts_without_newer_messages(engine, tmp_path):
+    _forget(engine)
+    _age_messages(engine, 7200)
+    db_bootstrap._record_integrity_checked(engine._store._conn, SPEC, now=time.time() - 3600)
+    engine._store._conn.commit()
+    assert _check_copy(_copy(engine, tmp_path / "copy.db", damaged=True)) == 1
+    assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+
+
+def test_checking_a_copy_deletes_nothing_beside_it(engine, tmp_path):
+    """Prism f3364199cce0: the live file's sweep for leftover clones ran in the backup's folder."""
+    copy = _copy(engine, tmp_path / "nightly.db")
+    kept = tmp_path / "nightly.db.check-manual"
+    kept.mkdir()
+    (kept / "restore.db").write_text("mine")
+    os.utime(kept, (time.time() - 7200,) * 2)
+    assert _check_copy(copy) == 0
+    assert (kept / "restore.db").read_text() == "mine"
 
 
 def test_a_file_that_is_no_copy_of_lcm_db_is_refused(engine, tmp_path, capsys):

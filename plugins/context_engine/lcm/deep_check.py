@@ -46,29 +46,32 @@ def _key(spec: ExternalContentFtsSpec) -> str:
     return f"fts_deep_check:{spec.table_name}"
 
 
-def record(db_path: str, spec: ExternalContentFtsSpec, result: dict[str, str], *, data_at: float, source: str = "") -> None:
+def record(db_path: str, spec: ExternalContentFtsSpec, result: dict[str, str], *, data_at: float, source: str = "") -> bool:
     """Keep *result* for the doctors. *data_at*: when the checked data was current; *source*: the copy, if it was one.
 
-    Only a report: it neither turns search away from the index nor moves the next background check.
+    False when the result on record is of newer data, which stays. Only a report: it neither turns search away from
+    the index nor moves the next background check.
     """
     value = json.dumps({"status": result["status"], "detail": result["detail"][:2000], "at": data_at, "source": source})
     with closing(_open_background_connection(db_path)) as conn, conn:
         ensure_metadata_table(conn)
-        conn.execute("INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                     (_key(spec), value))
+        return conn.execute(
+            "INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE json_extract(excluded.value, '$.at') >= json_extract(metadata.value, '$.at')",
+            (_key(spec), value)).rowcount > 0
 
 
 def last_deep_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, Any] | None:
     """The newest verdict on record: ``{"status": pass|fail, "detail", "at", "source"}``. A rebuild counts as a pass."""
-    found: list[dict[str, Any]] = []
+    found: list[dict[str, Any]] = []  # of equally old ones the first counts: a copy's age can be that of the check it holds
+    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (_key(spec),)).fetchone()
+    if row:
+        found.append(json.loads(row[0]))
     if (passed := _load_integrity_checked_at(conn, spec)) is not None:
         found.append({"status": "pass", "detail": "ok", "at": passed, "source": ""})
     flag = load_integrity_failed(conn, spec)
     if flag is not None and flag["detail"] not in _PARITY_LEVEL_DETAILS | {_DETACHED_DETAIL}:
         found.append({"status": "fail", **flag, "source": ""})
-    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (_key(spec),)).fetchone()
-    if row:
-        found.append(json.loads(row[0]))
     return max(found, key=lambda one: one["at"], default=None)
 
 
@@ -126,14 +129,17 @@ def doctor_row(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, deep: 
 
 
 def _live_databases(home: Path) -> list[Path]:
-    """This profile's lcm.db first, then every other profile's."""
+    """This profile's lcm.db first, then every other profile's, also where its ``.env`` sets LCM_DATABASE_PATH."""
+    from agent.secret_scope import build_profile_secret_scope
     from hermes_constants import get_default_hermes_root
 
     from .config import LCMConfig
 
     root = get_default_hermes_root()
     own = Path(LCMConfig.from_env().database_path_for(str(home)) or home / "lcm.db")
-    return [own, home / "lcm.db", root / "lcm.db", *root.glob("profiles/*/lcm.db")]
+    homes = [home, root, *(one for one in root.glob("profiles/*") if one.is_dir())]
+    moved = [path for one in homes if (path := build_profile_secret_scope(one).get("LCM_DATABASE_PATH"))]
+    return [own, *(one / "lcm.db" for one in homes), *map(Path, moved)]
 
 
 def _why_refused(copy: Path, live: list[Path]) -> str:
@@ -149,16 +155,29 @@ def _why_refused(copy: Path, live: list[Path]) -> str:
     return ""
 
 
+def _data_at(copy: sqlite3.Connection, spec: ExternalContentFtsSpec) -> float | None:
+    """How recent a copy's data is, from the data: the file's own time may be that of a later ``cp``.
+
+    The newest message, or the last check on record in it. So a check of the live file made before the copy never
+    counts as newer than the copy, and one made after it always does.
+    """
+    newest = copy.execute("SELECT timestamp FROM messages ORDER BY store_id DESC LIMIT 1").fetchone()
+    last = last_deep_check(copy, spec)
+    known = [float(at) for at in (newest[0] if newest else None, last["at"] if last else None) if at]
+    return min(max(known), time.time()) if known else None
+
+
 def run(home: Path, copy: Path) -> int:
     """``hermes lcm check-copy``: one line per index. 0: all pass. 1: one failed. 2: refused. 3: not checked or not kept."""
     own, *others = _live_databases(home)
     if reason := _why_refused(copy, [own, *others]):
         print(f"Refused: {copy}: {reason}.")
         return 2
-    data_at, source, code = min(copy.stat().st_mtime, time.time()), str(copy.resolve()), 0
+    source, code = str(copy.resolve()), 0
     for spec in (build_message_fts_spec(), build_nodes_fts_spec()):
+        ages: list[float | None] = []
         try:
-            result = check_still_file(source, spec)
+            result = check_still_file(source, spec, lambda conn, spec=spec, ages=ages: ages.append(_data_at(conn, spec)))
         except sqlite3.DatabaseError as exc:
             result = {"status": "fail", "detail": str(exc)}
         print(f"{spec.table_name}\t{result['status']}\t{result['detail']}", flush=True)
@@ -170,8 +189,13 @@ def run(home: Path, copy: Path) -> int:
             print(f"Not kept: {own} does not exist.")
             code = code or 3
             continue
+        if not ages or ages[0] is None:
+            print("Not kept for /lcm doctor: the copy does not say how old its data is.")
+            code = code or 3
+            continue
         try:
-            record(str(own), spec, result, data_at=data_at, source=source)
+            if not record(str(own), spec, result, data_at=ages[0], source=source):
+                print("Not kept for /lcm doctor: a check of newer data is on record.")
         except sqlite3.OperationalError as exc:
             print(f"Not kept for /lcm doctor: {exc}.")
             code = code or 3

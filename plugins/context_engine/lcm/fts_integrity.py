@@ -113,10 +113,19 @@ def check_for_repair(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> 
         return _run_check(live, spec)  # ty: ignore[invalid-argument-type]
 
 
-def check_still_file(path: str, spec: ExternalContentFtsSpec) -> dict[str, str]:
-    """The same check of a database file that nobody has open, such as a backup. The file itself is only read."""
+def check_still_file(path: str, spec: ExternalContentFtsSpec, look: Callable[[sqlite3.Connection], None]) -> dict[str, str]:
+    """The same check of a database file that nobody has open, such as a backup. The file itself is only read.
+
+    *look* is called with the private copy, WAL included, before the check.
+    """
+    @contextmanager
+    def open_copy() -> Iterator[sqlite3.Connection]:
+        with closing(_open_clone(path, still=True)) as copy:
+            look(copy)
+            yield copy
+
     try:
-        return _check_a_copy(lambda: closing(_open_clone(path, still=True)), spec)
+        return _check_a_copy(open_copy, spec)
     except NoSnapshot as exc:
         return {"status": "unchecked", "detail": str(exc)}
 
@@ -217,9 +226,11 @@ def _open_clone(path: str, *, still: bool = False) -> sqlite3.Connection:
     Unlinking them at once means the space comes back even when this process is killed during the check. What the
     clone costs while it lives is a second copy of each page that a checkpoint rewrites in the live file.
     *still*: nobody writes *path*, so it needs no read transaction, and a small one is copied where nothing clones.
+    Its folder is not ours: what is called like a leftover clone there may be somebody's, and stays.
     """
-    for leftover in _leftover_clones(path):
-        _remove(leftover)
+    if not still:
+        for leftover in _leftover_clones(path):
+            _remove(leftover)
     size, free = _size_with_wal(path), shutil.disk_usage(os.path.dirname(path)).free
     if free < size // 10:
         raise NoSpace(f"{free >> 20} MiB free next to a {size >> 20} MiB database")
