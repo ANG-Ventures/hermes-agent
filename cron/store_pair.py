@@ -622,13 +622,32 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes, settled: bool = False) -> Non
     cj._record_load_stamp(None)
 
 
+def _live_retirements(home: Path) -> Dict[str, List[tuple]]:
+    """``retirement_rows`` of *home*'s live store ({}: no database), read from a copy: of a damaged one, what a
+    restore would save."""
+    from cron import jobs as cj
+
+    live = Path(home) / CRON_DIR
+    _refuse_linked_live_store(home)
+    if not _regular_member(live / DB_NAME, "restore"):
+        return {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="hermes-cron-pair-") as tmp, lock(home, read_only=True), \
+                cj.use_cron_store(home):
+            _set_aside(cj, live / DB_NAME, Path(tmp) / DB_NAME)
+            return _rs.retirement_rows(Path(tmp) / DB_NAME, cj._file_runtime_gen())
+    except sqlite3.Error as exc:
+        raise PairRefused(f"could not read the cron store in {live}: {exc}; nothing restored") from exc
+
+
 def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                     prepare: Optional[Callable[[Path], None]] = None) -> List[str]:
     """``hermes import``: restore a pair given as archive members. *members* maps ``jobs.json`` /
     ``runtime_state.db`` to a callable returning a readable binary stream. Sidecars are never
     passed (an archived -wal describes another image). Staged privately, then ``restore``.
     *prepare*, when given, edits the staged store first (its argument is the staged HOME, the pair
-    is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there."""
+    is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there. It sees the
+    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here."""
     with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
         staged = Path(tmp) / CRON_DIR
         staged.mkdir(mode=0o700)
@@ -641,10 +660,13 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                 shutil.copyfileobj(src, out, 1 << 20)
         if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
             if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
+                kept = _live_retirements(home)
                 try:
                     with _rs.transaction(staged) as conn:
                         _rs.warn_unreadable_pending(conn, staged / DB_NAME)
                         _rs.drop_unreadable_pending(conn)
+                        if any(kept.values()):
+                            _rs.put_retirement_rows(conn, kept)
                 finally:
                     _rs.release_anchor(staged)
             try:

@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import sqlite3
 import zipfile
 from argparse import Namespace
 from pathlib import Path
@@ -311,6 +313,39 @@ def test_a_paused_import_keeps_the_clear_its_retired_json_needs(homes, monkeypat
     assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "scheduled")]
     if removed:
         assert cron_jobs.clear_retired_job(gone, by="ace", why="needed"), "the removed job came with its definition"
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_paused_import_pauses_a_job_only_the_clear_here_brings_back(homes, monkeypatch, capsys, damaged):
+    """f76dcfd13d78: retired in the backup, cleared on this agent: it ran here as soon as the import was done."""
+    from cron import jobs as cron_jobs
+    from cron import runtime_state
+    src, dst, tmp = homes
+    _records_on(monkeypatch, src, dst)
+    monkeypatch.setenv("HERMES_HOME", str(src))
+    (src / "cron/jobs.json").unlink()
+    gone, live = (cron_jobs.create_job("Check.", "every 1h", name=name)["id"] for name in ("Gone", "Live"))
+    cron_jobs.remove_job(gone)
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _import(monkeypatch, dst, archive, keep_host=True)
+    assert cron_jobs.clear_retired_job(gone, by="ace", why="needed")
+    assert {job["id"]: job["state"] for job in cron_jobs.load_jobs()} == {gone: "scheduled", live: "scheduled"}
+    if damaged:  # the clear can still be read; the import repairs the rest
+        runtime_state.release_anchor(dst / "cron")
+        database = dst / "cron/runtime_state.db"
+        with contextlib.closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            size = conn.execute("PRAGMA page_size").fetchone()[0]
+            page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='job_runtime'").fetchone()[0]
+        raw = bytearray(database.read_bytes())
+        raw[(page - 1) * size:page * size] = b"\xff" * size
+        database.write_bytes(raw)
+    capsys.readouterr()
+
+    _import(monkeypatch, dst, archive, keep_host=True, routines_paused=True)
+
+    assert {job["id"]: job["state"] for job in cron_jobs.load_jobs()} == {gone: "paused", live: "paused"}
+    assert "Gone" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("listed", [False, True])
