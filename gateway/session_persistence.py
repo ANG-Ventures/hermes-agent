@@ -538,9 +538,8 @@ class ConversationWriter:
     def _settle_conflict(self, key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
                          routes: dict[str, Optional[_Route]]) -> None:
         own, holder = exc.conversation_id, exc.holder_id
-        row = conversations.get(holder)
         # A route of this store holds it only in the same profile: every gateway calls its own profile ``agent:main``.
-        if row is not None and row.session_key in routes and self._profile_of(row.session_key) == row.profile:
+        if (row := conversations.get(holder)) and row.session_key in routes and self._profile_of(row.session_key) == row.profile:
             # Two live routes name one chat. The holder keeps the address; nothing is merged, they may split again.
             second = upsert(addressed=False)
             logger.warning("gateway.session: routes %s and %s name one chat: conversation %s has its address, %s "
@@ -1327,9 +1326,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             row = store.sessions.get(entry.session_id) if store is not None else None
             platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
             source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
-            if source is None or source.platform != platform:
-                return None
-            return source if self._generate_session_key(source) == entry.session_key else None
+            same = source is not None and source.platform == platform
+            return source if same and self._generate_session_key(source) == entry.session_key else None
         except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
 
