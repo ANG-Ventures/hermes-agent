@@ -98,7 +98,7 @@ def _author(c, row):
 # Beside the tables, like review_assignments: older readers build their objects from SELECT *.
 _UNDO_SQL = ('CREATE TABLE IF NOT EXISTS records_rebuilt(tab TEXT NOT NULL, row_id INTEGER NOT NULL, was TEXT, '
              'PRIMARY KEY(tab, row_id))')
-_BATCH_S, _PAUSE_S = 0.03, 0.01   # one batch holds the write lock this long, then others get a turn
+_BATCH_S, _PAUSE_S = 0.02, 0.01   # one batch holds the write lock this long, then others get a turn
 
 
 def _batches(c, steps, apply):
