@@ -91,11 +91,51 @@ def test_merged_and_admitted_are_unknown():
         assert "origin" not in _gateway(event)
 
 
-def test_retry_of_pre_origin_chat_history(api, owner):
-    from gateway.session_api_turn import admit_api_turn
+@pytest.mark.parametrize("retired", [False, True])
+def test_retry_of_pre_origin_chat_history(api, owner, retired):
     from agent.route_note_ingest import relabel_client_history
-    prior = [{"role": "user", "content": "prior"}]
+    from gateway.session_api_turn import admit_api_turn
+    from persistence.authority.runtime import Delete
+    from persistence.core.errors import AuthorityRefusal
+
+    prior = [{"role": "user", "content": "prior"}, {"role": "assistant", "content": "reply"}]
     args = dict(session_id="retry", request_id="chat:scope:once", user_message="next")
     original = admit_api_turn(api, conversation_history=prior, **args)[2]
-    retry = admit_api_turn(api, conversation_history=relabel_client_history(prior), **args)[2]
+    store = owner.persistence
+    if retired:
+        claimed = store.admissions.claim(epoch=owner.epoch, session_id="retry")
+        store.admissions.settle(epoch=owner.epoch, admission_id=claimed.admission_id,
+                                generation=claimed.generation, outcome="completed")
+        session = store.sessions.get("retry")
+        store.runtime.mutate(owner.epoch, principal_id="api", session_id="retry", request_id="delete",
+                             expected_revision=session.runtime_revision, expected_generation=session.runtime_generation,
+                             command=Delete(), owner=None)
+
+    stamped = relabel_client_history(prior)
+    retry = admit_api_turn(api, conversation_history=stamped, **args)[2]
     assert retry["admission_id"] == original["admission_id"]
+    if not retired:
+        assert retry["payload"]["api_turn_v1"]["history"] == prior
+    for changed in ([dict(stamped[0], content="edited"), stamped[1]], stamped[:1]):
+        with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+            admit_api_turn(api, conversation_history=changed, **args)
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+        admit_api_turn(api, conversation_history=stamped, relay_metadata={"origin": "client"}, **args)
+    for surface in ("hud", "voice-live"):
+        payload = dict(original["payload"], surface_v1={"surface": surface})
+        with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+            store.admissions.admit(epoch=owner.epoch, principal_id="api", session_id="retry",
+                                   request_id=args["request_id"], payload=payload)
+
+
+def test_retry_preserves_client_fields_and_original_stamp(api, owner):
+    from gateway.session_api_turn import admit_api_turn
+    from persistence.core.errors import AuthorityRefusal
+
+    history, error = _parse_conversation_history([{"role": "user", "content": "prior", "origin": "human"}])
+    assert error is None
+    args = dict(session_id="retry", request_id="chat:scope:once", user_message="next", conversation_history=history)
+    first = admit_api_turn(api, relay_metadata={"other": 1, "origin": "client"}, **args)[2]
+    assert first["payload"]["api_turn_v1"]["history"][0]["origin"] == "client"
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+        admit_api_turn(api, relay_metadata={"other": 1}, **args)
