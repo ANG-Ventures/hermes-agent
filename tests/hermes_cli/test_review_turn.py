@@ -40,6 +40,11 @@ def approve(c, tid, pr="o/r#11"):
         {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": pr}))
 
 
+def test_review_missing_task_writes_nothing(c):
+    assert waits._review(c, "t_deadbeef", "review", apply=True) is False
+    assert c.execute("SELECT count(*) FROM task_waits").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_approval_sendback_and_new_episode(c, home, mode):
     rec.switch(home, waits=mode, reviews="on", prs="shadow")

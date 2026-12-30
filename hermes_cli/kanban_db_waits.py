@@ -323,7 +323,10 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
             close_waits(conn, task_id, ids=[w.id for w in current], state='released')
         return True
     if reviewer is None:
-        reviewer = kb.get_task(conn, task_id).assignee
+        task = kb.get_task(conn, task_id)
+        if task is None:
+            return False
+        reviewer = task.assignee
     if prs is None:
         prs = _review_prs(conn, (json.dumps([task_id]),))
     spec = _review_spec(conn, task_id, reviewer, prs)
