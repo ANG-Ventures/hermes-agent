@@ -36,11 +36,12 @@ from .._last_active import _collect_orphan_effective_last_active_targets, _recom
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.retirement import FILE_STORES, WAL_SCRUB_DUE, _local_conversations, retire_prunable
+from ..conversation._store.retirement import FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
+from ._index_scrub import scrub_index_step
 from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
@@ -62,6 +63,9 @@ _SQL_IN_CHUNK = 900
 # and live session turns interleave without hitting SQLITE_BUSY / WriterMutexTimeout.
 logger = logging.getLogger("hermes_state")
 _PRUNE_TX_BATCH = 200
+
+# A step of the index scrub that cannot have the write lock this soon leaves the rest to the next call.
+_INDEX_SCRUB_PATIENCE_S = 1.0
 
 
 def _group_lineage_batches(
@@ -615,16 +619,33 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return self._store.holder().get_meta_committed(WAL_SCRUB_DUE) is not None
 
-    def scrub_wal(self) -> bool:
+    def scrub_wal(self, *, settle: bool = True) -> bool:
         with translated():
             holder = self._store.holder()
             due = holder.get_meta_committed(WAL_SCRUB_DUE)
             if not holder._try_wal_checkpoint(truncating_checkpoint):
                 return False
-            if due is not None:  # only the mark read before the checkpoint: a later delete's stays
+            if settle and due is not None:  # only the mark read before the checkpoint: a later delete's stays
                 holder._execute_write(lambda conn: conn.execute(
                     "DELETE FROM state_meta WHERE key=? AND value=?", (WAL_SCRUB_DUE, due)))
             return True
+
+    def scrub_index(self, *, budget_s: float) -> bool:
+        with translated():
+            holder = self._store.holder()
+            if holder.get_meta_committed(INDEX_SCRUB_DUE) is None:
+                return True
+            if holder._fts_stale:  # set aside as damaged: its rebuild drops the words, and no merge may touch it
+                return False
+            deadline = time.monotonic() + budget_s
+            while True:
+                began = time.monotonic()
+                if holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S):
+                    return True
+                took = time.monotonic() - began
+                if time.monotonic() + took >= deadline:
+                    return False
+                time.sleep(took)  # off the write lock for as long as it was held
 
     def compact_settled_results(self) -> int:
         with translated():

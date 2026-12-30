@@ -107,7 +107,7 @@ async def _run_answers(client, run_id, text):
 
 
 def _cleanup_never_ran(monkeypatch):
-    monkeypatch.setattr(session_retention, '_forget_in_api_stores', lambda *args: None)
+    monkeypatch.setattr(session_retention, '_forget_in_api_stores', lambda *args: True)
 
 
 def _error_code(text, stream):
@@ -506,7 +506,7 @@ async def test_a_delete_whose_process_died_is_finished_by_a_timer(api, served, o
         first, _ = await _ask(client, 'heron')
         run_id = await _run(client, tmp_path, 'wren')
         with monkeypatch.context() as killed:
-            killed.setattr(session_retention, '_scrub_wal', lambda store: None)
+            killed.setattr(session_retention, '_scrub_wal', lambda store, **kwargs: None)
             if died == 'after the chat':
                 _cleanup_never_ran(killed)
             else:

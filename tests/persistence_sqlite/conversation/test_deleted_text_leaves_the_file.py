@@ -87,7 +87,7 @@ def test_a_delete_whose_process_died_is_finished_by_the_gateways_tick(store, tmp
     removed = store.sessions.delete_many(["gone", "gone too"], media_root=str(tmp_path / "media")).removed_ids
     if cleanup != "never ran":
         with monkeypatch.context() as killed:
-            killed.setattr(session_retention, "_scrub_wal", lambda store: None)
+            killed.setattr(session_retention, "_scrub_wal", lambda store, **kwargs: None)
             after_sessions_removed(store, tmp_path, removed, reason="delete")
     assert "state.db-wal" in _held(tmp_path, SAID)
     housekeeping_settled_results()

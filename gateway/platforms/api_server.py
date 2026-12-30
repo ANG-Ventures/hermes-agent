@@ -131,7 +131,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import bearer_token, coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret, secrets_match
 from gateway.platforms.plugin import install_plugin_route_dispatcher
 from gateway.platforms.tcp_site import start_tcp_site
-from persistence import RetiredSessionError, SessionWriteGuarded
+from persistence import AuthorityRefusal, RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import ConversationRequest, NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
@@ -2733,6 +2733,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             deleted = await _api_drain.drain_gate(self).to_thread(delete_session, store, session_id, sessions_dir)
         except SessionWriteGuarded as exc:
             return _error_response(str(exc), 409, code="session_active_turn")
+        except AuthorityRefusal as exc:  # the turn is queued, starting or settling: it holds no lease the guard sees
+            from gateway.platforms.api_server_authority_runs import store_error_response
+            return store_error_response(_openai_error, exc)
         if deleted:
             # A hard delete must also drop the gateway's durable channel→session routing entries
             # for the id, or the next inbound message resolves the SAME id and run_agent's
@@ -3058,7 +3061,6 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_id = ctx["session_id"]
         history = await self._conversation_history_for_session(session_id)
         from gateway.platforms.api_server_authority_runs import store_error_response
-        from persistence import AuthorityRefusal
         try:
             result, usage = await self._run_agent(conversation_history=history, **ctx["run_kwargs"])
             # One policy-gated re-run of a transiently failed turn, as the local (``bots.dm_delivery``)
