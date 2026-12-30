@@ -48,16 +48,18 @@ _POSITION = re.compile(r"(?<!\d):\d+(?::\d+|(?:,\d+)+)?(?!\w|\.\w)|(?<![\w.:/-])
 _SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(|desktop design tokens: \d+ findings\b")
 # A guard that prints one line per file however many findings it has: "a.py: 11 slots token(s), baseline 9",
 # "a.py (3, baseline 1)", "site: write x5 > allowed 3", "a.py: 4 hit(s), baseline allows 2", "a.py: 5 > base 3",
-# "a.yml: listens to 5 upstream workflows (max 3)".
-_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> allowlisted|> base|\(max) (\d+)\b")
+# "a.yml: listens to 5 upstream workflows (max 3)". Or a row above what the file has, further off with each one removed:
+# "a.py: 1 host-load comparisons, baseline 3 (lower", "a.py: f ssh: allowlist row is stale (count 3, 1 ungated now)".
+_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> allowlisted|> base|\(max) (\d+)\b"
+                       r"|\(count (\d+), (\d+) ungated now\)")
 # The same for a file with no allowance: "a.py:3,9: f: ungated ssh spawn (2x) not via", "a.py: 2 new host-load comparison(s)".
 _UNLISTED = re.compile(r"\((\d+)x\) not via|(?<!\d)(\d+) new host-load")
 # What a guard prints beside its findings: an allowance that can be lowered. "advisory \u2014" heads an indented list.
 _ADVICE = ("note: ", "advisory: ", "INFO ")
 _ADVICE_LIST = "advisory \u2014 "
 # The checks scripts/check --changed judges on a copy of the changed files (its _CiStep.sliced_unless): 100 to 190 s each
-# on the whole tree. The merge-base is judged on the same files.
-_SLICED = ("spawn-site", "admission-decider")
+# on the whole tree. The merge-base is judged on the same files, or whole when the push changes one of the paths named here.
+_SLICED = {"spawn-site": (), "admission-decider": ("fleet/admission-decider-baseline.json",)}
 _CRASH = "Traceback (most recent call last):"
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
@@ -150,7 +152,7 @@ def failures(report):
 def _comparable(lines):
     """Finding lines without what moves when nothing about them changed: the snapshot's path, positions and counts.
 
-    A line over a file's allowance counts once per finding above it, so one more there is one more here.
+    A line off a file's allowance counts once per finding above or below it, so one more there is one more here.
     """
     out = collections.Counter()
     in_advice = False
@@ -160,7 +162,8 @@ def _comparable(lines):
             continue
         over = _OVER_CAP.search(line)
         unlisted = _UNLISTED.search(line)
-        weight = max(1, int(over.group(1)) - int(over.group(2))) if over else \
+        counts = [int(number) for number in over.groups() if number] if over else []
+        weight = max(1, abs(counts[0] - counts[1])) if over else \
             int(unlisted.group(1) or unlisted.group(2)) if unlisted else 1
         line = _UNLISTED.sub("unlisted", _OVER_CAP.sub("over", _SNAPSHOT.sub("", line)))
         out[_POSITION.sub("N", line).strip()] += weight
@@ -234,8 +237,10 @@ def _judge(py, top, remote, ref, tmp):
     mine = []
     if head:
         at_base = {}
-        for names, args in (([name for name in head if name not in _SLICED], ("--full", "--base", base)),
-                            ([name for name in head if name in _SLICED], ("--changed", "--base", sha))):
+        sliced = [name for name in head if name in _SLICED and not (
+            _SLICED[name] and git(top, "diff", "--name-only", "--no-renames", base, sha, "--", *_SLICED[name]))]
+        for names, args in (([name for name in head if name not in sliced], ("--full", "--base", base)),
+                            (sliced, ("--changed", "--base", sha))):
             if not names:
                 continue
             code, report = check(py, where, deadline, "--only", ",".join(names), "--commit", base, *args)

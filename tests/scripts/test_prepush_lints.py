@@ -98,6 +98,11 @@ def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
     ("a.py:3,9: f: ungated ssh spawn (2x) not via x", "a.py:3: f: ungated ssh spawn (1x) not via x", True),
     ("a.py:3: f: ungated ssh spawn (1x) not via x", "a.py:4,9: f: ungated ssh spawn (2x) not via x", False),
     ("  a.py: 3 new host-load comparison(s), not in the baseline", "  a.py: 2 new host-load comparison(s), not in the baseline", True),
+    # a row above what its file has: further off is new, nearer is not
+    ("  a.py: 1 host-load comparisons, baseline 3 (lower it)", "  a.py: 2 host-load comparisons, baseline 3 (lower it)", True),
+    ("  a.py: 2 host-load comparisons, baseline 3 (lower it)", "  a.py: 1 host-load comparisons, baseline 3 (lower it)", False),
+    ("a.py: f ssh: row is stale (count 3, 1 ungated now): x", "a.py: f ssh: row is stale (count 3, 2 ungated now): x", True),
+    ("a.py: f ssh: row is stale (count 3, 2 ungated now): x", "a.py: f ssh: row is stale (count 3, 1 ungated now): x", False),
     # advice a cleanup sets off is not a finding
     ("FAIL b.py: x\nnote: a.py: 2 < baseline 3; lower the row", "FAIL b.py: x", False),
     ("b.py:1: x\nadvisory: a.py: baseline says 3, now 2: shrink", "b.py:1: x", False),

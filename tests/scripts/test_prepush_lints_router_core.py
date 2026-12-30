@@ -81,7 +81,42 @@ def test_a_finding_in_a_file_the_push_does_not_touch_is_not_read(repo):
     assert done.returncode == 0 and "nothing new red" in done.stderr and "red before" not in done.stderr, done.stderr
 
 
+def _baseline(files: dict[str, int]) -> str:
+    return json.dumps({"scan": ["."], "library": [], "files": files}) + "\n"
+
+
+def test_a_baseline_cleanup_is_not_refused_for_mains_own_finding(repo):
+    ledger = "fleet/admission-decider-baseline.json"
+    _commit(repo, {"scripts/a.py": _DECIDER, "scripts/old.py": _DECIDER, ledger: _baseline({"scripts/a.py": 1})})
+    _main_is_here(repo)
+    clean = {"scripts/a.py": "X = 1\n", ledger: _baseline({})}
+    done = _push(repo, _commit(repo, clean))
+    assert done.returncode == 0 and "red before this push too" in done.stderr and "admission-decider" in done.stderr, done.stderr
+    done = _push(repo, _commit(repo, {**clean, "scripts/new.py": _DECIDER}))
+    assert done.returncode == 1 and "scripts/new.py: 1 new" in done.stderr, done.stderr
+
+
+def test_a_deleted_row_whose_path_is_escaped_in_the_ledger_is_judged(repo):
+    _commit(repo, {"fleet/spawn-allowlist.json": _allowlist("agent/named.py", "agent/caf\u00e9.py"),
+                   "agent/caf\u00e9.py": _SPAWN.format("go")})
+    assert "\\u00e9" in (repo / "fleet/spawn-allowlist.json").read_text(encoding="utf-8")
+    _main_is_here(repo)
+    done = _push(repo, _commit(repo, {"fleet/spawn-allowlist.json": _allowlist("agent/named.py")}))
+    assert done.returncode == 1 and "agent/caf\u00e9.py:5: go: ungated ssh spawn (1x)" in done.stderr, done.stderr
+
+
+@pytest.mark.platforms("posix")
+def test_a_backslash_in_a_file_name_does_not_climb_out_of_the_slice(repo):
+    check = _load_checker()
+    (repo.parent / "sentinel.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "..\\sentinel.py").write_text("X = 2\n", encoding="utf-8")
+    changed = check._changed_paths("HEAD", None, repo, None)
+    assert changed == ["..\\sentinel.py"]
+    cut = check._slice([*changed, "../sentinel.py", str(repo.parent / "sentinel.py")], "HEAD", repo)
+    assert "..\\sentinel.py" in cut and not [rel for rel in cut if "sentinel" in rel and rel != "..\\sentinel.py"]
+
+
 def test_the_hook_judges_the_merge_base_on_a_slice_for_exactly_the_checks_that_are_sliced():
     from tests.scripts.prepush_walk import _hook
     rows = _load_checker()._CI_ELSEWHERE
-    assert set(_hook()._SLICED) == {name for name, step in rows.items() if step.sliced_unless is not None}
+    assert _hook()._SLICED == {name: step.sliced_unless for name, step in rows.items() if step.sliced_unless is not None}

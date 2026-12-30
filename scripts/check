@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -374,7 +375,10 @@ def _changed_paths(base: str, head: str | None, root: Path, env: dict[str, str] 
     paths = set(git_z("diff", "--name-only", "--no-renames", "-z", base, *([head] if head else [])))
     if head is None:
         paths.update(git_z("ls-files", "-z", "--others", "--exclude-standard"))
-    return sorted(p.replace("\\", "/") for p in paths)
+    return sorted(paths)
+
+
+_JSON_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
 
 
 def _slice(changed: list[str], base: str, root: Path) -> list[str]:
@@ -383,9 +387,10 @@ def _slice(changed: list[str], base: str, root: Path) -> list[str]:
     ledgers = [path.relative_to(root).as_posix() for path in (root / "fleet").glob("*.json")]
     texts = [(root / rel).read_text(encoding="utf-8", errors="replace") for rel in ledgers]
     texts += [gitio.git(REPO, "show", f"{base}:{rel}", check=False) for rel in changed if re.fullmatch(r"fleet/[^/]+\.json", rel)]
-    named = {text for ledger in texts for text in re.findall(r'"([^"\\\n]+)"', ledger)
-             if not os.path.isabs(text) and ".." not in text}
-    return sorted(rel for rel in {*changed, *ledgers, *named} if os.path.isfile(root / rel))
+    named = {json.loads(text) for ledger in texts for text in _JSON_STRING.findall(ledger)}
+    # Inside the tree only: _run copies each to the same path under a temp dir.
+    return sorted(rel for rel in {*changed, *ledgers, *named}
+                  if not Path(rel).anchor and ".." not in Path(rel).parts and os.path.isfile(root / rel))
 
 
 def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Path = REPO,
