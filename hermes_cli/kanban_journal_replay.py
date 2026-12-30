@@ -54,6 +54,7 @@ class ReplayResult:
     def __init__(self) -> None:
         self.entries_read = 0
         self.comments_restored = 0
+        self.comment_record_failures = 0
         self.comments_already_present = 0
         self.events_restored = 0
         self.orphan_events = 0
@@ -69,6 +70,7 @@ class ReplayResult:
         return {
             "entries_read": self.entries_read,
             "comments_restored": self.comments_restored,
+            "comment_record_failures": self.comment_record_failures,
             "comments_already_present": self.comments_already_present,
             "events_restored": self.events_restored,
             "orphan_events": self.orphan_events,
@@ -86,6 +88,7 @@ class ReplayResult:
             "replayed " + str(self.entries_read) + " journal entries: "
             + str(self.comments_restored) + " comments restored ("
             + str(self.comments_already_present) + " already present), "
+            + str(self.comment_record_failures) + " comment record failures, "
             + str(self.events_restored) + " events restored, "
             + str(self.orphan_events) + " orphan events across "
             + str(len(self.orphan_task_ids)) + " unknown task(s)"
@@ -258,6 +261,19 @@ def replay_into(
                     from hermes_cli.kanban_actors import stamp_comment
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
+                # Derived records must never cost recovery the original comment.
+                conn.execute("SAVEPOINT comment_records")
+                try:
+                    from hermes_cli.kanban_records_rebuild import restored
+
+                    restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"))
+                except Exception as exc:
+                    conn.execute("ROLLBACK TO comment_records")
+                    result.comment_record_failures += 1
+                    logger.warning("journal replay: %s comment %s records rolled back: %r",
+                                   task_id, cur.lastrowid, exc)
+                finally:
+                    conn.execute("RELEASE comment_records")
                 result.comments_restored += 1
                 continue
 

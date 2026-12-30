@@ -147,6 +147,10 @@ def _journal(conn, tid):
     waits for the commit on a rollback-journal board as well: replay installs it, so it must not outlive a rollback."""
     from hermes_cli import kanban_db as kb
 
+    # A reconstruction migrates nothing: a board from before the column gets its row without a version or a line.
+    if rec._replay_proof.get() and not conn.execute(
+            "SELECT 1 FROM pragma_table_info('close_conditions') WHERE name='seq'").fetchone():
+        return
     conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
     cur = conn.execute("SELECT * FROM close_conditions WHERE task_id=?", (tid,))
     row = dict(zip([c[0] for c in cur.description], cur.fetchone()))

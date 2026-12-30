@@ -1103,6 +1103,19 @@ Longer rows cost prompt tokens on every session (about one token per four extra 
 
 Skills folded into another one (frontmatter `metadata.hermes.redirect_to`) are left out of that list. They still load by name, and `skill_search` still finds them. Set `skills.index_hide_redirects: false` to list them.
 
+### Skill loading instruction
+
+The paragraph above that list tells the model when to load a skill. The default text asks for a load on any partial match. `calm` asks for one when a skill's description matches the task or names the tool or system the model is about to touch, prefers the more specific of two skills, and skips a skill for work already done correctly in the conversation:
+
+```yaml
+skills:
+  prompt_wording: calm   # default: default
+```
+
+Only that paragraph changes; the list and the lines about fixing and saving skills stay. Any other value means `default`. Agent-scoped, so one profile can try it. It applies to new conversations: a running one keeps the system prompt it started with, so its prompt cache stays valid, until something rebuilds that prompt anyway (a compaction, a model switch, `hermes sessions refresh-prompts`). One-shot runs (`hermes chat -q`, `hermes -z`) have their own shorter text and ignore the key.
+
+To compare before and after, run `python -m evals.skill_loads.report --days 14` in a source checkout; it prints `skill_view` calls and the characters they returned, per profile and day.
+
 ### Guard on agent-created skill writes
 
 When the agent uses `skill_manage` to create, edit, patch, or delete a skill, Hermes can optionally scan the new/updated content for dangerous keyword patterns (credential harvesting, obvious prompt injection, exfil instructions). The scanner is **off by default** — real agent workflows that legitimately touch `~/.ssh/` or mention `$OPENAI_API_KEY` were tripping the heuristic too often. Turn it back on if you want the scanner to prompt you before the agent's skill writes land:

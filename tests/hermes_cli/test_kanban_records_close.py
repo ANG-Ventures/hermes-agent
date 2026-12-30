@@ -681,3 +681,65 @@ def test_board_from_before_the_row_version(conn, monkeypatch, tmp_path):
     assert close.close_condition(tid).seq
     assert _recover(conn, snapshot).closes_restored == 1
     assert close.close_condition(tid).state == "met"
+
+
+@pytest.mark.parametrize("version", [True, False])
+def test_a_gate_rebuilt_from_its_comment(conn, monkeypatch, tmp_path, version):
+    """The switch was off when the comment came, so it has no close line and replay reads the gate out of its text."""
+    from hermes_cli.kanban_journal_replay import replay_into
+
+    tid = kb.create_task(conn, title="live", close_when="merge")
+    if not version:   # a snapshot from before the column
+        conn.execute("ALTER TABLE close_conditions DROP COLUMN seq")
+    snapshot = _snapshot(conn, tmp_path)
+    journal.append("default", tid, "comment_body", {"comment_id": 7, "author": "apollo", "actor_proof": "gateway",
+                                                    "body": "close-on: page loads\nOPERATOR OVERRIDE: round cap"})
+    lines = list(journal.read_entries("default"))
+    result = replay_into("default", snapshot, tmp_path / "recovered.db", since=lines[-1]["ts"] - 1e-6)
+    assert (result.comments_restored, result.comment_record_failures) == (1, 0)
+    assert list(journal.read_entries("default")) == lines   # a recovery adds nothing to the journal it reads
+    with sqlite3.connect(tmp_path / "recovered.db") as db:
+        assert db.execute("SELECT detail, proof, comment_id FROM close_conditions").fetchall() == [("page loads", "rebuilt", 7)]
+        assert db.execute("SELECT count(*) FROM decisions").fetchone() == (1,)
+    db.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "Prism 32d81436b704: replay skips a close written while the clock is set back behind the snapshot's newest timestamp"))
+def test_replay_applies_a_close_written_while_the_clock_was_set_back(conn, monkeypatch, tmp_path):
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+
+    def clock(at):
+        monkeypatch.setattr(kb.time, "time", lambda: at)
+        monkeypatch.setattr(kb.time, "time_ns", lambda: int(at * 10**9))
+
+    clock(now + 0.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(now - 0.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before, events = close.close_condition(tid), _close_events(conn)
+    if (before.state, len(events)) != ("met", 1):
+        raise RuntimeError("the live board must be met before the recovery")   # not the expected failure
+    _recover(conn, snapshot)
+    assert (close.close_condition(tid), _close_events(conn)) == (before, events)
+
+
+def test_replay_does_not_bring_back_a_close_the_live_board_lost(conn, monkeypatch, tmp_path):
+    """What a fix of 32d81436b704 must not do: here only the snapshot's timestamp tells the lost close from a new one."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    first = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(kb.time, "time", lambda: now + 10.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    with sqlite3.connect(first) as copy:
+        copy.backup(conn)   # restored without its journal
+    copy.close()
+    monkeypatch.setattr(kb.time, "time", lambda: now + 20.5)
+    kb.add_comment(conn, tid, "worker", "still working on it")
+    assert close.close_condition(tid).state == "open"
+    _recover(conn, _snapshot(conn, tmp_path))
+    assert close.close_condition(tid).state == "open"
