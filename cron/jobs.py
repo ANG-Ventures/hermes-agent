@@ -3629,7 +3629,7 @@ _MISSING_FAST = object()
 #
 # ``records.cron_occurrences``: ``off`` (shipped) writes nothing; ``shadow`` keeps the ``occurrences`` table of
 # runtime_state.db in step with the slot fields and logs ``record_mismatch`` where it is not. The fields decide what
-# fires in every mode; until C4 reads the rows, ``on`` is the same as ``shadow``.
+# fires in shadow. In on, hold and interruption readers consult the rows; C4 owns the due scan.
 #
 # A row follows the fields once they are committed, in a transaction of its own: a full disk makes SQLite drop the
 # whole transaction, savepoints too, so a shared one could lose a claim or a completion. A crash between the two
@@ -3770,6 +3770,7 @@ def _write_occurrences(records: dict[str, Optional[dict[str, Any]]], *, named_ro
                     slots = _slots_of(job)
                     _follow_slots(conn, jid, slots, said[jid], job or {})
                     differ += [(jid, *found) for found in _occurrence_mismatches(conn, jid, slots)]
+            occurrence_store.record_comparison(conn, len(differ))
         for jid, what, old, new in differ:
             if (seen := (str(_runtime_db_path()), jid, what)) not in _occ_said:
                 _occ_said.add(seen)
@@ -3800,16 +3801,28 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             continue
         if slots.refire_owed:
             to: occurrence_store.State = "interrupted"
-        elif finished and "unclaimed" not in said:
+        elif (finished and "unclaimed" not in said) or (not slots.owner and slots.cause == "retry"):
+            # Crash after committing the failed outcome, before mirroring its retry.
             to, over = "done", row.id
         else:  # released before it started, or its owner died
             to = "due" if row.due_at in slots.waiting([]) else "cancelled"
         move(conn, row.id, expect=row.state, to=to)
     repeats = _occ_interrupted(conn, jid, slots, rows, bool(in_flight))
+    if slots.refire_owed:
+        occurrence_store.stamp_interruption(conn, jid, job, slots.key)
+    quota = _occ_instant(job.get("quota_hold_until"))
+    if quota != slots.next_at:
+        quota = None  # advance keeps the marker until completion, not on the next slot
+    if not quota and not finished and slots.next_at and (job.get("schedule") or {}).get("kind") == "cron":
+        # An edit releases the legacy marker in shadow. Keep the provider deadline
+        # on the replacement row, even across the next process's bring-up.
+        quota = next((r.not_before for r in rows if r.hold_reason == "quota" and r.not_before
+                      and r.not_before > now.isoformat() and (r.schedule_key != slots.key or r.due_at == slots.next_at)), None)
     if slots.owner and not any(r.owner == slots.owner for r in in_flight):
         slot, cause = said.get("claimed") or _occ_running_slot(job)
         taken = _occ_ensure(conn, jid, _occ_instant(slot) or now.isoformat(), cause, slots.key, rerun=True)
         assert taken is not None  # rerun=True
+        move(conn, taken, expect="held", to="due")
         occurrence_store.claim(conn, taken, owner=slots.owner,
                                lease_until=(now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)).isoformat())
     ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
@@ -3822,7 +3835,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             # A slot still ahead was not missed, and no run used it up: it was only moved.
             passed = row.due_at <= now.isoformat() or said.get("ended") == "done"
             if row.due_at == alone:
-                to, alone = "done", None
+                to, over, alone = "done", row.id, None
             else:
                 to = ended if passed else "cancelled"
             move(conn, row.id, expect=row.state, to=to)
@@ -3830,6 +3843,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         extra = _occ_ensure(conn, jid, alone, cause if slot else "manual", slots.key, rerun=True)
         assert extra is not None  # rerun=True
         move(conn, extra, expect="due", to="done")
+        over = extra
     for at in waiting:
         cause, retry_of = "schedule", None
         if at == slots.next_at and slots.cause != "schedule":
@@ -3838,6 +3852,11 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
                 cause, retry_of = "replay" if (job.get("schedule") or {}).get("kind") == "once" else "requeue", repeats
         taken = _occ_ensure(conn, jid, at, cause, slots.key, retry_of=retry_of, rekey=slots.key_stamped and at == slots.next_at,
                             rerun=finished and not said["finished"])
+        if taken and at == slots.next_at:
+            if quota:
+                occurrence_store.set_hold(conn, taken, "quota", max(quota, at))
+            elif cause == "retry":
+                occurrence_store.set_hold(conn, taken, "unreachable", at)
         if taken and at == slots.next_at and cause != "schedule":
             conn.execute("UPDATE occurrences SET prompt=? WHERE id=? AND prompt IS NOT ?",
                          (slots.prompt, taken, slots.prompt))
@@ -3880,10 +3899,15 @@ def _occ_ensure(conn, jid: str, at: str, cause: occurrence_store.Cause, key: str
     here = [row for row in occurrence_store.open_for(conn, jid) if row.due_at == at]
     for row in here:
         if row.state in _OCC_WAITING:
+            if retry_of and row.retry_of != retry_of:
+                # Stagger can land exactly on the natural slot. It is one fire,
+                # but its row must name the interrupted attempt it repeats.
+                occurrence_store.move(conn, row.id, expect=row.state, to="cancelled")
+                continue
             if rekey and row.schedule_key != key and row.cause == "schedule":
                 conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=?", (key, row.id))
             return row.id
-    if here and not rerun:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
+    if here and not rerun and not retry_of:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
         return None
     if cause == "manual" and rerun:  # a restart re-fire: the tick's advance gave its slot up before this claim
         left = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND due_at=? AND cause<>'schedule'"
@@ -5864,7 +5888,9 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # the record from the stale-error re-arm while no longer describing where it is
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
             from cron.quota_hold import clear_state as _clear_quota_hold
-            _clear_quota_hold(updated)
+            from cron.quota_hold import preserve_on_edit
+            if not preserve_on_edit(job, updated):
+                _clear_quota_hold(updated)
         elif "timezone" in updates and updated.get("state") != "paused":
             # The instant on file was computed in the OLD zone; leaving it would make the new
             # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
@@ -6132,12 +6158,16 @@ def _apply_restart_requeue(
     marker = job.get(RESTART_REQUEUE_KEY)
     if not marker:
         return False
+    interrupted = occurrence_store.active_row(job, state="interrupted")
     raw = next((rj for rj in raw_jobs if rj.get("id") == job.get("id")), None)
     job.pop(RESTART_REQUEUE_KEY, None)
     if raw is not None:
         raw.pop(RESTART_REQUEUE_KEY, None)
     try:
-        stamped = _ensure_aware(datetime.fromisoformat(str(marker.get("at"))))
+        at = marker.get("at")
+        if interrupted and interrupted.updated_at == _occ_instant(at):
+            at = interrupted.updated_at
+        stamped = _ensure_aware(datetime.fromisoformat(str(at)))
         age = (now - stamped).total_seconds()
     except (AttributeError, TypeError, ValueError):
         age = None
@@ -6165,6 +6195,10 @@ def _apply_restart_requeue(
         if record is not None:
             record["next_run_at"] = stamp
             record["manual_run_at"] = stamp
+            if interrupted:
+                # As for a queued run-now, defer advance until claim. No extra
+                # scheduled slot to restore: this re-fire still spends its budget.
+                record[extra_fire.RESTORE_KEY] = None
     logger.warning(
         "cron.restart_requeue.fire job='%s' id=%s — previous run was killed by "
         "a gateway restart (%s); firing once at %s (stagger %ds, slot %d)",
@@ -7388,6 +7422,12 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
         "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
         "schedule; re-anchoring to %s without firing.",
         d.label, stamped, expr, d.next_run, new_next)
+    from cron.quota_hold import preserve_on_edit
+
+    replacement = dict(d.job, next_run_at=new_next)
+    if preserve_on_edit(d.job, replacement):
+        new_next = replacement["next_run_at"]
+        d.scan.persist(d.job["id"], quota_hold_until=new_next, quota_hold_cron_expr=None)
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     return True

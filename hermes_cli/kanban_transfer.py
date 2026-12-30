@@ -41,6 +41,7 @@ from hermes_cli.archive_safe import (
     make_targz,
     safe_extract_targz,
 )
+from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _lock_wait_guard, _SQLiteBackupTimeout
 from hermes_cli.kanban_comment_archive import ARCHIVE_NAME, make_whole, marked
 
 ARCHIVE_FORMAT = "hermes-kanban-board"
@@ -67,10 +68,17 @@ def _placeholders(items) -> str:
 
 def _snapshot_db(source: Path, target: Path) -> None:
     """Consistent copy of ``source`` via the online-backup API (a file copy
-    would miss pages still in the ``-wal`` sidecar and could tear)."""
-    with contextlib.closing(sqlite3.connect(str(source))) as src, \
-            contextlib.closing(sqlite3.connect(str(target))) as dst:
-        src.backup(dst)
+    would miss pages still in the ``-wal`` sidecar and could tear). ``TimeoutError``
+    naming the holder, and no ``target``, when another process keeps ``source`` locked."""
+    try:
+        with contextlib.closing(sqlite3.connect(str(source))) as src, \
+                contextlib.closing(sqlite3.connect(str(target))) as dst:
+            src.backup(dst, progress=_lock_wait_guard())
+    except _SQLiteBackupTimeout as exc:
+        from hermes_cli.backup_restore import held_db_message
+
+        target.unlink(missing_ok=True)
+        raise TimeoutError(held_db_message(source, LOCK_WAIT_SECONDS, action="copy")) from exc
 
 
 def _scrub_local_state(conn: sqlite3.Connection) -> None:
