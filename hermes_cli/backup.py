@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 import zipfile
-import zlib
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -29,7 +28,9 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
-from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
+from hermes_cli.backup_atomic import (
+    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, kept_incomplete,
+    KEPT_INCOMPLETE_NAME, manual_backup_destination, publish_private_tree, salvage_path)
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
@@ -496,17 +497,6 @@ _EXCLUDED_PREFIXES = (
 # backup-side exclusions.
 _IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
 
-try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
-    import lzma
-    _LZMA_ERRORS: tuple[type[BaseException], ...] = (lzma.LZMAError,)
-except ImportError:  # pragma: no cover
-    _LZMA_ERRORS = ()
-
-# What reading a member's data raises when the archive itself is bad (a bzip2 bad stream and a
-# media read error are OSError, caught alongside): bad deflate stream, bad CRC, truncated stream.
-_ZIP_MEMBER_READ_ERRORS: tuple[type[BaseException], ...] = (
-    zipfile.BadZipFile, zlib.error, EOFError, *_LZMA_ERRORS)
-
 # zipfile.open() drops Unix mode bits on extract; restore tightens these to 0600.
 # vault.key / vault.json.enc: the local credential vault (agent/vault_store.py)
 # IS included in backups (user-entered secrets, not regenerable — unlike the
@@ -701,6 +691,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
     shared by ``hermes backup`` and the pre-update path so they can never drift.
     """
     sweep_backup_folders(hermes_root, out_path.parent, _PRE_UPDATE_BACKUPS_DIR)
+    own_archives = {path.resolve() for path in (out_path, *kept_incomplete(out_path))}
     # Innermost enclosing git checkout of the current dir: (its rel parts, clean tracked paths or None).
     checkouts: list[tuple] = []
     for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
@@ -739,7 +730,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             if _is_non_regular_path(fpath):
                 continue
             with suppress(OSError, ValueError):
-                if fpath.resolve() == out_path.resolve():
+                if fpath.resolve() in own_archives:
                     continue
             yield fpath, rel
 
@@ -1163,8 +1154,13 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
+    def _publish_path() -> Path:
+        nonlocal out_path
+        out_path = manual_backup_destination(archive_path, out_path, errors)
+        return out_path
+
     files_to_add, cron_homes = _split_cron_pairs(files_to_add)
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
+    with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.comment = left_out = left_out_record(hermes_root)
         # ``--routines-paused``: the names of the jobs paused in the archive's copies (None: archive them as they are).
@@ -1283,28 +1279,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 
 
 # --- Import ---
-
-def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
-    """Return ``"<member>: <error>"`` for every member whose data does not decompress or
-    fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
-    held in memory.
-
-    ``is_zipfile()``/``namelist()`` only read the central directory, so an archive with a
-    rotten member passes them and the damage surfaces as ``zlib.error``/``BadZipFile`` in
-    the middle of the restore, after earlier members already replaced the user's files
-    (#121258). Not ``zf.testzip()``: it lets ``zlib.error`` escape and names at most the
-    first bad member.
-    """
-    bad: list[str] = []
-    for member in members:
-        try:
-            with zf.open(member) as src:
-                while src.read(1 << 20):  # CRC is checked when the stream hits EOF
-                    pass
-        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-            bad.append(f"{member}: {exc}")
-    return bad
-
 
 def _import_skipped(rel: str, root: Path = Path()) -> bool:
     """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
@@ -1890,7 +1864,6 @@ _PRE_UPDATE_PREFIX = "pre-update-"
 _PRE_UPDATE_DEFAULT_KEEP = 5
 _PRE_MIGRATION_PREFIX = "pre-migration-"
 _PRE_MIGRATION_DEFAULT_KEEP = 5
-_INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
 
 
 def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) -> int:
@@ -1900,7 +1873,8 @@ def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) ->
     """
     backups = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
                             and p.suffix.lower() == ".zip"
-                            and not p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
+                            and not p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX)
+                            and not KEPT_INCOMPLETE_NAME.fullmatch(p.name))
     return _prune_oldest(backups, keep, Path.unlink, what)
 
 
@@ -1911,7 +1885,7 @@ def _prune_incomplete_zips(backup_dir: Path, prefix: str, what: str) -> int:
     otherwise pile up without bound.
     """
     salvage = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
-                            and p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
+                            and p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX))
     return _prune_oldest(salvage, 1, Path.unlink, f"incomplete {what}")
 
 
@@ -2186,6 +2160,7 @@ def _create_quick_snapshot_locked(
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
         "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
+        "databases": [rel for rel in manifest if is_database_file(staging_dir / rel)],  # a damaged header says it no more
         "failed_dbs": failed_dbs, "unrestorable": named_snapshot_faults(staging_dir, manifest),
         "oversized_skipped": oversized_skipped, "left_out": left_out,
     }
@@ -2338,7 +2313,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home, snap_dir)):
+        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home, snap_dir,
+                                                       meta.get("databases", ()))):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2854,8 +2830,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
     # complete run would prune the last complete backups by count) and, because the partial is
     # published straight there, never clobbers a previous good backup at ``out_path``. A run where
     # every entry failed salvages nothing, so its empty archive is discarded rather than kept.
-    salvage_path = out_path.with_name(out_path.stem + _INCOMPLETE_ZIP_SUFFIX)
-
     published: Optional[Path] = None
 
     def _publish_path() -> Optional[Path]:
@@ -2864,7 +2838,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         if not errors:
             published = out_path
         elif len(errors) - len(linked) < len(files_to_add):
-            published = salvage_path
+            published = salvage_path(out_path)
         return published
 
     archive_started = time.monotonic()
@@ -2894,7 +2868,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
             "automatic backup phase=archive status=incomplete duration_ms=%.1f files=%d errors=%d "
             "bytes=%d salvage=%s skipped=%s",
             (time.monotonic() - archive_started) * 1000, len(files_to_add), len(errors), zip_size,
-            salvage_path, _capped_errors())
+            published, _capped_errors())
         return None
 
     logger.info("automatic backup phase=archive status=complete duration_ms=%.1f files=%d bytes=%d",
