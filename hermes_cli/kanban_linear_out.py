@@ -858,8 +858,9 @@ def status_request(conn, card, local, live, lost=False):
     reason = f"status_request local={local} linear={live}{LOST if lost else ''}"
     with kb.write_txn(conn, allow_nested=True):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
-                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, comment_handle=NULL "
-                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
+                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, "
+                     "comment_handle=CASE WHEN ? AND substr(reason, ?) = ? THEN comment_handle END "   # one lost record is said once
+                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason, bool(lost), -len(LOST), LOST))
     return reason
 
 
@@ -1210,8 +1211,9 @@ def note_first_send(conn: Any, rev: Revision) -> None:
 
 def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
     keys = unconfirmed(conn, card)
-    if getattr(transport, "pending_issue_ack", lambda _: False)(card):
-        # Repair the issue/attachment pair before an older comment can write the same attachment.
+    if getattr(transport, "pending_issue_ack", lambda _: False)(card) or write_back(conn, card) is not None:
+        # Repair the issue/attachment pair before an older comment can write the same attachment. A released status too:
+        # beside a bare record a large board writes no comment, and a batch of those would stop the card before its turn.
         keys.sort(key=lambda item: item[0] != "card")
     elif keys and keys[0][0] != "card" and _unsent_refusal(conn, transport, card):
         # The refused card stops its queue before the comments and links that would write to its issue. An older link

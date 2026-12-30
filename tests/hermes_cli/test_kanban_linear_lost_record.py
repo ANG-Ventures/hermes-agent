@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
-from tests.hermes_cli import test_kanban_linear_person_edits as cards
+from tests.hermes_cli import linear_fake, test_kanban_linear_person_edits as cards
 from tests.hermes_cli.linear_fake import PERSON
 from tests.hermes_cli.test_kanban_linear_b2 import _id
 from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, REAL, Linear
@@ -265,6 +265,90 @@ def test_a_released_state_that_comes_back_after_another_can_be_released_again(mo
     assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
 
 
+@pytest.mark.parametrize("stands", ["agent", "person"])
+def test_a_priority_hold_whose_issue_moved_again_can_still_be_released(moved, stands):
+    """The status is asked about first, then the priority: that hold is judged again and has lost nothing."""
+    b = moved
+    b.fake.person_edit(b.iid, priority=1)
+    b.edit("--priority", "10")
+    assert _release(b)["exit"] == 0
+    _syncs(b)
+    priority = ["person_edit priority local=10 linear=1"]
+    assert b.held == priority
+    b.fake.person_edit(b.iid, state="state-done")
+    _syncs(b)
+    step = _release(b, stands)
+    assert step["exit"] == 2 and b.held == _asked("ready", "Done"), step
+    steps = _syncs(b)
+    assert b.held == _asked("ready", "Done") and b.sent("IssueUpdate") == [], steps
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert b.held == priority and (b.local[2], b.issue[2]) == (10, 1), steps
+    step = _release(b, stands)
+    assert step["exit"] == 0, step
+    steps = _syncs(b)
+    assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4 if stands == "agent" else 1), steps
+    assert b.fake.issues[b.iid]["state"] == "state-ready"
+
+
+@pytest.mark.parametrize("lost", ["read_back", "record"])
+def test_a_release_is_spent_once_linear_took_the_status(moved, lost):
+    """The person moves the issue back to the released state before the board has seen its own write there."""
+    b = moved
+    assert _release(b)["exit"] == 0
+    if lost == "read_back":
+        up = _deaf(b)
+    else:
+        b.fake.fail_alias["AttachmentCreate"] = "synthetic refusal"
+    step = b.sync()
+    assert b.state != lo.CONFIRMED and b.fake.issues[b.iid]["state"] == "state-ready", step
+    if lost == "read_back":
+        up()
+    b.fake.person_edit(b.iid, state="state-blocked")
+    steps = _syncs(b)
+    assert b.fake.issues[b.iid]["state"] == "state-blocked" and len(b.sent("IssueUpdate")) == 1, steps
+    if lost == "read_back":   # the record is whole: a person's move like any other
+        assert b.held == ["status_request local=ready linear=Blocked"]
+        return
+    if b.held == ["readback_mismatch"]:   # a plain board holds the half-landed write itself: the move is named first
+        assert _release(b)["exit"] == 2
+    assert b.held == _asked("ready", "Blocked")
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+
+
+def test_a_release_is_not_for_a_state_whose_name_ends_like_the_held_one(moved, monkeypatch):
+    b, name = moved, "Waiting linear=Blocked"
+    monkeypatch.setattr(linear_fake, "STATES", (*linear_fake.STATES, name))
+    b.fake.person_edit(b.iid, state=f"state-{name.lower()}")
+    _syncs(b)
+    assert b.held == _asked("ready", name)
+    b.fake.person_edit(b.iid, state="state-blocked")
+    step = _release(b)
+    assert step["exit"] == 2 and b.held == _asked("ready", "Blocked"), step
+
+
+def test_comments_that_waited_do_not_keep_a_released_status_back(moved):
+    """More of them than one batch takes, all older than the release; a large board writes none beside a bare record."""
+    b = moved
+    with kb.connect_closing() as conn:
+        for n in range(lt.BATCH + 1):
+            kb.add_comment(conn, b.card, "lane-a", f"alpha note {n}")
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+    assert len(b.sent("CommentCreate")) == lt.BATCH + 1 + 2 * (b.name == "person_edits")   # there the hold and its end are said
+
+
+def test_a_hold_that_names_another_state_is_not_said_again(moved):
+    b = moved
+    b.fake.person_edit(b.iid, state="state-done")
+    steps = _syncs(b)
+    assert b.held == _asked("ready", "Done"), steps
+    assert len(b.fake.comments) == (1 if b.name == "person_edits" else 0)
+
+
 def test_a_release_stands_beside_an_earlier_answer_to_the_same_move(moved):
     """``person_moves`` keeps the last entry it answered; the move the release is about has a later one."""
     b = moved
@@ -371,6 +455,25 @@ def test_a_link_writes_no_record_over_one_that_may_be_there(b, card_too):
     (record,) = attachments.values()
     assert list(record["metadata"]["links"]) == [f"{parent}>{b.card}"] and record["metadata"]["card"], steps
     assert steps[-1]["exit"] == 0 and b.held == []
+
+
+def test_a_link_of_the_same_batch_is_not_the_cards_record(b):
+    """The link is older, so its record is there when the card is sent: it says nothing of the status."""
+    parent = _id(b.run("create", "bravo card", "--assignee", "lane-a", "--json"))
+    assert b.sync()["exit"] == 0
+    assert b.fake.issues[b.iid]["attachments"] == {}
+    b.fake.person_edit(b.iid, state="state-done")
+    with kb.connect_closing() as conn:
+        kb.link_tasks(conn, parent, b.card, kind="derived-from")
+    _block(b)
+    steps = _syncs(b)
+    assert b.fake.issues[b.iid]["state"] == "state-done" and b.sent("IssueUpdate") == [], steps
+    assert b.held == _asked("blocked", "Done"), steps
+    b.fake.person_edit(b.iid, state="state-blocked")
+    steps = _syncs(b)
+    assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
+    (record,) = b.fake.issues[b.iid]["attachments"].values()
+    assert list(record["metadata"]["links"]) == [f"{parent}>{b.card}"] and _record(b)["status"] == "blocked"
 
 
 def test_a_persons_priority_is_imported_when_the_boards_did_not_move(b):

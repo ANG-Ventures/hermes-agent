@@ -1426,6 +1426,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
         return self._native_values(issue)[0] != str(rev.payload["state"]["status"]).capitalize()
 
+    def _unrecorded(self: Any, issue: dict, previous: Optional[dict]) -> Optional[dict]:
+        """``issue`` as Linear has it, if it has no record of ours there. An attachment that only a link queued earlier in
+        this batch would make is none: it names no card, and the pre-read had nothing to judge a person's move by."""
+        if previous is None:
+            return issue
+        read = None if previous.get("card") or self._pre is None else self._pre["issue"].get(issue["id"])
+        return read if read is not None and self._meta(read) is None else None
+
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
@@ -1501,8 +1509,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     update.pop(field)
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
-        elif previous is None:
-            unsent_status = self._lost_record(rev, issue, fields)
+        elif (bare := self._unrecorded(issue, previous)) is not None:
+            unsent_status = self._lost_record(rev, bare, fields)
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
             unsent = lo.unsent_fields(self.conn, rev.key, st) | (
                 {"priority"} if issue.get("priority") == fields["priority"] else set())

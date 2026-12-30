@@ -102,14 +102,18 @@ def bare(card: dict) -> bool:
 def release(conn: sqlite3.Connection, card: str, reason: str, first: dict, stands: str) -> dict:
     """``linear-release`` on a status hold. Refused, but for ``agent`` beside a lost record (``lo.LOST``): nothing there says
     which side moved, so no sync ends the hold when only the board did. The next send may then write the board's status over
-    the state the hold names, once, and its record is whole. A state seen only now is put in the hold and asked about.
-    Returns the status that was found."""
+    the state the hold names, once, and its record is whole. A state seen only now is put in the hold and asked about, also
+    in place of a hold for a field: the next flush judges the field again. Returns the status that was found."""
     from hermes_cli.kanban_linear_transport import linear_id
     live, task = str(first.get("status_request")), kb.get_task(conn, card)
-    if stands != "agent" or task is None or not first.get("record_lost") or not reason.startswith("status_request "):
+    field = not reason.startswith("status_request ")
+    if task is None or not first.get("record_lost") or stands != "agent" and not field:
         raise lo.LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
-    if live != lo.write_back(conn, card) and not reason.endswith(f" linear={live}{lo.LOST}"):
-        now = lo.status_request(conn, card, task.status, live, True)
+    if live != lo.write_back(conn, card) and reason.partition(" linear=")[2] != f"{live}{lo.LOST}":
+        with lo._txn(conn):
+            if field:
+                conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
+            now = lo.status_request(conn, card, task.status, live, True)
         raise lo.LinearOutRefused("linear_status_request", f"refused: {card} is held for something else by now ({now}). Look at "
                                   "it, then release again")
     (rid,) = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (card,)).fetchone()
