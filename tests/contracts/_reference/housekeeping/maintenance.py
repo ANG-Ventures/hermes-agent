@@ -30,6 +30,7 @@ from persistence.housekeeping.maintenance import (
     STALE_OPEN_EMPTY_SOURCES,
     SESSION_PROJECTION_FIELDS,
     ForeignImportResult,
+    OwedDelete,
     ForeignOrigin,
     ForeignTurn,
     ImportResult,
@@ -478,6 +479,17 @@ class InMemoryMaintenance:
         """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
         return 0
 
+    def owed_deletes(self) -> tuple[OwedDelete, ...]:
+        """Reference limit: it is in memory, so a delete whose process died is gone with it."""
+        return ()
+
+    def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
+        """It notes no delete."""
+
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        """Its deletes take every message with them."""
+        return None
+
     def scrub_due(self) -> bool:
         """It keeps no write-ahead log."""
         return False
@@ -489,6 +501,22 @@ class InMemoryMaintenance:
     def scrub_index(self, *, budget_s: float) -> bool:
         """It searches the messages themselves."""
         return True
+
+    def context_forget_due(self) -> dict[SessionId, str]:
+        rows = self._rows()
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            for sid, marker in staged.authority["retired"].items():
+                if sid in rows:
+                    marker.pop("context_forget", None)
+            return {SessionId(sid): token for sid, marker in staged.authority["retired"].items()
+                    if (token := marker.get("context_forget"))}
+
+    def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            for sid, token in due.items():
+                marker = staged.authority["retired"].get(sid, {})
+                if marker.get("context_forget") == token:
+                    del marker["context_forget"]
 
     def compact_settled_results(self) -> int:
         """Reference limit: a live session's stored results are kept whole."""

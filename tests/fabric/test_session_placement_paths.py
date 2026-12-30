@@ -214,6 +214,8 @@ async def persisted(store, key, session_id, result):
     async def nothing(*_a, **_k):
         return None
     runner._refresh_agent_cache_message_count = nothing
+    runner._take_steer_before_eviction = runner._evict_cached_agent = runner._queue_steer_after_eviction = (
+        lambda *_a, **_k: None)
     prepared = SimpleNamespace(history=[], persist_user_message=None, message_text="hello", persist_user_timestamp=None,
                                persist_user_display_kind=None, persistence_owner=None)
     entry = store.entry_for(key)

@@ -461,10 +461,54 @@ def test_a_seat_move_inside_a_turn_writes_a_cache_entry_at_the_fork_cut(tmp_path
         _close(rec, parent)
 
 
-@pytest.mark.parametrize("provider, anchored", [("claude-alr", True), ("anthropic", False), ("claude-alr-3", False)])
-def test_only_a_lane_whose_seat_can_move_anchors_every_request(provider, anchored):
+def test_a_seat_move_after_a_compaction_that_left_no_finished_answer_writes_a_cache_entry_at_the_fork_cut(tmp_path):
+    """t_13861fa4 (Prism a8a15e9f12ab): the compaction folded every finished answer, so a fork is cut at the compacted rows
+    (a closed tool round). A seat move after that row left the two newest breakpoints must still cache it.
+    revert-fails: the request on the new seat marks only its two newest rows."""
+    parent = _parent(tmp_path, "compact_seat_move")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+    parent.context_compressor.protect_first_n = 0
+    compact_at, moved_at, rounds = 8, 12, 13
+
+    def reply(i):
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: _SEAT if i < moved_at else "sub-vps-9"})
+        return _tool_use(i)
+
+    def build(agent, **kw):   # before the compaction this turn has nothing to fork from
+        try:
+            return _real_build(agent, **kw)
+        except fork.ForkRefused as exc:
+            return SimpleNamespace(_inherit_mode=exc.reason, close=lambda: None)
+
+    with patch.dict(globals(), {"_build": build}):
+        rec = _drive(parent, [], [functools.partial(reply, i) for i in range(1, rounds + 1)]
+                     + [lambda: _anthropic_response("done")], compact_after_round=compact_at, tool_result="r " * 400)
+    try:
+        child = rec["rounds"][moved_at - 1]["child"]
+        assert rec.get("compacted") and child._fork_cut_compacted
+        assert child._first_request_extra_headers["x-hermes-pin-sub"] == "sub-vps-9"
+        request, landed = _child_first_request(child)["messages"], rec["sent"][moved_at - 1]
+        cut = len(request) - 1   # the closing tool result shares the last wire row with the fork's frame
+        assert _wire_blocks(_strip_cc(request))[:-1] == _wire_blocks(landed[: cut + 1])
+        assert cut < len(landed) - 3 and rec["marks"][moved_at - 1] == [cut, len(landed) - 1]
+    finally:
+        _close(rec, parent)
+
+
+_ELR_FACE = "http://127.0.0.1:18821/face/claude-elr/anthropic"
+
+
+@pytest.mark.parametrize("provider, base_url, seat, anchored", [
+    ("claude-alr", None, _SEAT, True), ("anthropic", None, None, False), ("claude-alr-3", None, _SEAT, False),
+    # t_13861fa4 (Prism 082c077934ac): the credit pool moves a conversation too; a URL that names the key does not.
+    ("claude-elr", _ELR_FACE, "credit:sub-vps-6", True),
+    ("claude-elr", "http://127.0.0.1:18821/pin/sub-vps-6/anthropic", "credit:sub-vps-6", False),
+])
+def test_only_a_lane_whose_seat_can_move_anchors_every_request(provider, base_url, seat, anchored):
     """A direct key or a pinned face cannot move inside a turn, and keeps both breakpoints on its newest rows."""
-    parent = SimpleNamespace(provider=provider, last_served_at=time.time(), last_served_on=None)
+    parent = SimpleNamespace(provider=provider, base_url=base_url, last_served_by=seat, last_served_at=time.time(),
+                             last_served_on=None)
     rows = [*HIST["control"], {"role": "user", "content": "next"}]
     marked = [i for i, r in enumerate(fork.mark_fork_cut(parent, rows, 2)) if fork.FORK_CUT_KEY in r]
     assert marked == ([1] if anchored else [])
@@ -501,6 +545,74 @@ def test_busy_wake_waits_while_a_compaction_has_the_prompt_and_the_rows_apart(tm
         assert "new-skill" in rec["rounds"][1]["view"]._cached_system_prompt
     finally:
         _close(rec, parent)
+
+
+@pytest.mark.parametrize("prompt_changes", [True, False])
+def test_busy_wake_waits_out_a_compaction_that_opens_the_turn(tmp_path, prompt_changes):
+    """t_13861fa4 (20261229_104452_227b52, 20261229_141440_121fd1): the compaction ran before the turn's first request, so
+    no row was captured yet. A wake took the last turn's rows under the rebuilt prompt and read the fixed head alone.
+    revert-fails: a view is cut between the compaction and the first request."""
+    from agent import conversation_compression as CC
+
+    parent = _parent(tmp_path, f"compact_open_{prompt_changes}")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+    hist = [{"role": r, "content": f"{r} {i} " + "content " * 300} for i in range(12) for r in ("user", "assistant")]
+
+    def reply(i):
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: _SEAT})
+        return _tool_use(i) if i else _anthropic_response("done")
+
+    first = _drive(parent, hist, [functools.partial(reply, 1), functools.partial(reply, 0)])
+    idle = ah._busy_fork_parent(parent)
+    real_rebuild, real_prep, views = CC._rebuild_system_prompt_at_boundary, CL.prepare_iteration, []
+
+    @functools.wraps(real_rebuild)
+    def rebuild(agent, *a, **kw):
+        prompt = real_rebuild(agent, *a, **kw)
+        if prompt_changes:
+            prompt = agent._cached_system_prompt = prompt + "\n- new-skill: appeared on disk."
+        return prompt
+
+    @functools.wraps(real_prep)
+    def before_prepare(agent, **kw):
+        if not views:
+            assert agent._fork_turn_prefix is None and agent._fork_compaction_pending
+            views.append(ah._busy_fork_parent(agent))
+        return real_prep(agent, **kw)
+
+    with patch.object(CC, "_rebuild_system_prompt_at_boundary", rebuild), patch.object(CL, "prepare_iteration", before_prepare):
+        rec = _drive(parent, first["result"]["messages"], [functools.partial(reply, 1), functools.partial(reply, 0)],
+                     user="And now the Heron.", compact_after_round=0)
+    try:
+        assert idle is not None and rec.get("compacted")
+        assert views == [None]
+        assert rec["rounds"][0]["view"] is not None   # the compacted request was served: the wake forks then
+    finally:
+        for s in first["rounds"]:
+            s["child"].close()
+        _close(rec, parent)
+
+
+def test_a_cut_whose_parent_moves_on_while_it_is_copied_is_dropped(tmp_path):
+    """Prism 9795864dcbac: the prompt is checked against the rows' own capture. The parent compacts, sends and is served
+    while the old rows are being copied. revert-fails: the old rows ride under the new prompt."""
+    parent = _parent(tmp_path, "copy_race", db=False)
+    parent._cached_system_prompt = parent._fork_turn_prompt = "old prompt"
+    parent._fork_turn_prefix = copy.deepcopy(HIST["control"])
+    real = copy.deepcopy
+
+    def slow_copy(rows, *a):
+        parent._cached_system_prompt = parent._fork_turn_prompt = "new prompt"
+        parent._fork_compacted_at = parent.last_served_at = time.time()
+        return real(rows, *a)
+
+    try:
+        assert ah._busy_fork_parent(parent) is not None
+        with patch.object(ah.copy, "deepcopy", slow_copy):
+            assert ah._busy_fork_parent(parent) is None
+    finally:
+        parent.close()
 
 
 @pytest.mark.parametrize("history", ["no_finished_answer", "finished_answer"])

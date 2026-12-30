@@ -1,6 +1,7 @@
 """Full uninstall keeps named profiles unless the user opts in, and never reports a surviving home as removed."""
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import gui_uninstall, uninstall
+from hermes_cli.fs_utils import rmtree_force
 
 
 @pytest.fixture
@@ -124,3 +126,15 @@ def test_rmtree_step_removes_read_only_git_objects(tmp_path):
 
     assert uninstall._rmtree_step(target) is True
     assert not target.exists()
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads 0000")
+def test_rmtree_force_removes_an_unreadable_directory(tmp_path):
+    locked = tmp_path / "home" / "sub" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "file").write_text("x", encoding="utf-8")
+    locked.chmod(0)
+
+    rmtree_force(tmp_path / "home")
+    assert not (tmp_path / "home").exists()

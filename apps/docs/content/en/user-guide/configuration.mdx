@@ -283,6 +283,8 @@ records:
 
 `"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
 
+`records.message_origin` controls how each profile distinguishes a person's messages from automated ones. `"off"` (the default) uses the existing wording and flags. `"shadow"` keeps that behavior and compares it with the stored origin. When the answers differ, Hermes logs `record_mismatch` once per key with IDs and both answers, never message text. `"on"` uses the stored origin when available. Do not set `"on"` until the transport update carries message origins through the entire request.
+
 `records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
 
 ```yaml
@@ -1514,6 +1516,19 @@ gateway:
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Every ten minutes the
 gateway logs how often it built each agent's secrets and how often it used the kept ones
 (`secret snapshots in 600 s (built/kept)`).
+
+## Skin Watcher
+
+A gateway with an open Desktop, web or TUI client looks at the `display.skin` of every agent it serves twice a second,
+so a skin changed from another process repaints at once. It checks the time and size of each `config.yaml` and reads
+the file again only when they changed. A `display.skin` written as `${VAR}` is read every time.
+
+```yaml
+gateway:
+  skin_watch_stat_first: true   # default; false reads every config on every pass
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
 
 ## Gateway Restart Drain
 
