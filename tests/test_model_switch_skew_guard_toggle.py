@@ -8,6 +8,7 @@ detected skew actually REFUSES the switch.
 import pytest
 
 from gateway import code_skew, slash_commands
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 
 @pytest.fixture
@@ -74,9 +75,10 @@ class TestStaleCodeSwitchGuardToggle:
         _write_config(tmp_path, "model: not-a-mapping\n", monkeypatch)
         assert code_skew._stale_code_switch_guard_enabled() is True
 
-    def test_config_read_exception_fails_safe_to_enabled(self, monkeypatch):
+    @pytest.mark.parametrize("error", [RuntimeError, ConfigBackendUnavailable])
+    def test_config_read_exception_fails_safe_to_enabled(self, monkeypatch, error):
         def _boom():
-            raise RuntimeError("config unavailable")
+            raise error("config unavailable")
 
         monkeypatch.setattr("hermes_cli.config.read_raw_config", _boom)
         assert code_skew._stale_code_switch_guard_enabled() is True

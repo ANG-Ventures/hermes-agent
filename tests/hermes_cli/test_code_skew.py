@@ -210,3 +210,25 @@ class TestDashboardHonoursStaleCodeSwitchGuard:
         with pytest.raises(HTTPException) as excinfo:
             asyncio.run(endpoints("true")[endpoint]())
         assert excinfo.value.status_code == 503
+
+    @pytest.mark.parametrize("endpoint", ["options", "set"])
+    @pytest.mark.parametrize("launch,target", [("true", "false"), ("false", "true")])
+    def test_the_requested_profiles_switch_decides(self, endpoints, tmp_path, monkeypatch, endpoint, launch, target):
+        """The switch comes from the profile the request reads or writes, not the one that launched the dashboard."""
+        from fastapi import HTTPException
+
+        endpoints(launch)
+        work = tmp_path / "profiles" / "work"
+        work.mkdir(parents=True)
+        (work / "config.yaml").write_text(f"model:\n  stale_code_switch_guard: {target}\n", encoding="utf-8")
+        monkeypatch.setattr(_web_server_profiles, "_resolve_profile_dir", lambda name: work)
+        body = _rt_models.ModelAssignment(scope="auxiliary", task="vision", provider="nous", model="some-model",
+                                          confirm_expensive_model=True, profile="work")
+        call = (_rt_models.get_model_options(profile="work") if endpoint == "options"
+                else _rt_models.set_model_assignment(body))
+        if target == "false":
+            assert asyncio.run(call)
+        else:
+            with pytest.raises(HTTPException) as excinfo:
+                asyncio.run(call)
+            assert excinfo.value.status_code == 503

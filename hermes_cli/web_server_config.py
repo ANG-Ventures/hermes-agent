@@ -3,6 +3,7 @@
 
 import logging
 import os
+from contextlib import nullcontext
 from fastapi import HTTPException
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from agent.process_transport import is_local_server
@@ -575,8 +576,11 @@ def _aux_task_slots() -> tuple[str, ...]:
     return _AUX_TASK_SLOTS + tuple(entry["key"] for entry in _plugin_aux_tasks())
 
 
-def _dashboard_code_skew_guard() -> Optional[str]:
+def _dashboard_code_skew_guard(profile: Optional[str] = None) -> Optional[str]:
     """Return a "restart required" message when this process runs stale code, else None.
+
+    ``profile`` is the request's target: the switch is read from the config the request reads or
+    writes, not the launch profile's. Blocking (config file and lock), so async routes call it off-loop.
 
     Long-lived dashboard / Desktop-owned ``hermes serve`` processes freeze ``sys.modules``
     at boot; after ``hermes update`` replaces the checkout, a first-time lazy import can
@@ -589,8 +593,13 @@ def _dashboard_code_skew_guard() -> Optional[str]:
     running process kept serving the pre-update module (#86207).
     """
     from gateway.code_skew import refusable_code_skew
+    from hermes_cli.web_server_profiles import _hermes_home_scope, _is_current_profile, _resolve_profile_dir
 
-    skew = refusable_code_skew()
+    # Home only, not ``_config_profile_scope``: the read needs no secrets, and that scope's first-time imports
+    # are the stale import this guard exists to refuse.
+    home = nullcontext() if _is_current_profile(profile) else _hermes_home_scope(_resolve_profile_dir(str(profile).strip()))
+    with home:
+        skew = refusable_code_skew()
     if not skew:
         return None
     boot_rev, disk_rev = skew

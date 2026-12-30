@@ -122,7 +122,8 @@ def _stale_code_switch_guard_enabled() -> bool:
             value,
         )
         return _STALE_CODE_SWITCH_GUARD_DEFAULT
-    except Exception as exc:
+    # health: allow BLE001 -- any unreadable config, a backend outage (SystemExit) included, keeps the guard on
+    except (Exception, SystemExit) as exc:
         logger.warning(
             "Could not read model.stale_code_switch_guard; defaulting to "
             "enabled (error=%s)",
