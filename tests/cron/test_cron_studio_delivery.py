@@ -247,10 +247,15 @@ def test_one_delivery_is_ten_messages_at_most_or_one_file(wire, text):
         assert not wire.posts and text.strip() in content and "from ci" in words
 
 
-def test_the_ten_are_for_all_chats_of_the_job(pool, monkeypatch):
+@pytest.mark.parametrize("chats, text, posts, files, left_out", [
+    (3, ("z" * 900 + "\n\n") * 14, 0, 3, 0), (2, ("z" * 900 + "\n\n") * 10, 10, 0, 0), (14, ("z" * 900 + "\n\n") * 14, 0, 10, 4),
+    (14, "disk is full", 10, 0, 4)], ids=["3-long", "2-of-5-each", "14-long", "14-short"])
+def test_the_ten_are_for_all_chats_of_the_job(pool, monkeypatch, chats, text, posts, files, left_out):
+    """14 chats made 20 posts from one request; the limit was one list of messages' (t_92f79af5)."""
     wire = Wire(monkeypatch)
-    error, posted = wire.run(("z" * 900 + "\n\n") * 14, deliver="discord:1,discord:2,discord:3")
-    assert error is None and (len(wire.posts), len(wire.files)) == (7, 2) and posted == 9
+    error, posted = wire.run(text, deliver=",".join(f"discord:{700 + i}" for i in range(chats)))
+    assert (len(wire.posts), len(wire.files)) == (posts, files) and posted == posts + files <= 10
+    assert (error or "").count("has posted its 10 messages") == left_out
 
 
 def test_a_file_that_is_not_taken_is_an_error_not_a_flood(pool, monkeypatch):

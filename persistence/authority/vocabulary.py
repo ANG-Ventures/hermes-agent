@@ -93,6 +93,17 @@ def retry_input(payload: Any) -> Any:
     negotiated reply format. Keep the first admission's values but omit both from its digest.
     So is the client's name for the turn: the store may have dropped it (``unnamed_input``).
     HUD and live voice carry distinct user intent and still participate in the comparison."""
+    # Only the server labels API user history. In particular, relay_metadata
+    # and nested content are client input, even when they contain an origin.
+    turn = payload.get("api_turn_v1") if isinstance(payload, dict) else None
+    if isinstance(turn, dict) and isinstance(turn.get("history"), list):
+        history = [
+            {key: value for key, value in row.items() if key != "origin"}
+            if isinstance(row, dict) and row.get("role") == "user" and row.get("origin") == "client"
+            and "content" in row and row.get("display_kind") != "route_note" else row
+            for row in turn["history"]
+        ]
+        payload = {**payload, "api_turn_v1": {**turn, "history": history}}
     surface = payload.get("surface_v1") if isinstance(payload, dict) else None
     if not isinstance(surface, dict) or not surface:
         return payload

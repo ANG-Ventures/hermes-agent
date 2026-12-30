@@ -191,6 +191,16 @@ def _admit_prompt_turn(
             _start_inflight_turn(
                 session, text, display_kind=display_kind, display_metadata=display_metadata)
         agent = session["agent"]
+        claim = session.get("_notif_turn_claim")
+        if queued_prompt_generation is not None:
+            origin = None  # a drained batch can include both people and notices
+        elif claim is None:
+            origin = "client" if session.get("_hosted_room_task") else "human"
+        elif claim is session.pop("_goal_turn_claim", None) or display_kind == "auto_continue":
+            origin = "continuation"
+        else:
+            origin = "wake"
+        session["_prompt_origin"] = origin
         if agent is None:
             session["running"] = False
         else:
@@ -531,7 +541,7 @@ def _run_post_turn_followups(
             if session.get("_turn_cancel_requested"):
                 return  # the user pressed Stop; the goal resumes after their next prompt
             session["running"] = True
-            session["_notif_turn_claim"] = object()  # _dispatch_followup_turn's failure release frees only this claim
+            session["_notif_turn_claim"] = session["_goal_turn_claim"] = object()
         _dispatch_followup_turn(rid, sid, session, goal_followup, "goal continuation dispatch")
     # Safety net for completion events that arrived mid-turn.  Ownership is positive-proof
     # and compression-chain aware (same fail-closed gate as the poller): session B must
@@ -987,7 +997,9 @@ def _invoke_agent(
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
         try:
             with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
-                st.result = agent.run_conversation(run_message, **st.run_kwargs)
+                from agent.turn_context import input_origin
+                with input_origin(agent, "client" if turn_author else session.pop("_prompt_origin", None)):
+                    st.result = agent.run_conversation(run_message, **st.run_kwargs)
                 # A held last line that never became a marker is part of the reply: deliver it.
                 if hold is not None and (rest := hold.finish()) and not getattr(agent, "_mute_notification_reply", False):
                     _emit_delta(rest)

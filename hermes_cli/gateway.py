@@ -83,7 +83,7 @@ from hermes_cli.gateway_bundled_env import systemd_env_line as _systemd_env_line
 from hermes_cli.gateway_ld_library_path import durable_ld_library_path
 from hermes_cli.gateway_systemd_unit_text import SystemIdentity, UnitText, account_identity, account_ids, render_systemd_unit, resolved_unit_account, unit_service_user, unknown_group
 from hermes_cli.gateway_restart_watcher import watcher_source
-from hermes_cli.gateway_service_file import keeps_installed_definition, publish_or_exit, publish_service_definition, remove_service_file
+from hermes_cli.gateway_service_file import exit_unless_removable, keeps_installed_definition, publish_or_exit, publish_service_definition, remove_service_file
 logger = logging.getLogger(__name__)
 
 # Shared ``subprocess.run`` kwargs for text-mode probes (stdout/stderr captured, decode-tolerant).
@@ -3671,10 +3671,10 @@ def systemd_uninstall(system: bool = False):
         _assert_may_remove_systemd_unit(system)
     except ServiceMutationRefused:
         return
+    unit_path = get_systemd_unit_path(system=system)
+    exit_unless_removable(unit_path)
     _run_systemctl(["stop", get_service_name()], system=system, check=False, timeout=90)
     _run_systemctl(["disable", get_service_name()], system=system, check=False, timeout=30)
-
-    unit_path = get_systemd_unit_path(system=system)
     if unit_path.exists():
         unit_path.unlink()
         print(f"✓ Removed {unit_path}")

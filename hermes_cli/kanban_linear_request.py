@@ -10,7 +10,7 @@ import math
 import time
 from typing import Any, Optional
 
-from hermes_cli import kanban_linear_quota as lq, linear_client as lc
+from hermes_cli import kanban_linear_quota as lq, kanban_linear_switch as lsw, linear_client as lc
 
 
 class LinearError(RuntimeError):
@@ -46,6 +46,7 @@ class Requests:
         """The reply of a read that only depends on the token (Viewer, Team), once per process and token, or as another
         process kept it (:meth:`_kept`). Only a clean reply that carries its object is kept: an error or a null
         ``viewer`` / ``team`` is read again."""
+        self._refuse_when_off(op)
         if self.token is None:
             self.token = self.token_source()
         data = self._known(what) or self._kept(what)
@@ -84,6 +85,11 @@ class Requests:
             self._team_file.change(**data)
         lt._MEMO[(self.post, self.token, what)] = data
 
+    def _refuse_when_off(self: Any, op: str) -> None:
+        """Before a login and before every request: ``linear-off`` may have been thrown since the last one."""
+        if lsw.off_for(self.team_id, self.namespace):
+            raise LinearError(f"{op}: not sent, Linear is switched off")
+
     # --- the hourly quota (t_bffe6909) ---------------------------------------------------------------------------
     def _check_quota(self: Any, reserve: float) -> None:
         until = self.quota.wait_until(reserve)
@@ -111,6 +117,7 @@ class Requests:
             doc, variables = self._own_comments_too(doc, variables)
         variables = self._wire_variables(variables)
         for _ in range(3):
+            self._refuse_when_off(op)
             if self.token is None:
                 self.token = self.token_source()
             try:

@@ -120,6 +120,40 @@ def test_over_budget_injects_nothing_and_the_next_turn_never_gets_it(monkeypatch
     assert slow_q[:20] not in nxt  # ...and is never injected
 
 
+@pytest.mark.parametrize("grace, used", [(5000, True), (0, False), (None, False), (-5, False), ("soon", False)],
+                         ids=["on", "off", "absent", "negative", "not-a-number"])
+def test_an_answer_just_after_the_wait_is_used_only_with_a_grace(monkeypatch, tmp_path, caplog, grace, used):
+    """t_1816c4cb: the store answered in time, the busy process read it just after the turn had given up."""
+    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.05, **({} if grace is None else {"prefetch_grace_ms": grace}))
+    release = threading.Event()
+    q = "where is the backup schedule for the nas"
+    monkeypatch.setattr(p, "_get_client", lambda: _Client(hold={q: release}))
+    caplog.set_level(logging.INFO)
+    h = p.on_turn_start(1, q)
+    real, asked = h.done, []
+
+    class Done:
+        """The search ends while the turn is in its second wait."""
+        set = staticmethod(real.set)
+
+        @staticmethod
+        def wait(timeout):
+            asked.append(timeout)
+            if len(asked) == 1:
+                return False
+            release.set()
+            return real.wait(5)
+    h.done = Done
+    out = p.prefetch(q, turn_handle=h)
+    release.set()
+    line = next(r.getMessage() for r in caplog.records if "mem0.prefetch_wait" in r.getMessage())
+    assert (out == f"## Fleet Memory\n- row for <{q}>") is used
+    assert ("outcome=ok" in line and line.endswith(" grace=1")) is used
+    assert ("outcome=timeout" in line) is not used
+    assert p._consecutive_failures == (0 if used else 1)
+    assert asked[1:] == ([1.0] if used else [])   # 5000 ms asked for: capped at one second
+
+
 def test_wait_is_counted_from_the_search_start_not_from_prefetch(monkeypatch, tmp_path):
     """Work between on_turn_start and prefetch (prompt assembly) uses up the budget, never extends it."""
     p = _provider(monkeypatch, tmp_path, prefetch_wait_s=0.3)
@@ -375,6 +409,7 @@ def test_config_keys_validate():
     from plugins.memory.mem0 import config_schema
     assert config_schema.KEYS["prefetch_on_current_turn"]
     assert config_schema.KEYS["prefetch_wait_s"]
+    assert config_schema.KEYS["prefetch_grace_ms"]
     assert config_schema.KEYS["prefetch_query_chars"]
 
 

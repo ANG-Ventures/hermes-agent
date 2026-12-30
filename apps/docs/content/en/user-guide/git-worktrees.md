@@ -294,6 +294,7 @@ worktrees:
   max_total_gb: 0              # optional budget for idle trees; oldest are archived + removed first
   install_state_retention_days: 14  # dependency state of a missing checkout outside .worktrees/ and
                                # the data root, unused this long, is reclaimed; 0 keeps it forever.
+                               # `hermes pm gc` does not wait for it (24 hours unused is enough).
                                # Read from the root profile's config: its profiles share installs/
 ```
 

@@ -113,6 +113,43 @@ def test_a_provenance_link_is_raised_and_given_back(board, monkeypatch):
     assert board.links() == {a: {b: "derived-from"}} and board.status(0) == "ready"
 
 
+@pytest.mark.parametrize("cutover", ["after the removal", "before the removal"])
+def test_a_relation_does_not_hide_the_release_under_it_at_the_landing_cutover(board, monkeypatch, cutover):
+    """A creation hold whose after-merge edge was released with records.landing off is still released once it is on."""
+    parent, blocker = board.cards[1], board.issues[1]
+    with contextlib.closing(kb.connect()) as conn:
+        child = kb.create_task(conn, title="held", assignee="human", initial_status="blocked", parents=[parent],
+                               parents_kind="after-merge")
+        assert kb.claim_task(conn, parent) and kb.complete_task(conn, parent, summary="done")
+        kb.recompute_ready(conn)
+        assert kb.parent_links(conn, child) == [(parent, "derived-from")]
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        issue = lt.linear_id(_rid(conn, "card", child))
+
+    def landing_on():
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + "records: {landing: 'on'}\n", encoding="utf-8")
+        assert kb.record_switch.mode("landing", fresh=True) == "on"
+
+    board.fake.person_blocks(issue, blocker)
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.parent_links(conn, child) == [(parent, "blocks")]
+    if cutover == "before the removal":
+        landing_on()
+    board.fake.person_unblocks(issue, blocker)
+    monkeypatch.setattr(rel, "RECHECK", 0)
+    _sync()
+    if cutover == "after the removal":
+        landing_on()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.assign_task(conn, child, "lane-a")
+        kb.recompute_ready(conn)
+        assert kb.parent_links(conn, child) == [(parent, "after-merge")]
+        assert kb.get_task(conn, child).status == "ready"
+
+
 def _circle(board):
     assert cli("link", board.cards[0], board.cards[1])["exit"] == 0
 

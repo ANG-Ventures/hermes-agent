@@ -8,7 +8,8 @@
 * ``-# from HOST`` is the last line of every message, and no other line can pass for it. ``-# `` starts Discord's small
   text: a small line of the text starts with a dot, and one that says "from" is not small, however its letters look
   (hermes-home ``scripts/lib/host_mark.py`` has the same rule);
-* one delivery posts at most ``MAX_POSTS`` messages, whatever the splitter makes of the text; a longer one is one file.
+* one delivery posts at most ``MAX_POSTS`` messages, whatever the splitter makes of the text and however many chats it
+  has: each chat has its share, and a text longer than that is one file. A chat after the last message is an error.
 
 ``posted`` counts the messages that went out.
 """
@@ -46,6 +47,11 @@ def clean(text: str) -> str:
 class OnBehalf:
     host: str
     posted: int = 0
+    chats: int = 1  # of this delivery
+
+    @property
+    def full(self) -> bool:
+        return self.posted >= MAX_POSTS
 
     @property
     def mark(self) -> str:
@@ -58,7 +64,8 @@ class OnBehalf:
         measure = utf16_len if utf16 else len
         parts = BasePlatformAdapter.truncate_message(clean(text), max_length - measure(self.mark) - 1, len_fn=measure)
         signed = [f"{part}\n{self.mark}" for part in parts]
-        fits = len(signed) <= max(1, MAX_POSTS - self.posted) and all(measure(m) <= max_length for m in signed)
+        share = max(1, MAX_POSTS // self.chats)
+        fits = len(signed) <= min(share, MAX_POSTS - self.posted) and all(measure(m) <= max_length for m in signed)
         return signed if fits else None
 
     def filed(self, text: str) -> str:

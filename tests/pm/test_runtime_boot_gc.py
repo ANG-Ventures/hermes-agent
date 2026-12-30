@@ -120,8 +120,8 @@ def test_cmd_gc_prints_leased_generation_skips(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr("hermes_cli.runtime_state.collect_generations", fake_collect)
     monkeypatch.setattr("pm.runtime.collect_runtime_generations", lambda root: [object()])
-    monkeypatch.setattr("pm.install_states.collect_orphan_install_states", lambda root: [])
-    monkeypatch.setattr(pm_cli, "_gc_store", lambda store, facts: (1, 2))
+    monkeypatch.setattr("pm.install_states.collect_orphan_install_states", lambda root, **_: [])
+    monkeypatch.setattr(pm_cli, "_gc_store", lambda store, facts, **_: (1, 2))
     monkeypatch.setattr("pm.paths.writable_store_root", lambda: tmp_path / "store")
     monkeypatch.setattr("pm.lock.Facts", lambda root: None)
     monkeypatch.setattr("pm.paths.repo_root", lambda: tmp_path)

@@ -21,7 +21,8 @@ from datetime import UTC
 from hermes_cli import gateway_service_owner
 from hermes_cli.gateway_launcher_viability import definition_launcher_failure
 from hermes_cli.gateway_service_file import (
-    ServiceFileWriteError, keeps_installed_definition, publish_or_exit, publish_service_definition)
+    ServiceFileWriteError, exit_unless_removable, keeps_installed_definition, not_updated, publish_or_exit,
+    publish_service_definition)
 from hermes_cli.gateway_service_launcher import _protected_plist_report
 
 from agent.deadline import poll_until
@@ -920,6 +921,7 @@ def launchd_uninstall():
         assert_may_mutate(plist_path, "remove the gateway plist")
     except ServiceMutationRefused:
         return
+    exit_unless_removable(plist_path)
     _clear_launchd_reload_pending()
     # Captured: uninstalling an already-unloaded job is fine — don't print Boot-out failed: 3.
     subprocess.run(
@@ -983,7 +985,8 @@ def _launchd_bootstrap_and_kickstart(plist_path: Path, label: str) -> bool:
 
 def _launchd_ok(message: str) -> None:
     """Print a launchd success line and clear the unsupported marker (an OS fix recovers automatically)."""
-    print(message)
+    old = _gw().get_launchd_plist_path() in not_updated
+    print(f"{message} on the old service definition (it was NOT updated, see above)" if old else message)
     _gw()._clear_launchd_unsupported_marker()
 
 

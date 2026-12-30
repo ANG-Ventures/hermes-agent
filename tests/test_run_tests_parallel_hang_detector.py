@@ -36,7 +36,7 @@ def test_slow_but_progressing_file_survives_a_short_wall_ceiling(tmp_path: Path)
     """)
     t0 = time.monotonic()
     _file, rc, output, summary, _wall = runner._run_one_file(
-        probe, ["-v", "-p", "no:cacheprovider"], tmp_path,
+        probe, ["-v", "-p", "no:cacheprovider"], Path(runner.__file__).parents[1],
         file_timeout=60, idle_timeout=5,
     )
     elapsed = time.monotonic() - t0
@@ -60,7 +60,7 @@ def test_non_verbose_dots_count_as_progress(tmp_path: Path) -> None:
     """)
     t0 = time.monotonic()
     _file, rc, output, summary, _wall = runner._run_one_file(
-        probe, ["-p", "no:cacheprovider"], tmp_path,
+        probe, ["-p", "no:cacheprovider"], Path(runner.__file__).parents[1],
         file_timeout=60, idle_timeout=2,
     )
     elapsed = time.monotonic() - t0
@@ -84,7 +84,7 @@ def test_silent_hang_is_killed_at_the_idle_window_not_the_wall(tmp_path: Path) -
     """)
     t0 = time.monotonic()
     _file, rc, output, summary, _wall = runner._run_one_file(
-        probe, ["-v", "-p", "no:cacheprovider"], tmp_path,
+        probe, ["-v", "-p", "no:cacheprovider"], Path(runner.__file__).parents[1],
         file_timeout=60, idle_timeout=3,
     )
     elapsed = time.monotonic() - t0
@@ -108,7 +108,7 @@ def test_wall_backstop_still_bounds_a_file_that_streams_forever(tmp_path: Path) 
             time.sleep(0.2)
     """)
     _file, rc, output, summary, _wall = runner._run_one_file(
-        probe, ["-v", "-p", "no:cacheprovider"], tmp_path,
+        probe, ["-v", "-p", "no:cacheprovider"], Path(runner.__file__).parents[1],
         file_timeout=3, idle_timeout=30,
     )
     assert rc == 124, output
