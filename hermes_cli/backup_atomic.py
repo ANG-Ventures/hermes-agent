@@ -3,6 +3,8 @@ import errno
 import os
 import shutil
 import stat
+import zipfile
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
@@ -10,7 +12,19 @@ from typing import Callable, Optional
 from hermes_cli.backup_staging import staged_backup_file
 from utils import fsync_directory
 
+INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
 _DIR_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
+    import lzma
+    _LZMA_ERRORS: tuple[type[BaseException], ...] = (lzma.LZMAError,)
+except ImportError:  # pragma: no cover
+    _LZMA_ERRORS = ()
+
+# What reading a member's data raises when the archive itself is bad (a bzip2 bad stream and a
+# media read error are OSError, caught alongside): bad deflate stream, bad CRC, truncated stream.
+_ZIP_MEMBER_READ_ERRORS: tuple[type[BaseException], ...] = (
+    zipfile.BadZipFile, zlib.error, EOFError, *_LZMA_ERRORS)
 
 
 def _fsync_file(path: Path) -> None:
@@ -87,6 +101,51 @@ def publish_private_tree(staging_dir: Path, final_dir: Path) -> None:
     os.replace(staging_dir, final_dir)
     fsync_directory(root)
     fsync_directory(root.parent)
+
+
+def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
+    """Return ``"<member>: <error>"`` for every member whose data does not decompress or
+    fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
+    held in memory.
+
+    ``is_zipfile()``/``namelist()`` only read the central directory, so an archive with a
+    rotten member passes them and the damage surfaces as ``zlib.error``/``BadZipFile`` in
+    the middle of the restore, after earlier members already replaced the user's files
+    (#121258). Not ``zf.testzip()``: it lets ``zlib.error`` escape and names at most the
+    first bad member.
+    """
+    bad: list[str] = []
+    for member in members:
+        try:
+            with zf.open(member) as src:
+                while src.read(1 << 20):  # CRC is checked when the stream hits EOF
+                    pass
+        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+            bad.append(f"{member}: {exc}")
+    return bad
+
+
+def salvage_path(out_path: Path) -> Path:
+    """Where an archive that is not good is kept, beside the place it was made for."""
+    return out_path.with_name(out_path.stem + INCOMPLETE_ZIP_SUFFIX)
+
+
+def manual_backup_destination(partial: Path, out_path: Path, errors: list[str]) -> Path:
+    """Where the finished archive ``partial`` of a manual backup goes. An archive already at ``out_path`` is
+    replaced only by one that is complete and reads back whole; any other goes to :func:`salvage_path`, and what
+    the read found is added to ``errors``. With nothing at ``out_path`` there is nothing to lose: it goes there."""
+    if not out_path.exists():
+        return out_path
+    if not errors:
+        try:
+            with zipfile.ZipFile(partial) as zf:
+                errors += _find_corrupt_members(zf, zf.namelist())
+        except (OSError, zipfile.BadZipFile) as exc:
+            errors.append(f"the new archive cannot be read back: {exc}")
+    if not errors:
+        return out_path
+    print(f"\n{out_path} was left as it was: the new archive is not a good one and is kept beside it.")
+    return salvage_path(out_path)
 
 
 @contextmanager

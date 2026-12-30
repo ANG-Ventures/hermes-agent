@@ -623,11 +623,12 @@ class SnapshotEntry:
     fault: Optional[str] = None
 
 
-def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -> SnapshotEntry:
+def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True, database: bool = False) -> SnapshotEntry:
     """The one judge of a listed file: the preflight, the writer and the count of what was not restored all ask it,
     so none of them lets through what another refuses. ``src`` is the file a restore of ``rel`` reads. Restorable
     is a regular file inside ``snap_dir`` (no folder, no link that leaves it or leads nowhere) that can be read; a
-    database, by ``is_database_file`` and not by its name, that passes the integrity check its restore makes
+    database, by ``is_database_file`` and not by its name (``database``: known to be one from elsewhere, whatever is
+    left of its header), that passes the integrity check its restore makes
     (``pages=False`` for the writer: ``_safe_restore_db`` makes that check on the pages it is about to copy); an
     ``auth.json`` that holds an auth store."""
     kind: Literal["database", "auth", "file"] = "file"
@@ -644,7 +645,7 @@ def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -
             _snapshot_auth_store(src)
         except ValueError as exc:
             fault = f"the snapshot's {rel} cannot be restored ({exc})"
-    elif is_database_file(src):
+    elif database or is_database_file(src):
         from hermes_cli.backup import verify_sqlite_integrity
 
         kind = "database"
@@ -686,9 +687,10 @@ def named_snapshot_faults(staging: Path, files: Iterable[str]) -> list[str]:
     return faults
 
 
-def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) -> bool:
+def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path, databases: Iterable[str] = ()) -> bool:
     """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a listed
-    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads), when
+    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads; one of
+    ``databases``, the manifest's record, or one whose place in the home holds a database, is judged as one), when
     the place it goes to lies behind a link out of ``home`` (a restore does not write through one) or holds what
     is no regular file (:func:`destination_fault`), or when a ``state.db`` destination cannot prove its runtime
     epoch. Found only while writing, any of them leaves a home
@@ -699,7 +701,8 @@ def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) 
         entry = entry_paths(rel)
         if is_session_file(rel):
             continue
-        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir).fault
+        database = rel in databases or (entry is not None and entry[1].is_file() and is_database_file(entry[1]))
+        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir, database=database).fault
         if why is None and entry is None:
             dst = home / rel
             link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
@@ -1435,6 +1438,19 @@ def _default_new_file_mode() -> Optional[int]:
 _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = ContextVar("before_member_publish", default=None)
 
 
+def _refuse_damaged_database(staged: Path) -> None:
+    """``OSError`` when the member extracted to ``staged`` is a SQLite database that fails the integrity check."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
+    if not is_database_file(staged):
+        return
+    check = verify_sqlite_integrity(staged)
+    for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves
+        staged.with_name(staged.name + side).unlink(missing_ok=True)
+    if not check["valid"]:
+        raise OSError(f"the archived database failed its integrity check ({check['message']}); it was not restored")
+
+
 def _extract_member_atomically(
     zf: zipfile.ZipFile,
     member: str,
@@ -1471,7 +1487,8 @@ def _extract_member_atomically(
     Docker/NAS installs ``utils.restore_file_owner`` documents.  Both concerns
     delegate to the shared ``utils`` helpers rather than being re-derived here.
     The temp file is removed on any failure so a partial import leaves no
-    residue.
+    residue.  A SQLite database, by its header and not its name, is published
+    only when it passes the integrity check; ``OSError`` otherwise.
 
     The one bit of the old file *not* carried across is setuid/setgid.  The
     replacement bytes come out of the zip, so preserving those would let an
@@ -1509,6 +1526,7 @@ def _extract_member_atomically(
                     shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+        _refuse_damaged_database(Path(tmp_name))
         if before := _before_member_publish.get():
             before(Path(tmp_name), target)
         real_path = Path(atomic_replace(tmp_name, target))
