@@ -66,30 +66,37 @@ def _masks(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
     return bool(settings.get(kbs.MASKED_TEXTS_KEY) and settings.get("real_text")) and not sr.native_bound(conn, card)
 
 
+def _longest(text: str) -> str:
+    """No masked form of ``text`` is longer: one is a start of it and the mark, which can be longer than what it hides."""
+    from hermes_cli.kanban_linear_mask import MARK
+    return f"{text}\n\n{MARK}"
+
+
 def over_cap(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
-    """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only. One
-    that a mask not made yet brings under the cap does not: the next send makes it (Prism aba65a6ab5ba)."""
+    """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only. A
+    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
     from hermes_cli import kanban_linear_transport as lt
     state = cap._state(conn, "comment", key) or {}
     body = km.outgoing(conn, "comment", key, "comment", state.get("body"))
-    if not isinstance(body, str) or not lt.over_cap("comment", body, real_text):
+    if not isinstance(body, str) or not lt.over_cap("comment", _longest(body), real_text):
         return False
-    found = lo.linear_settings(conn)   # only for a text over the cap: no other claim reads the config here
-    return not (found and _masks(conn, state["task_id"], found[1])) or lt.over_cap(
-        "comment", km.coming(conn, "comment", key, "comment", state["body"]), real_text)
+    found = lo.linear_settings(conn)   # only for a text near the cap: no other claim reads the config here
+    if found and _masks(conn, state["task_id"], found[1]):
+        body = km.coming(conn, "comment", key, "comment", state["body"])
+    return lt.over_cap("comment", body, real_text)
 
 
 def body_over_cap(conn: sqlite3.Connection, card: str, settings: dict) -> Optional[tuple[int, int]]:
     """``(characters, cap)`` of the body of ``card`` in the form a send carries, when the send filter refuses it for its
-    length; else None. ``settings``: the board's."""
+    length; else None. ``settings``: the board's. A mask not made yet counts, as in :func:`over_cap`."""
     from hermes_cli import kanban_backend_setting as kbs, kanban_db_capture as cap, kanban_linear_mask as km
     from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
     state = cap._state(conn, "card", card) or {}
     text = lo.split_body(sr._as_sent(conn, card, state.get("title"), state.get("body"))[1])[1]
     size = bool(settings.get("real_text")), kbs.ENROLLMENT_PROFILE_KEY in settings
     form = km.outgoing(conn, "card", card, "body", text)
-    if lt.over_cap("body", form, *size) and _masks(conn, card, settings):
+    if lt.over_cap("body", _longest(form), *size) and _masks(conn, card, settings):
         form = km.coming(conn, "card", card, "body", text)
     return (len(form), lt.text_cap("body", *size)) if lt.over_cap("body", form, *size) else None
 
@@ -252,8 +259,8 @@ class _Reader:
                             "out of Linear until it is edited or the operator releases a false match.")
             if name == "body" and any(k == "card" for k, _, _ in unsent) and (
                     long := body_over_cap(self.conn, card, self.settings)):
-                return Hold(BODY_OVER_CAP, "The card's text is too long for Linear, so neither the card nor its comments "
-                            "are sent and the card cannot be claimed until the text is shorter.",
+                return Hold(BODY_OVER_CAP, "The card's text is too long for Linear, so the card is not sent and cannot be "
+                            "claimed until the text is shorter.",
                             f"body of {long[0]:,} characters, over the limit of {long[1]:,}")
         return None
 

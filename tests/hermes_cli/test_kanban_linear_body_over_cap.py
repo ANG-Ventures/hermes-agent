@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
+from hermes_cli import kanban_db as kb, kanban_linear_holds as klh, kanban_linear_out as lo, kanban_linear_transport as lt
 from tests.hermes_cli import test_kanban_linear_masked_texts as masked_tests
 from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import unswitched   # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, PROFILE, _configured
@@ -102,3 +102,48 @@ def test_a_comment_that_no_mask_brings_under_the_cap_stays_here(fake):   # noqa:
     assert cli("linear-sync")["exit"] == 0
     _comment(card, "x " * (lt.REAL_TEXT_MAX_COMMENT // 2) + f"\n{LINE}")
     assert _held(card)["code"] == "linear_comment_over_cap" and _gate(card) is None
+
+
+def test_a_body_that_its_mask_brings_over_the_cap_is_named_before_the_first_sync(fake):   # noqa: F811
+    """Prism 1eac880e07e5: the mark is longer than what it hides, so the masked form is refused though the text here fits."""
+    cap = lt.REAL_TEXT_MAX_BODY
+    text = "T" * (cap - len(LINE) - 3) + f"\n{LINE}"
+    card = _card("alpha card", "plain")
+    assert cli("linear-sync")["exit"] == 0
+    _edit(card, body=text)
+    before = _held(card)
+    assert len(text) < cap and before["code"] == CODE, before
+    step = cli("linear-sync")
+    assert f"pending {card}: {CODE}\n" in step["stdout"] and _held(card) == before, step   # the same length, now recorded
+
+
+def test_a_comment_that_its_mask_brings_over_the_cap_stays_here_before_the_first_sync(fake):   # noqa: F811
+    text = "T" * (lt.REAL_TEXT_MAX_COMMENT - len(LINE) - 3) + f"\n{LINE}"
+    card = _card("alpha card", "plain")
+    assert cli("linear-sync")["exit"] == 0
+    _comment(card, text)
+    before = _held(card)
+    assert (before.get("code"), _gate(card)) == ("linear_comment_over_cap", None), before
+    cli("linear-sync")
+    assert (_held(card), _gate(card)) == (before, None) and not fake.comments   # as the sync leaves it
+
+
+def test_a_comment_that_no_mask_can_bring_over_the_cap_reads_no_config(fake, monkeypatch):   # noqa: F811
+    card = _card("alpha card", "plain")
+    assert cli("linear-sync")["exit"] == 0
+    key = str(_comment(card, "x" * (lt.REAL_TEXT_MAX_COMMENT - 200)))
+    monkeypatch.setattr(lo, "linear_settings", lambda conn: pytest.fail("config read"))
+    with contextlib.closing(kb.connect()) as conn:
+        assert not klh.over_cap(conn, key, True)
+
+
+def test_sync_keeps_the_code_of_a_long_body_refused_for_something_else(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 5351d9755d31: the scheduled job reads a card's last code, and a shorter text would not end this refusal."""
+    conn, _ = _configured(tmp_path, monkeypatch, extra="")
+    conn.close()
+    card = _card("alpha card", "short")
+    assert cli("linear-sync")["exit"] == 0
+    _edit(card, body="origin: one\n\norigin: two\n\n" + "x" * (lt.REAL_TEXT_MAX_BODY + 1))
+    step = cli("linear-sync")
+    said = [text for text in step["stdout"].splitlines() if text.startswith(f"pending {card}: ")]
+    assert said == [f"pending {card}: card {card}: {lo.ORIGIN_LINE_EGRESS}"] and _held(card)["code"] == lo.ORIGIN_LINE_EGRESS, step
