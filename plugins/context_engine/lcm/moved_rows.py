@@ -33,19 +33,19 @@ class MovedRows:
 
     def __init__(self, conn: GuardedConnection | None = None) -> None:
         self._conn = conn
-        self._theirs: set[int] = set()
+        self._of: dict[str, set[int]] = {}
 
     def note(self, session_ids: Collection[str]) -> None:
         """Read which moved messages are of these chats. Done once, before the write lock on ``lcm.db`` is taken: a chat
         can have a million."""
         if self._conn is not None:
             for session_id in session_ids:
-                self._theirs.update(store_id for (store_id,) in self._conn.execute(
-                    "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,)))
+                self._of[session_id] = {store_id for (store_id,) in self._conn.execute(
+                    "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,))}
 
     def not_theirs(self, store_ids: Collection[int], session_ids: Collection[str]) -> tuple[set[int], set[int]]:
         """Of messages that ``lcm.db`` lacks: those of other chats, and those that are in neither file."""
-        left = sorted(set(store_ids) - self._theirs)
+        left = sorted(set(store_ids).difference(*(self._of.get(session_id, ()) for session_id in session_ids)))
         owner: dict[int, str] = {}
         if self._conn is not None:
             for at in range(0, len(left), 10_000):
@@ -66,39 +66,42 @@ class MovedRows:
                                          (session_id,)).fetchone():
                     if deleted and time.monotonic() >= deadline:
                         return False
-                    began = time.monotonic()
-                    deleted += _delete_for_a_moment(self._conn, session_id)
-                    time.sleep(time.monotonic() - began)  # off the write lock for as long as it was held
+                    rows, held = _delete_for_a_moment(self._conn, session_id)
+                    deleted += rows
+                    # Off the write lock for as long as it was held, but not past the budget.
+                    time.sleep(max(0.0, min(held, deadline - time.monotonic())))
             return True
         finally:
             if deleted:
                 logger.info("LCM forgot %d message(s) in %s", deleted, ARCHIVE_NAME)
 
 
-def _delete_for_a_moment(conn: GuardedConnection, session_id: str) -> int:
+def _delete_for_a_moment(conn: GuardedConnection, session_id: str) -> tuple[int, float]:
+    """-> the rows deleted, and the seconds the write lock was held."""
     conn.execute("BEGIN IMMEDIATE")
+    began, deleted = time.monotonic(), 0
     try:
-        until, deleted = time.monotonic() + STEP_S, 0
         while rows := conn.execute(
                 "DELETE FROM archived_messages WHERE store_id IN"
                 " (SELECT store_id FROM archived_messages WHERE session_id = ? LIMIT ?)",
                 (session_id, _STEP_ROWS)).rowcount:
             deleted += rows
-            if time.monotonic() >= until:
+            if time.monotonic() - began >= STEP_S:
                 break
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:  # a full disk ends it by itself
             conn.execute("ROLLBACK")
         raise
-    return deleted
+    return deleted, time.monotonic() - began
 
 
 @contextmanager
 def moved_rows(store_path: Path) -> Iterator[MovedRows]:
-    """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist."""
+    """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist. A store of another name
+    (``LCM_DATABASE_PATH``) has none: the archive in its folder is of the ``lcm.db`` there, maybe another profile's."""
     path = store_path.with_name(ARCHIVE_NAME)
-    if not path.is_file():
+    if store_path.name != "lcm.db" or not path.is_file():
         yield MovedRows()
         return
     conn = guard_connection(sqlite3.connect(str(path), timeout=LOCK_WAIT_S, isolation_level=None,
@@ -113,7 +116,7 @@ def moved_rows(store_path: Path) -> Iterator[MovedRows]:
 def wait_for_the_store(store_path: Path) -> None:
     """Raise ``database is locked`` when no write to ``lcm.db`` can start within ``LOCK_WAIT_S``. Opening an engine
     first would find that out much later, with the 30 s its connections wait."""
-    conn = sqlite3.connect(str(store_path), timeout=LOCK_WAIT_S, isolation_level=None)
+    conn = guard_connection(sqlite3.connect(str(store_path), timeout=LOCK_WAIT_S, isolation_level=None))
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("ROLLBACK")

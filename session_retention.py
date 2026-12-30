@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Collection, Iterator, Mapping, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
@@ -86,9 +86,13 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
     try:
         if store is not None:
             due = store.maintenance.context_forget_due()
+
+        def still_deleted(session_ids: Collection[str]) -> set[str]:
+            return {sid for sid in session_ids if store is None or store.sessions.list_row(SessionId(sid)) is None}
+
         if owed := sorted({*ids, *due}):
             from plugins.context_engine import forget_sessions
-            if not forget_sessions(owed, budget_s):
+            if not forget_sessions(owed, budget_s, still_deleted):
                 logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
             elif due:
                 store.maintenance.settle_context_forget(due)
@@ -129,9 +133,8 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S) -> bo
     does itself -> whether the index is done. What the context engine still holds of them goes too, for as many seconds.
     A read each when nothing is due."""
     _finish_due(store)
-    if store.maintenance.context_forget_due():
-        with _bound_to_profile_of(store.scope.profile_dir):
-            _forget_in_context_engine(store, budget_s=index_budget_s)
+    with _bound_to_profile_of(store.scope.profile_dir):
+        _forget_in_context_engine(store, budget_s=index_budget_s)
     done = False
     try:
         done = store.maintenance.scrub_index(budget_s=index_budget_s)

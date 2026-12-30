@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import zlib
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from plugins.context_engine.lcm import moved_rows
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryDAG, SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
+from plugins.context_engine.lcm.externalize import externalize_ingest_payload
 from plugins.context_engine.lcm.tools import lcm_expand
 from tests.fixtures.storage_holder import raw_holder
 from hermes_cli import sessions_cmd
@@ -212,11 +214,80 @@ def test_a_chat_moved_by_the_weekly_job_and_not_deleted_keeps_everything(chats):
     assert chats.moved() == {"kept": ["the heron"]} and chats.summaries() == {"of kept"}
 
 
-def test_a_chat_that_exists_again_is_not_cleared_by_the_tick(chats):
+def _come_back(chats, session_id):
     """A save by an agent still open on the deleted chat can bring its session back."""
+    raw_holder(chats.store)._execute_write(lambda conn: conn.execute(
+        "INSERT INTO sessions(id, source, started_at) VALUES(?, 'cli', 1)", (session_id,)))
+
+
+def test_what_a_chat_stores_after_it_came_back_during_the_retry_stays(chats, monkeypatch):
+    config = LCMConfig(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=10)
+    chats.summarize("gone", "of both", chats.say("back", "the walrus") + chats.say("gone", "the walrus"))
+    chats.move("back")
+    for session_id in ("back", "gone"):
+        chats.store.sessions.delete(session_id, media_root=str(chats.home / "media"))
+    begin, pasted = SummaryDAG.begin_delete, []
+
+    def after_it_came_back(conn, session_ids, **how):
+        _come_back(chats, "back")
+        chats.summarize("back", "of back", chats.say("back", "the new heron"))
+        pasted.append(externalize_ingest_payload("the heron paste", session_id="back", config=config,
+                                                 hermes_home=str(chats.home))["path"])
+        begin(conn, session_ids, **how)
+    monkeypatch.setattr(SummaryDAG, "begin_delete", staticmethod(after_it_came_back))
+    housekeeping_settled_results()
+    assert "the new heron" in [row[0] for row in chats.engine._store.connection.execute("SELECT content FROM messages")]
+    assert chats.summaries() == {"of back", "of both"} and pasted[0].exists() and chats.rows("gone") == 0
+
+
+def test_a_delete_is_still_owed_after_the_profile_switched_to_another_engine(chats):
+    chats.say("gone", "the walrus")
+    chats.store.sessions.delete("gone", media_root=str(chats.home / "media"))
+    (chats.home / "config.yaml").write_text("context:\n  engine: compressor\n", encoding="utf-8")
+    housekeeping_settled_results()
+    assert chats.rows("gone") == 0 and not chats.store.maintenance.context_forget_due()
+
+
+def test_the_archive_of_another_store_in_the_folder_is_not_touched(chats, monkeypatch):
+    """``LCM_DATABASE_PATH`` can name a file beside another profile's ``lcm.db``, which can have a chat of the same id."""
+    chats.say("same-id", "the heron")
+    chats.move("same-id")
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(chats.home / "b.db"))
+    own = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(chats.home))
+    own._store.append("same-id", {"role": "user", "content": "the walrus"}, source="cli")
+    assert sessions_cmd._delete(chats.store, "same-id")
+    assert own._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    own.shutdown()
+    assert chats.moved() == {"same-id": ["the heron"]}
+
+
+@pytest.mark.parametrize("typed", ["20261230_gone", "20261230_g"])
+def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys, typed):
+    chats.say("20261230_gone", "the walrus")
+    chats.move("20261230_gone")
+    command = SimpleNamespace(session_id=typed, yes=True)
+    with closing(sqlite3.connect(chats.home / "lcm-archive.db", isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert not sessions_cmd._cmd_delete(command, persistence=chats.store)
+        assert "still in the context engine's store" in capsys.readouterr().out and chats.moved()
+        other.execute("ROLLBACK")
+    assert not sessions_cmd._cmd_delete(command, persistence=chats.store)
+    assert capsys.readouterr().out == "Session '20261230_gone' is already deleted.\n" and chats.moved() == {}
+    assert sessions_cmd._cmd_delete(command, persistence=chats.store) == 1
+    assert "No session" in capsys.readouterr().out
+
+
+def test_a_failed_look_at_what_is_owed_does_not_stop_the_index_pass(chats, monkeypatch):
+    chats.say("gone", "the walrus")
+    chats.store.sessions.delete("gone", media_root=str(chats.home / "media"))
+    monkeypatch.setattr(type(chats.store.maintenance), "context_forget_due",
+                        lambda _self: (_ for _ in ()).throw(RuntimeError("database is locked")))
+    assert session_retention.finish_deletes(chats.store)
+
+
+def test_a_chat_that_exists_again_is_not_cleared_by_the_tick(chats):
     chats.say("back", "the walrus")
     chats.store.sessions.delete("back", media_root=str(chats.home / "media"))
-    raw_holder(chats.store)._execute_write(lambda conn: conn.execute(
-        "INSERT INTO sessions(id, source, started_at) VALUES('back', 'cli', 1)"))
+    _come_back(chats, "back")
     housekeeping_settled_results()
     assert chats.rows("back") == 1 and not chats.store.maintenance.context_forget_due()

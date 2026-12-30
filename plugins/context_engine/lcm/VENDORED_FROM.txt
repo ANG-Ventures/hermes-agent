@@ -96,7 +96,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     lcm-archive.db and a busy store (t_5b429613, 2026-12-30): moved_rows.py (fork-only) finds and deletes a chat's rows in
     that file, which the fleet's weekly job fills; dag.py `_stage_shared_nodes` asks it whose a missing message is and
     keeps a node whose sources are nowhere; dag.py `begin_delete` does that before the write lock. `forget_sessions`
-    waits 1 s for a lock and answers False when it is not done; the host calls it again (state.db `context.forget.due.v1.*`).
+    waits 1 s for a lock and answers False when it is not done; the host calls it again (state.db `context.forget.due.v1.*`),
+    also when another engine is configured by then. `still_deleted` (dag.py `begin_delete`, externalize.py
+    `remove_externalized_payloads`) keeps what a chat stored after it came back.
     Canary: tests/context_engine/test_lcm_delete_owed.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.

@@ -314,7 +314,7 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     return {"context": f"{recall_policy}\n\n" + "\n\n".join(augmentations)}
 
 
-def forget_sessions(session_ids, hermes_home: str, budget_s: float) -> bool:
+def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_deleted) -> bool:
     """Remove deleted chats from this home's ``lcm.db``: their messages, and the summary nodes that hold only them.
     Their files under ``lcm-large-outputs/`` go too, and their messages in ``lcm-archive.db``.
 
@@ -322,10 +322,9 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float) -> bool:
     delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
     process's per-turn ingest hook. False when *budget_s* ran out before ``lcm-archive.db`` was done; it raises when
     another writer holds either file for longer than ``moved_rows.LOCK_WAIT_S``. The host then calls it again.
+    A chat that *still_deleted* no longer names has come back, and what it stored since stays.
     """
-    from .command import _delete_clean_candidates_atomically
     from .config import LCMConfig
-    from .engine import LCMEngine
     from .externalize import remove_externalized_payloads
     from .moved_rows import LOCK_WAIT_S, moved_rows, wait_for_the_store
     from .sqlite_util import _temporary_sqlite_busy_timeout
@@ -336,19 +335,24 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float) -> bool:
     store_path = Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db")
     with moved_rows(store_path) as moved:
         if store_path.exists():
+            from .command import _delete_clean_candidates_atomically  # seconds of imports a home without LCM is spared
+            from .engine import LCMEngine
+
             wait_for_the_store(store_path)
             moved.note(session_ids)
             engine = LCMEngine(config=config, hermes_home=hermes_home)
             try:
                 with _temporary_sqlite_busy_timeout([engine._store.connection], int(LOCK_WAIT_S * 1000)):
-                    counts = _delete_clean_candidates_atomically(engine, session_ids, moved=moved)
+                    counts = _delete_clean_candidates_atomically(engine, session_ids, moved=moved,
+                                                                 still_deleted=still_deleted)
             finally:
                 engine.shutdown()
-        files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home)
+        files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home,
+                                             still_deleted=still_deleted)
         logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s), %d payload file(s)",
                     len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)
         # Last: until lcm.db has let go of the chats, these rows say whose a summary's sources are.
-        return moved.forget(session_ids, budget_s)
+        return moved.forget(still_deleted(session_ids), budget_s)
 
 
 @lru_cache(maxsize=1)

@@ -321,10 +321,12 @@ class SummaryDAG:
         return len(normalized)
 
     @staticmethod
-    def begin_delete(conn: sqlite3.Connection, session_ids: Collection[str], *, moved: MovedRows | None) -> None:
+    def begin_delete(conn: sqlite3.Connection, session_ids: Collection[str], *, moved: MovedRows | None,
+                     still_deleted: Callable[[Collection[str]], set[str]] | None) -> None:
         """Open the write transaction of a delete with its scope staged. Staging reads every source of every node, which
         took 4.6 s for a chat of 400,000 messages, so it runs before the lock is taken, and again under it only when
-        the scope has other nodes by then."""
+        the scope has other nodes by then. ``still_deleted`` is asked under the lock, where no chat can store anything:
+        one that has come back leaves the scope with all it has."""
         scoped = (f"SELECT n.node_id FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope "
                   "JOIN summary_nodes AS n ON n.session_id = scope.session_id ORDER BY n.node_id")
         conn.execute("BEGIN")
@@ -332,8 +334,9 @@ class SummaryDAG:
         staged = conn.execute(scoped).fetchall()
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute(scoped).fetchall() != staged:
-            SummaryDAG.stage_delete_session_scope(conn, session_ids, moved=moved)
+        left = set(session_ids) if still_deleted is None else still_deleted(session_ids)
+        if left != set(session_ids) or conn.execute(scoped).fetchall() != staged:
+            SummaryDAG.stage_delete_session_scope(conn, left, moved=moved)
 
     @staticmethod
     def _stage_shared_nodes(conn: sqlite3.Connection, moved: MovedRows, session_ids: set[str]) -> None:
