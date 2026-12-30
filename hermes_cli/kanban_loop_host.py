@@ -760,7 +760,7 @@ def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: se
 
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
-                    board: Optional[str], left_out: Callable[[str], str]) -> Any:
+                    board: Optional[str], left_out: Callable[[str], str], first: list) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
     refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. The agent start line holds only a
     start whose agent loop would run on this host: while it holds, a card whose loop can go to a pool host is asked of
@@ -770,7 +770,8 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
     a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback.
-    ``left_out``: why a host is not in ``only``, for the wait."""
+    ``left_out``: why a host is not in ``only``, for the wait. ``first``: filled with the hosts to ask before the rest
+    of ``only``, those that run the loop of an :func:`overdue` card."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     fit = fit_hosts(row["body"])
@@ -787,9 +788,14 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent] or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
-        # An overdue card is kept to them only while one has room (Prism edbae2fa481c): else any routed host, loop here.
-        only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
-                if not late or plan.slots.get(n) if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
+        door = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
+                if n in every_door or host_loop(row, plan.hosts[n], *how)]
+        # An overdue card is asked of them first and never of them alone (Prism edbae2fa481c, 71ba93a5c46c): only the
+        # take knows whether one has room, and with none any routed host takes the work, the loop here.
+        if late:
+            first.extend(door)
+        else:
+            only = door or only
     # Also every tick on a home the board moved to: a pick that cannot run the loop starts nothing there, so the
     # allocator is asked only for hosts that can (it would pick the same unready host again each tick).
     if (guest_wait("") if force_host is None else start_hold(True, studio_loop, cache)) is None:

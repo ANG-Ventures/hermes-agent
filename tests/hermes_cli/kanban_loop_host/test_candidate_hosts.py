@@ -101,7 +101,7 @@ def test_a_refused_card_does_not_wait_on_a_loop_host_that_is_silent_this_tick(ro
         _refused(conn, tid)
         asked = loop_host.candidate_hosts(None, plan, lambda *a: True, {"id": tid, "body": "do it"}, "alpha", None,
                                           route="portable", force_host=None, studio_loop=False, cache={}, conn=conn,
-                                          board="default", left_out=str)
+                                          board="default", left_out=str, first=[])
         assert asked is None                                        # the card's full routed list
         plan.slots["ace-ai"] = 0
         res, spawned = _held_dispatch(conn, plan, spawn_limit=0)            # no last-resort start in a local slot
@@ -131,6 +131,28 @@ def test_an_overdue_card_whose_last_loop_host_is_full_takes_a_free_routed_host(r
     load1[0] = 10.0
     plan = _three()
     plan.slots["ci-box"] = plan.slots["ace-ai"] = 0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        _refused(conn, tid)
+        _age_events(conn, tid, 11 * 60, stub_mod.REFUSED)
+        res, spawned = _held_dispatch(conn, plan, spawn_limit=0)
+    assert res.placed == [(tid, "pool-9")] and spawned == [(tid, False)] and tid not in res.placement_waits
+
+
+def test_an_overdue_card_whose_last_loop_host_takes_nothing_takes_a_free_routed_host(root, load1, monkeypatch):
+    """Prism 71ba93a5c46c: under the one admission rule a busy host keeps its slots and the take refuses it. The overdue
+    card was asked of ci-box alone, its one loop host left, and waited on every tick beside a free pool-9."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    load1[0] = 10.0
+    plan = _three()
+    plan.slots["ace-ai"] = 0
+    take = plan.take
+
+    def busy(assignee, pin=None, only=None, **kw):
+        """ci-box is over the admission line: no ask gets it."""
+        return take(assignee, pin=pin, only=[n for n in (plan.hosts if only is None else only) if n != "ci-box"], **kw)
+
+    monkeypatch.setattr(plan, "take", busy)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
         _refused(conn, tid)
