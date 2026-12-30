@@ -179,6 +179,13 @@ def _native(conn: sqlite3.Connection, card: str) -> bool:
         "SELECT 1 FROM linear_intake_receipts WHERE task_id = ? AND purged_at IS NULL", (card,)).fetchone() is not None
 
 
+def native_bound(conn: sqlite3.Connection, card: str) -> bool:
+    """:func:`_native`, and that person's issue is the one the card is sent to."""
+    return _native(conn, card) and conn.execute(
+        "SELECT 1 FROM linear_intake_receipts r JOIN kanban_linear_out_sent s ON s.kind = 'card' AND s.key = r.task_id "
+        "AND s.remote_id = r.issue_id WHERE r.task_id = ? AND r.purged_at IS NULL", (card,)).fetchone() is not None
+
+
 def _as_sent(conn: sqlite3.Connection, card: str, title: Any, body: Any) -> tuple:
     """``(title, body)`` in the form sync judges: of a card taken in from Linear, the receipt's own text."""
     from hermes_cli.kanban_linear_transport import LocalWire
