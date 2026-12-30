@@ -147,7 +147,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
+              "kanban_linear_out_person_proof", "kanban_linear_out_hold_end", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # by their first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 
@@ -1579,7 +1579,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
             from hermes_cli import kanban_linear_person as person
-            return person.release(conn, transport, card, reason, first, stands, held_priority)
+            return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         before = (cap._state(conn, "card", card) or {}).get("body")
