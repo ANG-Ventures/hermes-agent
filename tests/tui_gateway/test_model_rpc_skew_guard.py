@@ -64,3 +64,17 @@ def test_fresh_model_options_builds_payload_unchanged(tmp_path, monkeypatch):
     resp = _call("model.options")
     assert "result" in resp, resp
     assert resp["result"] == expected
+
+
+def test_switch_off_lets_both_rpcs_through_under_skew(tmp_path, monkeypatch):
+    """The web and desktop pickers open with ``model.options``, so the config switch must reach the RPCs too."""
+    from gateway import code_skew
+
+    monkeypatch.setattr(code_skew, "detect_code_skew", lambda: ("abc1234567", "def4567890"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("model:\n  stale_code_switch_guard: false\n", encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.inventory.build_model_options_payload", Mock(return_value={"providers": []}))
+
+    assert _call("model.options").get("result") == {"providers": []}
+    # Past the guard: the handler's own argument check answers, not the 5098 refusal.
+    assert _call("model.save_key")["error"]["code"] == 4001

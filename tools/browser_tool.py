@@ -1416,7 +1416,15 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
         if args.get("lease_identity"):
             out = _with_lease_info(out)
         return _with_named_browser(out) if fn_name == "browser_navigate" else out
-    return call
+
+    def navigate(args, kw):
+        if not str(args.get("browser") or "").strip():
+            named.end_pick()
+        try:
+            return _with_dropped_choice(call(args, kw))
+        finally:
+            named.end_call()
+    return navigate if fn_name == "browser_navigate" else lambda args, kw: named.note_ended_pick(_with_dropped_choice(call(args, kw)))
 
 
 def _choose_named_browser(name: str, args: dict[str, Any]) -> Optional[str]:
@@ -1432,17 +1440,34 @@ def _with_named_browser(out: str) -> str:
     return _dumps({**json.loads(out), "browser": name}) if name else out
 
 
+def _with_dropped_choice(out: Any) -> Any:
+    """Say once that the browser this chat remembered is explicit-only now, then forget it."""
+    name = named.dropped_choice()
+    if not name:
+        return out
+    used = f"browser {now!r}" if (now := named.chosen()) else "the ordinary browser"
+    noted = named.add_note(out, f"This chat no longer stays on browser {name!r}, which is used only when a "
+                                f"browser_navigate names it: this call went to {used}.")
+    if noted is None:
+        return out
+    named.forget()
+    return noted
+
+
 def _navigate_schema_overrides() -> dict[str, Any]:
     """The ``browser`` argument, advertised only on a profile with ``browser.named_browsers``."""
     names = sorted(named.named_browsers())
     if not names:
         return {}
+    explicit = ", ".join(name for name in names if name in named.explicit_only())
+    not_remembered = (f" Never remembered: {explicit}. Naming it holds for this call and the other browser tools in "
+                      "the same turn, until a browser_navigate without this argument.") if explicit else ""
     params: Any = _BROWSER_SCHEMA_MAP["browser_navigate"]["parameters"]
     return {"parameters": {**params, "properties": {**params["properties"], "browser": {
         "type": "string", "enum": [*names, named.ORDINARY],
         "description": "Named local browser to use, each with its own signed-in account. Remembered for this chat: "
                        f"every browser tool stays on it until another is named. '{named.ORDINARY}' returns to the "
-                       "ordinary browser. If it is closed the call fails; no other browser is used.",
+                       "ordinary browser. If it is closed the call fails; no other browser is used." + not_remembered,
     }}}}
 
 

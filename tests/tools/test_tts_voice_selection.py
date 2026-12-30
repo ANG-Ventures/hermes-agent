@@ -134,6 +134,8 @@ def test_deferred_find_voices_passes_the_bridge(monkeypatch):
     from hermes_constants import get_hermes_home
 
     monkeypatch.setenv("ELEVENLABS_API_KEY", "el-test-key")
+    # The SDK is not in the test environment: without this the tool was there only by the last test's grace.
+    monkeypatch.setattr(tts_tool, "_pm_extra_available", lambda extra: True)
     (get_hermes_home() / "config.yaml").write_text(
         "tts:\n  provider: elevenlabs\n"
         "tools:\n  tool_search:\n    defer: [text_to_speech]\n")  # the fork keeps it eager by default (R6)

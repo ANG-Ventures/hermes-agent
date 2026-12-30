@@ -468,24 +468,6 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
-def _write_failure_text(exc: Exception) -> str:
-    """Whether a failed write was applied, for the tool reply. Names no memory id."""
-    from .capture_drain import _classify_add_error, _status_from_msg
-    if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
-        return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
-    if getattr(exc, "not_applied", False):
-        return "The change was NOT applied. Re-issue it in a few minutes."
-    if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
-        return "The change may NOT have been applied. Re-issue it when the store is back."
-    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
-    why = f"HTTP {code}" if code else "no answer from the store"
-    kind = _classify_add_error(exc)
-    if kind == "deterministic_client_error":
-        return f"The change was NOT applied: the store rejected it ({why})."
-    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
-    return f"The change {was} ({why}). Re-issue it when the store is back."
-
-
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
     request is never re-sent to the redirect target."""
@@ -501,6 +483,10 @@ class _DirectRestMem0Client:
     # mem0.json read_only: only requests that read leave this client. The last lock, below the tools.
     read_only = False
     _READ_POSTS = ("/search", "/ext/fleet/recall")
+
+    def _reads(self, path: str, body: Optional[dict]) -> bool:
+        """Whether this body makes a read of a POST route that also writes."""
+        return False
 
     def _require_writable(self) -> None:
         if self.read_only:
@@ -588,7 +574,7 @@ class _DirectRestMem0Client:
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
                       deadline: Optional[float] = None, timeout: float = 30) -> Any:
-        if method != "GET" and not (method == "POST" and path in self._READ_POSTS):
+        if method != "GET" and not (method == "POST" and (path in self._READ_POSTS or self._reads(path, body))):
             self._require_writable()
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
@@ -844,6 +830,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # nothing in hindsight_backend is imported.
     _backend = "mem0"
     _recall_backend = "mem0"
+    exact_text_args = {"memory_update": ("text", "reason")}
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
     _replay_at = None       # hindsight_hold replays a held write: when the agent made it
@@ -1885,7 +1872,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_success()
         except Exception as e:
             self._record_failure()
-            out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
+            out = {"error": f"Failed to remember: {e}. {save_text.write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
                           "matched": out.get("matched"), "score": out.get("score"),
                           **{k: out[k] for k in ("retired", "not_retired") if k in out}})
@@ -2822,11 +2809,14 @@ class Mem0MemoryProvider(MemoryProvider):
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
             schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
+            if self._updates():
+                from .atomic_update import SCHEMA
+                schemas.append(SCHEMA)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
-        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+        if tool_name in ("memory_forget", "memory_delete", "memory_update") and (why := (self._config or {}).get("_destructive_problem")):
             return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
@@ -2837,9 +2827,9 @@ class Mem0MemoryProvider(MemoryProvider):
         side = self._recall_side() if tool_name == "memory_search" else self
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
-            if tool_name == "memory_conclude" and args.get("conclusion"):
-                if (queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
-                    return queued
+            if tool_name == "memory_conclude" and args.get("conclusion") and (
+                    queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
+                return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
             store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
@@ -2992,7 +2982,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     queued = self._queue_conclude(conclusion, str(e))
                     if queued is not None:
                         return queued
-                return tool_error(f"Failed to store: {e}. {_write_failure_text(e)}")
+                return tool_error(f"Failed to store: {e}. {save_text.write_failure_text(e)}")
 
         elif tool_name in ("memory_forget", "memory_delete"):
             # C1 fail-closed: if the gate is off these tools were never registered,
@@ -3012,9 +3002,16 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
+                return tool_error(f"{tool_name} failed: {e}. {save_text.write_failure_text(e)}", **getattr(e, "which_facts", {}))
+
+        elif tool_name == "memory_update":
+            from . import atomic_update
+            return json.dumps(atomic_update.change(self, client, args))
 
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _updates(self) -> bool:
+        return self._destructive_enabled and self._atomic_delete() and (self._config or {}).get("hindsight_update") is True
 
     def _atomic_delete(self) -> bool:
         return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
@@ -3297,7 +3294,7 @@ class Mem0MemoryProvider(MemoryProvider):
         n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
         if part := sum(1 for r in results if r["outcome"] == "partial"):
             return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
-        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
+        return {"error": f"{n} of {len(results)} ids failed. {save_text.write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole

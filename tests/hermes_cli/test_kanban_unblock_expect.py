@@ -152,3 +152,29 @@ def test_cli_flags_reach_the_cas(kanban_home, capsys):
 
 def _parse(argv):
     return kcli.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top")).parse_args(argv)
+
+
+def test_an_answer_to_an_old_question_about_a_run_is_no_answer_to_the_new_one(kanban_home, capsys):   # Prism cfa8e04263bc
+    from hermes_cli.kanban_loop_host import _question
+
+    def asked():
+        assert kb.block_task(conn, t, reason=f"{_question(42)}pool-1", kind="needs_input", loop_breaker=False)
+        return _latest(conn, t)[0]
+
+    def answer(event):
+        return kcli.kanban_command(_parse(["unblock", "--start-beside", "42", "--expect-block-event", str(event),
+                                           "--reason", "go", t]))
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="asks", assignee="daedalus")
+        old = asked()
+        assert kb.unblock_task(conn, t)
+        new = asked()
+        events = [e.id for e in kb.list_events(conn, t)]
+        assert answer(old) != 0
+        said = capsys.readouterr().err
+        assert str(old) in said and str(new) in said
+        assert [e.id for e in kb.list_events(conn, t)] == events and not kb.list_comments(conn, t)
+        assert kb.get_task(conn, t).status == "blocked"
+        assert answer(new) == 0 and kb.get_task(conn, t).status == "ready"
+        assert kb.list_events(conn, t)[-1].payload["start_beside"] == 42

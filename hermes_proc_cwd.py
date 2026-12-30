@@ -24,24 +24,27 @@ CWD_PROBE_TIMEOUT_SECONDS = 2.0
 # Interpreter start + ``import psutil``; a loaded host is slow, and a miss only skips a pass.
 _PROBE_START_TIMEOUT_SECONDS = 15.0
 
-# One JSON line per pid, ``[pid, cwd]``, cwd "" when unreadable. "ready" once psutil is in.
+# One JSON line per pid, ``[pid, cwd, real cwd]``, cwd "" when unreadable; the real cwd is looked up only when the
+# first argument is "real", else it is the cwd. "ready" once psutil is in.
 _PROBE_CHILD = (
-    "import json, sys\n"
+    "import json, os, sys\n"
     "import psutil\n"
     "w = sys.stdout.write\n"
     "w('ready\\n'); sys.stdout.flush()\n"
-    "for a in sys.argv[1:]:\n"
+    "for a in sys.argv[2:]:\n"
     "    pid = int(a)\n"
     "    try:\n"
     "        cwd = psutil.Process(pid).cwd() or ''\n"
+    "        real = os.path.realpath(cwd) if cwd and sys.argv[1] == 'real' else cwd\n"
     "    except Exception:\n"
-    "        cwd = ''\n"
-    "    w(json.dumps([pid, cwd]) + '\\n'); sys.stdout.flush()\n"
+    "        cwd = real = ''\n"
+    "    w(json.dumps([pid, cwd, real]) + '\\n'); sys.stdout.flush()\n"
 )
 
-# pid -> the probe child stuck on it. While that child lives the mount is still dead, so
-# the pid is skipped without spawning another child that would only block the same way.
-_STUCK: dict[int, subprocess.Popen] = {}
+# (what was asked, pid) -> the probe child stuck on it. While that child lives the mount is still dead, so
+# the pid is skipped without spawning another child that would only block the same way. Per question: a real
+# path that hangs says nothing about the cwd, which was read before it.
+_STUCK: dict[tuple[str, int], subprocess.Popen] = {}
 _STUCK_LOCK = threading.Lock()
 
 
@@ -72,14 +75,14 @@ def _pump(stream, out: "queue.Queue[str | None]") -> None:
     out.put(None)
 
 
-def _run_batch(pids: list[int], timeout: float, found: dict[int, str]) -> list[int]:
+def _run_batch(pids: list[int], timeout: float, found: dict[int, tuple[str, str]], what: str) -> list[int]:
     """Probe *pids* in one child. Returns the pids not reached when a probe hung (the hung
     pid itself excluded), or [] when the batch finished or could not run at all."""
     try:
         child = subprocess.Popen(
             # -P and cwd="/": a module in the caller's cwd (a worker workspace) must not
             # shadow json/psutil and run inside the probe; "/" is also never a dead mount.
-            [sys.executable, "-P", "-c", _PROBE_CHILD, *map(str, pids)],
+            [sys.executable, "-P", "-c", _PROBE_CHILD, what, *map(str, pids)],
             cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
         )
@@ -107,17 +110,17 @@ def _run_batch(pids: list[int], timeout: float, found: dict[int, str]) -> list[i
             logger.warning("cwd probe: pid %d did not answer in %.1fs (cwd on a dead mount?); skipped",
                            pid, timeout)
             with _STUCK_LOCK:
-                _STUCK[pid] = child
+                _STUCK[what, pid] = child
             _abandon(child)
             return pids[index + 1:]
         if line is None:  # child died mid-batch: skip the rest of this pass
             break
         try:
-            got, cwd = json.loads(line)
+            got, cwd, real = json.loads(line)
         except (ValueError, TypeError):
             continue
         if cwd:
-            found[int(got)] = cwd
+            found[int(got)] = (cwd, real)
     _reap(child, timeout)
     return []
 
@@ -126,16 +129,26 @@ def probe_cwds(pids: Iterable[int], *, timeout: float = CWD_PROBE_TIMEOUT_SECOND
     """``{pid: cwd}`` for each of *pids* whose cwd could be read. A pid whose probe does not
     answer within *timeout* seconds is skipped (one log line names it); a pid that cannot
     be read is absent. The caller never blocks on a single pid for longer than *timeout*."""
+    return {pid: cwd for pid, (cwd, _real) in _probe(pids, timeout, "cwd").items()}
+
+
+def probe_real_cwds(pids: Iterable[int], *, timeout: float = CWD_PROBE_TIMEOUT_SECONDS) -> dict[int, tuple[str, str]]:
+    """:func:`probe_cwds` with each cwd's ``os.path.realpath`` beside it: ``{pid: (cwd, real cwd)}``. That lookup can
+    block on a dead mount after the cwd itself was read, so it has the same *timeout*."""
+    return _probe(pids, timeout, "real")
+
+
+def _probe(pids: Iterable[int], timeout: float, what: str) -> dict[int, tuple[str, str]]:
     with _STUCK_LOCK:
-        for pid, child in list(_STUCK.items()):
+        for key, child in list(_STUCK.items()):
             if child.poll() is not None:
-                del _STUCK[pid]
-        stuck = set(_STUCK)
+                del _STUCK[key]
+        stuck = {pid for asked, pid in _STUCK if asked == what}
     todo = [pid for pid in dict.fromkeys(pids) if pid not in stuck]
-    found: dict[int, str] = {}
+    found: dict[int, tuple[str, str]] = {}
     started = time.monotonic()
     while todo:
-        todo = _run_batch(todo, timeout, found)
+        todo = _run_batch(todo, timeout, found, what)
     if stuck:
         logger.debug("cwd probe: %d pid(s) skipped, earlier probe still stuck: %s", len(stuck), sorted(stuck))
     logger.debug("cwd probe: %d pid(s) answered in %.2fs", len(found), time.monotonic() - started)

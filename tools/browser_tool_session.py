@@ -27,6 +27,7 @@ from tools import browser_tool_lifecycle as _lifecycle
 from tools import browser_tool_lightpanda_fallback as _lp
 from tools import browser_tool_real_profile as _real_profile
 from tools import browser_tool_snapshot as _snapshot
+from tools import browser_use_target
 
 _DOCKER_PULL = "docker pull ghcr.io/nousresearch/hermes-agent:latest"
 _CHROMIUM_INSTALL = "hermes pm install chromium (system libraries: npx playwright install-deps chromium)"
@@ -333,13 +334,26 @@ def sync_named_browser(task_id: Optional[str]) -> None:
     now = named.current()
     with _bt._cleanup_lock:
         sessions = [s for key in (task_id, f"{task_id}{_bt._LOCAL_SUFFIX}") if (s := _bt._active_sessions.get(key))]
-    if any((s.get("named_browser") or "") != now.name or (now.name and s.get("cdp_url") != now.ws_url) for s in sessions):
+    if any((s.get("named_browser") or "") != now.name or (
+            now.name and not named.same_endpoint(s.get("cdp_url") or "", now.ws_url)) for s in sessions):
         _lifecycle.cleanup_browser(task_id)
+    route = browser_use_target.route_for_task(task_id)  # the page browser_exec left open, which the vault acts on
+    # Judged by the endpoint the route recorded: a configured address may have moved to another browser since.
+    barred = route is not None and named.is_barred(route.cdp_url, route.named_browser)
+    if barred and not named.same_endpoint(route.cdp_url, now.ws_url if now.name else _cdp.ordinary_exec_endpoint()):
+        browser_use_target.retire_route(task_id)
     supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
-    if supervisor is None or not (now.name or named.named_browsers()):
+    if supervisor is None or not (now.name or barred or named.named_browsers()):
         return
-    if (supervisor.cdp_url != now.ws_url if now.name else
-            named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
+    # Its own question, whatever became of the route: the browser_* tools and browser_cdp act in the CDP override,
+    # never in browser_exec's BU_CDP_*, so a supervisor anywhere else would answer them from another window.
+    if now.name:
+        left = not named.same_endpoint(supervisor.cdp_url, now.ws_url)
+    elif barred and named.same_endpoint(supervisor.cdp_url, route.cdp_url):
+        left = not named.same_address(supervisor.cdp_url, _cdp._get_cdp_override())
+    else:
+        left = named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())
+    if left:
         SUPERVISOR_REGISTRY.stop(task_id)
 
 

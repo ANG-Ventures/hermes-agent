@@ -1297,24 +1297,46 @@ _KANBAN_CLONE_SERVED = ("--filter=blob:none",)
 
 def kanban_clone_entry(url: str, dest: Optional[str], git_opts: Sequence[str] = (),
                        s: Optional[Settings] = None) -> int:
-    """``hermes kanban clone``: the clone, then ``skills-shared/`` inside it when it is hermes-home."""
+    """``hermes kanban clone``: the clone, then hermes-home's untracked roots inside it when it is hermes-home."""
     s = s or settings()
     rc = _kanban_clone(url, dest, git_opts, s)
     if rc == 0:
-        _place_skills(url, Path(dest or kanban_clone.default_dest(url)), git_opts, s)
+        home = Path(dest or kanban_clone.default_dest(url))
+        _place_skills(url, home, git_opts, s)
+        _place_browsers(url, home)
     return rc
+
+
+def _switched_off(key: str) -> bool:
+    kanban = host_config().get("kanban")
+    return isinstance(kanban, dict) and kanban.get(key) is False
+
+
+def _place_browsers(url: str, home: Path) -> None:
+    """hermes-browsers' roots at the clone's own pin. Off: ``kanban.clone_browsers: false`` in the host root config.
+    Not without a pin file (another repo, an older commit, no full working tree), nor over a root the commit carries.
+    A failure is said, never fails the clone."""
+    browsers = kanban_clone.sibling_url(url, kanban_clone.BROWSERS_REPO)
+    if (browsers is None or not (home / kanban_clone.BROWSERS_PIN).is_file()
+            or any(os.path.lexists(home / root) for root in kanban_clone.BROWSERS_ROOTS)
+            or _switched_off("clone_browsers")):
+        return
+    try:
+        kanban_clone.place_browsers(browsers, home)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:   # the clone the caller asked for succeeded
+        print(f"kanban clone: {', '.join(kanban_clone.BROWSERS_ROOTS)} NOT placed in {home} ({exc}); hermes-home tests "
+              f"that import them will fail", file=sys.stderr)
 
 
 def _place_skills(url: str, home: Path, git_opts: Sequence[str], s: Settings) -> None:
     """Clone hermes-skills' default branch at ``<home>/skills-shared``, as the live tree has it. Off:
     ``kanban.clone_skills_shared: false`` in the host root config. Not for a clone that asked for no full working
     tree, nor over a ``skills-shared`` the checked-out commit carries. A failure is said, never fails the clone."""
-    skills = kanban_clone.skills_url(url)
+    skills = kanban_clone.sibling_url(url, kanban_clone.SKILLS_REPO)
     target = home / kanban_clone.SKILLS_DIR
     if skills is None or os.path.lexists(target) or {"--no-checkout", "--sparse"} & set(git_opts):
         return
-    kanban = host_config().get("kanban")
-    if isinstance(kanban, dict) and kanban.get("clone_skills_shared") is False:
+    if _switched_off("clone_skills_shared"):
         return
     try:
         if _kanban_clone(skills, str(target), ["--quiet"], s) != 0:

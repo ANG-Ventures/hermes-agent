@@ -12,11 +12,16 @@ file that is read, a later one is refused. So the source stands still, and what 
 remembered between passes (``_importing``); after a restart it is found again by content. The directory goes only after
 ``moved_sessions_missing`` finds nothing: an ordered comparison of every field of everything the unit's store holds with
 the home store, after the last write, in one read snapshot of each. It is then renamed once more
-(``<attempt>.<n>.done``); that name means "delete, unread". That rename is made under the home store's write lock,
+(``<attempt>.<n>.done``); that name means "delete". That rename is made under the home store's write lock,
 after a check there that no compared session changed since the snapshot: a home writer that deletes a landed session
 during the last look gets it imported again instead of leaving no copy. Every rename of an attempt's directory is made
 under one lock and only of the directory the importer began with (``_Rename``): a store opened later for the same
 attempt, which another importer moved to the same name meanwhile, is not the one that was compared and stays.
+
+A process can have the file open through all of this and write it with SQLite alone, where no check refuses the write.
+So who has it open is asked at the start of every step of an import and before every delete, and what is to be deleted
+is compared once more when its file is not as it was before the last look (``_still_needed``). What is held, or has a
+row the home store lacks, stays; one line in the log says so and the gateway asks again later.
 
 All of this only while the profile says ``own``. With ``home`` the gateway neither imports, marks nor pages a store that
 is still there, and holds no result back; it says once per start how many there are, and an operator imports them.
@@ -28,8 +33,8 @@ No caller waits longer than its deadline (and ``OVERRUN_SECONDS``) for an import
 own (``import_unit_store``). The three readings that grow with the unit's store and cannot be cut short (the first
 check of its file, the comparison after a restart, the last look) go on there when the caller has left, and the next
 call takes what they found. The wait for the lock on renames ends with the deadline too, so the home store's write
-lock is not held for another importer. What may pass by itself (a held lock, no free file handle) is tried again by
-the later calls for ``LOCKED_STORE_SECONDS`` before the store is left.
+lock is not held for another importer. What may pass by itself (another process that has the file open, a held lock, no
+free file handle) is tried again by the later calls for ``LOCKED_STORE_SECONDS`` before the store is left.
 
 Not moved: ``tool_attempts``, the marks that a tool call had started, and the sessions' rows in ``state_meta``. The first
 name message rows by number, and the import numbers the rows anew: in the home store such a call reads as one without a
@@ -44,6 +49,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -75,9 +81,13 @@ WRITE_HOLD_SECONDS = 0.1
 #: How long an import waits for a write to the unit's store that had begun when its directory was renamed.
 LAST_WRITE_SECONDS = 5.0
 #: How long what may pass by itself keeps an import waiting before the store is left: a process that is not the unit's
-#: holding the write lock of the unit's file, or this process having no free file handle.
+#: holding the unit's file open or its write lock, another importer holding the lock on renames, or this process having no
+#: free file handle.
 LOCKED_STORE_SECONDS = 600.0
 _locked_since: dict[str, float] = {}
+#: By directory: what the last call that could not go on waits for, for the operator's verb to name.
+_waits_for: dict[str, str] = {}
+RENAMES_HELD = "another importer holds the lock on renames"
 #: How long a call waits past its deadline for the step an import is in: a small store's step ends in that time, so
 #: each call still gets something done. Also the least wait for the lock on renames.
 OVERRUN_SECONDS = 1.0
@@ -172,21 +182,39 @@ def proves_owner(directory: Path) -> bool:
 
 def store_holders(directory: Path) -> list[str]:
     """Who has the attempt's store open or holds its write lock, a line each; empty when nobody is found. Such a
-    process may not know yet which file it opened: what it writes after an import is acknowledged to it and lost
-    (``StoreHolder._db_file_was_replaced`` takes a file it has no identity of for its own). A scan that failed is a
-    line too: it proved nothing."""
+    process may write the file without the storage layer: what it writes after an import is acknowledged to it and
+    lost. A scan that failed is a line too: it proved nothing. With no store left to import, asked of what a finished
+    import left behind."""
     path = _present(directory)
-    file = path / "state.db" if path is not None else None
-    if file is None or not file.is_file():
+    return leftover_holders(directory) if path is None else _holders_of(path)
+
+
+def leftover_holders(directory: Path) -> list[str]:
+    """``store_holders`` of what a finished import of the attempt left behind."""
+    return [line for done in _leftovers(directory) if not _refused(done) for line in _holders_of(done)]
+
+
+def _holders_of(path: Path) -> list[str]:
+    file = path / "state.db"
+    if not file.is_file():
         return []
     admin = open_store_admin(file)
     if isinstance(admin, AdminUnsupported):
         return ["this storage backend cannot tell who has a store open"]
-    files: dict[int, list[str]] = {}
+    files: dict[int, set[str]] = {}
+    hidden: set[int] = set()  # only suspected: a Hermes process whose open files cannot be listed
     for pid, held in admin.foreign_holders():
-        files.setdefault(pid, []).append(held if pid <= 0 else Path(held).name)
-    out = [f"process {pid} ({_command_of(pid)}) has {', '.join(sorted(set(held)))} open" if pid > 0 else "; ".join(held)
+        if pid > 0 and held.startswith("uninspectable") and os.path.realpath(path) not in held:
+            if not (proves_owner(path) and _of_another_user(pid)):
+                hidden.add(pid)
+        else:
+            files.setdefault(pid, set()).add(held if pid <= 0 else Path(held).name)
+    out = [f"process {pid} ({_command_of(pid)}) has {', '.join(sorted(held))} open" if pid > 0 else "; ".join(sorted(held))
            for pid, held in sorted(files.items())]
+    out += [f"process {pid} ({_command_of(pid)}) may have it open: its open files cannot be listed"
+            for pid in sorted(hidden - set(files))]
+    if not out and _no_free_handles(""):  # the scan passes over a process whose files it could not list
+        out.append("this process has no free file handle, so who has the store open is not known")
     if not out:  # a process this one cannot see (another user's, another container's) shows only by its lock
         writer = open_profile_repair(profile_scope(home=path), read_only=False)
         try:
@@ -199,6 +227,20 @@ def store_holders(directory: Path) -> list[str]:
     return out
 
 
+def _of_another_user(pid: int) -> bool:
+    """Such a process is no holder of a store that this user's unit made, as it is not the unit's runner
+    (``async_delegation_kanban._may_be_runner``): a host's CI runners and containers would otherwise hold every store
+    for as long as they run. One that writes still shows by its lock."""
+    import psutil  # health: allow PLC0415 -- only for a process whose files are hidden
+
+    try:
+        return hasattr(os, "getuid") and os.getuid() not in psutil.Process(pid).uids()
+    except psutil.NoSuchProcess:
+        return True  # gone
+    except psutil.Error:
+        return False
+
+
 def _command_of(pid: int) -> str:
     import psutil  # health: allow PLC0415 -- only the operator's verb names a process
 
@@ -208,11 +250,12 @@ def _command_of(pid: int) -> str:
         return "command line not readable"
 
 
-def transcript_hold(home: Path, subagent_id: str, session_id: str, units: Collection[Optional[str]] = ()) -> str:
+def transcript_hold(home: Path, subagent_id: str, session_id: str, units: Optional[Collection[Optional[str]]] = ()) -> str:
     """Why the home store may hold only the first part of a child's conversation, or none of it, and what ends that;
     "" when it has all that any unit's store holds of it. *session_id*: the first segment that is asked for. *units*:
-    the background units the child's own record says it last ran in (their ids), which is all that tells whose a
-    store is when neither of its files can be read."""
+    the background units the child's own record says it last ran in (their ids) and the store it says it wrote to (its
+    directory's name), which is all that tells whose a store is when neither of its files can be read. None: the record
+    does not say where the child wrote, so any such store may be its."""
     root = Path(home) / "delegation-units"
     names = {path.name.partition(".")[0] for path in root.iterdir() if path.suffix != SET_ASIDE} if root.is_dir() else ()
     for name in sorted(names):
@@ -229,7 +272,7 @@ def transcript_hold(home: Path, subagent_id: str, session_id: str, units: Collec
     return ""
 
 
-def _holds_part(home: Path, path: Path, subagent_id: str, session_id: str, units: Collection[Optional[str]]) -> bool:
+def _holds_part(home: Path, path: Path, subagent_id: str, session_id: str, units: Optional[Collection[Optional[str]]]) -> bool:
     from agent.subagents.sessions import stored_child_session  # health: allow PLC0415 -- agent.subagents imports this module
 
     file, manifest = path / "state.db", _manifest(path)
@@ -250,11 +293,15 @@ def _holds_part(home: Path, path: Path, subagent_id: str, session_id: str, units
     except Exception as exc:  # health: allow BLE001 -- a damaged store of some other unit must not stop a continue
         logger.warning("delegation unit store %s cannot be read: %s", path, exc)
     # An import names the sessions before it writes the first: with no names here the home store has none of them. With
-    # neither file readable only the directory's name says whose store it is: an attempt of one of the child's units.
+    # neither file readable only the directory's name says whose store it is: the one the child wrote to, or an attempt
+    # of one of its units.
     if manifest is not None:
         return session_id in manifest.get("sessions", ())
-    unit = re.sub(r"_g\d+_[0-9a-f]{8}$", "", path.name.partition(".")[0])  # ``async_delegation_store._attempt_id``
-    return any(unit == unit_store_dir(home, str(of)).name for of in units if of)
+    if units is None:
+        return True
+    name = path.name.partition(".")[0]
+    unit = re.sub(r"_g\d+_[0-9a-f]{8}$", "", name)  # ``async_delegation_store._attempt_id``
+    return any(unit_store_dir(home, str(of)).name in (name, unit) for of in units if of)
 
 
 def _manifest(path: Path) -> Optional[dict[str, Any]]:
@@ -338,15 +385,19 @@ def unit_stores(home: Path) -> dict[str, str]:
             out[path.name] = "set aside"
         elif left_note(root / name).exists():
             out[name] = f"left: {why_left(root / name)}"
-        elif path.suffix != ".done":
+        elif path.suffix == ".done":
+            out.setdefault(name, "imported, but its files are not deleted yet")
+        else:
             out[name] = "being imported" if path.suffix == ".closing" else "its unit runs, or its import has not begun"
     return out
 
 
-def set_aside(directory: Path) -> Path:
-    """Give up on a store: its files are kept under a name that nothing reads. ``FileNotFoundError``: it is gone."""
-    with _renaming(directory):
-        kept = (_present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
+def set_aside(directory: Path, leftover: Optional[Path] = None) -> Path:
+    """Give up on a store, or on what *leftover* (``leftover_to_import``) holds more than the home store: its files are
+    kept under a name that nothing reads. ``FileNotFoundError``: it is gone.
+    ``RenameLockHeld``: another importer did not let go of the lock on renames; nothing was changed."""
+    with _renaming(directory, _rename_until()):
+        kept = (leftover or _present(directory) or directory).rename(f"{directory}.{time.time_ns()}{SET_ASIDE}")
     _resolve_left(directory, f"The transcripts of background unit {directory.name} were set aside in {kept}.")
     return kept
 
@@ -472,16 +523,26 @@ _steps: dict[str, Future] = {}
 _steps_lock = threading.Lock()
 
 
-def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] = None) -> bool:
+def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] = None, even_if_held: bool = False) -> bool:
     """Move an ended unit's sessions into *home*'s store, parents first, then delete its directory; when one cannot
     land, the directory is left. False: *deadline* (monotonic) passed first, or a process still writes the unit's file,
-    or what keeps it from being read may pass by itself; the next call goes on, and each gets something done. Raises
-    one of ``HOME_STORE_FAILURES`` when the home store cannot take them now.
+    or what keeps it from being read may pass by itself (``why_waiting``); the next call goes on, and each gets something
+    done. Raises one of ``HOME_STORE_FAILURES`` when the home store cannot take them now. A store that another process
+    has open is not begun with, unless *even_if_held*: what that process writes later would be lost.
 
     The work is done in a thread of its own, for which this waits until *deadline* and ``OVERRUN_SECONDS`` more: a
     reading of a large store that is not done by then goes on there until it can stop, and a later call takes its
     answer."""
-    key = str(directory)
+    return _in_step(str(directory), deadline, lambda: _import_now(home, directory, deadline, even_if_held))
+
+
+def delete_leftovers(home: Path, directory: Path, *, deadline: Optional[float]) -> bool:
+    """``delete_imported`` with the wait of ``import_unit_store``: it may have to read a large store. False: some stays."""
+    return _in_step(f"{directory}.done", deadline, lambda: not delete_imported(home, directory))
+
+
+def _in_step(key: str, deadline: Optional[float], work: Callable[[], bool]) -> bool:
+    name = Path(key).name
     until = None if deadline is None else max(deadline, time.monotonic()) + OVERRUN_SECONDS
     while True:
         with _steps_lock:
@@ -492,16 +553,14 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
                     del _steps[key]
                     return True
                 if step is not None and step.exception() is not None:  # nobody waited for it any more
-                    logger.warning("async_delegation_unit_import_waiting unit=%s: %s", directory.name, step.exception())
+                    logger.warning("async_delegation_unit_import_waiting unit=%s: %s", name, step.exception())
                 # None, or one that stopped at the deadline it was given, or met a busy home store: go on from there
                 step = _steps[key] = Future()
-                spawn_context_thread(_step, name=f"unit-import-{directory.name}",
-                                     args=(step, home, directory, deadline)).start()
+                spawn_context_thread(_step, name=f"unit-import-{name}", args=(step, work)).start()
         try:
             done = step.result(None if until is None else max(until - time.monotonic(), 0.0))
         except StepRuns:
-            logger.info("async_delegation_unit_import_goes_on unit=%s: a reading of its store takes longer than this pass",
-                        directory.name)
+            logger.info("async_delegation_unit_import_goes_on unit=%s: a reading of its store takes longer than this pass", name)
             return False
         finally:
             with _steps_lock:
@@ -511,20 +570,27 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
             return done  # else it was an earlier call's step, which ended at that call's deadline: this one has time
 
 
-def _step(step: Future, home: Path, directory: Path, deadline: Optional[float]) -> None:
+def _step(step: Future, work: Callable[[], bool]) -> None:
     try:
-        step.set_result(_import_now(home, directory, deadline))
+        step.set_result(work())
     except BaseException as exc:  # health: allow BLE001 -- the caller that waits for the step raises it
         step.set_exception(exc)
 
 
-def _import_now(home: Path, directory: Path, deadline: Optional[float] = None) -> bool:
+def _import_now(home: Path, directory: Path, deadline: Optional[float] = None, even_if_held: bool = False) -> bool:
     """``import_unit_store`` in the calling thread."""
-    scope = profile_scope(home=home)
+    scope, renames = profile_scope(home=home), f"{directory}.renames"
+    if renames in _locked_since and _renames_free(directory):
+        del _locked_since[renames]  # a later hold is another one, also when no rename was tried in between
+    if not even_if_held and (held := _held_too_long(directory)) is not None:  # also of an import that has begun
+        if held:
+            _importing.pop(f"{directory}.closing", None)
+            leave_unit_store(directory, held)
+        return bool(held)
     while (path := _present(directory)) is not None:
-        landed, moved = path != directory, _Rename(path)
+        landed, moved, done = path != directory, _Rename(path), f"{directory}.{time.time_ns()}.done"
         try:
-            if landed and not _land(scope, path, deadline, lambda: moved.to(f"{directory}.{time.time_ns()}.done", deadline)):
+            if landed and not _land(scope, path, deadline, lambda: moved.to(done, deadline)):
                 return False
             why = ""
         except _CannotLand as exc:
@@ -535,41 +601,157 @@ def _import_now(home: Path, directory: Path, deadline: Optional[float] = None) -
         if not why and not landed:
             moved.to(f"{directory}.closing", deadline)
             moved.release()
-        if isinstance(moved.failed, _RenameLockHeld):
-            logger.warning("delegation unit store %s waits: %s", path, moved.failed)
-            return False  # nothing was renamed, and what was compared is compared again
-        if isinstance(moved.failed, FileNotFoundError):
-            continue  # another importer (the gateway, the operator's verb) took it from here
-        if moved.failed is not None:
-            why = f"it could not be moved aside: {moved.failed}"
+        if isinstance(moved.failed, RenameLockHeld):
+            if _may_pass(path, str(moved.failed), renames):
+                return False  # nothing was renamed, and what was compared is compared again
+            why = f"another importer has held the lock on renames for {LOCKED_STORE_SECONDS / 60:.0f} minutes"
+        else:
+            _locked_since.pop(renames, None)
+            if isinstance(moved.failed, FileNotFoundError):
+                continue  # another importer (the gateway, the operator's verb) took it from here
+            if moved.failed is not None:
+                why = f"it could not be moved aside: {moved.failed}"
         if landed or why:
-            _importing.pop(str(path), None)
+            unit = _importing.pop(str(path), None)
+            if unit is not None and not why:
+                _compared[done] = unit.identity
         if why and _no_free_handles(why) and _may_pass(path, "this process has no free file handle"):
             return False
         if why and path.is_dir():
             leave_unit_store(directory, why)
             return True
     _importing.pop(f"{directory}.closing", None)
-    delete_imported(directory)
+    delete_imported(home, directory, even_if_held=even_if_held)
     _resolve_left(directory, f"The transcripts of background unit {directory.name} are imported.")
     return True
 
 
-def delete_imported(directory: Path) -> bool:
-    """Delete what an import of the attempt has finished with, also when an earlier delete was cut short."""
-    for done in directory.parent.glob(f"{directory.name}.*.done"):
-        shutil.rmtree(done, ignore_errors=True)  # another importer may be deleting it too
-        if done.exists():
-            logger.warning("delegation unit %s is imported, but %s could not be deleted", directory.name, done)
-            return False
-    return True
+def _held_too_long(directory: Path) -> Optional[str]:
+    """None: nobody has the store open. Else why it is left now, "" while that may still pass by itself."""
+    path, clock = _present(directory), f"{directory}.holders"
+    holders = _holders_of(path) if path is not None else []
+    if path is None or not holders:
+        _locked_since.pop(clock, None)
+        return None
+    if _may_pass(path, "; ".join(holders), clock):
+        return ""
+    return (f"for {LOCKED_STORE_SECONDS / 60:.0f} minutes another process has had it open or held the write lock of its "
+            f"file, and what that writes after an import is lost: {'; '.join(holders)}")
+
+
+#: By directory (``.done``): its file as it was before a comparison found all of it in the home store.
+_compared: dict[str, Any] = {}
+#: By directory (``.done``): why it was not deleted, as the log says.
+_kept: dict[str, str] = {}
+
+
+def _leftovers(directory: Path) -> list[Path]:
+    return sorted(directory.parent.glob(f"{directory.name}.*.done"))
+
+
+def _refused(done: Path) -> str:
+    """Why *done* is not a leftover, whatever its name says: only a real directory in ``delegation-units/`` is one.
+    Through a link its files would be another store's, the profile's own for one: nothing in it is read or deleted."""
+    try:
+        real = stat.S_ISDIR(os.lstat(done).st_mode) and done.resolve() == done.parent.resolve() / done.name
+    except FileNotFoundError:
+        return ""  # another importer has deleted it
+    return "" if real else f"{done} is a link or a file, not a directory that an import left; remove it by hand"
+
+
+def refused_leftovers(directory: Path) -> str:
+    return "; ".join(filter(None, map(_refused, _leftovers(directory))))
+
+
+def only_leftovers(directory: Path) -> bool:
+    """Nothing of the attempt is there but what finished imports have not deleted."""
+    return _present(directory) is None and bool(_leftovers(directory))
+
+
+def why_kept(directory: Path) -> str:
+    """Why this process did not delete what is left of the attempt's finished imports; "" when it did."""
+    return "; ".join(_kept[str(done)] for done in _leftovers(directory) if str(done) in _kept)
+
+
+def delete_imported(home: Path, directory: Path, *, even_if_held: bool = False) -> str:
+    """Delete what imports of the attempt have finished with, also when an earlier delete was cut short. Why some of
+    it stays, "" when none does."""
+    for done in _leftovers(directory):
+        why = _refused(done) or _still_needed(home, done, even_if_held) or _refused(done)  # as it is at the delete
+        if not why:
+            with contextlib.suppress(OSError):  # first: a delete that is cut short leaves nothing to compare
+                (done / "state.db").unlink()
+            shutil.rmtree(done, ignore_errors=True)
+            why = "it could not be deleted"
+        if not done.exists():  # or another importer has deleted it
+            _compared.pop(str(done), None)
+            _kept.pop(str(done), None)
+        elif _kept.get(str(done)) != why:
+            _kept[str(done)] = why
+            logger.warning("async_delegation_unit_leftover_kept unit=%s: the import is finished, but %s stays: %s",
+                           directory.name, done, why)
+    if _present(directory) is None and not _leftovers(directory):
+        _resolve_left(directory, f"The transcripts of background unit {directory.name} are imported.")
+    return why_kept(directory)
+
+
+def _still_needed(home: Path, done: Path, even_if_held: bool) -> str:
+    """Why the store of a finished import must not go yet: a process has it open, or it holds what the home store does
+    not. The last look has seen it as it is now, unless its file changed since."""
+    file = done / "state.db"
+    for _ in range(3):
+        if not file.is_file():
+            return ""  # the unit never had one, or a delete was cut short
+        try:
+            if not even_if_held and (holders := _holders_of(done)):
+                return "; ".join(holders)
+            if _compared.get(str(done)) == (seen := _identity(file)):
+                return ""
+            if why := _not_at_home(home, done):
+                return why
+        except (*HOME_STORE_FAILURES, OSError) as exc:  # OSError: another importer deletes it now, for one
+            return f"it cannot be compared with the session store now: {exc}"
+        _compared[str(done)] = seen  # and who opened it during the comparison is asked once more
+    return "its file keeps changing"
+
+
+def _not_at_home(home: Path, done: Path) -> str:
+    """What the store at *done* holds and the home store does not. Raises one of ``HOME_STORE_FAILURES``."""
+    target = open_profile_repair(profile_scope(home=home), read_only=True)
+    if isinstance(target, AdminUnsupported):
+        return "the configured storage backend compares no sessions"
+    try:
+        gaps = _against_home(target, done)[2]
+    except HOME_STORE_FAILURES:
+        raise
+    except Exception as exc:  # health: allow BLE001 -- a damaged file is not a compared one
+        return f"it cannot be compared with the session store ({type(exc).__name__}: {exc})"
+    return f"the session store does not have all of it ({_reasons(gaps)})" if gaps else ""
+
+
+def leftover_to_import(home: Path, directory: Path) -> Optional[tuple[Path, str]]:
+    """The first leftover that holds what the home store does not, and what that is, for the operator's verb. Changes
+    nothing. Raises one of ``HOME_STORE_FAILURES``, or ``OSError``."""
+    for done in _leftovers(directory):
+        if not _refused(done) and (done / "state.db").is_file() and (why := _not_at_home(home, done)):
+            return done, why
+    return None
+
+
+def reopen_leftover(directory: Path, done: Path) -> None:
+    """Make the leftover *done* a store to be imported again. From then on the gateway imports it too, so only when
+    the operator's verb is about to. Raises ``OSError``."""
+    with _renaming(directory, _rename_until()):
+        if _present(directory) is not None:
+            raise FileExistsError(f"{directory} was opened again meanwhile")
+        done.rename(f"{directory}.closing")
 
 
 class _CannotLand(Exception):
     """Why a unit's store cannot be imported, whatever the state of the home store."""
 
 
-class _RenameLockHeld(OSError):
+class RenameLockHeld(OSError):
     """Another importer kept the lock on renames for as long as this one could wait."""
 
 
@@ -590,15 +772,23 @@ def _no_free_handles(why: str) -> bool:
     return False
 
 
-def _may_pass(path: Path, what: str) -> bool:
+def _may_pass(path: Path, what: str, clock: str = "") -> bool:
     """*what* keeps the store at *path* from being imported and may pass by itself: a later call tries again, until
-    it has lasted ``LOCKED_STORE_SECONDS`` over all the calls. False: that long, the store is left now."""
-    waited = time.monotonic() - _locked_since.setdefault(str(path), time.monotonic())
+    it has lasted ``LOCKED_STORE_SECONDS`` over all the calls. False: that long, the store is left now. *clock*: its
+    own time, for what a successful reading of the store (which ends the wait under *path*) does not end."""
+    clock = clock or str(path)
+    _waits_for[str(path).removesuffix(".closing")] = what
+    waited = time.monotonic() - _locked_since.setdefault(clock, time.monotonic())
     if waited < LOCKED_STORE_SECONDS:
         logger.warning("delegation unit store %s is not imported yet, a later pass tries again: %s", path, what)
         return True
-    del _locked_since[str(path)]
+    del _locked_since[clock]
     return False
+
+
+def why_waiting(directory: Path) -> str:
+    """What kept this process's last import of the store from going on."""
+    return _waits_for.get(str(directory), "its import is not finished")
 
 
 def _lock_now(lock: Any) -> bool:
@@ -623,15 +813,30 @@ def _lock_now(lock: Any) -> bool:
 @contextlib.contextmanager
 def _renaming(directory: Path, until: Optional[float] = None) -> Iterator[None]:
     """Alone, among the processes and threads that rename the directory of any attempt of this home: between one's
-    look at what a name holds and its rename, no other puts another directory under that name. ``_RenameLockHeld``
+    look at what a name holds and its rename, no other puts another directory under that name. ``RenameLockHeld``
     when another still has the lock at *until* (monotonic); with None this waits for it."""
     with open(f"{directory.parent}.lock", "a+b") as lock:
         pause = threading.Event()
         while not _lock_now(lock):
             if until is not None and time.monotonic() >= until:
-                raise _RenameLockHeld(f"another importer has held the lock on renames in {directory.parent} too long")
+                raise RenameLockHeld(f"{RENAMES_HELD} ({directory.parent}.lock)")
             pause.wait(0.02)
         yield  # closing the file gives the lock back
+
+
+def _rename_until(deadline: Optional[float] = None) -> float:
+    """When a wait for the lock on renames ends: with *deadline*, ``OVERRUN_SECONDS`` from now at least; 10 times that
+    without one."""
+    now = time.monotonic()
+    return now + OVERRUN_SECONDS * 10 if deadline is None else max(deadline, now + OVERRUN_SECONDS)
+
+
+def _renames_free(directory: Path) -> bool:
+    try:
+        with _renaming(directory, 0.0):
+            return True
+    except OSError:  # held, or no free file handle to ask with
+        return False
 
 
 @dataclass
@@ -662,13 +867,12 @@ class _Rename:
         return (st.st_dev, st.st_ino) if os.name != "nt" else (st.st_dev, st.st_ino, st.st_ctime_ns)
 
     def to(self, name: str, deadline: Optional[float] = None) -> None:
-        """Rename it. The wait for the lock on renames ends with *deadline* (``OVERRUN_SECONDS`` from now at least; 10
-        times that without one): the caller may hold the home store's write lock."""
+        """Rename it. The wait for the lock on renames ends (``_rename_until``): the caller may hold the home store's
+        write lock."""
         if self.failed is not None:
             return
-        until = time.monotonic() + OVERRUN_SECONDS * 10 if deadline is None else max(deadline, time.monotonic() + OVERRUN_SECONDS)
         try:
-            with _renaming(self.path, until):
+            with _renaming(self.path, _rename_until(deadline)):
                 if self._was is None or self._now() != self._was:
                     raise FileNotFoundError(f"{self.path} is not the directory this import began with")
                 self.path.rename(name)
@@ -692,7 +896,7 @@ def _land(scope: ProfileScope, path: Path, deadline: Optional[float], done: Call
             unit = _read_unit(path)
             unit.check_s = time.monotonic() - started
     except StoreContention as exc:  # a process that is not gone after all is writing it, or another one holds its lock
-        if _may_pass(path, f"it is still being written: {exc}"):
+        if _may_pass(path, f"a process holds the write lock of the unit's store ({exc})"):
             return False
         raise _CannotLand(f"a process that is not the unit's has held the write lock of its file for "
                           f"{LOCKED_STORE_SECONDS / 60:.0f} minutes") from exc

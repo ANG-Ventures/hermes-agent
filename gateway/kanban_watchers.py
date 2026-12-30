@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
+from gateway import kanban_needs_input_hold as _hold
 from gateway.inbound_record import share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
@@ -1376,9 +1377,8 @@ def _int_or_zero(value: Any) -> int:
 
 
 class _NeedsInputPager(_GuardStuckNotifier):
-    """Page once per ``(board, card, reason-hash)``; re-page "still waiting"
-    every 2 h while the card stays blocked. A new reason is a new page. The
-    ledger persists, so a gateway restart does not re-page."""
+    """Page once per ``(board, card, reason-hash)``; re-page "still waiting" every 2 h while blocked. A new reason
+    is a new page; a block that woke a session waits first (``kanban_needs_input_hold``). The ledger persists."""
 
     def __init__(self, state_path: Optional[Path] = None,
                  remind_seconds: int = _NEEDS_INPUT_REPAGE_SECONDS) -> None:
@@ -1442,7 +1442,7 @@ class _NeedsInputPager(_GuardStuckNotifier):
         for board, item in cards:
             key = self._key(board, item)
             last = self._sent.get(key)
-            if last is not None and now - last < self._remind:
+            if (last is not None and now - last < self._remind) or _hold.held(item, now):
                 continue
             gkey = (str(board), _needs_input_reason_text(item),
                     str(item.get("channel") or ""), str(item.get("session_id") or ""),
@@ -2296,8 +2296,8 @@ class GatewayKanbanWatchersMixin:
                 from gateway import kanban_lifecycle_inbox as _li
 
                 lane_dedupe.solo = _li.foreign_card
-                lane_dedupe.plan(deliveries)
-                for d in _settle.each_delivery(deliveries):
+                _settle.with_memory(self, lane_dedupe).plan(deliveries)
+                async for d in _settle.each_delivery(self, deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
@@ -4325,7 +4325,7 @@ class GatewayKanbanWatchersMixin:
                     tick_ms_wall=wall_s * 1000.0, boards=len(boards or ()),
                     queries=queries, steps=_series_tick.get("steps"),
                 )
-                _gate_series.append_record(_gate_series.series_path(_kb.kanban_home()), rec)
+                _gate_series.publish(_gate_series.series_path(_kb.kanban_home()), rec)
             except Exception as exc:
                 logger.debug("kanban gate series: append failed: %s", exc)
             finally:

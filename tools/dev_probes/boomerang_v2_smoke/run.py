@@ -98,7 +98,10 @@ def re_superseded_line(card: str) -> re.Pattern:
 
 
 def re_lost_line(card: str) -> re.Pattern:
-    return re.compile(_WARN + r"boomerang-wake lost\s+(?:for\s+)?" + re.escape(card) + r"\b(?P<rest>.*)")
+    """The line of a restart-cut helper that was not redispatched: the wake was delivered (no warning) or lost."""
+    c = re.escape(card)
+    return re.compile(_WARN + r"boomerang-wake lost\s+(?:for\s+)?" + c + r"\b"
+                      r"|boomerang-wake " + c + r": helper cut by a gateway restart \(")
 
 
 def re_notifier_line(card: str) -> re.Pattern:
@@ -1516,9 +1519,12 @@ def _s4_redispatch_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_pat
               FAIL if lost else PASS, lost.content if lost else f"none ({ctx.window_label()})")
 
 
+S4_CUT_DELIVERED = "helper cut by a gateway restart (retry spent); the wake was delivered to this session"
+
+
 def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path: Path) -> None:
     """Fallback: the card's restart retry is already spent, so the reconciler re-surfaces the wake and
-    posts `lost ... (reason: gateway restart, retry spent)`; no redispatch, no late completion."""
+    posts `helper cut by a gateway restart (retry spent)`; no redispatch, no late completion."""
     arm = "fallback arm"
     cut = _s4_cut_child(ctx, rep, log, chat, pid_path, "s4_fallback",
                         "bv2 smoke s4: child in flight across a gateway restart (retry spent)", arm, prespend=True)
@@ -1538,8 +1544,8 @@ def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path:
                   f"delivered={delivered}")
     lost = ctx.poll(lambda: find_chat(chat, re_lost_line(card)), ctx.tick_window + ctx.tick)
     rest = lost.content if lost else ""
-    rep.check(f"{arm}: origin chat `warning boomerang-wake lost {card} (reason: gateway restart, retry spent)`",
-              PASS if lost and "(reason: gateway restart, retry spent)" in rest else FAIL, rest or "absent")
+    rep.check(f"{arm}: origin chat `boomerang-wake {card}: {S4_CUT_DELIVERED}`",
+              PASS if lost and S4_CUT_DELIVERED in rest else FAIL, rest or "absent")
     re_redis = re.compile(ctx.plan["expect"]["redispatch_log_regex"].format(card=re.escape(card)))
     redis = find_log(log, re_redis, after_ts=after)
     rep.check(f"{arm}: no redispatch for {card}", FAIL if redis else PASS, redis or "none")

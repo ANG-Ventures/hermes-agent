@@ -1,4 +1,5 @@
-"""``hermes kanban clone`` of hermes-home places hermes-skills at ``skills-shared/`` (card t_75fda1c5).
+"""``hermes kanban clone`` of hermes-home places hermes-skills at ``skills-shared/`` (card t_75fda1c5) and
+hermes-browsers' roots at the pin (card t_499005ff).
 
 hermes-home does not track that directory, so a fresh clone failed every home test that reads a file there. The
 live tree has it as a nested clone; the survivor code must not take the untouched copy for a worker's own nested
@@ -43,7 +44,14 @@ def _origin(src: Path, slug: str, files: dict) -> Path:
 @pytest.fixture
 def origins(tmp_path, monkeypatch):
     src = tmp_path / "src"
-    home = _origin(src, "ANG-Ventures/hermes-home", {".gitignore": "skills-shared/\n", "a.txt": "x\n"})
+    browsers = _origin(src, "ANG-Ventures/hermes-browsers", {f"{r}/v.py": "V = 'pin'\n" for r in kc.BROWSERS_ROOTS})
+    pin = _git("rev-parse", "HEAD", cwd=browsers)
+    (browsers / "scripts" / "browsers" / "v.py").write_text("V = 'after the pin'\n")
+    _git("commit", "-qam", "newer", cwd=browsers)
+    _git("push", "-q", str(src / "ANG-Ventures" / "hermes-browsers.git"), "main", cwd=browsers)
+    home = _origin(src, "ANG-Ventures/hermes-home", {
+        ".gitignore": "skills-shared/\n" + "".join(f"/{r}/\n" for r in kc.BROWSERS_ROOTS), "a.txt": "x\n",
+        "scripts/s.py": "", "fleet/f.py": "", str(kc.BROWSERS_PIN): pin + "\n"})
     _git("checkout", "-q", "-b", "old", cwd=home)
     (home / "skills-shared").mkdir()
     (home / "skills-shared" / "tracked.md").write_text("from home\n")
@@ -75,6 +83,28 @@ def test_hermes_home_clone_gets_skills_shared_as_a_real_nested_clone(origins, tm
     assert (placed / ".git").is_dir() and not placed.is_symlink()
     assert _git("config", "remote.origin.url", cwd=placed) == "https://github.com/ANG-Ventures/hermes-skills.git"
     assert _git("status", "--porcelain", cwd=dest) == ""
+
+
+def test_hermes_home_clone_gets_the_browsers_roots_at_its_pin(origins, tmp_path):
+    dest = tmp_path / "home"
+    assert _clone(HOME_URL, dest) == 0
+    assert [(dest / r / "v.py").read_text() for r in kc.BROWSERS_ROOTS] == ["V = 'pin'\n"] * 3
+    assert _git("status", "--porcelain", cwd=dest) == ""
+    assert not list((dest / ".git").glob("browsers-*"))
+
+
+def test_browsers_switch_turns_only_them_off(origins, tmp_path, monkeypatch):
+    monkeypatch.setattr(wc, "host_config", lambda: {"kanban": {"clone_browsers": False}})
+    assert _clone(HOME_URL, tmp_path / "home") == 0
+    assert not (tmp_path / "home" / "scripts" / "browsers").exists()
+    assert (tmp_path / "home" / "skills-shared").is_dir()
+
+
+def test_a_failed_browsers_clone_is_said_and_keeps_the_home_clone(origins, tmp_path, capsys):
+    (origins / "ANG-Ventures" / "hermes-browsers.git").rename(tmp_path / "gone.git")
+    assert _clone(HOME_URL, tmp_path / "home") == 0
+    assert (tmp_path / "home" / "a.txt").is_file()
+    assert "fleet/browsers NOT placed" in capsys.readouterr().err
 
 
 def test_a_local_hermes_home_source_gets_it_too(origins, tmp_path):

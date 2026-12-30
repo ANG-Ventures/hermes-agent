@@ -36,6 +36,7 @@ from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 from tui_gateway.pet_sheet import _clone_pet_payload, _pet_row_frame_counts, _pet_sheet_revision, _pet_state_rows
 from utils import is_truthy_value
+from session_retention import spawn_tree_folder
 from session_rules.session_ids import new_session_id
 from terminal_backends.local import hermes_subprocess_env
 from agent.fast_mode import STATIC_TIERS
@@ -1869,13 +1870,13 @@ def _spawn_trees_root():
 
 
 def _spawn_tree_session_dir(session_id: str):
-    d = _spawn_trees_root() / ("".join(c if c.isalnum() or c in "-_" else "_" for c in session_id) or "unknown")
+    d = _spawn_trees_root() / spawn_tree_folder(session_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-# Per-session append-only JSONL index so `spawn_tree.list` needn't read every snapshot; a cache — a lost
-# line just means list() falls back to a directory scan.
+# Per-session append-only JSONL index so `spawn_tree.list` needn't read every snapshot; a cache — list()
+# reads the snapshot of a lost line itself.
 # Read by `spawn_tree.list` so scanning doesn't require reading every full snapshot file (Copilot review on
 # #14045). One JSON object per line.
 _SPAWN_TREE_INDEX = "_index.jsonl"

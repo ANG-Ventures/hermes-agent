@@ -108,7 +108,7 @@ def fake_channel(discord, base, id):
             super().__init__(id, guild=1, parent_id=12 if base is Thread else None)
             self.posted = {}
 
-        async def send(self, content=None, *, reference=None, files=(), file=None, embed=None, view=None):
+        async def send(self, content=None, *, reference=None, files=(), file=None, embed=None, view=None, nonce=None):
             if content is not None and len(content) > 2000:
                 raise RuntimeError("error code: 50035 Must be 2000 or fewer in length.")
             posted = Posted(self, next(discord.ids), content, files or ([file] if file else []), embed, view, reference)
@@ -490,6 +490,31 @@ async def test_a_command_nobody_answered_in_time_is_answered_in_the_channel(held
 
 
 @pytest.mark.asyncio
+async def test_a_private_command_answer_sent_again_under_its_key_is_not_posted_in_the_channel(held, host, server):
+    """Prism 0169d7a59e41: the first try of a keyed reply to a slash command settled the command, privately,
+    before its key was looked at. The gateway never heard that and sent again; the command was settled by then,
+    and the same text went into the channel for everyone."""
+    answers, done = [], asyncio.Event()
+
+    async def answer(_event):
+        for _try in range(2):
+            answers.append(await server.out.handle(None, {"action": {
+                "op": "send", "chat_id": CHAT, "content": "42 % of the week is used", "reply_to": "5555",
+                "send_key": "reply-1"}}))
+        done.set()
+    tasks = []
+
+    async def off_the_reader(event):
+        tasks.append(asyncio.create_task(answer(event)))
+    host.handle_message = off_the_reader
+    interaction = slash(held._client.channels[13])
+    await held._run_simple_slash(interaction, "/usage")
+    await asyncio.wait_for(done.wait(), 10)
+    interaction.edit_original_response.assert_awaited_once_with(content="42 % of the week is used")
+    assert [one["success"] for one in answers] == [True, True] and held._client.shown() == []
+
+
+@pytest.mark.asyncio
 async def test_follow_up_answers_the_sessions_command_privately(held, host):
     async def answer(event):
         for text in ("first", "second"):
@@ -635,3 +660,33 @@ def test_a_gateway_does_not_load_the_outbound_half():
                                "print(json.dumps([m for m in sys.modules if m.startswith('fabric.connector')]))"],
         capture_output=True, text=True, timeout=120, check=True, cwd=Path(__file__).parents[2])
     assert json.loads(loaded.stdout.strip().splitlines()[-1]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_sent_again_under_its_key_is_posted_once_and_one_that_failed_is_posted_by_the_next_try(
+        held, server, monkeypatch):
+    """Card t_17a5d7b8, the link between two computers: the gateway sends a reply again when it never heard the
+    holder's answer (the link went dark). The holder that posted it, or is still posting it, answers the repeat
+    with the first try's result. A try that failed posted nothing, and the next one posts."""
+    seed(held)
+
+    def send(key, content="the reply"):
+        return server.out.handle(None, {"action": {"op": "send", "chat_id": CHAT, "content": content, "send_key": key}})
+
+    first, again = await asyncio.gather(send("k1"), send("k1"))
+    late = await send("k1", "(Response formatting failed, plain text:) the reply")
+    assert first["success"] and first == again == late
+    assert [one["text"] for one in held._client.shown() if one["text"] and "the reply" in one["text"]] == ["the reply"]
+    assert (await send("k2"))["message_id"] != first["message_id"]           # another reply with the same words
+
+    channel = held._client.channels[int(CHAT)]
+    real, refused = channel.send, [True]
+
+    async def send_or_refuse(*args, **kwargs):
+        if refused.pop() if refused else False:
+            raise RuntimeError("Discord said no")
+        return await real(*args, **kwargs)
+    monkeypatch.setattr(channel, "send", send_or_refuse)
+    assert not (await send("k3", "third"))["success"]
+    assert (await send("k3", "third"))["success"]
+    assert [one["text"] for one in held._client.shown()].count("third") == 1

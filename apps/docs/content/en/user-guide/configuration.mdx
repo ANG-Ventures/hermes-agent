@@ -1492,6 +1492,22 @@ wrapped. Takes effect on the next gateway start. The guard is process-wide, so
 under multiplexing only the launching agent's `config.yaml` sets it; a
 secondary agent's value is ignored.
 
+## Agent Secret Cache
+
+A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
+secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
+the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
+at the next use. Nothing is shared between agents.
+
+```yaml
+gateway:
+  profile_secret_cache: true   # default; false builds them on every use
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Every ten minutes the
+gateway logs how often it built each agent's secrets and how often it used the kept ones
+(`secret snapshots in 600 s (built/kept)`).
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
@@ -3496,6 +3512,7 @@ browser:
   cdp_url: ""
   # Several local browsers a chat picks by name (see Browser Automation → Named local browsers)
   named_browsers: {}             # e.g. {work: "http://127.0.0.1:9401", shop: "http://127.0.0.1:9402"}
+  named_browsers_explicit_only: []  # Names from named_browsers a chat never stays on, e.g. [shop]
   use_real_profile: false        # Browse on a managed copy of your real browser profile (opt-in)
   # Dialog supervisor — how native JS dialogs (alert / confirm / prompt / beforeunload) are handled
   dialog_policy: must_respond    # must_respond | auto_dismiss | auto_accept
@@ -3729,13 +3746,16 @@ delegation:
 - Not imported: the marks that a tool call had started (`tool_attempts`) and the sessions' rows in `state_meta`.
 - Hermes's own writes to a unit's store are refused once its import has begun. A program that writes the SQLite file directly is not stopped, and what it writes then can be lost.
 - A unit in another process namespace (a second container on the same volume) looks as if it had ended. Its store is imported, and what it writes afterwards is refused.
-- When another process holds the write lock of a unit's file for 10 minutes, the gateway gives up on that import, leaves the store and delivers the result.
+- When another process has a unit's file open, or holds its write lock, the gateway does not begin the import, and does not go on with one it has begun. After 10 minutes of that it leaves the store, names the process in the note and delivers the result.
+- Before the gateway or `hermes sessions import-unit` deletes an imported store, it asks again who has the file open, and compares the file once more if it has changed since the last comparison. A store that is held, or has a row the profile's store lacks, stays as `delegation-units/<attempt>.<number>.done`. The gateway logs that once (`async_delegation_unit_leftover_kept`) and looks again every minute. It does not import such a row by itself: `hermes sessions import-unit <attempt>` does, and with `--set-aside` keeps the files without importing them; it renames nothing before you confirm. A `.done` that is a link or a file, not a directory, is refused by name: nothing in it is read or deleted. If you deleted one of the sessions in the meantime, that import brings it back.
+- That check does not see a process of the same user that hides its open files (on Linux, one that made itself non-dumpable), unless it looks like Hermes. Nor does it count another user's process whose open files it may not list; that one shows only while it holds the write lock. What such a process writes to the file with SQLite directly, after the store is deleted, is lost.
+- The gateway and `hermes sessions import-unit` look for such processes right before they move the store. A process that opens the file while they look (about 30 ms on a host with 2,000 processes), or between the look and the move (0.2 ms at most when measured), can be missed there. It is found, or its rows are, by the check before the delete, unless it opens the file during that check too. What it then writes with SQLite directly is lost; a write through Hermes's own storage layer is refused.
 - A store without `unit.json`, written by a version that did not import yet, can only be set aside (`--set-aside`).
 - Two gateways on one profile can delete a store that a unit opened again after its import.
 - The last comparison before a unit's store is deleted reads both stores, then checks under the session store's write lock that no compared session changed meanwhile. That check does not see every change: a write to an imported session in the session store that only sets `finish_reason`, `platform_message_id`, `effect_disposition` or `observed` of a message, or that undoes one message while it redoes another, passes it. The session store then keeps its own newer value and the unit's older value goes with its store. No message is lost. Changes of a message's text are seen.
 - The gateway waits for an import until its pass's 10 seconds are over and at most 1 second more. The three readings that grow with a unit's store (the first check of its file, the comparison after a restart, the last comparison) go on in a thread of their own when a pass ends, and a later pass uses what they found. A gateway that is restarted before every pass makes no progress on a store whose first check takes longer than a pass.
-- When the gateway is short of file handles, or another importer keeps the lock on renames, the import waits and a later pass tries again; after 10 minutes of that the store is left like any other that cannot be imported.
-- A leftover store of which neither `state.db` nor `unit.json` can be read holds back `continue` only for the sub-agents whose own record names that unit. This applies with `home` too.
+- When the gateway is short of file handles, or another importer keeps the lock on renames, the import waits and a later pass tries again; after 10 minutes of that the store is left like any other that cannot be imported. `hermes sessions import-unit`, also with `--set-aside`, waits 10 seconds for that lock, then changes nothing and names the lock file.
+- A leftover store of which neither `state.db` nor `unit.json` can be read holds back `continue` only for the sub-agents whose own record names that store or its unit, and for those whose record was written by a version that did not note the store yet. This applies with `home` too; importing the store or setting it aside ends it.
 
 **Delegation strategy (`backend`):** `delegation.backend` picks the strategy plugin that decides each subagent's route. `default` follows the keys below (or the parent's route when they are empty). Plugin strategies such as `model_map` (a named model per task) and `profile_routes` (a Hermes agent per task) read their settings from `delegation.backends.<backend name>`. A backend whose plugin is missing or disabled fails closed: `delegate_task` returns a tool error naming it and the fix (`/delegation default`, or `hermes config set delegation.backend default`) instead of running children on another route. A backend route without its own `fallback_providers` uses `delegation.fallback_providers`. See [Subagent Delegation → Delegation strategies](features/delegation.md#delegation-strategies-delegationbackend).
 

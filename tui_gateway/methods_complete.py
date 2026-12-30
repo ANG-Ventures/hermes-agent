@@ -316,11 +316,12 @@ def _model_skew_err(rid) -> dict | None:
     """#99859 (R2): refuse model-serving/holding RPCs when this process runs stale
     code — the TUI/desktop would otherwise resolve a post-update model string against
     stale cached modules (the reporter's agent_init_failed). Mirrors the dashboard's
-    ``_dashboard_code_skew_guard`` and the gateway's ``_model_switch_skew_guard``;
+    ``_dashboard_code_skew_guard`` and the gateway's ``_model_switch_skew_guard``,
+    including the ``model.stale_code_switch_guard: false`` switch;
     never a false positive (non-git installs detect nothing)."""
-    from gateway.code_skew import detect_code_skew
+    from gateway.code_skew import refusable_code_skew
 
-    skew = detect_code_skew()
+    skew = refusable_code_skew()
     if not skew:
         return None
     boot_rev, disk_rev = skew

@@ -1,0 +1,115 @@
+"""Taking the words of deleted chats out of the full-text indexes, a few milliseconds of write lock at a time.
+
+An FTS5 delete does not touch the segment that holds the row's words: it adds a marker in a new segment, and words,
+positions and marker all stay readable in the file until one merge has read both. A user's delete therefore marks the
+indexes as due, and a pass merges every segment of each into one. That is FTS5's ``'optimize'`` cut into steps: the
+first ``'merge'`` with a negative page count puts all segments of that moment into one merge, the positive ones after it
+carry on, and one that finds nothing to do says it is over. That holds only at a ``usermerge`` of 2 (the floor the
+store's own merges set too): at FTS5's default of 4, two or three segments written meanwhile hide the open merge.
+
+A merge drops delete markers only when it writes to the last level of the index. A lone segment is not merged again, and
+segments that share a level are merged into the next one, which need not be the last: ``spread_segments`` first gives
+the index a layout that FTS5 merges into a new last level.
+
+FTS5's own ``secure-delete`` option is not used: it held the write lock 8 to 10 s for a 40-message chat, and an SQLite
+before 3.42 cannot read an index it touched.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from functools import partial
+from pathlib import Path
+
+from .._schema import _FTS_TABLES
+from .._side_checkpoint import truncating_checkpoint
+from ..conversation._store.retirement import INDEX_SCRUB_DUE, mark_wal_scrub_due
+
+__all__ = ["CHECKPOINT_STEPS", "room_for_steps", "scrub_index_step", "spread_segments"]
+
+logger = logging.getLogger("hermes_state")
+
+#: How far the pass is: ``{"mark": the due mark it answers, "left": [table, ...], "begun": whether the first one is}``.
+PASS_KEY = "fts.scrub.pass.v1"
+#: Index pages one step writes: 12 ms of write lock at the median, 26 ms at most, on a 330 MB pair of indexes.
+STEP_PAGES = 100
+#: Steps between two looks at the disk and the ``-wal`` (``room_for_steps``); they add some 40 MB to it.
+CHECKPOINT_STEPS = 20
+#: The size of a ``-wal`` that could not be emptied, because a reader holds it, at which the pass waits.
+WAL_BYTES_MAX = 64 << 20
+#: Free disk below which the pass waits.
+FREE_BYTES_MIN = 256 << 20
+#: How long emptying the ``-wal`` may hold other writers up while it waits for a reader.
+_CHECKPOINT_WAIT_MS = 20
+#: A filler row's text: a few leaf pages in the index of either tokenizer, while its delete marker takes one.
+_FILLER = "xxx " * 10_000
+
+
+def _present(conn) -> list[str]:
+    names = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return [table for table in _FTS_TABLES if table in names]
+
+
+def spread_segments(conn, table: str) -> None:
+    """Leave the segments of *table* on two levels at least, whatever levels they were on, inside the caller's write
+    transaction: the next ``'optimize'`` or negative ``'merge'`` then puts all of them into a merge to a new last level.
+
+    A filler row is written, merged for a page and deleted. Its marker is a new segment on the first level. What the
+    merge finished is on a higher one, and longer than the marker, else FTS5 would move it down beside it; what it did
+    not finish spans two levels. Message ids start at 1, so row 0 is free."""
+    conn.execute(f"INSERT INTO {table}(rowid, content) VALUES(0, ?)", (_FILLER,))
+    conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', -1)")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (f"{table}_content",)).fetchone():  # the inline layout
+        conn.execute(f"DELETE FROM {table} WHERE rowid=0")
+    else:
+        conn.execute(f"INSERT INTO {table}({table}, rowid, content) VALUES('delete', 0, ?)", (_FILLER,))
+
+
+def room_for_steps(holder) -> bool:
+    """Whether the next ``CHECKPOINT_STEPS`` steps may run. A pass writes its indexes several times over, all of it
+    through the ``-wal``, and a full disk stops every write to the store: so the log is emptied here, and a disk without
+    room or a reader that holds the log ends the tick. A PASSIVE checkpoint alone does not do: SQLite starts the log over
+    only at a write that finds all of it copied, and beside other writers none does."""
+    emptied = holder._try_wal_checkpoint(partial(truncating_checkpoint, wait_ms=_CHECKPOINT_WAIT_MS))
+    free = shutil.disk_usage(holder.db_path.parent).free
+    if free < FREE_BYTES_MIN:
+        logger.warning("The words of deleted sessions stay in the search index of %s for now: clearing them needs %d MB "
+                       "of free disk and %d MB are free. It goes on by itself when there is room",
+                       holder.db_path, FREE_BYTES_MIN >> 20, free >> 20)
+        return False
+    wal = Path(f"{holder.db_path}-wal")
+    return bool(emptied) or not wal.exists() or wal.stat().st_size <= WAL_BYTES_MAX
+
+
+def scrub_index_step(conn) -> bool:
+    """One step, inside the caller's write transaction -> whether no delete is waiting for the indexes any more.
+
+    A delete during a pass is newer than what that pass merges, so its mark outlives the pass and gets the next one."""
+    read = "SELECT value FROM state_meta WHERE key=?"
+    if (due := conn.execute(read, (INDEX_SCRUB_DUE,)).fetchone()) is None:
+        return True
+    saved = conn.execute(read, (PASS_KEY,)).fetchone()
+    present = _present(conn)
+    state = json.loads(saved[0]) if saved else {}
+    mark: str = state.get("mark", due[0])
+    left: list[str] = state.get("left", present)
+    begun: bool = state.get("begun", False)
+    while left:
+        table = left[0]
+        if table in present:  # else a rebuild dropped it, and its words with it
+            if not begun:
+                conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('usermerge', 2)")
+                spread_segments(conn, table)
+            before = conn.total_changes
+            conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
+            if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
+                conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True})))
+                return False
+        left, begun = left[1:], False
+    conn.execute("DELETE FROM state_meta WHERE key=?", (PASS_KEY,))
+    conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (INDEX_SCRUB_DUE, mark))
+    mark_wal_scrub_due(conn)  # the log still holds the pages the merge replaced
+    return due[0] == mark

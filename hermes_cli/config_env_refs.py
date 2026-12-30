@@ -56,7 +56,7 @@ def _env_ref_lookup(name: str) -> Optional[str]:
             return ss.override_home_secret(name)
         staged = _STAGED_ENVIRON.get()
         return os.environ.get(name) if staged is None else staged.get(process_env_key(name))
-    return ss.get_secret(name)
+    return ss.resolve_secret(name)  # untraced: which check loads the config is chance (``trace_secret_reads``)
 
 
 _REPORTED_UNSET: set[tuple[str, str]] = set()
