@@ -1,0 +1,229 @@
+"""A route that refuses a request far below its believed window hands the turn over once (t_8a1c8709).
+
+Measured 2026-12-30: claude-duet answered 400 context_length_exceeded to a ~242k-token request against a
+believed 1M window on 17 turns in a row. Every turn ran one 30-60 s compression that removed nothing and
+then ended with "rejected this request as too large", with nine fallbacks configured and none tried.
+
+Every test drives ``run_conversation``; only the wire, the compressor and the client factory are stubs.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import httpx
+import openai
+import pytest
+
+from agent import context_ceilings
+from run_agent import AIAgent
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
+
+WINDOW = 1_000_000
+PRIMARY = ("prov-a", "big-model")
+BACKUP = ("prov-b", "other-model")
+CHAIN = [{"provider": BACKUP[0], "model": BACKUP[1]}]
+EXPLICIT = {"type": "invalid_request_error", "code": "context_length_exceeded", "message": "prompt is too long"}
+REFUSAL_LINE = "prov-a/big-model refused this conversation as too large; prov-b/other-model answered."
+VAGUE = {"type": "invalid_request_error", "message": "prompt is too long"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_memory():
+    context_ceilings.clear()
+    yield
+    context_ceilings.clear()
+
+
+def _history(tokens: int) -> list:
+    """Alternating rows the rough estimator prices at about ``tokens``."""
+    text = "word " * (tokens * 35 // 10 // 5 // 10)
+    return [{"role": role, "content": text} for _ in range(5) for role in ("user", "assistant")]
+
+
+class Rig:
+    """The wire (``refuses`` decides per route and message count) and the compressor, with a call log."""
+
+    def __init__(self, refuses, *, error=EXPLICIT, compress=None):
+        self.refuses, self.error, self.calls = refuses, error, []
+        self.compress = MagicMock(side_effect=compress or (lambda msgs, sysmsg, **_: (msgs, sysmsg)))
+
+    def serve(self, agent, kwargs):
+        route = (agent.provider, agent.model)
+        self.calls.append(route)
+        if self.refuses(route, len(kwargs["messages"])):
+            request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
+            raise openai.BadRequestError(
+                f"Error code: 400 - {{'error': {self.error}}}", body=self.error,
+                response=httpx.Response(400, request=request, json={"error": self.error}))
+        message = SimpleNamespace(content=f"served by {route[0]}", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")],
+                               model=route[1], usage=None)
+
+    def agent(self, chain=CHAIN, session_id="s-refused"):
+        with patch("tools.schemas.get_tool_definitions", return_value=[]), \
+             patch("run_agent.check_toolset_requirements", return_value={}), \
+             patch("agent.context_compressor.get_model_context_length", return_value=WINDOW), \
+             patch("run_agent.OpenAI", return_value=MagicMock()):
+            agent = AIAgent(
+                api_key="k-abcdef123456", base_url="https://prov-a.example/v1", provider=PRIMARY[0], model=PRIMARY[1],
+                quiet_mode=True, skip_context_files=True, skip_memory=True, session_id=session_id,
+                fallback_model=[dict(entry) for entry in chain])
+        agent.client = MagicMock()
+        return agent
+
+    def turn(self, agent, history):
+        def _resolve(provider, model=None, **_):
+            client = MagicMock(api_key="k-abcdef123456", _custom_headers=None, default_headers=None)
+            client.base_url = f"https://{provider}.example/v1"
+            return client, model
+
+        with patch.object(agent, "_interruptible_api_call", side_effect=lambda kw: self.serve(agent, kw)), \
+             patch.object(agent, "_interruptible_streaming_api_call", side_effect=lambda kw, **_: self.serve(agent, kw)), \
+             patch.object(agent, "_compress_context", self.compress), \
+             patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), \
+             patch.object(agent, "_cleanup_task_resources"), \
+             patch("run_agent.OpenAI", return_value=MagicMock()), \
+             patch("agent.turn_interrupt_exit.COMPRESSION_RETRY_PAUSE_S", 0.0), \
+             patch("agent.auxiliary_client.resolve_provider_client", side_effect=_resolve), \
+             patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m), \
+             patch("agent.model_metadata.get_model_context_length", return_value=WINDOW):
+            return agent.run_conversation("next question", conversation_history=history)
+
+
+def _primary_refuses(route, _count):
+    return route == PRIMARY
+
+
+@pytest.mark.parametrize("error", [EXPLICIT, VAGUE], ids=["explicit-code", "wording-only"])
+def test_the_turn_is_answered_by_the_fallback_after_one_compression(error):
+    rig = Rig(_primary_refuses, error=error)
+    result = rig.turn(rig.agent(), _history(250_000))
+    assert result["final_response"] == f"served by prov-b\n\n{REFUSAL_LINE}"
+    assert rig.calls == [PRIMARY, BACKUP]
+    assert rig.compress.call_count == 1
+    assert result["messages"][-1]["content"] == "served by prov-b"  # the line is delivery text, not history
+
+
+@pytest.mark.parametrize("platform,reply", [("subagent", "served"), ("discord", "NO_REPLY"), ("discord", "ok\n[SILENT]")])
+def test_the_line_is_not_added_to_a_machine_read_or_silent_reply(platform, reply):
+    from agent.fallback_notice import name_context_refusal
+
+    agent = SimpleNamespace(platform=platform, provider=BACKUP[0], model=BACKUP[1], _context_refusal_route=PRIMARY)
+    result = {"completed": True, "final_response": reply}
+    name_context_refusal(agent, result)
+    assert result["final_response"] == reply
+
+
+def test_a_compression_that_shrinks_but_is_refused_again_also_falls_back():
+    rig = Rig(_primary_refuses, compress=lambda msgs, sysmsg, **_: (msgs[4:], sysmsg))
+    result = rig.turn(rig.agent(), _history(250_000))
+    assert result["final_response"].startswith("served by prov-b")
+    assert rig.calls == [PRIMARY, PRIMARY, BACKUP] and rig.compress.call_count == 1
+
+
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["cached-agent", "rebuilt-agent"])
+def test_the_next_turn_goes_straight_to_the_fallback(rebuilt):
+    rig = Rig(_primary_refuses)
+    agent = rig.agent()
+    rig.turn(agent, _history(250_000))
+    rig.calls.clear()
+    rig.compress.reset_mock()
+    result = rig.turn(rig.agent() if rebuilt else agent, _history(250_000))
+    assert result["final_response"] == "served by prov-b"
+    assert rig.calls == [BACKUP]
+    rig.compress.assert_not_called()
+
+
+def test_the_memory_is_per_conversation_and_ends_with_a_model_pick():
+    from agent.fallback_wiring import close_episodes_for_user_route
+
+    rig = Rig(_primary_refuses)
+    rig.turn(rig.agent(), _history(250_000))
+    rig.refuses = lambda *_: False
+    assert rig.turn(rig.agent(session_id="s-other"), _history(1_000))["final_response"] == "served by prov-a"
+    assert rig.turn(rig.agent(), _history(1_000))["final_response"] == "served by prov-b"
+    close_episodes_for_user_route("s-refused")  # what /model runs
+    assert rig.turn(rig.agent(), _history(1_000))["final_response"] == "served by prov-a"
+
+
+@pytest.mark.parametrize("kept_rows,refused", [(10, True), (4, False)], ids=["removed-nothing", "shrank"])
+def test_only_a_compaction_that_shrinks_reopens_the_pinned_route(kept_rows, refused):
+    agent = Rig(_primary_refuses).agent()
+    context_ceilings.remember_refusal("s-refused", *PRIMARY)
+    with patch("agent.conversation_compression.compress_context",
+               side_effect=lambda _agent, msgs, sysmsg, **_: (list(msgs[-kept_rows:]), sysmsg)), \
+         patch("agent.conversation_compression.resolve_context_compression_timeouts", return_value=(0, 0)):
+        agent._compress_context(_history(1_000), "sys")
+    assert context_ceilings.refused("s-refused", *PRIMARY) is refused
+
+
+def test_a_real_overflow_still_compresses_and_retries_the_same_route():
+    rig = Rig(lambda route, count: route == PRIMARY and count > 8,
+              compress=lambda msgs, sysmsg, **_: (msgs[-3:], sysmsg))
+    agent = rig.agent()
+    agent.context_compressor.threshold_tokens = 2 * WINDOW  # the provider, not the preflight, finds it
+    with patch("agent.turn_context_compaction.run_turn_start_compaction", side_effect=_no_turn_start_compaction):
+        result = rig.turn(agent, _history(1_050_000))
+    assert result["final_response"] == "served by prov-a"
+    assert rig.calls == [PRIMARY, PRIMARY] and rig.compress.call_count == 1
+
+
+def _no_turn_start_compaction(_agent, **kw):
+    from agent.turn_context_compaction import CompactionOutcome
+
+    return CompactionOutcome(**{k: kw[k] for k in (
+        "messages", "active_system_prompt", "conversation_history", "current_turn_user_idx")})
+
+
+@pytest.mark.parametrize("error", [EXPLICIT, VAGUE], ids=["explicit-code", "wording-only"])
+def test_without_a_fallback_the_turn_ends_after_one_compression(error):
+    rig = Rig(_primary_refuses, error=error, compress=lambda msgs, sysmsg, **_: (msgs[2:], sysmsg))
+    result = rig.turn(rig.agent(chain=[]), _history(250_000))
+    text = result["final_response"]
+    assert rig.compress.call_count == 1 and result["failed"] is True
+    assert "real limit is lower than the 1,000,000-token window" in text
+    assert "/model" in text and "/compress" in text and "/retry" not in text
+    assert "compression_exhausted" not in result  # the gateway would reset the session
+
+
+def test_one_compression_per_turn_when_the_fallback_refuses_too():
+    rig = Rig(lambda *_: True)
+    result = rig.turn(rig.agent(), _history(250_000))
+    assert result["failed"] is True and rig.calls == [PRIMARY, BACKUP]
+    assert rig.compress.call_count == 1
+
+
+def test_a_chain_walked_to_its_end_is_open_again_on_the_next_turn():
+    """The pinned route is held off with no expiry, so the next turn may not start with a spent chain."""
+    last = {"provider": "prov-c", "model": "third-model"}
+    rig = Rig(lambda route, _: route in (PRIMARY, BACKUP))
+    agent = rig.agent(chain=[*CHAIN, last])
+    assert rig.turn(agent, _history(250_000))["final_response"].startswith("served by prov-c")
+    rig.refuses = lambda route, _: route != BACKUP
+    assert rig.turn(agent, _history(1_000))["final_response"] == "served by prov-b"
+    assert PRIMARY not in rig.calls[3:]
+
+
+def test_a_paused_compression_falls_back_instead_of_deferring_the_turn():
+    rig = Rig(_primary_refuses)
+    agent = rig.agent()
+
+    def _paused(msgs, sysmsg, **_):
+        agent._compression_blocked_transient = "cooldown:60"
+        return msgs, sysmsg
+
+    rig.compress.side_effect = _paused
+    assert rig.turn(agent, _history(250_000))["final_response"].startswith("served by prov-b")
+
+
+def test_the_off_switch_ends_the_turn_on_the_refusing_route():
+    from hermes_cli.config import get_config_path
+
+    get_config_path().parent.mkdir(parents=True, exist_ok=True)
+    get_config_path().write_text("fallback:\n  context_rejection_fallback: false\n", encoding="utf-8")
+    rig = Rig(_primary_refuses)
+    result = rig.turn(rig.agent(), _history(250_000))
+    assert result["failed"] is True and rig.calls == [PRIMARY]

@@ -864,7 +864,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     # Models the relay pool said it cannot serve this turn (t_5188f4ed).
     ("_pool_exhausted_models", None),
     # Largest request a fallback lane rejected as too long this turn (t_5188f4ed).
-    ("_context_rejected_tokens", 0),
+    ("_context_rejected_tokens", 0), ("_context_refusal_route", None),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
 )
 
@@ -1841,19 +1841,19 @@ def build_turn_context(
     if isinstance(title_user_message, str):
         title_user_message = mask_user_message_content(title_user_message)
 
-    # Turn identity is bound BEFORE the primary restore: its recovery /
-    # restore_refused ledger rows belong to THIS turn (C7 k73).
+    # Bound BEFORE the primary restore: its recovery / restore_refused ledger rows belong to THIS turn (C7 k73).
     effective_task_id, turn_id = _bind_turn_identity(
         agent, task_id, stream_callback, persist_user_message,
         persist_user_timestamp, persist_user_platform_id,
     )
     agent._restore_primary_runtime()
+    from agent.fallback_wiring import leave_refused_primary
+    leave_refused_primary(agent)
     from agent.fallback_notice import fallback_notice_hidden, surface_hidden_fallback
     surface_hidden_fallback(agent)
     if getattr(agent, "_pending_fallback_notice", None) and not fallback_notice_hidden(agent):
-        # A switch decided before this turn (primary credentials failed at build) is announced before the
-        # turn starts, like an in-turn switch is announced when it happens: never after the answer. A
-        # background wake turn leaves it pending for the next turn the user is watching.
+        # A switch decided before this turn (primary credentials failed at build) is announced before the turn
+        # starts, never after the answer. A background wake turn leaves it for the next turn the user watches.
         agent._emit_pending_fallback_notice()
     # A slot-configured seat follows a re-rendered model-slots.json from this turn on.
     from agent.model_slots import refresh_slot_for_turn

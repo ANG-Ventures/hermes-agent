@@ -373,10 +373,21 @@ class FallbackSection(SectionSchema):
             min_value=0,
             hint="Set fallback.still_waiting_notice_seconds to a non-negative number (0 disables).",
         ),
+        # Fork (t_8a1c8709), read by agent/fallback_wiring.py: a route that refuses a request as too large
+        # while it is under half of the known window, and that one compression did not help, hands the turn
+        # to the next fallback; the conversation stays off that route until it is compacted or the model is
+        # changed. false = the turn ends with the refusal.
+        FieldSpec(
+            "context_rejection_fallback",
+            True,
+            FieldKind.BOOL,
+            hint="Set fallback.context_rejection_fallback to true or false.",
+        ),
     )
     min_switch_reset_seconds: float
     no_first_byte_budget_seconds: float
     still_waiting_notice_seconds: float
+    context_rejection_fallback: bool
 
 
 class DatabaseSection(SectionSchema):

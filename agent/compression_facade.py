@@ -223,6 +223,18 @@ def _mirror_result_onto_live_lists(agent, result, messages, *, direct_path: bool
             forget_message_token_memo(messages, keep=result_messages, owner=agent, retire=False)
 
 
+def _forget_refusal_if_shrunk(agent, before: list, after: list) -> None:
+    """A conversation that got smaller may fit the pinned route that refused it: let it try again
+    (t_8a1c8709). A pass that returned as much as it got changes nothing."""
+    from agent import context_ceilings
+    if not context_ceilings.any_refusals():
+        return
+    from agent.model_metadata import estimate_messages_tokens_rough
+    if len(after) < len(before) or estimate_messages_tokens_rough(after) < estimate_messages_tokens_rough(before) * 0.95:
+        from agent.fallback_sticky_store import lineage_root_for_agent
+        context_ceilings.forget_refusals(lineage_root_for_agent(agent))
+
+
 def _rebind_caller_session_context(agent) -> None:
     """Propagate a rotated session id to the CALLER's thread/ContextVar (idempotent otherwise).
     The worker thread rotated hermes_logging's thread-local id; post-compression tools must resolve
@@ -358,6 +370,7 @@ class CompressionFacadeMixin:
                 # History rewritten: the request a fallback lane rejected this turn is no longer
                 # the request size (context_ceilings.request_tokens, t_5188f4ed).
                 self._context_rejected_tokens = 0
+                _forget_refusal_if_shrunk(self, messages, result[0])
             return result
         finally:
             # Remove only THIS attempt's registration. Completion order is not registration

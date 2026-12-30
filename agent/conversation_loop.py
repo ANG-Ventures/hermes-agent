@@ -2682,8 +2682,7 @@ def run_conversation(
     reset_intervention(agent)
     turn_tool_tally.reset(agent)
     agent._voice_review_reasoning = None
-    # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
-    # it does not embed the same pixels a second time into the same request (#76411).
+    # Images attached to this user turn stay visible to vision_analyze, so it does not embed them twice (#76411).
     try:   # t_b83a6cf7: the export is the anchor's last reader; the anchor never outlives the turn, raised or not
         with native_turn_images(user_message), observe_turn_completion(agent) as observation, turn_token_scope(), turn_row_scope(agent):
             try:
@@ -2711,8 +2710,7 @@ def run_conversation(
                 _close_steer = getattr(agent, "_close_steer", None)
                 if callable(_close_steer):
                     _close_steer()
-                # t_634b4ddf: a fallback line held for same-cause collapse posts by
-                # turn end at the latest (chain exhausted, terminal error, interrupt).
+                # t_634b4ddf: a fallback line held for same-cause collapse posts by turn end at the latest.
                 from agent.fallback_cause import flush_banner
                 flush_banner(agent)
                 from agent.turn_usage import flush_pending_moa_usage
@@ -2726,6 +2724,8 @@ def run_conversation(
         # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
         from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth
         lead_failed_turn_with_primary_auth(agent, result)
+        from agent.fallback_notice import name_context_refusal
+        name_context_refusal(agent, result)
         settle_held_final(agent, result)
         result = export_current_turn_boundary(agent, result, user_message)
     finally:

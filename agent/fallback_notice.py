@@ -142,3 +142,24 @@ def announce_fallback_switch(agent, notice: str) -> None:
 
 
 FALLBACK_STATUS_KIND = "fallback"
+
+
+# Replies another program or model reads: a line added to them could break their format.
+_MACHINE_READ_PLATFORMS = frozenset({"subagent", "cron", "api_server"})
+
+
+def name_context_refusal(agent, result) -> None:
+    """End the reply of a turn that left a route refusing it as too large (``turn_overflow``) with one
+    line naming both routes. Delivery text only: the stored transcript keeps the model's own words. A
+    reply meant to stay silent is left alone, or the marker would no longer silence it."""
+    if result.get("completed") is not True:  # also every exit before the per-turn reset
+        return
+    refused = agent._context_refusal_route
+    if refused is None or agent.platform in _MACHINE_READ_PLATFORMS:
+        return
+    from gateway.response_filters import is_autonomous_silence_response
+    text = result.get("final_response")
+    if result.get("failed") or not isinstance(text, str) or not text.strip() or is_autonomous_silence_response(text):
+        return
+    result["final_response"] = (f"{text}\n\n{refused[0]}/{refused[1]} refused this conversation as too large; "
+                                f"{agent.provider}/{agent.model} answered.")

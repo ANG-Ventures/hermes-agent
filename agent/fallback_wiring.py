@@ -315,6 +315,48 @@ def _eligibility_fn(agent: Any):
     return _cached
 
 
+def context_rejection_fallback_enabled() -> bool:
+    """``fallback.context_rejection_fallback`` (default true): leave a route that refuses a request
+    as too large far below its window once one compression did not help (t_8a1c8709)."""
+    from hermes_cli.config import load_config
+    from hermes_cli.config_schema import FallbackSection
+
+    try:
+        return FallbackSection.from_config(load_config()).context_rejection_fallback
+    except Exception:  # noqa: BLE001 — an unreadable config keeps the default
+        logger.debug("context_rejection_fallback read failed", exc_info=True)
+        return True
+
+
+def primary_refused_context(agent: Any) -> bool:
+    """This conversation's pinned route already refused it as too large and compression did not help."""
+    from agent import context_ceilings as cc
+
+    return (cc.any_refusals() and cc.refused(fss.lineage_root_for_agent(agent), *primary_route(agent))
+            and context_rejection_fallback_enabled())
+
+
+def leave_refused_primary(agent: Any) -> bool:
+    """Start the turn on the fallback when the pinned route is remembered as refusing this conversation:
+    a rebuilt agent begins on the pinned route (a cached one is held off it by the restore gate). Silent,
+    like a sticky resume: the switch was announced when it happened."""
+    if not primary_refused_context(agent):
+        return False
+    if getattr(agent, "_fallback_activated", False) is True:
+        # Held off the pinned route with no expiry: a chain an earlier turn walked to its end is open again.
+        if agent._fallback_index >= len(agent._fallback_chain):
+            agent._fallback_index = 0
+        return False
+    agent._sticky_resume_in_progress = True
+    try:
+        moved = bool(agent._try_activate_fallback())
+    finally:
+        agent._sticky_resume_in_progress = False
+    if not moved:  # nothing else can serve: the pinned route gets the turn, with its chain intact
+        agent._fallback_index = 0
+    return moved
+
+
 def _primary_capacity_hold(agent: Any) -> Optional[str]:
     """The refusal reason when the primary's relay states it has no capacity for the
     primary model (every Fable seat's allowance used up, or no seat eligible), else None.
@@ -322,6 +364,8 @@ def _primary_capacity_hold(agent: Any) -> Optional[str]:
     2026-11-13: a session fell back off claude-dtlr/claude-fable-5-2 after 600 s of
     silence and the next turn "recovered" straight back to it while 23 of 25 seats had
     no Fable allowance left, so every turn looped dtlr -> btpr -> alr -> dtlr."""
+    if primary_refused_context(agent):
+        return "context: the pinned route refused this conversation as too large"
     provider, model = primary_route(agent)
     rt = getattr(agent, "_primary_runtime", None) or {}
     base_url = str(rt.get("base_url") or "") if isinstance(rt, dict) else ""
@@ -714,6 +758,9 @@ def close_episodes_for_user_route(lineage_root: str,
     Returns the number closed. Best-effort, never raises."""
     if not lineage_root:
         return 0
+    from agent.context_ceilings import forget_refusals
+
+    forget_refusals(lineage_root)
     closed = 0
     try:
         now = time.time() if now is None else now
@@ -747,6 +794,8 @@ def decide_rebuild_for_agent(agent: Any, *, user_route: bool = False) -> str:
     ``user_route`` (the user just ran ``/model``): close every active episode on
     the lineage and start on the requested primary, never resume."""
     try:
+        if not user_route and leave_refused_primary(agent):
+            return "resume"
         if not sticky_policy_enabled():
             return "primary"
         now = time.time()

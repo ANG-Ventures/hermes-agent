@@ -468,10 +468,10 @@ _ONE_OFF_COPY: dict[str, str] = {
     # Transient: stamped ``server_error`` (agent/turn_overflow.py), so the gateway keeps the user's
     # message in the transcript and does not auto-reset the session.
     "provider_context_rejection": (
-        "The provider rejected this request as too large, but it is only about {tokens:,} tokens ({basis}), "
-        "far below the {window:,}-token window Hermes knows for {model}, and automatic "
-        "compression did not get it through. Your conversation is kept. Send /retry, or run "
-        "/compress to shrink it further and then /retry."
+        "The provider rejected this request as too large at about {tokens:,} tokens ({basis}). Its real "
+        "limit is lower than the {window:,}-token window advertised for {model}, and automatic "
+        "compression did not get the request through. Your conversation is kept. Switch to another "
+        "model with /model, or run /compress with a focus (/compress <what to keep>) to shrink it."
     ),
     "server_context_rejection": (
         "The model server rejected this request as too large, but this conversation is only "
