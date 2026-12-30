@@ -73,6 +73,7 @@ from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
 from gateway import wake_digest
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
+from hermes_cli.kanban_pr_status_kinds import is_review_run
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -487,6 +488,7 @@ def pr_is_red_or_dirty(health: Optional[dict], labels: Optional[dict] = None) ->
     elif failing:
         parts.append("red: " + ", ".join(failing[:6]))
     parts.extend(prism)
+    parts.extend(health.get("review") or [])
     if str(health.get("mergeable_state") or "").lower() == "dirty":
         parts.append("dirty (merge conflict)")
     return "; ".join(parts) or None
@@ -734,6 +736,11 @@ def query_pr_health(repo: str, number: int) -> Optional[dict]:
             return None  # unknown: retried, never read as green (Prism P1)
         wf, superseded = _workflow_runs(repo, sha) if _needs_workflow_map(runs) else ({}, frozenset())
         red = red_check_runs(runs, wf, superseded)
+        # An open Prism finding is a review, never red CI (t_ba39110a). Its spent round cap is still said: the operator acts on it.
+        review = [r for r in red if is_review_run(r)]
+        red = [r for r in red if not is_review_run(r)]
+        out["review"] = [f"{_prism_text(title)} <{r.get('html_url') or ''}>" for r in review
+                         for title in [(r.get("output") or {}).get("title")] if _PRISM_CAP_RE.search(str(title or ""))]
         out["failing"] = [str(r.get("name") or "?") for r in red]
         # the run each verdict came from, so the wake is verifiable in one click (t_121bd42e)
         out["failing_urls"] = [str(r.get("html_url") or "") for r in red]

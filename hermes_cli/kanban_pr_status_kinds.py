@@ -51,8 +51,8 @@ def ci_state(current) -> str:
 
 
 def _set_by_review_app(repo: str, head: str, kind: str, timeout: float) -> Optional[bool]:
-    """Who made the head's current ``prism`` row of `kind` (StatusContext or CheckRun), read from the list that says so:
-    True, the review App. None: unknown."""
+    """Who made the head's ``prism`` row of `kind` (StatusContext or CheckRun) that is not green, read from the list that
+    says so: True, the review App. None: unknown."""
     path = ("check-runs?check_name=" + REVIEW_CONTEXT + "&per_page=100") if kind == "CheckRun" else "statuses?per_page=100"
     try:
         proc = subprocess.run(
@@ -65,9 +65,10 @@ def _set_by_review_app(repo: str, head: str, kind: str, timeout: float) -> Optio
     if kind != "CheckRun":
         return newest_is_review(rows)
     runs = rows.get("check_runs") if isinstance(rows, dict) else None
-    if not runs or not isinstance(runs, list):
+    if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
         return None
-    return all(isinstance(r, dict) and is_review_run(r) for r in runs)  # another App's run of that name: CI
+    runs = [r for r in runs if _state(r) not in _GREEN]  # another App's passed run says nothing about this one
+    return all(map(is_review_run, runs)) if runs else None  # another App's run of that name: CI
 
 
 def _state(row: dict) -> str:
@@ -83,8 +84,9 @@ def without_review(payload: dict, repo: str, timeout: float) -> tuple:
         return state, rollup
     drop, unknown = [], False
     for kind, field in (("StatusContext", "context"), ("CheckRun", "name")):
-        mine = [r for r in rollup if isinstance(r, dict) and r.get("__typename") == kind and r.get(field) == REVIEW_CONTEXT]
-        if all(_state(r) in _GREEN for r in mine):
+        mine = [r for r in rollup if isinstance(r, dict) and r.get("__typename") == kind
+                and r.get(field) == REVIEW_CONTEXT and _state(r) not in _GREEN]
+        if not mine:
             continue
         key = (repo, head, kind, mine[0].get("startedAt"))
         if key not in _SEEN:

@@ -154,16 +154,44 @@ OK_RUN = {"name": "ci", "status": "completed", "conclusion": "success", "app": {
     ([dict(REVIEW_RUN, conclusion="failure"), OK_RUN], ""),
     ([dict(REVIEW_RUN, app={"id": 15368}, conclusion="failure"), OK_RUN], "red: prism"),  # the name alone is CI
     ([OK_RUN] * 100 + [dict(OK_RUN, name="e2e", conclusion="failure")], "red: e2e"),  # past the first page
+    ([OK_RUN] * 100 * fr.CHECK_PAGES, ""),  # exactly full is the whole list
     ([OK_RUN] * 100 * fr.CHECK_PAGES + [dict(OK_RUN, conclusion="failure")], "check-runs unreadable")])
 def test_ci_report_counts_the_real_check_runs_only(runs, want):
     def gh(path, *flags):
         if "/check-runs" not in path:
             return {"state": "pending", "total_count": 0, "statuses": []}
         page = int(path.partition("&page=")[2] or 1)
-        return {"check_runs": runs[(page - 1) * 100:page * 100]}
+        return {"total_count": len(runs), "check_runs": runs[(page - 1) * 100:page * 100]}
 
     assert fr._ci_report(gh, "o/r", HEAD) == want
     assert fr._post_ready_ci(fr._check_runs(gh, "o/r", HEAD) or [], None) is (OK_RUN in runs and "unreadable" not in want)
+
+
+@pytest.mark.parametrize(("context", "creator", "state", "want"), [
+    ("ci/x", OTHER, "success", ""), ("ci/x", OTHER, "failure", "commit status failure"),
+    ("prism", APP, "failure", "no CI result: every check run was skipped"),
+    ("prism", APP, "success", "no CI result: every check run was skipped"),
+    ("prism", OTHER, "failure", "commit status failure")])
+def test_ci_that_is_a_commit_status_counts_beside_skipped_jobs(context, creator, state, want):
+    def gh(path, *flags):
+        row = {"context": context, "state": state}
+        if "/statuses?" in path:
+            return {"statuses": [dict(row, creator={"id": creator})]}
+        return {"state": state, "total_count": 1, "statuses": [row]}
+
+    assert fr._ci_report(gh, "o/r", HEAD, [dict(OK_RUN, conclusion="skipped")]) == want
+
+
+@pytest.mark.parametrize(("other", "want"), [("success", None), ("failure", "CI red")])
+def test_another_apps_prism_run_does_not_make_the_review_red(gh, monkeypatch, other, want):
+    rows = [("failure", kinds.REVIEW_APP), (other, 15368)]
+    gh.merge, gh.state = "BLOCKED", "SUCCESS"
+    gh.rows = [GREEN, *(dict(GREEN, name="prism", conclusion=c.upper()) for c, _ in rows)]
+    statuses = kb.subprocess.run
+    monkeypatch.setattr(kb.subprocess, "run", lambda cmd, *a, **k: statuses(cmd, *a, **k) if "/check-runs?" not in cmd[2]
+                        else types.SimpleNamespace(returncode=0, stdout=json.dumps({"check_runs": [
+                            {"name": "prism", "conclusion": c, "app": {"id": i}} for c, i in rows]})))
+    assert needs() == want
 
 
 def test_a_page_without_the_row_is_unknown_and_is_asked_again(monkeypatch):

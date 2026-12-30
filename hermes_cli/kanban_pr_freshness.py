@@ -181,7 +181,7 @@ def _check_runs(gh: GhFn, repo: str, sha: str):
         if not isinstance(got, list) or not all(isinstance(r, dict) for r in got):
             return None
         items += got
-        if len(got) < 100:
+        if len(got) < 100 or len(items) == runs.get("total_count"):
             return [r for r in items if not is_review_run(r)]
     return None
 
@@ -198,10 +198,6 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         items = _check_runs(gh, repo, sha)
     if not isinstance(items, list):
         return "check-runs unreadable"
-    if not items:
-        return "no check runs"
-    if all(isinstance(r, dict) and r.get("conclusion") == "skipped" for r in items):
-        return "no CI result: every check run was skipped"
     red, pending = [], []
     for run in items:
         if not isinstance(run, dict):
@@ -222,6 +218,9 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status.
         rows = (gh(f"repos/{repo}/commits/{sha}/statuses?per_page=100", "--jq", "{statuses: .}") or {}).get("statuses")
         state = ci_state(current) if newest_is_review(rows) else state
+        current = [s for s in current if s.get("context") != REVIEW_CONTEXT] if newest_is_review(rows) else current
+    if not current and all(r.get("conclusion") == "skipped" for r in items):
+        return "no CI result: every check run was skipped" if items else "no check runs"
     # "pending" with zero statuses is GitHub's shape for "no legacy statuses".
     if state in ("failure", "error") or (state == "pending" and (status or {}).get("total_count")):
         parts.append(f"commit status {state}")

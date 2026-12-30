@@ -75,8 +75,10 @@ def test_an_open_review_finding_does_not_close_the_bot_pr():
     count = re.search(r"gh pr checks .*?--jq '([^']+)'", run, re.S).group(1)
 
     def red(*rows):
-        checks = json.dumps([{"name": name, "bucket": bucket} for name, bucket in rows])
+        checks = json.dumps([{"name": r[0], "bucket": r[1], "workflow": (*r, "")[2]} for r in rows])
         return int(subprocess.run(["jq", count], input=checks, capture_output=True, text=True, check=True).stdout)
 
     assert red(("prism", "fail"), ("fail-fast tests", "pass"), ("e2e", "pending")) == 0
     assert red(("prism", "fail"), ("lint", "fail")) == 1
+    assert red(("prism", "fail", "CI")) == 1  # a workflow job of that name is CI
+    assert "--json name,bucket,workflow" in run
