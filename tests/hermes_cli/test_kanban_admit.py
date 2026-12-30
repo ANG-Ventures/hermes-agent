@@ -794,6 +794,8 @@ NOT_A_CARD_REFUSAL = {
     "continue: record_only is not None": "the tail behind an EARLIER row's wall; admit routes one row",
     "break: spawn_budget is not None and spawned >= spawn_budget": "budget spent by EARLIER ready rows; admit routes one row",
     "continue: route_first": "budget spent by EARLIER ready rows; admit routes one row",
+    "continue: _start_held and force_host is None and (route == 'portable') and _klh.overdue(conn, row['id'])":
+        "the tick's own wait of an overdue card no pool host took (force_host is None); admit always names a host",
     "rows: sorted": "orders the rows; admit has one",
     "rows: bool": "the placement-record gate snapshot",
     "rows: ReadyTurns": "a tick's turns without the lock; admit holds it throughout, so its one row settles unasked",
