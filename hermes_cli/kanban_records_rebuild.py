@@ -127,12 +127,13 @@ def _review(c, tid, status, assignee, created):
             c.execute('UPDATE review_cycles SET outcome=?,close_event=?,'
                       'closed_at=coalesce((SELECT created_at FROM task_events WHERE id=?),opened_at) WHERE id=?',
                       (reviews.WITHDRAWN, event or 0, event, row[0]))
+            if kb._cycle_resume(c, tid) != 'review':   # the status move that took it out of review is gone
+                c.execute('DELETE FROM review_cycles WHERE id=?', (row[0],))
+                return 'lost'
     if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND cycle_id='
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, tid)).fetchone():
         given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
         reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
-    if parked and kb._cycle_resume(c, tid) != 'review':
-        return 'lost'
     return None if kb._last_cycle(c, tid)['implementer'] else 'unnamed'
 
 

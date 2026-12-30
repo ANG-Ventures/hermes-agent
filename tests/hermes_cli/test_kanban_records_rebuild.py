@@ -338,7 +338,7 @@ def test_reviews_the_records_cannot_place_are_listed(board, capsys):
         assert rebuild('--open-cards', '--apply') == 0
         out = capsys.readouterr().out
         assert f'unblock them first: 1 {lost}\n' in out and f'"<reason>"): 1 {unnamed}\n' in out
-    assert not c.execute('SELECT 1 FROM review_cycles WHERE task_id=?', (plain,)).fetchone()
+        assert [r[0] for r in c.execute('SELECT task_id FROM review_cycles')] == [unnamed]
 
 
 def test_unproven_dashboard(board):
