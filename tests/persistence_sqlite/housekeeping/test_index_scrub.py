@@ -1,5 +1,7 @@
 """The words of a deleted chat leave the full-text indexes of ``state.db``: FTS5 keeps a deleted row's words, their
 positions and its own delete marker in the segments of the index until those are merged."""
+import json
+import math
 import random
 import shutil
 import sqlite3
@@ -12,12 +14,14 @@ from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite import _side_checkpoint
+from persistence.sqlite.admin import _maintenance as admin_maintenance
 from persistence.sqlite.conversation._store import retirement
 from persistence.sqlite.housekeeping import _index_scrub, maintenance
 from persistence_assembly import open_persistence, profile_scope
+import session_retention
 from session_retention import after_sessions_removed, finish_deletes
 from sqlite_support import is_sqlite_wal_reset_vulnerable
-from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_holder import optimize_fts, raw_holder
 
 INDEXES = ("messages_fts", "messages_fts_trigram")
 
@@ -157,6 +161,97 @@ def test_a_chat_deleted_during_a_pass_gets_the_next_one(store, tmp_path, monkeyp
     for index in INDEXES:
         assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept")
     assert _held(tmp_path, "heron") == [] and _held(tmp_path, "plover") == []
+
+
+def _marked_rows(store, home):
+    """A second delete whose words an ordinary merge has left in both indexes, in one segment. The levels of the first
+    pass are still there, empty. One message longer than all the others brings every segment down to the first level, so
+    the merge writes to the second one, not to the last, and keeps the delete markers."""
+    _delete(store, home, "gone")
+    assert finish_deletes(store)
+    store.sessions.create(NewSession(session_id="second", source="cli"))
+    store.messages.append("second", NewMessage(role="user", content=" ".join(f"plover{n}" for n in range(3000))))
+    rows = _rows_of(store, "second")
+    _delete(store, home, "second")
+    for index in INDEXES:
+        raw_holder(store)._execute_write(
+            lambda conn, index=index: conn.execute(f"INSERT INTO {index}({index}, rank) VALUES('merge', -1000)"))
+        assert rows <= _rows_in_index(home, index)
+    return rows
+
+
+@pytest.mark.parametrize("words", [1, 60], ids=["one-page segments", "longer segments"])
+def test_every_later_delete_in_a_store_leaves_no_row_or_marker(tmp_path, words):
+    """Each pass leaves the index on other levels than it found it, and FTS5's own merges move it again."""
+    sizes = random.Random(7)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        _chat(store, "kept", "bittern", messages=20)
+        for n in range(12):
+            _chat(store, f"gone {n}", " ".join(f"heron{n}x{k}" for k in range(words)), messages=sizes.choice([1, 5, 30, 50]))
+            _delete(store, tmp_path, f"gone {n}")
+            while not store.maintenance.scrub_index(budget_s=0):
+                pass
+            for index in INDEXES:
+                assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept"), (n, index)
+        assert len(store.search.search_messages("bittern", limit=50)) == 20
+
+
+def test_a_pass_clears_markers_an_earlier_merge_kept(store, tmp_path):
+    rows = _marked_rows(store, tmp_path)
+    assert _index_due(store) and finish_deletes(store)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+
+
+def test_sessions_optimize_clears_markers_an_earlier_merge_kept(store, tmp_path):
+    """A store that an earlier release left like this has no delete due, so no pass comes: the command is the way out."""
+    rows = _marked_rows(store, tmp_path)
+    assert optimize_fts(store) == len(INDEXES)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+        with raw_holder(store)._read_ctx() as conn:
+            assert not conn.execute(f"SELECT 1 FROM {index} WHERE {index} MATCH 'xxx'").fetchall()
+
+
+def test_a_pass_an_earlier_release_left_open_starts_again_on_both_indexes(store, tmp_path):
+    """It began its merges without ``spread_segments``, and those it had finished may have kept the markers."""
+    rows = _marked_rows(store, tmp_path)
+    holder = raw_holder(store)
+    mark = holder.get_meta_committed("fts.scrub.due.v1")
+    holder.set_meta(_index_scrub.PASS_KEY, json.dumps({"mark": mark, "left": [INDEXES[1]], "begun": True}))
+    assert not store.maintenance.scrub_index(budget_s=0) and holder.get_meta_committed("fts.scrub.due.v1") == mark
+    assert finish_deletes(store)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+
+
+def _index_file(store, index):
+    with raw_holder(store)._read_ctx() as conn:
+        return [tuple(row) for row in conn.execute(f"SELECT id, block FROM {index}_data ORDER BY id")]
+
+
+def test_a_second_optimize_leaves_an_unchanged_index_alone(store, tmp_path):
+    """A rewrite holds the write lock for as long as the index is large, and every automatic VACUUM asks for one."""
+    assert optimize_fts(store) == len(INDEXES)
+    before = {index: _index_file(store, index) for index in INDEXES}
+    assert optimize_fts(store) == len(INDEXES)
+    assert {index: _index_file(store, index) for index in INDEXES} == before
+    rows = _rows_of(store, "gone")
+    _delete(store, tmp_path, "gone")
+    assert optimize_fts(store) == len(INDEXES)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+
+
+def test_an_interrupted_optimize_gives_the_write_lock_back(store, tmp_path, monkeypatch):
+    def interrupted(conn, table):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(admin_maintenance, "optimize_index", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        optimize_fts(store)
+    assert not raw_holder(store)._conn.in_transaction
+    with closing(sqlite3.connect(tmp_path / "state.db", timeout=0)) as other:
+        other.execute("BEGIN IMMEDIATE")
 
 
 def test_a_busy_store_leaves_the_pass_to_the_next_tick(store, tmp_path, monkeypatch):
@@ -354,3 +449,52 @@ def test_a_disk_that_fills_during_a_pass_takes_messages_again_after_it(store, tm
             break
         housekeeping_settled_results()
     assert not _index_due(store) and _held(tmp_path, "heron") == []
+
+
+@needs_wal
+def test_a_pass_that_gets_nowhere_says_so_once(store, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(_index_scrub, "WAL_BYTES_MAX", 0)
+    _delete(store, tmp_path, "gone")
+
+    def lines():
+        return [record.getMessage() for record in caplog.records if "got nowhere" in record.getMessage()]
+    for _again in range(2):
+        caplog.clear()
+        with closing(sqlite3.connect(tmp_path / "state.db", isolation_level=None)) as reader:
+            store.messages.append("kept", NewMessage(role="user", content="a later line"))
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+            store.messages.append("kept", NewMessage(role="user", content="a later line"))
+            for _tick in range(4):
+                housekeeping_settled_results()
+            assert lines() == []
+            for _tick in range(8):
+                housekeeping_settled_results()
+        line, = lines()
+        assert "5 tries" in line and "heron" not in line
+        store.maintenance.scrub_index(budget_s=0)  # a step: the next stall is a new one
+        assert _index_due(store)
+
+
+def test_the_disk_and_the_log_are_looked_at_every_few_steps(store, tmp_path, monkeypatch):
+    """20 steps wrote up to 168 MB to the log of a large store, and the room asked for is 256 MB."""
+    monkeypatch.setattr(_index_scrub, "STEP_PAGES", 1)
+    _fill(store, messages=4)
+    _delete(store, tmp_path, "gone")
+    ran, look, step = [], maintenance.room_for_steps, maintenance.scrub_index_step
+    monkeypatch.setattr(maintenance, "room_for_steps", lambda holder: ran.append(0) or look(holder))
+
+    def counted(conn):
+        ran[-1] += 1
+        return step(conn)
+    monkeypatch.setattr(maintenance, "scrub_index_step", counted)
+    assert store.maintenance.scrub_index(budget_s=math.inf)
+    assert len(ran) > 3 and max(ran) <= 30
+
+
+def test_an_unfinished_pass_does_not_settle_what_the_answer_stores_still_owe(store, tmp_path, monkeypatch):
+    _delete(store, tmp_path, "gone")
+    raw_holder(store)._execute_write(retirement.mark_wal_scrub_due)
+    monkeypatch.setattr(session_retention, "_forget_in_api_stores", lambda _home: False)
+    assert not finish_deletes(store, index_budget_s=0)
+    assert _index_due(store) and store.maintenance.scrub_due()

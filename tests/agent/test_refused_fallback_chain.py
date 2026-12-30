@@ -37,14 +37,15 @@ class _Cut(httpx.SyncByteStream):
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
-    """``run(chain, elr=..., elr_replies=[...])`` plays one turn (``elr_replies``: DEAD_2's statuses or "cut", then it refuses); returns (result, relay waits, ports asked, other waits)."""
-    def _run(chain, *, elr=DEAD_2, elr_replies=(), listening=()):
+    """``run(chain, elr=..., elr_replies=[...])`` plays one turn (``elr_replies``: DEAD_2's statuses, "cut" or "timeout", then it refuses); returns (result, relay waits, ports asked, other waits)."""
+    def _run(chain, *, elr=DEAD_2, elr_replies=(), listening=(), elr_wire="chat_completions"):
         home = tmp_path / "home"
         home.mkdir()
         lanes = {"relay": DEAD, "claude-alr": DEAD, "claude-elr": elr}
         (home / "config.yaml").write_text(yaml.safe_dump({
             "model": {"provider": "relay", "default": "m"}, "fallback_providers": chain,
-            "providers": {name: {"base_url": url, "api_key": "test-key", "api_mode": "chat_completions",
+            "providers": {name: {"base_url": url, "api_key": "test-key",
+                                 "api_mode": elr_wire if name == "claude-elr" else "chat_completions",
                                  "models": {m: {"context_length": 200000} for m in ("m", "opus")}}
                           for name, url in lanes.items()}}))
         monkeypatch.setenv("HERMES_HOME", str(home))
@@ -52,12 +53,15 @@ def run(tmp_path, monkeypatch):
         relay_waits, ports, ladder, replies = [], [], [], list(elr_replies)
 
         def send(self, request, **kwargs):
-            if not request.url.path.endswith("/chat/completions"):
+            if not request.url.path.endswith(("/chat/completions", "/responses")):
                 raise httpx.ConnectError("refused", request=request) from ConnectionRefusedError(111, "refused")
             ports.append(request.url.port)
             if request.url.port == 13:
                 return _healthy(request)
             if request.url.port == 11 and replies:
+                if replies[0] == "timeout":
+                    replies.clear()
+                    raise httpx.ConnectTimeout("timed out", request=request)
                 if replies[0] == "cut":
                     replies.clear()
                     return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, stream=_Cut())
@@ -113,6 +117,24 @@ def test_a_last_rung_that_fails_another_way_keeps_the_recovery_ladder(run, reply
 
     assert "ladder" in ladder
     assert "No model provider accepted" not in result["final_response"]
+
+
+@pytest.mark.parametrize("reply", ["cut", "timeout"])
+def test_a_failure_the_responses_stream_retried_keeps_the_recovery_ladder(run, reply):
+    """The Responses runtime retries inside one API call: once for a cut stream, once for a failed connect."""
+    result, _waits, ports, ladder = run(OPUS, elr_replies=[reply], elr_wire="codex_responses")
+
+    assert 11 in ports
+    assert "ladder" in ladder
+    assert "No model provider accepted" not in result["final_response"]
+
+
+def test_a_responses_rung_that_only_refuses_still_ends_the_turn(run):
+    result, _waits, ports, ladder = run(OPUS, elr_wire="codex_responses")
+
+    assert 11 in ports
+    assert "claude-elr (localhost:11)" in result["final_response"]
+    assert ladder == []
 
 
 def test_a_refused_address_that_listens_again_is_tried(run):

@@ -20,6 +20,7 @@ from agent.interrupt_control import interrupt_result_fields
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
 from agent.redact_phone_policy import redact_assistant_reply
+from agent.refused_routes import note_other_failure
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
@@ -167,14 +168,15 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     from agent.dispatch_route import recorded_provider
     from agent.prompt_cache_lifecycle import session_totals_lock
     from agent.turn_usage import (
-        add_session_usage, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
+        add_session_usage, billing_name_column, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
     )
 
     usage = getattr(turn, "token_usage_last", None)
     compressor = getattr(agent, "context_compressor", None)
 
     def billing(**extra):
-        return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1, **extra)
+        return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1,
+                    **billing_name_column(recorded_provider(agent), agent.provider), **extra)
     if not isinstance(usage, dict) or not usage:
         with session_totals_lock(agent):
             agent.session_api_calls += 1
@@ -1684,11 +1686,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     if attempt >= max_stream_retries:
                         _log_failure(exc)
                         raise
+                    note_other_failure(agent, exc)  # the retry's error replaces this one for the caller
                     logger.debug(
                         "Codex Responses stream connect failed (attempt %s/%s); retrying. %s error=%s" if event_stream is None
                         else "Codex Responses stream transport failed mid-iteration (attempt %s/%s); retrying. %s error=%s",
-                        attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
-                    )
+                        attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc)
                     if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
                         api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
                     continue
@@ -1704,10 +1706,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     # token is claimed the inference may already be billed, so mid-stream failures still raise.
                     if (attempt < max_stream_retries and writer_token["value"] is None
                             and isinstance(exc.__cause__, _httpx.TransportError)):
+                        note_other_failure(agent, exc)
                         logger.debug(
                             "Codex Responses pre-stream connect failed (attempt %s/%s); retrying. %s error=%s",
-                            attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
-                        )
+                            attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc)
                         continue
                     _log_failure(exc)
                     raise

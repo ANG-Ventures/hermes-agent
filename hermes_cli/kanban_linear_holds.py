@@ -4,12 +4,13 @@ The refusals live under the store verbs themselves (``kanban_db.delete_task`` / 
 ``remove_board``), so the CLI, the dashboard and any later route get the same answer without asking for it.
 
 :func:`holds` is what ``show`` and ``list`` print. It reads the board file only: no request to Linear, no write, and no
-judgement of a text of its own (it repeats what the last sync recorded). It never carries any part of a refused text.
+judgement of a text of its own but for a comment's length (it repeats what the last sync recorded). It never carries any
+part of a refused text.
 """
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -17,6 +18,7 @@ from hermes_cli import kanban_db as kb
 
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
+OVER_CAP = "linear_comment_over_cap"
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,26 @@ def refuse_board_removal(slug: str, db_path: Path) -> None:
                          f"with no board; run `hermes kanban --board {slug} linear-unenrol` first")
 
 
+# --- what does not hold a claim -------------------------------------------------------------------------------------
+
+def over_cap(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+    """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_transport as lt
+    body = km.outgoing(conn, "comment", key, "comment", (cap._state(conn, "comment", key) or {}).get("body"))
+    return isinstance(body, str) and lt.over_cap("comment", body, real_text)
+
+
+def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+    """The send filter withholds comment ``key`` as it stands: it is over the size cap, or its exact text or author
+    label is a recorded secret refusal the operator has not released."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
+    state = cap._state(conn, "comment", key) or {}
+    return over_cap(conn, key, real_text) or any(
+        text and not sr.released(conn, "comment", key, field, text) and (
+            sr.known(conn, lo.text_hash(text)) or sr.remembered_secret(conn, "comment", key, field, lo.text_hash(text)))
+        for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
+
+
 # --- holds ----------------------------------------------------------------------------------------------------------
 
 _RELEASE = "the operator chooses which side stands with linear-release"
@@ -90,7 +112,7 @@ def holds(conn: sqlite3.Connection, tasks: Iterable[Any]) -> dict[str, Hold]:
         if found is None:
             return {}
         if not (why := person.refusal(conn, found[1])):
-            reader = _Reader(conn)
+            reader = _Reader(conn, bool(found[1].get("real_text")))
             return {t.id: held for t in tasks if (held := reader.hold(t.id, t.status))}
         whole = Hold(person.CLAIM_UNPROVEN, "It is not proven that this board never had masked texts in Linear, so no card "
                                             "on it can be claimed; linear-sync proves it or says why not.")
@@ -114,9 +136,9 @@ def field(held: Optional[Hold]) -> dict[str, Any]:
 class _Reader:
     """One listing's reads: the conflicts and the unsent cards of the board once, the rest per card."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, real_text: bool) -> None:
         from hermes_cli import kanban_db_capture as cap
-        self.conn = conn
+        self.conn, self.real_text = conn, real_text
         self.conflicts = dict(conn.execute("SELECT key, reason FROM kanban_linear_out_conflict WHERE kind = 'card'")
                               .fetchall())
         self.dirty: set[str] = set()
@@ -133,6 +155,20 @@ class _Reader:
         return self._unsent[card]
 
     def hold(self, card: str, status: str) -> Optional[Hold]:
+        """The card's hold, with the comments kept on the board for their size; those alone hold no claim."""
+        from hermes_cli import kanban_linear_transport as lt
+        held = self._held(card, status)
+        kept = [key for kind, key, _ in self.unsent(card) if kind == "comment" and over_cap(self.conn, key, self.real_text)]
+        if not kept:
+            return held
+        what = (f"{'comments' if len(kept) > 1 else 'comment'} {', '.join(kept)} kept on this board only, over the limit of "
+                f"{lt.text_cap('comment', self.real_text):,} characters or {lt.MAX_COMMENT_BYTES:,} bytes")
+        if held is not None:
+            return replace(held, detail=f"{held.detail}; {what}" if held.detail else what)
+        return Hold(OVER_CAP, "A comment too long for Linear is not sent and stays whole here, and it does not stop a "
+                              "claim or the card's other changes.", what)
+
+    def _held(self, card: str, status: str) -> Optional[Hold]:
         from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
         if (reason := self.conflicts.get(card)) is not None:
             return Hold(lo.REFUSE_CONFLICT, _CONFLICT_TEXT.get(reason.split(" ")[0], _CONFLICT_OTHER), reason)
@@ -145,11 +181,13 @@ class _Reader:
         if status not in CLOSED and not lo.recoverable_task_id(card):
             return Hold(lo.CARD_ID, "Linear recovery cannot use this card's id, so the card is not sent and cannot be "
                                     "claimed.")
-        if unsent := self.unsent(card):
-            return self._withheld(card, unsent) or Hold(
-                lo.REFUSE_PENDING, "The newest change to this card is not confirmed in Linear yet, and the card cannot "
-                                   "be claimed before linear-sync or the claim itself confirms it.")
-        if late := [p for p in parents if self.unsent(p) and lo._holds_claim(self.conn, p)]:
+        unsent = self.unsent(card)
+        if unsent and (withheld := self._withheld(card, unsent)):
+            return withheld
+        if unsent and lo._holds_claim(self.conn, card, self.real_text):
+            return Hold(lo.REFUSE_PENDING, "The newest change to this card is not confirmed in Linear yet, and the card "
+                                           "cannot be claimed before linear-sync or the claim itself confirms it.")
+        if late := [p for p in parents if self.unsent(p) and lo._holds_claim(self.conn, p, self.real_text)]:
             return Hold(lo.REFUSE_PARENT_PENDING, "A parent card's newest change is not confirmed in Linear yet, so this "
                                                   "card cannot be claimed.", ", ".join(late))
         return self._last_claim(card) if status in CLAIMABLE else None

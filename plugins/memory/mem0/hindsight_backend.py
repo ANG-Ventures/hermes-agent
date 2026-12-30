@@ -141,7 +141,7 @@ class LookupFailed(RuntimeError):
 class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
-    not_applied = True   # for _write_failure_text
+    not_applied = True   # for save_text.write_failure_text
 
 
 class RecallBreaker:
@@ -547,6 +547,13 @@ class HindsightClient(_DirectRestMem0Client):
             return {"results": [{"id": doc, "event": "ADD"}]}
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
+
+    def _reads(self, path, body) -> bool:
+        return path == "/ext/fleet/memory-change" and (body or {}).get("action") == "history"
+
+    def history(self, memory_id) -> dict:
+        """Every edit, forget and delete by key of this memory and of what it was edited from and into, with their texts."""
+        return self._request("POST", "/ext/fleet/memory-change", body={"bank_id": self.bank, "id": str(memory_id), "action": "history"})
 
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""

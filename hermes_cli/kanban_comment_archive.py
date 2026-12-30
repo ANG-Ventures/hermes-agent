@@ -7,8 +7,12 @@ there. It calls this instead. A board that is not under the checkpoint is refuse
 Which cards (:func:`eligible`): closed before the cutoff, no open child, in ``kanban_linear_out_excluded`` and outside the
 live cohort, and no id in Linear for the card or any comment of it. Every other card keeps every comment.
 
-The move of a batch is ONE write transaction of the board. Inside it the cards are chosen, their rows are committed to the
-archive and read back equal, and only then deleted. A crash leaves a spare copy, never a loss. No trigger is bypassed: the
+A batch is first copied: its rows are committed to the archive and read back equal, while the board stays free. Then ONE
+write transaction of the board chooses the cards again, reads their rows and the archive's again, and deletes only what is
+there as it is on the board. A crash leaves a spare copy, never a loss. The archive is in rollback-journal mode and other
+jobs scan it for seconds at a time, and one reader is enough to stop a commit there. So no wait for it is made under the
+board's write lock: a busy file ends the attempt within ``TRY_S``, and the batch is tried again until ``GIVE_UP_S``
+(:func:`_patiently`, t_43dee910). No trigger is bypassed: the
 deletes run on a runtime connection, so the checkpoint's own triggers judge each of them. A ``checkpoint_as_of`` witness
 speaks only of cards in scope and stays clean; any other goes pending and the next ``linear-sync`` certifies the board
 again. Capture keeps a deleted comment in ``kanban_capture_retained`` and its queue entry for the sender. This card is
@@ -30,16 +34,21 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from hermes_cli.kanban_archive_read import ARCHIVE_NAME, MOVED_TABLE as TABLE, archived_comments, digest, exact_rows, known
 from hermes_cli.sqlite_safe_read import connect_tracked
+from hermes_cli.sqlite_util import is_busy_error
 
 _log = logging.getLogger(__name__)
 BOARD_NAME = "kanban.db"
 MIN_DAYS = 14
-BATCH = 100              # cards in one write transaction
-ARCHIVE_WAIT_S = 5       # the board's write lock is held meanwhile
+BATCH = 25               # cards in one write transaction
+ARCHIVE_WAIT_S = 5       # to read moved comments back; the board's write lock is held meanwhile
+TRY_S = 0.5              # one attempt of a move at the archive. While its commit waits, no new reader gets in
+PAUSE_S = 0.25           # with no lock held, after each batch and attempt: a waiting writer looks every 0.1 s
+GIVE_UP_S = 300          # for one batch
+BUSY = "comment_archive_busy"
 
 
 class CommentsNotMoved(ValueError):
@@ -60,7 +69,7 @@ def _archive(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]
     if not write and not path.is_file():
         raise CommentsNotMoved(f"{path} is missing")
     conn = connect_tracked(f"{path.resolve().as_uri()}?mode={'rwc' if write else 'ro'}", tracking_path=path.resolve(),
-                           uri=True, timeout=ARCHIVE_WAIT_S, isolation_level=None)
+                           uri=True, timeout=TRY_S if write else ARCHIVE_WAIT_S, isolation_level=None)
     try:
         if write:
             conn.execute("PRAGMA synchronous=EXTRA")   # on disk before the board lets go of its own, the journal's unlink too
@@ -295,11 +304,13 @@ def _checked(conn: sqlite3.Connection, before: int, now: int) -> None:
         raise CommentsNotMoved(str(exc)) from exc
 
 
-def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[str], before: int, now: int) -> dict:
-    """Inside the board's write transaction."""
+def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[str], before: int, now: int, *,
+                copy: bool) -> dict:
+    """``copy``: commit to the archive what it lacks of the batch; the board is only read, nothing on it is locked. Then
+    without it, inside the board's write transaction: delete what the archive has; nothing is written to the archive."""
     by_card: dict[str, list[dict]] = {}
     for row in exact_rows(conn, "SELECT * FROM task_comments WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY id",
-                     (json.dumps(eligible(conn, before, cards)),)):
+                          (json.dumps(eligible(conn, before, cards)),)):
         by_card.setdefault(str(row["task_id"]), []).append(row)
     marks = moved(conn, by_card)
     there = archived_comments(arch, [r["id"] for rows in by_card.values() for r in rows])
@@ -309,11 +320,18 @@ def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[
             skipped[card] = "a comment is not exact text"
         elif any(r["id"] in there and known(there[r["id"]]) != known(r) for r in rows):
             skipped[card] = "the archive has another text under one of its comment ids"   # maybe the only copy of that one
+    if copy:
+        rows = [r for card, mine in by_card.items() if card not in skipped for r in mine if r["id"] not in there]
+        if rows:
+            _store(arch, list(rows[0]), rows, now)
+            if {k: known(v) for k, v in archived_comments(arch, [r["id"] for r in rows]).items()} != {r["id"]: known(r) for r in rows}:
+                raise CommentsNotMoved("the archive did not read back what was written to it; nothing of this batch was moved")
+        return {}
+    for card, mine in by_card.items():
+        if any(r["id"] not in there for r in mine):
+            skipped.setdefault(card, "it got a comment during the move: run it again")
     rows = [r for card, mine in by_card.items() if card not in skipped for r in mine]
     if rows:
-        _store(arch, list(rows[0]), rows, now)
-        if {k: known(v) for k, v in archived_comments(arch, [r["id"] for r in rows]).items()} != {r["id"]: known(r) for r in rows}:
-            raise CommentsNotMoved("the archive did not read back what was written to it; nothing of this batch was moved")
         conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (task_id TEXT PRIMARY KEY, ids TEXT NOT NULL, "
                      "sha256 TEXT NOT NULL, moved_at INTEGER NOT NULL)")
         gone = json.dumps([r["id"] for r in rows])
@@ -329,6 +347,23 @@ def _move_batch(conn: sqlite3.Connection, arch: sqlite3.Connection, cards: list[
             "bytes": sum(len(str(r["body"]).encode()) for r in rows)}
 
 
+def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
+    """``attempt()``, again after a pause while a file is locked; refused by name after ``GIVE_UP_S``. A failed attempt
+    has rolled back, so no lock is held in the pause."""
+    until = time.monotonic() + GIVE_UP_S
+    while True:
+        try:
+            return attempt()
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            if time.monotonic() >= until:
+                raise CommentsNotMoved(f"{BUSY}: the board or {ARCHIVE_NAME} stayed locked by others for {GIVE_UP_S} s "
+                                       f"({exc}). {so_far['comments']} comment(s) of {so_far['cards']} card(s) were moved, "
+                                       "the others are still on the board: run it again") from exc
+        time.sleep(PAUSE_S)
+
+
 def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Optional[int] = None) -> dict[str, Any]:
     """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction."""
     from hermes_cli import kanban_db as kb
@@ -340,8 +375,14 @@ def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Opti
     if todo:
         with _archive(_path(conn).with_name(ARCHIVE_NAME), write=True) as arch:
             for i in range(0, len(todo), batch):
-                with kb.write_txn(conn):
-                    done = _move_batch(conn, arch, todo[i:i + batch], before, now)
+                def attempt(cards=todo[i:i + batch]) -> dict:
+                    _move_batch(conn, arch, cards, before, now, copy=True)
+                    with kb.write_txn(conn):
+                        return _move_batch(conn, arch, cards, before, now, copy=False)
+
+                if i:
+                    time.sleep(PAUSE_S)
+                done = _patiently(attempt, out)
                 out["skipped"].update(done.pop("skipped"))
                 for key, n in done.items():
                     out[key] += n

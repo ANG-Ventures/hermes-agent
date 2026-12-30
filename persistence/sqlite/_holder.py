@@ -444,6 +444,7 @@ class StoreHolder:
         self._wal_lock_guard: dict = {}  # lockguard.hold() record, see _open_writer
         self._db_corrupt, self._db_corrupt_reason = False, ""  # sticky quarantine (StateDbCorruptError)
         self._fts_usermerge_floor_applied = False  # one-shot usermerge-floor write guard
+        self._index_scrub_stalled = 0  # calls in a row in which ``scrub_index`` got no step done
         self._fts_enabled = self._fts_stale = self._trigram_available = False
         self._fts_unavailable_warned = False
         self._trigram_unavailable_warned = False
@@ -1376,9 +1377,9 @@ class StoreHolder:
                 self._db_file_application_id = int(pragma_row[0])
 
     def _db_file_was_replaced(self) -> bool:
-        """True when the path no longer names the file this instance opened."""
-        recorded = self._db_file_identity
-        if recorded is not None and _stat_db_file_identity(self.db_path) != recorded:
+        """True when the path no longer names the file this instance opened, or a unit's own store had gone before its identity was read."""
+        recorded, current = self._db_file_identity, _stat_db_file_identity(self.db_path)
+        if (recorded or self.moved_when_imported) and (current != recorded or not (current or self.db_path.exists())):
             return True
         recorded_app = int(self._db_file_application_id or 0)
         if not recorded_app:
@@ -1882,7 +1883,7 @@ class StoreHolder:
     # apply in order (the last write wins in the column) rather than merging.
     _TOKEN_DELTA_ROUTE_FIELDS = (
         "model", "cost_status", "cost_source", "pricing_version", "billing_provider", "billing_base_url",
-        "billing_mode", "source", "task", "prompt_cache_clock",
+        "billing_mode", "source", "task", "prompt_cache_clock", "billing_name",
     ) + _TOKEN_DELTA_FLAG_FIELDS
 
     # ── Meta key/value (scheduler bookkeeping) ──
