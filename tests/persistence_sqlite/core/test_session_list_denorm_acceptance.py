@@ -30,7 +30,8 @@ from persistence.sqlite.conversation._store.sessions import (
     set_session_archived,
     update_session_meta,
 )
-from persistence.sqlite.conversation._store.messages import append_message, clear_messages, replace_messages
+from persistence.sqlite.conversation._store.messages import append_message, replace_messages
+from persistence.sqlite.conversation._store.retirement import clear_messages
 from persistence.sqlite._last_active import (
     audit_effective_last_active,
     expected_effective_last_active,

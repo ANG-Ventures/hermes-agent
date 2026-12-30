@@ -5,6 +5,7 @@ A delete or prune verb returns the ids it removed; its caller runs ``after_sessi
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -24,15 +25,19 @@ logger = logging.getLogger("hermes_state")
 #: The automatic VACUUM runs only when more than this fraction of the store's pages is free.
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
 
+#: Seconds one gateway tick spends on the words deleted chats left in the search index; half of it is spent waiting.
+INDEX_SCRUB_BUDGET_S = 10.0
 
-def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None):
+
+def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None) -> bool:
     """Fire ``on_session_delete`` after a committed delete or deliberate archive.
 
-    Call right after the write commits (before follow-up cleanup that can raise), with the ids it removed or, for ``reason="archive"``, hid. *primary* is the session the caller asked for; without it the first id stands in (bulk sweeps). ``deleted_ids`` rides along when more than one row went. Dispatch runs under the store's own profile home *store_home*, so a process touching another profile's store reaches THAT profile's plugins. Late-bound and fail-open: never breaks the delete.
+    Call right after the write commits (before follow-up cleanup that can raise), with the ids it removed or, for ``reason="archive"``, hid. *primary* is the session the caller asked for; without it the first id stands in (bulk sweeps). ``deleted_ids`` rides along when more than one row went. Dispatch runs under the store's own profile home *store_home*, so a process touching another profile's store reaches THAT profile's plugins. Late-bound and fail-open: never breaks the delete. False when the API server's stores may still hold a deleted chat's text.
     """
     ids = sorted({sid for sid in (deleted_ids or ()) if isinstance(sid, str) and sid})
     if not ids:
-        return
+        return True
+    forgotten = reason != "delete"
     try:
         from hermes_cli.lifecycle import invoke_hook
         from hermes_constants import (
@@ -53,12 +58,13 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
             invoke_hook("on_session_delete", **payload)
             if reason == "delete":
                 _forget_in_context_engine(ids)
-                _forget_in_api_stores(home)
+                forgotten = _forget_in_api_stores(home)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
     except Exception:
         logger.warning("on_session_delete dispatch failed", exc_info=True)
+    return forgotten
 
 
 def _forget_in_context_engine(ids: list[str]) -> None:
@@ -70,35 +76,84 @@ def _forget_in_context_engine(ids: list[str]) -> None:
         logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
 
 
-def _forget_in_api_stores(store_home: str | Path) -> None:
+def _forget_in_api_stores(store_home: str | Path) -> bool:
     """The chats the user deleted also take their answers out of the API server's stores. A store this misses refuses
-    them itself, and drops them when it is next asked for one or opened."""
+    them itself, and drops them when it is next asked for one or opened. False when it missed one."""
     from gateway.platforms.api_server_response_store import forget_deleted_sessions
     from gateway.platforms.api_server_run_idempotency import forget_deleted_runs
+    done = True
     for name, forget in (("response_store.db", forget_deleted_sessions), ("runs_idempotency.db", forget_deleted_runs)):
         try:
             forget(Path(store_home))
         except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
             logger.warning("%s still holds the text of deleted sessions: %s", name, exc)
+            done = False
+    return done
 
 
-def _scrub_wal(store) -> None:
+def _scrub_wal(store, *, settle: bool) -> None:
     """The text a user's delete removed also leaves ``state.db-wal``, last: the cleanup before it writes too, and what
-    a crash before this point left undone is found by its mark (``finish_deletes``)."""
+    a crash before this point left undone is found by its mark (``finish_deletes``). Without *settle* the mark stays."""
     try:
-        if not store.maintenance.scrub_wal():
+        if not store.maintenance.scrub_wal(settle=settle):
             logger.warning("state.db-wal still holds the text of deleted sessions: another connection is using the "
                            "store. The gateway tries again every minute")
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
         logger.warning("state.db-wal still holds the text of the deleted session(s): %s", exc)
 
 
-def finish_deletes(store) -> None:
+def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S) -> bool:
     """Take the text of deleted chats out of the API server's stores and ``state.db-wal`` when a delete, of any process,
-    died before it did or was stopped by a reader. One read when nothing is due."""
+    died before it did or was stopped by a reader or a lock; then their words out of the search index, which no delete
+    does itself -> whether the index is done. A read each when nothing is due."""
+    _finish_due(store)
+    done = False
+    try:
+        done = store.maintenance.scrub_index(budget_s=index_budget_s)
+    finally:
+        if not done:  # also when the disk filled up: what the pass wrote to the log is given back
+            store.maintenance.scrub_wal(settle=False)
+    if done:
+        _finish_due(store)
+    return done
+
+
+def _finish_due(store) -> None:
     if store.maintenance.scrub_due():
-        _forget_in_api_stores(store.scope.profile_dir)
-        store.maintenance.scrub_wal()
+        store.maintenance.scrub_wal(settle=_forget_in_api_stores(store.scope.profile_dir))
+
+
+def spawn_tree_folder(session_id: str) -> str:
+    """The folder under ``spawn-trees/`` that keeps the delegation snapshots the TUI saved for a chat."""
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id) or "unknown"
+
+
+def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> None:
+    """The snapshots hold what the chat's subagents were asked and answered. Two ids can share a folder (``a.b`` and
+    ``a_b``), so each snapshot says itself whose it is, and only the deleted chat's own go: one that cannot be read
+    stays, and so does the folder while anything is in it. A symlink on the way may lead to another profile's snapshots,
+    of a chat with the same id: nothing behind one is touched."""
+    for session_id in session_ids:
+        folder = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id)
+        if not folder.is_dir():
+            continue
+        try:
+            if folder.resolve() != Path(store_home).resolve() / "spawn-trees" / folder.name:
+                logger.warning("the delegation snapshots of the deleted session %s stay: %s is behind a symbolic link",
+                               session_id, folder)
+                continue
+            for snapshot in folder.glob("*.json"):
+                try:
+                    if json.loads(snapshot.read_text(encoding="utf-8"))["session_id"] == session_id:
+                        snapshot.unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning("%s stays: it could not be read or removed, and may be of the deleted session %s: %s",
+                                   snapshot, session_id, exc)
+            (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list reads what it no longer names
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        except OSError as exc:
+            logger.warning("the delegation snapshots of the deleted session %s were not all removed: %s", session_id, exc)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
@@ -125,10 +180,11 @@ def remove_session_stores(store, session_ids: Sequence[str]) -> None:
 
 def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
     """What the canonical ``session.mutate`` owes after a commit that made sessions go (``MutationOutcome.gone``): the plugin hook, and for a delete the SQLite file of each deleted session, which would otherwise stay readable in its shard. The retired media is the caller's, after its projections."""
-    emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+    forgotten = emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
     if gone.reason == "delete":
         remove_session_stores(store, gone.session_ids)
-        _scrub_wal(store)
+        _remove_spawn_trees(store.scope.profile_dir, gone.session_ids)
+        _scrub_wal(store, settle=forgotten)
 
 
 #: Above this many bytes of set-aside session files and staging files, each maintenance pass (one a day) logs one WARNING.
@@ -189,15 +245,17 @@ def collect_retired_media(store, store_home) -> None:
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
     """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one."""
+    forgotten = False
     try:
-        emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+        forgotten = emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
         collect_retired_media(store, store_home)
     finally:
         if removed_ids:
             remove_session_files(sessions_dir, removed_ids)
             remove_session_stores(store, removed_ids)
             if reason == "delete":
-                _scrub_wal(store)
+                _remove_spawn_trees(store_home, removed_ids)
+                _scrub_wal(store, settle=forgotten)
 
 
 def _finish_prune(store, store_home, sessions_dir, ids):

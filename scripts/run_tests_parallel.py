@@ -83,7 +83,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
-from scripts.run_tests_launch import retry_alone, runner_scratch_root as _runner_scratch_root, start_pytest
+from scripts.run_tests_launch import retry_alone, retry_failed, runner_scratch_root as _runner_scratch_root, start_pytest
 
 
 def _sweep_killed_run_roots(root: str) -> None:
@@ -1259,8 +1259,8 @@ def _run_one_file(
     re-run in a fresh subprocess; if the re-run passes, the file counts as
     passed but the output is prefixed with a FLAKY banner and the file/output
     are recorded in ``_FLAKY_RESULTS`` so the summary can call it out. A
-    deterministic failure fails every attempt, so real regressions cannot
-    be laundered green.
+    deterministic failure fails every attempt, and a re-run in which no test
+    passed leaves the failure standing (retry_failed).
 
     ``summary_counts`` is the result of ``_parse_pytest_summary(output)`` —
 
@@ -1303,9 +1303,9 @@ def _run_one_file(
         attempt += 1
         first_output = output
         with slots.worker_slot(os.getcwd()):
-            file, rc, output, summary, subproc_wall2 = _run_one_file_once(
-                file, pytest_args, repo_root, file_timeout, *_extra
-            )
+            rc, output, summary, subproc_wall2 = retry_failed(
+                lambda args: _run_one_file_once(file, args, repo_root, file_timeout, *_extra),
+                pytest_args, (rc, output, summary), _junit_path(file, repo_root))
         subproc_wall += subproc_wall2
         if rc == 0:
             output = (
