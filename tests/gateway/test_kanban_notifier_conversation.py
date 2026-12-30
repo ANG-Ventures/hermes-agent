@@ -301,7 +301,7 @@ def test_alerts_override_is_not_subscriber_delivery(rig, monkeypatch):
     from gateway import kanban_alerts_home as alerts
     from unittest.mock import AsyncMock
     home = SimpleNamespace(session_key="another", session_id="alerts")
-    monkeypatch.setattr(alerts, "live_alerts_home", lambda *a: home)
+    monkeypatch.setattr(alerts, "live_alerts_home", lambda *a, **kw: home)
     monkeypatch.setattr(alerts, "wake_home", send := AsyncMock())
     rig.tick()
     send.assert_awaited_once()

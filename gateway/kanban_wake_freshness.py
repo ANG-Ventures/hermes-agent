@@ -45,12 +45,18 @@ def obligation_wake(text: str, *, now: Optional[float] = None, detail=None, boar
     messages must never be discarded because they happen to mention an obligation.
     """
     if detail and detail.get("obligation_ids"):
-        tagged, parsed = obligation_wake(text, now=now)
+        _, parsed = obligation_wake(text, now=now)
         meta = parsed.get(OBLIGATION_META_KEY)
         if (meta and meta["task_id"] == detail["card_id"]
-                and all(r["board"] == (board or "default") for r in meta["rows"])
                 and {r["id"] for r in meta["rows"]} == set(detail["obligation_ids"])):
-            return tagged, parsed
+            for r in meta["rows"]:
+                if board and r["board"] != board:
+                    # The sender's own field decides; the freshness check reads that board, so the command names it too.
+                    named, claim = r["text"].rsplit("\n", 1)
+                    r.update(board=board, text=named + "\n" + claim.replace(
+                        f"--board {r['board']} ", f"--board {board} ", 1))
+            meta["text"] = "\n".join([meta["header"], *(r["text"] for r in meta["rows"])])
+            return meta["text"], parsed
         return text, {OBLIGATION_META_KEY: {
             "task_id": detail["card_id"], "sent_at": time.time() if now is None else now,
             "text": text, "rows": [{"id": i, "board": board or "default"} for i in detail["obligation_ids"]],

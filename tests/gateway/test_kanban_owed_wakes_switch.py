@@ -80,9 +80,12 @@ def report(state, entry, text="helper finding"):
 
 
 @MODES
-def test_report_of_a_done_operator_card_arrives(rig, monkeypatch, helpers, mode):
+@pytest.mark.parametrize("listed", [True, False])
+def test_report_of_a_done_operator_card_arrives(rig, monkeypatch, helpers, mode, listed):
     rec.switch(rig.home, owed_wakes=mode)
     helper_card(rig, rig.tid, operator=True)
+    if not listed:   # a subscription whose chat was not recorded
+        rig.sql("UPDATE kanban_notify_subs SET conversation_id=NULL")
     close(rig.tid)
     runner = gateway(rig)
     tick(rig, monkeypatch, runner)
@@ -284,6 +287,18 @@ def test_wake_of_a_removed_board_stops_nothing(rig, monkeypatch, mode, imported)
     assert turns(rig) == ["chat-1"] and rig.adapter.sent
     if mode == "on":
         assert not defer._state(rig.runner()).rows
+
+
+@MODES
+def test_an_unreadable_board_stops_no_other(rig, monkeypatch, mode):
+    rec.switch(rig.home, owed_wakes=mode)
+    kb.create_board("sick")
+    kbc.connect_closing(board="sick").__enter__().close()
+    kb.kanban_db_path("sick").write_bytes(b"no database" * 1000)
+    block(rig)
+    runner = gateway(rig)
+    asyncio.run(owner.tick(runner, use_default_pr_health=False))
+    assert turns(rig) == ["chat-1"]
 
 
 # --- the owner's wake (gateway/kanban_owner_wake.py) -------------------------

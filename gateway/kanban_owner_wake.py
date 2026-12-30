@@ -837,7 +837,7 @@ def gated_ready_children(kb: Any, conn: Any, task_id: str) -> list[dict]:
 class WakeState:
     """Board cursors + held events + last-wake times, persisted as JSON."""
 
-    def __init__(self, path: Path, *, snapshot=None) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = path
         self.cursors: dict[str, int] = {}
         self.pending: dict[str, dict] = {}   # "board|task" -> card dict
@@ -856,19 +856,13 @@ class WakeState:
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
         self._persisted: Optional[str] = None
-        if snapshot is None:
-            self._load()
-        else:
-            self._restore(json.loads(snapshot))
+        self._load()
 
     def _load(self) -> None:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
-        self._restore(raw)
-
-    def _restore(self, raw):
         if isinstance(raw, dict):
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
@@ -1277,6 +1271,27 @@ def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Option
     return {**item, "trigger": TRIGGER_RED_HANDBACK, "pr_state": verdict["state"], "red_keys": verdict["keys"]}
 
 
+def _from_home_chat(item: dict) -> bool:
+    """Whether a comment on a card with a recorded home (``home_chat``) was made in that chat: no news to it. Only the
+    gateway's computer has the conversations: a scan on the board's home queues the comment with both chats named."""
+    from hermes_cli import conversations
+
+    try:
+        actor = item["actor_chat"] or conversations.of_session(item["actor_sid"])
+    except conversations.ConversationConflict:
+        return False
+    return bool(actor) and actor in conversations.ids_for(item["home_chat"])
+
+
+def _from_other_chats(items: list[dict]) -> list[dict]:
+    """The items without the comments their card's own chat made, as far as the board's home left that to be asked."""
+    kept = [i for i in items if "home_chat" not in i or not _from_home_chat(i)]
+    for i in kept:
+        i.pop("home_chat", None)
+        i.pop("actor_chat", None)
+    return kept
+
+
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
                   memo: dict, assess: bool, modes: Mapping[str, str]) -> Optional[dict]:
     if wake_off(r["body"]):
@@ -1367,15 +1382,12 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         from hermes_cli import kanban_db_notify
 
         if kanban_db_notify.homes_mode() == "on":
-            from hermes_cli import conversations
-
             home = kanban_db_notify.inherited_home(conn, r["task_id"]).get("home_conversation_id")
             if home:
-                try:
-                    actor = p.get("actor_conversation_id") or conversations.of_session(item["actor_sid"])
-                except conversations.ConversationConflict:
-                    actor = None
-                if actor and actor in conversations.ids_for(home):
+                chats = {"home_chat": home, "actor_chat": p.get("actor_conversation_id") or ""}
+                if not assess:      # a scan on the board's home, for a gateway elsewhere
+                    item.update(chats)
+                elif _from_home_chat({**item, **chats}):
                     return None
                 item["foreign_chat"] = True
         if not item.get("foreign_chat") and item["actor_sid"] == str(r["home_sid"] or ""):
@@ -1436,8 +1448,9 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events):
-    """Use the actual destination, including deadman reroutes and #alerts redirects."""
+def take_owner(runner, entry, board, task_id, events, protected=()):
+    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: the ids of the
+    events that are news to the owner even where the notifier dropped them as the owner's own echo."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli import conversations, kanban_wakes
 
@@ -1445,7 +1458,7 @@ def take_owner(runner, entry, board, task_id, events):
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id())
+                                   events=events, boot_id=claimant_id(), protected=list(protected))
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1519,8 +1532,12 @@ def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
 
     cid = None if card.get("recipient") else current.get("home_conversation_id")
     entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row, cid)
-    if cid and record_switch.mode("owed_wakes") == "on":
-        return entry  # a typed home never falls through to an unrelated subscriber
+    if cid and entry is None and record_switch.mode("owed_wakes") == "on":
+        from gateway.kanban_home_route import recorded_chat
+
+        chat = recorded_chat(cid)
+        if chat and chat.state == "live":
+            return None     # its session is loading here, or another gateway has it: not a subscriber's turn
     if entry is not None or not kb.is_operator_home(card["home_sid"]) \
             or _defer.human_owner(SimpleNamespace(assignee=current.get("assignee")), ()):
         return entry
@@ -1748,32 +1765,6 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     return event._gateway_accepted is True
 
 
-async def _scan_inputs(runner, state, now, pr_health, use_default_pr_health):
-    import asyncio
-    from gateway import kanban_wake_defer
-
-    if pr_health is None and use_default_pr_health:
-        pr_health = default_pr_health()
-    try:
-        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
-    except Exception as exc:
-        logger.exception("kanban owner-wake: pending import unavailable (%s); retrying", exc)
-        return None
-    from hermes_cli import kanban_coordinator
-    pointer = await asyncio.to_thread(kanban_coordinator.away)
-    if pointer:
-        snapshot = await asyncio.to_thread(kanban_coordinator.at_home, "gateway-wakes", pointer,
-                                            action="scan", now=now, health=pr_health is not None,
-                                            snapshot=state._serialize(), failures=state.row_failures)
-        state._restore(snapshot)
-        state.row_failures = snapshot["row_failures"]
-        state._persisted = None
-        # Typed cards come from gateway-wakes, but away filters must still stay off.
-        return _Board({})
-    await asyncio.to_thread(scan, state, now, pr_health)
-    return _Board()
-
-
 def _live_items(card, current, now):
     # t_07ffc6cb: a card that went done/archived while its events were held
     # needs nothing from its owner any more.
@@ -1826,7 +1817,8 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     if mode != "off":
         try:
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
-                                           [(i["event_id"], i["kind"]) for i in items])
+                                           [(i["event_id"], i["kind"]) for i in items],
+                                           [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS])
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
@@ -1884,9 +1876,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     from hermes_cli import conversations, record_switch, kanban_wakes
     mode = record_switch.mode("owed_wakes")
     if mode == "on":
-        board = await _scan_inputs(runner, state, now, pr_health, use_default_pr_health)
-    else:
-        board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
+        from gateway import kanban_wake_defer
+        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
+    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
         await asyncio.to_thread(state.write_owner_wake_state, now)  # what the tick marked as held (board away)
         return 0
@@ -1932,6 +1924,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             _expire_held(state, key, now)
             continue
         try:
+            if any("home_chat" in i for i in card["items"]):
+                card["items"] = await asyncio.to_thread(_from_other_chats, card["items"])
             entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
             if mode == "on" and cid and entry is None:

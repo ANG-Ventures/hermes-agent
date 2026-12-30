@@ -109,28 +109,50 @@ def attempts(conn: sqlite3.Connection, *, task_id: str, trigger: str) -> int:
 
 
 def _pending_rows(profile):
+    """``rows``: the deferred payloads of *profile*. ``unread``: the boards that could not be asked; they cost the
+    others nothing, and the caller asks again."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
 
-    result = []
+    rows, unread = [], []
     for meta in kb.enumerating_each(kb.sweep_boards()):
-        if not kb.kanban_db_path(meta["slug"]).exists():
-            continue
-        with db.connect_closing(board=meta["slug"], readonly=True) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
+        try:
+            if not kb.kanban_db_path(meta["slug"]).exists():
                 continue
-            for detail, in conn.execute(
-                "SELECT detail FROM owed_wakes WHERE state IN ('deferred','claimed') AND detail IS NOT NULL"
-            ):
+            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
+                    continue
+                details = conn.execute("SELECT id, detail FROM owed_wakes WHERE state IN ('deferred','claimed') "
+                                       "AND detail IS NOT NULL").fetchall()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", meta["slug"], exc)
+            unread.append(str(meta["slug"]))
+            continue
+        for wid, detail in details:
+            try:
                 data = json.loads(detail)
-                if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
-                    result.append(data["pending"])
-    return result
+            except ValueError as exc:
+                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, meta["slug"], exc)
+                continue
+            if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
+                rows.append(data["pending"])
+    return {"rows": rows, "unread": unread}
+
+
+def _board_gone(board):
+    """The board was archived or deleted. A board that only cannot be read is not gone."""
+    from hermes_cli import kanban_db as kb
+
+    if not board or board == kb.DEFAULT_BOARD:
+        return False
+    home = kb.board_dir(board)
+    if not home.exists():
+        return home.parent.exists()
+    return kb.board_archived(board, kb.read_board_metadata(board))
 
 
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
-    from gateway import kanban_wake_defer as pending
 
     pointer = coordinator.away()
     if pointer is not None:
@@ -139,16 +161,12 @@ def gateway_op(action, board=None, **args):
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_recipient(conn, args['task_id'], args)
     if action == "boom_read":
-        if board and board != kb.DEFAULT_BOARD and kb.board_archived(board, kb.read_board_metadata(board)):
-            return None  # explicit tombstone only; transient read errors must propagate
+        if _board_gone(board):
+            return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
-    if action == "scan":
-        from gateway import kanban_owner_wake as owner
-        state = owner.WakeState(owner.state_path(), snapshot=args["snapshot"])
-        state.row_failures = args["failures"]
-        owner.scan(state, args["now"], owner.default_pr_health() if args["health"] else None)
-        return dict(json.loads(state._serialize()), row_failures=state.row_failures)
+    if action == "gone":
+        return _board_gone(board)
     if action == "pending":
         return _pending_rows(args["profile"])
     if action == "card":
@@ -164,8 +182,6 @@ def gateway_op(action, board=None, **args):
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "boom_write":
             return _boom_write(conn, **args)
-        if action == "evaluate":
-            return pending.evaluate(conn, args["row"])
         if action == "identity":
             return _import_identity(conn, args["row"])
         if action == "import":
@@ -195,7 +211,12 @@ def _same_deferral(row, generation):
     return any(wid == row.id and gen == generation for wid, gen, _ in pending.get("wake_refs", ()))
 
 
-def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=()):
+def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=()):
+    for event_id in protected:
+        # The notifier took these for an echo and admitted no turn: they are the owner's still.
+        conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
+                     "claim_expires=NULL, outcome=NULL WHERE task_id=? AND cause_event_id=? AND recipient=? "
+                     "AND state='dropped'", (task_id, event_id, recipient))
     # Never split a coalesced payload between two deliveries. A live lease holds the batch.
     ids = {i for i, _ in events}
     wanted = {wid: gen for wid, gen, _ in refs}
@@ -250,10 +271,14 @@ def import_pending(row, profile):
     sub = row["sub"] = dict(row["sub"])
     found, home = gateway_op("identity", row["board"], row=row)
     cid = sub.get("conversation_id") or found
-    if not cid and row.get("session_key"):
-        cid = conversations.of_key(row["session_key"], profile=row.get("sub_profile") or profile)
     if not cid:
+        # The payload was deferred for an address. ``session_key`` is the card creator's: it can only tell the
+        # members of that chat apart, never name another chat.
         cid = kanban_db_notify._sub_conversation(sub, conversations.live(), home)
+        key = row.get("session_key")
+        named = conversations.of_key(key, profile=row.get("sub_profile") or profile) if key and not cid else None
+        chat = conversations.get(named) if named else None
+        cid = cid or (chat and kanban_db_notify._sub_conversation(sub, [chat], None))
     if not cid:
         return row  # no unambiguous recipient: retain the legacy route rather than lose the turn
     chat = conversations.get(cid)
@@ -264,19 +289,39 @@ def import_pending(row, profile):
     return gateway_op("import", row["board"], row=row, profile=profile)
 
 
+def _pending_ref(wake):
+    """The reference under which a payload already waits on this row, or None."""
+    refs = json.loads(wake["detail"] or "{}").get("pending", {}).get("wake_refs", ())
+    return next((ref for ref in refs if ref[0] == wake["id"]), None)
+
+
 def _import_pending(conn, *, row, profile):
-    task = row["task_id"]
-    cid = row["sub"]["conversation_id"]
+    """Give a payload that has none a receipt, or a mixed one a receipt for its unrecorded part. The payload does not
+    say which events it carries. Its newest event may have been delivered since and an earlier one not, so the receipt
+    is for the newest event that nobody settled; only when all are settled is there nothing left to deliver."""
+    task, cid = row["task_id"], row["sub"]["conversation_id"]
     row.pop("has_legacy_wake", None)
+    refs = list(row.get("wake_refs") or ())
     marks = ",".join("?" for _ in row["kinds"])
-    event = conn.execute(f"SELECT id, kind FROM task_events WHERE task_id=? AND id<=? AND kind IN ({marks}) "
-                         "ORDER BY id DESC LIMIT 1", (task, row["cursor"], *row["kinds"])).fetchone()
-    cause, kind = event or (row["cursor"], row["kinds"][0])
-    wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
-    gen, state, attempts = conn.execute("SELECT gen,state,attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
-    row["wake_refs"] = [[wid, gen + int(state == "owed"), attempts]]
-    if state == "owed":
-        _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
+    events = conn.execute(f"SELECT id, kind FROM task_events WHERE task_id=? AND id<=? AND kind IN ({marks}) "
+                          "ORDER BY id DESC", (task, row["cursor"], *row["kinds"])).fetchall()
+    settled = None
+    for cause, kind in events or [(row["cursor"], row["kinds"][0])]:
+        wake = conn.execute("SELECT id, gen, state, attempts, detail FROM owed_wakes WHERE task_id=? AND "
+                            "cause_event_id=? AND recipient=?", (task, cause, cid)).fetchone()
+        if wake and wake["id"] in {ref[0] for ref in refs}:
+            continue
+        if wake is None or wake["state"] == "owed":
+            wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
+            gen, attempts = conn.execute("SELECT gen, attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
+            row["wake_refs"] = refs + [[wid, gen + 1, attempts]]
+            _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
+            return row
+        if wake["state"] in ("deferred", "claimed") and (ref := _pending_ref(wake)):
+            row["wake_refs"] = refs + [ref]
+            return row
+        settled = settled or [wake["id"], wake["gen"], wake["attempts"]]
+    row["wake_refs"] = refs or [settled]
     return row
 
 
