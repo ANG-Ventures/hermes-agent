@@ -301,7 +301,8 @@ class ProbeFanout:
     pressure only) inside the grace ``kwp.PROBE_GRACE_FAILS`` / ``PROBE_GRACE_SECONDS``, else unreachable. Its
     answer, when it comes, is in the memory, and the next tick reads it once if that tick's own probe is
     unanswered too: a host that always answers after the wait is placed on one tick late, not never, and a host
-    key that changed is still raised to the plan. A late sample carries load and pressure only, like the grace's.
+    key that changed is still raised to the plan. A late sample carries load and pressure, and the paths it read
+    as ``unknown``: reached, contents not known this tick.
     Every unanswered host is logged."""
 
     def __init__(self, wait_s: float = PROBE_WAIT_S) -> None:
@@ -364,7 +365,10 @@ class ProbeFanout:
     def _answered_late(self, h, late: concurrent.futures.Future):
         got = late.result()                        # raises what the probe raised (HostKeyChanged)
         if isinstance(got, kwp.HostSample) and got.workspace_states is not None:
-            got = dataclasses.replace(got, workspace_states=None)
+            # The paths it read prove the host was reached (HOST_LOST counts a path with no state as a failed
+            # check); what was in them is a tick old, so each reads "unknown", which routes like no answer.
+            got = dataclasses.replace(got, workspace_states={
+                p: "unknown" for p, s in got.workspace_states.items() if s in kwp.WORKSPACE_STATES})
         logger.warning(
             "kanban pool: ssh probe %s has not answered, still running; this tick reads %s", h.target,
             "the answer its last probe gave after that tick moved on" if got is not None

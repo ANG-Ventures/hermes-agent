@@ -131,6 +131,32 @@ def test_an_answer_that_comes_after_the_wait_is_read_by_the_next_tick_once(monke
         gate.set()
 
 
+def test_a_late_answer_still_proves_the_host_was_reached(monkeypatch):
+    """A host that always answers after the wait is not counted lost (Prism 66c21e0c2b72): the paths its late
+    answer read are reported reachable, as ``unknown``, never as the stale ``empty`` / ``nonempty``."""
+    monkeypatch.setattr(kwp, "_PROBE_MEMORY", kwp.ProbeMemory())
+    hosts, gates, ended = [_host("alpha-box")], [], []
+    paths = {"alpha-box": ["/w/t_1", "/w/t_2"]}
+
+    def probe(h, **kw):
+        gate = threading.Event()
+        gates.append(gate)
+        gate.wait(30)
+        ended.append(h.name)
+        return kwp.HostSample(1.0, 16, workspace_states={"/w/t_1": "nonempty"})   # /w/t_2 was not read
+
+    def tick():
+        return kwp.plan(hosts, {}, probe=fanout.tick(probe, hosts, paths), workspace_paths=paths)
+
+    fanout = kgt.ProbeFanout(wait_s=0.05)
+    assert tick().continuation_states == {}        # no answer yet: nothing proves the host was reached
+    gates[0].set()
+    wait_until(lambda: ended, what="the first probe to end")
+    assert tick().continuation_states == {("alpha-box", "/w/t_1"): "unknown"}
+    for gate in gates:
+        gate.set()
+
+
 def test_a_host_that_takes_no_work_and_holds_no_state_is_not_probed(pool):
     draining = dataclasses.replace(pool.hosts[0], state="draining")
     hosts = [draining, pool.hosts[2]]
