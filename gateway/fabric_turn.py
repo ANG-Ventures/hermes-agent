@@ -205,8 +205,28 @@ def with_owed_on_leaving(body: str, session_id: Optional[str], home: Any = None)
     profile that conversation is of (a button's callback runs with the bot's profile bound, which can be
     another); the bound one without it. Blocking."""
     from hermes_constants import get_hermes_home
-    owed = owed_on_leaving(home or get_hermes_home(), session_id)
-    return f"{body}\n\n{owed}" if owed else body
+    home = home or get_hermes_home()
+    parts = [body, owed_on_leaving(home, session_id), unsent_on_leaving(home, session_id)]
+    return "\n\n".join(part for part in parts if part)
+
+
+def unsent_on_leaving(home: Any, session_id: Optional[str]) -> str:
+    """The line for the messages of the conversation `/new` ends that still wait to be sent to its pool computer
+    (a gateway was killed while they waited, and the turn its restart resumes did not run); "" for none. They wait
+    no more: the conversation is over, and its user is told here to send them again. Blocking."""
+    try:
+        left = waiting(Path(home), session_id) if session_id else []
+        if not left:
+            return ""
+        release(Path(home), session_id, {entry["owner"] for entry in left})
+    except OSError:     # the file cannot be read or removed: the reset is not held for its line
+        logger.warning("fabric: the unsent messages of session %s could not be read at its reset", session_id,
+                       exc_info=True)
+        return ""
+    count = "One message" if len(left) == 1 else f"{len(left)} messages"
+    return (f"({count} of the conversation that just ended had not reached its pool computer when the gateway "
+            f"restarted, and {'was' if len(left) == 1 else 'were'} never answered. Send {'it' if len(left) == 1 else 'them'} "
+            "again here if you still want an answer.)")
 
 
 def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
@@ -394,6 +414,21 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> None:
             logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
 
 
+def _not_sent_yet(store: Any, home: Any, session_id: str, held: list) -> list:
+    """*held* without the messages whose mark the gateway's record holds; those wait no more. Blocking."""
+    from gateway.session_transcript import TranscriptReadError
+    try:
+        sent = [entry for entry in held if store.has_input_owner(session_id, entry["owner"])]
+    except TranscriptReadError:     # not known: sent again rather than lost
+        return held
+    if sent:
+        try:
+            release(home, session_id, {entry["owner"] for entry in sent})
+        except OSError:
+            logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
+    return [entry for entry in held if entry not in sent]
+
+
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
                           session_id: str, session_key: Optional[str], run_generation: Optional[int],
                           spoken_then: int, inbound_message_id: Optional[str] = None,
@@ -473,6 +508,10 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             except (OSError, TypeError, ValueError):
                 logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, pinned)
                 held[:] = [own] if own is not None else []
+            if len(held) > (own is not None):
+                # A message an earlier kill left waiting whose row the record already has was sent before that
+                # kill (the row is written when the turn is out): the computer has it, and it is not sent twice.
+                held[:] = await asyncio.to_thread(_not_sent_yet, store, home, session_id, held)
             recorded["user_row_written"] = not held
         result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",

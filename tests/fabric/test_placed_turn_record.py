@@ -282,3 +282,38 @@ def test_a_line_a_kill_cut_short_does_not_take_the_next_message_with_it(tmp_path
     assert [entry["message"] for entry in fabric_turn.hold(tmp_path, "s1", second)] == ["one", "two"]
     fabric_turn.release(tmp_path, "s1", {first["owner"]})
     assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, "s1")] == ["two"]
+
+
+@pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
+def test_a_message_whose_row_is_written_is_not_sent_again_after_a_kill(tmp_path, monkeypatch, next_message):
+    """The second read (half of Prism 9fbd1cc49104): a gateway killed after it wrote the sent message's row and
+    before it took the waiting line away sent the pool computer that message a second time after the restart."""
+    async def steps(rig, store, key, session_id, turn):
+        release, fabric_turn.release = fabric_turn.release, lambda *_a: None    # the kill comes before the line is removed
+        try:
+            history = await persisted(store, key, session_id, await answered(rig, turn("pay the invoice once", [])))
+        finally:
+            fabric_turn.release = release
+        # what that kill leaves: the message's row in the record, and its line still in the waiting file
+        assert users(history) == ["pay the invoice once"]
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["pay the invoice once"]
+        resumed = turn(next_message, history, message_id="m2" if next_message else None)
+        assert (await sent_to(rig, resumed, count=2))["message"] == next_message
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [])
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == [
+            "pay the invoice once", *([next_message] if next_message else [])]
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_new_says_that_a_message_of_the_conversation_it_ends_was_never_sent(tmp_path):
+    """The second read: the turn a restart resumes did not run and the user typed `/new`; the message stayed in
+    the ended conversation's waiting file and the reply of `/new` said nothing of it."""
+    assert fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path) == "reset"
+    assert not (tmp_path / fabric_turn.WAITING_DIR).exists()                    # a profile with no such file: one look
+    fabric_turn.hold(tmp_path, "s1", fabric_turn._entry("the code word is BANANA", "m1", None))
+    assert fabric_turn.with_owed_on_leaving("reset", "s2", tmp_path) == "reset"     # another conversation's
+    said = fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path)
+    assert said.startswith("reset\n\n(One message of the conversation that just ended had not reached")
+    assert "Send it again" in said and fabric_turn.waiting(tmp_path, "s1") == []
+    assert fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path) == "reset"     # said once
