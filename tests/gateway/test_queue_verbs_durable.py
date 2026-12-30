@@ -1,10 +1,8 @@
 """Replay busy chat commands against the native Discord callback and SQLite."""
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
-
-
-from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
@@ -72,7 +70,9 @@ async def test_busy_stop(monkeypatch, in_process):
         result = [(row.request_id, row.status.value, row.outcome) for row in rows]
         print('stop', in_process, str(reply), result)
         assert result == [('B', 'terminal', 'cancelled')]
-        assert reply is not None
+        from agent.i18n import t
+        assert str(reply) == (t('gateway.stop.stopped') +
+                              '\nAutomatic work is paused. Send a message or /queue run to resume.')
 
 
 @pytest.mark.asyncio
@@ -116,13 +116,16 @@ async def test_digest_reopen(monkeypatch):
     from persistence_assembly import open_persistence
     from gateway import queue_mgmt
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        from gateway.wake import deliver_wake
         original = authority.persistence
+        adapter._active_sessions[key] = asyncio.Event()
+        adapter._session_tasks[key] = asyncio.current_task()
         for i in range(12):
             with open_persistence(original.scope, eager=True) as reopened:
                 authority.persistence = reopened
                 try:
-                    await send(f'notice {i}', internal=True, allow_gateway_control=False, wake_kind='kanban',
-                               metadata={'hermes_gateway_wake': True, 'card_id': f't_{i:08x}'})
+                    await deliver_wake(adapter, text=f'notice {i}', source=authority.sessions[owner].source,
+                                       wake_kind='kanban', metadata={'card_id': f't_{i:08x}'})
                 finally:
                     authority.persistence = original
         wakes = [row for row in original.admissions.list(session_id=owner) if row.author_kind == 'wake']
@@ -132,3 +135,40 @@ async def test_digest_reopen(monkeypatch):
         print(digest)
         assert digest.startswith('[wake digest] 4 more cards need you: ')
         assert all(f't_{i:08x}' in digest for i in range(8, 12))
+        assert 'notice 0' in await send('/queue list')
+        await send('/queue clear')
+        assert len(original.admissions.list(session_id=owner)) == 9
+        from gateway.session_envelope import check_native_route
+        await check_native_route(runner, wakes[-1].payload, owner, authority.sessions[owner].source, adapter)
+
+@pytest.mark.asyncio
+async def test_run_releases_held_admission(monkeypatch):
+    from agent.i18n import t
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        store = authority.persistence.admissions
+        store.hold_queue(epoch=authority.epoch, session_id=owner, request_ids=['B'])
+        authority.sessions[owner].held_requests.add('B')
+        assert await send('/queue run') == t('gateway.queue.released_interrupting', count=1)
+        assert not store.queue_hold(session_id=owner)
+        assert not authority.sessions[owner].held_requests
+        assert store.claim(epoch=authority.epoch, session_id=owner).payload['text'] == 'B'
+
+
+@pytest.mark.asyncio
+async def test_refusal_and_separate_caps(monkeypatch):
+    from agent.i18n import t
+    from gateway import queue_mgmt
+    from gateway.session_ingress import ALREADY_ADMITTED_REPLY
+    from persistence.core.errors import StoreUnavailable
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 1)
+        assert await send('/queue add full') == t('gateway.queue.cap_reached', cap=1)
+        await send('wake', internal=True, allow_gateway_control=False, wake_kind='kanban',
+                   metadata={'hermes_gateway_wake': True})
+        assert [r.author_kind for r in authority.persistence.admissions.list(session_id=owner)] == ['person', 'wake']
+        monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 32)
+        def refuse(**kwargs):
+            raise StoreUnavailable('test refusal')
+        monkeypatch.setattr(type(authority.persistence.admissions), 'admit', staticmethod(refuse))
+        assert await send('/queue add refused') == ALREADY_ADMITTED_REPLY
+        assert not queue_mgmt.active_items(runner, key, adapter)

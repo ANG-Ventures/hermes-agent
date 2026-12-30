@@ -329,11 +329,12 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
                 state.automatic_turns_paused = bool(entry and entry.user_stopped_at is not None)
     if (state.automatic_turns_paused is not True and getattr(event, 'internal', False)
             and (event.metadata or {}).get('hermes_gateway_wake') and not event.media_urls
-            and runner._is_session_running(key)):
+            and runner._session_state(key).turn.event is not event and runner._is_session_running(key)):
         from gateway.run_busy import _is_plugin_wake, admit_busy_wake
         from gateway.session_ingress import executing_admission
         authority = chat_authority(runner, event.source)
-        if authority is not None and not executing_admission.get() and not _is_plugin_wake(event):
+        if (authority is not None and not executing_admission.get() and not _is_plugin_wake(event)
+                and event.wake_kind != 'plugin'):
             await admit_busy_wake(authority, key, event, adapter)
             return True
     if state.automatic_turns_paused is not True:
@@ -544,6 +545,13 @@ def _manage_chat(runner, authority, op, key, by):
         refused = _refuse_system(runner, items, idx) or refuse_command_prompt(op.text)
         if refused:
             return refused
+        sender = row.payload['native_text_v1']['source'].get('user_id')
+        if sender != by.source.user_id:
+            # Replaying another sender's envelope would attribute the edit to them.
+            return t('gateway.queue.unavailable')
+        if authority.sessions[ref.session_id].mutation_lock.locked():
+            # A batch preflight may already hold the old text under this admission id.
+            return t('gateway.queue.unavailable')
         item = items[idx - 1]
         item.text = mask_user_message_content(op.text)
         store.admissions.replace_queued_text(epoch=authority.epoch, session_id=ref.session_id,
@@ -648,7 +656,8 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         ev = items[idx - 1]
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
-            ev.text = op.text  # D19: text only; attachments stay
+            from agent.redact_cards import mask_user_message_content
+            ev.text = mask_user_message_content(op.text)  # D19: text only; attachments stay
             ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
             inbound_record.mark_edited(ev)
         except Exception:
@@ -821,7 +830,7 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         return 0
 
 
-async def _release_chat(runner, authority, key, busy):
+async def _release_chat(runner, authority, key):
     from gateway import session_queue_hold
     from gateway.session_contract import SessionActor
     from gateway.session_runtime_workers import tracked_write
@@ -836,7 +845,7 @@ async def _release_chat(runner, authority, key, busy):
             authority._schedule(ref)
     await tracked_write(authority, lambda: authority.persistence.admissions.release_queue_hold(
         epoch=authority.epoch, session_id=ref.session_id), released, ordered=True)
-    return sum(row.principal_id.startswith('messaging:') for row in rows)
+    return len(rows)
 
 
 async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: bool) -> str:
@@ -865,7 +874,7 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
         count = restage_held(runner, key, adapter)
     else:
         try:
-            count = await _release_chat(runner, authority, key, busy)
+            count = await _release_chat(runner, authority, key)
         except Exception:
             logger.warning('Queue release failed for %s', key, exc_info=True)
             return t('gateway.queue.unavailable')

@@ -226,15 +226,17 @@ async def admit_busy_wake(authority, key, event, adapter):
     snapshot = dataclasses.replace(event, metadata=route)
     payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
     ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
-    if entry.session_key != key or ref.session_id not in authority.sessions:
+    if (entry.session_key != key or ref.session_id not in authority.sessions
+            or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
         raise AuthorityRefusal('admission_conflict')
     decision = AdmissionHold()
-    binding = json.dumps(_wake_binding(event), separators=(',', ':'))
+    import hashlib
+    binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
     card = meta.get('card_id')
 
     def write():
         def admit(digest):
-            name = 'digest:' + binding if digest else ('card:' + card if card else None)
+            name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
             facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
             row, _ = authority.persistence.admissions.admit_wake(
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
@@ -564,9 +566,8 @@ async def _busy_accepted() -> None:
 def chat_queue_in_process(runner: Any, source: Any) -> bool:
     """Fork: True when *source*'s chat keeps the in-process queue although a session authority runs.
 
-    /queue verbs, the /stop hold, the wake digest, the turn-lease flush window and the restart spool act
-    on the in-process queue; the authority's durable FIFO bypasses them. LOCAL and API sessions have no
-    in-process queue and always use the authority. The runner attribute is absent = upstream behaviour."""
+    The turn-lease flush window and restart spool still act on the in-process queue.
+    LOCAL and API sessions always use the authority. An absent attribute means upstream behaviour."""
     if getattr(runner, "chat_queue_in_process", False) is not True:
         return False
     return getattr(source, "platform", None) not in (None, Platform.LOCAL, Platform.API_SERVER)
@@ -3005,7 +3006,9 @@ class GatewayBusySessionMixin:
         _, rows = queue_mgmt._chat_rows(self, authority, key)
         inbox_log.log_disposition('queued', key, event, depth=len(rows), path='fifo')
         if not self._queue_ack_muted(event.source):
-            ahead = sum(row.principal_id.startswith('messaging:') for row in rows[:-1])
+            people = [row for row in rows if row.principal_id.startswith('messaging:')]
+            ahead = next((i for i, row in enumerate(people) if row.request_id == str(event.message_id)),
+                         max(0, len(people) - 1))
             ack = self._queue_person_ack(key, adapter, event.source, event, ahead=ahead)
             self._send_after_commit(adapter, event, ack)
 
