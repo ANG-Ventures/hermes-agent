@@ -1395,11 +1395,12 @@ def _connect_lease(identity: Any, klass: Any = None) -> Optional[str]:
 def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple = ()):
     """Adapter from the registry's ``(args, kw)`` to ``<fn_name>(**schema_args, task_id=...)``;
     the function is looked up in module globals at call time so monkeypatching works."""
-    def run(args, kw, named_choice):
+    def call(args, kw):
         # t_db491366: refuse before any session/CDP discovery when the operator's browser
         # cannot exist here (placed kanban worker, or a dead loopback endpoint).
         from tools.rail_preflight import browser_capability_error, browser_rail_error
         # acquiring a lease is identity work even before any override exists (#477 split)
+        named_choice = str(args.get("browser") or "").strip() if fn_name == "browser_navigate" else ""
         rail = ((named_choice and _choose_named_browser(named_choice, args))
                 or browser_capability_error(identity=bool(args.get("lease_identity")))
                 or (args.get("lease_identity") and _connect_lease(args["lease_identity"], args.get("lease_class")))
@@ -1416,17 +1417,14 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
             out = _with_lease_info(out)
         return _with_named_browser(out) if fn_name == "browser_navigate" else out
 
-    def call(args, kw):
-        if fn_name != "browser_navigate":
-            return _with_dropped_choice(run(args, kw, ""))
-        named_choice = str(args.get("browser") or "").strip()
-        if not named_choice:
+    def navigate(args, kw):
+        if not str(args.get("browser") or "").strip():
             named.end_pick()
         try:
-            return _with_dropped_choice(run(args, kw, named_choice))
+            return _with_dropped_choice(call(args, kw))
         finally:
             named.end_call()
-    return call
+    return navigate if fn_name == "browser_navigate" else lambda args, kw: _with_dropped_choice(call(args, kw))
 
 
 def _choose_named_browser(name: str, args: dict[str, Any]) -> Optional[str]:
