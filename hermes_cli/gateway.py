@@ -83,6 +83,7 @@ from hermes_cli.gateway_bundled_env import systemd_env_line as _systemd_env_line
 from hermes_cli.gateway_ld_library_path import durable_ld_library_path
 from hermes_cli.gateway_systemd_unit_text import SystemIdentity, UnitText, account_identity, account_ids, render_systemd_unit, resolved_unit_account, unit_service_user, unknown_group
 from hermes_cli.gateway_restart_watcher import watcher_source
+from hermes_cli.gateway_service_file import keeps_installed_definition, publish_or_exit, publish_service_definition, remove_service_file
 logger = logging.getLogger(__name__)
 
 # Shared ``subprocess.run`` kwargs for text-mode probes (stdout/stderr captured, decode-tolerant).
@@ -3143,7 +3144,7 @@ def _prepare_service_launcher(*, system: bool = False, run_as_user: str | None =
             gateway_service_writes.open_launcher_dirs(root, local, owner)
         paths = ensure_install_launchers(root, local)
         if len(paths) != len(ENTRY_POINTS):
-            raise RuntimeError("Could not publish the gateway installation launcher")
+            raise OSError(f"the launcher commands in {local} could not be written")
         if owner is not None and owner[0] == os.geteuid():  # windows-footgun: ok — another account's stays root's
             if (ids := account_ids(owner[1])) is None:  # the operation's entry the identity came from
                 raise RuntimeError(f"Not publishing the gateway launcher: {owner[1]} has no account on this host.")
@@ -3283,13 +3284,14 @@ def _retire_hermes_replace_dropin(system: bool = False) -> bool:
     from hermes_cli.gateway_service_owner import assert_may_mutate
     assert_may_mutate(get_systemd_unit_path(system=system), "retire the gateway unit's --replace drop-in",
                       _service_home_for_unit(get_systemd_unit_path(system=system), system))
-    dropin.unlink()
+    remove_service_file(dropin)
     return True
 
 
+@keeps_installed_definition
 @gateway_service_owner.service_operation()
-def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
-    """Rewrite the installed systemd unit when the generated definition has changed."""
+def refresh_systemd_unit_if_needed(system: bool = False) -> bool | None:
+    """Rewrite the installed systemd unit when the generated definition has changed. None: the write failed, was reported."""
     # Hosts that manage their own unit (ExecStart on a checkout venv) opt out: no unit write, no
     # launcher rewrite, no daemon-reload. Set it in the unit's Environment= so every caller sees it.
     if os.environ.get("HERMES_DISABLE_SERVICE_UNIT_REFRESH", "").strip().lower() in ("1", "true", "yes"):
@@ -3297,7 +3299,6 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     unit_path = get_systemd_unit_path(system=system)
     if not unit_path.exists():
         return False
-
     # Runs on every gateway boot: a scratch-home gateway whose name collided with the host's unit rewrote
     # it (t_8749a807). THE chokepoint runs first, on the caller's own home, before systemd_unit_is_current
     # adopts the unit's home into os.environ: a refusal leaves the environment exactly as it found it.
@@ -3309,14 +3310,18 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     if not gateway_service_owner.unit_belongs_to_caller(unit_path, system, "rewrite"):  # incl. an unknown User=
         return False
     current = systemd_unit_is_current(system=system)  # the HERMES_HOME-sync chokepoint; lasts for the regenerate below
-    if _retire_hermes_replace_dropin(system=system):
+    rewritten = not current and _regenerate_systemd_unit(unit_path, system)
+    if _retire_hermes_replace_dropin(system=system):  # after the write: where that fails, the old unit still needs it
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
         print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
-        if current:
-            return True
-    elif current:
-        return False
+        return current or rewritten
+    return rewritten
 
+
+def _regenerate_systemd_unit(unit_path: Path, system: bool) -> bool:
+    """Write the generated definition over an outdated *unit_path*. False: this caller may not, or must not."""
+    from hermes_cli.gateway_service_owner import assert_may_mutate
+    assert_may_mutate(unit_path, "rewrite the gateway unit", _service_home_for_unit(unit_path, system))
     expected_user = gateway_service_writes.account_to_regenerate(unit_path) if system else None  # any owner
     if system and expected_user is None:
         return False  # an unknown or unresolvable account is never regenerated as another (SUDO_USER)
@@ -3325,17 +3330,13 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     # pytest-tmp HERMES_HOME baked into the developer's real unit breaks their gateway on next reboot.
     if not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
         return False
-
     # Structural variant: refuse ANY temp-dir HERMES_HOME (manual E2E homes lack the pytest markers).
     # The shared writer gate also keeps the installed unit when the new launcher could not start.
-    if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=expected_user):
-        return False
     # A unit this CLI did not write (checkout-venv ExecStart, operator-hardened, another install's) is never "outdated".
-    if _refuse_foreign_service_overwrite(unit_path, "systemd unit", system=system, run_as_user=expected_user):
+    if (gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=expected_user)
+            or _refuse_foreign_service_overwrite(unit_path, "systemd unit", system=system, run_as_user=expected_user)):
         return False
-
-    _prepare_service_launcher(system=system, run_as_user=expected_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
+    publish_service_definition(unit_path, new_unit, lambda: _prepare_service_launcher(system=system, run_as_user=expected_user))
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
     print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
     return True
@@ -3555,7 +3556,8 @@ def systemd_install(
                                                  run_as_user=account[0] if account else None):
                 sys.exit(1)  # a normal return let callers START the protected unit / migrate past it
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            if refresh_systemd_unit_if_needed(system=system) is None:
+                sys.exit(1)  # the failed write is already reported
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
             print(f"✓ {scope_label.capitalize()} service definition updated")
@@ -3582,7 +3584,6 @@ def systemd_install(
             _ensure_linger_enabled()
         return
 
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
     if system and (run_as_user or "").strip() == "root":  # explicit: an implicit root is refused
         print_warning("Installing gateway service to run as root.")
         print_info("  This is fine for LXC/container environments but not recommended on bare-metal hosts.")
@@ -3594,8 +3595,7 @@ def systemd_install(
             force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing {scope_label} systemd service to: {unit_path}")
-    _prepare_service_launcher(system=system, run_as_user=run_as_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
+    publish_or_exit(unit_path, new_unit, lambda: _prepare_service_launcher(system=system, run_as_user=run_as_user))
 
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
     if enable_on_startup:

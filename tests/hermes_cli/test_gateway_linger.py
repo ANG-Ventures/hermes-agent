@@ -244,7 +244,7 @@ def test_existing_system_install_repairs_linger_for_configured_user(monkeypatch,
     monkeypatch.setattr(gateway, "get_systemd_unit_path", lambda system=False: unit_path)
     monkeypatch.setattr(gateway, "_sync_hermes_home_from_systemd_unit", lambda system=False: None)
     monkeypatch.setattr(gateway, "systemd_unit_is_current", lambda system=False: unit_is_current)
-    monkeypatch.setattr(gateway, "refresh_systemd_unit_if_needed", lambda system=False: None)
+    monkeypatch.setattr(gateway, "refresh_systemd_unit_if_needed", lambda system=False: True)
     monkeypatch.setattr(gateway, "_run_systemctl", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway, "_ensure_system_service_linger", lambda username: helper_calls.append(username))
     import pwd  # alice exists here: an install over a unit for an account with no entry is refused
@@ -271,7 +271,7 @@ def test_systemd_install_repair_path_keeps_linger_guarantee(monkeypatch, tmp_pat
     monkeypatch.setattr(gateway, "_require_root_for_system_service", lambda _action: None)
     monkeypatch.setattr(gateway, "_sync_hermes_home_from_systemd_unit", lambda system=False: None)
     monkeypatch.setattr(gateway, "_read_systemd_user_from_unit", lambda path: None)
-    monkeypatch.setattr(gateway, "refresh_systemd_unit_if_needed", lambda system=False: None)
+    monkeypatch.setattr(gateway, "refresh_systemd_unit_if_needed", lambda system=False: True)
     monkeypatch.setattr(gateway, "_run_systemctl", lambda *args, **kwargs: None)
     helper_calls = []
     monkeypatch.setattr(gateway, "_ensure_linger_enabled", lambda: helper_calls.append(True))
