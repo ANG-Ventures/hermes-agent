@@ -5,6 +5,7 @@ digest away, so 79 of 82 slow prompt builds read ~2,100 skill files again on the
 """
 import json
 import os
+import shutil
 import threading
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from agent import prompt_builder as pb, skills_refresh
 from agent.system_prompt import _skills_prompt
 from tests.tools.test_skill_search import _write_skill
 from tools import skill_manager_tool
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
 @pytest.fixture
@@ -144,3 +146,74 @@ def test_a_row_edited_behind_a_later_write_is_not_taken_for_unchanged(shared):
     skill.write_text(_content("ops-1", "Use when edited by hand."), encoding="utf-8")
     _manage("patch", "ops-1", old_string="Steps.", new_string="Other steps.")
     assert "ops-1: Use when edited by hand." in _index()
+
+
+def _as(home, call, *args, **kwargs):
+    """*call* the way a gateway that serves several profiles runs it for the one at *home*."""
+    token = set_hermes_home_override(str(home))
+    try:
+        return call(*args, **kwargs)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_an_edit_behind_a_link_shows_in_every_profile_that_links_the_skill(shared, tmp_path):
+    """Two profiles link one skill folder, a third lists the library itself; each edit, through any of them, shows."""
+    library, homes = tmp_path / "library", [tmp_path / name for name in ("a", "b", "c")]
+    _write_skill(library, "kept", "linked", "Old description.")
+    for home in homes[:2]:
+        (home / "skills").mkdir(parents=True)
+        (home / "skills" / "linked").symlink_to(library / "kept" / "linked")
+    (homes[2] / "skills").mkdir(parents=True)
+    (homes[2] / "config.yaml").write_text(f"skills:\n  external_dirs:\n    - {library}\n", encoding="utf-8")
+
+    for home in homes:
+        assert "linked: Old description." in _as(home, _index)
+    skills_refresh.refresh()
+    assert {str(home / "skills") for home in homes} <= {root for _walk, root in skills_refresh._last_walks.seen}
+    for n, writer in enumerate((homes[0], homes[2])):
+        _as(writer, _manage, "edit", "linked", content=_content("linked", f"Description {n}."))
+        for home in homes:
+            assert f"linked: Description {n}." in _as(home, _index)
+
+
+def test_deleting_a_library_skill_removes_it_where_it_was_linked(shared, tmp_path):
+    home = tmp_path / "home"
+    (home / "skills" / "mine").symlink_to(shared / "ops" / "ops-1")
+    _index(), skills_refresh.refresh()
+    shutil.rmtree(shared / "ops" / "ops-1")
+    pb.clear_skills_system_prompt_cache(written=shared / "ops" / "ops-1")
+    kept = _index()
+    assert "ops-1" not in kept and kept == _from_scratch()
+
+
+@pytest.mark.parametrize("ours", ["local", "shared"])
+def test_a_body_edit_that_makes_two_copies_differ_takes_the_bare_name_away(shared, tmp_path, ours):
+    root = shared if ours == "shared" else tmp_path / "home" / "skills"
+    for at in (root / "arxiv", root / "research" / "arxiv"):
+        at.mkdir(parents=True)
+        (at / "SKILL.md").write_text(_content("arxiv", "Find papers."), encoding="utf-8")
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    before = _index()
+    skills_refresh.refresh()
+    skill = root / "arxiv" / "SKILL.md"
+    skill.write_text(_content("arxiv", "Find papers.", "New steps."), encoding="utf-8")
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True, written=skill.parent)
+    kept = _index(), _index("subagent", "ops-2")
+    assert kept[0] != before
+    assert kept == (_from_scratch(), _from_scratch("subagent", "ops-2"))
+
+
+def test_a_skill_written_inside_another_shows_at_once(shared):
+    _index()
+    for description in ("Use for child tasks.", "Use for other child tasks."):
+        _manage("write_file", "ops-1", file_path="child/SKILL.md", file_content=_content("child", description))
+        assert f"child: {description}" in _index()
+
+
+def test_a_header_no_row_can_be_made_of_costs_only_that_skill(shared):
+    _index()
+    _manage("edit", "ops-1", content="---\nname: ops-1\ndescription: Operate.\nplatforms: true\n---\n\nSteps.\n")
+    kept = _index()
+    assert "ops-1:" not in kept and "ops-2: Operate 2." in kept
+    assert kept == _from_scratch()

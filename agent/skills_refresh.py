@@ -44,13 +44,15 @@ _T = TypeVar("_T")
 
 class SkillsManifest(dict):
     """``{relative path: file version}`` of a root's SKILL.md and DESCRIPTION.md files, plus what the same
-    walk saw of the root's other Markdown outside skill packages (legacy flat ``<name>.md`` skills)."""
+    walk saw of the root's other Markdown outside skill packages (legacy flat ``<name>.md`` skills), and
+    ``places``: the root and every link below it, each with the real path it led to."""
 
-    __slots__ = ("markdown",)
+    __slots__ = ("markdown", "places")
 
     def __init__(self) -> None:
         super().__init__()
         self.markdown: list[str] = []
+        self.places: list[tuple[str, str]] = []
 
 
 class _Kept:
@@ -149,6 +151,30 @@ def _recent(started: float) -> bool:
     return time.monotonic() - started < SETTLED_MAX_AGE_SECONDS
 
 
+def _within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(os.path.join(folder, ""))
+
+
+def _seen_at(places: dict[str, list[tuple[str, str]]], written: Path) -> dict[str, set[Path]]:
+    """root -> the folders below it that show the skill folder *written*: profiles link the same skill into their
+    own trees. *places*: ``SkillsManifest.places`` by root; they still tell where a deleted folder was."""
+    at, real = str(written), {os.path.realpath(written)}
+    for path, target in (place for found in places.values() for place in found):
+        if _within(at, path):
+            real.add(target + at[len(path):])
+        elif _within(path, at):
+            real.add(target)
+    spots: dict[str, set[Path]] = {}
+    for root, found in places.items():
+        for path, target in found:
+            for changed in real:
+                if not (_within(changed, target) or _within(target, changed)):
+                    continue
+                spot = Path(path + changed[len(target):])  # a link to something inside the folder: the link
+                spots.setdefault(root, set()).add(spot.parent if spot.suffix == ".md" else spot)
+    return spots
+
+
 def _current_walks() -> Optional[_Walks]:
     """The last pass's folder walks with the skills this process wrote since walked again, or None when they are
     old or a write did not say which folder it touched."""
@@ -163,18 +189,18 @@ def _current_walks() -> Optional[_Walks]:
         return walks
     seen = dict(walks.seen)
     for folder in folders:
-        roots = {Path(root) for _walk, root in seen}
-        if roots.isdisjoint(folder.parents):
-            if not roots.isdisjoint(Path(os.path.realpath(folder)).parents):
-                return None  # the pass reached it by another path
-            continue  # a skill of a library this process does not list
+        places = {root: found.places for (_walk, root), found in seen.items() if isinstance(found, SkillsManifest)}
+        spots = _seen_at(places, folder)
         for (walk, root), found in list(seen.items()):
-            if Path(root) in folder.parents:
-                rewalk = REWALKS.get(walk)
-                if rewalk is None:
-                    del seen[walk, root]
-                else:
-                    seen[walk, root] = rewalk(found, Path(root), folder)
+            if root in places and root not in spots:
+                continue
+            changed, rewalk = spots.get(root, set()), REWALKS.get(walk)
+            if rewalk is None or not all(Path(root) in spot.parents for spot in changed):
+                del seen[walk, root]
+                continue
+            for spot in changed:
+                found = rewalk(found, Path(root), spot)
+            seen[walk, root] = found
     patched = walks._replace(seen=seen, writes=writes)
     with _lock:
         if _last_walks is walks:
@@ -203,9 +229,9 @@ def settled(key: tuple, compute: Callable[[], Any]) -> Any:
     return value
 
 
-def last_walked(walk: Callable[[Path], _T], folder: Path) -> Optional[_T]:
-    """What the newest full pass (and the writes of this process since) saw of *folder*."""
-    return _last_walks.seen.get((inspect.unwrap(walk), str(folder)))
+def last_walked(walk: Callable[[Path], _T]) -> dict[str, _T]:
+    """What *walk* saw of each folder in the newest full pass (and the writes of this process since)."""
+    return {folder: found for (made_by, folder), found in _last_walks.seen.items() if made_by is inspect.unwrap(walk)}
 
 
 def expire(folder: Optional[Path] = None, *, index: bool = True) -> None:

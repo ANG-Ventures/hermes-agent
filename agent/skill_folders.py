@@ -38,11 +38,21 @@ _T = TypeVar("_T")
 WALKED: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("skills_refresh_walked", default=None)
 
 
-def walk(top: str) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
-    """``os.walk(top, followlinks=True)``: the caller prunes by editing the folder list in place."""
+def read_walk(top: str, links: list[str]) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
+    """:func:`walk` that reads every folder, whatever is kept."""
+    if os.path.islink(top):
+        links.append(top)
+    for folder, dirs, files in os.walk(top, followlinks=True):
+        links += [path for name in (*dirs, *files) if os.path.islink(path := os.path.join(folder, name))]
+        yield folder, dirs, tuple(files)
+
+
+def walk(top: str, links: Optional[list[str]] = None) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
+    """``os.walk(top, followlinks=True)``: the caller prunes by editing the folder list in place. The links met on
+    the way are added to *links*."""
+    links = [] if links is None else links
     if not _SIGNED:
-        for folder, dirs, files in os.walk(top, followlinks=True):
-            yield folder, dirs, tuple(files)
+        yield from read_walk(top, links)
         return
     with _LOCK:
         kept = _KEPT.get(top, {})
@@ -61,6 +71,7 @@ def walk(top: str) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
                 # Before the listing: a change made while it is read moves the signature.
                 settled = not mtime_is_racy(max(st.st_mtime_ns, st.st_ctime_ns))
                 dirs, files, linked = _list(folder)
+                links += [os.path.join(folder, name) for name in linked]
                 if settled and not linked:
                     seen[folder] = (signature, dirs, files)
         except OSError:  # gone or unreadable: skipped, as os.walk does
@@ -73,16 +84,18 @@ def walk(top: str) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
             publish_lru(_KEPT, top, seen, _KEPT_ROOTS)
 
 
-def _list(folder: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-    """(folders, files, whether one is a link: its target can change kind and leave *folder* untouched). An entry
-    that cannot be told counts as a link: its folder is listed again next time."""
-    dirs, files, linked = [], [], False
+def _list(folder: str) -> tuple[tuple[str, ...], tuple[str, ...], list[str]]:
+    """(folders, files, the links among them: a link's target can change kind and leave *folder* untouched). An
+    entry that cannot be told counts as a link: its folder is listed again next time."""
+    dirs, files, linked = [], [], []
     with os.scandir(folder) as entries:
         for entry in entries:
             try:
-                linked = linked or entry.is_symlink()
+                is_link = entry.is_symlink()
             except OSError:
-                linked = True
+                is_link = True
+            if is_link:
+                linked.append(entry.name)
             try:
                 is_dir = entry.is_dir()
             except OSError:

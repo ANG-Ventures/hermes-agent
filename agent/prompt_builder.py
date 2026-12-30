@@ -1291,8 +1291,11 @@ def _manifest_after_write(
     above = [folder, *folder.parents][:len(folder.relative_to(skills_dir).parts)]
     hidden = any(at.name in EXCLUDED_SKILL_DIRS or (
         at.name in SKILL_SUPPORT_DIRS and str(at.parent.relative_to(skills_dir) / "SKILL.md") in before) for at in above)
+    links: list[str] = []
     if not hidden:
-        _add_to_manifest(manifest, os.walk(folder, followlinks=True), root, {}, {})
+        _add_to_manifest(manifest, skill_folders.read_walk(str(folder), links), root, {}, {})
+    manifest.places = [place for place in before.places if folder not in (at := Path(place[0]), *at.parents)]
+    manifest.places += [(link, os.path.realpath(link)) for link in links]
     return manifest
 
 
@@ -1303,7 +1306,9 @@ def _walk_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
     with _MANIFEST_DIGESTS_LOCK:
         known: dict = _MANIFEST_DIGESTS.get(skills_dir_str, {})
     seen: dict = {}
-    _add_to_manifest(manifest, skill_folders.walk(skills_dir_str), skills_dir_str, known, seen)
+    links = [skills_dir_str]
+    _add_to_manifest(manifest, skill_folders.walk(skills_dir_str, links), skills_dir_str, known, seen)
+    manifest.places = [(link, os.path.realpath(link)) for link in links]
     with _MANIFEST_DIGESTS_LOCK:  # only files that still exist: no growth across deletes; no entry for an empty root
         if seen:
             _MANIFEST_DIGESTS[skills_dir_str] = seen
@@ -1321,14 +1326,23 @@ _build_skills_manifest = skill_folders.once_per_pass(_walk_skills_manifest, _man
 def _index_row_unchanged(folder: Path) -> bool:
     """Whether the skill at *folder*, just written, still has the index row the last pass gave it: most
     writes change a skill's body or a file beside it. False when that cannot be told."""
-    skill_md = folder / "SKILL.md"
-    manifests = ((root, skills_refresh.last_walked(_build_skills_manifest, root)) for root in folder.parents)
-    walked = [version for root, manifest in manifests if manifest is not None
-              and (version := manifest.get(str(skill_md.relative_to(root))))]
-    before = known_skill_parse(str(skill_md), os.fspath(get_hermes_home() / "cache" / "skill_parse_cache.json"))
-    if not walked or before is None or any(tuple(version[:-1]) != before[0] for version in walked):
+    skill_md, walked = folder / "SKILL.md", skills_refresh.last_walked(_build_skills_manifest)
+    known = known_skill_parse(str(skill_md), os.fspath(get_hermes_home() / "cache" / "skill_parse_cache.json"))
+    texts: set[str] = set()
+    if known is None:
         return False
-    return skill_md.is_file() and _parse_skill_file(skill_md, limit=_SKILL_PROMPT_DESC_LIMIT_MAX) == before[1:]
+    for root in (root for root in folder.parents if str(root) in walked):
+        before, rel = walked[str(root)], str(skill_md.relative_to(root))
+        after = _manifest_after_write(before, root, folder)
+        # Any other difference is a skill inside this one, written by its path.
+        if not (rel in before and rel in after) or tuple(before[rel][:-1]) != known[0] or any(
+                before.get(path) != after.get(path) for path in {*before, *after} - {rel}):
+            return False
+        texts |= {before[rel][-1], after[rel][-1]}
+    # One of identical copies under a root wins the name; once they differ, or start to match, it resolves anew.
+    if not texts or any(sum(version[-1] in texts for version in found.values()) > 1 for found in walked.values()):
+        return False
+    return _parse_skill_file(skill_md, limit=_SKILL_PROMPT_DESC_LIMIT_MAX) == known[1:]
 
 
 # root -> (its SKILL.md files by manifest, the ones the index lists: a link back up the tree is followed once)
@@ -1693,11 +1707,16 @@ _CATALOGS_MAX = 16
 
 def _edited_catalog(kept: _Catalog, files: frozenset) -> Optional[_Catalog]:
     """*kept* with the skills edited since read again, or None when more changed than their text: a skill added,
-    removed or renamed, or one that shares a name (which copy wins can depend on the text)."""
+    removed, renamed or unreadable, or one that shares a name (which copy wins can depend on the text)."""
     edited = {version[:2] for version in files - kept.files}
     if edited != {version[:2] for version in kept.files - files}:
         return None
     rows, at = list(kept.rows), {(str(entry["root"]), entry["rel"]): i for i, (entry, _) in enumerate(kept.rows)}
+    copies: dict[tuple, set[str]] = {}  # (root, digest) -> the files with that text
+    for version in kept.files | files:
+        copies.setdefault((version[0], version[-1]), set()).add(version[1])
+    if any(len(copies[version[0], version[-1]]) > 1 for version in kept.files ^ files):
+        return None
     for root, rel in edited:
         if os.path.basename(rel) != "SKILL.md":
             continue
@@ -1706,7 +1725,10 @@ def _edited_catalog(kept: _Catalog, files: frozenset) -> Optional[_Catalog]:
             return None
         before = rows[i][0]
         frontmatter, desc = _parse_skill_file(before["path"], limit=kept.desc_limit)
-        entry = {**before, **_build_snapshot_entry(before["path"], before["root"], frontmatter, desc)}
+        try:
+            entry = {**before, **_build_snapshot_entry(before["path"], before["root"], frontmatter, desc)}
+        except (TypeError, ValueError, AttributeError):  # no row can be made of it: the full scan leaves it out
+            return None
         if _entry_name(entry) != before["name"]:
             return None
         rows[i] = entry, frontmatter
