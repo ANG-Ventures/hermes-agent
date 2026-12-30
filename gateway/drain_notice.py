@@ -307,16 +307,17 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
 async def _put_in_work(runner: Any, adapter: Any, event: Any) -> None:
     from gateway.fork_ext.restart_followups import mark_in_work
     state, files = kept(runner), []
-    for path in getattr(event, "_followup_files", ()):
-        try:
-            marked = await asyncio.to_thread(mark_in_work, path, state.boot)
-        except OSError:
-            logger.warning("restart follow-up %s could not be marked as in work", path, exc_info=True)
-            marked = path
-        state.queued.discard(path)
-        state.queued.add(marked)
-        state.in_work[marked] = _InWork(event, adapter, {runner._session_key_for_source(event.source)})
-        files.append(marked)
+    async with state.lock:  # a load in between would find the new name, know it from nowhere and queue it again
+        for path in getattr(event, "_followup_files", ()):
+            try:
+                marked = await asyncio.to_thread(mark_in_work, path, state.boot)
+            except OSError:
+                logger.warning("restart follow-up %s could not be marked as in work", path, exc_info=True)
+                marked = path
+            state.queued.discard(path)
+            state.queued.add(marked)
+            state.in_work[marked] = _InWork(event, adapter, {runner._session_key_for_source(event.source)})
+            files.append(marked)
     event._followup_files = tuple(files)
     if files and (state.settling is None or state.settling.done()):
         state.settling = runner._retain_background_task(asyncio.create_task(_settle(runner)))
@@ -327,6 +328,15 @@ async def _forget(state: _Kept, path: str) -> None:
     if state.in_work.pop(path, None) is not None:
         await asyncio.to_thread(acknowledge_followup, path)
         state.queued.discard(path)
+
+
+def nobody_was_told(runner: Any, event: Any) -> None:
+    """The turn on *event* failed and so did its error notice: an idle chat is no answer. Its files stay for the
+    next process, not for this one, which would try in a loop."""
+    for path in getattr(event, "_followup_files", ()) if runner is not None else ():
+        if kept(runner).in_work.pop(path, None) is not None:
+            logger.warning("PHASE=restart_followup_unanswered: the turn failed and its sender could not be told; "
+                           "the message is offered again after the next start")
 
 
 async def _settle(runner: Any) -> None:

@@ -903,3 +903,82 @@ def test_a_served_profiles_own_setting_wins(home, launch, served):
     assert restart_notices_off(runner, source) is not launch
     source.profile = "other"
     assert restart_notices_off(runner, source) is not served
+
+
+async def _failed_turn(home, monkeypatch, notice_error):
+    """A stored message whose turn raises; *notice_error*: the platform does not take the error notice."""
+    old = await _started(home)
+    old.drain()
+    await old.write("one")
+    await old.stop()
+    life = _Life(home, False)
+
+    async def _raise(event, source, quick_key, run_generation):
+        life.turns.append(event)
+        raise RuntimeError("no network")
+
+    send = life.adapter.send
+
+    async def _send(*args, **kwargs):
+        if notice_error is None:
+            return await send(*args, **kwargs)
+        if isinstance(notice_error, Exception):
+            raise notice_error
+        return notice_error
+
+    life.runner._handle_message_with_agent = _raise
+    monkeypatch.setattr(life.adapter, "send", _send)
+    await life.start()
+    await async_wait_until(lambda: life.turns and not kept(life.runner).in_work, what="the end of the failed turn")
+    return life
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("no network"), SendResult(success=False, error="no network")],
+                         ids=["raises", "refused"])
+async def test_a_failed_turn_nobody_was_told_of_is_offered_again(home, monkeypatch, error):
+    life = await _failed_turn(home, monkeypatch, error)
+    assert len(_spooled()) == 1 and life.sent == []
+    await life.runner._load_restart_followups()
+    assert not life.runner._startup_restore_queue  # by the next process, not in a loop by this one
+    await life.stop()
+    after = await _started(home)
+    await after.answered("one")
+    await _emptied()
+    await after.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_its_sender_was_told_of_is_done(home, monkeypatch):
+    life = await _failed_turn(home, monkeypatch, None)
+    assert len(life.sent) == 1
+    await _emptied()
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_load_during_the_hand_over_does_not_queue_the_message_twice(home, monkeypatch):
+    old = await _started(home)
+    old.drain()
+    await old.write("one")
+    await old.stop()
+    life = _Life(home, False)
+    mark, renamed, go = rf.mark_in_work, threading.Event(), threading.Event()
+
+    def _slow(path, boot):
+        marked = mark(path, boot)
+        renamed.set()
+        assert go.wait(30)
+        return marked
+
+    monkeypatch.setattr(rf, "mark_in_work", _slow)
+    await life.start()
+    await async_wait_until(renamed.is_set, what="the rename")
+    load = asyncio.create_task(load_kept(life.runner))
+    await asyncio.sleep(0.3)  # health: allow HX013 -- time for the load to read the folder, if nothing holds it
+    go.set()
+    records, _stale = await load
+    assert records == []
+    await life.answered("one")
+    await _settled(life)
+    await life.stop()
