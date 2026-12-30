@@ -176,8 +176,8 @@ def _check_runs(gh: GhFn, repo: str, sha: str):
     None when unreadable or longer than CHECK_PAGES pages (a red run past the cut must not read green)."""
     items: list = []
     for page in range(1, CHECK_PAGES + 1):
-        runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100" + (f"&page={page}" if page > 1 else ""))
-        got = (runs or {}).get("check_runs")
+        runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100" + (f"&page={page}" if page > 1 else "")) or {}
+        got = runs.get("check_runs")
         if not isinstance(got, list) or not all(isinstance(r, dict) for r in got):
             return None
         items += got

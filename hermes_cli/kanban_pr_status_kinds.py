@@ -13,6 +13,7 @@ Every reader of commit statuses goes through here (tests/hermes_cli/test_kanban_
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Optional
 
@@ -104,3 +105,22 @@ def without_review(payload: dict, repo: str, timeout: float) -> tuple:
     if state == "UNSTABLE" and all(isinstance(r, dict) and _state(r) in _GREEN for r in rest):
         state = None if unknown else "CLEAN"  # None: unknown, so the guard holds and the next tick asks again
     return state, rest
+
+
+# The check-run title Prism writes when its round cap is spent at this head (home#12163 @ 94859564).
+_PRISM_CAP_RE = re.compile(r"no further review|round cap", re.IGNORECASE)
+
+
+def prism_text(title: object) -> str:
+    """t_265197b1: a failing Prism check at a head the labeller graded all-zero is not a red of the PR."""
+    if _PRISM_CAP_RE.search(str(title or "")):
+        return "Prism: no further review at this head (operator finalizes)"
+    return "Prism check failed"
+
+
+def split_review(red: list) -> tuple[list, list]:
+    """(the red check runs that are CI, what to tell the owner of the App's own). An open finding is not told: the
+    review says it. A spent round cap is: the operator has to act."""
+    mine = [((r.get("output") or {}).get("title"), r.get("html_url") or "") for r in red if is_review_run(r)]
+    return ([r for r in red if not is_review_run(r)],
+            [f"{prism_text(title)} <{url}>" for title, url in mine if _PRISM_CAP_RE.search(str(title or ""))])
