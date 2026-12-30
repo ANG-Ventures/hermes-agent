@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from agent import execution
 from agent.build_stage_clock import substage
+from agent.secret_scope import secret_reads_hold, trace_secret_reads
 from tools import context as tool_context, schema_sanitizer
 from tools.registry import (
     CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
@@ -79,7 +80,8 @@ def _record_resolved_names(tool_defs: list[dict[str, Any]]) -> None:
 _tool_defs_cache: dict[tuple, list[dict[str, Any]]] = {}
 
 
-_tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
+# cache key -> time.monotonic() deadline, and the secrets the list was built with (``trace_secret_reads``)
+_tool_defs_expiry: dict[tuple, tuple[float, dict[str, object]]] = {}
 
 
 _tool_defs_cache_lock = threading.Lock()
@@ -102,11 +104,25 @@ def _clear_tool_defs_cache() -> None:
 
 
 def _live_tool_defs_entry(cache_key: tuple) -> Optional[list[dict[str, Any]]]:
-    """The memoized list for *cache_key* unless missing or past its verdict expiry. Caller holds the lock."""
+    """The memoized list for *cache_key* unless missing, past its verdict expiry or built with other secrets.
+    Caller holds the lock."""
     cached = _tool_defs_cache.get(cache_key)
-    if cached is None or time.monotonic() >= _tool_defs_expiry.get(cache_key, float("inf")):
+    deadline, reads = _tool_defs_expiry.get(cache_key, (float("inf"), {}))
+    if cached is None or time.monotonic() >= deadline or not secret_reads_hold(reads):
         return None
     return cached
+
+
+def _names(tool_defs: list[dict[str, Any]]) -> set[str]:
+    return {t["function"]["name"] for t in tool_defs}
+
+
+def _overtaken_by(cache_key: tuple, before: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
+    """The list for other secrets that was kept since *before* was looked up, if there is one. Caller holds the lock."""
+    newer = _tool_defs_cache.get(cache_key)
+    if newer is None or newer is before or time.monotonic() >= _tool_defs_expiry[cache_key][0]:
+        return None
+    return newer if _live_tool_defs_entry(cache_key) is None else None
 
 
 def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
@@ -133,20 +149,30 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     # fingerprints it sees over its lifetime (#19251).
     with _tool_defs_cache_lock:
         cached = _live_tool_defs_entry(cache_key) if cache_key is not None else None
+        before = _tool_defs_cache.get(cache_key)
     if cached is None:
-        with check_fn_verdict_window() as verdict_expiry:
+        with check_fn_verdict_window() as verdict_expiry, trace_secret_reads() as reads:
             result = compute()
         if cache_key is None:
             return list(result)
         with _tool_defs_cache_lock:
+            newer = _overtaken_by(cache_key, before)
+        if newer is not None:
+            before = newer
+            if _names(newer) - _names(result):  # its answers are newer than some of ours: ask once more
+                with check_fn_verdict_window() as verdict_expiry, trace_secret_reads() as reads:
+                    result = compute()
+        with _tool_defs_cache_lock:
             cached = _live_tool_defs_entry(cache_key)  # another thread may have filled it meanwhile
-            if cached is None:
+            if cached is None and _overtaken_by(cache_key, before) is not None:
+                cached = result  # not kept: it would hide the newer answers from the sessions after this one
+            elif cached is None:
                 if cache_key not in _tool_defs_cache and len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
                     evicted = next(iter(_tool_defs_cache))
                     _tool_defs_cache.pop(evicted)
                     _tool_defs_expiry.pop(evicted, None)
                 _tool_defs_cache[cache_key] = cached = result
-                _tool_defs_expiry[cache_key] = verdict_expiry[0]
+                _tool_defs_expiry[cache_key] = verdict_expiry[0], reads
     else:
         _record_resolved_names(cached)
     # Always a shallow copy: run_agent appends memory/LCM schemas to its list; a
@@ -362,7 +388,7 @@ _DYNAMIC_SCHEMA_REWRITERS = {
 def _apply_dynamic_schemas(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Apply _DYNAMIC_SCHEMA_REWRITERS in list order; the availability set is a
     snapshot taken before any rewrite (no rewriter's inputs are droppable)."""
-    available = {t["function"]["name"] for t in tool_defs}
+    available = _names(tool_defs)
     out = []
     for td in tool_defs:
         rewrite = _DYNAMIC_SCHEMA_REWRITERS.get(td["function"]["name"])

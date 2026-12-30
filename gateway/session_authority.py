@@ -28,7 +28,7 @@ from gateway import session_input_cancel, session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
-from gateway.session_ingress_context import claim_when_linked
+from gateway.session_ingress_context import RelayLinkDown, TurnNotStarted, claim_when_linked
 from gateway.session_persistence import authority_persistence
 from gateway.session_busy_controls import accept_person_input
 from gateway.session_runtime_workers import cancel_turn_warmup, track_mutation, tracked_write
@@ -229,6 +229,8 @@ class SessionAuthority:
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
         self.paused_by_drain = {}  # session -> ref: its drain exited because the gateway was draining
+        self.paused_by_link = {}  # session -> ref: its drain stopped waiting for a relay link
+        self.claimed = {}  # admission -> its claim, until the turn ends: an unstarted one can be returned
         # Stops accepted for a running generation whose agent does not exist yet
         # (first-turn construction); consumed by adopt_agent, keyed session -> generation.
         self.pending_stops = {}
@@ -1677,6 +1679,34 @@ class SessionAuthority:
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
+    def _pause_for_link(self, ref, live, down):
+        """The drain stopped waiting for *down*'s link (the gateway stops, or ``RELAY_LINK_MAX_WAIT_S``): its
+        rows stay queued and are claimed at the next link (``resume_link_waits``) or the next start. False when
+        the link is there after all, and the drain goes on."""
+        if self._drain_stopping(ref, live):
+            return True
+        self.paused_by_link[ref.session_id] = ref
+        if down.transport.is_platform_ready(down.platform):  # back between the wait's end and this line
+            del self.paused_by_link[ref.session_id]
+            return False
+        import logging
+        logging.getLogger(__name__).warning(
+            'Session %s waits for its relay link no longer; its messages stay queued and run when the link is '
+            'back', ref.session_id)
+        self._pause(ref, 'relay_link_down')
+        return True
+
+    async def _unstart(self, ref, live, row, down):
+        """Give back the claim of *row*, whose turn found no link before anything of it ran, and leave it
+        queued as ``_pause_for_link`` does. True when the link is there after all: the drain claims it again."""
+        claimed = self.claimed.pop(row['admission_id'])
+        await self._return_claim(authority_persistence(self), claimed)
+        with live.event_stream.lock:
+            live.event_stream.execution = {}
+            live.event_stream.turn_segments = None
+        self._publish_pending(ref)
+        return not self._pause_for_link(ref, live, down)
+
     async def _return_claim(self, store, claimed):
         """Undo a committed claim whose turn never started, retried every second for as long as the
         handover's join waits for this task."""
@@ -1760,6 +1790,10 @@ class SessionAuthority:
                     refusing = None
                 try:
                     row, first = await claim_when_linked(self, ref, live)
+                except RelayLinkDown as down:
+                    if self._pause_for_link(ref, live, down):
+                        return None
+                    continue
                 except AuthorityRefusal as exc:
                     if exc.reason == 'queue_held':  # the store holds a row this view does not name: read it
                         await session_queue_hold.restore(self, ref, live)
@@ -1875,6 +1909,8 @@ class SessionAuthority:
                 return None, 'settled_unknown'
             self._pause(ref, 'unknown_execution')
             raise
+        except TurnNotStarted:
+            raise  # no failure of the turn: its claim goes back to the queue (``_unstart``)
         except Exception:
             import logging
             logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])

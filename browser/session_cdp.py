@@ -9,6 +9,7 @@ from typing import Optional
 
 from agent.proxy_bypass import loopback_request_kwargs
 from agent.redaction.cdp_path import redact_cdp_url
+from agent.secret_scope import note_secret_read
 from browser import named
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ def env_cdp_url() -> str:
     (``os.environ`` holds the launch profile's value)."""
     from agent.secret_scope import current_secret_scope, get_secret, serves_routed_profile
     if serves_routed_profile():
+        note_secret_read("BROWSER_CDP_URL")
         value = (current_secret_scope() or {}).get("BROWSER_CDP_URL")
     else:
         value = get_secret("BROWSER_CDP_URL")
