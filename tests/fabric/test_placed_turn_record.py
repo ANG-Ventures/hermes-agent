@@ -372,20 +372,20 @@ def test_a_waiting_line_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
     import os
     whole = os.write
     monkeypatch.setattr(fabric_turn.os, "write", lambda fd, data: whole(fd, data[:max(1, len(data) // 2)]))
-    entry = fabric_turn._entry("s1", "the code word is BANANA", "m1", None)
+    entry = waiting_entry("the code word is BANANA", "o1")
     assert fabric_turn.hold(tmp_path, "s1", entry) == [entry]
     monkeypatch.setattr(fabric_turn.os, "write", lambda fd, data: 0)
     with pytest.raises(OSError):
-        fabric_turn.hold(tmp_path, "s1", fabric_turn._entry("s1", "two", "m2", None))
+        fabric_turn.hold(tmp_path, "s1", waiting_entry("two", "o2"))
+
+
+def waiting_entry(text, owner):
+    return {"owner": owner, "message": text, "row": {"role": "user", "content": text}}
 
 
 def test_an_event_that_is_delivered_again_is_one_message(tmp_path, monkeypatch):
     """Prism d6977551b198: the gateway died while `m1` waited for its computer, and the platform, which had no
     answer, delivered `m1` again before the restart's own turn ran. It was sent as two messages."""
-    assert (fabric_turn._entry("s1", "a", "m1", None)["owner"] == fabric_turn._entry("s1", "a", "m1", None)["owner"]
-            != fabric_turn._entry("s2", "a", "m1", None)["owner"])
-    assert fabric_turn._entry("s1", "a", None, None)["owner"] != fabric_turn._entry("s1", "a", None, None)["owner"]
-
     async def steps(rig, store, key, session_id, turn):
         await killed_while_it_waits(rig, store, session_id, turn)
         again = turn("the code word is BANANA", [], message_id="m1")
@@ -394,12 +394,16 @@ def test_an_event_that_is_delivered_again_is_one_message(tmp_path, monkeypatch):
         assert spoken_rows(store.load_transcript(session_id, repair_alternation=False)) == [
             ("user", "the code word is BANANA"), ("assistant", "BANANA it is")]
     chat(tmp_path, monkeypatch, steps)
+    # one message by the platform's id of it, in its session; a message with no id is its own
+    assert (fabric_turn._entry("s1", "a", "m1", None)["owner"] == fabric_turn._entry("s1", "a", "m1", None)["owner"]
+            != fabric_turn._entry("s2", "a", "m1", None)["owner"])
+    assert fabric_turn._entry("s1", "a", None, None)["owner"] != fabric_turn._entry("s1", "a", None, None)["owner"]
 
 
 def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     """Prism e7283f4d5b49: every waiting message was released when the write of one failed, and the waiting file
     was the only copy the gateway had of the ones that were not written."""
-    one, two = (fabric_turn._entry("s1", text, mid, None) for text, mid in (("one", "m1"), ("two", "m2")))
+    one, two = waiting_entry("one", "o1"), waiting_entry("two", "o2")
     fabric_turn.hold(tmp_path, "s1", one)
     fabric_turn.hold(tmp_path, "s1", two)
 
