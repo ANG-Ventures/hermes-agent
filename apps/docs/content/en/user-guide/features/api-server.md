@@ -132,11 +132,18 @@ Seven days after the delete the gateway's maintenance removes them (it runs at s
 hourly, also with `sessions.auto_prune` off); until then the key behaves as below.
 
 - **Chat Completions:** an exact retry is refused with 409 `session_deleted` (a streaming
-  retry gets the same code in its error event): nothing runs again and the session is
+  retry gets it as `error.code` in its last chunk): nothing runs again and the session is
   not recreated. The key sent to any other session is refused as
   a conflict. Once the tombstones are removed, the key can name new work on a valid new target.
-- **Responses:** an exact retry replays the answer while the response store still holds
-  its replay record, and is refused with 409 `session_deleted` after that. The response
+- **Responses:** the delete also removes the session's stored responses and replay records
+  from the response store. An exact retry is refused with 409 `session_deleted` in the same
+  way (a streaming retry gets it as `error.code` in `response.failed`),
+  `GET /v1/responses/{id}` answers 404, and a request whose `previous_response_id` names a
+  deleted response is refused with 409 `session_deleted`, on `/v1/runs` too. A `conversation`
+  name that led to the deleted session starts a new conversation. A session that retention
+  pruned keeps its stored responses, and chaining from them still works. Deleting only the
+  first session of a compressed chat also removes the stored responses of the continuation
+  that lives on. The response
   store also has to keep the key's identity: settled identities are retained in a bounded
   number, and `DELETE /v1/responses/{id}` removes one at once. A key whose identity is
   gone answers 409 `admission_conflict`, even on a live session. Once its identity is
@@ -585,6 +592,12 @@ Poll the current run state. This is useful for dashboards that need status witho
 `model` echoes what the request asked for. On a completed run, `runtime` is the provider/model pair that actually served the turn — after a [fallback provider](fallback-providers.md) switch it names the fallback pair, so a cost-attribution poller books the run to the right provider. `usage.cache_read_tokens` / `usage.cache_write_tokens` are the session's prompt-cache reads and writes, so cached input is not priced as full-price input. `runtime` has the same shape as on `/v1/chat/completions` and `/v1/responses`: `route_source` says how the runtime was chosen (`global`, `raw_request`, `model_routes`), and a request that named a `model`/`provider` also gets `requested: {provider, model}` so the asked-for and served pairs can be compared. The `run.completed` event on the events stream carries the same `usage` and `runtime` fields.
 
 Statuses are retained briefly after terminal states (`completed`, `failed`, `cancelled`, or `interrupted`) for polling and UI reconciliation. When the gateway shuts down while a run is active, the run is persisted as `interrupted` (error `Gateway shutdown interrupted the run.`, terminal event `run.interrupted`) before the agent is asked to stop, so a durable run never survives a restart as `running`; a late result from the interrupted turn cannot overwrite it. A canonical run whose owner restarted mid-turn reports `unknown` instead, which is not terminal: later turns in that session wait until it is acknowledged with `POST /v1/runs/{run_id}/resolve-unknown` (below).
+
+When the user deletes a session, the runs that came from it go with it: this endpoint and
+`/events` answer 404 `run_not_found`, and an exact `Idempotency-Key` retry is refused with 409
+`session_deleted` for the rest of the key's 24 hours. (When only the continuation of a compressed
+chat is deleted, its run can still be polled, with an empty `output`.) While the state database cannot be read to
+check for that, a stored answer is refused with 503 `storage_unavailable`, here and on `/v1/responses`.
 
 While the gateway is still draining (a `hermes gateway stop`/`restart` or SIGTERM with a turn in flight), every non-terminal run additionally carries `shutdown_requested_at` (Unix seconds) from the moment new turns are refused. `status` stays `running` because the turn is still being served; a poller that sees the field knows the process is on its way out and the run will end `interrupted` at the latest when the drain budget expires. Terminal runs never gain the field.
 

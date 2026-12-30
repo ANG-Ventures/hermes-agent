@@ -19,7 +19,7 @@ from persistence.sqlite._state.holders import foreign_state_db_holders, read_onl
 from storage_errors import is_sqlite_lock_error
 from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _copy_progress_guard, _lock_wait_guard, _SQLiteBackupTimeout
 from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
-from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
+from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, zero_freed_pages
 
 from .._backend import _store_error, translated
 from ..authority.state_compat import read_state_compat_facts
@@ -472,6 +472,7 @@ def _restore_db_pages(src: Path, dst: Path, before_publish: Optional[Callable[[]
     dst_conn: Optional[sqlite3.Connection] = None
     try:
         dst_conn = connect_tracked(str(dst), tracking_path=dst)
+        zero_freed_pages(dst_conn)  # as every writer of state.db (``dbfile._connect_tracked_db``)
         # Fork (t_e8c62e86): this connection checkpoints and rewrites every page of a possibly live state.db, so it
         # needs the same macOS F_FULLFSYNC barrier as the owner's writer.
         _apply_macos_checkpoint_barrier(dst_conn)

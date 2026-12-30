@@ -1,4 +1,5 @@
 """Landing records and parity with a legacy release on a copy of the board."""
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ from gateway import kanban_owner_wake as wake
 from hermes_cli import kanban_after_merge as am, kanban_db as kb, kanban_db_capture as cap
 from hermes_cli import kanban_continuation as continuation, kanban_db_dispatch as dispatch
 from hermes_cli import kanban_db_graph as graph, kanban_linear_out as out, kanban_linear_relations as relations
-from hermes_cli import kanban_session_closeout as closeout, kanban_status_move as move
+from hermes_cli import kanban_release_readers as release_readers, kanban_session_closeout as closeout, kanban_status_move as move
 from tests.hermes_cli.test_kanban_after_merge import kanban_home, _oracle, _parent_with_pr
 
 
@@ -135,6 +136,31 @@ def test_linear_rebuild(board, kanban_home):
     assert [(k, a[k], b[k]) for k in a if a[k] != b[k]] == [
         ("tasks.close_kind", ["completed", None], [None, None]),
         ("task_link_releases", ["parent_closed_without_pr"], [])]
+    # Neither is missed. Both cards came back open, where close_kind is NULL by definition, and no edge came back, so
+    # there is nothing a release row could satisfy: the readers answer the same with the old rows put in.
+    assert kb.parent_links(rebuilt, ids[1]) == []
+    def read():
+        return kb.gating_parents(rebuilt, ids[1]), kb.unsatisfied_parents(rebuilt, ids[1]), move._parents_blocking_ready(rebuilt, ids[1])
+    without = read()
+    rebuilt.execute("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", ids)
+    assert read() == without == ([], [], [])
+
+
+def test_linear_rebuild_keeps_the_records_of_a_card_it_finds(board):
+    from tests.hermes_cli import test_kanban_linear_in as rig
+    db, enrollment = rig._new_board(kb.kanban_home(), "kept.db")
+    p, c = pair(db)
+    assert am.release_merged_edges(db, query_fn=_oracle("MERGED")) == [(p, c)]
+    assert kb.complete_task(db, p, summary="finished", metadata={"no_pr": True, "close_kind": "not_needed"})
+    rig._confirm_all(db, enrollment)
+    release = tuple(db.execute("SELECT * FROM task_link_releases").fetchone())
+    page = rig.lin.Page(tuple(rig._issue(issue, task_id=tid, title="from Linear")
+                              for issue, tid in [(rig.ISSUE_D, p), (rig.ISSUE_N, c)]), "end")
+    rig.lin.rebuild(db, enrollment, rig.FakeTransport({None: page}))
+    assert kb.get_task(db, p).title == "from Linear"
+    assert close_kind(db, p) == "not_needed"
+    assert tuple(db.execute("SELECT * FROM task_link_releases").fetchone()) == release
+    assert kb._parents_satisfied(db, c)
 
 
 @pytest.mark.parametrize("value,write", [("on", False), ("invalid", False), ("shadow", True)])
@@ -208,7 +234,9 @@ def test_capture_and_dashboard_share_landing_read(kanban_home):
     (kanban_home / "config.yaml").write_text("records: {landing: 'off'}\n")
     with kb.connect() as setup:
         parent, child = pair(setup)
-    with kb.connect() as conn, patch.object(kb.record_switch, "mode", wraps=kb.record_switch.mode) as mode:
+    # The age: a slow machine must not add a read.
+    with (kb.connect() as conn, patch.object(release_readers, "_LANDING_AGE_S", 3600),
+          patch.object(kb.record_switch, "mode", wraps=kb.record_switch.mode) as mode):
         for _ in range(50):
             assert set(cap.linear_required_by(conn, child)) == {parent, child}
             assert [row["id"] for row in move._parents_blocking_ready(conn, child)] == [parent]
@@ -229,6 +257,7 @@ def test_landing_reads_per_tick(board, kanban_home, monkeypatch):
         return mode(name, **kwargs)
 
     monkeypatch.setattr(kb.record_switch, "mode", count)
+    monkeypatch.setattr(release_readers, "_LANDING_AGE_S", 3600)
     for value in ("off", "on"):
         (kanban_home / "config.yaml").write_text(f"records: {{landing: '{value}'}}\n")
         reads.clear()
@@ -322,7 +351,8 @@ def test_shadow_delete_failure(board, kanban_home):
     board.execute("UPDATE task_runs SET metadata=replace(metadata, '4242', '4243') WHERE task_id=?", (p,))
     board.execute("PRAGMA max_page_count=" + str(board.execute("PRAGMA page_count").fetchone()[0] + 100))
     kb.link_tasks(board, p, c, kind="after-merge")
-    assert board.execute("SELECT 1 FROM task_link_releases").fetchone()
+    # The relink forgets the row in its own transaction, so the full file that stops a shadow write does not matter.
+    assert not board.execute("SELECT 1 FROM task_link_releases").fetchone()
     cfg.write_text("records: {landing: 'on'}\n")
     assert not kb._parents_satisfied(board, c)
     assert am.release_merged_edges(board, query_fn=_oracle("OPEN")) == []
@@ -345,3 +375,282 @@ def test_linear_overlay(board):
     assert kb.parent_links(board, c) == [(p, "after-merge")]
     assert tuple(board.execute("SELECT * FROM task_link_releases").fetchone()) == before
     assert kb.get_task(board, c).status == "ready"
+
+
+def switch(home, mode):
+    (home / "config.yaml").write_text(f"records: {{landing: '{mode}'}}\n")
+
+
+def test_relink_under_off_forgets_the_release(board):
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    switch(kb.kanban_home(), "off")
+    board.execute("UPDATE task_runs SET metadata=replace(metadata, '4242', '4243') WHERE task_id=?", (p,))
+    kb.link_tasks(board, p, c, kind="after-merge")
+    switch(kb.kanban_home(), "on")
+    with kb.connect_closing() as conn:
+        assert not kb._parents_satisfied(conn, c)
+        assert am.release_merged_edges(conn, query_fn=_oracle("OPEN")) == []
+
+
+def test_unlink_under_off_forgets_the_release(board):
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    switch(kb.kanban_home(), "off")
+    assert kb.unlink_tasks(board, p, c)
+    assert not board.execute("SELECT 1 FROM task_link_releases").fetchone()
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_unknown_close_kind_is_refused(board, mode):
+    from hermes_cli import kanban_card_state as landing
+    task = kb.create_task(board, title="closed")
+    landing.record_close(board, task, "duplicate")
+    switch(kb.kanban_home(), mode)
+    with pytest.raises(ValueError, match="mistyped"):
+        landing.record_close(board, task, "mistyped")
+    assert close_kind(board, task) == "duplicate"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("claimed,stored", [("external", "completed"), ("superseded", "completed"), ("mistyped", "completed"),
+                                            (["external"], "completed"), ("duplicate", "duplicate")])
+def test_metadata_cannot_claim_evidence(board, mode, claimed, stored):
+    switch(kb.kanban_home(), mode)
+    task = kb.create_task(board, title="closed")
+    assert kb.complete_task(board, task, summary="finished", metadata={"close_kind": claimed, "no_pr": True})
+    assert kb.latest_run(board, task).outcome == "completed"
+    assert close_kind(board, task) == stored
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_archive_of_a_vanished_card(board, mode):
+    switch(kb.kanban_home(), mode)
+    task = kb.create_task(board, title="gone")
+    board.execute("DELETE FROM tasks WHERE id=?", (task,))
+    assert kb.archive_task(board, task) is False
+
+
+def test_archive_of_a_card_reopened_under_off(board):
+    task = kb.create_task(board, title="again")
+    assert kb.complete_task(board, task, summary="local", metadata={"no_pr": True})
+    switch(kb.kanban_home(), "off")
+    assert kb.reopen_task(board, task, actor="apollo", reason="not finished")[0]
+    assert close_kind(board, task) == "completed"
+    switch(kb.kanban_home(), "on")
+    assert kb.archive_task(board, task)
+    assert close_kind(board, task) == "abandoned"
+
+
+def test_archive_keeps_the_reason_of_a_done_card(board):
+    task = kb.create_task(board, title="twice")
+    assert kb.complete_task(board, task, summary="same as another", metadata={"no_pr": True, "close_kind": "duplicate"})
+    assert kb.archive_task(board, task)
+    assert close_kind(board, task) == "duplicate"
+
+
+@pytest.mark.parametrize("first,then", [("off", "on"), ("on", "off")])
+def test_held_connection_follows_a_flip(board, monkeypatch, first, then):
+    """The linear-watch daemon reads through one connection for as long as it runs, and never ticks."""
+    p, c = pair(board)
+    board.execute("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", (p, c))
+    clock = [kb.time.monotonic()]
+    monkeypatch.setattr(kb.time, "monotonic", lambda: clock[0])
+    switch(kb.kanban_home(), first)
+    with kb.connect_closing(readonly=True) as held:
+        assert out._gating_parents(held, c) == ([] if first == "on" else [p])
+        switch(kb.kanban_home(), then)
+        clock[0] += 1   # the shortest dispatcher tick there is
+        assert out._gating_parents(held, c) == ([] if then == "on" else [p])
+
+
+def test_closeout_reads_the_switch_of_its_root(board, tmp_path, monkeypatch):
+    p, c = pair(board)
+    board.execute("UPDATE tasks SET status='review' WHERE id=?", (p,))
+    board.execute("INSERT INTO task_link_releases VALUES (?,?,1,'merged')", (p, c))
+    root, caller = kb.kanban_home(), tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(caller))
+
+    def open_parents():
+        return next(card["open_parents"] for card in closeout.load_cards(root, ["demo"])[0] if card["id"] == c)
+
+    switch(caller, "off")
+    assert open_parents() == []
+    switch(caller, "on")
+    switch(root, "off")
+    assert open_parents() == [p]
+
+
+def undo(capsys, *argv):
+    import argparse
+    from hermes_cli import kanban
+    parser = argparse.ArgumentParser()
+    kanban.build_parser(parser.add_subparsers())
+    capsys.readouterr()
+    rc = kanban.kanban_command(parser.parse_args(["kanban", *argv]))
+    said = capsys.readouterr()
+    return rc, said.out + said.err
+
+
+def test_undo_restores_the_old_form_on_every_board(board, capsys):
+    kb.create_board("second")
+    pairs = {}
+    for slug in ("default", "second"):
+        with kb.connect_closing(board=slug) as conn:
+            pairs[slug] = pair(conn)
+            assert am.release_merged_edges(conn, query_fn=_oracle("MERGED")) == [pairs[slug]]
+            done = kb.create_task(conn, title="done")
+            assert kb.complete_task(conn, done, summary="local", metadata={"no_pr": True})
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc == 1 and "set it to 'off' first" in said
+
+    switch(kb.kanban_home(), "off")
+    with kb.connect_closing() as conn:   # the fault: released, and yet waiting
+        assert not kb._parents_satisfied(conn, pairs["default"][1])
+    rc, said = undo(capsys, "records", "landing-undo")
+    assert rc == 0 and said.count("to change: 1 released edges, 1 release rows, 1 close kinds") == 2
+    assert not list(kb.kanban_home().rglob("*.before-landing-undo-*"))
+
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc == 0 and said.count("changed: 1 released edges, 1 release rows, 1 close kinds") == 2
+    from hermes_cli import kanban_records as records
+    for slug, (p, c) in pairs.items():
+        with kb.connect_closing(board=slug) as conn:
+            assert kb.parent_links(conn, c) == [(p, "derived-from")] and kb._parents_satisfied(conn, c)
+            assert not any(records.landing_left(conn).values())
+    backups = list(kb.kanban_home().rglob("*.before-landing-undo-*"))
+    assert len(backups) == 2
+    for backup in backups:   # each holds its board as it was
+        with kb.connect_readonly(backup) as conn:
+            assert all(n == 1 for n in records.landing_left(conn).values())
+    # Nothing is left: a second run changes nothing and copies nothing.
+    assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+    assert len(list(kb.kanban_home().rglob("*.before-landing-undo-*"))) == 2
+
+
+def test_undo_changes_nothing_without_its_backup(board, capsys, monkeypatch):
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    switch(kb.kanban_home(), "off")
+    before = records.landing_left(board)
+
+    def full(**kw):
+        raise OSError("no space")
+
+    monkeypatch.setattr(records.tempfile, "mkstemp", full)
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc == 1 and "nothing changed: OSError: no space" in said
+    assert records.landing_left(board) == before
+
+
+@pytest.mark.parametrize("missing", [("TABLE task_link_releases", "close_kind"), ("TABLE task_link_releases",), ("close_kind",)])
+def test_undo_leaves_a_board_from_before_the_records_byte_equal(board, capsys, missing):
+    """No table or no column: nothing to undo, and neither the count nor --apply may migrate the file."""
+    switch(kb.kanban_home(), "off")
+    kb.create_board("old")
+    path = kb.kanban_db_path(board="old")
+    with kb.connect_closing(path) as conn:
+        kb.create_task(conn, title="old card")
+        for what in missing:
+            conn.execute(f"DROP {what}" if what.startswith("TABLE") else f"ALTER TABLE tasks DROP COLUMN {what}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    kb._INITIALIZED_PATHS.clear()   # as in a new process: the next writable open would migrate
+    before = path.read_bytes()
+    for argv in ((), ("--apply",)):
+        rc, said = undo(capsys, "records", "landing-undo", *argv)
+        assert rc == 0 and said.count("0 released edges, 0 release rows, 0 close kinds") == 2, said
+        assert path.read_bytes() == before
+    assert not list(path.parent.glob("*before-landing-undo*"))
+
+
+def test_undo_refuses_a_pinned_board_of_another_home(board, capsys, tmp_path, monkeypatch):
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    other = tmp_path / "other"
+    other.mkdir()
+    switch(other, "on")   # not the switch this process reads
+    board.execute("VACUUM INTO ?", (str(other / "kanban.db"),))
+    switch(kb.kanban_home(), "off")
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX")  # kanban-sandbox: off — the sandbox ignores the pin under test; both homes are under tmp_path
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(other / "kanban.db"))
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc != 0 and "belongs to another home" in said
+    with kb.connect_readonly(other / "kanban.db") as conn:
+        assert records.landing_left(conn)["released edges"] == 1
+
+
+def test_undo_backup_keeps_the_locks_of_this_process(board, capsys):
+    """/kanban runs in the gateway, beside the dispatcher's connection: the backup may not drop that one's lock."""
+    import subprocess
+    import sys
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    path = kb.kanban_db_path()
+    assert board.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    board.execute("BEGIN IMMEDIATE")
+    with pytest.MonkeyPatch.context() as mp:   # stop after the backup: the change itself waits for the lock
+        mp.setattr(records, "undo_landing", lambda conn: {})
+        mp.setattr(kb, "connect_closing", lambda *a, **kw: nullcontext())
+        said = records._undo_board(path, apply=True)
+    assert "; backup " in said
+    other = subprocess.run([sys.executable, "-c", "import sqlite3,sys; sqlite3.connect(sys.argv[1], timeout=0)"
+                            ".execute('BEGIN IMMEDIATE')", str(path)], capture_output=True, text=True)
+    assert "database is locked" in other.stderr
+    board.execute("ROLLBACK")
+
+
+def test_undo_leaves_shadow_edges_alone(board, capsys):
+    """A shadow row says what would have been released; the edge itself was rewritten by the release, or never."""
+    p, c = pair(board)
+    board.execute("INSERT INTO task_link_releases VALUES (?,?,1,'shadow:merged')", (p, c))
+    switch(kb.kanban_home(), "off")
+    assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+    assert kb.parent_links(board, c) == [(p, "after-merge")]
+    assert not board.execute("SELECT 1 FROM task_link_releases").fetchone()
+
+
+@pytest.mark.usefixtures("kanban_home")
+@pytest.mark.parametrize("broken", ["default", "second"])
+def test_undo_goes_on_past_a_broken_board(capsys, broken):
+    switch(kb.kanban_home(), "on")
+    kb.create_board("second")
+    healthy = "second" if broken == "default" else "default"
+    with kb.connect_closing(board=healthy) as conn:
+        p, c = pair(conn)
+        assert am.release_merged_edges(conn, query_fn=_oracle("MERGED")) == [(p, c)]
+    bad = kb.kanban_db_path(broken)
+    for side in ("-wal", "-shm"):
+        bad.with_name(bad.name + side).unlink(missing_ok=True)
+    bad.write_bytes(b"not a database" * 500)
+    switch(kb.kanban_home(), "off")
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc == 1 and f"{bad}: nothing changed" in said
+    with kb.connect_closing(board=healthy) as conn:
+        assert kb.parent_links(conn, c) == [(p, "derived-from")]
+
+
+def test_undo_runs_in_the_same_second_keep_their_own_backup(board, capsys, monkeypatch):
+    """The second run finishes between the first one's choice of a name and its copy."""
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    switch(kb.kanban_home(), "off")
+    make, names = records.tempfile.mkstemp, []
+    monkeypatch.setattr(records.time, "strftime", lambda *a: "20270101T000000Z")
+
+    def make_and_overlap(**kw):
+        made = make(**kw)
+        names.append(made[1])
+        if len(names) == 1:
+            assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+        return made
+
+    monkeypatch.setattr(records.tempfile, "mkstemp", make_and_overlap)
+    assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+    assert len(set(names)) == 2
+    with kb.connect_readonly(kb.Path(names[1])) as conn:   # the copy taken before anything changed
+        assert records.landing_left(conn)["released edges"] == 1

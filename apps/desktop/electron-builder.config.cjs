@@ -53,6 +53,7 @@ function mustStoreMsix(value) {
 // never drift (see scripts/msix-shared.mjs).
 const {
   OUT_OF_STORE_PUBLISHER,
+  adminManagedBuild,
   artifactFileVersion,
   channelBuildRequest,
   releaseVersion,
@@ -99,7 +100,8 @@ const autoUpdateFeed = sideloadAutoUpdateFeed({
   light,
   channelRequest,
   publicUrl,
-  variant: process.env.HERMES_DESKTOP_VARIANT || ''
+  variant: process.env.HERMES_DESKTOP_VARIANT || '',
+  adminManaged: adminManagedBuild()
 })
 
 /** @satisfies {Configuration} */
