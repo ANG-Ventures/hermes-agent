@@ -29,8 +29,8 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import (
-    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, is_kept_incomplete,
-    manual_backup_destination, publish_private_tree, salvage_path)
+    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, kept_incomplete,
+    KEPT_INCOMPLETE_NAME, manual_backup_destination, publish_private_tree, salvage_path)
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
@@ -691,6 +691,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
     shared by ``hermes backup`` and the pre-update path so they can never drift.
     """
     sweep_backup_folders(hermes_root, out_path.parent, _PRE_UPDATE_BACKUPS_DIR)
+    own_archives = {path.resolve() for path in (out_path, *kept_incomplete(out_path))}
     # Innermost enclosing git checkout of the current dir: (its rel parts, clean tracked paths or None).
     checkouts: list[tuple] = []
     for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
@@ -729,7 +730,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             if _is_non_regular_path(fpath):
                 continue
             with suppress(OSError, ValueError):
-                if fpath.resolve() == out_path.resolve() or is_kept_incomplete(fpath):
+                if fpath.resolve() in own_archives:
                     continue
             yield fpath, rel
 
@@ -1872,7 +1873,8 @@ def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) ->
     """
     backups = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
                             and p.suffix.lower() == ".zip"
-                            and not p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX))
+                            and not p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX)
+                            and not KEPT_INCOMPLETE_NAME.fullmatch(p.name))
     return _prune_oldest(backups, keep, Path.unlink, what)
 
 

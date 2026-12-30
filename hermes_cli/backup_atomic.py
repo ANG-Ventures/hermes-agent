@@ -1,8 +1,10 @@
 """Atomic, owner-only publication of backup archives."""
 import errno
 import os
+import re
 import shutil
 import stat
+import time
 import zipfile
 import zlib
 from contextlib import contextmanager
@@ -13,8 +15,8 @@ from hermes_cli.backup_staging import staged_backup_file
 from utils import fsync_directory
 
 INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
-# Ends the zip comment of an archive a manual backup kept beside a good one.
-INCOMPLETE_MARK = b"\nIncomplete backup"
+# What a manual backup names an incomplete archive beside the good one: output stem, UTC time, pid.
+KEPT_INCOMPLETE_NAME = re.compile(r"(.+)\.incomplete-\d{8}T\d{6}Z-\d+(?:-\d+)?\.zip")
 _DIR_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
@@ -132,40 +134,44 @@ def salvage_path(out_path: Path) -> Path:
     return out_path.with_name(out_path.stem + INCOMPLETE_ZIP_SUFFIX)
 
 
-def is_kept_incomplete(path: Path) -> bool:
-    """Whether ``path`` is an archive that :func:`manual_backup_destination` kept, not one a user made there. A link
-    is the user's, whatever it leads to."""
-    if not path.name.endswith(INCOMPLETE_ZIP_SUFFIX) or path.is_symlink() or not path.is_file():
-        return False
+def kept_incomplete(out_path: Path) -> list[Path]:
+    """The incomplete archives of earlier manual backups to ``out_path``, by their names: to list them and to leave
+    them out of the next archive, never to replace one."""
+    named = ((path, KEPT_INCOMPLETE_NAME.fullmatch(path.name)) for path in sorted(out_path.parent.glob("*.zip")))
+    return [path for path, name in named if name and name[1] == out_path.stem and path.is_file() and not path.is_symlink()]
+
+
+def _claim(path: Path) -> bool:
+    """Create ``path`` empty and owner-only; False when anything, a link too, already has that name."""
     try:
-        with zipfile.ZipFile(path) as zf:
-            return zf.comment.endswith(INCOMPLETE_MARK)
-    except (OSError, zipfile.BadZipFile):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
         return False
+    return True
 
 
 def manual_backup_destination(partial: Path, out_path: Path, errors: list[str]) -> Path:
     """Where the finished archive ``partial`` of a manual backup goes. An archive already at ``out_path`` is
-    replaced only by one that is complete and reads back whole; any other is marked and goes to :func:`salvage_path`,
-    or to the next number where that holds anything but an archive marked so (it may be a good backup). What the
-    read found is added to ``errors``. With nothing at ``out_path`` there is nothing to lose: it goes there."""
-    if not out_path.exists():
-        return out_path
-    if not errors:
+    replaced only by one that is complete and reads back whole; what that read found is added to ``errors``. Any
+    other replaces no file: it goes to ``out_path`` when that is free, else to a new name beside it, created here."""
+    if len(kept := kept_incomplete(out_path)) > 3:
+        size = sum(path.stat().st_size for path in kept)
+        print(f"\n{len(kept)} incomplete archives of earlier backups are in {out_path.parent} ({size / 1e6:,.1f} MB). "
+              "Remove the ones you do not need:\n" + "\n".join(f"  {path.name}" for path in kept))
+    if not errors and out_path.exists():
         try:
             with zipfile.ZipFile(partial) as zf:
                 errors += _find_corrupt_members(zf, zf.namelist())
         except (OSError, zipfile.BadZipFile) as exc:
             errors.append(f"the new archive cannot be read back: {exc}")
-    if not errors:
+    if not errors or _claim(out_path):
         return out_path
-    with zipfile.ZipFile(partial, "a") as zf:
-        zf.comment += INCOMPLETE_MARK
-    kept, number = salvage_path(out_path), 2
-    while os.path.lexists(kept) and not is_kept_incomplete(kept):
-        kept, number = salvage_path(out_path.with_name(f"{out_path.stem}-{number}.zip")), number + 1
+    stem = f"{out_path.stem}.incomplete-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+    beside, number = out_path.with_name(f"{stem}.zip"), 2
+    while not _claim(beside):
+        beside, number = out_path.with_name(f"{stem}-{number}.zip"), number + 1
     print(f"\n{out_path} was left as it was: the new archive is not a good one and is kept beside it.")
-    return kept
+    return beside
 
 
 @contextmanager
@@ -188,9 +194,9 @@ def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Op
         # this inode, which keeps its mode.
         os.close(os.open(partial_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         yield partial_path
+        _fsync_file(partial_path)  # first: ``publish_path`` may create the destination, empty until the rename
         destination = publish_path() if publish_path else final_path
         if destination is not None:
-            _fsync_file(partial_path)
             os.replace(partial_path, destination)
             fsync_directory(destination.parent)
             fsync_directory(destination.parent.parent)  # the first backup may also create the directory

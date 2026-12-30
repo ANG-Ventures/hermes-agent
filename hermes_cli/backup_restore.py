@@ -34,7 +34,6 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.backup_atomic import INCOMPLETE_MARK
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
@@ -1146,7 +1145,7 @@ def left_out_record(hermes_root: Path) -> bytes:
 def print_left_out(record: bytes, limit: int | None = 10) -> None:
     """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
     named before the list points at the archive; None names them all, for an archive the user will not have."""
-    header, *stores = record.removesuffix(INCOMPLETE_MARK).decode("utf-8", "replace").split("\n")
+    header, *stores = record.decode("utf-8", "replace").split("\n")
     if header != _LEFT_OUT_HEADER:
         return
     print(f"\n  {header} ({len(stores)} file(s)):")
@@ -1439,19 +1438,24 @@ def _default_new_file_mode() -> Optional[int]:
 _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = ContextVar("before_member_publish", default=None)
 
 
-def _refuse_damaged_database(staged: Path, target: Path) -> None:
+def _refuse_damaged_database(staged: Path, target: Path, member: str) -> None:
     """``OSError`` when the member extracted to ``staged`` fails the integrity check and is a SQLite database by its
     header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite. A
     ``target`` whose header cannot be read is taken for one only at a size a database can have (whole pages of at
-    least 512 bytes), so an unreadable ``.env`` is still replaced."""
+    least 512 bytes), so an unreadable ``.env`` is still replaced. Every page is checked, whatever the size: the
+    shortcut for large files is for updates."""
     from hermes_cli.backup import verify_sqlite_integrity
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
 
     headers = [read_header_bytes_preopen(path, length=16) for path in (staged, target)]
     if b"SQLite format 3\0" not in headers:
         if headers[1] is None and target.is_file() and (size := target.stat().st_size) and size % 512 == 0:
             raise OSError("the file in its place cannot be read and may be a database; it was not replaced")
         return
-    check = verify_sqlite_integrity(staged)
+    if (size := staged.stat().st_size) > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:
+        print(f"  Checking every page of {member} ({size / (1 << 30):.1f} GiB) before it is restored; this can take minutes ...",
+              flush=True)
+    check = verify_sqlite_integrity(staged, max_bytes=0)
     for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves
         staged.with_name(staged.name + side).unlink(missing_ok=True)
     if not check["valid"]:
@@ -1533,7 +1537,7 @@ def _extract_member_atomically(
                     shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
-        _refuse_damaged_database(Path(tmp_name), target)
+        _refuse_damaged_database(Path(tmp_name), target, member)
         if before := _before_member_publish.get():
             before(Path(tmp_name), target)
         real_path = Path(atomic_replace(tmp_name, target))
@@ -1749,6 +1753,8 @@ def _import_db_member_exclusive(
     be made whole fails with the home's ``state.db`` untouched. After the home's ``state.db`` was replaced, the
     files ITS registry had named are set aside (``set_replaced_aside``). No session file is written into a home.
     """
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
+
     whole = session_files if target.name == "state.db" else None
     if not target.exists():
         # "Missing" is not "unheld": a gateway or dashboard that had the database open when it
@@ -1801,6 +1807,8 @@ def _import_db_member_exclusive(
             except CopyNotWhole as exc:
                 raise OSError(_not_whole(exc)) from exc
             replaced = replaced_registry(target)
+        if staged.stat().st_size > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:  # _safe_restore_db checks every page only up to it
+            _refuse_damaged_database(staged, target, member)
         if not _safe_restore_db(staged, target):
             from hermes_cli.backup import verify_sqlite_integrity
 

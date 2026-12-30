@@ -30,9 +30,11 @@ from pathlib import Path
 import pytest
 
 import persistence_assembly
-from hermes_cli import backup, profiles
+from persistence.sqlite.admin import _backup
+from hermes_cli import backup, backup_integrity, profiles
 from hermes_cli.backup import (
     _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup, run_import)
+from hermes_cli.backup_atomic import manual_backup_destination
 from hermes_constants import get_default_hermes_root
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -452,6 +454,10 @@ def _full_backup(out) -> bool:
     return run_backup(Namespace(output=str(out), quick=False, label=None, keep=0))
 
 
+def _kept(out) -> list[Path]:
+    return sorted(out.parent.glob(f"{out.stem}.incomplete-*.zip"))
+
+
 def _import(archive):
     return run_import(Namespace(zipfile=str(archive), force=True))
 
@@ -493,8 +499,9 @@ def test_a_backup_that_is_not_good_leaves_the_archive_at_its_path_and_is_kept_be
     assert _full_backup(out) is False
     assert out.read_bytes() == good
     said = capsys.readouterr().out
-    assert f"Backup incomplete: {tmp_path / 'latest.incomplete.zip'}" in said and f"{out} was left as it was" in said
-    assert zipfile.is_zipfile(tmp_path / "latest.incomplete.zip")
+    (kept,) = _kept(out)
+    assert f"Backup incomplete: {kept}" in said and f"{out} was left as it was" in said
+    assert zipfile.is_zipfile(kept)
 
 
 def test_a_good_backup_replaces_the_archive_at_its_path(root, tmp_path):
@@ -504,34 +511,55 @@ def test_a_good_backup_replaces_the_archive_at_its_path(root, tmp_path):
     assert _full_backup(out) is True
     with zipfile.ZipFile(out) as archive:
         assert archive.read("config.yaml") == b"model: live\n"
-    assert not (tmp_path / "latest.incomplete.zip").exists()
+    assert list(tmp_path.glob("*.zip")) == [out]
 
 
-def test_an_archive_that_is_not_good_replaces_only_another_one_like_it(root, tmp_path, capsys):
-    out, beside = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip"
-    assert _full_backup(out) is True and _full_backup(beside) is True
-    good = beside.read_bytes()
-    _zero_root_page(root / "state.db", "messages")
-    capsys.readouterr()
-    assert _full_backup(out) is False and _full_backup(out) is False
-    assert beside.read_bytes() == good
-    assert f"Backup incomplete: {tmp_path / 'latest-2.incomplete.zip'}" in capsys.readouterr().out
-    assert len(list(tmp_path.glob("latest*.zip"))) == 3  # the second failure took the place of the first
-
-
-@pytest.mark.platforms("posix")
-@pytest.mark.parametrize("leads_to", ["nothing", "a kept archive"])
-def test_an_archive_that_is_not_good_does_not_replace_a_users_link(root, tmp_path, leads_to):
-    out, link, elsewhere = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip", tmp_path / "elsewhere.zip"
+def test_an_incomplete_archive_never_replaces_a_users_zip_whatever_its_comment(root, tmp_path):
+    out, users = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip"
     assert _full_backup(out) is True
+    with zipfile.ZipFile(users, "w") as archive:
+        archive.writestr("mine.txt", "mine")
+        archive.comment = b"Export notes\nIncomplete backup"
+    before = users.read_bytes()
     _zero_root_page(root / "state.db", "messages")
-    if leads_to == "a kept archive":
-        assert _full_backup(out) is False
-        link.rename(elsewhere)
-    link.symlink_to(elsewhere)
+    assert _full_backup(out) is False and _full_backup(out) is False
+    assert users.read_bytes() == before
+    assert len(_kept(out)) == 2
+
+
+def test_an_incomplete_archive_never_replaces_the_one_of_another_output(root, tmp_path):
+    out, other = tmp_path / "latest.zip", tmp_path / "latest-2.zip"
+    assert _full_backup(out) is True and _full_backup(other) is True
+    (tmp_path / "latest.incomplete.zip").write_bytes(out.read_bytes())
+    _zero_root_page(root / "state.db", "messages")
+    assert _full_backup(other) is False
+    before = {path: path.read_bytes() for path in tmp_path.glob("*.zip")}
     assert _full_backup(out) is False
-    assert link.is_symlink() and link.readlink() == elsewhere
-    assert zipfile.is_zipfile(tmp_path / "latest-2.incomplete.zip")
+    assert {path: path.read_bytes() for path in before} == before
+    assert len(list(tmp_path.glob("*.zip"))) == len(before) + 1
+
+
+def test_a_name_that_is_taken_is_passed_over(tmp_path):
+    out, partial = tmp_path / "latest.zip", tmp_path / "partial"
+    assert manual_backup_destination(partial, out, ["fault"]) == out  # free: nothing to lose
+    names = {manual_backup_destination(partial, out, ["fault"]) for _ in range(20)}  # some within one second
+    assert len(names) == 20 and names == set(_kept(out))
+
+
+def test_more_than_three_kept_archives_are_listed_and_not_rotated(root, tmp_path, capsys):
+    out = tmp_path / "hermes-backup-latest.zip"
+    assert _full_backup(out) is True
+    for number in range(3):
+        (tmp_path / f"hermes-backup-latest.incomplete-20261230T00000{number}Z-7.zip").write_bytes(bytes(1_000_000))
+    old = _kept(out)
+    assert _full_backup(out) is True
+    assert "incomplete archives" not in capsys.readouterr().out
+    old.append(tmp_path / "hermes-backup-latest.incomplete-20261230T000003Z-7.zip")
+    old[-1].write_bytes(bytes(1_000_000))
+    assert run_backup(Namespace(output=str(out), quick=False, label=None, keep=1)) is True
+    said = capsys.readouterr().out
+    assert "4 incomplete archives" in said and "(4.0 MB)" in said and all(path.name in said for path in old)
+    assert _kept(out) == old and out.exists()
 
 
 def test_an_archive_kept_beside_the_good_one_inside_the_home_is_not_archived_again(root):
@@ -539,8 +567,9 @@ def test_an_archive_kept_beside_the_good_one_inside_the_home_is_not_archived_aga
     assert _full_backup(out) is True
     _zero_root_page(root / "state.db", "messages")
     assert _full_backup(out) is False and _full_backup(out) is False
-    with zipfile.ZipFile(root / "latest.incomplete.zip") as archive:
-        assert not [name for name in archive.namelist() if name.endswith(".zip")]
+    for kept in _kept(out):
+        with zipfile.ZipFile(kept) as archive:
+            assert not [name for name in archive.namelist() if name.endswith(".zip")]
 
 
 @pytest.mark.parametrize("known_by", ["the manifest", "the live file"])
@@ -623,3 +652,22 @@ def test_an_import_of_a_damaged_database_into_an_empty_home_fails_and_names_it(f
     assert not (full / rel).exists()
     assert (full / ".env").read_text(encoding="utf-8") == "AT=snapshot\n"  # the rest is restored
     assert not list(full.rglob("*.partial*"))
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(("rel", "table"), [(HISTORY, "moves"), ("state.db", "messages")])
+def test_an_import_checks_every_page_of_a_database_too_large_for_the_update_check(
+        full, tmp_path, capsys, monkeypatch, rel, table, live):
+    healthy = (full / rel).read_bytes()
+    _zero_root_page(full / rel, table)
+    _full_backup(tmp_path / "out.zip")
+    (full / rel).write_bytes(healthy) if live else (full / rel).unlink()
+    for module in (backup_integrity, _backup):  # both sides of the check: every database here is over the limit
+        monkeypatch.setitem(module.verify_sqlite_integrity.__kwdefaults__, "max_bytes", 1)
+    monkeypatch.setattr(backup_integrity, "DEFAULT_INTEGRITY_CHECK_MAX_BYTES", 1)
+    capsys.readouterr()
+    assert _import(tmp_path / "out.zip") == 1
+    said = capsys.readouterr().out
+    assert f"{rel}: the archived database failed its integrity check" in said
+    assert f"Checking every page of {rel} (" in said and "can take minutes" in said
+    assert (full / rel).read_bytes() == healthy if live else not (full / rel).exists()
