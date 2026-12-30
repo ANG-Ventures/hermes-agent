@@ -221,23 +221,33 @@ def _keeps(value: Any) -> bool:
     return not isinstance(value, str) or "/Users/" not in _SKILLS.sub("", value)
 
 
+#: The fleet's own tool gate as a profile's config names it, below the Hermes root: the installed hook tree's
+#: current release. The one link on the way is ``current``, to a release beside it.
+FLEET_GATE = ("hooks-installed", "current", "hooks", "gate.py")
+_GATE_PYTHON = "/usr/bin/python3"
+
+
 def is_fleet_gate(hook: Any) -> bool:
     """Whether *hook*, one entry of a config's ``hooks.pre_tool_call``, runs the fleet's own tool gate and nothing
-    else: ``hooks/gate.py`` of a hook tree under the Hermes root, or the pool host's (``HOST_GATE``), by a Python
-    interpreter. :func:`derive_config` puts the pool host's gate in its place."""
+    else: exactly ``/usr/bin/python3 <root>/hooks-installed/current/hooks/gate.py``, that file being one of the
+    installed tree (not a link out of it), or the pool host's ``/usr/bin/python3 -I HOST_GATE``, as
+    :func:`derive_config` writes it. Any other interpreter, script, link or argument is a hook of the profile's
+    own, whose rule the pool host's gate would not keep."""
     from hermes_constants import get_default_hermes_root
     try:
         argv = shlex.split(str(hook.get("command") or "")) if isinstance(hook, dict) else []
     except ValueError:
         return False
-    scripts = [arg for arg in argv[1:] if not arg.startswith("-")]
-    if len(scripts) != 1 or not Path(argv[0]).name.startswith("python"):
-        return False
-    script = Path(scripts[0])
-    if str(script) == HOST_GATE:
+    if argv == [_GATE_PYTHON, "-I", HOST_GATE]:
         return True
-    return (script.name == "gate.py" and script.parent.name == "hooks" and ".." not in script.parts
-            and script.is_relative_to(get_default_hermes_root()))
+    installed = get_default_hermes_root() / FLEET_GATE[0]
+    if argv != [_GATE_PYTHON, str(installed.joinpath(*FLEET_GATE[1:]))]:
+        return False
+    try:
+        script = Path(argv[1]).resolve()
+        return script.parts[-2:] == FLEET_GATE[2:] and script.parent.parent.parent == installed.resolve()
+    except (OSError, RuntimeError):     # a link that cannot be followed is not the installed gate
+        return False
 
 
 def only_fleet_gate(hooks: Any) -> bool:

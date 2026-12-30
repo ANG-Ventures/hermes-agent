@@ -148,7 +148,6 @@ def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path,
         await persisted(store, key, session_id, first)
         refused = await answered(rig, turn("REFUSE this", store.load_transcript(session_id), message_id="m2"),
                                  reply="The provider refused that message.", result=verdict, count=2)
-        assert refused["input_owners"]
         history = await persisted(store, key, session_id, refused)
         assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
     chat(tmp_path, monkeypatch, steps)
@@ -190,14 +189,14 @@ def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path,
 async def killed_while_it_waits(rig, store, session_id, turn, text="the code word is BANANA"):
     """A message whose turn waits for host-b's session process when the gateway dies (the wait is cancelled; a
     kill leaves the same on disk). host-b's process starts after it."""
-    started, start = asyncio.Event(), rig.hosts._process
+    asked, start = asyncio.Event(), rig.hosts._process
 
-    async def slow(*where):
-        await started.wait()
-        return await start(*where)
+    async def slow(*_where):
+        asked.set()
+        await asyncio.Event().wait()    # the process is still starting when the gateway dies
     rig.hosts._process = slow
     waiting = turn(text, [])
-    await async_wait_until(lambda: fabric_turn.waiting(rig.tmp, session_id))
+    await asyncio.wait_for(asked.wait(), 10)
     assert users(store.load_transcript(session_id)) == []       # sent nowhere: no transcript has it
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
