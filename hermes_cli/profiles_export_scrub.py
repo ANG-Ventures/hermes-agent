@@ -85,38 +85,50 @@ def scrub_export_secrets(staged: Path) -> None:
 
 
 def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
-    """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. No archive holds a
-    file ``state.db`` says a session is in (``sessions/<2 hex>/<id>.db``): each is left out with what SQLite keeps
-    beside it, and a ``state.db`` the copy carries is brought to hold what the files it names hold
-    (``backup_restore.whole_store_copy``, which only reads the profile). When a file was left out, ``state.db`` is
-    copied anew with the backup API first: the raw copy of a store in use can lack the commit that names the file.
-    ValueError when it cannot be: an archive whose ``state.db`` lacks the turns that are only in a session's file
-    is not written."""
+    """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names: byte for byte, as
+    before session files. The staged ``state.db`` is then asked once which sessions it says are in files of their
+    own. None (every profile with no session in a file), or a copy that cannot be read that far (a rollback journal
+    to play back, a folder that takes no ``-shm``): the staged tree is left as it is, with every file under
+    ``sessions/``. Some: ``state.db`` is copied anew with the backup API in a folder of its own and brought to hold
+    what the files it names hold (``backup_restore.whole_store_copy``, which only reads the profile); that copy
+    takes the place of the staged one, and the files folded into it are taken out of the staged tree. Every other
+    file there stays. ValueError when the copy cannot be made whole: an archive whose ``state.db`` names a session's
+    file it does not hold is not written."""
     from persistence.core.admin import AdminUnsupported
+    from persistence.core.errors import CopyNotWhole, PersistenceError
     from persistence_assembly import open_store_admin
-    from hermes_cli.backup_restore import is_session_own_file, whole_store_copy  # heavy: not at CLI start
+    from hermes_cli.backup_restore import copy_out_run, whole_store_copy  # heavy: not at CLI start
 
-    left_out: list[str] = []
-
-    def without_session_files(directory: str, contents: list) -> set:
-        ignored, folder = set(ignore(directory, contents)), Path(directory)
-        if folder.parent.name == "sessions" and folder.parent.parent == profile_dir:
-            own = {entry for entry in contents if entry not in ignored and is_session_own_file(profile_dir, folder / entry)}
-            ignored |= own | {entry + side for entry in own for side in ("-wal", "-shm", "-journal")}
-            left_out.extend(own)
-        return ignored
-
-    shutil.copytree(profile_dir, staged, symlinks=True, ignore=without_session_files)
+    shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore)
     source, copy = profile_dir / "state.db", staged / "state.db"
+    if not copy.is_file() or copy.is_symlink():  # a link is archived as a link, with the files its store names
+        return
+    admin = open_store_admin(copy, read_only=False, provider="sqlite")  # reads no configuration
+    if isinstance(admin, AdminUnsupported):
+        return
+    try:
+        admin.make_whole(lambda session_id, dest: False)  # fetches nothing: only asks whether the copy names any
+        return
+    except (PersistenceError, OSError) as exc:
+        if not isinstance(exc, CopyNotWhole) or exc.reason == "unread":
+            return
 
-    def fresh_copy(dst: Path) -> bool:  # only for a copy that names a session whose home went on meanwhile
-        admin = open_store_admin(source)
-        return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    def fresh_copy(dst: Path) -> bool:
+        live = open_store_admin(source)
+        return not isinstance(live, AdminUnsupported) and live.backup_to(dst)
 
-    if copy.is_file() and not copy.is_symlink():  # a link is archived as a link, with the files its store names
-        if left_out:
+    own = staged.with_name(f".{staged.name}.state")  # make_whole fetches beside the copy: not among the staged files
+    own.mkdir()
+    try:
+        with copy_out_run() as folded:
+            if not whole_store_copy(fresh_copy, source, own / "state.db"):
+                raise ValueError(f"refusing export: the copy of {source} does not hold every message of the "
+                                 "sessions that are in files of their own (the reason is printed above)")
             for side in ("", "-wal", "-shm", "-journal"):
                 copy.with_name(copy.name + side).unlink(missing_ok=True)
-        if not whole_store_copy(fresh_copy, source, copy, staged=not left_out):
-            raise ValueError(f"refusing export: the copy of {source} does not hold every message of the sessions "
-                             "that are in files of their own (the reason is printed above)")
+            shutil.move(own / "state.db", copy)
+            for shard in (staged / "sessions").glob("[0-9a-f][0-9a-f]"):
+                for name in (f"{session_id}.db{side}" for _home, session_id in folded for side in ("", "-wal", "-shm", "-journal")):
+                    (shard / name).unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(own, ignore_errors=True)

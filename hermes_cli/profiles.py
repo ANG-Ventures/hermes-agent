@@ -2174,7 +2174,7 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _ignore_credentials
     with tempfile.TemporaryDirectory() as tmpdir:
         staged = Path(tmpdir) / canon
-        stage_export_tree(profile_dir, staged, ignore)  # no session file; a state.db it carries is whole
+        stage_export_tree(profile_dir, staged, ignore)  # a state.db it carries holds what the session files it names hold
         # Cron runtime fields (prompts, errors) live in cron/runtime_state.db since t_94e91559: fold
         # them back into the staged jobs.json so the text scrubber below sees them, and drop the
         # binary db + sidecars from the archive (the scrubber skips binaries). A db the fold

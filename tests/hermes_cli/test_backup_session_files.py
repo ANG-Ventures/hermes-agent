@@ -1,7 +1,8 @@
 """Copy-out (card t_2e27f616, design step 2 of t_8dae51a1): a quick snapshot, a full backup, an automatic backup, a
 profile export and a transfer pack bring their COPY of ``state.db`` to hold what the session files it names hold
-(``StoreAdmin.make_whole``), and hold no session file. A copy that cannot be made whole is not kept, and the session
-and the reason are said. The home is only read."""
+(``StoreAdmin.make_whole``). A file is left out only when the run folded it into that copy; every other file in a
+shard of ``sessions/`` is carried as before. A copy that cannot be made whole is not kept, and the session and the
+reason are said. The home is only read."""
 from __future__ import annotations
 
 import json
@@ -18,10 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 import persistence_assembly
-from hermes_cli import backup_restore, profile_transfer, profiles, profiles_export_scrub
+from hermes_cli import backup, backup_restore, profile_transfer, profiles, profiles_export_scrub
 from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
 from hermes_constants import get_default_hermes_root
-from persistence.core.errors import PersistenceError
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home, session_files_lab  # noqa: F401 -- autouse here too
@@ -276,14 +276,16 @@ def test_a_profile_export_holds_every_message_and_no_session_file(home, tmp_path
     assert not list(tmp_path.glob("refused*"))
 
 
-def test_an_export_of_the_default_profile_carries_no_session_file(root, tmp_path):
-    """It carries ``sessions/`` and no ``state.db``: a session's file would arrive with no ``state.db`` to name it."""
+def test_an_export_of_the_default_profile_carries_the_session_file_as_before(root, tmp_path):
+    """It carries ``sessions/`` and no ``state.db``, so nothing is folded and the file is the only copy it can
+    hold of the session's turns."""
     _heated(root, "in the file")
     (root / "sessions" / "transcript.json").write_text("{}", encoding="utf-8")
     with tarfile.open(profiles.export_profile("default", str(tmp_path / "export"))) as archive:
         names = archive.getnames()
-    assert "default/sessions/transcript.json" in names
-    assert not [name for name in names if name.endswith((".db", ".db-wal", ".db-shm"))]
+        archive.extract(f"default/{_rel(root)}", tmp_path / "carried", filter="data")
+    assert "default/sessions/transcript.json" in names and "default/state.db" not in names
+    assert _file_texts(tmp_path / "carried" / "default") == ALL
 
 
 def test_a_transfer_pack_holds_every_message_and_no_session_file(home, tmp_path):
@@ -330,9 +332,9 @@ def test_an_export_and_a_pack_carry_a_session_file_state_db_does_not_name(home, 
     assert _file_texts(tmp_path / "staged") == ["before the heat", "only in the file"]
 
 
-def test_an_export_whose_raw_copy_of_state_db_lacks_the_commit_that_names_a_file_takes_a_fresh_copy(home, tmp_path, monkeypatch):
+def test_an_export_whose_raw_copy_of_state_db_lacks_the_commit_that_names_a_file_carries_the_file(home, tmp_path, monkeypatch):
     """Prism 6be43703c1e9: a raw copy of a store in use can open without the registry commit (its WAL was
-    checkpointed between the two file copies). It named none, so the export left the file out and kept the copy."""
+    checkpointed between the two file copies). It names none, so nothing is folded, and the file is carried."""
     before_the_heat = (home / "state.db").read_bytes()
     _heated(home, "in the file")
     def torn(src, dst, **kwargs):
@@ -342,9 +344,9 @@ def test_an_export_whose_raw_copy_of_state_db_lacks_the_commit_that_names_a_file
         (dst / "state.db").write_bytes(before_the_heat)
 
     monkeypatch.setattr(profiles_export_scrub, "shutil", SimpleNamespace(copytree=torn))
-    archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
-    names, texts = _tar_state(archive, "snapshots/state.db", tmp_path)
-    assert texts == (ALL, []) and not [name for name in names if "/sessions/" in name and ".db" in name]
+    with tarfile.open(profiles.export_profile("snapshots", str(tmp_path / "export"))) as archive:
+        archive.extract(f"snapshots/{_rel(home)}", tmp_path / "carried", filter="data")
+    assert _file_texts(tmp_path / "carried" / "snapshots") == ALL
 
 
 def _linked(home) -> None:
@@ -372,20 +374,55 @@ def test_a_full_backup_of_a_linked_state_db_carries_the_session_file_it_names(ro
     assert _file_texts(tmp_path / "carried") == ALL
 
 
-def test_a_registry_read_that_fails_does_not_leave_out_a_session_file_state_db_does_not_name(home, tmp_path, monkeypatch):
-    """Prism 5f3de87ebc82: a failed read of the home's registry counted as "state.db names it", the copy of
-    ``state.db`` named none and was kept, and the pack held neither copy of the file's turns."""
-    _left_unnamed(home)
-    door_of = backup_restore._session_door
+# ── the home is changed between two steps of a run (reader F2, Prism 6e85d86f77a3) ──
 
-    def failing(home_dir):
-        door = door_of(home_dir)
-        return SimpleNamespace(session_file_record=door.session_file_record,
-                               sessions_in_files=lambda: (_ for _ in ()).throw(PersistenceError("busy")))
 
-    monkeypatch.setattr(backup_restore, "_session_door", failing)
-    profile_transfer.stage_profile("snapshots", tmp_path / "staged")
-    assert _file_texts(tmp_path / "staged") == ["before the heat", "only in the file"]
+def test_a_full_backup_with_a_restore_between_its_scan_and_its_copy_of_state_db_holds_the_turns(root, tmp_path, monkeypatch):
+    """The scan saw a file ``state.db`` named and left it out; the restore then put back a ``state.db`` that does
+    not name it; the copy named none and was kept as whole: a complete archive without the session's turns."""
+    snapshot = create_quick_snapshot(hermes_home=root)
+    _heated(root, "acknowledged after the snapshot")
+    scan = backup._iter_backup_files
+
+    def scan_then_restore(*args, **kwargs):
+        listed = list(scan(*args, **kwargs))
+        assert restore_quick_snapshot(snapshot, hermes_home=root) is True
+        persistence_assembly.close_all_stores()
+        return iter(listed)
+
+    monkeypatch.setattr(backup, "_iter_backup_files", scan_then_restore)
+    complete, archive = _backup(root, tmp_path)
+    assert complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
+    archive.extract(_rel(root), tmp_path / "carried")
+    assert _file_texts(tmp_path / "carried") == ["before the heat", "acknowledged after the snapshot"]
+
+
+def test_an_export_with_a_restore_between_its_copy_of_the_tree_and_its_copy_of_state_db_holds_the_turns(home, tmp_path, monkeypatch):
+    snapshot = create_quick_snapshot(hermes_home=home)
+    _heated(home, "acknowledged after the snapshot")
+
+    def copy_then_restore(src, dst, **kwargs):
+        shutil.copytree(src, dst, **kwargs)
+        assert restore_quick_snapshot(snapshot, hermes_home=home) is True
+        persistence_assembly.close_all_stores()
+
+    monkeypatch.setattr(profiles_export_scrub, "shutil", SimpleNamespace(
+        copytree=copy_then_restore, move=shutil.move, rmtree=shutil.rmtree))
+    with tarfile.open(profiles.export_profile("snapshots", str(tmp_path / "export"))) as archive:
+        archive.extractall(tmp_path / "read", filter="data")
+    assert _copy_texts(tmp_path / "read" / "snapshots" / "state.db") == (["before the heat"], [])
+    assert _file_texts(tmp_path / "read" / "snapshots") == ["before the heat", "acknowledged after the snapshot"]
+
+
+def test_a_quick_snapshot_carries_a_session_file_state_db_does_not_name(home):
+    """Reader F4: after a restore the file is the only copy of the turns since, and the snapshot left it out
+    without a word."""
+    rel = _left_unnamed(home)
+    snapshot = create_quick_snapshot(hermes_home=home)
+    folder, manifest = home / "state-snapshots" / snapshot, _manifest(home, snapshot)
+    assert rel in manifest["files"] and manifest["failed_dbs"] == [] and manifest["session_files"] == []
+    assert _copy_texts(folder / "state.db") == (["before the heat"], [])
+    assert _file_texts(folder) == ["before the heat", "only in the file"]
 
 
 # ── a home with no session file: nothing but the read of the copy ──
@@ -401,6 +438,82 @@ def test_a_home_with_no_session_file_is_copied_as_before(home, tmp_path, monkeyp
     assert _copy_texts(folder / "state.db") == (["before the heat"], [])
     archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
     assert _tar_state(archive, "snapshots/state.db", tmp_path)[1] == (["before the heat"], [])
+
+
+def _plain(monkeypatch, plain=None):
+    """A home that was never prepared for session files, with one message, closed: every real agent's."""
+    plain = plain or profile_home("plain")
+    (plain / "config.yaml").write_text("model: {default: x/y}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(plain))
+    store = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=plain))
+    seed_session(store, "one", "telegram")
+    seed_messages(store, "one", {"role": "user", "content": "plain"})
+    persistence_assembly.close_all_stores()
+    return plain
+
+
+def _another_programs_database(home) -> str:
+    (home / "sessions" / "ab").mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(home / "sessions" / "ab" / "notes.db")) as conn:
+        conn.execute("CREATE TABLE notes (x)")
+        conn.execute("INSERT INTO notes VALUES ('kept')")
+        conn.commit()
+    return "sessions/ab/notes.db"
+
+
+def test_an_export_of_a_store_with_a_rollback_journal_to_play_back_is_written_as_before(monkeypatch, tmp_path):
+    """Reader F1: a store in rollback-journal mode whose gateway is inside a write is copied with its journal. The
+    copy cannot be read on a read-only connection, which is no word about session files: the export was refused."""
+    plain = _plain(monkeypatch)
+    with closing(sqlite3.connect(plain / "state.db", isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
+        writer.execute("PRAGMA cache_size = 1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.executemany(INSERT, [("x" * 4000, f"spill-{n}") for n in range(200)])  # past the cache: into the file
+        assert (plain / "state.db-journal").stat().st_size > 0
+        archive = profiles.export_profile("plain", str(tmp_path / "export"))
+        writer.execute("ROLLBACK")
+    with tarfile.open(archive) as members:
+        assert {"plain/state.db", "plain/state.db-journal"} <= set(members.getnames())
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes into a folder of mode 0555")
+def test_an_export_of_a_profile_folder_that_takes_no_new_file_is_written_as_before(monkeypatch, tmp_path):
+    """Reader F6: the staged copy has the folder's mode, so SQLite can make no ``-shm`` beside the staged
+    ``state.db`` and cannot read it; the export failed with Permission denied."""
+    plain = _plain(monkeypatch)
+    plain.chmod(0o555)
+    try:
+        archive = profiles.export_profile("plain", str(tmp_path / "export"))
+    finally:
+        plain.chmod(0o755)
+    with tarfile.open(archive) as members:
+        assert "plain/state.db" in members.getnames()
+
+
+def test_a_quick_snapshot_carries_another_programs_database_in_a_shard(monkeypatch):
+    plain = _plain(monkeypatch)
+    rel = _another_programs_database(plain)
+    snapshot = create_quick_snapshot(hermes_home=plain)
+    assert rel in _manifest(plain, snapshot)["files"]
+    with closing(sqlite3.connect(plain / "state-snapshots" / snapshot / rel)) as conn:
+        assert conn.execute("SELECT x FROM notes").fetchall() == [("kept",)]
+
+
+@pytest.mark.parametrize("command", ["backup", "export"])
+def test_a_home_set_to_an_unknown_provider_with_a_database_in_a_shard_is_copied_as_before(monkeypatch, tmp_path, command):
+    """The database in the shard had the home's session door opened, which reads ``persistence.provider``: the
+    unknown one raised out of the backup, and the export was refused."""
+    plain = _plain(monkeypatch, get_default_hermes_root() if command == "backup" else None)
+    rel = _another_programs_database(plain)
+    (plain / "config.yaml").write_text("persistence:\n  provider: no-such-provider\n", encoding="utf-8")
+    if command == "backup":
+        _complete, archive = _backup(plain, tmp_path)
+        assert rel in archive.namelist()
+    else:
+        with tarfile.open(profiles.export_profile("plain", str(tmp_path / "export"))) as members:
+            assert {f"plain/{rel}", "plain/state.db"} <= set(members.getnames())
 
 
 def test_a_snapshot_whose_copy_of_state_db_no_restore_could_read_is_not_a_capture_and_rotates_nothing_out(monkeypatch, capsys):

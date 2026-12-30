@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 # Stale-module bridge: this module binds ``utils.mkstemp_beside`` at import time, so a fresh
 # import in a post-pull updater process (pre-handoff purge keeps root modules cached) dies
@@ -427,18 +427,46 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
 
 
 _WHOLE_ATTEMPTS = 3  # fresh copies of a state.db whose home went on between its copy and that of a session file
+# The session files this copy-out run folded into the copy of ``state.db`` it made, as ``(home, session id)``; None
+# outside a run. Only those are left out of what the run writes.
+_FOLDED: ContextVar[Optional[set]] = ContextVar("session_files_folded_into_a_copy", default=None)
 
 
-def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path, *, staged: bool = False) -> bool:
-    """Copy the store ``src`` to ``dst`` with ``copy_to`` (its admin's ``backup_to``, called only when a copy is to
-    be taken). A ``state.db`` copy is then brought to hold every session it says is in a file of its own
-    (``StoreAdmin.make_whole``), each file fetched from beside ``src``, which is only read. No archive and no
-    snapshot holds a session file: what a copy names is folded into it. A copy that cannot be made whole is not
-    kept: False with ``dst`` removed and the session and the reason printed (as when no copy can be made, which is
-    False too). A refusal that says the home went on between the two copies starts again from a fresh copy,
-    ``_WHOLE_ATTEMPTS`` times in all. ``staged``: ``dst`` is already a copy."""
+@contextmanager
+def copy_out_run() -> Iterator[set]:
+    """One run of a command that copies a home out (a backup, a snapshot, an export, a pack). It leaves a session's
+    file out of what it writes only when it has itself folded that file into its copy of ``state.db``
+    (:func:`folded_into_copy`): the copy's own registry named it, never a look at the home's. Every other file under
+    ``sessions/<2 hex>/`` is carried as before this rule, whatever happened to the home between two steps of the run.
+    Yields the ``(home, session id)`` pairs folded so far."""
+    folded: set = set()
+    token = _FOLDED.set(folded)
+    try:
+        yield folded
+    finally:
+        _FOLDED.reset(token)
+
+
+def folded_into_copy(path: Path) -> bool:
+    """Whether ``path`` is the file (``<home>/sessions/<2 hex>/<id>.db``) of a session this run folded into its copy
+    of ``<home>/state.db``, so that the copy holds what the file held when it was fetched. False outside a run and
+    while nothing was folded, which is every home with no session in a file: no file is opened to tell."""
+    folded = _FOLDED.get()
+    if not folded or len(path.parts) < 4:
+        return False
+    home = path.parents[2]
+    return (home, path.stem) in folded and is_session_file(path.relative_to(home).as_posix())
+
+
+def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path) -> bool:
+    """Copy the store ``src`` to ``dst`` with ``copy_to`` (its admin's ``backup_to``). A ``state.db`` copy is then
+    brought to hold every session it says is in a file of its own (``StoreAdmin.make_whole``), each file fetched
+    from beside ``src``, which is only read; the sessions folded are noted for the run (:func:`copy_out_run`). A
+    copy that cannot be made whole is not kept: False with ``dst`` removed and the session and the reason printed
+    (as when no copy can be made, which is False too). A refusal that says the home went on between the two copies
+    starts again from a fresh copy, ``_WHOLE_ATTEMPTS`` times in all."""
     for attempt in range(_WHOLE_ATTEMPTS):
-        if not (staged and attempt == 0) and not copy_to(dst):
+        if not copy_to(dst):
             return False
         if "state.db" not in (src.name, src.resolve().name):
             return True
@@ -446,7 +474,9 @@ def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path, *, s
             copy = open_store_admin(dst, read_only=False, provider="sqlite")  # reads no configuration
             if isinstance(copy, AdminUnsupported):
                 raise CopyNotWhole(None, "store", f"{dst} cannot be asked which sessions it says are in files")
-            copy.make_whole(src.parent)
+            done, folded = copy.make_whole(src.parent), _FOLDED.get()
+            if folded is not None:
+                folded.update((src.parent, session_id) for session_id in done.sessions)
             return True
         except (PersistenceError, OSError) as exc:
             for side in ("", "-wal", "-shm", "-journal"):
@@ -459,6 +489,30 @@ def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path, *, s
             logger.error("The copy of %s was not kept, it could not be made whole: %s", src, why)
             return False
     return False
+
+
+def quick_session_files(home: Path) -> list[str]:
+    """Every SQLite file in a shard of ``home`` (``sessions/<2 hex>/<name>.db``), relative to it: a session's own
+    file, or another program's database. None on a home that never had one."""
+    return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
+                  if path.is_file() and not path.is_symlink())
+
+
+def quick_snapshot_entries(state_files, home: Path, manifest):
+    """What a quick snapshot goes through: ``state_files``, then the files in the shards of ``sessions/``, but for
+    those this run folded into its copy of ``state.db`` (:func:`folded_into_copy`). What is left is carried as a
+    plain file: a session's file ``state.db`` does not name (one a restore or a fold left in its shard, which may
+    hold the only copy of its turns), another program's database. They are left out, and that is said, when
+    ``state.db`` did not reach ``manifest`` (over the size cap, a failed copy, a copy that could not be made
+    whole): the snapshot is then not a copy of the home's sessions at all."""
+    yield from state_files
+    session_files = quick_session_files(home)
+    if "state.db" in manifest:
+        yield from (rel for rel in session_files if not folded_into_copy(home / rel))
+    elif session_files:
+        print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
+              "and they are restored only with it")
+        logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
 def restorable_store_copy(src: Path, dst: Path) -> bool:
@@ -483,25 +537,6 @@ def restorable_store_copy(src: Path, dst: Path) -> bool:
     finally:
         for side in made:
             dst.with_name(dst.name + side).unlink(missing_ok=True)
-
-
-def is_session_own_file(home: Path, path: Path) -> bool:
-    """Whether ``path`` is ``sessions/<2 hex>/<id>.db`` directly under ``home``, by the file's own word a session's
-    file, and the file ``home``'s ``state.db`` says that session is in. No archive holds one: it is folded into the
-    copy of ``state.db``. Every other file there is carried, as ``sessions/.trash`` is: a session's file
-    ``state.db`` does not name (one a restore or a fold left in its shard, which may hold the only copy of its
-    turns), another program's database, and any session's file when this cannot say the copy of ``state.db`` will
-    hold it: ``state.db`` is a link (a full backup and an export archive no copy of the store through one), or its
-    registry cannot be read (the copy is then refused, or names none)."""
-    if path.parent.parent.parent != home or not is_session_file(path.relative_to(home).as_posix()):
-        return False
-    door = None if (home / "state.db").is_symlink() else _session_door(home)
-    if door is None or door.session_file_record(path) is None:
-        return False
-    try:
-        return path.stem in door.sessions_in_files()
-    except PersistenceError:
-        return False
 
 
 def snapshot_failure_level(exc: BaseException) -> int:
