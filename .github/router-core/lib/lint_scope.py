@@ -22,13 +22,17 @@ THE rule, in one place:
     policy file) shows up as a head-only finding (NEW, fails) with no dependency discovery. The base worktree cannot
     be made, the lint is absent at base, the base run crashes (rc not 0/1, a traceback, rc 1 with nothing parsed), or
     a tracked symlink in the base tree resolves into the head checkout: the run is graded full.
+  EXTERNAL ROOTS (t_5b15801b): skills-shared/ is the hermes-skills checkout CI places beside the tree (gitignored,
+    never PR bytes). When head has it as a real directory and NEITHER side tracks anything under it, the base worktree
+    gets an untracked link to head's copy (so base reads the same skills bytes head does), and an owner path under it
+    is dropped (the PR cannot change it; the base measurement decides). Tracked on either side: neither happens.
   RULE P (a finding is suppressible only through an exact, plain path): its owner must be a TRACKED file whose git
     path matches [A-Za-z0-9._/@-]+, has no `..` component and no leading `/`. RULE P2 (Apollo r7 ruling): a lint
     that reports text declares ONE owner delimiter (split(..., owner_delim=...)), and the owner is the text up to
     the FIRST occurrence of it, with no candidate search and no shorter-prefix fallback; a lint that cannot name one
     passes structured owners (path_of). Owner untracked or not plain, the text starting with a PR-changed path +
     delimiter, or no delimiter declared: the finding is OWNED by the PR (fails).
-      lint-spawn-site.py ":"   import-closure-lint.py path_of (two shapes: `<f> imports`, `<f> sources`)
+      lint-spawn-site.py ":"   import-closure-lint.py path_of
       lint_monitor_contract.py, lint_live_sqlite_reads.py, main_guard_order_lint.py, fixture-clock-lint.py: path_of
   Falls back to "full" (fail closed, reason printed) when:
     - LINT_SCOPE=full (the kill switch; set it on the PR job to restore the old behaviour),
@@ -48,6 +52,11 @@ Usage in a lint:
     fail = scope.split(rows, path_of=lambda r: r["file"], text=..., base_args=..., base_parse=...)   # structured
     return 1 if fail else 0
 
+CHANGED-FILES PASS (changed_only, t_1559d736): split() still pays for the whole-tree scan. A lint whose rule can be
+answered for the PR's own files calls changed_only() first, grades only those paths and returns 0 when they are clean.
+Anything else (None, or any finding) falls through to its full scan, which alone decides and words a red, so this pass
+can never report a finding the full scan does not.
+
 scripts/lints/lint-scope-lint.py fails a NEW tracked tree-scanning lint that neither imports this module nor carries
 a reasoned row in scripts/lints/lint-scope-baseline.txt. Python 3.9-compatible (lint_live_sqlite_reads.py runs on
 3.9..3.14).
@@ -61,6 +70,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 
 SELF_REL = "scripts/lib/lint_scope.py"
@@ -171,6 +181,7 @@ RULE_S = True   # the symlink fail-closed rule; tests flip it in a fixture copy 
 RULE_B = True   # base judged by BASE's lint code (subprocess in the base worktree); tests flip it as the mutant
 RULE_P = True   # owner = one exact, plain, tracked path; tests flip it as the mutant
 PLAIN = re.compile(r"^[A-Za-z0-9._/@-]+$")
+EXTERNAL_ROOTS = ("skills-shared",)   # t_5b15801b: checkouts placed beside the tree (config/external-roots.json)
 
 
 def symlink_hazard(root, rel, changed=()) -> str:
@@ -233,6 +244,12 @@ def _drop_worktree(root, path):
     sessions' worktrees (Prism e0b9c6bcd7b0)."""
     subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", path], capture_output=True, env=_env())
     shutil.rmtree(path, ignore_errors=True)
+    parent = os.path.dirname(path)
+    if os.path.basename(parent).startswith("lint-scope-"):   # base_root's own mkdtemp dir; rmdir only if empty
+        try:
+            os.rmdir(parent)
+        except OSError:
+            pass
 
 
 def plain(path) -> bool:
@@ -255,17 +272,31 @@ class Scope:
         self.info_count = 0
         self._base_root = None
         self._tracked = None
+        self._external = None
+        self._overlaid = ()
 
     def base_root(self) -> str:
-        """A detached worktree of the base commit (made once per process, removed at exit). It sits next to the git
-        dir, on the checkout's own disk (never a RAM /tmp). Raises when it cannot be made."""
+        """A detached worktree of the base commit (made once per process, removed at exit). It sits OUTSIDE the git
+        dir, in a fresh dir under $RUNNER_TEMP (CI) or TMPDIR: CI's exec-record consumer refuses any link created in
+        an infrastructure root, and .git is one (t_85d83e5a, F20). Raises when it cannot be made."""
         if self._base_root is None:
-            common = _git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
             Scope._seq += 1   # two Scopes on one repo+base in one process get their own tree (Prism bc671e3582ff)
-            path = os.path.join(common, "lint-scope-base-%d-%d-%s" % (os.getpid(), Scope._seq, self.base[:12]))
-            shutil.rmtree(path, ignore_errors=True)
-            _git(self.root, "worktree", "add", "-q", "--detach", path, self.base, timeout=900)
+            tmp = os.environ.get("RUNNER_TEMP") or None
+            parent = os.path.realpath(tempfile.mkdtemp(prefix="lint-scope-", dir=tmp))
+            path = os.path.join(parent, "lint-scope-base-%d-%d-%s" % (os.getpid(), Scope._seq, self.base[:12]))
+            try:
+                _git(self.root, "worktree", "add", "-q", "--detach", path, self.base, timeout=900)
+            except BaseException:
+                _drop_worktree(self.root, path)
+                raise
             atexit.register(_drop_worktree, self.root, path)
+            overlaid = []
+            for r in self.external_roots():   # t_5b15801b: base reads the same skills-shared bytes head does
+                link = os.path.join(path, r)
+                if not os.path.lexists(link):
+                    os.symlink(os.path.join(os.path.realpath(str(self.root)), r), link)
+                    overlaid.append(os.path.realpath(link))
+            self._overlaid = tuple(overlaid)
             self._base_root = path
         return self._base_root
 
@@ -274,12 +305,15 @@ class Scope:
         """'' unless a tracked symlink in the base tree resolves into the HEAD checkout (outside the base tree): the
         base run would read head's bytes through it (the a573b8bf9a89 / 9c7e9c58b773 class)."""
         head = os.path.realpath(str(self.root))
+        overlaid = getattr(self, "_overlaid", ())
         out = _git(br, "ls-files", "-s", "-z", raw=True)
         for ent in out.split(b"\0"):
             if not ent.startswith(b"120000 "):
                 continue
             rel = ent.split(b"\t", 1)[1].decode("utf-8", "surrogateescape")
             real = os.path.realpath(os.path.join(br, rel))
+            if any(inside(o, real) for o in overlaid):
+                continue   # into an overlaid external root: tracked on neither side, so never PR bytes
             if inside(head, real) and not inside(br, real):
                 return "base symlink %s resolves into the head checkout (%s)" % (rel, real)
             # Prism 0eb039f2d5: a tracked DIRECTORY link whose target lies outside the base tree can hold a policy or
@@ -369,8 +403,9 @@ class Scope:
         return owner, ""
 
     def owner_paths(self, paths) -> tuple:
-        """Structured paths (path_of): each must be a plain tracked path, else the finding is the PR's."""
-        paths = tuple(p for p in paths if p)
+        """Structured paths (path_of): each must be a plain tracked path, else the finding is the PR's. A path under
+        an external root is dropped first (t_5b15801b): the PR cannot change it, so the base measurement decides."""
+        paths = tuple(p for p in paths if p and not self.under_external(p))
         if not paths:
             return (), "names no path"
         if not RULE_P:
@@ -382,6 +417,24 @@ class Scope:
             if not plain(p):
                 return (), "%r is not a plain path" % p
         return paths, ""
+
+    def external_roots(self) -> tuple:
+        """EXTERNAL_ROOTS head has as a real directory (not a link) that neither head nor base tracks anything under."""
+        if getattr(self, "_external", None) is None:
+            out = []
+            for r in EXTERNAL_ROOTS:
+                p = os.path.join(str(self.root), r)
+                if os.path.islink(p) or not os.path.isdir(p):
+                    continue
+                if any(t == r or t.startswith(r + "/") for t in self.tracked()):
+                    continue
+                out.append(r)
+            self._external = tuple(out)
+        return self._external
+
+    def under_external(self, path) -> bool:
+        p = norm(path)
+        return any(p == r or p.startswith(r + "/") for r in self.external_roots())
 
     @property
     def pr(self) -> bool:
@@ -521,6 +574,20 @@ def from_env(root, lint, inputs=(), full_if_deleted=False, quiet=False, out=None
     if not quiet:
         print(sc.banner(), file=out or sys.stderr)
     return sc
+
+
+def changed_only(root, lint, inputs, base=None):
+    """The PR's changed paths (sorted; both sides of a rename, deletions included) when `lint` may grade them alone,
+    else None = scan the tree: every case where from_env() is full (not a PR, an unreadable base, a changed symlink, a
+    changed `inputs` path), $CI_PR_CHANGED_SCOPE=off (the repo variable of scripts/ci-pr-changed-lint.py), or a `base`
+    the caller compares against that is not the base of this diff. `inputs` must name every file besides the graded
+    ones that a verdict reads: the lint, its data files, the modules that hold its rule."""
+    if os.environ.get("CI_PR_CHANGED_SCOPE", "").strip().lower() == "off":
+        return None
+    sc = _resolve(root, lint, inputs, False)
+    if not sc.pr or (base is not None and base != sc.base):
+        return None
+    return sorted(sc.changed)
 
 
 def _resolve(root, lint, inputs, full_if_deleted) -> Scope:

@@ -777,6 +777,7 @@ gateway:
     page_info: " ({start}–{end} as {total})"
   clarify:
     hint_single: "Freagair leis an uimhir, le téacs na rogha, nó le do fhreagra féin."
+    hint_several: 'Freagair le huimhir na ceiste agus litir na rogha, roinnt díobh le chéile más mian leat (m.sh. "1a, 2b"), nó i d''fhocail féin.'
     hint_multi: "Ceadaítear roghanna iolracha — freagair leis na huimhreacha scartha le camóga nó spásanna (m.sh. \"1, 3\"), le téacs na rogha, nó le do fhreagra féin."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

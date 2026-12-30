@@ -265,35 +265,60 @@ def _note_retention_shadow(conn: sqlite3.Connection, parent: str, deferrers: lis
         })
 
 
-def bind_host(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+def bind_host(conn: sqlite3.Connection, task_id: str, path: Optional[str] = None) -> Optional[str]:
     """THE host a workspace bind co-locates with (spec §2.4.2): the pool host
-    of ``task_id``'s most recent run; None = local (never ran, or ran on the Studio)."""
+    of ``task_id``'s most recent run in the directory at ``path`` (default: its
+    current one); None = local (never ran there, or ran on the Studio)."""
     from hermes_cli import kanban_workspaces as _kws
-    return _kws.read(conn, task_id, "bind_host", old=lambda: bind_host_by_event(conn, task_id),
-                     new=lambda: bind_host_by_run(conn, task_id), unreadable=_kws.UNREADABLE_HOST)
+    return _kws.read(conn, task_id, f"bind_host:{path}" if path else "bind_host",
+                     old=lambda: bind_host_by_event(conn, task_id, path),
+                     new=lambda: bind_host_by_run(conn, task_id, path), unreadable=_kws.UNREADABLE_HOST)
 
 
-def bind_host_by_run(conn: sqlite3.Connection, task_id: str):
-    """From ``task_runs.host``. A run that no worker started in names none (``RUN_HOST_SQL``); one without a host is
+def _own_path(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
+def bind_host_by_run(conn: sqlite3.Connection, task_id: str, path: Optional[str] = None):
+    """From ``task_runs.host``, and from the rows of ``kanban_workspaces`` for a directory the card has left. A run
+    that no worker started in names none (``RUN_HOST_SQL``); one without a host is
     ``kanban_workspaces.NOT_RECORDED``: the events answer."""
     from hermes_cli import kanban_workspaces as _kws
     from hermes_cli.kanban_placement_reasons import RUN_HOST_SQL
-    row = conn.execute(f"SELECT LOWER(NULLIF({RUN_HOST_SQL}, 'studio')), r.host IS NULL AND r.no_worker_class IS NULL "
-                       "FROM task_runs r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
+    own = _own_path(conn, task_id)
+    here = not path or _kws.same_path(path, own)
+    if not here:
+        left = _kws.bound_to(conn, task_id, path)
+        if left is not _kws.NOT_RECORDED:
+            return None if left == _kws.STUDIO else left
+        if _kws.last_run_at(conn, task_id, path)[0]:
+            return left
+    row = conn.execute(f"SELECT LOWER(NULLIF({RUN_HOST_SQL}, 'studio')), r.host IS NULL AND r.no_worker_class IS NULL, "
+                       "r.id FROM task_runs r WHERE r.task_id = ? ORDER BY r.id DESC LIMIT 1", (task_id,)).fetchone()
     if row is None:
         return None
-    return _kws.NOT_RECORDED if row[1] else row[0]
+    if row[1]:
+        return _kws.NOT_RECORDED
+    worked = _kws.worked_here(conn, task_id, own, row[0], row[2]) if row[0] and own and here else True
+    if worked is _kws.NOT_RECORDED:
+        return worked
+    return row[0] if worked else None
 
 
-def bind_host_by_event(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+def bind_host_by_event(conn: sqlite3.Connection, task_id: str, path: Optional[str] = None) -> Optional[str]:
     """From the run's latest ``worker_placed`` event."""
     import json
     from hermes_cli import kanban_placement_reasons as _pr
+    from hermes_cli import kanban_workspaces as _kws
+    known, run_id = _kws.last_run_at(conn, task_id, path or _own_path(conn, task_id) or "")
+    if not known:   # a path that the card never held by its events: its last run anywhere
+        run_id = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()[0]
     row = conn.execute(
-        f"SELECT e.payload FROM task_events e WHERE e.task_id = ? AND e.kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)}) "
-        "AND e.run_id = (SELECT MAX(id) FROM task_runs WHERE task_id = ?) "
-        "ORDER BY e.id DESC LIMIT 1",
-        (task_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT), task_id),
+        "SELECT e.payload FROM task_events e WHERE e.task_id = (SELECT task_id FROM task_runs WHERE id = ?) "
+        f"AND e.kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)}) "
+        "AND e.run_id = ? ORDER BY e.id DESC LIMIT 1",
+        (run_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT), run_id),
     ).fetchone()
     if row is None:
         return None
@@ -307,9 +332,10 @@ def bind_host_by_event(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
 _BIND_CHAIN_MAX = 8
 
 
-def resolve_bind(conn: sqlite3.Connection, task_id: str) -> tuple[str, Optional[str]]:
+def resolve_bind(conn: sqlite3.Connection, task_id: str, path: Optional[str] = None) -> tuple[str, Optional[str]]:
     """``(owner_id, host)``: THE host-aware answer to "where is ``task_id``'s
-    directory" (Apollo r1 on #2032). Follows ``workspace_of`` to the card that
+    directory", or the one at ``path``: a reader keeps the path it copied when
+    the owner drops it or gives it away, and must run where that path is (Apollo r1 on #2032). Follows ``workspace_of`` to the card that
     owns the directory (bounded, cycle-safe), then asks :func:`bind_host` of
     the owner first and of each reader on the chain after it: a reader that
     ran on a pool host ran where the directory is. ``host`` None = local, or
@@ -323,8 +349,9 @@ def resolve_bind(conn: sqlite3.Connection, task_id: str) -> tuple[str, Optional[
             break
         chain.append(nxt)
     owner = chain[-1]
+    path = path or _own_path(conn, task_id)
     for tid in reversed(chain):
-        host = bind_host(conn, tid)
+        host = bind_host(conn, tid, path)
         if host:
             return owner, host
     return owner, None

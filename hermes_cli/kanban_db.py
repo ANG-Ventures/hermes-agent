@@ -89,6 +89,7 @@ from hermes_cli.kanban_release_readers import (
     _landing_on as _landing_on,
     _legacy_hold_releases as _legacy_hold_releases,
     _restore_legacy_hold_releases,
+    release_tick,
     unreleased_sql,
 )
 from hermes_cli import kanban_records_decisions as _krd
@@ -4480,44 +4481,12 @@ def home_ids(session_id: Optional[str], *, db_path: Any = None) -> frozenset[str
     return home_lineage(session_id, db_path=db_path)[0]
 
 
-def _caller_conversation(sid: str) -> Optional[str]:
-    # One transcript can be current in two chats. Only the bound route can
-    # distinguish them; never borrow another gateway turn's environment.
-    from gateway.session_context import bound_session_key
-    from hermes_cli import conversations
-
-    key = bound_session_key()
-    if not key and not _process_is_gateway() and _ambient_session_env("HERMES_SESSION_ID") == sid:
-        key = _ambient_session_env("HERMES_SESSION_KEY")
-    return conversations.of_session(sid, session_key=key or None)
-
-
-def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
-    """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
-    from hermes_cli import conversations
-
-    if _kbn.homes_mode() != "on":
-        return None
-    ids = set()
-    try:
-        for sid in session_ids:
-            try:
-                cid = _caller_conversation(sid)
-            except conversations.ConversationConflict:
-                continue
-            if cid and cid not in ids:
-                ids.update(conversations.ids_for(cid))
-    except conversations.ConversationStoreUnavailable:
-        return None
-    return frozenset(ids)
-
-
 def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = None,
                 operator: Optional[bool] = None, typed_only: bool = False) -> tuple[str, list[str]]:
     """Shared WHERE for tasks and the home index. Never expand a caller's chat via a legacy ancestor."""
     legacy = list(lineage)
     sessions = legacy if callers is None else list(callers)
-    chats = conversation_ids(sessions)
+    chats = _kbn.conversation_ids(sessions)
     stamp = "NULL" if typed_only else f"session_id IN ({','.join('?' * len(legacy))})"
     if _kbn.homes_mode() != "on":
         return stamp, legacy
@@ -4566,6 +4535,18 @@ def recorded_homes(conn: sqlite3.Connection, card_ids: list[str], viewer_filter:
             chat = chats[cid]
             recorded[tid] = (chat.platform, chat.chat_id) if chat else None
     return recorded, matches
+
+
+def own_cards(conn: sqlite3.Connection, tasks: Iterable[Task], *, callers: Iterable[str],
+              lineage: Iterable[str]) -> frozenset[str]:
+    """Which of *tasks* a list shows as the caller's own: those the home guard lets it change."""
+    tasks, lineage = list(tasks), frozenset(lineage)
+    if _kbn.homes_mode() != "on" or "home_kind" not in {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}:
+        return frozenset(t.id for t in tasks if t.session_id and t.session_id in lineage)
+    clause, params = home_filter(lineage, callers=callers)
+    return frozenset(r[0] for r in conn.execute(
+        f"SELECT id FROM tasks WHERE {clause} AND id IN (SELECT value FROM json_each(?))",
+        (*params, json.dumps([t.id for t in tasks]))))
 
 
 def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[str], *,
@@ -5964,7 +5945,8 @@ def needs_input_page_candidates(
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
             "channel": channel,
-            **({"recorded_profile": target[1] if target else None} if typed and cid else {}),
+            # The bot goes with the channel: the sender asks nobody again who has this chat.
+            **({"recorded_profile": target[1] if target else None} if typed and (cid or target) else {}),
             "session_id": sid,
             # A dependency wait has no block of its own, so nothing was woken for it.
             "woken_block_at": _kbn.woken_block_at(conn, row["id"]) if row["block_kind"] == "needs_input" else None,
@@ -10223,7 +10205,7 @@ def _append_event(
         from hermes_cli import conversations
 
         try:
-            cid = _caller_conversation(actor_session_id)
+            cid = next(iter(_kbn.caller_chat(actor_session_id)), None)
         except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
             cid = None
         if cid:
@@ -10763,6 +10745,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     return resume_status
 
 
+@release_tick()
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
@@ -11492,7 +11475,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Opt
 @_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None, event_extra=None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -11534,7 +11517,7 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee, event_extra=event_extra)
         if run_id is None:
             return None
         claimed = _snapshot_claimed_card_pin(get_task(conn, task_id))
@@ -12079,7 +12062,7 @@ def release_stale_claims(
         # expiries while the reviewer waited on CI); the card goes back to
         # ``review`` uncounted. A dispatcher reviewer run (spawn failed, wedged)
         # still counts: that loop is what the breaker exists for.
-        if not operator_review:
+        if not operator_review and not _kbd._kdg.never_started(conn, row["id"], row["current_run_id"], row["claim_lock"]):
             _record_task_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
@@ -12904,16 +12887,9 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
-def _handback_scope(conn: sqlite3.Connection, task: Task) -> list[str]:
-    mode = record_switch.mode("attrs")
-    paths = _read_attrs_for_kernel(mode, lambda: [
-        a.value for a in _attrs.read_attrs(conn, task.id, "scope_path")])
-    if paths is not None:
-        scope = [] if paths == ["any"] else sorted(set(paths))
-        if mode == "on":
-            return scope
+def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
     legacy = card_declared_scope(task.body)[0]
-    if paths is not None and scope != legacy:
+    if recorded is not None and recorded != legacy:
         _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
     return legacy
 
@@ -12941,9 +12917,12 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the checkout guard's best-effort catch.
-    scope = _handback_scope(conn, task)
+    # A records failure must not enter the guard's best-effort catch; a body the old parser cannot read must.
+    mode = record_switch.mode("attrs")
+    scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
     try:
+        if mode != "on":
+            scope = _legacy_handback_scope(task, scope)
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,

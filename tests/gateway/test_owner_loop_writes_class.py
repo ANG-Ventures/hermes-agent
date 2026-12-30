@@ -95,7 +95,7 @@ async def _native_register(authority, owner, tmp_path, db):
     authority._admitted = lambda ref, event, row: row
     authority._schedule = lambda ref: None
     try:
-        await authority.admit_native(SimpleNamespace())
+        await authority.admit_native(SimpleNamespace(source=source))
     finally:
         session_envelope.prepare_native = session_envelope_prepare
         session_envelope.restore_native_source = original_restore
