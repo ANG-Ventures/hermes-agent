@@ -7,6 +7,7 @@ import pytest
 from scripts.ci import check_lint_parity as parity
 
 _TEXT = (parity.ROOT / parity.WORKFLOW).read_text(encoding="utf-8")
+_RUFF = "        run: ruff check --config pyproject.toml .\n"
 _IDENTIFIER = "        run: python scripts/check_identifier_key_compare.py\n"
 
 
@@ -29,12 +30,20 @@ def test_a_ci_guard_without_a_row_is_named(check):
 @pytest.mark.parametrize("old, new, expected", [
     # the step is gone, or no longer blocks: the row here has nothing to mirror
     (_IDENTIFIER, "        run: ruff check\n", ["identifier-key"]),
-    ("        run: ruff check --config pyproject.toml .\n", _IDENTIFIER, ["runs 'ruff'"]),
+    (_RUFF, _IDENTIFIER, ["runs 'ruff'"]),
     ("&& 'footguns,", "&& '", ["runs 'footguns'"]),
     (_IDENTIFIER, _IDENTIFIER + "        continue-on-error: true\n", ["identifier-key"]),
     # a step this lint cannot read is a finding, never a pass
     (_IDENTIFIER, _IDENTIFIER + "\n      - name: New guard\n        run: node scripts/new.mjs\n", ["'New guard' blocks"]),
     (_IDENTIFIER, _IDENTIFIER + "\n      - uses: ./.github/actions/new-guard\n", ["new-guard' blocks"]),
+    # a second command in a step this lint can otherwise read is judged on its own
+    (_IDENTIFIER, _IDENTIFIER.replace("\n", " && node scripts/new.mjs\n"), ["'node scripts/new.mjs' judges"]),
+    (_IDENTIFIER, _IDENTIFIER.replace("\n", "; python scripts/new_guard.py\n"), ["runs scripts/new_guard.py"]),
+    (_RUFF, _RUFF.replace("\n", " || python -m new_guard\n"), ["'python -m new_guard' judges"]),
+    ("          python scripts/check_kanban_board_access.py \"$@\"\n",
+     "          python scripts/check_kanban_board_access.py \"$@\"\n          if ! make guard; then false; fi\n",
+     ["'make guard' judges", "'false' judges"]),
+    (_IDENTIFIER, _IDENTIFIER.replace("run: ", "run: echo $(node new.mjs) && "), ["'echo $(node new.mjs)' judges"]),
     # a check name lint.yml passes to --only that does not exist
     ("&& 'footguns,", "&& 'footgunz,", ["'footgunz'"]),
     # CI runs a self-test that the local run would skip

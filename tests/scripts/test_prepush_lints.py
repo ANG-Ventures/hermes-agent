@@ -34,11 +34,11 @@ def repo(tmp_path):
     return path
 
 
-def _push(repo: Path, sha: str, target: str = "refs/heads/work", **env: str) -> subprocess.CompletedProcess:
+def _push(repo: Path, sha: str, target: str = "refs/heads/work", then: str = "", **env: str) -> subprocess.CompletedProcess:
     base = {k: v for k, v in _env().items() if not k.startswith(("HERMES_", "PREPUSH_"))}
     return subprocess.run(
         [sys.executable, str(repo / "scripts/prepush-lints.py"), "origin", "https://example.invalid/r.git"], cwd=repo,
-        input=f"refs/heads/work {sha} {target} {'0' * 40}\n", capture_output=True, text=True, encoding="utf-8",
+        input=f"refs/heads/work {sha} {target} {'0' * 40}\n{then}", capture_output=True, text=True, encoding="utf-8",
         env={**base, "GIT_DIR": str(repo / ".git"), **env}, timeout=300, check=False)
 
 
@@ -96,6 +96,10 @@ def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
     # advice a cleanup sets off is not a finding
     ("FAIL b.py: x\nnote: a.py: 2 < baseline 3; lower the row", "FAIL b.py: x", False),
     ("b.py:1: x\nadvisory: a.py: baseline says 3, now 2: shrink", "b.py:1: x", False),
+    ("advisory \u2014 _BASELINE is stale:\n  a.py: 1 path(s) left, _BASELINE says 2\nb.py:1: x", "b.py:9: x", False),
+    ("advisory \u2014 _BASELINE is stale:\n  a.py: 1 path(s) left, _BASELINE says 2\nc.py:1: x", "b.py:9: x", True),
+    ("FAIL a.yml: listens to 5 upstream workflows (max 3)", "FAIL a.yml: listens to 4 upstream workflows (max 3)", True),
+    ("FAIL a.yml: listens to 4 upstream workflows (max 3)", "FAIL a.yml: listens to 5 upstream workflows (max 3)", False),
 ])
 def test_only_positions_and_counts_are_ignored_against_the_merge_base(head, base, new):
     spec = importlib.util.spec_from_file_location("_prepush_lints", REPO / "scripts/prepush-lints.py")
@@ -122,6 +126,38 @@ def test_a_push_nothing_can_judge_goes_on(repo):
     _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
     done = _push(repo, sha)
     assert done.returncode == 0 and "not judged" in done.stderr, done.stderr
+
+
+_STUB = '# "--blocking"\n'  # the flag the hook looks for in the pushed scripts/check
+
+
+@pytest.mark.parametrize(("files", "env", "why"), [
+    ({"scripts/check": _STUB + "raise RuntimeError('boom')\n"}, {}, "scripts/check exited 1 (RuntimeError: boom)"),
+    ({"scripts/check": _STUB + "import time\ntime.sleep(60)\n"}, {}, "over the 2 s limit"),
+    ({"scripts/check_identifier_key_compare.py": "raise RuntimeError('boom')\n"}, {}, "itself crashed: identifier-key"),
+    ({"scripts/check": _STUB + "import sys\nif '--full' in sys.argv:\n    raise RuntimeError('boom')\n"
+                               "raise SystemExit('=== ruff (failed) ===\\na.py:1: x')\n"}, {}, "exited 1 at the merge-base"),
+    ({}, {"PATH": "/nonexistent"}, "the push not judged (FileNotFoundError"),
+    ({}, {"main": "gone"}, "no merge-base with origin/main"),
+], ids=["check-crashes", "check-times-out", "a-guard-crashes", "check-crashes-at-the-merge-base",
+        "the-hook-crashes", "no-merge-base"])
+def test_a_check_that_cannot_run_lets_the_push_go_with_one_line(repo, files, env, why):
+    hook = repo / "scripts/prepush-lints.py"
+    if "over the 2 s" in why:
+        hook.write_text(hook.read_text(encoding="utf-8").replace("TIME_LIMIT_S = 240", "TIME_LIMIT_S = 2"), encoding="utf-8")
+    sha = _commit(repo, {"hermes_cli/kanban_new.py": _KEY, **files})
+    if env.get("main") == "gone":
+        _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    done = _push(repo, sha, **{key: value for key, value in env.items() if key != "main"})
+    assert done.returncode == 0 and why in done.stderr, done.stderr
+    assert len(done.stderr.splitlines()) == 1 and "CI judges it" in done.stderr, done.stderr
+
+
+def test_a_refused_branch_stays_refused_when_the_next_one_cannot_be_judged(repo):
+    bad = _commit(repo, {"hermes_cli/kanban_new.py": _KEY})
+    broken = _commit(repo, {"scripts/check": _STUB + "raise RuntimeError('boom')\n"})
+    done = _push(repo, bad, then=f"refs/heads/next {broken} refs/heads/next {'0' * 40}\n")
+    assert done.returncode == 1 and "refs/heads/next not judged" in done.stderr, done.stderr
 
 
 def test_the_off_switch_needs_a_reason_from_a_worker_and_records_it(repo):

@@ -10,8 +10,8 @@ reported yet. ``scripts/pre_push.py`` is another thing: the opt-in hook of a con
 
 Exit 1 refuses, and only for a finding the push adds. A failed check runs again on the merge-base; when every line it
 prints was printed there too (line numbers and counts aside), the finding is main's: it is named and the push goes on.
-Anything else (no merge-base, no Python 3.11, a crash, the time limit) prints why nothing was judged and lets the push
-go on: CI still judges it.
+Anything else (no merge-base, no Python 3.11, a crash of this file, of scripts/check or of one guard, the time limit)
+prints one line that says why it was not judged and lets the push go on: CI still judges it.
 
 Not judged: a push to main or a tag, a delete, a commit older than ``--blocking``, a lane push (HERMES_GH_LANE without
 HERMES_PROFILE).
@@ -44,17 +44,28 @@ _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
 # ``:27:5`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
 # rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
-# ruff's closing lines: "1 error" against "2 errors", and one that only appears when something is fixable.
-_RUFF_SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(")
+# Closing lines whose words change with the findings: "1 error" against "2 errors", "docs stale" against "docs current".
+_SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(|desktop design tokens: \d+ findings\b")
 # A guard that prints one line per file however many findings it has: "a.py: 11 slots token(s), baseline 9",
-# "a.py (3, baseline 1)", "site: write x5 > allowed 3", "a.py: 4 hit(s), baseline allows 2", "a.py: 5 > base 3".
-_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> base) (\d+)\b")
-_ADVICE = ("note: ", "advisory: ")  # what a guard prints beside its findings: an allowance that can be lowered
+# "a.py (3, baseline 1)", "site: write x5 > allowed 3", "a.py: 4 hit(s), baseline allows 2", "a.py: 5 > base 3",
+# "a.yml: listens to 5 upstream workflows (max 3)".
+_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> base|\(max) (\d+)\b")
+# What a guard prints beside its findings: an allowance that can be lowered. "advisory \u2014" heads an indented list.
+_ADVICE = ("note: ", "advisory: ", "INFO ")
+_ADVICE_LIST = "advisory \u2014 "
+_CRASH = "Traceback (most recent call last):"
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
 
 def say(message):
     print("%s %s" % (TAG, message), file=sys.stderr, flush=True)
+
+
+def not_judged(what, exc):
+    """One line, whatever the exception's text holds."""
+    why = "over the %d s limit" % TIME_LIMIT_S if isinstance(exc, subprocess.TimeoutExpired) else \
+        "%s: %s" % (type(exc).__name__, " ".join(str(exc).split())[:300])
+    say("%s not judged (%s); CI judges it" % (what, why))
 
 
 def clean_env():
@@ -137,8 +148,10 @@ def _comparable(lines):
     A line over a file's allowance counts once per finding above it, so one more there is one more here.
     """
     out = collections.Counter()
+    in_advice = False
     for line in lines:
-        if not line.strip() or line.startswith(_ADVICE) or _RUFF_SUMMARY.match(line):
+        in_advice = line.startswith(_ADVICE_LIST) or (in_advice and line.startswith("  "))
+        if in_advice or not line.strip() or line.startswith(_ADVICE) or _SUMMARY.match(line):
             continue
         over = _OVER_CAP.search(line)
         weight = max(1, int(over.group(1)) - int(over.group(2))) if over else 1
@@ -149,7 +162,7 @@ def _comparable(lines):
 def added(head, base):
     """The failed checks that print a line at the pushed commit they do not print, as often, at the merge-base."""
     return [name for name, lines in head.items()
-            if name not in base or _comparable(lines) - _comparable(base[name]) or not _comparable(lines)]
+            if name not in base or _comparable(lines) - _comparable(base[name])]
 
 
 def checker(top, sha, tmp):
@@ -160,6 +173,7 @@ def checker(top, sha, tmp):
     path = os.pathsep.join([os.environ.get("PATH", os.defpath), os.path.expanduser("~/.local/bin")])
     # concise: one line per finding. ruff's default also prints the source beside it, which an unrelated edit changes.
     env = dict(clean_env(), GIT_DIR=git(top, "rev-parse", "--absolute-git-dir"), PATH=path, RUFF_OUTPUT_FORMAT="concise")
+    env.pop("GITHUB_ACTIONS", None)  # it adds ::group:: and ::error lines to a report of several checks, not to one of one
     # scripts/check and what it imports; the tree it judges is a snapshot it makes itself.
     subprocess.run(["git", "--work-tree=" + tree, "checkout", sha, "--", "scripts", "hermes_agent"], cwd=tree,
                    env=dict(env, GIT_INDEX_FILE=os.path.join(tmp, "index")), stdin=subprocess.DEVNULL,
@@ -178,9 +192,13 @@ def check(py, where, deadline, *args):
 
 
 def judge(py, top, remote, ref):
-    """True when the push of this ref is refused."""
-    with tempfile.TemporaryDirectory(prefix="hermes-prepush-") as tmp:
-        return _judge(py, top, remote, ref, tmp)
+    """True when the push of this ref is refused. Whatever goes wrong here is this check's fault, not the push's."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="hermes-prepush-") as tmp:
+            return _judge(py, top, remote, ref, tmp)
+    except Exception as exc:
+        not_judged(ref[0], exc)
+        return False
 
 
 def _judge(py, top, remote, ref, tmp):
@@ -202,12 +220,23 @@ def _judge(py, top, remote, ref, tmp):
     code, report = check(py, where, deadline, "--commit", sha, "--base", base)
     head = failures(report)
     if code != 0 and not head:
-        say("%s not judged: scripts/check exited %d; CI judges it\n%s" % (local, code, report[-2000:].strip()))
+        last = (report.strip().splitlines() or ["no output"])[-1]
+        say("%s not judged: scripts/check exited %d (%s); CI judges it" % (local, code, last[:300]))
         return False
     mine = []
     if head:
-        _, at_base = check(py, where, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
-        mine = added(head, failures(at_base))
+        code, report = check(py, where, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
+        at_base = failures(report)
+        if code != 0 and not at_base:
+            say("%s not judged: scripts/check exited %d at the merge-base; CI judges it" % (local, code))
+            return False
+        crashed = [name for name in head if _CRASH in head[name] + at_base.get(name, [])]
+        if crashed:
+            say("not judged, the guard itself crashed: %s; CI judges it" % ", ".join(crashed))
+            head = {name: lines for name, lines in head.items() if name not in crashed}
+            if not head:
+                return False
+        mine = added(head, at_base)
         inherited = [name for name in head if name not in mine]
         if inherited:
             say("red before this push too, at the merge-base %s: %s" % (base[:12], ", ".join(inherited)))
@@ -240,12 +269,13 @@ def main(argv):
     if not py:
         say("not judged: scripts/check needs Python 3.11 and this host has none on PATH; CI judges the push")
         return 0
-    try:
-        return int(any([judge(py, top, remote, ref) for ref in refs]))
-    except (OSError, subprocess.SubprocessError) as exc:
-        say("not judged: %s; CI judges the push" % exc)
-        return 0
+    return int(any([judge(py, top, remote, ref) for ref in refs]))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        code = main(sys.argv[1:])
+    except Exception as crash:
+        not_judged("the push", crash)
+        code = 0
+    raise SystemExit(code)

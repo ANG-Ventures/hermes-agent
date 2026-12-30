@@ -5,14 +5,15 @@ CI does not hold a merge on the fork, so the catch is the push hook, which runs 
 (``scripts/prepush-lints.py``). From 2026-12-26 to 12-29 nine guards had a lint.yml step and no row there: ten pull
 requests put their findings on main, five of them after a local run could have been green.
 
-For the ``lint`` job of ``.github/workflows/lint.yml``, every step without ``continue-on-error: true`` is one of:
+For the ``lint`` job of ``.github/workflows/lint.yml``, a step without ``continue-on-error: true`` is a step of
+``NOT_GUARDS`` below, with the reason it judges nothing (a stale row is red too), or every command it runs is one of:
 
-* a step of ``NOT_GUARDS`` below, with the reason it judges nothing (a stale row is red too);
+* shell plumbing (``_PLUMBING``: ``set``, ``if [ ... ]``, a ``git fetch`` of the base);
 * ``just check --only a,b``: every name is a check of ``scripts/check``;
 * ``python scripts/<guard>.py ...``: ``_CI_ELSEWHERE`` has a row for that script, with ``selftest`` when the step runs it;
 * ``ruff check``: the ``ruff`` check.
 
-A blocking step of any other shape is red, so a new one is never missed. The other way round, a check that
+A command of any other shape is red, so a new one is never missed, alone in its step or beside one listed here. The other way round, a check that
 ``scripts/check --blocking`` runs and no blocking step does is red, unless ``ELSEWHERE`` names the file that runs it
 and that file still names its script.
 
@@ -58,7 +59,10 @@ ELSEWHERE = {
 _STEP = re.compile(r"^      - (.*)$")
 _KEY = re.compile(r"^        ([\w-]+):\s*(.*)$")
 _ONLY = re.compile(r"--only\s+(.*)", re.S)
-_SCRIPT = re.compile(r"\bpython3?\s+(scripts/[\w./-]+\.py)([^\n;&|]*)")
+_SCRIPT = re.compile(r"(?:uv run [^$`]*?)?\bpython3?\s+(scripts/[\w./-]+\.py)((?:\s[^$`]*|\s\"\$@\")?)")
+_EXPRESSION = re.compile(r"\$\{\{.*?\}\}", re.S)
+_KEYWORD = re.compile(r"(?:(?:if|then|elif|else|do|while|!)(?:\s+|$))+")
+_PLUMBING = re.compile(r"(?:fi|done)$|(?:set|\[|echo|git cat-file|git fetch)\s(?:(?!\$\()[^`])*")
 _NAME = re.compile(r"[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*")
 
 
@@ -112,6 +116,22 @@ def _names(run: str) -> set[str] | None:
     return {name for text in lists if _NAME.fullmatch(text) for name in text.split(",")}
 
 
+def _commands(run: str) -> list[str]:
+    """The commands of a ``run:`` text, one string each, without the shell keywords in front of them."""
+    kept: list[str] = []  # a ${{ }} expression holds && and || of its own
+
+    def stash(match: re.Match[str]) -> str:
+        kept.append(match.group(0))
+        return f"\0{len(kept) - 1}\0"
+
+    folded = re.match(r">[+-]?\s*\n", run)
+    body = _EXPRESSION.sub(stash, re.sub(r"^[|>][+-]?\s*\n", "", run)).replace("\\\n", " ")
+    if folded:
+        body = body.replace("\n", " ")
+    parts = (_KEYWORD.sub("", part.strip()) for part in re.split(r"\n|;|&&|\|\|?|(?<!>)&(?!\d)", body))
+    return [re.sub(r"\0(\d+)\0", lambda m: kept[int(m.group(1))], part) for part in parts if part]
+
+
 def findings(text: str, check: ModuleType, root: Path = ROOT) -> list[str]:
     out: list[str] = []
     rows = {row.argv[0]: (name, row) for name, row in check._CI_ELSEWHERE.items()}
@@ -127,30 +147,35 @@ def findings(text: str, check: ModuleType, root: Path = ROOT) -> list[str]:
             continue
         blocking += 1
         where = f"{WORKFLOW}:{step.line}: step {step.name!r}"
-        run = step.fields.get("run", "")
-        scripts = _SCRIPT.findall(run)
-        only = _names(run) if "just check" in run or "scripts/check " in run else None
-        if only:
-            ran |= only
-            out += [f"{where} runs check {name!r}, which scripts/check does not have"
-                    for name in sorted(only - set(check._CHECKS))]
-        elif scripts:
-            for script in sorted({path for path, _ in scripts}):
-                if not (root / script).is_file():
-                    out.append(f"{where} runs {script}, which does not exist")
-                if script not in rows:
-                    out.append(f"{where} runs {script}, which scripts/check does not: add a row to _CI_ELSEWHERE there")
-                    continue
-                ran.add(rows[script][0])
-                selftest = any(path == script and "--selftest" in args for path, args in scripts)
-                if selftest != rows[script][1].selftest:
-                    out.append(f"{where} {'runs' if selftest else 'does not run'} {script} --selftest;"
-                               f" set selftest={selftest} on {rows[script][0]!r} in scripts/check")
-        elif re.match(r"ruff check\b", run):
-            ran.add("ruff")
-        else:
-            out.append(f"{where} blocks and this lint cannot tell what it judges: run a scripts/ guard that scripts/check"
-                       " has, or name the step in NOT_GUARDS (scripts/ci/check_lint_parity.py) with the reason")
+        scripts: list[tuple[str, str]] = []
+        unread = []
+        for command in _commands(step.fields.get("run", "")) or [step.name]:
+            script = _SCRIPT.fullmatch(command)
+            only = _names(command) if re.match(r"just check |python3? scripts/check ", command) else None
+            if script:
+                scripts.append((script.group(1), script.group(2)))
+            elif only:
+                ran |= only
+                out += [f"{where} runs check {name!r}, which scripts/check does not have"
+                        for name in sorted(only - set(check._CHECKS))]
+            elif re.match(r"ruff check\b", command):
+                ran.add("ruff")
+            elif not _PLUMBING.fullmatch(command):
+                unread.append(command)
+        for script in sorted({path for path, _ in scripts}):
+            if not (root / script).is_file():
+                out.append(f"{where} runs {script}, which does not exist")
+            if script not in rows:
+                out.append(f"{where} runs {script}, which scripts/check does not: add a row to _CI_ELSEWHERE there")
+                continue
+            ran.add(rows[script][0])
+            selftest = any(path == script and "--selftest" in args for path, args in scripts)
+            if selftest != rows[script][1].selftest:
+                out.append(f"{where} {'runs' if selftest else 'does not run'} {script} --selftest;"
+                           f" set selftest={selftest} on {rows[script][0]!r} in scripts/check")
+        out += [f"{where} blocks and this lint cannot tell what {command!r} judges: run a scripts/ guard that"
+                " scripts/check has, or name the step in NOT_GUARDS (scripts/ci/check_lint_parity.py) with the reason"
+                for command in unread]
     if not blocking:
         out.append(f"{WORKFLOW}: no blocking step found; this lint read nothing")
     for name in sorted(set(check._CHECKS) - check._ADVISORY_IN_CI - ran):
