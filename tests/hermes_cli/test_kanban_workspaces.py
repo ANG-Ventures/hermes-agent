@@ -487,6 +487,18 @@ def test_a_studio_run_of_another_card_at_the_same_path_is_not_this_card_s(home, 
     assert kcont._ran_on_studio_at_current_path(conn, second)
 
 
+def test_a_reader_s_studio_run_is_not_the_owner_s(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="shadow")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    reader = kb.create_task(conn, title="reader", assignee="worker", workspace_of=tid)
+    _run(conn, reader, None)
+    assert kws.differences(conn, tid) == [] and kws.ran_on_studio(conn, tid) is kws.NOT_RECORDED
+    _run(conn, tid, None)
+    assert kws.ran_on_studio(conn, tid) is True and not _mismatches(caplog)
+
+
 def test_a_child_of_a_carried_card_keeps_its_studio_history(home, conn, tmp_path):
     rec.switch(home, workspaces="on")
     parent, path = _card(conn, tmp_path)

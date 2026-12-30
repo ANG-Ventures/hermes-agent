@@ -190,7 +190,7 @@ def _leaves(conn: sqlite3.Connection, task_id: str) -> Iterator[Leave]:
         try:
             doc = json.loads(payload or "{}")
             taker = str(doc["to"]) if kind == "workspace_transferred" else None
-            host = "" if taker else str(doc["host"]).lower()
+            host = "" if taker else str(doc["host"])
         except (TypeError, ValueError, KeyError):
             return
         old, mark, tag = (path or "").rpartition(f".after-{taker}" if taker else ".fresh-")
@@ -342,7 +342,7 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     left = next(_leaves(conn, task_id), None)
     left_run = None
     if left and left.host:
-        left_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ? AND id <= ?",
+        left_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ? AND id <= ?",
                                 (task_id, left.host, last_run_at(conn, task_id, left.path)[1] or 0)).fetchone()[0]
     why = ""
     if not path:
@@ -389,7 +389,7 @@ def _drop_unknown(conn: sqlite3.Connection, seen: Replay) -> bool:
     """No row says that the files of a dropped directory are on the host they stayed on."""
     return bool(seen.left and seen.left.host) and not any(
         (w.holder_run_id or 0) >= (seen.left_run or 0)
-        for w in _select(conn, "WHERE host = ? AND path = ?", (seen.left.host, _key(seen.left.path))))
+        for w in _select(conn, "WHERE host = ? AND path = ?", (seen.left.host.lower(), _key(seen.left.path))))
 
 
 def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
@@ -572,9 +572,11 @@ def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
     have the same path on two hosts): :data:`NOT_RECORDED`."""
     path = _key(_where(conn, task_id)[0] or "")
     there = "host = ? AND path = ? AND holder_run_id IS NOT NULL"
+    # The holder can also be a run of a card that reads the directory: that one is not the card's.
     if _select(conn, f"WHERE {there} AND id IN (WITH RECURSIVE line(id) AS (SELECT id FROM workspaces "
                      "WHERE owner_task_id = ? AND path = ? UNION SELECT w.source_id FROM workspaces w "
-                     "JOIN line ON w.id = line.id WHERE w.source_id IS NOT NULL) SELECT id FROM line) LIMIT 1",
+                     "JOIN line ON w.id = line.id WHERE w.source_id IS NOT NULL) SELECT id FROM line) "
+                     "AND (SELECT task_id FROM task_runs WHERE id = holder_run_id) = owner_task_id LIMIT 1",
                (STUDIO, path, task_id, path)):
         return True
     own = _own(conn, task_id)
