@@ -791,6 +791,20 @@ def test_derived_config_has_no_cron_gateway_or_platform_block_and_no_mac_path():
     assert cfg["terminal"]["backend"] == "ssh"          # the live config is not edited
 
 
+def test_a_run_home_never_gets_session_files_whatever_the_profile_asks(tmp_path):
+    """Only a run home's ``state.db`` comes home, so its sessions stay in it."""
+    import hermes_yaml as yaml
+    from persistence_assembly import persistence_provider, profile_scope
+    asks = {"persistence": {"provider": "sqlite-sessions", "sessions": {"open_files_cap": 8}}, "model": {"default": "m"}}
+    providers = []
+    for name, cfg in (("profile", asks), ("run", stub_mod.derive_config(asks))):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        providers.append(persistence_provider(profile_scope(home=home)))
+    assert providers == ["sqlite-sessions", "sqlite"]
+
+
 @pytest.mark.parametrize("hooks", [None, {}, {"pre_tool_call": [{"command": "g", "matcher": "^kanban_"}]},
                                    {"pre_tool_call": [{"command": "g", "matcher": "terminal"}, {"command": "h"}]}])
 def test_the_host_gate_judges_every_call_but_the_boards_whatever_the_profile_matches(hooks):
