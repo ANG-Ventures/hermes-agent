@@ -102,8 +102,10 @@ def off(board: Optional[str]) -> bool:
     return bool(reason(board))
 
 
-def off_for(team_id: str, namespace: str) -> bool:
-    """:func:`off` for a transport, which knows its destination and not its board."""
+def off_for(board: Optional[str], team_id: str, namespace: str) -> bool:
+    """:func:`off` for a transport. One that was not told its ``board`` is off with any board that writes to its place."""
+    if board is not None:
+        return off(board)
     rec = _record()
     return killed() or rec is None or any(
         isinstance(e := b.get("entry"), dict) and (e.get("team_id"), e.get("namespace")) == (team_id, namespace)
@@ -177,13 +179,15 @@ def sync_ended(args: Any, rc: int) -> int:
 
 
 def confirmed(board: str, witness: dict) -> dict:
-    """Keep when ``board`` last had a confirmed checkpoint: a claim that sends ends the checkpoint itself."""
+    """Keep when ``board`` last had a confirmed checkpoint: a claim that sends ends the checkpoint itself. A sync that had
+    nothing to publish got the ``witness`` that was there, so the time is the witness's own and not that of this sync."""
+    from hermes_cli import kanban_linear_checkpoint as cp
     if witness["state"] == "clean":
         path = _confirmed_path(board)
-        with contextlib.suppress(OSError):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _write(path, {"generation": witness["generation"],
-                          "at": (witness.get("checkpoint_as_of") or {}).get("at") or int(time.time())})
+        with contextlib.suppress(OSError, cp.CheckpointError):
+            if at := (witness.get(cp.AS_OF) or {}).get("at") or cp.published_at(board, witness):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write(path, {"generation": witness["generation"], "at": at})
     return witness
 
 

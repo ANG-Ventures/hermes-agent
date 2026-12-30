@@ -403,8 +403,8 @@ def test_mid_turn_compaction_child_gets_a_finished_turn_prefix_either_side(tmp_p
 
 def test_first_request_after_a_mid_turn_compaction_writes_a_cache_entry_at_the_fork_cut(tmp_path):
     """t_444f25a0 (16 misses on 12-25 and 12-26): a provider writes a cache entry only at a breakpoint. The first request
-    after a mid-turn compaction must hold one at the row a fork is cut at; once it is served the usual two newest rows
-    are marked again. revert-fails: that request marks only its last rows, and the child's breakpoint finds nothing."""
+    after a mid-turn compaction must hold one at the row a fork is cut at.
+    revert-fails: that request marks only its last rows, and the child's breakpoint finds nothing."""
     hist = []
     for i in range(12):
         hist += [{"role": "user", "content": f"turn {i} " + "content " * 300},
@@ -426,10 +426,48 @@ def test_first_request_after_a_mid_turn_compaction_writes_a_cache_entry_at_the_f
         assert _strip_cc(child_request["messages"][: cut + 1]) == rec["sent"][2][: cut + 1]
         assert cut in _marked_rows(child_request["messages"])
         assert rec["marks"][2] == [cut, len(rec["sent"][2]) - 1]
-        assert len(rec["marks"][1]) == 2 and cut not in rec["marks"][3]   # only while no cache holds the cut
+        assert len(rec["marks"][1]) == 2
         assert "_fork_cut_row" not in json.dumps(rec["sent"])
     finally:
         _close(rec, parent)
+
+
+def test_a_seat_move_inside_a_turn_writes_a_cache_entry_at_the_fork_cut(tmp_path):
+    """t_fd6a681f (17 misses on 12-29): the pool moves a conversation to another seat between two calls of one turn. The
+    new seat holds nothing, so the call that lands there is the only one that can cache the fork cut, and nobody knows
+    before it is sent that it will. Every later request of a turn on a pooled lane holds a breakpoint at the cut.
+    revert-fails: request 3 marks only its two newest rows and the fork pinned to the new seat reads the head alone."""
+    parent = _parent(tmp_path, "seat_move")
+    seats = [_SEAT, _SEAT, "sub-vps-9", "sub-vps-9"]
+
+    def reply(i):
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: seats[i - 1]})
+        return _tool_use(i)
+
+    rec = _drive(parent, HIST["control"], [functools.partial(reply, i) for i in range(1, 5)]
+                 + [lambda: _anthropic_response("done")])
+    try:
+        for moved in (2, 3):   # a fork taken right after the move, and one a call later
+            child = rec["rounds"][moved]["child"]
+            assert child._first_request_extra_headers["x-hermes-pin-sub"] == "sub-vps-9"
+            request = _child_first_request(child)["messages"]
+            cut = len(request) - 2
+            assert cut in _marked_rows(request)
+            assert _strip_cc(request[: cut + 1]) == rec["sent"][2][: cut + 1]
+            assert cut in rec["marks"][2]   # the entry the new seat wrote
+        # The parent's own cache: same number of breakpoints, the newest row always one of them.
+        assert all(len(m) == 2 and m[-1] == len(sent) - 1 for m, sent in zip(rec["marks"], rec["sent"]))
+    finally:
+        _close(rec, parent)
+
+
+@pytest.mark.parametrize("provider, anchored", [("claude-alr", True), ("anthropic", False), ("claude-alr-3", False)])
+def test_only_a_lane_whose_seat_can_move_anchors_every_request(provider, anchored):
+    """A direct key or a pinned face cannot move inside a turn, and keeps both breakpoints on its newest rows."""
+    parent = SimpleNamespace(provider=provider, last_served_at=time.time(), last_served_on=None)
+    rows = [*HIST["control"], {"role": "user", "content": "next"}]
+    marked = [i for i, r in enumerate(fork.mark_fork_cut(parent, rows, 2)) if fork.FORK_CUT_KEY in r]
+    assert marked == ([1] if anchored else [])
 
 
 def test_busy_wake_waits_while_a_compaction_has_the_prompt_and_the_rows_apart(tmp_path):

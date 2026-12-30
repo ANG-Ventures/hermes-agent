@@ -67,3 +67,54 @@ def test_encoding_diagnostics(linter, tmp_path, source, expected):
     rules = [rule for rule in linter.FOOTGUNS if rule.name in {READ, WRITE}]
     assert {rule.name for rule in rules} == {READ, WRITE}
     assert [(line, rule.name) for line, _, rule in linter.scan_file(path, rules)] == expected
+
+
+OPEN = "open() without encoding= on text mode"
+FDOPEN = "os.fdopen() without encoding= on text mode"
+
+
+@pytest.mark.parametrize("source,expected", [
+    # The three lines the push hook refused wrongly (8809de875983, 2205f7aa770e, 0ba20fc289eb).
+    ('with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "wb") as handle:', []),
+    ('with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "wb") as handle:', []),
+    ('with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:', []),
+    ('open(os.open(str(d / ")"), flags), "wb")', []),
+    # The same shapes with a real fault in the outer call are still flagged.
+    ('open(os.open(p, flags, 0o600), "w")', [OPEN]),
+    ('os.fdopen(os.open(p, flags, 0o600), "w")', [FDOPEN]),
+    ("os.fdopen(os.open(p, flags))", [FDOPEN]),
+    ('os.fdopen(os.open(p, flags), "r", encoding="utf-8")', [READ]),
+    ('os.fdopen(os.open(p, flags), encoding="utf-8")', [READ]),
+    ('os.fdopen(os.open(p, flags), "w", encoding="utf-8-sig")', [WRITE]),
+])
+def test_nested_os_open_is_judged_by_the_outer_call(linter, tmp_path, source, expected):
+    path = tmp_path / "input.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    assert [rule.name for _, _, rule in linter.scan_file(path, linter.FOOTGUNS)] == expected
+
+
+@pytest.mark.parametrize("source,expected", [
+    # Judged by the outer call: these were flagged for the nested call's comma or bracket.
+    ('open(os.path.join(a, b), "wb")', []),
+    ('open(str(p), "a", encoding="utf-8")', []),
+    ('open(self.home / f"turn-{digest(name)[:24]}.lock", "ab")', []),
+    ('open(out / (tag + "-serve.log"), "w", encoding="utf-8")', []),
+    ('os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)', []),
+    # A fault in the outer call shows, also where the nested call hid it.
+    ('open(lock_file(), "a+", encoding="utf-8-sig")', [WRITE]),
+    ('open(os.path.join(d, "x.log"), "a", encoding="utf-8-sig")', [WRITE]),
+    ('json.load(open(os.path.join(a, "b.json")))', [OPEN]),
+    ('open(os.path.join(a, "w"), encoding="utf-8")', [READ]),
+    ('open(os.path.join(a, b), encoding="utf-8-sig")', []),
+    # The nested call is judged too, and its encoding= does not count for the outer call.
+    ('open(json.load(open(p))["out"], "wb")', [OPEN]),
+    ('open(Path(p).read_text(encoding="utf-8"), "wb")', [READ]),
+    ('open(target(p, encoding="utf-8-sig"), "w")', [OPEN]),
+    # Kernel pseudo-files stay exempt; a quoted fragment hides no real open.
+    ('open(Path("/proc/1/stat"), encoding="utf-8")', []),
+    ('log("open("); open(str(p), "w")', [OPEN]),
+])
+def test_nested_call_is_judged_by_the_outer_call(linter, tmp_path, source, expected):
+    path = tmp_path / "input.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    assert [rule.name for _, _, rule in linter.scan_file(path, linter.FOOTGUNS)] == expected

@@ -32,6 +32,7 @@ class QuotaPaced(LinearError):
 class Requests:
     """Mixed into ``LinearTransport``."""
 
+    board: Optional[str] = None   # whose requests these are, for the switch (kanban_linear_switch.off_for)
     reserve = 0.0   # the share of the quota this caller leaves (kanban_linear_quota)
     waits: bool   # sleep and ask again when one operation's own limit refuses it; a claim or an inline verb does not
     quota_paced: Optional[QuotaPaced] = None   # why the last request was not sent
@@ -87,7 +88,7 @@ class Requests:
 
     def _refuse_when_off(self: Any, op: str) -> None:
         """Before a login and before every request: ``linear-off`` may have been thrown since the last one."""
-        if lsw.off_for(self.team_id, self.namespace):
+        if lsw.off_for(self.board, self.team_id, self.namespace):
             raise LinearError(f"{op}: not sent, Linear is switched off")
 
     # --- the hourly quota (t_bffe6909) ---------------------------------------------------------------------------

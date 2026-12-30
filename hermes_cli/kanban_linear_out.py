@@ -1781,7 +1781,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
     from hermes_cli import kanban_linear_person as person
     if (found := linear_settings(conn)) is None:
         return None
-    _board, settings, enr = found
+    board, settings, enr = found
     person.refuse_claim(conn, settings)
     try:
         cap.upgrade_link_capture(conn, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
@@ -1791,7 +1791,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         if build is None:
             from hermes_cli.kanban_linear_transport import build
         transport = build(settings)
-        transport.waits = False   # a claim or an inline verb: no request sleeps, the viewer query of ``bind`` included
+        transport.board, transport.waits = board, False   # a claim or an inline verb never sleeps, ``bind``'s viewer query included
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
     return Gate(transport, enr.enrollment_id, bool(settings.get("real_text")), settings.get("send") == "deferred")

@@ -143,6 +143,13 @@ def is_notice(author: Optional[dict[str, Any]]) -> bool:
     return bool(author) and (author.get("id"), author.get("name")) == NOTICE[0]
 
 
+def turn_is_shared(agent: Any) -> bool:
+    """Whether several people write in the chat of *agent*'s turn. The gateway says it per turn: a group DM has chat_type
+    "dm" too."""
+    state = vars(agent)
+    return state.get("_turn_shared") is True or (state.get("_chat_type") or "dm") != "dm"
+
+
 def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
     (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""

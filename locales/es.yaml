@@ -606,6 +606,7 @@ gateway:
     draining: "⏳ El último turno se detuvo pero aún está terminando su paso actual — /undo no puede ejecutarse todavía. Inténtalo de nuevo en un momento."
     error: "⚠️ Couldn't complete /undo (internal error — nothing was changed). It's been logged."
   update:
+    admin_managed: "Tu administrador instala las actualizaciones en este equipo"
     platform_not_messaging: "✗ /update solo está disponible en plataformas de mensajería. Ejecuta `hermes update` desde la terminal."
     not_git_repo: "✗ No es un repositorio git — no se puede actualizar."
     hermes_cmd_not_found: "✗ No se pudo localizar el comando `hermes`. Hermes está en ejecución, pero el comando de actualización no encontró el ejecutable en PATH ni a través del intérprete de Python actual. Intenta ejecutar `hermes update` manualmente en tu terminal."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} de {total})"
   clarify:
     hint_single: "Responde con el número, el texto de la opción o tu propia respuesta."
+    hint_several: 'Responde con el número de la pregunta y la letra de la opción, varias a la vez si quieres (p. ej. "1a, 2b"), o con tus propias palabras.'
     hint_multi: "Se permiten varias selecciones — responde con los números separados por comas o espacios (p. ej. \"1, 3\"), el texto de la opción o tu propia respuesta."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

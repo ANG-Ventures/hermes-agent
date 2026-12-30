@@ -1342,6 +1342,7 @@ def _build_gateway_agent_history(
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
     from session_rules.display_kinds import GATEWAY_NOTICE_DISPLAY_KIND
+    from session_rules.shared_turns import each_shared_row_marked
     from gateway.message_timestamps import (
         render_user_content_with_timestamp as _render_msg_ts,
         strip_leading_message_timestamps as _strip_msg_ts,
@@ -1352,7 +1353,7 @@ def _build_gateway_agent_history(
     observed_group_context: list[str] = []
     separate_observed_context = _uses_telegram_observed_group_context(channel_prompt)
 
-    for msg in history or []:
+    for msg in each_shared_row_marked(history) or []:   # a row dropped here may be the one that says it for the next
         role = msg.get("role")
         # session_meta rows are transcript logging, not LLM input; the agent rebuilds its own system prompt.
         if not role or role in {"session_meta", "system"}:
