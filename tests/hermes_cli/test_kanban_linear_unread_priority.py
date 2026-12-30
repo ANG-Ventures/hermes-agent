@@ -133,6 +133,48 @@ def test_a_priority_linear_did_not_take_is_sent_again(b):
     assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.CONFIRMED, []), steps
 
 
+def test_a_priority_linear_took_beside_one_it_did_not(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism e5006b68b74b: in one request Linear takes this card's and answers ``success: false`` for another card's."""
+    b = Board(tmp_path, monkeypatch, on=False)
+    other = cards._id(cli("create", "bravo card", "--assignee", "lane-a", "--priority", "75", "--json"))
+    assert b.sync()["exit"] == 0
+    up, take = _deaf(b), b.fake._IssueUpdate
+    with monkeypatch.context() as m:
+        m.setattr(b.fake, "_IssueUpdate", lambda v: take(v) if v["id"] == b.iid else ({"issueUpdate": {"success": False}}, None))
+        b.edit("--priority", "10")
+        assert b.run("edit", other, "--priority", "40")["exit"] == 0
+        b.sync()
+    up()
+    (theirs,) = (i for i in b.fake.issues.values() if i["id"] != b.iid)
+    assert (b.issue[2], theirs["priority"], b.state) == (4, 2, lo.PENDING)
+    b.fake.person_edit(b.iid, priority=2)
+    steps = _settle(b)
+    assert (b.local[2], b.issue[2], theirs["priority"], b.held) == (70, 2, 3, []), steps
+
+
+def test_a_read_back_without_the_issue_is_an_unread_one(b):
+    """Prism 746f7c07c5c7 at a3b5c364972: the reply is a good one and the issue is not in it."""
+    read = b.fake._ReadBatch
+    write = b.fake._write_batch
+
+    def then_empty(query, v):
+        reply = write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lambda v: ({"issues": {"nodes": []}, "comments": {"nodes": []}}, None))
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_empty)
+    b.edit("--priority", "10")
+    b.sync()
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.PENDING, [])
+    b.fake.person_edit(b.iid, priority=2)
+    steps = _settle(b)
+    if b.large:
+        assert b.held == ["person_edit priority local=10 linear=2"] and (b.local[2], b.issue[2]) == (10, 2), steps
+    else:
+        assert (b.local[2], b.issue[2], b.state, b.held) == (70, 2, lo.CONFIRMED, []), steps
+
+
 @pytest.mark.parametrize("read", [True, False], ids=["read_back", "unread"])
 def test_a_title_sent_beside_a_persons_priority_leaves_it_out(b, read):
     """Prism 3fdcf8409151: the board's own priority is the confirmed one, so only the title goes out."""
