@@ -23,7 +23,7 @@ from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
 from agent.memory_context import build_memory_context_block, sanitize_context
 from agent.memory_provider import is_trivial_prompt
-from session_rules.shared_turns import open_turn
+from session_rules.shared_turns import open_turn, shared_mark
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, drop_stale_api_content, flatten_message_text,
     message_uid_or_none, stamp_message_uid,
@@ -1882,7 +1882,7 @@ def build_turn_context(
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
     open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
-    agent._shared_mark_unsaved = None
+    agent._opener_mark = shared_mark(user_msg)
     # Append the user message now that close persistence is safe.
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1

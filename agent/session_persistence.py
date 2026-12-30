@@ -27,11 +27,12 @@ from agent.message_metadata import (
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
 from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
-from session_rules.shared_turns import SHARED_TURN
+from session_rules.shared_turns import SHARED_TURN, mark_shared, shared_mark
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
-    MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, uid_list, _durable_content, _is_ephemeral_scaffolding,
+    MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, turn_row_index, uid_list, _durable_content,
+    _is_ephemeral_scaffolding,
 )
 from agent.transcript_repair import sync_flushed_message_markers
 from persistence.conversation.messages import NewMessage, RowDisposition
@@ -336,15 +337,29 @@ def _origin_spans_apart(agent, batch_rows: list[dict], batch_msgs: list[dict]) -
             _set_origin_spans(msg, spans)
 
 
-def _db_flush_shared_mark(agent, flushed_row_ids: dict[int, int]) -> None:
-    """Store the mark a stored row got when words of a shared chat joined its turn (``_join_shared_words``). A row not
-    stored yet is written with it."""
-    row = vars(agent).get("_shared_mark_unsaved")
-    if row is None:
+def _store_opener_mark(agent, messages: list[dict]) -> None:
+    """Store whether the running turn is a shared one (session_rules/shared_turns.py) on the row that opened it. The write
+    of new rows is not enough: the row may be stored before (a surface wrote it at submit, or words of a shared chat
+    joined the turn later), and a compaction puts a copy in its place. So it is found by the turn's uid."""
+    mark = vars(agent).get("_opener_mark")
+    if mark is None:
         return
-    row_id = row.get("_row_id") or row.get("_db_persisted_row_id") or flushed_row_ids.get(id(row))
-    if not row.get(_DB_PERSISTED_MARKER) or _merge_row_metadata(agent, row_id, {SHARED_TURN: True}):
-        agent._shared_mark_unsaved = None
+    index = turn_row_index(messages, vars(agent).get("_current_turn_message_uid"))
+    row = messages[index] if index >= 0 else next(   # a summary took the opener's words
+        (m for m in reversed(messages) if isinstance(m, dict) and m.get(COMPRESSED_SUMMARY_METADATA_KEY)), None)
+    if row is None or (index < 0 and not mark):
+        return
+    if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
+        mark_shared(row, mark)
+    find = getattr(_user_row_verbs(agent), "active_user_row_by_message_uid", None)
+    uid = message_uid_or_none(row)
+    try:
+        stored = find(agent.session_id, uid) if callable(find) and uid else None
+    except Exception:
+        logger.warning("the row that opened the turn was not looked up", exc_info=True)
+        return
+    if stored and _merge_row_metadata(agent, stored[0], {SHARED_TURN: shared_mark(row)}):
+        agent._opener_mark = None
 
 
 def _merge_origin_spans(agent, row_id: Any, spans: Optional[list]) -> bool:
@@ -870,7 +885,6 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
     batch_msgs: list[dict] = []
     tool_uid_owners: dict = {}  # tool_call_uid_from_history memo; the scanned dicts outlive this loop
     flushed_row_ids, content_refs, repersisted_ids = _db_flush_fork_state(agent)
-    _db_flush_shared_mark(agent, flushed_row_ids)
     # Superseded-turn write gate (/stop, /new, stale-agent eviction — see ``_persist_superseded``): resolved
     # ONCE, fail-open (any error reading it leaves suppression OFF — a dropped real row is data loss, I5).
     try:
@@ -1331,6 +1345,7 @@ class SessionPersistenceMixin:
                 batch_rows, batch_msgs = _db_flush_collect(self, messages, conversation_history, replay)
             with timed(self, "write"), _origin_spans_apart(self, batch_rows, batch_msgs):
                 _db_flush_write(self, batch_rows, batch_msgs, messages)
+            _store_opener_mark(self, messages)
             _record_turn_output_uids(self, batch_msgs)
             self._session_row_replay_pending = None
             # Markers are now the sole truth; reset the one-shot seed so no id() outlives this flush.

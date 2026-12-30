@@ -23,6 +23,7 @@ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
+from session_rules.shared_turns import each_shared_row_marked
 from gateway import inbound_record, inbox_log, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
@@ -131,6 +132,7 @@ def bound_model_input_without_hygiene(history: list[Any], limit: int) -> list[An
     """
     if len(history) <= limit:
         return history
+    history = each_shared_row_marked(history)   # the row that says it for the kept ones may be dropped
     head_end = 0
     while (head_end < len(history) and isinstance(history[head_end], dict)
            and history[head_end].get("role") in _HYGIENE_SETUP_ROLES):

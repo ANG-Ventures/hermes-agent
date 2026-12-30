@@ -1734,6 +1734,16 @@ class SessionStore(
             entry = self._entries.get(session_key)
             return default if entry is None else entry.metadata.get(key, default)
 
+    def note_shared(self, source: SessionSource) -> bool:
+        """Note on *source*'s route whether several people write in its DM (``refresh_shared``); saves only a change. A
+        failed save is logged: the next counted message or turn saves the route again."""
+        try:
+            return self._update_entry_metadata(
+                self._generate_session_key(source), lambda e: refresh_shared(e, source, counted_alone(source)))
+        except Exception:  # noqa: BLE001 -- the message matters more
+            logger.warning("could not save whether a DM is shared", exc_info=True)
+            return False
+
     def set_session_metadata(self, session_key: str, key: str, value: Any) -> bool:
         """Persist a small JSON-serializable metadata value. Deliberately does NOT advance
         ``updated_at``: a background write must not make an idle session look fresh.

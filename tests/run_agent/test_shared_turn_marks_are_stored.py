@@ -8,6 +8,7 @@ import pytest
 from agent.interrupt_control import steer_senders
 from agent.memory_manager import MemoryManager
 from gateway.run import _build_gateway_agent_history
+from gateway.run_turn import bound_model_input_without_hygiene
 from session_rules.shared_turns import mark_shared, shared_mark, without_shared_turns
 from tests.agent.test_micro_compaction import _compressor
 from tests.agent.test_tool_call_incremental_persistence import (
@@ -16,6 +17,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation
 from tests.gateway.test_capture_off_excluded_turns import _Keeps
 from tests.run_agent.test_steer_persist_cross_turn_prefix import _run_turn
+from hermes_cli.partial_compress import rejoin_compressed_head_and_tail, split_history_for_partial_compress
 
 
 @pytest.fixture
@@ -31,7 +33,7 @@ def chat(monkeypatch, tmp_path):
     def history():
         return _build_gateway_agent_history(conversation(stores[-1], "s"))[0] if stores else []
 
-    def turn(text, correction=None, how="steer"):
+    def turn(text, correction=None, how="steer", before_correction=lambda agent: None):
         agent, before = _make_agent(), history()
         agent.valid_tool_names = {*agent.valid_tool_names, "web_search"}
         stores.append(_attach_real_session_db(agent, tmp_path / "state.db", "s"))
@@ -45,6 +47,8 @@ def chat(monkeypatch, tmp_path):
                 return request_steer
             monkeypatch.setattr("agent.interrupt_control._ic_codex_method", native)
             agent.steer = agent.redirect
+        steer = agent.steer
+        agent.steer = lambda words: (before_correction(agent), steer(words))[1]
         with steer_senders(None, shared=bool(correction)):
             _run_turn(agent, text, before, [
                 _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(call_id=f"c-{text}")]),
@@ -66,6 +70,18 @@ def test_a_corrected_turn_is_left_out_whole_by_every_later_hand_off(chat, how):
         assert [word in text for word in ("re ALPHA", "found DELTA", "BRAVO", "CHARLIE")] == [True, True, False, False]
 
 
+def test_a_correction_after_a_compaction_marks_the_copy_the_compaction_stored(chat):
+    """The dict the turn was staged with is no longer the row: neither the list nor the store has it."""
+    def compacted(agent):
+        messages = agent._session_messages
+        messages[:] = [{k: v for k, v in row.items() if k not in ("_row_id", "_db_persisted_row_id")} for row in messages]
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE", before_correction=compacted)
+    chat("DELTA")
+    text = chat.provider.transcripts[-1]
+    assert [word in text for word in ("re ALPHA", "found DELTA", "BRAVO", "CHARLIE")] == [True, True, False, False]
+
+
 def test_a_turn_nobody_corrects_stores_no_mark(chat):
     chat("ALPHA")
     chat("DELTA")
@@ -77,6 +93,43 @@ def test_a_mark_outlives_the_clean_up_of_the_row_that_has_it():
     mark_shared(note)
     history, _ = _build_gateway_agent_history([note, {"role": "assistant", "content": "BRAVO"}])
     assert [row["content"] for row in history] == ["BRAVO"] and without_shared_turns(history) == []
+
+
+def _stretch(*turns):
+    """One exchange per turn, marked as ``open_turn`` marks them: only where the answer changes."""
+    rows, before = [], False
+    for n, shared in enumerate(turns):
+        row = {"role": "user", "content": f"ask {n}"}
+        if shared != before:
+            mark_shared(row, shared)
+        rows, before = [*rows, row, {"role": "assistant", "content": f"reply {n}"}], shared
+    return rows
+
+
+def _private(rows):
+    return [row["content"] for row in without_shared_turns(rows)]
+
+
+def test_the_history_cap_keeps_what_a_dropped_row_said():
+    capped = bound_model_input_without_hygiene(_stretch(True, True, False), 4)
+    assert [row["content"] for row in capped] == ["ask 1", "reply 1", "ask 2", "reply 2"]
+    assert _private(capped) == ["ask 2", "reply 2"]
+
+
+@pytest.mark.parametrize("turns, kept", [
+    ((False, False, True), []), ((True, True, True), []), ((True, True, False), ["ask 2", "reply 2"]),
+    ((True, False, False), ["ask 2", "reply 2"]),   # the tail starts inside the private stretch: no row of it says so
+    ((False, False, False), ["ask 2", "reply 2"])])
+def test_a_kept_tail_is_as_shared_as_it_was(turns, kept):
+    """``/compress here 1``, behind a head that ends on the other side and behind one it is folded into."""
+    head, tail = split_history_for_partial_compress(_stretch(*turns), 1)
+    summary = {"role": "assistant", "content": "summary"}
+    if any(turns[:2]):
+        mark_shared(summary)
+    assert [text for text in _private(rejoin_compressed_head_and_tail([summary], tail)) if text != "summary"] == kept
+    folded = rejoin_compressed_head_and_tail([{**summary, "role": "user"}], tail)
+    assert len(folded) == 2
+    assert _private(folded) == ([] if any(turns) else ["summary\n\nask 2", "reply 2"])
 
 
 def test_a_micro_compaction_stores_the_marks_it_moves(tmp_path):

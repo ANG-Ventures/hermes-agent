@@ -13,6 +13,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.turn_failure_copy import failed_turn_notice
+from session_rules.shared_turns import mark_shared
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
@@ -682,6 +683,8 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event), **_event_meta}
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
+        if event is not None and inbound_record.shared_chat(event.source):
+            mark_shared(_user_entry)   # as the agent does for the turns it stores (open_turn)
         return _user_entry
 
     async def _hmwa_persist_turn_transcript(

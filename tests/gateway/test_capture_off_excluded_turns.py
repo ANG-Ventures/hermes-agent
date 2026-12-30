@@ -325,6 +325,42 @@ async def test_after_a_restart_the_stored_session_has_the_last_count(tmp_path, m
         runner.session_store.close_all_db_handles()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["arrives", "arrives busy"])
+async def test_a_counted_message_that_opens_no_turn_is_the_last_count(tmp_path, monkeypatch, way):
+    """Three, then a steer counted at two, then a failed count: the room is no group DM any more."""
+    from gateway.run import GatewayRunner
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    try:
+        three = SessionSource(platform=Platform.MATRIX, chat_id="!r:example.org", chat_type="dm", user_id="@dana:example.org",
+                              user_name="Dana", message_id="$1", shared_session=True)
+        two = dataclasses.replace(three, message_id="$2", shared_session=False)
+        failed = dataclasses.replace(three, message_id="$3", shared_unproven=True)
+        runner.session_store.get_or_create_session(three)
+
+        async def authorized(*_a, **_k):
+            return True
+        monkeypatch.setattr(runner, "_authorize_source_prepared", authorized)
+        monkeypatch.setattr(runner, "_mute_drops", lambda event: True)
+        for source in (two, failed):
+            event = MessageEvent(text="hi", source=source, message_id=source.message_id)
+            await (runner._hm_admit_event(event) if way == "arrives"
+                   else runner._handle_active_session_busy_message(event, "k"))
+        assert _shown(failed) == _shown(two) and failed.shared_unproven
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.parametrize("source, mark", [(COUNTED, None), (UNCOUNTED, True), (GROUP_DM, True)])
+def test_an_input_the_gateway_stores_for_a_turn_that_never_ran_says_whether_it_is_shared(source, mark):
+    from types import SimpleNamespace
+    from gateway.run import GatewayRunner
+    from session_rules.shared_turns import shared_mark
+    prepared = SimpleNamespace(persist_user_message=None, message_text="BRAVO", persist_user_timestamp=None,
+                               persist_user_display_kind=None, persistence_owner=None)
+    assert shared_mark(GatewayRunner._hmwa_user_transcript_entry(_event("BRAVO", source), prepared, 1.0)) is mark
+
+
 # ---- the group DM prompt with redaction on, and the label of senders without a name or an id
 
 @pytest.mark.parametrize("name, shown", [("Dana", "Dana"), (None, "user")])

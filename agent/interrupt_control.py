@@ -432,18 +432,17 @@ def reconcile_steer_tickets(agent) -> dict:
 
 def _join_shared_words(agent, row: Optional[dict] = None) -> None:
     """Words from a shared chat reached the running turn (*row*, None when no row holds them: Codex). In a turn of a
-    private one, memory then leaves out the whole turn: the reply answers both. So the row that opened it is marked; it
-    is stored already, and the next flush, on the turn's own thread, stores the mark (``_db_flush_shared_mark``)."""
+    private one, memory then leaves out the whole turn: the reply answers both. So the row that opened it is marked; the
+    next flush, on the turn's own thread, finds it again and stores the mark (``_store_opener_mark``)."""
     if turn_is_shared(agent):
         return
     agent._turn_uncounted = True
     if manager := vars(agent).get("_memory_manager"):
         manager.note_turn(shared=False, uncounted=True)
-    opener = vars(agent).get("_turn_user_row")
-    for marked in (opener, row):
+    for marked in (vars(agent).get("_turn_user_row"), row):
         if marked is not None:
             mark_shared(marked)
-    agent._shared_mark_unsaved = opener
+    agent._opener_mark = True
 
 
 def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:

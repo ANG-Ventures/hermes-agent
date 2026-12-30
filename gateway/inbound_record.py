@@ -273,9 +273,12 @@ def share_as_stored(runner: Any, source: Any) -> Any:
 
 def keep_last_count(runner: Any, source: Any) -> None:
     """A message whose room members could not be counted (Matrix) goes by the last count: in a known group DM the session
-    prompt and the ``[Name]`` stay as they are. In any other DM it stays unproven, shared for that message alone."""
+    prompt and the ``[Name]`` stay as they are. In any other DM it stays unproven, shared for that message alone. A
+    counted one is noted at once: a steer opens no turn, which would note it."""
     if getattr(source, "shared_unproven", False) is True:
         share_as_stored(runner, source)
+    elif source.platform == Platform.MATRIX and (store := getattr(runner, "session_store", None)) is not None:
+        store.note_shared(source)
 
 
 def turn_writers(source: Any) -> tuple:
