@@ -271,10 +271,36 @@ def test_a_flake_in_the_first_scoped_session_keeps_the_tool(two_turns, flaky, mo
     assert flaky(two_turns.start()) is True
 
 
+def test_which_reads_make_a_secret_an_input_of_the_check(two_turns, monkeypatch):
+    """A key read by another way than ``get_secret`` counts. One that config.yaml names does not: the config is parsed
+    once, so only the check that happened to load it would lose its grace over an edit of a provider's key."""
+    from agent import secret_scope
+    from browser.session_cdp import env_cdp_url
+    from hermes_cli.config import get_env_value_prefer_dotenv
+    from hermes_cli.config_env_refs import _env_ref_lookup
+
+    monkeypatch.setattr(secret_scope, "serves_routed_profile", lambda: True)
+    two_turns.edit("REFRESH_PROBE_KEY=k\nBROWSER_CDP_URL=ws://x\nPROVIDER_KEY=p\n")
+
+    def check():
+        assert _env_ref_lookup("PROVIDER_KEY") == "p"
+        return bool(get_env_value_prefer_dotenv("REFRESH_PROBE_KEY") and env_cdp_url())
+
+    with secret_scope.trace_secret_reads() as reads:
+        token = secret_scope.set_secret_scope(two_turns.start())
+        try:
+            assert registry_module._run_check_fn_uncached(check) is True
+        finally:
+            secret_scope.reset_secret_scope(token)
+    assert set(reads) == {"REFRESH_PROBE_KEY", "BROWSER_CDP_URL"}
+
+
 def test_an_env_replaced_while_it_is_read_does_not_cost_the_session_its_tool(two_turns):
     """Prism 8dfe6569b106: what the session holds decides, not the state of the file around the read."""
     assert two_turns.read(two_turns.start()) is False
-    assert two_turns.read({**two_turns.start(), "REFRESH_PROBE_KEY": "k"}) is True
+    session = two_turns.start()
+    session["REFRESH_PROBE_KEY"] = "k"  # what a read after the replacement holds, whatever was looked at before it
+    assert two_turns.read(session) is True
 
 
 def test_a_check_that_never_answers_keeps_one_worker_however_often_the_secrets_change(two_turns, monkeypatch):

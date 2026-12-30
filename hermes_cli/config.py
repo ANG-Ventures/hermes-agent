@@ -2589,9 +2589,7 @@ def get_env_value_prefer_dotenv(key: str) -> Optional[str]:
 
     Fork (C3 #1217): a credential whose ``.env`` line was removed is revoked here too, not resurrected from
     the copy a load left in the scope/environment."""
-    from agent.secret_scope import note_secret_read
     from hermes_cli.secret_snapshot import current_profile_secret_snapshot, prefer_profile_value
-    note_secret_read(key)
     load_env()  # notes the profile's redaction policy (``_note_policy``) and the .env values (``dotenv_revoked``)
     values = current_profile_secret_snapshot().values
     unresolved_ref = str(values.get(key) or "").lstrip().startswith("op://")
