@@ -1095,9 +1095,9 @@ class PersonEdits:
         return None if record and (record.get("title") or reason.startswith("status_request ")) else issue
 
     def record_again(self: Any, card: str, rid: str, issue: dict, reason: str) -> dict:
-        """Write a record on ``issue``, which lost ours, and return what :meth:`read` says of the issue with it. It names no text,
-        status or priority: the next flush sends the card and makes it whole, and until then only an agent release may
-        follow (:meth:`unrecorded`). Everything that refuses comes before the write."""
+        """Write a record on ``issue``, which lost ours, and return what :meth:`read` says of the issue with it. It names no text:
+        the next flush sends the card and makes it whole, and until then only an agent release may follow
+        (:meth:`unrecorded`). Everything that refuses comes before the write."""
         from hermes_cli.kanban_linear_transport import SCHEMA, LinearError, TransportRefused
         iid, state = issue["id"], cap._state(self.conn, "card", card) or {}
         ours, theirs = str(state.get("status")).capitalize(), self._native_values(issue)[0]
@@ -1112,7 +1112,10 @@ class PersonEdits:
             if not self._complete_attachments(bare) or record is None and self._foreign_record(bare):
                 raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never a new one over it
             own = {"native": iid, "native_kept": {}} if self._native_issue(card) == iid else {}
-            meta = {"schema": SCHEMA, "task_id": card, **rest, **own, "card": {"id": card, "title": "", "body": ""}}
+            entry = {"id": card, "title": "", "body": ""}
+            if self.large:   # there no comment is written beside a record without them, and older ones would stop the card
+                entry.update(status=state["status"], priority=state["priority"])
+            meta = {"schema": SCHEMA, "task_id": card, **rest, **own, "card": entry}
             with_it = {"url": self._url(card), "creator": {"id": self.me}, "metadata": meta}
             self._pre = {"comment": {}, "issue": {iid: issue if record else {
                 **bare, "attachments": {**bare["attachments"], "nodes": [*bare["attachments"]["nodes"], with_it]}}}}

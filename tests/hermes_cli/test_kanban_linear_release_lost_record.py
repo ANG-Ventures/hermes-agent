@@ -328,19 +328,49 @@ def test_an_edit_after_the_release_is_held_and_not_written_over(c):
 
 
 @DEFERRED
-def test_a_move_after_the_release_is_asked_about_and_has_a_release_of_its_own(c):
+def test_a_move_after_the_release_is_asked_about(c):
     c.lose_record()
     c.set_status("ready")
     c.agree()
     assert c.release("agent")["exit"] == 0
     c.person(state="state-done")
     steps = c.sync()
-    assert c.state == (lo.CONFLICT, f"status_request local=ready linear=Done{lo.LOST}"), steps
+    lost = "" if c.board == "large" else lo.LOST   # its record says that both had one status at the release
+    assert c.state == (lo.CONFLICT, f"status_request local=ready linear=Done{lost}"), steps
     assert c.fake.issues[c.iid]["state"] == "state-done" and c.live[0] == HUMAN
-    step = c.release("agent")
-    assert step["exit"] == 0 and "the agent's status stands" in step["stdout"], step
+    if lost:
+        step = c.release("agent")
+        assert step["exit"] == 0 and "the agent's status stands" in step["stdout"], step
+    else:
+        c.agree()
     steps = c.sync()
     assert (c.state, c.live[0], c.fake.issues[c.iid]["state"]) == ((lo.CONFIRMED, None), AGENT, "state-ready"), steps
+
+
+def test_comments_that_waited_do_not_keep_a_released_card_back(c):
+    """Prism 4a1cf7ccf258: more of them than one batch takes, all older than the release."""
+    c.lose_record()
+    with kb.connect_closing() as conn:
+        for n in range(lt.BATCH + 1):
+            kb.add_comment(conn, c.card, "lane-a", f"alpha note {n}")
+    assert c.release("agent")["exit"] == 0
+    steps = c.sync()
+    assert (c.state, c.live[0]) == ((lo.CONFIRMED, None), AGENT), steps
+    (record,) = c.records.values()
+    assert record["metadata"]["card"]["title"] == AGENT and len(c.fake.comments) == lt.BATCH + 1
+
+
+def test_a_card_edited_to_what_linear_has_gets_a_whole_record_again(c):
+    """What the refused person release asks for."""
+    c.lose_record()
+    c.edit(title=HUMAN)
+    step = c.release("agent")
+    assert step["exit"] == 0 and "title" not in step["stdout"], step
+    steps = c.sync()
+    assert (c.state, c.local[0], c.live[0]) == ((lo.CONFIRMED, None), HUMAN, HUMAN), steps
+    (record,) = c.records.values()
+    card = record["metadata"]["card"]
+    assert (card["title"], card["status"], card["priority"]) == (HUMAN, "ready" if c.kind == "own" else "triage", c.priority)
 
 
 def test_a_text_that_may_not_go_into_a_record_does_not_keep_the_hold(c):
