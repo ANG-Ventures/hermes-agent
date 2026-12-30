@@ -101,6 +101,54 @@ def test_sessions_delete_with_unfinished_turn_points_to_discard(tmp_path, monkey
         assert session_row(reopened, 's1') is not None
 
 
+def _press(monkeypatch, *keys):
+    """``sessions browse`` on a terminal where these keys are pressed."""
+    import curses
+    pressed = iter(keys)
+    screen = SimpleNamespace(getmaxyx=lambda: (30, 120), getch=lambda: next(pressed), timeout=lambda ms: None,
+                             **dict.fromkeys(("clear", "refresh", "addnstr", "addstr"), lambda *a: None))
+    monkeypatch.setattr(curses, "curs_set", lambda visible: None)
+    monkeypatch.setattr(curses, "has_colors", lambda: False)
+    monkeypatch.setattr(curses, "wrapper", lambda run: run(screen))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("room", [True, False], ids=["done at once", "left to a gateway"])
+@pytest.mark.parametrize("command", [
+    ["delete", "gone", "--yes"],
+    ["export", "--format", "md", "--session-id", "gone", "--delete-after-verified", "--yes", "exports"],
+    ["prune", "--never-active", "--yes"],
+    ["browse"],
+], ids=["delete", "export", "never active", "browse"])
+def test_a_delete_command_clears_the_search_index_or_says_the_words_remain(tmp_path, monkeypatch, capsys, command, room):
+    import shutil
+
+    import hermes_cli.main as main_mod
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, "gone", "cli")
+        seed_messages(store, "gone", {"role": "user", "content": "the heron walked past"})
+        if "--never-active" in command:  # a row it takes, and words a cleared chat left
+            seed_session(store, "silent", "telegram")
+            raw_holder(store)._execute_write(lambda conn: conn.execute(
+                "UPDATE sessions SET session_key='telegram:1', started_at=1 WHERE id='silent'"))
+            store.messages.clear_transcript("gone")
+    if command == ["browse"]:
+        _press(monkeypatch, ord("d"), ord("y"))
+    if not room:
+        monkeypatch.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(total=1 << 40, used=0, free=0))
+    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", *command])
+    main_mod.main()
+    assert ("still in the search index" in capsys.readouterr().out) is not room
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        assert (raw_holder(store).get_meta_committed("fts.scrub.due.v1") is None) is room
+
+
 def _run_prune(monkeypatch, capsys, argv_tail, candidates=None, skipped_open=0, sub="prune"):
     """Run `hermes sessions <sub> <argv_tail>` (prune/archive) against a fake store handle, capturing
     the bounds and criteria passed to list_prune_candidates. Auto-confirms."""

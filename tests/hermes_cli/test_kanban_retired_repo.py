@@ -206,6 +206,28 @@ def test_web_chat_cannot_use_the_override(board, capsys):
     assert _body(tid) == before
 
 
+@pytest.mark.parametrize("surface", ["browser /kanban", "browser cli.exec", "terminal"])
+@pytest.mark.parametrize("flag, body", [("--requires-unknown-ok", LIVE + "requires: bambu\n"),
+                                        ("--studio-pin-ok", LIVE + "requires: studio-host\n"),
+                                        ("--retired-repo-ok", CBD32F4C)])
+def test_no_operator_flag_passes_from_the_web_chat(board, capsys, monkeypatch, flag, body, surface):
+    # Prism c8492fcd6a5d: only --retired-repo-ok asked for the browser.
+    tid = _create(LIVE)
+    before, web = _body(tid), surface != "terminal"
+    if surface == "browser cli.exec":
+        monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")
+    token = kc.WEB_CHAT_SURFACE.set(surface == "browser /kanban")
+    try:
+        made = kc._cmd_create(_parse("create", "t", "--body", body, "--unhomed", "--assignee", "peer", flag, "why"))
+        assert (f"kanban create: {flag} is an operator CLI flag" in capsys.readouterr().err) == web
+        edited = kc._cmd_edit(_parse("edit", tid, "--body", body, flag, "why"))
+        assert (f"kanban edit: {flag} is an operator CLI flag" in capsys.readouterr().err) == web
+    finally:
+        kc.WEB_CHAT_SURFACE.reset(token)
+    assert (made, edited, len(_ids())) == ((2, 2, 1) if web else (0, 0, 2))
+    assert (_body(tid) == before) == web
+
+
 def test_web_chat_cli_child_cannot_use_the_override(board, capsys, monkeypatch):
     # Prism 7a03e144f04e round 2: browser cli.exec runs a CLI child marked by WEB_CHAT_ENV, not the ContextVar.
     monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")

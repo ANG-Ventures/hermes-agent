@@ -9,7 +9,8 @@ ACE-AI's real unit because the writer checked the service NAME and nothing check
 Dominance, not presence. A chokepoint call that merely appears somewhere in the function proves nothing:
 ``if False: assert_may_mutate(...)``, or the call placed AFTER the write, still "mentions" it and reopens
 the hole. For every mutator (``.write_text`` / ``.write_bytes`` / ``.unlink`` on a receiver named like a
-service definition: ``unit_path``, ``plist_path``, ``unit``, ``plist``, ``dropin``) the check walks outward
+service definition: ``unit_path``, ``plist_path``, ``unit``, ``plist``, ``dropin``; or a call of a
+``hermes_cli.gateway_service_file`` writer with such a first argument) the check walks outward
 from the statement holding it through every enclosing statement block (``if``/``for``/``try``/``with``
 bodies, and a nested ``def``: a closure runs only after its ``def`` statement) and requires a CHOKEPOINT
 STATEMENT among the siblings that PRECEDE it at some level. A chokepoint statement is one of:
@@ -43,6 +44,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FILES = ("hermes_cli/gateway.py", "hermes_cli/gateway_launchd.py")
 MUTATORS = {"write_text", "write_bytes", "unlink"}
+WRITERS = {"write_service_file", "publish_service_definition", "publish_or_exit", "remove_service_file"}
 DEFINITION_RE = re.compile(r"\b(unit_path|plist_path|dropin|unit|plist)\b")
 CHOKEPOINT = "assert_may_mutate"
 CHOKEPOINT_MODULE = "hermes_cli.gateway_service_owner"
@@ -154,9 +156,13 @@ class _Scanner:
     def problems(self) -> list[str]:
         out: list[str] = []
         for call, (stmt, fn) in self.calls.items():
-            if not (isinstance(call.func, ast.Attribute) and call.func.attr in MUTATORS):
+            if isinstance(call.func, ast.Attribute) and call.func.attr in MUTATORS:
+                target = call.func.value
+            elif _callee_name(call) in WRITERS and call.args:
+                target = call.args[0]
+            else:
                 continue
-            receiver = ast.get_source_segment(self.src, call.func.value) or ""
+            receiver = ast.get_source_segment(self.src, target) or ""
             if not DEFINITION_RE.search(receiver) or SUPPRESS in self.lines[call.lineno - 1]:
                 continue
             if self.dominated(stmt):

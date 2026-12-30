@@ -103,6 +103,22 @@ def _delete(store, session_id, **fences) -> bool:
     return bool(removed)
 
 
+#: Seconds a delete command stays to take the chat's words out of the search index; most stores need less.
+_INDEX_BUDGET_S = 2.0
+
+
+def _clear_search_index(store) -> None:
+    """A gateway does this on its next minute; a command may be the only process there is."""
+    from session_retention import finish_deletes
+    try:
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S)
+    except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
+        done = False
+    if not done:
+        print("The words of what you deleted are still in the search index file. A running gateway clears them in the "
+              "next minutes; without one, run: hermes sessions optimize")
+
+
 def _print_dry_run_preview(candidates, filters) -> None:
     from hermes_cli.session_filters import describe_filters
     print(f"Would export {len(candidates)} session(s) ({describe_filters(filters)}).")
@@ -717,6 +733,7 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
     delegates = len(delete_target_ids) - 1
     delegate_suffix = f" and {delegates} delegate session{'' if delegates == 1 else 's'}" if delegates else ""
     print(f"Deleted exported session '{resolved_session_id}'{delegate_suffix}.")
+    _clear_search_index(store)
 
 
 # -- delete / prune / archive -------------------------------------------------
@@ -758,6 +775,7 @@ def _cmd_delete(args, *, persistence=None):
             print(f"Cannot delete session '{resolved_session_id}': {exc.reason}")
         return 1
     print(f"Deleted session '{resolved_session_id}'.")
+    _clear_search_index(persistence)
 
 
 #: Age floor for `prune --never-active`; generous: a young never-active row may be a chat nobody replied to yet.
@@ -817,6 +835,7 @@ def _prune_never_active_keyed(store, args):
             after_sessions_removed(store, store.scope.profile_dir, outcome.removed_ids, reason="delete",
                                    primary=outcome.deleted_ids[0] if single else None, sessions_dir=_sessions_dir())
             store.routing.sweep_routing_entries_for_sessions(outcome.deleted_ids)
+            _clear_search_index(store)
         deleted, routing_deleted, skipped = (
             outcome.sessions_deleted, outcome.routing_entries_deleted, outcome.sessions_skipped)
     print(f"Deleted {deleted} never-active session(s) and {routing_deleted} stale routing entr(ies).")

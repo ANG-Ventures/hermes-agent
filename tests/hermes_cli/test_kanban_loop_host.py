@@ -1241,8 +1241,8 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 #   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
 # t_142eefbf: select the delegation runner by card kind rather than board slug.
-# t_146f848f: pin the claimed board ID and switch owner for all workers.
-MAIN_SPAWN_SHA256 = "2d980eaeb6bd9fab248cd954a050ebfe458f7171282e2c2e125784b8cfecbbb0"
+# t_146f848f: pin the claimed board ID and switch owner for all workers. t_d8da4bc1: two ssh steps timed.
+MAIN_SPAWN_SHA256 = "3f785d656d11d29cc3f349cdfb05691eb053c2cccb813c1055e54fba3746f167"
 
 
 def _mains_default_spawn():

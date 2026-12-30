@@ -53,7 +53,7 @@ def _configure(home, providers=None, model=None, **extra):
         "model": model or {}, **extra}), encoding="utf-8")
 
 
-def _agent(requested, model=MODEL, **resolve):
+def _agent(requested, model=MODEL, store=None, **resolve):
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from run_agent import AIAgent
 
@@ -62,7 +62,7 @@ def _agent(requested, model=MODEL, **resolve):
     with patch("tools.schemas.get_tool_definitions", return_value=[]), patch("run_agent.OpenAI"):
         agent = AIAgent(
             model=model, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
-            **{k: rt.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode")})
+            persistence=store, **{k: rt.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode")})
     agent.client = MagicMock()
     agent.client.chat.completions.create.side_effect = lambda *a, **k: _response()
     return agent
@@ -91,6 +91,28 @@ def test_named_entry_is_billed_and_recorded_under_its_key(home, requested):
     (turn,), calls = _rows(home)
     assert turn == ("spark-ds41f", pytest.approx(WANT), "spark-ds41f")
     assert calls == ["spark-ds41f"]
+
+
+@pytest.mark.parametrize("rejected", [False, True], ids=["accepted", "rejected"])
+def test_the_session_store_names_the_entry_and_still_resumes_on_custom(home, monkeypatch, rejected):
+    from agent.conversation_loop import _account_unaccepted_billed_call
+    from agent.dispatch_route import live_route
+    from persistence_assembly import open_persistence, profile_scope
+
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    _configure(home, SPARK)
+    with open_persistence(profile_scope(home=home)) as store:
+        agent = _agent("spark-ds41f", store=store)
+        if rejected:
+            _account_unaccepted_billed_call(agent, {**live_route(agent), "response": _response()}, None, None)
+        else:
+            agent.run_conversation("hello")
+        assert store.usage.flush_usage()
+        (row,) = store.usage_analytics.insight_model_usage(started_since=0)
+        assert (row["billing_provider"], row["billing_base_url"], row["billing_name"]) == ("custom", URL, "spark-ds41f")
+        route, session = store.usage.recent_route("s").route, store.sessions.get("s")
+        assert (route.billing_provider, route.billing_base_url) == ("custom", URL)
+        assert (session.billing_provider, session.billing_base_url) == ("custom", URL)
 
 
 def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):

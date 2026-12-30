@@ -2332,6 +2332,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         # bypass on) fails closed when the count is unknown.
         members = getattr(identity, "joined_member_count", None)
         source.shared_session = bool(is_dm and (members is None or members > 2))
+        source.shared_unproven = bool(is_dm and members is None)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
         self._background_read_receipt(room_id, event_id)

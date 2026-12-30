@@ -286,6 +286,7 @@ jobs:
             fi
 
             # If CI checks failed, close + delete the branch.
+            # Never fired on red CI: `gh pr checks` exits 1 then, and with pipefail this `if` is false (t_350d09fe).
             if gh pr checks "$PR_NUM" 2>/dev/null | grep -qi "fail"; then
               echo "CI failed on PR #$PR_NUM. Closing + deleting branch."
               gh pr close "$PR_NUM" --delete-branch

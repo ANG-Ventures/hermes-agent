@@ -403,8 +403,8 @@ def test_retry_child_cut_again_is_lost_once_with_per_wake_budget(request):
     assert _reconcile(env) == 1
     assert _reconcile(env) == 0
     assert env["dispatched"][-1] is redo and len(env["dispatched"]) == 2
-    assert [s for s in env["adapter"].sent if "boomerang-wake lost" in s] == [
-        f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent)"]
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     state = ah.BoomerangWakeState()
     assert state.get_claim(redo["key"])["outcome"] == "lost"

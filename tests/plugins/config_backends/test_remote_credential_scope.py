@@ -107,6 +107,31 @@ def test_poller_thread_refreshes_secondary_profile_against_its_own_portal(launch
     _no_unscoped_warning(caplog)
 
 
+def test_dashboard_skew_guard_refreshes_the_requested_profile_against_its_own_portal(launch_home, refreshes, monkeypatch):
+    """The guard reads a routed profile's switch before the dashboard turns multi-profile, so the launch
+    env's Portal must not receive that profile's refresh token on a cold Remote Config read."""
+    from agent.secret_scope import is_multiplex_active
+    from gateway import code_skew
+    from hermes_cli import web_server_profiles
+    from hermes_cli.web_server_config import _dashboard_code_skew_guard
+    from hermes_constants import get_hermes_home
+
+    secondary = _profile(launch_home / "profiles" / "work", OTHER)
+    monkeypatch.setenv("HERMES_PORTAL_BASE_URL", STAGING)
+    monkeypatch.setattr(code_skew, "detect_code_skew", lambda: ("abc1234567", "def4567890"))
+    monkeypatch.setattr(web_server_profiles, "_resolve_profile_dir", lambda name: secondary)
+
+    def cold_remote_read():
+        credentials.plane_token(get_hermes_home())
+        return {"model": {"stale_code_switch_guard": False}}
+
+    monkeypatch.setattr("hermes_cli.config.read_raw_config", cold_remote_read)
+
+    assert _dashboard_code_skew_guard("work") is None
+    assert refreshes == [(OTHER, f"refresh-for-{OTHER}")]
+    assert not is_multiplex_active()
+
+
 def test_another_profiles_bound_scope_does_not_route_this_profiles_token(launch_home, refreshes, caplog):
     """A caller bound to the launch profile resolving the secondary's token routes on the
     secondary's override, never the bound one; the caller's scope is back afterwards."""

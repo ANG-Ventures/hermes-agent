@@ -117,10 +117,15 @@ class ConnectorServer:
         link = self._links.get(gateway_id)
         if link is None or event["source"]["platform"] not in link.fronts:
             return False
+        return await link.send(self.inbound_frame(event, buffer_id))
+
+    @staticmethod
+    def inbound_frame(event: Mapping[str, Any], buffer_id: Optional[str] = None) -> Frame:
+        """The frame that carries *event* to a session host."""
         frame: Frame = {"type": "inbound", "event": event}
         if buffer_id is not None:
             frame["bufferId"] = buffer_id
-        return await link.send(frame)
+        return frame
 
     def share_file(self, path: str) -> str:
         """A URL on this connector where an authenticated session host can fetch *path*."""
@@ -151,7 +156,7 @@ class ConnectorServer:
         link, older = Link(gateway_id, ws), self._links.get(gateway_id)
         self._links[gateway_id] = link
         if older is not None:  # the host dialled again; its old socket is dead or about to be
-            self._spawn(older.ws.close(message=b"replaced by a newer link"))
+            self.spawn(older.ws.close(message=b"replaced by a newer link"))
         try:
             async for message in ws:
                 if message.type is WSMsgType.TEXT:
@@ -195,7 +200,7 @@ class ConnectorServer:
 
     async def _on_outbound(self, link: Link, frame: Frame) -> None:
         # Off the reader: a slow platform call must not hold back this host's other frames.
-        self._spawn(self._answer(link, frame))
+        self.spawn(self._answer(link, frame))
 
     async def _answer(self, link: Link, frame: Frame) -> None:
         platform = frame.get("platform")
@@ -212,7 +217,9 @@ class ConnectorServer:
                 result = {"success": False, "error": "connector failed during the action", "ambiguous": True}
         await link.send({"type": "outbound_result", "requestId": frame.get("requestId"), "result": result})
 
-    def _spawn(self, work: Awaitable[Any]) -> None:
+    def spawn(self, work: Awaitable[Any]) -> asyncio.Future[Any]:
+        """Run *work* beside the links; :meth:`stop` cancels what still runs."""
         task = asyncio.ensure_future(work)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task

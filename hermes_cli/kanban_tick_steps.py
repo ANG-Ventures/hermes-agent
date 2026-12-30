@@ -75,6 +75,12 @@ def step(name: str) -> Iterator[None]:
             steps[name] = steps.get(name, 0.0) + (time.monotonic() - t0) * 1000.0
 
 
+def timed(name: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """``fn(*args, **kwargs)`` as the step ``name``: for a call site in a file that may not grow."""
+    with step(name):
+        return fn(*args, **kwargs)
+
+
 def add(name: str, ms: float) -> None:
     """Add ``ms`` to the open scope's ``name`` (no scope: a no-op)."""
     stack = _stack()

@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Container, Dict, Iterable, List, Optional, Set
 
+from agent.secret_scope import note_secret_read, note_secret_reads, secret_reads_hold, trace_secret_reads
+from hermes_cli import profile_env
 from hermes_constants import hermes_home_key, normalize_scope
 from tools.context import ToolNotStarted, hosted_tool_refusal, run_async
 
@@ -232,8 +234,11 @@ _OVERRIDE_DENIED_MSG = (
 # Transient-failure suppression: a flapping probe (``docker version`` timing out under load)
 # would silently strip a whole toolset from the agent being built —
 # most visibly a subagent reporting "Tool read_file does not exist" — so a failure within a
-# short grace window of the last success serves the last-good True WITHOUT caching it; a
-# failure persisting past the window is honored so a dead backend stops advertising tools.
+# short grace window of the last success serves the last-good True and asks again within
+# seconds; a failure persisting past the window is honored so a dead backend stops advertising tools.
+# Verdicts and successes are kept with the secrets the probe read (``agent.secret_scope.trace_secret_reads``)
+# and stand only for a reader whose secrets answer those reads the same: a turn that began before a key was
+# edited and a session that loaded the new one each get their own, and an edit of anything else changes neither.
 
 _CHECK_FN_TTL_SECONDS = 30.0
 # Grace window after a success in which a failure counts as a flake; kept short
@@ -245,6 +250,11 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
 # catalog read or tool_call, which a probe that fails by timing out would block for its full duration.
 _CHECK_FN_GRACE_REUSE_SECONDS = 5.0
 _CHECK_FN_CACHE_MAX = 512
+# How many sets of secrets one check keeps a verdict for, and may have a probe running for, at a time.
+_CHECK_FN_VERSIONS_MAX = 4
+# A session without these can do nothing, and under TERMINAL_ENV=modal their checks read keys: any success of the
+# check counts for their grace, also one with other secrets.
+_KEPT_ACROSS_KEY_CHANGES = frozenset({"read_file", "terminal"})
 # A verdict nobody read for this long is dropped instead of refreshed forever; the next reader asks again.
 _CHECK_FN_IDLE_SECONDS = 3600.0
 
@@ -259,11 +269,20 @@ class _Verdict:
     read_at: float
     ctx: Context  # the last reader's: profile home and secrets
     env_stamp: Optional[tuple]  # that profile's ``.env`` at the time
+    reads: dict[str, object]  # the secrets the probe read
 
 
-_check_fn_cache: dict[tuple[Callable, Optional[str]], _Verdict] = {}
+@dataclass(frozen=True)
+class _Success:
+    """When a check passed, and for whom it says so."""
+
+    at: float
+    reads: dict[str, object]  # the secrets the probe read
+
+
+_check_fn_cache: dict[tuple[Callable, Optional[str]], list[_Verdict]] = {}  # newest first
 _check_fn_refresher: Optional[threading.Thread] = None
-_check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
+_check_fn_last_good: dict[tuple[Callable, Optional[str]], list[_Success]] = {}  # newest first
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
 _check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
 _check_fn_cache_lock = threading.Lock()
@@ -313,13 +332,13 @@ def _fn_label(fn: Callable) -> object:
 
 def _prune_check_fn_caches(now: float) -> None:
     """Expire old successes and make room for one more entry in each cache. Caller holds the lock."""
-    for key, stamp in list(_check_fn_last_good.items()):
-        if now - stamp >= _CHECK_FN_FAILURE_GRACE_SECONDS:
+    for key, successes in list(_check_fn_last_good.items()):
+        if now - successes[0].at >= _CHECK_FN_FAILURE_GRACE_SECONDS:
             del _check_fn_last_good[key]
     while len(_check_fn_last_good) >= _CHECK_FN_CACHE_MAX:
         del _check_fn_last_good[next(iter(_check_fn_last_good))]
     while len(_check_fn_cache) >= _CHECK_FN_CACHE_MAX:
-        del _check_fn_cache[min(_check_fn_cache, key=lambda key: _check_fn_cache[key].read_at)]
+        del _check_fn_cache[min(_check_fn_cache, key=lambda key: max(v.read_at for v in _check_fn_cache[key]))]
 
 
 def check_fn_cache_scope() -> Optional[str]:
@@ -353,56 +372,80 @@ _ProbeThread = threading.Thread
 class _Probe:
     """One in-flight ``check_fn`` run, shared by every caller that asks for the same key meanwhile."""
 
-    __slots__ = ("before", "ctx", "done", "outcome", "timed_out")
+    __slots__ = ("before", "ctx", "done", "outcome", "reads", "started", "timed_out")
 
     def __init__(self) -> None:
         self.ctx, self.done, self.outcome, self.timed_out = copy_context(), threading.Event(), {}, False
         # What the starter's context held: only the probe's OWN writes are published, so a caller
         # that joined this run never adopts the starter's session-bound values.
         self.before = dict(self.ctx.items())
+        self.reads: dict[str, object] = {}  # the secrets it has read so far
+        self.started = time.monotonic()
 
 
-_check_fn_inflight: dict[tuple[Callable, str], _Probe] = {}
+_check_fn_inflight: dict[tuple[Callable, str], tuple[_Probe, ...]] = {}
 _check_fn_inflight_lock = threading.Lock()
 _UNSET = object()
+
+
+class _AnyName:
+    def __contains__(self, name: object) -> bool:
+        return True
 
 
 class CheckFnTimeout(Exception):
     """A ``check_fn`` did not answer within ``_CHECK_FN_PROBE_TIMEOUT_SECONDS``."""
 
 
-def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+class _CheckFnNotAsked(CheckFnTimeout):
+    """That time went by on probes for other secrets: nothing is known about this caller's."""
+
+
+def _call_check_fn(fn: Callable, *, shared: bool = True, until: Optional[float] = None) -> bool:
     """``bool(fn())`` on a daemon worker under the caller's contextvars, bounded. The probe's
     contextvar writes are published back (``memory_tool`` hands its availability snapshot to the
     schema build that follows). ``shared`` callers for one key (cached probes: profile-invariant by
-    contract) join a single worker, reserved under the lock before it starts; an unshared probe
+    contract) join a single worker, reserved under the lock before it starts, unless it has read a secret
+    that is another one for them. Then they start their own, up to ``_CHECK_FN_VERSIONS_MAX`` workers, and a
+    worker that timed out answers for all: a check that hangs never collects threads. *until*: a caller that
+    waited for another's probe first has only the rest of its one timeout left. An unshared probe
     (``no_cache_check_fn`` or an unresolved cache scope) answers for its own caller's context only,
     and is recorded only once it times out. Raises what the probe raised, or ``CheckFnTimeout``."""
     key = (fn, hermes_home_key())
+    waited = until is not None
+    if until is None:
+        until = time.monotonic() + _CHECK_FN_PROBE_TIMEOUT_SECONDS
+    elif time.monotonic() >= until:
+        raise _CheckFnNotAsked("was busy with other secrets")
     with _check_fn_inflight_lock:
-        current = _check_fn_inflight.get(key)
-        if current is not None and current.timed_out:
+        running = _check_fn_inflight.get(key, ())
+        if any(probe.timed_out for probe in running):
             raise CheckFnTimeout("is still not answering")
-        if shared and current is not None:
-            probe, start = current, False
-        else:
-            probe, start = _Probe(), True
-            if shared:
-                _check_fn_inflight[key] = probe
+        joined = next((probe for probe in running if secret_reads_hold(probe.reads)), None) if shared else None
+        queued = shared and joined is None and len(running) >= _CHECK_FN_VERSIONS_MAX
+        if queued:
+            joined = running[0]  # wait for a free place
+        probe, start = joined or _Probe(), joined is None
+        if shared and start:
+            _check_fn_inflight[key] = (*running, probe)
 
     def _settle() -> None:
         # A settled probe leaves the table (MCP refreshes register a fresh check_fn each time, so a
         # kept record would never be replaced); callers already waiting keep their reference.
         # ``done`` flips under the lock so a timed-out caller cannot park an already-settled probe.
         with _check_fn_inflight_lock:
-            if _check_fn_inflight.get(key) is probe:
-                del _check_fn_inflight[key]
+            others = tuple(other for other in _check_fn_inflight.get(key, ()) if other is not probe)
+            if others:
+                _check_fn_inflight[key] = others
+            else:
+                _check_fn_inflight.pop(key, None)
             probe.done.set()
 
     if start:
         def _probe() -> None:
             try:
-                probe.outcome["value"] = bool(fn())
+                with trace_secret_reads(probe.reads):
+                    probe.outcome["value"] = bool(fn())
             except BaseException as exc:  # health: allow BLE001 -- re-raised on the calling thread
                 probe.outcome["error"] = exc
             finally:
@@ -414,13 +457,22 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
             probe.outcome["error"] = exc
             _settle()
             raise
-    if not probe.done.wait(_CHECK_FN_PROBE_TIMEOUT_SECONDS):
+    if not probe.done.wait(max(0.0, until - time.monotonic()) if waited else _CHECK_FN_PROBE_TIMEOUT_SECONDS):
+        if waited and time.monotonic() < probe.started + _CHECK_FN_PROBE_TIMEOUT_SECONDS:
+            raise _CheckFnNotAsked("was busy with other secrets")  # the probe itself still has time
         with _check_fn_inflight_lock:
             probe.timed_out = True
             if not probe.done.is_set():
                 # Park it so later calls answer at once instead of starting another worker.
-                _check_fn_inflight.setdefault(key, probe)
+                running = _check_fn_inflight.get(key, ())
+                _check_fn_inflight[key] = running if probe in running else (*running, probe)
+        if queued:
+            raise _CheckFnNotAsked("was busy with other secrets")
+        note_secret_reads(probe.reads)
         raise CheckFnTimeout(f"did not answer within {_CHECK_FN_PROBE_TIMEOUT_SECONDS:.0f}s")
+    if not start and not secret_reads_hold(probe.reads):
+        return _call_check_fn(fn, until=until)  # it went on to read a secret that is another one here
+    note_secret_reads(probe.reads)
     caller = copy_context()
     for var, value in probe.ctx.items():
         if probe.before.get(var, _UNSET) is not value and caller.get(var, _UNSET) is not value:
@@ -472,10 +524,10 @@ def _dotenv_stamp() -> Optional[tuple]:
 
 
 def _live_verdict(cache_key: tuple, now: float) -> Optional[_Verdict]:
-    """The last verdict, however old while the refresher keeps it current; without a refresher (no
-    thread could start) only within its TTL. None once the profile's ``.env`` changed: the answer came
-    from the old secrets. Caller holds the lock."""
-    entry = _check_fn_cache.get(cache_key)
+    """The last verdict given for these secrets, however old while the refresher keeps it current; without a
+    refresher (no thread could start) only within its TTL. None once the profile's ``.env`` changed: a check may
+    read it by a way that is not traced. Caller holds the lock."""
+    entry = next((entry for entry in _check_fn_cache.get(cache_key, ()) if secret_reads_hold(entry.reads)), None)
     if entry is None or entry.env_stamp != _dotenv_stamp():
         return None
     if now - entry.at >= _CHECK_FN_TTL_SECONDS and not _ensure_check_fn_refresher():
@@ -513,18 +565,23 @@ def _check_fn_refresh_loop() -> None:
 def _refresh_check_fns() -> None:
     """Ask every due check again, each under its last reader's context. A verdict is dropped, so the
     next reader asks inline, once nobody reads it or its profile's ``.env`` changed: the secrets in
-    the reader's context are then out of date."""
+    the reader's context are then out of date. Of several sets of secrets the ones not read last are
+    most likely an old turn's, and go as soon as they are due unread."""
     with _check_fn_cache_lock:
         now = time.monotonic()
-        due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
-    for key, entry in due:
+        due = [(key, entry, _CHECK_FN_IDLE_SECONDS if entry is max(entries, key=lambda e: e.read_at)
+                else _CHECK_FN_TTL_SECONDS)
+               for key, entries in _check_fn_cache.items() for entry in entries if now >= entry.due]
+    for key, entry, idle in due:
         ctx = entry.ctx.copy()
-        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == entry.env_stamp:
+        if now - entry.read_at < idle and ctx.run(_dotenv_stamp) == entry.env_stamp:
             ctx.run(_probe_and_record, key[0], key, entry)
             continue
         with _check_fn_cache_lock:
-            if _check_fn_cache.get(key) is entry:
-                del _check_fn_cache[key]
+            if left := [other for other in _check_fn_cache.get(key, ()) if other is not entry]:
+                _check_fn_cache[key] = left
+            else:
+                _check_fn_cache.pop(key, None)
 
 
 def _check_fn_cached(fn: Callable) -> bool:
@@ -540,25 +597,56 @@ def _check_fn_cached(fn: Callable) -> bool:
         entry = _live_verdict(cache_key, now)
         if entry is not None:
             entry.read_at, entry.ctx = now, copy_context()
+            note_secret_reads(entry.reads)
             _note_verdict_expiry(entry.due if entry.due > now else now + _CHECK_FN_GRACE_REUSE_SECONDS)
             return entry.value
     return _probe_and_record(fn, cache_key)
+
+
+def _last_success(cache_key: tuple, *, anyones: bool) -> Optional[float]:
+    """When the check last passed for this reader: with its secrets, or with whatever secrets if *anyones*. Caller
+    holds the lock."""
+    successes = _check_fn_last_good.get(cache_key, ())
+    unknown = () if anyones or not successes else _maybe_not_loaded()
+    return next((good.at for good in successes if anyones or secret_reads_hold(good.reads, unknown=unknown)), None)
+
+
+def _maybe_not_loaded() -> Container[str]:
+    """The names this reader may lack only because its profile's ``.env`` could not be read when it loaded its secrets:
+    once that has happened, those the file has now, or any name while it still cannot be read. A key that was removed
+    is not among them."""
+    env_file = Path(hermes_home_key(), ".env")
+    seen = profile_env.unreadable_env_reads(env_file)
+    if not seen:
+        return ()
+    in_file = profile_env.load_env_file(env_file)
+    return in_file if profile_env.unreadable_env_reads(env_file) == seen else _AnyName()
 
 
 def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verdict] = None) -> bool:
     """Run the probe and store its verdict: a new entry, or *refreshing* updated in place."""
     env_stamp = _dotenv_stamp()
     exc_info = None
-    timed_out = False
+    timed_out, asked = False, True
     try:
-        value, outcome = _call_check_fn(fn), "returned False"
+        with trace_secret_reads() as reads:
+            value, outcome = _call_check_fn(fn), "returned False"
     except CheckFnTimeout as exc:
-        value, outcome, timed_out = False, str(exc), True
+        value, outcome, timed_out, asked = False, str(exc), True, not isinstance(exc, _CheckFnNotAsked)
     except Exception as exc:  # health: allow BLE001 -- logged with its traceback in the verdict below
         # Keep the exception for the verdict log below (emitted outside this block, where
         # ``exc_info=True`` would resolve to nothing): a check_fn that raises is a bug in the probe
         # or its resolver, and a bare "raised" verdict reads as "nothing configured" (#87950).
         value, outcome, exc_info = False, "raised", exc
+    if not value:
+        # A probe that fails before it reads its key says nothing about a session with another key: count the
+        # secrets this check is known to read as read.
+        with _check_fn_cache_lock:
+            known = {name for good in _check_fn_last_good.get(cache_key, ()) for name in good.reads}
+            known.update(name for entry in _check_fn_cache.get(cache_key, ()) for name in entry.reads)
+        with trace_secret_reads(reads):
+            for name in known:
+                note_secret_read(name)
     # Resolved outside the cache lock: the registry snapshot takes its own lock.
     core_dropped = sorted(_core_tools_gated_by(fn)) if not value else []
     # Stamped at completion: a probe that fails by timing out has spent its timeout, and a window
@@ -568,23 +656,28 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
     def store() -> None:
         due = now + _CHECK_FN_TTL_SECONDS
         if refreshing is not None:
-            refreshing.value, refreshing.at, refreshing.due = value, now, due
+            refreshing.value, refreshing.at, refreshing.due, refreshing.reads = value, now, due, reads
         else:
-            _check_fn_cache[cache_key] = _Verdict(value, now, due, now, copy_context(), env_stamp)
+            others = [entry for entry in _check_fn_cache.get(cache_key, ()) if not secret_reads_hold(entry.reads)]
+            if len(others) >= _CHECK_FN_VERSIONS_MAX:
+                others.remove(min(others, key=lambda entry: entry.read_at))
+            _check_fn_cache[cache_key] = [_Verdict(value, now, due, now, copy_context(), env_stamp, reads), *others]
             _ensure_check_fn_refresher()
         _note_verdict_expiry(due)
 
     with _check_fn_cache_lock:
-        if refreshing is not None and _check_fn_cache.get(cache_key) is not refreshing:
+        if refreshing is not None and not any(e is refreshing for e in _check_fn_cache.get(cache_key, ())):
             return value  # invalidated while the probe ran: its answer is void
         if refreshing is None:
             _prune_check_fn_caches(now)
         if value:
-            _check_fn_last_good[cache_key] = now
+            others = [good for good in _check_fn_last_good.get(cache_key, ()) if not secret_reads_hold(good.reads)]
+            _check_fn_last_good[cache_key] = [_Success(now, reads), *others[:_CHECK_FN_VERSIONS_MAX - 1]]
             _check_fn_ever_good.add(cache_key)
             store()
             return True
-        last_good = _check_fn_last_good.get(cache_key)
+        last_good = _last_success(
+            cache_key, anyones=not asked or not _KEPT_ACROSS_KEY_CHANGES.isdisjoint(core_dropped))
         if last_good is not None and now - last_good < _CHECK_FN_FAILURE_GRACE_SECONDS:
             # Recent success → flake: serve last-good True, do NOT cache (ask again in a few seconds).
             retry = min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS)
@@ -596,6 +689,11 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
                 "treating as transient and keeping tool(s) available",
                 _fn_label(fn), outcome, _CHECK_FN_FAILURE_GRACE_SECONDS)
             return True
+        if not asked:  # nothing to store: the next reader asks
+            if refreshing is not None:
+                refreshing.due = now + _CHECK_FN_GRACE_REUSE_SECONDS
+            _note_verdict_expiry(now)
+            return refreshing is not None and refreshing.value
 
         # No recent success (or grace expired) — honor the failure. A False verdict is the
         # expected state for optional, unconfigured toolsets; only a raised probe is actionable.

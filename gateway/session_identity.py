@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
-    from gateway.session import SessionSource
+    from gateway.session import SessionEntry, SessionSource
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +166,25 @@ def replace_source(source: SessionSource, **changes: Any) -> SessionSource:
         if value is not None:
             setattr(copied, name, value)
     return copied
+
+
+def counted_alone(source: SessionSource) -> bool:
+    """A Matrix message whose adapter counted at most two members in the direct room. A source without a message
+    (a hand-off, a cron delivery) is not marked shared either, but nobody was counted for it."""
+    return bool(source.platform.value == "matrix" and source.chat_type == "dm" and source.message_id
+                and not source.shared_session)
+
+
+def refresh_shared(entry: SessionEntry, source: Optional[SessionSource], alone: bool) -> bool:
+    """Turns the gateway or a client opens in a DM read from the stored origin whether several people write there.
+    Set when the DM became a group DM, or a wake opened its session; cleared only by a message that proves one person
+    is left (*alone*, ``counted_alone``): other sources that say "not shared" did not look."""
+    if source is None or source.chat_type != "dm" or entry.origin is None:
+        return False
+    if not (alone if entry.origin.shared_session else source.shared_session):
+        return False
+    entry.origin = dataclasses.replace(entry.origin, shared_session=not entry.origin.shared_session)
+    return True
 
 
 def warn_missing_scope(source: SessionSource, seen: Optional[set] = None) -> None:

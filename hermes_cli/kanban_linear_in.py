@@ -65,8 +65,10 @@ _DDL = (
 )
 RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
+WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
+BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -265,6 +267,22 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
     _mark(conn, iid, [CONFIRMED], max(at, _watermark(conn, iid, CONFIRMED)))
     conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
+
+
+def mark_written(conn, iid: str, at: Optional[str]) -> None:
+    """t_c1caab00: ``at``, the ``updatedAt`` in Linear's answer to our write: an older read is from before it. In the
+    transaction that keeps the receipt of that write."""
+    if at:
+        conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+        _mark(conn, iid, [WRITTEN], at)
+
+
+def written_at(conn, iid: str) -> str:
+    """'' for a receipt from before :func:`mark_written`."""
+    try:
+        return _watermark(conn, iid, WRITTEN)
+    except sqlite3.OperationalError:   # no poll and no dated write yet
+        return ""
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
@@ -562,6 +580,9 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
         return True
     if res.outcome == intake.CREATED and why:
         report.intake_staged.append((iid, res.task_id, why))
+    if res.outcome == intake.EXISTING and not _pending(conn, res.task_id):   # our record on it was lost
+        from hermes_cli import kanban_linear_person as person
+        person.leave_to_flush(conn, res.task_id)
     if res.outcome == intake.EXISTING and why is None:
         bound = intake.admission(conn, enr.intake, iid)
         if bound is not None and bound["promoted_at"] is None:

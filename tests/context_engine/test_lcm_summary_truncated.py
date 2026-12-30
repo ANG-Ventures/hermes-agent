@@ -89,13 +89,12 @@ def test_reasoning_cut_off_before_any_summary_still_counts_against_the_route(sen
     assert not breaker.allows("m1")
 
 
-def test_a_fallback_that_was_cut_off_is_not_reported_as_a_refusal(send, monkeypatch):
-    """The marker and the page say every route refused; one that ran into the cap did not."""
-    pages = []
-    monkeypatch.setattr(escalation, "_send_summary_unavailable_page", pages.append)
+def test_a_fallback_that_was_cut_off_is_not_reported_as_a_refusal(send, caplog):
+    """The marker and the log line say every route refused; one that ran into the cap did not."""
     send(lambda model, cap: _reply("", "content_filter") if model == "m1" else _reply(PARTIAL, "length"))
     summary, level = _run(fallback_models=["m2"], session_id="s-mixed")
-    assert level == 3 and not summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER) and not pages
+    assert level == 3 and not summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER)
+    assert "summary_unavailable" not in caplog.text
 
 
 @pytest.mark.parametrize("wire", ["MAX_TOKENS", "max_tokens", "length"])
