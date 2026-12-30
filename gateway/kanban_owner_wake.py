@@ -66,7 +66,7 @@ import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_operator_home as _oph
@@ -178,7 +178,37 @@ def names_precondition(reason: Optional[str]) -> bool:
     return bool(reason) and bool(_PRECONDITION_RE.search(reason or ""))
 
 
-def classify_block(payload: Optional[dict]) -> Optional[str]:
+def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: str,
+                   event_id: int, mode: str, deferred: bool = False) -> Optional[str]:
+    if mode == "off":
+        return legacy
+    from hermes_cli import kanban_db_waits as waits, kanban_records
+
+    try:
+        linked = [w for w in waits.open_waits(conn, task_id, scope="park")
+                  if w.opened_event_id == event_id and w.kind in waits.KINDS]
+    except kanban_records.RecordsUnreadable:
+        return legacy
+    kinds = {w.kind for w in linked}
+    if legacy == TRIGGER_NEEDS_INPUT and any(
+            w.release_by == "operator" and w.kind in ("capability", "external") for w in linked):
+        return legacy
+    if kinds & {"ruling", "person_step"}:
+        typed = TRIGGER_NEEDS_INPUT
+    elif not deferred and kinds - {"unknown", "start_hold"}:
+        typed = TRIGGER_PRECONDITION
+    else:
+        # A timer alone retains the scheduled worker handback policy.
+        return legacy
+    if mode == "on":
+        return typed
+    if legacy != typed:
+        logger.warning("record_mismatch name=waits key=%s event=%s legacy=%s typed=%s",
+                       task_id, event_id, legacy, typed)
+    return legacy
+
+
+def _legacy_block(payload: Optional[dict]) -> Optional[str]:
     p = payload or {}
     if str(p.get("kind") or "") == "needs_input":
         return TRIGGER_NEEDS_INPUT
@@ -187,7 +217,36 @@ def classify_block(payload: Optional[dict]) -> Optional[str]:
     return None
 
 
-def machine_comment(author: Any, actor_sid: Any) -> bool:
+def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, task_id: str,
+                    comment_id: Any, mode: str) -> bool:
+    from hermes_cli import kanban_actors
+
+    if mode != "off" and comment_id:
+        try:
+            # Read the exact columns on this board, not the archive. The public
+            # Comment model omits actor stamps; this accessor preserves them.
+            from hermes_cli.kanban_archive_read import archived_comments
+
+            cid = int(comment_id)
+            row = archived_comments(conn, [cid]).get(cid, {})
+        except (sqlite3.Error, OverflowError, TypeError, ValueError):
+            row = {}
+        kind, proof = row.get("actor_kind"), row.get("actor_proof")
+        if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
+            typed = kind in ("automation", "worker") or proof in ("run", "cron")
+            # An unproven operator claim cannot clear the legacy machine filter.
+            if typed or (kind != "unknown" and proof != "none"):
+                if mode == "on":
+                    return typed
+                legacy = _legacy_machine_comment(author, actor_sid)
+                if legacy != typed:
+                    logger.warning("record_mismatch name=actors key=%s comment=%s legacy=%s typed=%s",
+                                   task_id, comment_id, legacy, typed)
+                return legacy
+    return _legacy_machine_comment(author, actor_sid)
+
+
+def _legacy_machine_comment(author: Any, actor_sid: Any) -> bool:
     """t_b087ccd7: a comment no person or operator session wrote: kernel automation (``MACHINE_AUTHORS``), an
     unverified script (``unverified:*``), a named producer (:data:`_MACHINE_COMMENT_AUTHORS`), a cron session, or no
     session at all."""
@@ -1027,7 +1086,9 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
     from gateway.kanban_watchers_notifier import BoardsLeftOut
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_notify as kbn
-    from hermes_cli import kanban_delegations_board as _kdb
+    from hermes_cli import kanban_delegations_board as _kdb, record_switch
+
+    modes = record_switch.modes()
 
     if boards is None:
         boards = kb.sweep_boards()
@@ -1095,7 +1156,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo, each is None))
+                            else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
                     queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
@@ -1213,7 +1274,7 @@ def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Option
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
-                  memo: dict, assess: bool) -> Optional[dict]:
+                  memo: dict, assess: bool, modes: Mapping[str, str]) -> Optional[dict]:
     if wake_off(r["body"]):
         return None
     try:
@@ -1225,7 +1286,8 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             "actor_profile": (r["actor_profile"] if "actor_profile" in r.keys() else None) or "",
             "event_ts": r["created_at"], "payload": payload if isinstance(payload, dict) else None}
     if kind == "blocked":
-        trig = classify_block(payload)
+        trig = classify_block(_legacy_block(payload), conn=conn, task_id=r["task_id"],
+                              event_id=item["event_id"], mode=modes["waits"])
         if trig is None and assess and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
             # Admission only: the boomerang classifier still owns the disposition.
             from gateway.kanban_boomerang_wake import enabled
@@ -1281,16 +1343,22 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         item.update(trigger=TRIGGER_MECHANICAL_WAKE, source=_clip(p.get("source"), 80),
                     reason=_clip(p.get("text")))
     elif kind == "scheduled":
-        if not worker_park(conn, r["run_id"], item["actor_profile"]):
-            return None
         p = payload or {}
-        item.update(trigger=TRIGGER_PARKED_HANDBACK, reason=_clip(p.get("reason")), until=p.get("until"))
+        trig = TRIGGER_PARKED_HANDBACK if worker_park(conn, r["run_id"], item["actor_profile"]) else None
+        if p.get("kind") == "deferred":
+            trig = classify_block(trig, conn=conn, task_id=r["task_id"], event_id=item["event_id"],
+                                  mode=modes["waits"], deferred=True)
+        if trig is None:
+            return None
+        item.update(trigger=trig, reason=_clip(p.get("reason")), until=p.get("until"))
     elif kind == "commented":
         p = payload or {}
         # The status recorded WITH the comment (kernel payload), never the current row: a card that crossed the
         # parked boundary between the comment and this scan must not misclassify it. No recorded status: no wake.
         status = p.get("status")
-        if status not in PARKED_STATUSES or machine_comment(p.get("author"), item["actor_sid"]):
+        if status not in PARKED_STATUSES or machine_comment(
+                p.get("author"), item["actor_sid"], conn=conn, task_id=r["task_id"],
+                comment_id=p.get("comment_id"), mode=modes["actors"]):
             return None
         from hermes_cli import kanban_db_notify
 

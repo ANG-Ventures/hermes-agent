@@ -9373,6 +9373,30 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
+def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
+    """Keep only verified operator proof, even before actor stamping is enabled."""
+    from hermes_cli import kanban_identity as ident
+
+    from gateway.session_context import is_cron_session
+
+    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+        return {}
+    if _actors.record_switch.mode("actors") != "off":
+        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
+    else:
+        if _actors._typed_in_chat():
+            return {}
+        actor = _actors.resolve(author)
+        if send_back:
+            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
+            if explicit:
+                return {}
+        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
+            run_id = None
+        proof = _actors._proof(author, actor, run_id, None, None)
+    return {"actor_proof": proof} if proof in ("token", "gateway") else {}
+
+
 def _add_comment_txn(
     conn: sqlite3.Connection,
     task_id: str,
@@ -9486,6 +9510,8 @@ def _add_comment_txn(
                 "session_ref": session_ref,
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
+                **({} if unproven_author or grant_id or receipt else
+                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, session_ref)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -16804,7 +16830,7 @@ def request_changes(
     routed_head = None if nested else _send_back_routed_head(conn, task_id)
 
     opened: list[int] = []
-    posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
+    posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
 
     def _in_txn() -> tuple[bool, Optional[str]]:
         task_row = conn.execute(
@@ -16912,7 +16938,9 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now))
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author,
+                                          int(current_run_id), session_ref, send_back=True, held_run=expected_run_id)
+            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
             reviewer = _canonical_assignee(reviewer)
@@ -17008,12 +17036,12 @@ def request_changes(
         return False, f"{exc}: resume or abandon the pause first"
     # Journal the committed coverage comment (add_comment's content hook),
     # only after commit so a rolled-back send-back journals nothing.
-    for comment_id, comment_run_id, created_at in posted:
+    for comment_id, comment_run_id, created_at, proof_fields in posted:
         _journal_append(
             conn, task_id, "comment_body",
             {"author": comment_author, "body": coverage_body,
              "session_ref": None, "created_at": created_at,
-             "comment_id": comment_id},
+             "comment_id": comment_id, **proof_fields},
             actor=comment_author, run_id=comment_run_id,
         )
     return ok, detail
