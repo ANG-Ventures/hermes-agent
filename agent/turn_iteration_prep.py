@@ -576,7 +576,7 @@ def apply_retry_restarts(
                 from agent.voice_turn_route import spoken_mode
                 _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
                 _words = vars(agent).get("_redirect_last_drain_words") or ()
-                with steer_senders(None, tuple(_words)):
+                with steer_senders(None, tuple(_words), vars(agent).get("_redirect_last_drain_shared", False)):
                     agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical

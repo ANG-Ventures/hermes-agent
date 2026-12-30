@@ -156,11 +156,14 @@ class Footgun:
     # Literal substrings of which at least one must appear for `pattern` to match.
     needles: tuple[str, ...] = ()
     needles_lower: bool = False
+    # The rule reads a file-opening call's mode or encoding: a nested call in its first argument is cut out first.
+    reads_open_args: bool = False
 
 
 FOOTGUNS: list[Footgun] = [
     Footgun(
         name="open() without encoding= on text mode",
+        reads_open_args=True,
         # Match builtins.open() specifically — NOT os.open(), .open()
         # method calls (Path.open, tarfile.open, zf.open, webbrowser.open,
         # Image.open, wave.open, etc), or `async def open()` method
@@ -201,6 +204,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="os.fdopen() without encoding= on text mode",
+        reads_open_args=True,
         # ruff PLW1514 covers builtins.open/Path.read_text/write_text/
         # Path.open but NOT os.fdopen — a bare text-mode fdopen still
         # decodes/encodes with the locale default (cp1252 on Windows).
@@ -459,6 +463,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')",
+        reads_open_args=True,
         # Fires when a READ-shaped call passes plain utf-8. Windows tooling
         # (PowerShell Set-Content/Out-File, some editors) BOM-prefixes files
         # it touches; a plain-utf-8 read then hands '\ufeff{...' to
@@ -490,6 +495,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="write with encoding='utf-8-sig' (emits a BOM)",
+        reads_open_args=True,
         # The inverse direction: utf-8-sig on a WRITE emits the BOM — the
         # exact bytes the read-side rule exists to tolerate. Never produce
         # them ourselves.
@@ -771,6 +777,47 @@ def _extract_mode(line: str) -> str | None:
     return None
 
 
+_OPEN_CALL = re.compile(r"(?:(?<![.\w])open|\bfdopen)\s*\(\s*")
+_ARG_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[()\[\]{},]""")
+
+
+def _open_call_views(line: str) -> list[str]:
+    """``open(os.path.join(a, b), "wb")`` -> ``['open(fd, "wb")', 'os.path.join(a, b)']``.
+
+    The regexes stop at the first ``,`` or ``)``, which is inside a nested call, so they never saw
+    the outer call's mode. The cut-out argument is a view of its own: a fault inside it still shows.
+    A first argument that does not end on this line is left as it is.
+    """
+    views: list[str] = []
+    pending = [line]
+    while pending:
+        text = pending.pop(0)
+        pos = 0
+        while m := _OPEN_CALL.search(text, pos):
+            pos = m.end()
+            end = _first_arg_end(text, pos)
+            arg = text[pos:end]
+            if end is None or not any(c in arg for c in "(),"):
+                continue
+            pending.append(arg)
+            # The read rule exempts kernel pseudo-files, so the stand-in keeps that fact.
+            stand_in = "'/proc/'" if _KERNEL_PSEUDO_FILE.search(arg) else "fd"
+            text = f"{text[:pos]}{stand_in}{text[end:]}"
+        views.append(text)
+    return views
+
+
+def _first_arg_end(line: str, start: int) -> int | None:
+    """Index of the ``,`` or ``)`` that ends the call argument starting at ``start``."""
+    depth = 0
+    for m in _ARG_TOKEN.finditer(line, start):
+        token = m.group()
+        if not depth and token in {",", ")"}:
+            return m.start()
+        depth += 1 if token in {"(", "[", "{"} else -1 if token in {")", "]", "}"} else 0
+    return None
+
+
 # A string literal (plain or f-string) that starts with /proc/ or /sys/.
 _KERNEL_PSEUDO_FILE = re.compile(r"""['"]/(?:proc|sys)/""")
 
@@ -836,6 +883,19 @@ def _has_needle(fg: Footgun, text: str, text_lower: str) -> bool:
     return any(n in haystack for n in fg.needles)
 
 
+def _rule_matches(fg: Footgun, code: str, line: str) -> bool:
+    match = fg.pattern.search(code)
+    if not match:
+        return False
+    if fg.post_filter is None:
+        return True
+    try:
+        return bool(fg.post_filter(match, line))
+    except (IndexError, AttributeError):
+        # Post-filter assumed a named group that isn't there — skip.
+        return False
+
+
 def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -> list[tuple[int, str, Footgun]]:
     """Return a list of (line_number, line, footgun) for unsuppressed matches."""
     if text is None:
@@ -865,17 +925,13 @@ def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -
         for fg in active_footguns:
             if not _has_needle(fg, code, code_lower):
                 continue
-            match = fg.pattern.search(code)
-            if not match:
-                continue
-            if fg.post_filter is not None:
-                try:
-                    if not fg.post_filter(match, line):
-                        continue
-                except (IndexError, AttributeError):
-                    # Post-filter assumed a named group that isn't there — skip.
-                    continue
-            matches.append((i, line.rstrip(), fg))
+            # (what the pattern sees, what the post-filter sees)
+            views = [(code, line)]
+            if fg.reads_open_args:
+                outer, *inner = _open_call_views(code)
+                views = [(outer, _open_call_views(line)[0]), *((arg, arg) for arg in inner)]
+            if any(_rule_matches(fg, *view) for view in views):
+                matches.append((i, line.rstrip(), fg))
 
     text_rule = next((fg for fg in footguns if fg.name == _SUBPROCESS_TEXT_RULE), None)
     # Parse only files that contain ``text=True`` at all: ast.parse on every
