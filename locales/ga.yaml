@@ -1228,8 +1228,6 @@ platform:
       resolved_cancel: "Cealaithe"
     prompt:
       truncated_marker: "... [giorraithe]"
-      clarify_title: "Tá d'ionchur de dhíth ar Hermes"
-      clarify_hint_buttons: "Roghnaigh ceann thíos, nó cliceáil ✏️ Eile chun freagra saincheaptha a chlóscríobh."
       clarify_hint_text: "Freagair sa chainéal seo le do fhreagra."
       default_hint: " (réamhshocrú: {default})"
       update_title: "Tá d'ionchur de dhíth ar an nuashonrú"
@@ -1238,6 +1236,8 @@ platform:
       affirm: "Tá"
       negate: "Níl"
       other: "✏️ Eile (clóscríobh freagra)"
+      clarify_skip: "Scipeáil"
+      clarify_skipped: "Scipeáilte ag {user}"
       clarify_already_answered: "Tá an leid seo freagraithe cheana féin~"
       clarify_not_delivered: "Níor seachadadh do fhreagra. Tapáil arís i gceann nóiméid."
       answered_by: "Freagraithe ag {user}: {choice}"

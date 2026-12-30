@@ -1730,7 +1730,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
                          message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt,
-                         _said=inbound_record.leftover_said(display_metadata, source) or (),
+                         _said=inbound_record.leftover_said(display_metadata, source) or (), **inbound_record.leftover_writers(display_metadata, source),
                          allow_gateway_control=False)  # replayed later: never the answer to an open prompt
         )
         logger.info(
@@ -1772,7 +1772,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         prompt (R6), and ``_leftover_steer`` (its text runs as-is)."""
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt,
-                                _said=inbound_record.leftover_said(meta, source) or ())
+                                _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
         leftover._leftover_steer = True
         return leftover
 
@@ -2129,7 +2129,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _prompt, _pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
                 pending_event = MessageEvent(text=pending, message_type=MessageType.TEXT, source=_pinned_source,
                                              channel_prompt=_prompt, metadata=dict(_meta),
-                                             message_id=_leftover_steer_message_id(_meta), _said=inbound_record.leftover_said(_meta, source) or ())
+                                             message_id=_leftover_steer_message_id(_meta), _said=inbound_record.leftover_said(_meta, source) or (), **inbound_record.leftover_writers(_meta, source))
             if adapter and pending_event and claimed:   # a reclaimed event is in held already
                 # The drain already promoted the overflow head into the slot; merging would REPLACE it
                 # (two internal TEXT wakes never merge), losing an accepted wake (t_f36d21e8). Put the

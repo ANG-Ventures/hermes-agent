@@ -151,10 +151,16 @@ def _parent_args() -> str:
                           text=True, encoding="utf-8", errors="replace", timeout=5).stdout
 
 
+# On the board's home, for a forwarded call: what the caller's side saw. This process's own parent is the ssh server's.
+caller_typed: Optional[bool] = None
+
+
 def _typed_in_agent_shell() -> bool:
     """True when this process is a command an agent typed into its terminal tool (the parent is the tool's
     wrapper shell). Any error answers False: this is a nudge toward --body-file, never a security boundary
     (the hooks are)."""
+    if caller_typed is not None:
+        return caller_typed
     if str(os.environ.get("HERMES_AGENT", "")).strip().lower() not in ("1", "true", "yes"):
         return False
     try:
@@ -305,6 +311,32 @@ def metadata_object(raw: Optional[str]) -> Optional[dict]:
     return metadata
 
 
+def _operator_session_for(created_by: Optional[str]) -> Optional[str]:
+    """The live operator session that ``--home operator`` means for a REMOTE operator agent, or None.
+
+    An ``operator_agent`` with no ``assignee_label`` in config/actors.json (Agora) runs on another host: it
+    types ``create`` over ssh, so no session of its own exists here and ``operator:apollo`` wakes nobody
+    (t_b86b213c). Its cards go to the chat of the session config/pipeline-owner.json names: the session the
+    gateway routes that chat to now (``/resume`` moves it to a transcript with no parent link), else the
+    named one. None (every other creator, no config, nothing live, unreadable state.db) keeps the pseudo-home."""
+    from gateway.kanban_home_route import SessionLookupError, read_routed_session_id, read_session_row
+    from hermes_cli import kanban_actors, kanban_db as kb
+
+    actor = kanban_actors.resolve(created_by)
+    if actor.kind != "operator_agent" or actor.assignee_label is not None:
+        return None
+    try:
+        owner = json.loads((kb.kanban_home() / "config" / "pipeline-owner.json").read_text(encoding="utf-8-sig"))
+        named = read_session_row(str(owner.get("session") or "").strip()) if isinstance(owner, dict) else None
+        if named is None:
+            return None
+        routed = read_routed_session_id(named["session_key"])
+        rows = [read_session_row(routed) if routed else None, named]
+    except (OSError, ValueError, SessionLookupError):
+        return None
+    return next((r["id"] for r in rows if r and r["ended_at"] is None and not r["archived"]), None)
+
+
 def apply_home_flags(args) -> Optional[str]:
     """Fold ``create``'s ``--unhomed`` / ``--home`` into ``args.session``; returns the refusal, or None."""
     from hermes_cli import kanban_db as kb
@@ -319,8 +351,8 @@ def apply_home_flags(args) -> Optional[str]:
         if named:
             return "kanban: --home and --session are mutually exclusive"
         if home == "operator":
-            home = kb.OPERATOR_HOME_SESSION
-        if not kb.is_operator_home(home):
+            home = _operator_session_for(getattr(args, "created_by", None)) or kb.OPERATOR_HOME_SESSION
+        elif not kb.is_operator_home(home):
             return f"kanban: --home: expected 'operator' or 'operator:<name>', got {home!r}"
         args.session = home
     return None
@@ -348,15 +380,26 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
     """``(head_sha, pr)`` of the card's routed/declared PR; ``(None, None)`` when it has none,
     ``(None, pr)`` when it has one whose head could not be read."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
+    from hermes_cli import kanban_records_prs as prs
+    from hermes_cli.kanban_open_pr import extract_pr_refs, implementing_refs, read_prs, recorded_pr_refs, split_fleet
 
-    refs = []
-    for run in reversed(kb.list_runs(conn, task_id)):
-        # recorded_pr_refs: every key a run persists its own PR under, incl. a legacy
-        # routed run's auto_routed_open_prs (Prism d9a21feebf71).
-        refs = split_fleet(extract_pr_refs(*recorded_pr_refs(run.metadata)))[0]
-        if refs:
-            break
+    def latest(active=None):
+        for run in reversed(kb.list_runs(conn, task_id)):
+            refs = split_fleet(extract_pr_refs(*recorded_pr_refs(run.metadata)))[0]
+            if active is not None:
+                refs = [active[key] for ref in refs if (key := prs._key(ref.repo, ref.number)) in active]
+            if refs:
+                return refs
+        return []
+
+    def routed():
+        # Repeated handbacks reuse the link. Runs rank eligible rows, never add one.
+        active = split_fleet(reversed(implementing_refs(task_id, conn=conn, open_only=True)))[0]
+        if len(active) < 2:
+            return active
+        return latest({(ref.repo, ref.number): ref for ref in active}) or active
+
+    refs = read_prs(task_id, "routed", latest, routed)
     if not refs:
         return None, None
     ref = refs[0]

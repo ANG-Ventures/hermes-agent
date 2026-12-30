@@ -32,7 +32,7 @@ async def test_the_owner_s_message_names_every_open_ask_of_the_chat(inbox):
     inbox.holds(TWO_ASKS)
     note = await _note(message())
     assert "A47 (Which plan do we buy?), A52 (Restart the box?)" in note
-    assert f"--via chat --source-msg discord:{CHAT}:m1" in note
+    assert f"--via chat --source-msg discord:{CHAT}:m1 --reading <" in note
     assert "This thread IS" not in note
     assert inbox.calls == [["open-for-chat", "--chat", CHAT, "--json"]]
 

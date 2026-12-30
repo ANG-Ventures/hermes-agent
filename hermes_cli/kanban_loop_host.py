@@ -508,6 +508,25 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
     settle_stops(conn)
 
 
+def infra_exit(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], pid: int, code: Optional[int]) -> tuple[str, dict]:
+    """What the board says of a worker that exited 126 or 127, and what its event carries besides. A stub exits 126
+    itself when its loop on a pool host is lost, and has said so on the run: that is no CLI that could not be executed,
+    and the end of the run log, all the board had before, shows a reader its first lines, not the last (t_9b53ab91)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_loop_stub import ENDED, LOST
+    lost = kb._latest_event(conn, task_id, LOST, run_id) if run_id else None
+    if lost is None:
+        what, more = "the worker CLI could not be executed", {}
+    else:
+        said, ended = kb._json_dict(lost["payload"]), kb._latest_event(conn, task_id, ENDED, run_id)
+        end = kb._json_dict(ended["payload"]) if ended else {}
+        why = said.get("fault") or said.get("why") or (
+            f"no connection to it for {end.get('seconds')} s" if end.get("how") == "unreachable"
+            else f"its connection ended with rc {said.get('rc')}")
+        what, more = f"its worker loop on {said.get('host')} was lost: {why}", {"loop_host_lost": {**said, "reason": why}}
+    return f"pid {pid} exited {code} — {what} (infrastructure, not this task); requeued without counting a failure", more
+
+
 def around_crash_sweep(sweep: _Sweep) -> _Sweep:
     """The crash sweep, between the two looks at stubs: :func:`requeue_refused` before it, and after it
     :func:`settle_stops` once more. A stub the sweep has just found dead left a run on its host: that host is asked

@@ -489,6 +489,7 @@ def worker_compression_append(holder, conn, sid, payload):
 
 
 def worker_turn_cleanup(holder, conn, sid, payload):
+    from ..conversation._store.after_turn import release_turn_lease_on_conn
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
     _fields(payload, ('target', 'holder'))
     target = _text(payload['target'])
@@ -497,7 +498,7 @@ def worker_turn_cleanup(holder, conn, sid, payload):
     key = _session_turn_lease_key_on_conn(holder, conn, sid)
     if key != _session_turn_lease_key_on_conn(holder, conn, target):
         raise AuthorityRefusal('permission_denied')
-    conn.execute('DELETE FROM session_turn_leases WHERE conversation_id=? AND holder=?', (key, lease_holder))
+    release_turn_lease_on_conn(holder, conn, target, lease_holder)
     return {'released': True}
 
 
