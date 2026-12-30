@@ -311,6 +311,32 @@ def metadata_object(raw: Optional[str]) -> Optional[dict]:
     return metadata
 
 
+def _operator_session_for(created_by: Optional[str]) -> Optional[str]:
+    """The live operator session that ``--home operator`` means for a REMOTE operator agent, or None.
+
+    An ``operator_agent`` with no ``assignee_label`` in config/actors.json (Agora) runs on another host: it
+    types ``create`` over ssh, so no session of its own exists here and ``operator:apollo`` wakes nobody
+    (t_b86b213c). Its cards go to the chat of the session config/pipeline-owner.json names: the session the
+    gateway routes that chat to now (``/resume`` moves it to a transcript with no parent link), else the
+    named one. None (every other creator, no config, nothing live, unreadable state.db) keeps the pseudo-home."""
+    from gateway.kanban_home_route import SessionLookupError, read_routed_session_id, read_session_row
+    from hermes_cli import kanban_actors, kanban_db as kb
+
+    actor = kanban_actors.resolve(created_by)
+    if actor.kind != "operator_agent" or actor.assignee_label is not None:
+        return None
+    try:
+        owner = json.loads((kb.kanban_home() / "config" / "pipeline-owner.json").read_text(encoding="utf-8-sig"))
+        named = read_session_row(str(owner.get("session") or "").strip()) if isinstance(owner, dict) else None
+        if named is None:
+            return None
+        routed = read_routed_session_id(named["session_key"])
+        rows = [read_session_row(routed) if routed else None, named]
+    except (OSError, ValueError, SessionLookupError):
+        return None
+    return next((r["id"] for r in rows if r and r["ended_at"] is None and not r["archived"]), None)
+
+
 def apply_home_flags(args) -> Optional[str]:
     """Fold ``create``'s ``--unhomed`` / ``--home`` into ``args.session``; returns the refusal, or None."""
     from hermes_cli import kanban_db as kb
@@ -325,8 +351,8 @@ def apply_home_flags(args) -> Optional[str]:
         if named:
             return "kanban: --home and --session are mutually exclusive"
         if home == "operator":
-            home = kb.OPERATOR_HOME_SESSION
-        if not kb.is_operator_home(home):
+            home = _operator_session_for(getattr(args, "created_by", None)) or kb.OPERATOR_HOME_SESSION
+        elif not kb.is_operator_home(home):
             return f"kanban: --home: expected 'operator' or 'operator:<name>', got {home!r}"
         args.session = home
     return None

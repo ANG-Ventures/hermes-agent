@@ -1,0 +1,84 @@
+"""``--home operator`` typed by an operator agent on another host lands in a live session (t_b86b213c).
+
+Agora creates cards over ssh, with no session on the board's host. ``operator:apollo`` has no chat, so
+her finished cards sat in review with nobody woken (t_82faa3db, t_f6417f62).
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_notify as kbn
+
+ROOT = Path(__file__).resolve().parents[2]
+_IDENTITY = ("HERMES_SESSION_", "HERMES_KANBAN_", "HERMES_PROFILE", "HERMES_CRON_")
+
+
+def _actor(aid, label, kind="operator_agent", aliases=()):
+    return {"id": aid, "kind": kind, "operator": kind == "operator_agent", "spawnable": False,
+            "aliases": list(aliases), "assignee_label": label}
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    """A board whose operator chat was moved off its configured session by ``/resume`` (no parent link)."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionSource, SessionStore
+
+    home = Path(os.environ["HERMES_HOME"])
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for name in [k for k in os.environ if k.startswith(_IDENTITY)]:
+        monkeypatch.delenv(name)
+    kb.init_db()
+    store = SessionStore(home / "sessions", GatewayConfig(sessions_dir=home / "sessions"))
+    resumed, named = (store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id=chat, chat_type="group", user_id="u1", scope_id="g1"))
+        for chat in ("chat-before", "chat-op"))
+    store.switch_session(named.session_key, resumed.session_id)
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "actors.json").write_text(json.dumps({
+        "schema": 1, "external_prefixes": [], "actors": [
+            _actor("apollo", "human:apollo", aliases=("human:apollo", "default", "user")),
+            _actor("agora", None),
+            _actor("some-cron", None, kind="automation")]}))
+    (home / "config" / "pipeline-owner.json").write_text(json.dumps({"session": named.session_id}))
+    return home, resumed.session_id
+
+
+def _create(home, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_IDENTITY)}
+    proc = subprocess.run(
+        [sys.executable, "-m", "hermes_cli.main", "kanban", "create", "card", "--board", "default",
+         "--assignee", "peer", "--json", "--home", home, *args],
+        cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    return json.loads(proc.stdout)
+
+
+def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board):
+    _, live_sid = board
+    card = _create("operator", "--created-by", "agora")
+    assert card["home"] == live_sid
+    with kb.connect_closing() as conn:
+        assert [(s["chat_id"], s["delivery_mode"]) for s in kbn.list_notify_subs(conn, card["id"])] == [
+            ("chat-op", "notify+wake")]
+
+
+@pytest.mark.parametrize("creator", [["--created-by", "some-cron"], ["--created-by", "apollo"], []])
+def test_other_creators_keep_the_operator_pseudo_home(board, creator):
+    assert _create("operator", *creator)["home"] == kb.OPERATOR_HOME_SESSION
+
+
+def test_an_explicit_pseudo_home_is_kept(board):
+    assert _create("operator:apollo", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION
+
+
+def test_no_live_operator_session_still_mints_on_the_pseudo_home(board):
+    (board[0] / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_gone"}))
+    assert _create("operator", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION
