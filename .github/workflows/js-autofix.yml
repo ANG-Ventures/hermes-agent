@@ -285,8 +285,11 @@ jobs:
               exit 0
             fi
 
-            # If CI checks failed, close + delete the branch.
-            if gh pr checks "$PR_NUM" 2>/dev/null | grep -qi "fail"; then
+            # If CI checks failed, close + delete the branch. `prism` is the
+            # review App's status and check: an open finding is not red CI.
+            RED=$(gh pr checks "$PR_NUM" --json name,bucket \
+              --jq '[.[] | select(.bucket == "fail" and .name != "prism")] | length' 2>/dev/null || true)
+            if [ "${RED:-0}" -gt 0 ]; then
               echo "CI failed on PR #$PR_NUM. Closing + deleting branch."
               gh pr close "$PR_NUM" --delete-branch
               exit 0

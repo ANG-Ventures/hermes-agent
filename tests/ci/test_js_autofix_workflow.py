@@ -1,7 +1,12 @@
 """Identity invariants for the JS autofix producer workflow."""
 
+import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -61,3 +66,17 @@ def test_auto_merge_is_rearmed_for_the_current_bot_head():
         'gh pr merge "$PR_NUM" --disable-auto 2>/dev/null || true',
         'gh pr merge "$PR_NUM"',
     ]
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="needs jq")
+def test_an_open_review_finding_does_not_close_the_bot_pr():
+    """The step deletes the branch on red CI. The review App's ``prism`` row is a review (t_ba39110a)."""
+    run = _named_step(_apply_steps(), "Wait for merge, auto-close on failure or stale")["run"]
+    count = re.search(r"gh pr checks .*?--jq '([^']+)'", run, re.S).group(1)
+
+    def red(*rows):
+        checks = json.dumps([{"name": name, "bucket": bucket} for name, bucket in rows])
+        return int(subprocess.run(["jq", count], input=checks, capture_output=True, text=True, check=True).stdout)
+
+    assert red(("prism", "fail"), ("fail-fast tests", "pass"), ("e2e", "pending")) == 0
+    assert red(("prism", "fail"), ("lint", "fail")) == 1

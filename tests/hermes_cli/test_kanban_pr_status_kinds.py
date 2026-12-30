@@ -124,6 +124,28 @@ def test_ci_report_grades_the_current_statuses_and_asks_the_history_only_who(cur
     assert fr._ci_report(gh, "o/r", HEAD, [{"name": "ci", "status": "completed", "conclusion": "success"}]) == want
 
 
+REVIEW_RUN = {"name": "prism", "status": "completed", "conclusion": "success", "app": {"id": kinds.REVIEW_APP}}
+OK_RUN = {"name": "ci", "status": "completed", "conclusion": "success", "app": {"id": 15368}}
+
+
+@pytest.mark.parametrize(("runs", "want"), [
+    ([REVIEW_RUN], "no check runs"),
+    ([REVIEW_RUN, dict(OK_RUN, conclusion="skipped")], "no CI result: every check run was skipped"),
+    ([dict(REVIEW_RUN, conclusion="failure"), OK_RUN], ""),
+    ([dict(REVIEW_RUN, app={"id": 15368}, conclusion="failure"), OK_RUN], "red: prism"),  # the name alone is CI
+    ([OK_RUN] * 100 + [dict(OK_RUN, name="e2e", conclusion="failure")], "red: e2e"),  # past the first page
+    ([OK_RUN] * 100 * fr.CHECK_PAGES + [dict(OK_RUN, conclusion="failure")], "check-runs unreadable")])
+def test_ci_report_counts_the_real_check_runs_only(runs, want):
+    def gh(path, *flags):
+        if "/check-runs" not in path:
+            return {"state": "pending", "total_count": 0, "statuses": []}
+        page = int(path.partition("&page=")[2] or 1)
+        return {"check_runs": runs[(page - 1) * 100:page * 100]}
+
+    assert fr._ci_report(gh, "o/r", HEAD) == want
+    assert fr._post_ready_ci(fr._check_runs(gh, "o/r", HEAD) or [], None) is (OK_RUN in runs and "unreadable" not in want)
+
+
 def test_a_page_without_the_row_is_unknown_and_is_asked_again(monkeypatch):
     rows = [{"context": "lint", "state": "success", "creator": {"id": OTHER}}]
     monkeypatch.setattr(kinds, "_SEEN", {})

@@ -63,7 +63,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, newest_is_review
+from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, is_review_run, newest_is_review
 
 _log = logging.getLogger(__name__)
 
@@ -168,13 +168,22 @@ def _default_gh() -> Optional[GhFn]:
     return gh_api
 
 
+CHECK_PAGES = 10
+
+
 def _check_runs(gh: GhFn, repo: str, sha: str):
-    """One check-runs snapshot for ``sha``: the list, or None when unreadable."""
-    runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-    items = (runs or {}).get("check_runs")
-    if not isinstance(items, list) or not all(isinstance(r, dict) for r in items):
-        return None
-    return items
+    """One check-runs snapshot for ``sha``, without the review App's own run (a review is not CI): the whole list, or
+    None when unreadable or longer than CHECK_PAGES pages (a red run past the cut must not read green)."""
+    items: list = []
+    for page in range(1, CHECK_PAGES + 1):
+        runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100" + (f"&page={page}" if page > 1 else ""))
+        got = (runs or {}).get("check_runs")
+        if not isinstance(got, list) or not all(isinstance(r, dict) for r in got):
+            return None
+        items += got
+        if len(got) < 100:
+            return [r for r in items if not is_review_run(r)]
+    return None
 
 
 _UNREAD = object()
@@ -191,6 +200,8 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         return "check-runs unreadable"
     if not items:
         return "no check runs"
+    if all(isinstance(r, dict) and r.get("conclusion") == "skipped" for r in items):
+        return "no CI result: every check run was skipped"
     red, pending = [], []
     for run in items:
         if not isinstance(run, dict):

@@ -1,10 +1,11 @@
-"""What a commit status on a PR head IS: the review App's ``prism`` status is a REVIEW, never CI (t_ba39110a).
+"""What a commit status or check run on a PR head IS: the review App's ``prism`` rows are a REVIEW, never CI (t_ba39110a).
 
 It says ``failure`` while a finding is open and ``pending`` while a review did not finish. Read as red CI it sent cards
 back to their workers with no red check (2026-12-29). The same rule as hermes-home ``scripts/lib/status_kinds.py``: the
 context AND the creator, so a ``prism`` status from anyone else is CI. ``gh pr view`` and the combined
 ``commits/<sha>/status`` answer name no creator, so a head that has the context is asked for its status list, once for
-each status. While that list cannot be read (a spent GitHub budget), the status alone never says "CI red".
+each status. The App posts a CHECK RUN named ``prism`` on every head too, known by its App id: a head where only the App
+reported has no CI result. While that list cannot be read (a spent GitHub budget), the status alone never says "CI red".
 
 Every reader of commit statuses goes through here (tests/hermes_cli/test_kanban_pr_status_kinds.py).
 """
@@ -17,6 +18,7 @@ from typing import Optional
 
 REVIEW_CONTEXT = "prism"
 REVIEW_APP_BOT = 333972100  # hermes-home config/landing-policy.json prism_record_reader.bot_id
+REVIEW_APP = 5078964  # the App's own id: ``app.id`` of its check runs
 _GREEN = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 _SEEN: dict[tuple, bool] = {}  # (repo, head, startedAt) of a rollup's `prism` row -> the review App set it
 _SEEN_KEEP = 512  # one entry per review of an open PR's head; the oldest goes first
@@ -26,6 +28,11 @@ def is_review(status) -> bool:
     """True for a row of ``commits/<sha>/statuses`` that the review App set."""
     return (isinstance(status, dict) and status.get("context") == REVIEW_CONTEXT
             and (status.get("creator") or {}).get("id") == REVIEW_APP_BOT)
+
+
+def is_review_run(run) -> bool:
+    """True for a row of ``commits/<sha>/check-runs`` that the review App made."""
+    return run.get("name") == REVIEW_CONTEXT and (run.get("app") or {}).get("id") == REVIEW_APP
 
 
 def newest_is_review(rows) -> Optional[bool]:
