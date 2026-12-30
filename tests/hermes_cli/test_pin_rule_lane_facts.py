@@ -225,6 +225,31 @@ def test_the_cron_command_takes_the_reason(cron_store, capsys):
     assert (job["provider"], job["model_repin_reason"]) == ("claude-alx-26", "seat 26 now")
 
 
+@pytest.mark.parametrize("default", [{"default_model": OPUS, "default_provider": "claude-bpr"}, {"default_model": "auto"}])
+def test_a_provider_named_alone_is_judged_and_kept(cron_store, monkeypatch, default):
+    """cron.default_* fill in the model; they never replace the provider the caller wrote."""
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"cron": default})
+    why = ["--pin-sub", "seat test"]
+    ct.set_current_agent_model("claude-bpr", OPUS)
+    try:
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-bridge", *why) == 1
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-alx-7") == 1
+        assert jobs.load_jobs() == []
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-alx-7", *why) == 0
+        assert _cron_cli("create", "every 2h", "Check") == 0
+    finally:
+        ct.set_current_agent_model(None, None)
+    assert [(j["model"], j["provider"]) for j in jobs.load_jobs()] == [(OPUS, "claude-alx-7"), (OPUS, "claude-bpr")]
+
+
+def test_auto_beside_a_pin_reason_is_refused(cron_store, capsys):
+    """``auto`` drops the provider beside it, so the seat's reason would land on another route."""
+    argv = ["create", "every 2h", "Check", "--model", "auto", "--provider", "claude-alx-7", "--pin-sub", "seat test"]
+    assert _cron_cli(*argv) == 1
+    assert "name the model" in capsys.readouterr().out
+    assert jobs.load_jobs() == []
+
+
 def test_moving_a_job_onto_a_pin_needs_a_reason(cron_store):
     job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
     move = {"action": "update", "job_id": job["id"], "model": {"model": OPUS, "provider": "claude-alx-7"}}

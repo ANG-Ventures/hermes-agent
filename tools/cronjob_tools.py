@@ -127,6 +127,7 @@ def _resolve_cron_llm_model(
       2. No explicit model + config ``cron.default_model``:
            - ``"auto"`` → same as (1).
            - a literal model id → that model (+ ``cron.default_provider`` if set).
+         A provider the caller named stays: the config fills in only the model.
       3. Otherwise unchanged (explicit model kept; unpinned stays unpinned).
 
     An "auto" that cannot resolve (the agent model was never published — e.g. a
@@ -155,7 +156,8 @@ def _resolve_cron_llm_model(
     if want_auto:
         a_provider, a_model = get_current_agent_model()
         if a_model:
-            return (a_model, _pool_for_single_sub(a_provider) or a_provider or provider)
+            named = None if explicit_auto else provider
+            return (a_model, named or _pool_for_single_sub(a_provider) or a_provider or provider)
         # Could not resolve "auto" → leave the job UNPINNED rather than guess.
         # Drop both the "auto" sentinel and any provider that rode along with it
         # (a config-pinned provider glued to an unresolved model is worse than
@@ -166,7 +168,7 @@ def _resolve_cron_llm_model(
         return (model, provider)
 
     if not model and default_model:
-        return (default_model, default_provider or provider)
+        return (default_model, provider or default_provider)
 
     if model and not provider:
         live_provider, _ = get_current_agent_model()
@@ -1208,6 +1210,10 @@ def _action_create(a: dict[str, Any]) -> str:
     canonical_skills = _canonical_skills(a["skill"], a["skills"])
     _no_agent = bool(a["no_agent"])
     if not _no_agent:
+        if a["provider"] and str(a["pin_sub_reason"] or "").strip() and str(a["model"]).strip().lower() == _AUTO_MODEL:
+            return tool_error(
+                f"model 'auto' takes the creating agent's provider, so the job would not run on '{a['provider']}'; "
+                "name the model beside a --pin-sub / pin_sub_reason seat", success=False)
         _resolve_create_model(a)
     # no_agent=True -> the script IS the job (prompt/skills optional); else prompt or skills.
     if _no_agent:
