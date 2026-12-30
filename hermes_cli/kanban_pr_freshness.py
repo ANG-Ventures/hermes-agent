@@ -63,6 +63,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state
+
 _log = logging.getLogger(__name__)
 
 STALE_BEHIND_MAX = 20
@@ -205,6 +207,10 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         parts.append("pending: " + ", ".join(sorted(set(pending))[:5]))
     status = gh(f"repos/{repo}/commits/{sha}/status")
     state = str((status or {}).get("state") or "")
+    if state != "success" and any(s.get("context") == REVIEW_CONTEXT for s in (status or {}).get("statuses") or []):
+        # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status.
+        rows = (gh(f"repos/{repo}/commits/{sha}/statuses?per_page=100", "--jq", "{statuses: .}") or {}).get("statuses")
+        state = ci_state(rows) if isinstance(rows, list) else state
     # "pending" with zero statuses is GitHub's shape for "no legacy statuses".
     if state in ("failure", "error") or (state == "pending" and (status or {}).get("total_count")):
         parts.append(f"commit status {state}")

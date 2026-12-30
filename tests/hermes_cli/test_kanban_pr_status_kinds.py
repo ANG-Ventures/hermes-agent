@@ -1,0 +1,127 @@
+"""The review App's ``prism`` commit status is a review, never red CI (t_ba39110a).
+
+On hermes-home#22160, ha-command-router#754 and curator#83 the board said "CI red" and sent the card back to its worker
+with ``prism`` as the only red row.
+"""
+
+import json
+import re
+import types
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_pr_freshness as fr
+from hermes_cli import kanban_pr_status_kinds as kinds
+
+ROOT = Path(__file__).resolve().parents[2]
+HEAD = "a" * 40
+APP, OTHER = kinds.REVIEW_APP_BOT, 99
+GREEN = {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
+
+
+@pytest.fixture
+def gh(monkeypatch):
+    """``gh pr view`` and ``gh api .../statuses`` through the real query. ``creator`` None: the list is not readable."""
+    world = types.SimpleNamespace(merge="UNSTABLE", rows=[GREEN], state="FAILURE", creator=APP, calls=[])
+
+    def run(cmd, *args, **kwargs):
+        world.calls.append(cmd[1])
+        if cmd[1] == "api":
+            assert cmd[2] == f"repos/o/r/commits/{HEAD}/statuses?per_page=100"
+            if world.creator is None:
+                return types.SimpleNamespace(returncode=1, stdout="")
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+                [{"context": "prism", "state": world.state.lower(), "creator": {"id": world.creator}}]))
+        prism = {"__typename": "StatusContext", "context": "prism", "state": world.state, "startedAt": "t1"}
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps({
+            "state": "OPEN", "mergedAt": None, "headRefName": "x/t_00000001-y", "headRefOid": HEAD,
+            "mergeStateStatus": world.merge, "statusCheckRollup": [*world.rows, prism]}))
+
+    monkeypatch.setattr(kb, "_PR_HEAD_REF_CACHE", {})
+    monkeypatch.setattr(kb, "_PR_MERGE_HEALTH_CACHE", {})
+    monkeypatch.setattr(kinds, "_SEEN", {})
+    monkeypatch.setattr(kb.subprocess, "run", run)
+    return world
+
+
+def needs():
+    assert kb._query_github_pr_state("o/r", 5) == "OPEN"
+    return kb._pr_needs_its_worker("o/r", 5)
+
+
+@pytest.mark.parametrize("merge", ["UNSTABLE", "BLOCKED", "CLEAN"])
+@pytest.mark.parametrize("state", ["FAILURE", "PENDING"])
+def test_an_open_review_alone_does_not_send_the_card_back(gh, merge, state):
+    gh.merge, gh.state = merge, state
+    assert needs() is None
+    assert kb._PR_MERGE_HEALTH_CACHE[("o/r", 5)]["merge_state"] == ("BLOCKED" if merge == "BLOCKED" else "CLEAN")
+    needs()
+    assert gh.calls.count("api") == 1  # who set one status is asked once
+
+
+def test_the_name_from_another_creator_is_ci_as_before(gh):
+    gh.creator, gh.merge = OTHER, "BLOCKED"
+    assert needs() == "CI red"
+
+
+def test_an_unread_list_is_unknown_not_red_and_is_asked_again(gh):
+    gh.creator = None
+    assert needs() is None
+    assert kb._PR_MERGE_HEALTH_CACHE[("o/r", 5)]["merge_state"] is None
+    gh.merge = "DIRTY"
+    assert needs() == "DIRTY"
+    gh.creator, gh.merge = OTHER, "UNSTABLE"
+    assert needs() == "UNSTABLE"
+
+
+def test_a_red_or_running_check_beside_the_review_still_counts(gh):
+    gh.merge, gh.rows = "BLOCKED", [dict(GREEN, conclusion="FAILURE")]
+    assert needs() == "CI red"
+    gh.merge, gh.rows = "UNSTABLE", [dict(GREEN, status="IN_PROGRESS", conclusion="")]
+    assert needs() == "UNSTABLE"
+
+
+def test_a_green_review_costs_no_read(gh):
+    gh.merge, gh.state = "CLEAN", "SUCCESS"
+    assert needs() is None
+    assert gh.calls == ["pr"]
+
+
+@pytest.mark.parametrize(("creator", "state", "other", "want"), [
+    (APP, "failure", "success", ""), (APP, "pending", None, ""),
+    (OTHER, "failure", "success", "commit status failure"), (None, "failure", None, "commit status failure"),
+    (APP, "failure", "failure", "commit status failure"), (APP, "failure", "pending", "commit status pending")])
+def test_ci_report_waits_for_prism_not_for_the_fast_tier(creator, state, other, want):
+    rows = [{"context": "prism", "state": state, "creator": {"id": creator}}]
+    rows += [{"context": "lint/x", "state": other, "creator": {"id": OTHER}}] if other else []
+
+    def gh(path, *flags):
+        if path.endswith("/status"):  # GitHub's combined answer names no creator
+            return {"state": state, "total_count": len(rows), "statuses": [
+                {k: v for k, v in r.items() if k != "creator"} for r in rows]}
+        assert path.endswith("/statuses?per_page=100") and flags == ("--jq", "{statuses: .}")
+        return {"statuses": rows} if creator else None
+
+    assert fr._ci_report(gh, "o/r", HEAD, [{"name": "ci", "status": "completed", "conclusion": "success"}]) == want
+
+
+# A new reader of commit statuses asks kanban_pr_status_kinds, or says here why it need not.
+READ = re.compile(r"""statusCheckRollup|StatusContext|commits/[^\s"']+/status(?:es)?(?=[?"'\s])""")
+ALLOW = {
+    "hermes_cli/kanban_pr_acceptance.py": "judges the repository-required contexts only, each by its pinned App",
+    "scripts/ci/attribution_merge_group.py": "reads one named context",
+    "tools/terminal_tool_background.py": "matches the word in a command line; reads no status",
+}
+
+
+def test_no_reader_of_commit_statuses_skips_the_rule():
+    found = set()
+    for top in ("hermes_cli", "gateway", "agent", "cron", "tools", "scripts"):
+        for path in (ROOT / top).rglob("*.py"):
+            code = "\n".join(ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                             if not ln.lstrip().startswith("#"))
+            if READ.search(code) and "kanban_pr_status_kinds import" not in code and path.name != Path(kinds.__file__).name:
+                found.add(path.relative_to(ROOT).as_posix())
+    assert found == set(ALLOW)
