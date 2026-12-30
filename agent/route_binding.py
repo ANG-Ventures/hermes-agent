@@ -72,7 +72,7 @@ def unusable_route(agent: Any, provider: str, base_url: str) -> str:
     if _behind_down_door(agent, provider, base_url):
         return f"its lane door has no relay ({agent._relay_door_down[0]})"
     if on_refused_address(agent, provider, base_url):
-        return f"{base_url} already refused the connection this turn"
+        return f"{base_url} refused the connection this turn and is still down"
     return ""
 
 

@@ -45,7 +45,7 @@ from agent.turn_failure_copy import (
     provider_label_for, site_copy, stamp_failure,
 )
 from agent.notice_text import NoticeKind, NoticeText
-from agent.refused_routes import note_route_failure, refused_copy
+from agent.refused_routes import note_refusal, refused_copy
 from agent.route_verdicts import route_visit
 from agent.turn_interrupt_exit import end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression
 from agent.turn_retry_state import TurnRetryState
@@ -2279,7 +2279,7 @@ def route_classified_error(
                 retry_count = max(retry_count - 1, 0)
                 return _verdict("continue")
 
-    note_route_failure(agent, api_error, final=retry_count >= min(2, max_retries))
+    note_refusal(agent, api_error, final=retry_count >= min(2, max_retries))
     # A plan limit (usage-window 402) falls back like any other billing refusal (operator ruling, parity
     # slice 2): one provider's limit must not end a turn while the chain has a healthy route. Upstream
     # ends the turn here with a limit card; the card still shows when no fallback takes it.

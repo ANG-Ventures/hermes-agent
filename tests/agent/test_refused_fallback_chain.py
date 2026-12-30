@@ -29,8 +29,8 @@ def _healthy(request):
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
-    """``run(chain, elr=..., status=...)`` plays one turn; returns (result, relay waits, ports asked, other waits)."""
-    def _run(chain, *, elr=DEAD_2, elr_status=None):
+    """``run(chain, elr=..., elr_replies=[...])`` plays one turn (``elr_replies``: DEAD_2's statuses, then it refuses); returns (result, relay waits, ports asked, other waits)."""
+    def _run(chain, *, elr=DEAD_2, elr_replies=(), listening=()):
         home = tmp_path / "home"
         home.mkdir()
         lanes = {"relay": DEAD, "claude-alr": DEAD, "claude-elr": elr}
@@ -41,7 +41,7 @@ def run(tmp_path, monkeypatch):
                           for name, url in lanes.items()}}))
         monkeypatch.setenv("HERMES_HOME", str(home))
         ac._reset_aux_unhealthy_cache()
-        relay_waits, ports, ladder = [], [], []
+        relay_waits, ports, ladder, replies = [], [], [], list(elr_replies)
 
         def send(self, request, **kwargs):
             if not request.url.path.endswith("/chat/completions"):
@@ -49,13 +49,14 @@ def run(tmp_path, monkeypatch):
             ports.append(request.url.port)
             if request.url.port == 13:
                 return _healthy(request)
-            if request.url.port == 11 and elr_status:
-                return httpx.Response(elr_status, request=request, json={"error": {"message": "down"}})
+            if request.url.port == 11 and replies:
+                return httpx.Response(replies.pop(0), request=request, json={"error": {"message": "down"}})
             raise httpx.ConnectError("refused", request=request) from ConnectionRefusedError(111, "refused")
 
         monkeypatch.setattr(httpx.Client, "send", send)
         monkeypatch.setattr("agent.turn_recovery._wait_for_local_relay",
                             lambda url, budget, **k: relay_waits.append(url) or (False, budget))
+        monkeypatch.setattr("agent.refused_routes._tcp_listening", lambda host, port: port in listening)
         monkeypatch.setattr("agent.turn_recovery_autorecover.ladder_wait_seconds",
                             lambda *a, **k: ladder.append("ladder") or 0.0)
         from run_agent import AIAgent
@@ -94,9 +95,17 @@ def test_a_rung_on_the_refused_address_is_skipped_for_the_healthy_one(run):
 
 
 def test_a_last_rung_that_answers_with_an_outage_keeps_the_recovery_ladder(run):
-    _result, _waits, _ports, ladder = run(OPUS, elr_status=503)
+    """The 503 counts even when the same rung refuses its next connection."""
+    result, _waits, _ports, ladder = run(OPUS, elr_replies=[503])
 
     assert "ladder" in ladder
+    assert "No model provider accepted" not in result["final_response"]
+
+
+def test_a_refused_address_that_listens_again_is_tried(run):
+    _result, relay_waits, _ports, _ladder = run(OPUS[:1], listening={9})
+
+    assert relay_waits == [DEAD, DEAD], "the rung on the live address was skipped"
 
 
 def test_only_a_refused_socket_counts_as_refused():
