@@ -277,7 +277,11 @@ def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
                 missing.append((entry.label, entry.install_hint or "Run `hermes setup` to install support.",
                                 entry.name))
     except Exception as exc:
-        logger.debug("configured-platform dependency check skipped: %s", exc)
+        # Rows found before the failure still count; the user must know the rest were not checked.
+        module = exc.name if isinstance(exc, ImportError) else None
+        print("  ⚠ Check for missing platform packages skipped: "
+              + (f"cannot import {module}" if module else type(exc).__name__))
+        logger.warning("configured-platform dependency check skipped: %s", exc)
     try:
         import importlib.util
         from hermes_cli.config import load_config_readonly
