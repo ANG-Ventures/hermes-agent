@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Vendored Router Core lints match the hermes-home bytes recorded in PIN.json (card t_8b05b16b).
 
-The three lints are byte-identical copies of ANG-Ventures/hermes-home files at the pinned commits (hermes-home is
+The lints are byte-identical copies of ANG-Ventures/hermes-home files at the pinned commits (hermes-home is
 private, so CI here cannot fetch them). A local edit here would fork the lint silently; change it in hermes-home,
 then re-copy and re-pin. Exit 0 when every file's sha256 matches, 1 otherwise.
 """

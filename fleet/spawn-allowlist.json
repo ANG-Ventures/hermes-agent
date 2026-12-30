@@ -1,278 +1,310 @@
 {
- "_doc": "Spawn-site allowlist for scripts/lint-spawn-site.py (Router Core spec v5 \u00a77.1, card t_3ca3dbc6). Each row grandfathers up to `count` spawns of (path, scope, kind) that do not go through alloc_client / placement.admit, until `expires`. The seeded rows are the Card B cutover inventory. Never add a row for new code; the lint fails a stale row, so the list only shrinks.",
- "schema": 1,
- "sites": [
-  {
-   "path": "docker/main-wrapper.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 2,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "docker/sandbox-desktop-smoke.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "docker/stage2-hook.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 2,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/cli_init_mixin.py",
-   "scope": "CLIInitMixin._ensure_gateway_session.<lambda>",
-   "kind": "named",
-   "count": 1,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: GatewaySessionStore.open_session creates a chat session row over RPC; the lint matches browserd's open_session by name",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/gateway_connections_ssh_transport.py",
-   "scope": "run_ssh",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: the user's own Desktop connection to the one host they configured",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/update_cmd_posix_pause.py",
-   "scope": "_start_job",
-   "kind": "kickstart",
-   "count": 1,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: `hermes update` restarts the launchd gateway job it paused on this machine",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/ci/lint_docker.sh",
-   "scope": "run_hadolint",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway hadolint container inside the CI job's own runner",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/ci/linux_x64_userland.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 3,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: build containers inside the CI job's own runner",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/ci/start_test_sshd.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway sshd container on 127.0.0.1 for the SSH backend tests",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/gateway_launchd.py",
-   "scope": "_launchctl_kickstart_current",
-   "kind": "kickstart",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/gateway_launchd.py",
-   "scope": "_launchd_kickstart",
-   "kind": "kickstart",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/gateway_launchd.py",
-   "scope": "launchd_restart",
-   "kind": "kickstart",
-   "count": 3,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_continuation.py",
-   "scope": "inventory",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_db_dispatch.py",
-   "scope": "_browser_release_lease",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_coordinator.py",
-   "scope": "_send_piped",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "forwards one `hermes kanban` call to the computer that has the board and passes stdin through (t_61e81f26); it places no work, and the target is the board's one home, not a host the router could choose. `_send` beside it makes the same call through `_run`",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_loop_host.py",
-   "scope": "_ask_stop",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "tells a pool host to stop the loop of a run whose stub died (t_49ce70da); it places no work, it ends work the dispatcher booked there",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_loop_stub.py",
-   "scope": "main.connect",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "the connection of a `loop: host` worker (t_bae4dadb), made again when it drops (t_49ce70da), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_survivor.py",
-   "scope": "remove_workspace_dir",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/setup_terminal.py",
-   "scope": "_setup_backend_ssh",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/ssh_workspace_fs.py",
-   "scope": "SshWorkspaceFs.stream_file",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/lcm_reset_aegis_store.sh",
-   "scope": "start_gateway",
-   "kind": "kickstart",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/release.py",
-   "scope": "dispatch_desktop_build",
-   "kind": "workflow-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/termux/assembly_permissions.sh",
-   "scope": "prepare_assembly",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/termux/assembly_permissions.sh",
-   "scope": "restore_assembly_owner",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/termux/build_builder_image.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/termux/build_deb.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 2,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "scripts/termux/termux_build.sh",
-   "scope": "<top>",
-   "kind": "docker-run",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "terminal_backends/ssh.py",
-   "scope": "SSHEnvironment._ssh_bulk_download",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "terminal_backends/ssh.py",
-   "scope": "SSHEnvironment._ssh_bulk_upload",
-   "kind": "ssh",
-   "count": 2,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "terminal_backends/ssh.py",
-   "scope": "SSHEnvironment.cleanup",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_worker_hosts.py",
-   "scope": "prepare_remote_workspace",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_worker_hosts.py",
-   "scope": "remote_workspace_has_content",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_worker_pool.py",
-   "scope": "_drop_stale_master",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "moved from the probe_host row (t_64342f07): the probe's ungated spawn is now `ssh -O exit` to a stale ControlMaster, probe housekeeping that places no work; replaces the probe_host row, so the net row count is unchanged",
-   "expires": "2027-05-31"
-  },
-  {
-   "path": "hermes_cli/kanban_worktree_port.py",
-   "scope": "clone_on_host",
-   "kind": "ssh",
-   "count": 1,
-   "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-05-31"
-  }
- ]
+  "_doc": "Spawn-site allowlist for scripts/lint-spawn-site.py (Router Core spec v5 \u00a77.1, card t_3ca3dbc6). Each row grandfathers up to `count` spawns of (path, scope, kind) that do not go through alloc_client / placement.admit, until `expires`; a row with a `class` places no work and has no expiry (the lint checks each class). The seeded rows are the Card B cutover inventory. Never add a row for new code; the lint fails a stale row, so the list only shrinks.",
+  "schema": 1,
+  "sites": [
+    {
+      "path": "docker/main-wrapper.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 2,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "docker/sandbox-desktop-smoke.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "docker/stage2-hook.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 2,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "hermes_cli/cli_init_mixin.py",
+      "scope": "CLIInitMixin._ensure_gateway_session.<lambda>",
+      "kind": "named",
+      "count": 1,
+      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: GatewaySessionStore.open_session creates a chat session row over RPC; the lint matches browserd's open_session by name",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "hermes_cli/gateway_connections_ssh_transport.py",
+      "scope": "run_ssh",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: runs the Desktop app's own ssh commands on the one gateway host the user configured; there is no other host to pick",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/update_cmd_posix_pause.py",
+      "scope": "_start_job",
+      "kind": "kickstart",
+      "count": 1,
+      "reason": "t_915772da: `hermes update` restarts the launchd gateway job it paused on this machine",
+      "class": "control"
+    },
+    {
+      "path": "scripts/ci/lint_docker.sh",
+      "scope": "run_hadolint",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway hadolint container inside the CI job's own runner",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/ci/linux_x64_userland.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 3,
+      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: build containers inside the CI job's own runner",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/ci/start_test_sshd.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway sshd container on 127.0.0.1 for the SSH backend tests",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "hermes_cli/gateway_launchd.py",
+      "scope": "_launchctl_kickstart_current",
+      "kind": "kickstart",
+      "count": 1,
+      "reason": "t_915772da: starts this machine's own launchd gateway job",
+      "class": "control"
+    },
+    {
+      "path": "hermes_cli/gateway_launchd.py",
+      "scope": "_launchd_kickstart",
+      "kind": "kickstart",
+      "count": 1,
+      "reason": "t_915772da: restarts one launchd gateway job of this machine",
+      "class": "control"
+    },
+    {
+      "path": "hermes_cli/gateway_launchd.py",
+      "scope": "launchd_restart",
+      "kind": "kickstart",
+      "count": 3,
+      "reason": "t_915772da: restarts this machine's own launchd gateway job after a reload",
+      "class": "control"
+    },
+    {
+      "path": "hermes_cli/kanban_continuation.py",
+      "scope": "inventory",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: lists one card's folder on the pool host that ran the card, 8 s cap; the folder is only there",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_db_dispatch.py",
+      "scope": "_browser_release_lease",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: releases a browser lease by its token on the host that granted it, 60 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "_send_piped",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: forwards one `hermes kanban` call with its stdin to the computer that has the board; the board has one home",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_loop_host.py",
+      "scope": "_ask_stop",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: tells the pool host that runs a worker loop to stop it after its stub died; it ends work already booked there",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_loop_stub.py",
+      "scope": "main.connect",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: connects a worker loop to the host the dispatcher already booked for the run, and again when the connection drops",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_survivor.py",
+      "scope": "remove_workspace_dir",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: removes a finished card's workspace on the host that holds it, 60 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/setup_terminal.py",
+      "scope": "_setup_backend_ssh",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: setup wizard: `echo ok` on the ssh host the user just typed in, 10 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/ssh_workspace_fs.py",
+      "scope": "SshWorkspaceFs.stream_file",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: streams one workspace file from the ssh host that holds the workspace",
+      "class": "fixed-host"
+    },
+    {
+      "path": "scripts/lcm_reset_aegis_store.sh",
+      "scope": "start_gateway",
+      "kind": "kickstart",
+      "count": 1,
+      "reason": "t_915772da: hand-run store reset: starts this machine's own gateway job again",
+      "class": "control"
+    },
+    {
+      "path": "scripts/release.py",
+      "scope": "dispatch_desktop_build",
+      "kind": "workflow-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/termux/assembly_permissions.sh",
+      "scope": "prepare_assembly",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/termux/assembly_permissions.sh",
+      "scope": "restore_assembly_owner",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/termux/build_builder_image.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/termux/build_deb.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 2,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "scripts/termux/termux_build.sh",
+      "scope": "<top>",
+      "kind": "docker-run",
+      "count": 1,
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
+    },
+    {
+      "path": "terminal_backends/ssh.py",
+      "scope": "SSHEnvironment._ssh_bulk_download",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: copies the session's synced files back from the ssh host its terminal is configured for, 120 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "terminal_backends/ssh.py",
+      "scope": "SSHEnvironment._ssh_bulk_upload",
+      "kind": "ssh",
+      "count": 2,
+      "reason": "t_915772da: copies the session's files to the ssh host its terminal is configured for",
+      "class": "fixed-host"
+    },
+    {
+      "path": "terminal_backends/ssh.py",
+      "scope": "SSHEnvironment.cleanup",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: `ssh -O exit` closes this session's own shared connection; runs nothing on the far host",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_worker_hosts.py",
+      "scope": "prepare_remote_workspace",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: makes a card's workspace folder on the host the dispatcher already chose for the run",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_worker_hosts.py",
+      "scope": "remote_workspace_has_content",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: asks the host that holds a card's workspace whether the folder has anything in it",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_worker_pool.py",
+      "scope": "_drop_stale_master",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: `ssh -O exit` drops this machine's own stale shared connection to a pool host; runs nothing there, 3 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_worktree_port.py",
+      "scope": "clone_on_host",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: clones a card's repo into its workspace on the host the dispatcher already chose for the run",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/doctor_tools.py",
+      "scope": "_check_ssh_backend",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: `hermes doctor`: `echo ok` on the ssh host the user configured, 15 s cap",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "End.call",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: board move: runs one coordinator step on the computer the operator names as the old or new board home",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "End.shell",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: board move: runs the operator's stop or start command on the old or new board home",
+      "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "_send",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_915772da: forwards one `hermes kanban` call to the computer that has the board, which is its only home",
+      "class": "fixed-host"
+    }
+  ]
 }

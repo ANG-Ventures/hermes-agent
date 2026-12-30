@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # SCHEDULE: manual (CI lint: ci.yml lints-fast step lf_spawn_site_lint; no cron row)
+# reconcile-deps: scripts/lib/external_roots.py scripts/lib/fleet_root.py scripts/lib/scan_scope.py
+# reconcile-deps: scripts/fleet-drift-watch.sh scripts/owner-worker-setup.sh scripts/parakeet-asr-watchdog.sh
+# reconcile-deps: scripts/ace-ai-ops-drift-nightly.sh scripts/boost-exit-check.sh scripts/cliproxy-lineage-probe.sh
 """lint-spawn-site: every place the fleet SPAWNS work on a host goes through the router (Router Core spec v5 §7.1, card t_3ca3dbc6).
 
 WHY: the router (allocd, Card A) only balances what it is asked about. A spawn that never calls
@@ -11,10 +14,22 @@ ungated site is red.
 SPAWN SITE (one per (file, enclosing function, kind); a function with three ssh calls is one key, count 3):
   ssh             subprocess run/Popen/call/check_*/os.system/asyncio.create_subprocess_* whose argv starts
                   with ssh (a literal, a `*ssh*` helper call or name, `ssh_cmd() + [...]`), or a shell line
-                  running ssh. A literal non-fleet target (github.com, localhost, 127.0.0.1) is not a spawn.
+                  running ssh. A literal non-fleet target (github.com, localhost, 127.0.0.1, a client's Mac) is not a spawn.
                   A call through a parameter or local bound to one of those (`run=subprocess.run` default,
                   `r = subprocess.run`, `functools.partial(subprocess.run, ...)`, inherited by nested functions)
                   is that call; a parameter with no such default (a test fake) is not.
+                  HANDOFF (t_72312655): an ssh argv built in a function and handed to an executor is a spawn of
+                  THAT function, whoever runs it: a call that also passes a subprocess callable (`_send(argv,
+                  runner)`, runner=subprocess.run) or calls a function of this file whose parameter defaults to one
+                  (`def _go(argv, run=subprocess.run)`). An argv only logged, printed or compared is not.
+                  HELPER-EXECUTOR (t_836987d2), the same property with no runner default: a function (or
+                  `name = lambda ..`) of this file that runs one of its PARAMETERS as a subprocess argv (`def _run(argv):
+                  subprocess.run(argv)`, also `list(argv)`, `argv + [..]`, `[*argv, ..]`, or through another such
+                  function) is an executor; an ssh argv bound to that parameter is an ssh spawn of the CALLER. A
+                  method counts only as `self.m(..)` / `cls.m(..)` and only when `m` is an executor defined in the
+                  SAME class body as the calling method (the innermost enclosing class; a nested class is its own
+                  class); another object's `x.m(..)` is not file-local. ACCEPTED LIMIT: an executor INHERITED from a
+                  base class (in this file or another) is not counted; no MRO or base lookup is done.
   docker-run      `docker run` / `docker container run` (argv or shell), INCLUDING a `docker run` script handed
                   to a `*ssh*` helper in the same function (the ci_runner_pool.start shape)
   systemd-run     systemd-run
@@ -31,6 +46,8 @@ GATED (AST/scope based, never line distance): the spawn carries a reservation bo
           references that name, or passes `reservation_id=`, or its env carries ALLOC_RESERVATION (a literal
           in the call, or an env name the function filled with ALLOC_RESERVATION).
   bash    the function (or top level) sets ALLOC_RESERVATION from `alloc-admit` BEFORE the spawn line.
+  bash    (t_667c1690) a whole line before the spawn, in the same function, refuses without the reservation:
+          `[ -n "${ALLOC_RESERVATION:-}" ] || { echo why >&2; exit|return N; }` (N >= 1; the caller admitted).
   bash    EXEMPT (t_a93526ab, until Card B ships alloc-admit): a whole line reading EXACTLY
           `# spawn-site: supervisor-singleton <row-id>` (indent allowed) inside the function an unexpired row of
           fleet/spawn-singletons.json {"sites": [{id, path, function, reason, expires, fn_sha}]} names, where fn_sha is
@@ -41,11 +58,44 @@ GATED (AST/scope based, never line distance): the spawn carries a reservation bo
           spawn, an id used twice in the tree, a row no pragma names (stale). A malformed list is blind (rc 2); an
           absent one lists nothing.
 
+DOOR CONSUMPTION (t_a951b32b; rule text at DOOR_BASH_LINE). THREAT MODEL: a `consumes: door` row catches ACCIDENTAL
+drift at an allowlisted spawn site (the pinned function is edited and the door call goes missing, moves, or is
+shadowed by a second definition of the name). It does NOT try to catch deliberate obfuscation inside our own repo
+(a name built at runtime, sourced or generated code); spawn-site files are review-gated (Prism plus an operator) and
+review is the control for that. The runtime door cannot see a path that never calls it, so this lint is the only
+check on accidental drift. A finding that needs deliberate obfuscation is by design; one an ordinary edit reaches is
+fixed.
+
+DOOR SITES fleet/door-sites.json {"sites": [{path, function, fn_sha, why}]} (t_e66b68c3): a Python start boundary
+that spawns nothing gets the same Python door rule, with no spawn count. A bash path is refused; a missing function,
+a stale fn_sha or a missing call is red. Same threat model.
+
 ALLOWLIST fleet/spawn-allowlist.json: {"sites": [{path, scope, kind, count, reason, expires}]}. A row covers
 up to `count` ungated spawns of that key until `expires` (YYYY-MM-DD, inclusive). Red when: an ungated site has
 no row, or more spawns than its count; a row is expired; a row is stale (its key is gone or now has fewer
 ungated spawns: lower the count / delete the row, so the list only shrinks). The seeded rows ARE the cutover
 inventory for Card B. Never add a row for new code: call alloc_client.
+ROW CLASS (t_667c1690): a row may carry `"class": "readprobe" | "control" | "own-allocator" | "safety-drill" |
+"fixed-host"` (and a one-line `reason`) INSTEAD of `expires`: it never expires, and the class must be EARNED at every site of the row
+(ROW_CLASSES below): a read probe shows a timeout of at most 300 s on the whole ssh call and a visible remote command
+that does not detach; a control action shows a visible remote command whose every verb is a control verb, holds no
+docker-run / runner-mint / workflow-run and does not pick its host from the pool; an own-allocator file imports its
+allocator; a fixed-host row (t_915772da) is an ssh or systemd-run whose function holds no docker-run / runner-mint /
+workflow-run and does not pick its host, with a reason of its own that says what runs and why only that machine can
+run it: the lint cannot read those two facts, so the reason is the reviewed claim, as for the one-shot. A classed row that does not earn its class is red; the stale check is unchanged. A row with no class keeps
+needing an expiry. `--differential REF` (run by hand, nothing in CI runs it) proves this lint finds every site the
+lint at REF finds, each command-position drop listed with its reason.
+Known limits of the classes (t_6e5d04b6; stated, not checked): a readprobe's `timeout` bounds the LOCAL ssh client,
+not the remote command, which can keep running after the client is killed (`ssh -f` and a command handed to `at` /
+`batch` are refused as detach forms, but the bound is still local); `systemctl start <unit>` is a control verb
+whatever the unit does, so a control row can start a long job through a unit.
+SHELL COMMAND POSITION (t_667c1690): a shell ssh / systemd-run / launchctl / docker / gh / hermes word counts only in
+command position (see _sh_cmdpos): never a `read` target, a `[ x = ssh ]` operand, prose in a message, or the
+value of GIT_SSH_COMMAND.
+
+NO ROW (t_4bb97725; Ace, Discord 1587064679996592343): an ssh site whose whole remote command runs only NO_ROW_VERBS
+(test, true, id, sha256sum: they change nothing on the host) needs no row, and a row that still counts it is stale.
+Same limit as the classes: an argument filled in at run time (`test -d $DEST`) is not read.
 
 OPERATOR ONE-SHOT (t_9a970a74): a script a person runs by hand against a fixed appliance or host (enroll an
 agent, install an add-on, edit a DNS rewrite) places no work, so the router has nothing to balance. Such a file
@@ -54,6 +104,17 @@ declares it with a whole-line comment in its first 20 lines:
 and its ssh sites (kind ssh ONLY; docker-run, systemd-run, ... still need a gate or a row) are exempt. Red when:
 the marker has no reason; the file also carries a `# SCHEDULE:` header that is not `manual` (a scheduled job is
 not a one-shot); the marked file has no ssh site left (stale marker). An unmarked ssh stays red.
+
+SCHEDULED READ PROBE (t_d56918cb): a scheduled monitor whose ssh only runs a fixed read-only command on another host
+(a SMART read) places no work: the Studio side is an idle ssh client. Booking it against the Studio's cpu line refused
+every remote read of ssd-wear's tick while the Studio was busy (12-13: 16 of 18 hosts `no_headroom`, cpu_busy 0.92
+over the line on its own, so no footprint could pass). Such a file declares the ONE function that holds those ssh
+calls with a whole-line header comment in its first 20 lines (one line per function):
+    # spawn-site-readprobe: <function> <why this ssh is a fixed read-only probe, >= 10 chars>
+and the ssh sites in THAT function (kind ssh ONLY, that scope only) are exempt. Red when: the reason is short; the
+file has no non-manual `# SCHEDULE:` header (a hand-run script uses spawn-site-oneshot); the named function has no
+ssh site (stale marker). Read-only and fixed-command are the reviewed claim of the reason, as for the one-shot. The
+caller keeps its own bound on parallel reads (ssd-wear: READ_WORKERS).
 
 S6: a lint that scans nothing is RED, never clean (empty scan root, or zero files read -> rc 1).
 Exit 0 clean (silent), 1 findings (one line each), 2 blind (allowlist unreadable/invalid).
@@ -98,8 +159,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from scan_scope import is_live_source  # noqa: E402  scripts/retired/ + scripts/attic/: not live source
 
 HERE = Path(__file__).resolve().parent
+# CODE ROOT: inspect/install this checkout, including linked worktrees; never the shared fleet state.
 DEFAULT_ROOT = HERE.parent
 ALLOWLIST = "fleet/spawn-allowlist.json"
+DOOR_SITES = "fleet/door-sites.json"   # t_e66b68c3: Python start boundaries that spawn nothing (see door_site_findings)
 SINGLETONS = "fleet/spawn-singletons.json"   # t_a93526ab: fn_sha-pinned supervisor-singleton rows (see docstring)
 SEED_EXPIRES = "2027-01-15"
 SEED_REASON = ("grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it "
@@ -118,7 +181,8 @@ EXTLESS_DIRS = ("scripts", "fleet", "bin", "profiles", "skills-shared", "var", "
 TRIGGER_GLOBS = ("**/*.py", "**/*.sh", "**/*.bash") + tuple(f"{d}/**" for d in EXTLESS_DIRS)
 ARGV_CAP = 32   # tokens kept per bound argv (cmd.append in a loop)
 NAMED_SPAWNS = frozenset(("_default_spawn", "start_arm", "open_session"))
-NON_FLEET = re.compile(r"^(?:[\w.-]+@)?(?:github\.com|gitlab\.com|localhost|127\.0\.0\.1|::1)$")
+# 100.84.24.94 is a client's own Mac (skill ganymede-operations): the router has no row for it and places nothing there.
+NON_FLEET = re.compile(r"^(?:[\w.-]+@)?(?:github\.com|gitlab\.com|localhost|127\.0\.0\.1|::1|100\.84\.24\.94)$")
 
 SUBP_ATTR = frozenset(("run", "Popen", "call", "check_call", "check_output"))
 SUBP_MOD = frozenset(("subprocess", "sp", "_sp", "_subprocess"))
@@ -226,6 +290,10 @@ SH_NOISE = re.compile(r"^\s*(?:echo|printf|say|log|_log|warn|info|die|err|usage|
 SH_FUNC = re.compile(r"^(\s*)(?:function\s+)?([A-Za-z_][\w:.-]*)\s*\(\)\s*\{?\s*(?:#.*)?$|^(\s*)function\s+([A-Za-z_][\w:.-]*)\s*\{\s*$")
 SH_SUBST = re.compile(r"\$\([^()]*\)|`[^`]*`")
 SH_GATE = re.compile(r"ALLOC_RESERVATION=.*\balloc-admit\b")
+# t_667c1690: a whole line that REFUSES (exit / return non-zero) when ALLOC_RESERVATION is empty gates the spawns after
+# it in the same scope, as an admit does: `[ -n "${ALLOC_RESERVATION:-}" ] || { echo why >&2; return 2; }`
+SH_REFUSE = re.compile(r'^\[\[?\s+-n\s+"\$\{ALLOC_RESERVATION(?::-)?\}"\s+\]\]?\s+\|\|\s+\{[^|{}]*;\s*(?:exit|return)\s+'
+                       r'[1-9]\d*\s*;\s*\}\s*$')
 SINGLETON_PREFIX = "# spawn-site: supervisor-singleton"
 SINGLETON_PRAGMA = re.compile(r"# spawn-site: supervisor-singleton ([A-Za-z0-9][A-Za-z0-9_.-]*)")
 SINGLETON_KEYS = ("id", "path", "function", "reason", "expires", "fn_sha")
@@ -233,17 +301,25 @@ SINGLETON_KEYS = ("id", "path", "function", "reason", "expires", "fn_sha")
 ONESHOT_RE = re.compile(r"^\s*#\s*spawn-site-oneshot:(.*)$")
 ONESHOT_HEAD_LINES = 20
 ONESHOT_MIN_REASON = 10
+READPROBE_RE = re.compile(r"^\s*#\s*spawn-site-readprobe:\s*(\S*)\s*(.*)$")   # t_d56918cb: <function> <why>
 SCHEDULE_HDR = re.compile(r"^\s*#\s*SCHEDULE:\s*(\S*)")
 PY_LITERAL_GATE = re.compile(r"(?<![-\w])ALLOC_RESERVATION\s*[=:]|[\"']ALLOC_RESERVATION[\"']\s*:")
 
 
 # ---------------------------------------------------------------- file discovery
 def scan_files(root: Path, strict: bool = False) -> list[str]:
+    try:   # t_d2e13ffa: a release root's .git is dead: ask its home, scan what the release holds
+        import fleet_root  # noqa: PLC0415  lazy: a fixture tree that copies only this lint + scan_scope has no copy
+        home = fleet_root.release_home(root)
+    except ImportError:
+        home = None
     try:
-        p = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=120)
+        p = subprocess.run(["git", "-C", home or str(root), "ls-files", "-z"], capture_output=True, timeout=120)
         tracked = [f for f in p.stdout.decode("utf-8", "replace").split("\0") if f] if p.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         tracked = None
+    if home and tracked is not None:
+        tracked = [f for f in tracked if os.path.lexists(root / f)]
     if tracked is None:   # not a git tree (fixtures): walk it
         tracked = [str(Path(dp, n).relative_to(root)) for dp, _, ns in os.walk(root) for n in ns]
     out = []
@@ -527,7 +603,9 @@ def _argv_head(node, known: dict | None = None, prog: bool = False) -> list:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return _argv_head(node.left, known, prog) + _argv_head(node.right, known, prog)
     if isinstance(node, (ast.Call, ast.Name, ast.Attribute)) and "ssh" in _name(node).lower():
-        return ["SSH"]
+        dest = _literal_text(node.args[0]) if isinstance(node, ast.Call) and _name(node) == "ssh_cmd" and node.args else None
+        # ssh_run.ssh_cmd(<literal destination>, ..) is read as the argv it returns
+        return ["ssh", dest] if dest and NON_FLEET.match(dest) else ["SSH"]  # process-helper: ok -- a pattern this lint reads, never run
     t = _literal_text(node)
     if t is not None:
         return [t]   # a shell string: classified as text
@@ -591,7 +669,8 @@ def _classify_shell_at(text: str) -> tuple[str | None, int]:
         m = rx.search(text)
         if m:
             return kind, m.start()
-    m = next((m for m in SHELL_SSH.finditer(text) if not _ssh_noconnect(_ssh_shell_opts(m))), None)
+    m = next((m for m in SHELL_SSH.finditer(text) if not _ssh_noconnect(_ssh_shell_opts(m))
+              and m.group(2).strip("\"'")), None)   # a quote-only host is no target (t_80e00c87)
     if m and not NON_FLEET.match(m.group(2).strip("\"'")):
         return "ssh", m.start()
     return None, 0
@@ -1062,14 +1141,192 @@ def _gated(call: ast.Call, st: _St) -> bool:
     return bool(PY_LITERAL_GATE.search(_all_text(call)))
 
 
-def _classify_kinds(n: ast.Call, st: _St, bare: frozenset, runners: dict | None = None) -> set:
+def _classify_kinds(n: ast.Call, st: _St, bare: frozenset, runners: dict | None = None,
+                    executors: frozenset = frozenset(), argv_execs: dict | None = None) -> set:
     """Every spawn kind a call may be. A call through an injected/aliased runner IS that subprocess call (a partial's
     baked args lead the argv); MAY: the name can hold any of its alternatives, so each is classified and every kind
     is kept, so an allowlisted docker-run alternative never hides an ssh one (Prism 12a2f225f299)."""
     if runners and isinstance(n.func, ast.Name) and n.func.id in runners:
         return {k for ref, baked in runners[n.func.id]
                 for k in _classify_call(ast.Call(func=ref, args=[*baked, *n.args], keywords=n.keywords), st, bare)}
-    return _classify_call(n, st, bare)
+    kinds = _classify_call(n, st, bare)
+    if not kinds and _hands_to_runner(n, bare, runners or {}, executors) and _ssh_argv_arg(n, st):
+        return {"ssh"}
+    if argv_execs and not _is_subprocess_call(n, bare) and _hands_argv(n, st, argv_execs):
+        return kinds | {"ssh"}   # union: a docker-run reading of an ssh helper never hides the ssh handoff
+    return kinds
+
+
+def _argv_param(node, params) -> str | None:
+    """The parameter that supplies the HEAD of an argv expression (`argv`, `list(argv)`, `argv + [..]`, `[*argv, ..]`),
+    or None. Only a head-preserving form counts: the caller's argv is what runs."""
+    while True:
+        if isinstance(node, ast.Starred):
+            node = node.value
+        if isinstance(node, ast.Name):
+            return node.id if node.id in params else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            node = node.left
+        elif isinstance(node, (ast.List, ast.Tuple)) and node.elts and isinstance(node.elts[0], ast.Starred):
+            node = node.elts[0].value
+        elif isinstance(node, ast.Call) and _name(node.func) in ("list", "tuple") and len(node.args) == 1 \
+                and not node.keywords:
+            node = node.args[0]
+        else:
+            return None
+
+
+def _bound_args(call: ast.Call, sig) -> list:
+    """The argument nodes of ``call`` that land on one of the executor's argv parameters. ``sig``: (positional param
+    names, argv param names, is_method). A method called as `self.x(..)` / `cls.x(..)` skips its first parameter;
+    a positional after a `*args` cannot be placed and is not guessed."""
+    pos, argvp, method = sig
+    off = 1 if method and isinstance(call.func, ast.Attribute) else 0
+    out = []
+    for i, a in enumerate(call.args):
+        if isinstance(a, ast.Starred):
+            break
+        if i + off < len(pos) and pos[i + off] in argvp:
+            out.append(a)
+    out += [k.value for k in call.keywords if k.arg in argvp]
+    return out
+
+
+def _exec_sigs(call: ast.Call, argv_execs: dict) -> list:
+    """The file-local executor signatures a call target may be: a bare name (key: the name), or `self.m` / `cls.m`
+    (key: id(call), filled only when `m` is an executor defined in the SAME class body as the calling method; see
+    _method_calls). Any other attribute call (`client.run(..)`, `asyncio.run(..)`) is not a file-local helper."""
+    f = call.func
+    if isinstance(f, ast.Name):
+        return [s for s in argv_execs.get(f.id, ()) if not s[2]]
+    if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls"):
+        return argv_execs.get(id(call), [])
+    return []
+
+
+def _hands_argv(n: ast.Call, st: _St, argv_execs: dict) -> bool:
+    """HELPER-EXECUTOR (t_836987d2): the call hands an ssh argv to an argv parameter of a file-local executor.
+    An inline conditional argv is read arm by arm by _heads (Prism 8c46b1d3ee7e)."""
+    for sig in _exec_sigs(n, argv_execs):
+        for a in _bound_args(n, sig):
+            if isinstance(a, (ast.List, ast.Tuple, ast.Name, ast.BinOp, ast.Subscript, ast.Starred, ast.IfExp)) and \
+                    any(len(h) > 1 and _classify_argv(h) == "ssh" for h in _heads(a, st)):
+                return True
+    return False
+
+
+def _method_calls(tree) -> list:
+    """(call, id(ClassDef)) for every `self.m(..)` / `cls.m(..)` call, paired with the INNERMOST class whose method
+    (or a def/lambda nested in it) contains the call; a class nested in a class or a method is its own class."""
+    out: list = []
+
+    def visit(node, cls):
+        for ch in ast.iter_child_nodes(node):
+            visit_one(ch, cls)
+
+    def visit_one(node, cls):
+        if isinstance(node, ast.ClassDef):
+            for b in node.body:
+                visit_one(b, node if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) else None)
+            for d in (*node.decorator_list, *node.bases, *node.keywords):
+                visit_one(d, cls)
+            return
+        if isinstance(node, ast.Call) and cls is not None and isinstance(node.func, ast.Attribute) \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in ("self", "cls"):
+            out.append((node, id(cls)))
+        visit(node, cls)
+
+    visit(tree, None)
+    return out
+
+
+def _argv_executor_defs(tree, bare: frozenset) -> dict:
+    """name -> [(positional params, argv params, is_method)] for every function (or `name = lambda ..`) of this file
+    that runs one of its parameters as the argv of a subprocess call (`def _run(argv): return subprocess.run(argv)`),
+    directly or through another such function of this file (fixpoint). A call that hands it an ssh argv is a spawn of
+    the CALLER (t_836987d2), the same property HANDOFF states for an injected runner."""
+    defs = []   # (name, fn node, positional params, all params, is_method)
+    for parent in ast.walk(tree):
+        for ch in ast.iter_child_nodes(parent):
+            fn, nm = None, None
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn, nm = ch, ch.name
+            elif isinstance(ch, ast.Assign) and isinstance(ch.value, ast.Lambda) and len(ch.targets) == 1 \
+                    and isinstance(ch.targets[0], ast.Name):
+                fn, nm = ch.value, ch.targets[0].id
+            if fn is None:
+                continue
+            a = fn.args
+            pos = [x.arg for x in (*a.posonlyargs, *a.args)]
+            allp = set(pos) | {x.arg for x in a.kwonlyargs}
+            method = id(parent) if isinstance(parent, ast.ClassDef) and pos and pos[0] in ("self", "cls") else None
+            defs.append((nm, fn, pos, allp, method))
+    found: dict[int, set] = {}
+    mcalls = _method_calls(tree)
+    execs: dict = {}
+    for _ in range(len(defs) + 1):
+        grew = False
+        for nm, fn, pos, allp, method in defs:
+            mine = found.setdefault(id(fn), set())
+            body = [fn.body] if isinstance(fn, ast.Lambda) else fn.body
+            for c in (x for b in body for x in ast.walk(b) if isinstance(x, ast.Call)):
+                if _is_subprocess_call(c, bare):
+                    nodes = _call_argv(c)[:1]
+                else:
+                    nodes = [a for sig in _exec_sigs(c, execs) for a in _bound_args(c, sig)]
+                for node in nodes:
+                    p = _argv_param(node, allp)
+                    if p and p not in mine:
+                        mine.add(p)
+                        grew = True
+        execs = {}
+        for nm, fn, pos, allp, method in defs:
+            if found.get(id(fn)):
+                execs.setdefault(nm, []).append((pos, frozenset(found[id(fn)]), method))
+        for c, owner in mcalls:   # same-class rule: only an executor defined in the caller's own class body
+            sigs = [sg for sg in execs.get(c.func.attr, ()) if sg[2] == owner]
+            if sigs:
+                execs[id(c)] = sigs
+        if not grew:
+            break
+    return execs
+
+
+def _hands_to_runner(n: ast.Call, bare: frozenset, runners: dict, executors: frozenset) -> bool:
+    """HANDOFF (t_72312655): the call hands work to an executor: one of its arguments is a subprocess callable
+    (`_send(argv, runner)` with runner=subprocess.run, `go(argv, run=subprocess.run)`), or it calls a function of
+    this file that takes one as a parameter default (`def _send(argv, runner=subprocess.run)`)."""
+    if _is_subprocess_call(n, bare) or _is_partial(n):   # partial() binds; its call site is the spawn
+        return False
+    if _name(n.func) in executors:
+        return True
+    return any(_runner_ref(a.value if isinstance(a, ast.Starred) else a, bare, runners)
+               for a in (*n.args, *(k.value for k in n.keywords)))
+
+
+def _ssh_argv_arg(n: ast.Call, st: _St) -> bool:
+    """An argument of the call is an ssh argv (a literal list, or a name bound to one, whose head classifies ssh by
+    the same rule a direct subprocess call uses). A shell string is not an argv here: a log line naming ssh is not."""
+    for a in (*n.args, *(k.value for k in n.keywords)):
+        a = a.value if isinstance(a, ast.Starred) else a
+        if not isinstance(a, (ast.List, ast.Tuple, ast.Name, ast.BinOp, ast.Subscript)):
+            continue
+        for h in _heads(a, st):
+            if len(h) > 1 and _classify_argv(h) == "ssh":
+                return True
+    return False
+
+
+def _executor_defs(tree, bare: frozenset, module: dict) -> frozenset:
+    """Names of the functions in this file that take a subprocess callable as a parameter DEFAULT
+    (`def _send(argv, runner=subprocess.run)`): a call to one hands its argv to subprocess (t_72312655)."""
+    out = set()
+    for f in ast.walk(tree):
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            a = f.args
+            if any(d is not None and _runner_ref(d, bare, module) for d in (*a.defaults, *a.kw_defaults)):
+                out.add(f.name)
+    return frozenset(out)
 
 
 def _classify_call(n: ast.Call, st: _St, bare: frozenset) -> set:
@@ -1132,9 +1389,12 @@ class _Flow:
     in a loop body reaches an earlier call through the backedge). Each call's verdict is merged over every visit:
     its kind is the union of what any visit saw, it is gated only if EVERY visit saw it gated."""
 
-    def __init__(self, bare: frozenset, runners: dict | None = None, annotations: bool = False):
+    def __init__(self, bare: frozenset, runners: dict | None = None, annotations: bool = False,
+                 executors: frozenset = frozenset(), argv_execs: dict | None = None):
         self.bare = bare
+        self.argv_execs = argv_execs or {}   # this file's functions that run a parameter as argv (t_836987d2)
         self.runners = runners or {}
+        self.executors = executors   # this file's functions that take a subprocess callable default (t_72312655)
         self.annotations = annotations    # a module/class-body AnnAssign annotation is evaluated (no __future__)
         self.hits: dict[int, list] = {}   # id(call) -> [call, kinds, gated]
         self.raises: list[list] = []      # one [joined state] per enclosing try body: its potential raise points
@@ -1162,7 +1422,7 @@ class _Flow:
     def _visit(self, calls, st: _St) -> None:
         for c, may in calls:
             self._raise_point(st)   # a call can raise before its own effects
-            ks = _classify_kinds(c, st, self.bare, self.runners)
+            ks = _classify_kinds(c, st, self.bare, self.runners, self.executors, self.argv_execs)
             h = self.hits.setdefault(id(c), [c, set(), True])
             if ks:
                 h[1] |= ks
@@ -1335,7 +1595,9 @@ def py_sites(path: str, text: str) -> list[tuple[str, str, int, bool]]:
                                                                                       for a in n.names)
                    for n in tree.body)
 
-    def collect(node, prefix, outer):
+    encl: dict[int, object] = {}   # id(scope node) -> its nearest enclosing FUNCTION node (t_d365f4fd)
+
+    def collect(node, prefix, outer, fn):
         # every function, class body and lambda is its own scope (none inherits another's admission facts).
         # Runner bindings (t_c59fff64) follow Python's lexical rule: a function sees its enclosing functions'
         # names and the module's, never a class body's.
@@ -1347,17 +1609,40 @@ def py_sites(path: str, text: str) -> list[tuple[str, str, int, bool]]:
                 body = [ast.Expr(ch.body)] if lam else ch.body
                 mine = _scope_runners(ch, body, bare, outer)
                 runners[id(ch)] = mine
+                encl[id(ch)] = fn
                 scopes.append(_PyScope(q, ch, body))
-                collect(ch, q, outer if isinstance(ch, ast.ClassDef) else mine)
+                cls = isinstance(ch, ast.ClassDef)
+                collect(ch, q, outer if cls else mine, fn if cls else ch)
             else:
-                collect(ch, prefix, outer)
-    collect(tree, "", runners[id(tree)])
+                collect(ch, prefix, outer, fn)
+    collect(tree, "", runners[id(tree)], None)
+    executors = _executor_defs(tree, bare, runners[id(tree)])
+    argv_execs = _argv_executor_defs(tree, bare)
     out = []
     module_argv: dict = {}
+    ends: dict[int, dict] = {}   # id(function node) -> its end-state argv (scopes run parent-first)
     for sc in scopes:
         fl = _Flow(bare, runners.get(id(sc.node)),
-                   not lazy_ann and isinstance(sc.node, (ast.Module, ast.ClassDef)))
-        end = fl.block(sc.body, _St(module_argv))
+                   not lazy_ann and isinstance(sc.node, (ast.Module, ast.ClassDef)), executors, argv_execs)
+        # t_d365f4fd: a nested scope sees its enclosing function's argv bindings (`argv = ["ssh", ..]` in the outer
+        # def, `def once(): run(argv)`), minus the names it binds itself; a class body is never an enclosing scope.
+        seed = dict(module_argv)
+        parent = encl.get(id(sc.node))
+        if parent is not None and id(parent) in ends:
+            node = sc.node
+            if isinstance(node, ast.Lambda):
+                a = node.args
+                own = {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x is not None}
+            elif isinstance(node, ast.ClassDef):
+                own = {nm for nm, _ in _own_assigns(node.body)} | _declared(node.body, ast.Global)
+            else:   # params + own assigns; a `global` name reads the module's binding, never the parent's
+                own = _fn_locals(node) | _declared(node.body, ast.Global)
+            for nm, heads in ends[id(parent)].items():
+                if nm.split("[", 1)[0] not in own:   # `cmds['a']` is shadowed by a local `cmds` (Prism 1b2d1523435a)
+                    seed[nm] = heads
+        end = fl.block(sc.body, _St(seed))
+        if isinstance(sc.node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            ends[id(sc.node)] = end.argv
         if sc is scopes[0]:   # module-level argv constants (BASE = ["ssh", ...]) are visible everywhere;
             module_argv = end.argv   # admission facts are never shared between scopes
         for c, kinds, gated in fl.hits.values():
@@ -1462,12 +1747,21 @@ def _sh_logical_lines(text: str):
         yield start, "".join(buf), list(itertools.accumulate(len(b) for b in buf[:-1]))
 
 
-def _sh_spawn_offsets(text: str, kind: str) -> list[int]:
+def _sh_spawn_offsets(text: str, kind: str, cmd_vars: tuple | None = None, drops: list | None = None) -> list[int]:
     """Every offset in one shell command where a spawn of ``kind`` starts (a command whose quoted arguments carry two
-    ssh invocations on two continued lines is a spawn on each line, as the per-line lint saw it)."""
+    ssh invocations on two continued lines is a spawn on each line, as the per-line lint saw it).
+    cmd_vars (t_667c1690): when given (_sh_ctx of the file), only a program word in COMMAND POSITION counts
+    (_sh_cmdpos), and an ssh with no options whose host operand holds `=` is no spawn. ``drops``: (offset, why) of
+    every word the command-position rule rejects (the differential arm's reasons)."""
     if kind == "ssh":
         ms = [m for m in SHELL_SSH.finditer(text)
-              if not NON_FLEET.match(m.group(2).strip("\"'")) and not _ssh_noconnect(_ssh_shell_opts(m))]
+              if m.group(2).strip("\"'") and not NON_FLEET.match(m.group(2).strip("\"'"))   # quote-only host: no
+              and not _ssh_noconnect(_ssh_shell_opts(m))]   # target (`<<<"${Q:-a ssh}"`, t_80e00c87)
+        if cmd_vars is not None:
+            eq = [m for m in ms if not m.group(1).strip() and "=" in m.group(2)]
+            if drops is not None:
+                drops += [(m.start(2), "an ssh whose host operand holds `=` (code or prose, no target)") for m in eq]
+            ms = [m for m in ms if m not in eq]
     else:
         ms = list(dict(SHELL_KINDS)[kind].finditer(text))
     out = []
@@ -1475,8 +1769,337 @@ def _sh_spawn_offsets(text: str, kind: str) -> list[int]:
         o = m.start()
         while o < m.end() and (text[o].isspace() or text[o] in ";|&(`\"'"):
             o += 1
+        while cmd_vars is not None and o > 0 and (text[o - 1].isalnum() or text[o - 1] in "/._-"):
+            o -= 1   # `/bin/launchctl`, `/usr/bin/docker`: the word starts at its path
+        if cmd_vars is not None and kind != "runner-mint":
+            why = _sh_cmdpos_why(text, o, cmd_vars)
+            if why:
+                if drops is not None:
+                    drops.append((o, why))
+                continue
         out.append(o)
     return out
+
+
+# ---------------------------------------------------------------- command position (t_667c1690)
+# A shell program word (ssh, systemd-run, launchctl, docker, gh, hermes) is a spawn only in COMMAND POSITION: the
+# first word of a command after `;|&()`, a newline, `$(` or a backtick, past assignments, wrapper words (SH_WRAPPERS,
+# a `$VAR` word such as "$TIMEOUT_BIN", their options and numbers), or anything after a function THIS file defines
+# (`x ssh h job`, `run "why" ssh h job`), after a final `--`, or as the operand of `-e` / `--rsh` (rsync's remote
+# shell). Never a `read` / `local` target, a `[ x = ssh ]` operand, an argument of another command (`systemctl reload
+# ssh`), or prose inside a message string. Inside a quoted string it counts only when the string is a SCRIPT: the
+# operand of a SH_SCRIPT_RUNNERS command (`bash -c '..'`, `ssh h '..'`, `eval ".."`) or of a function this file
+# defines (`check "name" "ssh h true"`), of `-e` / `--rsh` / `-c` / a `--*cmd*` option, or the value of an assignment
+# whose variable this file runs as a command or a script (`SSH="ssh -o X"; $SSH h job`). A `$( .. )` or backtick
+# body runs wherever it sits. The value of GIT_SSH_COMMAND is git's transport (to github), never a fleet spawn. An
+# ssh "host" holding `=` (`ssh rc=$rc`, python `ssh = x`, `ssh == y` in a heredoc) is no target.
+SH_WRAPPERS = frozenset(("sudo", "doas", "exec", "nohup", "command", "builtin", "time", "nice", "ionice", "env",
+                         "timeout", "gtimeout", "stdbuf", "setsid", "caffeinate", "xargs", "unbuffer", "chronic",
+                         "perl", "flock", "taskset", "chrt", "if", "then", "else", "elif", "do", "while", "until",
+                         "!", "{"))
+SH_KEYWORDS = frozenset(("if", "then", "else", "elif", "do", "while", "until", "!", "{"))
+SH_WRAP_OPTS = {   # the options of each wrapper that take an operand (`sudo -u user`, `timeout -k 10 60`)
+    "sudo": {"-u", "-g", "-C", "-p", "-D", "-h", "-r", "-t", "-U", "--user", "--group"}, "doas": {"-u", "-C"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"}, "gtimeout": {"-k", "-s", "--kill-after", "--signal"},
+    "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "env": {"-u", "-C", "-S"}, "perl": {"-e"},
+    "xargs": {"-n", "-P", "-I", "-L", "-d", "-s", "-E", "-a"}, "stdbuf": {"-i", "-o", "-e"}, "setsid": set(),
+    "flock": {"-w", "-E", "--timeout", "--conflict-exit-code"}, "taskset": set(), "chrt": {"-T", "-P", "-D"}}
+# wrappers whose command follows ONE positional operand: the duration, the lock file, the cpu mask, the priority
+SH_WRAP_OPERAND = frozenset(("timeout", "gtimeout", "flock", "taskset", "chrt"))
+
+
+def _sh_skip_wrapper(words: list, i: int, w: str) -> int:
+    """Index past wrapper ``w``'s options (and their operands) starting at words[i], and past its one positional
+    operand (timeout's duration, flock's lock file, taskset's mask, chrt's priority)."""
+    if w in SH_KEYWORDS:
+        return i
+    ops = SH_WRAP_OPTS.get(w, set())
+    while i < len(words) and words[i].startswith("-") and len(words[i]) > 1:
+        i += 2 if words[i] in ops else 1
+    if w in SH_WRAP_OPERAND and i < len(words):
+        i += 1
+    return i
+
+
+def _sh_wrapper(w: str) -> str | None:
+    """The SH_WRAPPERS name of shell word ``w`` (`/usr/bin/flock` -> flock), or None."""
+    if w in SH_WRAPPERS:
+        return w
+    b = os.path.basename(w.strip("\"'"))
+    return b if b in SH_WRAPPERS and b not in SH_KEYWORDS else None
+SH_SCRIPT_RUNNERS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "eval", "ssh", "su", "watch", "parallel",
+                               "flock"))   # flock -c '..' runs its string
+SH_ASSIGN_WORD = re.compile(r"^[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
+SH_GIT_SSH = re.compile(r"^(?:GIT_SSH_COMMAND|GIT_SSH)\+?=")
+SH_NUM_WORD = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+SH_SHELL_OPT = re.compile(r"^(?:-e|--rsh|--[\w-]*(?:cmd|command))=?$")
+SH_VAR_AS_CMD = re.compile(r"""(?:^|[;&|({`]|\$\(|\b(?:then|else|do|exec|eval|sudo|timeout\s+\S+)\s)\s*"?\$\{?([A-Za-z_]\w*)"""
+                           r"""|(?:\beval|\s-c)\s+["']?\$\{?([A-Za-z_]\w*)""", re.M)
+SH_ONE_LINE_FUNC = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][\w:.-]*)\s*\(\)\s*\{(.*)\}\s*(?:#.*)?$", re.S)
+SH_ARG_REF = re.compile(r"\$\{?(?:[@*]|[1-9])")
+
+
+def _sh_lead_word(words: list) -> str | None:
+    """The command word of shell ``words`` (assignments, SH_WRAPPERS and their options skipped); '' when none."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if SH_ASSIGN_WORD.match(w) or re.fullmatch(r"[(){}]+", w) or SH_NUM_WORD.match(w):
+            i += 1
+            continue
+        if _sh_wrapper(w):
+            i = _sh_skip_wrapper(words, i + 1, _sh_wrapper(w))
+            continue
+        return os.path.basename(w.strip("\"'"))
+    return ""
+
+
+def _sh_word_start(cmd: str, at: int) -> int:
+    """Offset where the shell word holding offset ``at`` starts (quotes kept inside one word)."""
+    start, q, i = 0, None, 0
+    while i < at:
+        c = cmd[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            i += 1
+        elif c.isspace():
+            start = i + 1
+        i += 1
+    return start
+
+
+def _sh_exec_funcs(text: str) -> frozenset:
+    """Functions of this shell file that RUN their arguments: an argument reference ($@, $*, $1..) in command
+    position (`x() { "$@"; }`, `K() { sudo -u k env H=x "$@"; }`), handed to a script runner or another such
+    function (`ssh "$h" "$@"`, `bash -lc "cd /tmp; $1"`, `eval "$2"`, `bounded() { _bounded fg "$@"; }`), or set as
+    SSH_ORIGINAL_COMMAND (the worker shell runs it). A message helper (`fatal() { echo "$2"; exit "$1"; }`) is not."""
+    bodies: dict = defaultdict(list)
+    stack: list = []
+    for _, line, _ in _sh_logical_lines(text):
+        one = SH_ONE_LINE_FUNC.match(line)
+        if one:   # `f() { body; }`, a continued header included
+            bodies[one.group(1)].append(one.group(2))
+            continue
+        m = SH_FUNC.match(line)
+        if m:
+            stack.append((m.group(2) or m.group(4), m.group(1) or m.group(3) or ""))
+            continue
+        if stack and re.match(r"^" + re.escape(stack[-1][1]) + r"\}\s*(?:#.*)?$", line):
+            stack.pop()
+            continue
+        if stack:
+            bodies[stack[-1][0]].append(line.strip())
+    uses: dict = defaultdict(set)   # function -> command words its argument references are handed to
+    for name, lines in bodies.items():
+        for line in lines:
+            if re.search(r"SSH_ORIGINAL_COMMAND=[\"']?[^\"']*\$\{?[\d@*]", line):
+                uses[name].add("")
+            for cmd in _sh_commands(line):
+                for m in SH_ARG_REF.finditer(cmd):
+                    at = _sh_word_start(cmd, m.start())
+                    words = _sh_words(cmd[:at])
+                    if words is None or SH_ASSIGN_WORD.match(cmd[at:]):
+                        continue   # unreadable, or the reference is an assignment's value (`x=$1`)
+                    uses[name].add(_sh_lead_word(words))
+                    if len(words) > 1 and re.fullmatch(r"-\w*c\w*", words[-1]) \
+                            and os.path.basename(words[-2].strip("\"'")) in SH_SCRIPT_RUNNERS:
+                        uses[name].add("")   # `"$ORB" -m g bash -c "$1"`: the -c script of a runner (t_6e5d04b6)
+    execs: set = set()
+    grew = True
+    while grew:
+        grew = False
+        for name, ws in uses.items():
+            if name not in execs and any(w == "" or w in SH_SCRIPT_RUNNERS or w in execs for w in ws):
+                execs.add(name)
+                grew = True
+    return frozenset(execs)
+
+
+def _sh_ctx(text: str) -> tuple[frozenset, frozenset]:
+    """(variables this shell file runs as a command or a script: `$SSH h job`, `eval "$cmd"`, `bash -c "$cmd"`;
+    the functions it defines that run their arguments). An ssh in such a variable's value is a spawn where it is
+    assigned."""
+    return frozenset(a or b for a, b in SH_VAR_AS_CMD.findall(text)), _sh_exec_funcs(text)
+
+
+def _sh_expansion_word(w: str) -> bool:
+    b = w.strip("\"'")
+    return b.startswith("$") or b.endswith("}")
+
+
+def _sh_prefix_why(prefix: str, funcs: frozenset) -> str | None:
+    """None when the words before a program word leave it in command position (see the block comment above), else
+    why not: the command word it is an argument of. An unbalanced quote fails closed (still a spawn)."""
+    words = _sh_words(prefix)
+    if words is None:
+        return None
+    if words and (words[-1] == "--" or SH_SHELL_OPT.match(words[-1])):
+        return None
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if SH_ASSIGN_WORD.match(w) or re.fullmatch(r"[(){}]+", w) or SH_NUM_WORD.match(w):
+            i += 1
+            continue
+        if w in funcs:
+            return None
+        if not _sh_wrapper(w) and not _sh_expansion_word(w):
+            return f"an argument of `{os.path.basename(w.strip(chr(34) + chr(39)))}`"
+        i = _sh_skip_wrapper(words, i + 1, _sh_wrapper(w) or w)
+    return None
+
+
+def _sh_prefix_ok(prefix: str, funcs: frozenset) -> bool:
+    return _sh_prefix_why(prefix, funcs) is None
+
+
+def _sh_string_why(outer: str, ctx: tuple) -> str | None:
+    """None when the quoted string opening right after shell text ``outer`` is run as a script (see above), else
+    why it is text."""
+    cvars, funcs = ctx
+    words = _sh_words(outer[:-1] if outer.endswith("$") else outer)
+    if words is None:
+        return None   # unreadable: fail closed
+    if words and SH_ASSIGN_WORD.match(words[-1]) and words[-1].endswith("="):
+        if SH_GIT_SSH.match(words[-1]):
+            return "the value of GIT_SSH_COMMAND (git's transport)"
+        v = re.match(r"[A-Za-z_]\w*", words[-1]).group()
+        return None if v in cvars else f"the value of ${v}, which this file never runs"
+    if words and SH_SHELL_OPT.match(words[-1]):
+        return None
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if SH_ASSIGN_WORD.match(w) or re.fullmatch(r"[(){}]+", w) or SH_NUM_WORD.match(w):
+            i += 1
+            continue
+        if _sh_wrapper(w):
+            i = _sh_skip_wrapper(words, i + 1, _sh_wrapper(w))
+            continue
+        b = os.path.basename(w.strip("\"'"))
+        return None if (b in SH_SCRIPT_RUNNERS or w in funcs) else f"quoted text, an argument of `{b}`"
+    return "quoted text in a command word"   # one program name, never a script (`print("x (ssh y)")` in a heredoc)
+
+
+def _sh_string_is_script(outer: str, ctx: tuple) -> bool:
+    return _sh_string_why(outer, ctx) is None
+
+
+def _sh_frames(cmd: str, o: int) -> list:
+    """The quoting / substitution frames open at offset ``o`` of one shell command."""
+    frames = [["S", 0, 0, 0]]   # [kind, segment start, open offset, paren depth]; kind S = top / $( .. ), ` , ', ", $'
+    i = 0
+    while i < o:
+        c = cmd[i]
+        f = frames[-1]
+        k = f[0]
+        if k in ("S", "`"):
+            if c == "\\":
+                i += 2
+                continue
+            if c in "'\"":
+                frames.append(["$'" if c == "'" and i and cmd[i - 1] == "$" else c, i + 1, i, 0])
+            elif cmd.startswith("$(", i):
+                frames.append(["S", i + 2, i, 0])
+                i += 2
+                continue
+            elif c == "`":
+                if k == "`":
+                    frames.pop()
+                else:
+                    frames.append(["`", i + 1, i, 0])
+            elif c == "(":
+                f[3] += 1
+                f[1] = i + 1
+            elif c == ")":
+                if f[3] == 0 and k == "S" and len(frames) > 1:
+                    frames.pop()
+                else:
+                    f[3] = max(0, f[3] - 1)
+                    f[1] = i + 1
+            elif c in ";|&\n":
+                f[1] = i + 1
+        elif k == "'":
+            if c == "'":
+                frames.pop()
+            elif c in ";|&(\n":
+                f[1] = i + 1
+        else:   # double quote or ANSI-C $'..': backslash escapes
+            if c == "\\":
+                i += 2
+                continue
+            if c == k[-1]:
+                frames.pop()
+            elif k == '"' and cmd.startswith("$(", i):
+                frames.append(["S", i + 2, i, 0])
+                i += 2
+                continue
+            elif k == '"' and c == "`":
+                frames.append(["`", i + 1, i, 0])
+            elif c in ";|&(\n":
+                f[1] = i + 1
+        i += 1
+    return frames
+
+
+def _sh_cmdpos(cmd: str, o: int, ctx: tuple) -> bool:
+    """True when offset ``o`` of one shell command is in command position (see the block comment above)."""
+    return _sh_cmdpos_why(cmd, o, ctx) is None
+
+
+def _sh_cmdpos_why(cmd: str, o: int, ctx: tuple) -> str | None:
+    """None when offset ``o`` of one shell command is in command position, else why not (the reason the
+    differential arm reports for a site the base lint counted and this one drops)."""
+    frames = _sh_frames(cmd, o)
+    for n in range(len(frames) - 1, 0, -1):   # every string up to the nearest $( .. ) / backtick must be a script
+        if frames[n][0] in ("S", "`"):
+            break
+        why = _sh_string_why(cmd[frames[n - 1][1]:frames[n][2]], ctx)
+        if why:
+            return why   # text first: inside a message, `(pinned ssh -l u h)` is prose, not an argument of `pinned`
+    return _sh_prefix_why(cmd[frames[-1][1]:o], ctx[1])
+
+
+def _sh_unquoted_subst(s: str):
+    """The `$( .. )` / backtick bodies of shell line ``s`` that bash runs: never inside single quotes or `$'..'`, never
+    an escaped backtick (t_667c1690: a backtick in a page text is not a command). Same (match) shape as re.finditer."""
+    sq: list[tuple[int, int]] = []
+    q, i = None, 0
+    while i < len(s):
+        c = s[i]
+        if q is None:
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                q, start = ("$'" if i and s[i - 1] == "$" else "'"), i
+            elif c == '"':
+                q = '"'
+        elif q == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                q = None
+        else:
+            if q == "$'" and c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                sq.append((start, i))
+                q = None
+        i += 1
+    if q in ("'", "$'"):
+        sq.append((start, len(s)))
+    for m in re.finditer(r"(?<!\\)\$\(([^()]*)\)|(?<!\\)`([^`]*)(?<!\\)`", s):
+        if not any(a < m.start() < b for a, b in sq):
+            yield m
 
 
 def _sh_blank(m) -> str:
@@ -1484,6 +2107,53 @@ def _sh_blank(m) -> str:
     g = m.group()
     k = 2 if g.startswith("$(") else 1
     return g[:k] + " " * (len(g) - k - 1) + g[-1]
+
+
+SH_PARAM_OP = re.compile(r"\$\{(?:[A-Za-z_]\w*(?:\[[^]]*\])?|\d+|[@*#?$!-]):?[-=?+]")
+SH_CMD_PREFIX = re.compile(r"^\s*(?:[A-Za-z_]\w*=\S*\s+)*\"?$")   # only assignments before it: the command word
+SH_IN_ASSIGN = re.compile(r"""(?:^|[\s;&|(])[A-Za-z_]\w*(?:\[[^]]*\])?\+?=(?:"[^"]*|'[^']*|\S*)$""")   # inside X=..
+
+
+def _sh_blank_params(cmd: str) -> str:
+    """Blank (length-preserving) the word of every `${v:?msg}` / `${v?msg}` expansion: an error message, never run
+    (`d=${3:?worker ssh dir}` is no ssh spawn, t_bc499ac6). A `-=+` word is a value that can run wherever the
+    expansion sits (`timeout 5 ${SSH:-ssh} h job`): only its `${v:-` and `}` are blanked, so the word reads as the
+    text it expands to (t_80e00c87). Inside an assignment (`X="${Y:-ssh}"`) it is a stored value, no spawn at that
+    line: blanked whole (ruling t_80e00c87-param-default). An unclosed `${` is left as is (still counted). `$(..)` bodies inside the word
+    are scanned on their own by sh_sites."""
+    out, i = list(cmd), 0
+    while (m := SH_PARAM_OP.search(cmd, i)) is not None:
+        i, depth, q = m.end(), 1, None
+        while i < len(cmd) and depth:
+            c = cmd[i]
+            if q:
+                if c == "\\" and q == '"':
+                    i += 2
+                    continue
+                q = None if c == q else q
+                i += 1
+                continue
+            if c in "'\"":
+                q = c
+            elif c == "\\":
+                i += 1
+            elif cmd.startswith("${", i):
+                depth, i = depth + 1, i + 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        if depth:
+            break
+        probe = cmd[m.end():i - 1].lstrip() + " " + cmd[i:].lstrip('"')   # the text the default runs as
+        tracked = any(rx.match(probe) for rx in (SHELL_SSH, *dict(SHELL_KINDS).values()))   # a kind's command
+        if m.group().endswith("?") or SH_IN_ASSIGN.search(cmd, 0, m.start()) or not (
+                tracked or SH_CMD_PREFIX.match(cmd[:m.start()])):   # an argument (`"${T:-localhost}"`): as on main
+            out[m.end():i - 1] = [ch if ch == "\n" else " " for ch in cmd[m.end():i - 1]]
+        elif tracked:   # `"${SSH:-ssh}" -o .. h`: the quotes round the expansion are syntax too, or `"` reads as the host
+            if 0 < m.start() and cmd[m.start() - 1] == '"' == cmd[i:i + 1]:
+                out[m.start() - 1] = out[i] = " "
+            out[m.start():m.end()], out[i - 1], i = " " * (m.end() - m.start()), " ", m.end()
+    return "".join(out)
 
 
 def _sh_admit_end(s: str, at: int) -> int:
@@ -1523,10 +2193,27 @@ def _sh_admit_end(s: str, at: int) -> int:
     return a + len("alloc-admit")
 
 
-def sh_sites(text: str) -> list[tuple[str, str, int, bool]]:
+CMDPOS = True   # t_667c1690 command-position rule; differential() turns it off to name the sites it drops on purpose
+
+
+def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, bool]]:
+    """Spawn sites of one shell file: [(scope, kind, line, gated)]. ``drops`` (t_667c1690): filled {line: why} for
+    every program word the command-position rule rejects."""
     out = []
     stack: list[tuple[str, str]] = []           # (function name, indent)
     gated_in: dict[str, bool] = defaultdict(bool)
+    cmd_vars = _sh_ctx(text) if CMDPOS else None
+
+    def substs(t):
+        return list(_sh_unquoted_subst(t)) if CMDPOS else list(re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", t))
+
+    def blank(t):
+        if not CMDPOS:
+            return SH_SUBST.sub(_sh_blank, t)
+        b = list(t)
+        for m in substs(t):
+            b[m.start():m.end()] = _sh_blank(m)
+        return "".join(b)
     for i, line, breaks in _sh_logical_lines(text):   # heredoc bodies are still classified (fed to bash/ssh, they run)
         m = SH_FUNC.match(line)
         if m:
@@ -1556,7 +2243,7 @@ def sh_sites(text: str) -> list[tuple[str, str, int, bool]]:
         # 01a4add5b51b / ad6631a44e67)
         subst_gate = _sh_admit_end(s, gate_at) if gate_at is not None else None
         n_outer = len(cmds)
-        for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", s):   # $(...) / `...` run even inside echo/printf
+        for m in substs(s):   # $(...) / `...` run even inside echo/printf (never inside '..', t_667c1690)
             body_at = m.start(1) if m.group(1) is not None else m.start(2)
             body = m.group(1) if m.group(1) is not None else m.group(2)
             cur = 0
@@ -1570,10 +2257,21 @@ def sh_sites(text: str) -> list[tuple[str, str, int, bool]]:
                 continue
             # a substitution body is its own command (appended above): blank it (length-preserving) in the outer
             # command so `X=$(ssh h job)` counts once, not as the outer command AND the substitution
-            view = SH_SUBST.sub(_sh_blank, cmd) if j < n_outer else cmd
+            view = _sh_blank_params(blank(cmd) if j < n_outer else cmd)
             kind = _classify_shell_text(view)
             if not kind:
                 continue
+            at: dict = {}
+            for k in [k for k, _ in SHELL_KINDS] + ["ssh"]:
+                dl: list = []
+                for o in _sh_spawn_offsets(view, k, cmd_vars, dl if drops is not None else None):
+                    at.setdefault(i + bisect.bisect_right(breaks, lead + pos[j] + o), k)
+                for o, why in dl:   # the reason read on the whole line (its quotes), else on the one command
+                    if why.startswith("an argument of"):
+                        why = _sh_cmdpos_why(s, pos[j] + o, cmd_vars) or why
+                    drops.setdefault(i + bisect.bisect_right(breaks, lead + pos[j] + o), why)
+            if cmd_vars is not None and not at:
+                continue   # every program word of this kind sits outside command position (t_667c1690)
             if j < n_outer:
                 g = gated_in[scope] or (gate_at is not None and pos[j] >= gate_at)
             else:
@@ -1582,13 +2280,9 @@ def sh_sites(text: str) -> list[tuple[str, str, int, bool]]:
             # is, never only its first line): discovery stays a superset of the per-line lint
             # each line keeps its own kind, in _classify_shell_at's order: `bash -c 'ssh h job; \\` + `docker run
             # img'` is ssh on line 1 AND docker-run on line 2, as the per-line lint saw it (Prism 08043514ed16)
-            at: dict = {}
-            for k in [k for k, _ in SHELL_KINDS] + ["ssh"]:
-                for o in _sh_spawn_offsets(view, k):
-                    at.setdefault(i + bisect.bisect_right(breaks, lead + pos[j] + o), k)
             for ln, k in sorted(at.items()) or [(i + bisect.bisect_right(breaks, lead + pos[j]), kind)]:
                 out.append((scope, k, ln, g))
-        if gate_at is not None:
+        if gate_at is not None or (CMDPOS and SH_REFUSE.match(s)):
             gated_in[scope] = True
     return out
 
@@ -1642,6 +2336,50 @@ def oneshot_marker(text: str, python: bool = False) -> str | None:
         if m:
             return m.group(1).strip()
     return None
+
+
+def readprobe_markers(text: str, python: bool = False) -> list[tuple[str, str]]:
+    """[(function, reason)] of the scheduled read-probe markers (t_d56918cb) in the same header block as the
+    one-shot marker."""
+    out = []
+    for n, line in (_py_header_comments(text) if python else _sh_header_comments(text)):
+        if n > ONESHOT_HEAD_LINES:
+            break
+        m = READPROBE_RE.match(line.rstrip("\r\n"))
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def _def_counts(text: str, python: bool) -> Counter:
+    """{scope name: definitions} under the names py_sites / sh_sites give a site's scope (Prism 14fea2365f93): two
+    defs of one name share a scope key, so a read-probe marker naming it would exempt both."""
+    n: Counter = Counter()
+    if not python:
+        for _, line, _ in _sh_logical_lines(text):
+            m = SH_FUNC.match(line)
+            if m:
+                n[m.group(2) or m.group(4)] += 1
+        return n
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return n
+
+    def walk(node, prefix):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                lam = isinstance(ch, ast.Lambda)
+                q = (f"{prefix}.<lambda>" if prefix else "<lambda>") if lam else \
+                    (f"{prefix}.{ch.name}" if prefix else ch.name)
+                n[q] += 1
+                walk(ch, q)
+            else:
+                walk(ch, prefix)
+    walk(tree, "")
+    return n
 
 
 def _scheduled(text: str) -> str | None:
@@ -1757,158 +2495,80 @@ def apply_singletons(sites: list, pragmas: list, live: dict, every: dict, raws: 
     return sites, out, named
 
 
-# Door consumption (t_a951b32b, fleet priority P6; Apollo terminal ruling 2026-11-05 13:0x). A row of
-# fleet/spawn-allowlist.json or fleet/spawn-singletons.json that carries `"consumes": "door"` names a start site that
-# must ask the shared admission door before it starts. Exact facts only, no inference: the row's function bytes
-# (bash: the singleton_function span; Python: the def's lines `lineno..end_lineno`, joined with \n plus a final \n)
-# must hash to the row's fn_sha AND contain one of the literal tokens below. A wrapper or a sourced helper that
-# carries the token elsewhere does not count. Any other `consumes` value is red.
-DOOR_TOKENS = {"python": ("authorize_start(",),
-               "bash": ("alloc_client authorize-start", '"$CI_START_DOOR_HELPER"')}   # P2's bridge helper
-# Round 4 (reader deleg_a4368da8): a token held only by a comment or an inert string is not a call. Python: the
-# token counts only as the NAME `authorize_start` followed by the OP `(` in tokenize's stream, so STRING / COMMENT
-# bytes drop out by construction. Bash: it counts only as the FIRST word of a simple command (line start, after
-# ; & | && || ( `, inside $( ), or after if/then/do/else/elif/while/until/!/{ and prefix assignments), outside
-# comments, single quotes, double-quoted text, heredoc bodies and assignment right-hand sides.
-_SH_RESERVED = {"if", "then", "do", "else", "elif", "while", "until", "!", "{", "}", "time", "fi", "done"}
-_SH_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
-_SH_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-_SH_OPS = ";&|()<>"
+# Door consumption (t_a951b32b, fleet priority P6; Apollo terminal ruling 2026-11-05 13:0x, exact-shape cut round 5
+# 17:56). A row of fleet/spawn-allowlist.json or fleet/spawn-singletons.json that carries `"consumes": "door"` names a
+# start site that must ask the shared admission door before it starts. Exact facts only; no reading of either language:
+#   - the row's fn_sha pins the function bytes (bash: the singleton_function span; Python: the def's lines
+#     `lineno..end_lineno`, joined with \n plus a final \n). Any other `consumes` value is red.
+#   - Python: the def (qualified name; if/try/with/for/while bodies do not change the prefix) must hold an ast.Call
+#     whose func is Name(id='authorize_start') or Attribute(attr='authorize_start'), in the def's OWN scope: nested
+#     FunctionDef/AsyncFunctionDef/Lambda/ClassDef bodies are skipped. A `def authorize_start`, a bare reference, a
+#     comment or a string is not a Call.
+#   - bash (round 6: POSITION, not content; no reading of bash at all): the ONE line that is exactly
+#     `<function>() {` must be followed by a closing line that is exactly `}` before the next top-level header or
+#     EOF (else red), and the FIRST line after the header, with leading spaces and tabs stripped, must EQUAL
+#     DOOR_BASH_LINE. Nothing precedes that line inside the function, so it cannot sit in a quote, heredoc, comment
+#     or arithmetic region; what follows it is irrelevant (the call already happened). The unit id is the
+#     function's first argument. A wrapper, a sourced helper, or the line in any other position never counts.
+#   - bash (round 7, Prism f2343db9607d): besides that one header line, ANY raw line of the file that could define the
+#     same name is red: `function <name>` with <name> a whole word, or <name> + optional spaces + `()`, anywhere in the
+#     line (an `eval "<name>() {...}"` string, a heredoc decoy, a comment all count). One regex over raw lines, no
+#     lexer; it over-approximates on purpose. A plain call `<name> arg` has no `()` and stays green.
+# THREAT MODEL (Apollo round 7, 2026-11-05): this rule catches ACCIDENTAL drift at an allowlisted spawn site: someone
+# edits the pinned function and the door call goes missing, moves, or gets shadowed by a second definition. It does
+# NOT try to catch deliberate obfuscation inside our own repo (a function name built at runtime, sourced or generated
+# code, an alias). Spawn-site files are review-gated (Prism plus an operator); review is the control for that. The
+# runtime door cannot see a code path that never calls it, so for accidental drift this lint is the only check. A
+# finding that needs deliberate obfuscation is answered `by-design door rule threat model`; one an ordinary edit can
+# reach is fixed.
+DOOR_BASH_LINE = 'ci_door_take "$1" || return 1'   # the ONE canonical bash door call: first line of the pinned function
 
 
-def _py_door_call(body: bytes) -> bool:
-    import textwrap
-    try:
-        toks = [t for t in tokenize.generate_tokens(io.StringIO(textwrap.dedent(body.decode("utf-8"))).readline)
-                if t.type in (tokenize.NAME, tokenize.OP)]
-    except (tokenize.TokenError, IndentationError, SyntaxError, UnicodeDecodeError):
-        return False
-    return any(a.type == tokenize.NAME and a.string == "authorize_start" and b.type == tokenize.OP and b.string == "("
-               for a, b in zip(toks, toks[1:]))
-
-
-def _sh_door_hit(s: str, i: int) -> bool:
-    """A door token begins at s[i] and ends at a word boundary."""
-    for tok in ('"$CI_START_DOOR_HELPER"',):
-        if s.startswith(tok, i) and (i + len(tok) == len(s) or s[i + len(tok)] in " \t\n" + _SH_OPS):
+def _py_door_call(fn) -> bool:
+    """An ast.Call to authorize_start in ``fn``'s own scope (nested defs, lambdas and classes skipped)."""
+    todo = list(fn.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id == "authorize_start")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "authorize_start")):
             return True
-    m = re.compile(r"alloc_client[ \t]+authorize-start(?=$|[ \t\n;&|()<>])").match(s, i)
-    return m is not None
+        todo.extend(ast.iter_child_nodes(node))
+    return False
 
 
-def _sh_dq(s: str, i: int, hits: list) -> int:
-    """s[i] == '"'; return the index after the closing quote. $( ) and backticks inside are command contexts."""
-    i += 1
-    while i < len(s) and s[i] != '"':
-        if s[i] == "\\":
-            i += 2
-        elif s.startswith("$((", i):
-            i = _sh_arith(s, i)
-        elif s.startswith("$(", i):
-            i = _sh_cmd(s, i + 2, ")", hits)
-        elif s[i] == "`":
-            i = _sh_cmd(s, i + 1, "`", hits)
-        else:
-            i += 1
-    return i + 1
+def _sh_door_problem(raw: bytes, function: str) -> str | None:
+    """None when the first line after the bash function's header is DOOR_BASH_LINE (and it has a closing line)."""
+    lines = raw.split(b"\n")
+    head = f"{function}() {{".encode("utf-8")
+    hits = [n for n, ln in enumerate(lines) if ln == head]
+    if len(hits) != 1:
+        return f"its function header `{function}() {{` is on {len(hits)} lines of this file, not exactly 1"
+    name = re.escape(function.encode("utf-8"))
+    redef = re.compile(rb"(?<![A-Za-z0-9_])function\s+" + name + rb"(?![A-Za-z0-9_])"
+                       rb"|(?<![A-Za-z0-9_])" + name + rb"\s*\(\s*\)")
+    for n, ln in enumerate(lines):
+        if n != hits[0] and redef.search(ln):
+            return f"line {n + 1} defines `{function}` again (any `function {function}` or `{function}()` outside " \
+                   f"the one header line is red)"
+    end = None
+    for n in range(hits[0] + 1, len(lines)):
+        if lines[n] == b"}":
+            end = n
+            break
+        if SINGLETON_NEXT_HEADER.fullmatch(lines[n]):
+            break
+    if end is None:
+        return f"no closing `}}` line for {function} before the next function header or EOF"
+    if end == hits[0] + 1 or lines[hits[0] + 1].lstrip(b" \t") != DOOR_BASH_LINE.encode("utf-8"):
+        return f"the first line after `{function}() {{` is not exactly `{DOOR_BASH_LINE}`"
+    return None
 
 
-def _sh_arith(s: str, i: int) -> int:
-    depth, i = 0, i + 1
-    while i < len(s):
-        depth += {"(": 1, ")": -1}.get(s[i], 0)
-        i += 1
-        if depth == 0:
-            return i
-    return i
-
-
-def _sh_cmd(s: str, i: int, stop: str | None, hits: list) -> int:
-    """Scan a command context from s[i] until ``stop`` (or EOF); append a hit for a door token at command start."""
-    start, heredocs = True, []
-    while i < len(s):
-        c = s[i]
-        if stop is not None and c == stop:
-            return i + 1
-        if c == "\n":
-            i += 1
-            start = True
-            for delim, strip in heredocs:   # skip each pending heredoc body
-                while i < len(s):
-                    j = s.find("\n", i)
-                    line = s[i:] if j < 0 else s[i:j]
-                    i = len(s) if j < 0 else j + 1
-                    if (line.lstrip("\t") if strip else line) == delim:
-                        break
-            heredocs = []
-            continue
-        if c in " \t":
-            i += 1
-            continue
-        if c == "#":   # a word-initial # opens a comment
-            j = s.find("\n", i)
-            i = len(s) if j < 0 else j
-            continue
-        if s.startswith("<<<", i):
-            i += 3
-            continue
-        m = _SH_HEREDOC.match(s, i)
-        if m:
-            heredocs.append((m.group(2), s.startswith("<<-", i)))
-            i = m.end()
-            continue
-        if c in _SH_OPS:
-            if c in "<>":
-                i += 1   # a redirection target is a word, never a command
-                continue
-            if c == ")" and stop == ")":
-                return i + 1
-            start = True
-            i += 1
-            continue
-        # a word
-        if start and _sh_door_hit(s, i):
-            hits.append(i)
-        w0 = i
-        while i < len(s) and s[i] not in " \t\n" + _SH_OPS and not (stop is not None and s[i] == stop):
-            if s[i] == "\\":
-                i += 2
-            elif s[i] == "'":
-                j = s.find("'", i + 1)
-                i = len(s) if j < 0 else j + 1
-            elif s[i] == '"':
-                i = _sh_dq(s, i, hits)
-            elif s.startswith("$((", i):
-                i = _sh_arith(s, i)
-            elif s.startswith("$(", i):
-                i = _sh_cmd(s, i + 2, ")", hits)
-            elif s[i] == "`":
-                i = _sh_cmd(s, i + 1, "`", hits)
-            else:
-                i += 1
-        word = s[w0:i]
-        if start and not (word in _SH_RESERVED or _SH_ASSIGN.match(word)):
-            start = False
-    return i
-
-
-def _sh_door_call(body: bytes) -> bool:
-    hits: list = []
-    _sh_cmd(body.decode("utf-8", errors="replace"), 0, None, hits)
-    return bool(hits)
-
-
-def door_span(raw: bytes, function: str, python: bool) -> tuple[bytes, str] | str:
-    """(function bytes, sha256) of ``function`` in ``raw``, else why not. Python: a dotted qualified def name."""
-    if not python:
-        span = singleton_function(raw, function)
-        if isinstance(span, str):
-            return span
-        return b"\n".join(raw.split(b"\n")[span[0] - 1:span[1]]), span[2]
-    try:
-        tree = ast.parse(raw)
-    except (SyntaxError, ValueError) as e:
-        return f"unparseable ({e.__class__.__name__})"
+def _py_defs(tree, function: str) -> list:
+    """Every non-class def whose qualified name is ``function``; only def/class nesting adds to the prefix."""
     hits = []
 
     def walk(node, prefix):
@@ -1918,15 +2578,34 @@ def door_span(raw: bytes, function: str, python: bool) -> tuple[bytes, str] | st
                 if q == function and not isinstance(ch, ast.ClassDef):
                     hits.append(ch)
                 walk(ch, q)
+            else:
+                walk(ch, prefix)   # if/try/with/for/while bodies keep the prefix (Prism P2 conditional definitions)
     walk(tree, "")
+    return hits
+
+
+def door_span(raw: bytes, function: str, python: bool) -> tuple[bytes, str, str | None] | str:
+    """(function bytes, sha256, why the site does not consult the door or None) of ``function`` in ``raw``, else
+    why the function cannot be pinned. Python: a dotted qualified def name."""
+    if not python:
+        span = singleton_function(raw, function)
+        if isinstance(span, str):
+            return span
+        return (b"\n".join(raw.split(b"\n")[span[0] - 1:span[1]]), span[2], _sh_door_problem(raw, function))
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, ValueError) as e:
+        return f"unparseable ({e.__class__.__name__})"
+    hits = _py_defs(tree, function)
     if len(hits) != 1:
         return f"def `{function}` is defined {len(hits)} times in this file, not exactly 1"
     body = b"\n".join(raw.split(b"\n")[hits[0].lineno - 1:hits[0].end_lineno]) + b"\n"
-    return body, hashlib.sha256(body).hexdigest()
+    why = None if _py_door_call(hits[0]) else "the def holds no ast.Call to authorize_start in its own scope"
+    return body, hashlib.sha256(body).hexdigest(), why
 
 
 def door_findings(root: Path, allow_rows: list, singleton_rows: dict) -> list[str]:
-    """Red lines for every `consumes` row (see DOOR_TOKENS)."""
+    """Red lines for every `consumes` row (see DOOR_BASH_LINE)."""
     out = []
     rows = [(r, r.get("scope")) for r in allow_rows] + [(r, r.get("function")) for r in singleton_rows.values()]
     for r, function in rows:
@@ -1949,44 +2628,147 @@ def door_findings(root: Path, allow_rows: list, singleton_rows: dict) -> list[st
         if isinstance(span, str):
             out.append(f"{where}: consumes door: {span}")
             continue
-        body, sha = span
+        _, sha, why = span
         if not re.fullmatch(r"[0-9a-f]{64}", str(r.get("fn_sha", ""))):
             out.append(f"{where}: consumes door row needs fn_sha (64 lowercase hex); current fn_sha {sha}")
         elif r["fn_sha"] != sha:
             out.append(f"{where}: door: function changed, re-review and re-pin fn_sha {sha}")
-        tokens = DOOR_TOKENS["python" if python else "bash"]
-        if not (_py_door_call(body) if python else _sh_door_call(body)):
-            out.append(f"{where}: start site does not consult the door: the function holds none of {list(tokens)}")
+        if why is not None:
+            out.append(f"{where}: start site does not consult the door: {why}")
     return out
 
 
+# Door sites (t_e66b68c3, P6 follow-up for P3 Prism t_d5909716). A DOOR SITE is a start boundary that spawns no
+# process (Prism's one-per-review authorize_start in prism-router dispatcher.py:_door_authorize hands work to a
+# long-lived member session), so a spawn row (count >= 1) cannot express it. fleet/door-sites.json
+# {"sites": [{path, function, fn_sha, why}]}: each row gets EXACTLY the Python door rule above (door_span: exact
+# qualified-name lookup, fn_sha pin, an ast.Call to authorize_start in the def's own scope) and no spawn-count check.
+# Python only: a bash path is refused (the bash consumer, P2, has real spawn sites and uses `consumes: door` rows).
+# Missing function / stale fn_sha / no call: red, like a spawn row. Absent file: no rows. Malformed: blind (rc 2).
+# Same threat model as door consumption (accidental drift; see the THREAT MODEL above).
+DOOR_SITE_KEYS = ("path", "function", "fn_sha", "why")
+
+
+def load_door_sites(root: Path) -> list[dict]:
+    """Rows of <root>/fleet/door-sites.json. Absent: []. A malformed file or row raises ValueError (blind)."""
+    p = root / DOOR_SITES
+    if not p.exists():
+        return []
+    rows = json.loads(p.read_text(encoding="utf-8")).get("sites")
+    if not isinstance(rows, list):
+        raise ValueError(f"{DOOR_SITES} has no 'sites' list")
+    for r in rows:
+        if not isinstance(r, dict) or any(not isinstance(r.get(k), str) or not r[k].strip() for k in DOOR_SITE_KEYS):
+            raise ValueError(f"{DOOR_SITES} row needs non-empty {', '.join(DOOR_SITE_KEYS)}: {r}")
+    return rows
+
+
+def door_site_findings(root: Path, rows: list) -> list[str]:
+    """Red lines for every fleet/door-sites.json row (the Python door rule, no spawn count)."""
+    out, seen = [], set()
+    for r in rows:
+        where = f"{r['path']}: {r['function']}"
+        if (r["path"], r["function"]) in seen:
+            out.append(f"{DOOR_SITES}: duplicate door-site row ({r['path']}, {r['function']})")
+            continue
+        seen.add((r["path"], r["function"]))
+        try:
+            raw = (root / r["path"]).read_bytes()
+        except OSError as e:
+            out.append(f"{where}: door site: file unreadable ({e.__class__.__name__})")
+            continue
+        if not is_python(r["path"], raw.decode("utf-8", errors="replace")):
+            out.append(f"{where}: door site refused: {DOOR_SITES} rows are Python only (a bash start site has a "
+                       f"spawn: use a `consumes: door` spawn row)")
+            continue
+        span = door_span(raw, r["function"], True)
+        if isinstance(span, str):
+            out.append(f"{where}: door site: {span}")
+            continue
+        _, sha, why = span
+        if not re.fullmatch(r"[0-9a-f]{64}", r["fn_sha"]):
+            out.append(f"{where}: door site row needs fn_sha (64 lowercase hex); current fn_sha {sha}")
+        elif r["fn_sha"] != sha:
+            out.append(f"{where}: door site: function changed, re-review and re-pin fn_sha {sha}")
+        if why is not None:
+            out.append(f"{where}: door site does not consult the door: {why}")
+    return out
+
+
+def external_link_root(root: Path, f: str, cache: dict) -> str | None:
+    """t_0723a402: the external root (config/external-roots.json, scripts/lib/external_roots.py) a tracked SYMLINK <f>
+    points under when that root is ABSENT in this checkout (a plain clone of main: skills-shared is its own repo since
+    home #11052), else None. Such a link is another repository's file, not home's to scan. The registry is read only
+    on the first unreadable file (an unreadable registry raises: never guessed); a root that is present, or any other
+    unreadable file, is None and the caller stays strict."""
+    p = root / f
+    if not os.path.islink(p):
+        return None
+    if "roots" not in cache:   # by path: a caller (derived-artifacts _load_module) restores sys.path after import
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lss_external_roots", Path(__file__).resolve().parent / "lib"
+                                                      / "external_roots.py")
+        xr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(xr)
+        cache["roots"] = xr.load(root)
+    if not cache["roots"]:
+        return None
+    target = os.path.normpath(os.path.join(os.path.dirname(os.path.join(str(root), f)), os.readlink(p)))
+    try:
+        rel = Path(target).relative_to(Path(os.path.normpath(str(root)))).as_posix()
+    except ValueError:
+        return None
+    r = next((r for r in cache["roots"] if rel == r or rel.startswith(r + "/")), None)
+    return r if r is not None and not os.path.lexists(root / r) else None
+
+
 def collect_sites(root: Path, strict: bool = False, markers: dict | None = None, singletons: tuple | None = None,
-                  findings: list | None = None):
+                  findings: list | None = None, skipped: dict | None = None, only: set | None = None,
+                  probes: dict | None = None):
     """strict (the seed): a file that cannot be read raises, never shrinks the inventory silently (Prism
     33f6bb1fe4e4: one unreadable file would otherwise delete its rows from a re-seeded allowlist).
     markers: when a dict, filled {path: (reason, non-manual SCHEDULE value or None)} for every file carrying
     the operator one-shot marker (t_9a970a74).
     singletons: (live, every) rows from load_singletons (None: read <root>/fleet/spawn-singletons.json with today's
     date); a bash spawn under a valid supervisor-singleton pragma is gated. findings: when a list, extended with the
-    pragma and stale-row findings (t_a93526ab)."""
+    pragma and stale-row findings (t_a93526ab).
+    skipped: when a dict, filled {path: root} for every tracked link into an ABSENT external root that strict mode
+    skipped instead of raising (t_0723a402); one stderr line per root names the count either way.
+    only: when a set, spawn sites are parsed only in those paths (every file is still read, so `read`, `skipped` and
+    the pragmas are the same); a caller that reads counts for a known path set (derived-artifacts gen spawn-allowlist)
+    gets the same sites for those paths (pragma `findings` are only right for paths in it). Parsing every scanned
+    file was ~45 of the heal's CPU-s a run (t_5398e68d).
+    probes: when a dict, filled {path: ([(function, reason)], non-manual SCHEDULE value or None, {scope name:
+    number of definitions})} for every file carrying a scheduled read-probe marker (t_d56918cb, t_4158c66e)."""
     if singletons is None:
         singletons = load_singletons(root)[:2]
     pragmas, raws = [], {}
     files = scan_files(root, strict)
     read = 0
     sites = []   # (path, scope, kind, line, gated)
+    ext_cache, skips = {}, {}
     for f in files:
         try:
             text = (root / f).read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as e:
             if strict:
-                raise
+                r = external_link_root(root, f, ext_cache)
+                if r is None:
+                    if os.path.islink(root / f) and not os.path.exists(root / f):   # t_f5a1f0d6: name link + target
+                        raise OSError(e.errno, "tracked link %s -> %s dangles: its target is not in this checkout"
+                                      % (f, os.readlink(root / f))) from e
+                    raise
+                skips[f] = r
             continue
         read += 1
         if markers is not None:
             why = oneshot_marker(text, is_python(f, text))
             if why is not None:
                 markers[f] = (why, _scheduled(text))
+        if probes is not None and "spawn-site-readprobe" in text:
+            rp = readprobe_markers(text, is_python(f, text))
+            if rp:
+                probes[f] = (rp, _scheduled(text), _def_counts(text, is_python(f, text)))
         py = is_python(f, text)
         if SINGLETON_PREFIX in text:   # a pragma in a Python file never applies (bash only): its id reads as None
             pragmas += [(f, ln, None if py else i) for ln, i in singleton_pragmas(text)]
@@ -1999,10 +2781,16 @@ def collect_sites(root: Path, strict: bool = False, markers: dict | None = None,
             # the pragma's line number comes from text.splitlines(); the span from raw b"\n" splits: they must agree
             raws[f] = raw if raw is not None and len(text.splitlines()) == raw.count(b"\n") + (
                 not raw.endswith(b"\n") and raw != b"") else None
-        if not PREFILTER.search(text):
+        if not PREFILTER.search(text) or (only is not None and f not in only):
             continue
         rows = py_sites(f, text) if py else sh_sites(text)
         sites += [(f, sc, k, ln, g) for sc, k, ln, g in rows]
+    for r in sorted(set(skips.values())):
+        n = sum(1 for v in skips.values() if v == r)
+        print("spawn-site: skipped %d tracked link(s) into absent external root %r (another repo's files, not scanned)"
+              % (n, r), file=sys.stderr)
+    if skipped is not None:
+        skipped.update(skips)
     live, every = singletons
     sites, out, named = apply_singletons(sites, pragmas, live, every, raws)
     out += [f"{r['path']}: {SINGLETONS} row {i} ({r['function']}) is stale: no pragma names it; delete the row"
@@ -2012,21 +2800,1181 @@ def collect_sites(root: Path, strict: bool = False, markers: dict | None = None,
     return read, sites
 
 
+def allowlist_format_findings(allowlist: Path, name: str = ALLOWLIST) -> list[str]:
+    """t_48126606: the committed allowlist must be byte-equal to its canonical dump (json.dumps indent=2, ASCII
+    escapes, final newline). A few hand-indented lines made every derive PR (scripts/derived-artifacts.py
+    gen spawn-allowlist) a whole-file rewrite that conflicted with every open PR touching the file."""
+    text = allowlist.read_text(encoding="utf-8")
+    canon = json.dumps(json.loads(text), indent=2) + "\n"
+    if text == canon:
+        return []
+    have, want = text.splitlines(), canon.splitlines()
+    for i, (a, b) in enumerate(itertools.zip_longest(have, want), 1):
+        if a != b:
+            return [f"{name}:{i}: not its canonical dump (json.dumps indent=2 + newline); first off-format line "
+                    f"{(a or '<EOF>')[:80]!r}, want {(b or '<EOF>')[:80]!r}"]
+    return [f"{name}: not its canonical dump (final newline)"]
+
+
 def load_allowlist(path: Path) -> list[dict]:
+    """Rows of the allowlist. A row carries `expires` (YYYY-MM-DD), or a `class` (ROW_CLASSES) and no expiry
+    (t_667c1690); a row with both, or neither, is malformed (blind)."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     rows = doc.get("sites")
     if not isinstance(rows, list):
         raise ValueError("allowlist has no 'sites' list")
     for r in rows:
-        for k in ("path", "scope", "kind", "count", "reason", "expires"):
+        for k in ("path", "scope", "kind", "count", "reason"):
             if k not in r:
                 raise ValueError(f"allowlist row missing {k!r}: {r}")
         if not isinstance(r["count"], int) or r["count"] < 1:
             raise ValueError(f"allowlist row count must be an int >= 1: {r}")
         if not str(r["reason"]).strip():
             raise ValueError(f"allowlist row has an empty reason: {r}")
+        if "class" in r:
+            if r["class"] not in ROW_CLASSES:
+                raise ValueError(f"allowlist row class must be one of {', '.join(ROW_CLASSES)}: {r}")
+            if "expires" in r:
+                raise ValueError(f"allowlist row has a class AND an expiry (a classed row never expires): {r}")
+            if "\n" in str(r["reason"]):
+                raise ValueError(f"allowlist row class reason must be one line: {r}")
+            continue
+        if "expires" not in r:
+            raise ValueError(f"allowlist row missing 'expires' (or a 'class'): {r}")
         dt.date.fromisoformat(r["expires"])
     return rows
+
+
+# ---------------------------------------------------------------- row classes (t_667c1690)
+# A row may carry "class" instead of "expires": a spawn that places no work, so there is nothing to cut over. The
+# class must be EARNED at every ungated site of the row (Apollo 13:05 on t_667c1690: a class declared in JSON proves
+# nothing); a classed row that does not earn it is a finding, and the stale check still applies (site gone = row
+# goes). A row with no class still needs an expiry. What each class checks:
+#   readprobe      kind ssh; the function holds no other spawn kind; every site shows a timeout of at most
+#                  BOUND_MAX_S on the whole call and a visible remote command with no detach form (site_problems)
+#   control        kind ssh or kickstart; the function holds no docker-run, runner-mint or workflow-run, does not
+#                  pick its host from the pool (no host_preference / candidates / choose_host / pick_host call, no
+#                  placement or alloc helper call), and every ssh site shows a visible remote command whose every
+#                  verb is a CONTROL_VERBS verb (site_problems)
+#   own-allocator  the file imports a module of OWN_ALLOCATORS: the spawn is gated by that allocator, not allocd
+#                  (ci_runner_pool: CI capacity is the per-box CI allocator's, Apollo's ruling on t_6b69ae2c)
+#   safety-drill   (Apollo 09:05 on t_667c1690) kind ssh, docker-run or systemd-run; the file is a REGISTERED drill (its
+#                  name, or the name of a registered drill file that names it, is in DRILL_REGISTRY) and the function
+#                  does not pick its host from the pool (as control): a drill runs on the host it names
+#   fixed-host     (t_915772da) kind ssh or systemd-run; the function holds no docker-run, runner-mint or workflow-run
+#                  and does not pick its host from the pool (as control); the reason is at least FIXED_HOST_REASON_MIN
+#                  characters and no other fixed-host row has it. For a call that can only run on the one machine it
+#                  names (that machine's files, screen, service or appliance), so allocd has nothing to choose, and
+#                  whose command or bound the lint cannot read. What runs and why there is the reviewed claim of the
+#                  reason; a template reason is a claim nobody made, so a repeated one is red.
+ROW_CLASSES = ("readprobe", "control", "own-allocator", "safety-drill", "fixed-host")
+FIXED_HOST_KINDS = frozenset(("systemd-run", "ssh"))
+FIXED_HOST_REASON_MIN = 40
+DRILL_REGISTRY = "config/backup-lanes.json"
+SAFETY_DRILL_KINDS = frozenset(("ssh", "docker-run", "systemd-run"))
+CONTROL_KINDS = frozenset(("ssh", "kickstart"))
+CONTROL_NEVER = frozenset(("docker-run", "runner-mint", "workflow-run"))
+OWN_ALLOCATORS = {"ci_authority": "the CI per-box allocator's host authority (fleet/ci-hosts.json)"}
+HOST_PICK_NAMES = frozenset(("host_preference", "candidates", "choose_host", "pick_host"))
+SH_HOST_PICK = re.compile(r"\b(?:host_preference|candidates|choose_host|pick_host|alloc-admit|alloc_admit|alloc_client|"
+                          r"placement[._-](?:admit|choose|pick|may_start)\w*)\b")
+def _py_scope_nodes(tree) -> dict:
+    """{scope name as py_sites gives it: [def nodes]}; '<module>' is the module itself."""
+    out: dict = defaultdict(list)
+    out["<module>"].append(tree)
+
+    def walk(node, prefix):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                q = (f"{prefix}.<lambda>" if prefix else "<lambda>") if isinstance(ch, ast.Lambda) else \
+                    (f"{prefix}.{ch.name}" if prefix else ch.name)
+                out[q].append(ch)
+                walk(ch, q)
+            else:
+                walk(ch, prefix)
+    walk(tree, "")
+    return out
+
+
+def _py_own_nodes(node):
+    """Every node of a scope's own body (nested def / class / lambda bodies excluded)."""
+    todo = list(ast.iter_child_nodes(node))
+    while todo:
+        n = todo.pop()
+        yield n
+        if not isinstance(n, _DEFS):
+            todo.extend(ast.iter_child_nodes(n))
+
+
+def _call_name(call: ast.Call) -> tuple[str, str]:
+    """(called name, receiver name or '')."""
+    f = call.func
+    if isinstance(f, ast.Name):
+        return f.id, ""
+    if isinstance(f, ast.Attribute):
+        return f.attr, (_name(f.value) if isinstance(f.value, (ast.Name, ast.Attribute)) else "")
+    return "", ""
+
+
+def _sh_scope_text(text: str) -> dict:
+    """{shell scope name as sh_sites gives it: [(first line, logical line)]}."""
+    out: dict = defaultdict(list)
+    stack: list = []
+    for i, line, breaks in _sh_logical_lines(text):
+        m = SH_FUNC.match(line)
+        if m:
+            stack.append((m.group(2) or m.group(4), m.group(1) or m.group(3) or ""))
+            continue
+        if stack and re.match(r"^" + re.escape(stack[-1][1]) + r"\}\s*(?:#.*)?$", line):
+            stack.pop()
+            continue
+        out[stack[-1][0] if stack else "<top>"].append((i, line, len(breaks)))
+    return out
+
+
+# ---- earned classes (Apollo 13:05 on t_667c1690): a classed row's sites must SHOW the property its class claims
+# The lint reads, at every ungated site of the row's kind in the row's function, the remote command and the bound:
+#   readprobe  (a) a hard bound on the WHOLE call of at most BOUND_MAX_S seconds: the timeout command wrapping ssh
+#              (`timeout 20 ssh ..`, or a $VAR this file sets to timeout) or a python subprocess `timeout=` (on
+#              the call, on a helper of this file the call hands the argv to, or a Popen's .communicate(timeout=)),
+#              whose value the lint can read (a number, a module constant, a parameter default). ssh's own
+#              ConnectTimeout bounds only the connect, so it never counts.
+#              (b) a remote command the lint can see (a literal, not "$cmd" or stdin) with no detach form
+#              (DETACH_RE: nohup, setsid, disown, systemd-run, a lone `&`, docker run -d, tmux new, screen -dm)
+#   control    the remote command is visible, has no detach form, and every command in it (split on ; && || |)
+#              runs a verb of CONTROL_VERBS (docker only with a DOCKER_CONTROL_SUBS subcommand); a kickstart site
+#              is launchctl itself
+# A site that shows neither keeps a dated row: the classifier (t667_classify.py) runs these checks before it
+# writes a class.
+BOUND_MAX_S = 300
+# t_4bb97725 (Ace, Discord 1587064679996592343): these change nothing on the host, so an ssh site that runs only them
+# needs no row (no_row_sites). Never add an interpreter (bash, python3) or a writer (git, rm, install).
+NO_ROW_VERBS = frozenset(("test", "true", "id", "sha256sum"))
+CONTROL_VERBS = NO_ROW_VERBS | frozenset(("systemctl", "launchctl", "docker", "kill", "pkill", "killall", "reboot",
+                                          "shutdown", "journalctl", "fleet-pause", "fleet-reboot"))
+DOCKER_CONTROL_SUBS = frozenset(("ps", "inspect", "restart", "stop", "start", "logs", "kill"))
+CONTROL_FILTERS = frozenset(("head", "tail", "grep", "wc", "tr", "cut", "true"))   # after a `|` (or `|| true`)
+DETACH_RE = re.compile(r"\b(?:nohup|setsid|disown|systemd-run)\b|\btmux\s+new(?:-session)?\b|\bscreen\s+-\w*[dm]"
+                       r"|\bdocker\s+(?:container\s+)?run\b[^;|&]*?\s(?:-\w*d\w*|--detach)\b|(?<![&>|])&(?![&>])")
+# a command handed to the at / batch queue runs after the ssh returns (t_6e5d04b6): `echo job | at now`, `batch <f`
+AT_QUEUE_RE = re.compile(r"(?:^|[;&|(\n])\s*(?:(?:sudo|env|nice|command)\s+(?:-\S+\s+)*)*(?:\S*/)?(?:at|batch)(?=\s|$)")
+
+
+def _ssh_forks(opts: list) -> bool:
+    """True when ssh option words ``opts`` (between ssh and the host) send ssh to the background after auth: `-f`,
+    `-f` inside a flag group (`-fN`, `-tf`), or `-o ForkAfterAuthentication=yes` (t_6e5d04b6). A flag that takes an
+    operand ends the group (`-p22f` is port 22f, never -f)."""
+    i = 0
+    while i < len(opts):
+        t = opts[i]
+        i += 1
+        if not isinstance(t, str) or not t.startswith("-") or t.startswith("--"):
+            continue
+        for j, c in enumerate(t[1:], 2):
+            if c == "f":
+                return True
+            if c in SSH_ARG_FLAGS:
+                v = t[j:]
+                if not v:   # the operand is the next word
+                    v = opts[i] if i < len(opts) and isinstance(opts[i], str) else ""
+                    i += 1
+                k, _, val = v.replace(" ", "=", 1).partition("=")
+                if c == "o" and k.strip().lower() == "forkafterauthentication" \
+                        and val.strip().strip("\"'").lower() not in ("no", "false"):
+                    return True
+                break
+    return False
+SH_DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$")
+_DUR_MULT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+SH_REDIR_TOK = frozenset((">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", ">|", "&>>"))
+
+
+def _secs(v) -> float | None:
+    m = SH_DURATION.match(str(v).strip())
+    return float(m.group(1)) * _DUR_MULT[m.group(2)] if m else None
+
+
+def _remote_verbs(cmd: str) -> list | None:
+    """The command word of every command in remote shell text ``cmd`` (split on ; && || | and newlines, wrappers
+    such as sudo skipped), with docker's subcommand as `docker <sub>`; None when a command word is not a literal."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>")
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return None
+    verbs, seg, after = [], [], [""]
+
+    def close():
+        if not seg:
+            return True
+        words = list(seg)
+        j = 0
+        while j < len(words) and (SH_ASSIGN_WORD.match(words[j]) or _sh_wrapper(words[j])):
+            w = _sh_wrapper(words[j])
+            j = _sh_skip_wrapper(words, j + 1, w) if w else j + 1
+        if j >= len(words) or "$" in words[j] or "`" in words[j] or "{" in words[j]:
+            return False
+        v = os.path.basename(words[j])
+        if v == "docker":
+            rest = [w for w in words[j + 1:] if not w.startswith("-")]
+            v = f"docker {rest[0] if rest else ''}"
+        verbs.append(f"|{v}" if after[0] in ("|", "||") else v)
+        seg.clear()
+        return True
+    redir = False
+    for t in toks:
+        if t in (";", "&&", "||", "|", "\n", "(", ")", "&"):
+            if not close():
+                return None
+            after[0] = t
+            redir = False
+        elif t in SH_REDIR_TOK or (t and set(t) <= set("<>&|") and t not in ("|", "&")):
+            redir = True
+        elif redir:
+            redir = False   # the redirection's target
+        else:
+            seg.append(t)
+    if not close():
+        return None
+    return verbs
+
+
+def _verb_ok(v: str) -> bool:
+    if v.startswith("|"):
+        return v[1:] in CONTROL_FILTERS or _verb_ok(v[1:])
+    if v.startswith("docker "):
+        return v.split(" ", 1)[1] in DOCKER_CONTROL_SUBS
+    return v in CONTROL_VERBS
+
+
+def _no_row_remote(rem: str) -> bool:
+    """True when every command of remote text ``rem`` is a bare NO_ROW_VERBS word and nothing else runs or is written:
+    no substitution, comment, escape, wrapper, assignment or path, and no redirection but to /dev/null or another fd."""
+    if re.search(r"[`#\\]|[$<>]\(", rem):
+        return False
+    lex = shlex.shlex(rem.replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lex.whitespace_split, lex.commenters = True, ""
+    verbs, start = [], True
+    try:
+        for t in lex:
+            if t in (";", "&&", "||", "|"):
+                start = True
+            elif t in (">", ">>", "&>", ">&"):
+                to = lex.get_token() or ""
+                if to != "/dev/null" and not (t == ">&" and to.isdigit()):
+                    return False
+            elif t and set(t) <= set(";&|()<>"):
+                return False
+            elif start:
+                verbs.append(t)
+                start = False
+    except ValueError:
+        return False
+    return bool(verbs) and NO_ROW_VERBS.issuperset(verbs)
+
+
+def _ssh_split(toks: list) -> tuple | None:
+    """(host index, remote command tokens) of an ssh argv ``toks`` starting AT ssh; None when an option is not a
+    literal (a python `*opts` before the host counts as options)."""
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t is ...:   # a python *starred options group
+            i += 1
+            continue
+        if t is None:
+            break   # a non-literal: the host (`["ssh", host, cmd]`); a non-literal option makes the command unreadable
+        if re.match(r"\$\{?\w*(?:OPT|ARGS)\w*(?:\[@\])?", t, re.I):
+            i += 1   # "${SSH_OPTS[@]}": an options group
+            continue
+        if not t.startswith("-") or t == "-":
+            break
+        i += 1
+        if t != "--" and t[-1] in SSH_ARG_FLAGS and not t.startswith("--"):
+            i += 1
+        if t == "--":
+            break
+    if i >= len(toks):
+        return None
+    return i, toks[i + 1:]
+
+
+_HOLE = "\0"   # a part of a python string the lint cannot read
+_LEAD_ASSIGN = re.compile(r"([A-Za-z_]\w*)\+?=")
+
+
+def _lead_word(cmd: str) -> str | None:
+    """The first command word remote text ``cmd`` runs; None when it is not a literal, "" when there is none, "$()" when
+    only a `K=$(..)` runs. Leading `K=value` words, comments and wrappers (sudo, timeout ..) are stepped over, so none of
+    them hides the word behind it (t_c0c32993). A `$K` set to a literal in front of it is read. Commands after the first
+    are not judged."""
+    i, known, ran = 0, {}, False
+    while True:
+        i = re.compile(r"(?:[\s;&|(]|#[^\n]*)*").match(cmd, i).end()
+        m = _LEAD_ASSIGN.match(cmd, i)
+        end = _sh_word_end(cmd, m.end() if m else i)
+        if m:
+            val, i = cmd[m.end():end], end
+            if re.search(r"(?:\$\(|`)\s*[$`\0]", val):
+                return None   # K=$($CMD) runs $CMD
+            ran = ran or "$(" in val or "`" in val
+            known[m.group(1)] = not re.search(r"[$`\0]", val)
+            continue
+        word = cmd[i:end].strip("\"'")
+        if not word:
+            return "$()" if ran else ""
+        w = _sh_wrapper(word)
+        if w:
+            words = cmd[end:].split()
+            n = _sh_skip_wrapper(words, 0, w)
+            i = end + re.compile(r"(?:\s*\S+){%d}" % n).match(cmd[end:]).end()
+            continue
+        var = re.match(r"\$\{?(\w+)\}?", word)
+        if var and known.get(var.group(1)):
+            word = word[var.end():]
+        return None if "$" in word or "`" in word or word.startswith(_HOLE) else word
+
+
+def _lead_hidden(cmd: str) -> bool:
+    return not _lead_word(cmd)
+
+
+# ---- shell
+def _sh_word_end(s: str, i: int) -> int:
+    """Offset where the shell word starting at ``i`` ends (quotes, $( .. ) and backticks are part of the word)."""
+    q, depth = None, 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and q != "'":
+            i += 2
+            continue
+        if q:
+            q = None if c == q else q
+        elif c in "'\"`":
+            q = c
+        elif s.startswith("$(", i):
+            depth += 1
+            i += 1
+        elif c == "(" and depth:
+            depth += 1
+        elif c == ")" and depth:
+            depth -= 1
+        elif not depth and c in " \t\n;&|()<>":
+            break
+        i += 1
+    return min(i, len(s))
+
+
+def _sh_cmd_end(s: str, i: int) -> int:
+    """Offset where the shell command running from ``i`` ends: an unquoted ; | & ) or newline outside $( .. )."""
+    q, depth = None, 0
+    while i < len(s):
+        c = s[i]
+        if q:
+            if c == "\\" and q == '"':
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c == "\\":
+            i += 2
+            continue
+        elif c in "'\"":
+            q = c
+        elif s.startswith("$(", i):
+            depth += 1
+            i += 2
+            continue
+        elif c == ")" and depth:
+            depth -= 1
+        elif c in ";|&)\n" and not depth and not (c == "&" and i and s[i - 1] in "<>"):   # `2>&1` ends nothing
+            return i
+        i += 1
+    return i
+
+
+_SH_QUOTED = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", re.S)
+_SH_MASK = {ord(c): 0xE000 + i for i, c in enumerate(";&|()<>")}   # a quoted operator is a word handed to the remote
+_SH_UNMASK = {v: k for k, v in _SH_MASK.items()}
+_SH_SSH_WORD = re.compile(r"(?:^|(?<=[\s;|&(`\"'{]))(?:\S*/)?ssh(?=\s)")
+
+
+def _sh_quoted_on(phys: list, i: int, line: str) -> str:
+    """``line`` with the physical lines after it (``phys[i:]``) that the quotes of its own ssh commands still hold open:
+    `ssh h '` + a script + `'` is one command (t_c0c32993). Unchanged when the file ends first."""
+    n, whole = len(line), line
+    for ln in ["", *phys[i:]]:
+        whole += "\n" + ln if whole is not line or ln else ""
+        try:
+            for m in _SH_SSH_WORD.finditer(whole, 0, n + 1):
+                list(shlex.shlex(whole[m.end():_sh_cmd_end(whole, m.end())], posix=True))
+            return whole
+        except ValueError:
+            continue
+    return line
+
+
+def _sh_ssh_calls(line: str, upto: int | None = None) -> list:
+    """[(prefix words, remote command text or None, locally backgrounded)] for every ssh word of one logical shell
+    line (that starts before ``upto``); the remote command is None when it is not a literal (empty, stdin, a heredoc,
+    "$cmd")."""
+    out = []
+    for m in _SH_SSH_WORD.finditer(line):
+        if upto is not None and m.start() >= upto:
+            break
+        o = m.start()
+        cut = max(line.rfind(c, 0, o) for c in ";|&(`{\n")
+        pre = _sh_words(line[cut + 1:o]) or []
+        try:
+            end = _sh_cmd_end(line, m.end())
+            cmd = _SH_QUOTED.sub(lambda q: q[0].translate(_SH_MASK), line[m.end():end])
+            lex = shlex.shlex(cmd + (" &" if line[end:end + 1] == "&" and line[end + 1:end + 2] != "&" else ""),
+                              posix=True, punctuation_chars=";&|()<>")
+            lex.whitespace_split = True
+            toks = []
+            for t in lex:
+                toks.append(t)
+        except ValueError:
+            out.append((pre, None, False))
+            continue
+        words, bg, target, unread = ["ssh"], False, False, False
+        for t in toks:
+            if "<(" in t or ">(" in t or (target and t.endswith("$")):
+                unread = True   # `< <(x) pwd`, `> $(x) pwd`: the words after the `)` are not in ``cmd``
+                break
+            if target:
+                target = False
+            elif t and set(t) <= set(";&|()<>"):
+                if not set(t) & set("<>"):
+                    bg = t == "&"
+                    break
+                target = True   # the words after a local redirection still go to the remote
+            else:
+                words.append(t.translate(_SH_UNMASK))
+        sp = _ssh_split(words)
+        if unread or target or sp is None or not sp[1]:
+            out.append((pre, None, bg))
+            continue
+        rem = sp[1]
+        bg = bg or _ssh_forks(words[1:sp[0]])   # ssh -f: the client backgrounds itself, no timeout bounds it
+        if _lead_hidden(" ".join(rem)):
+            out.append((pre, None, bg))
+            continue
+        out.append((pre, " ".join(rem), bg))
+    return out
+
+
+def _sh_bound_s(pre: list, timeout_vars: set) -> float | None:
+    """The `timeout N` (or a $VAR this file sets to timeout) bound among the wrapper words before ssh, or None."""
+    i, best = 0, None
+    while i < len(pre):
+        w = pre[i]
+        b = os.path.basename(w.strip("\"'"))
+        var = re.fullmatch(r"\"?\$\{?([A-Za-z_]\w*)\}?\"?", w)
+        if b in ("timeout", "gtimeout") or (var and var.group(1) in timeout_vars):
+            j = _sh_skip_wrapper(pre, i + 1, "timeout") - 1
+            s = _secs(pre[j].strip("\"'")) if i < j < len(pre) else None
+            if s is not None and s <= BOUND_MAX_S:
+                best = s
+            i = j + 1
+            continue
+        if SH_ASSIGN_WORD.match(w) or _sh_wrapper(w):
+            i = _sh_skip_wrapper(pre, i + 1, _sh_wrapper(w)) if _sh_wrapper(w) else i + 1
+            continue
+        return None   # some other command word: ssh is its argument, not wrapped by a bound
+    return best
+
+
+def _sh_site_problems(text: str, sc: str, lines: list, cls: str, kind: str) -> list:
+    """{line: why} problems of the shell sites ``lines`` of scope ``sc`` under class ``cls``."""
+    tvars = set(re.findall(r"^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_]\w*)=[\"']?(?:\S*/)?g?timeout[\"']?\s*$",
+                           text, re.M))
+    logical, phys = _sh_scope_text(text).get(sc, []), text.splitlines()
+    bad = []
+    for x in lines:
+        lg = [ln for i, ln, n in logical if i <= x <= i + n]
+        if not lg:
+            bad.append((x, "site not found in its function"))
+            continue
+        line = lg[0]
+        if kind == "kickstart":
+            if cls != "control":
+                bad.append((x, "not ssh"))
+            continue
+        if kind != "ssh":
+            bad.append((x, f"{kind} is no control verb"))
+            continue
+        at, more = next((i, n) for i, ln, n in logical if ln is line)
+        calls = _sh_ssh_calls(_sh_quoted_on(phys, at + more, line), len(line))
+        if not calls:
+            bad.append((x, "no ssh call readable"))
+        for pre, rem, bg in calls:
+            why = _remote_problem(rem, bg, cls)
+            if why is None and cls == "readprobe" and _sh_bound_s(pre, tvars) is None:
+                why = f"no timeout <= {BOUND_MAX_S}s wraps the ssh"
+            if why:
+                bad.append((x, why))
+                break
+    return bad
+
+
+def _remote_problem(rem: str | None, bg: bool, cls: str) -> str | None:
+    if rem is None:
+        return "remote command not visible"
+    if bg or DETACH_RE.search(rem) or AT_QUEUE_RE.search(rem):
+        return "remote command detaches"
+    if cls == "control":
+        verbs = _remote_verbs(rem)
+        if not verbs:
+            return "remote command verb not visible"
+        off = [v for v in verbs if not _verb_ok(v)]
+        if off:
+            return f"verb {off[0]!r} is not a control verb"
+    if cls == "no-row" and not _no_row_remote(rem):
+        return "a command outside NO_ROW_VERBS"
+    return None
+
+
+# ---- python
+# What the lint can SEE of an argv, a remote command or a bound (t_c0c32993). A site is judged on what every path in its
+# own file can hand it: a name is every value its scope assigns it, a parameter is that argument at EVERY call of the
+# function in this file, a file-local helper is every value it returns. One value it cannot read makes the whole thing
+# unreadable, never a guess: no caller in the file, the function passed around as a value, a loop / with / import
+# binding, a list changed in place, an environment variable (its default is not its value). `%`, .format and .replace
+# are filled in, so a field shows its argument or a hole. Limits (stated, not checked): a call from ANOTHER file is not
+# seen, and only the FIRST command word of a remote text has to be a literal (`cat /x; $CMD` passes, as it always did).
+_VIEW_DEPTH = 12
+_VIEW_ALTS = 256
+_STR_KEEP = frozenset(("strip", "lstrip", "rstrip", "encode", "dedent", "quote"))
+_PCT_FIELD = re.compile(r"(?P<esc>%%)|%(?:\((?P<key>\w+)\))?[-+ #0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[a-zA-Z]")
+_FMT_FIELD = re.compile(r"(?P<esc>\{\{|\}\})|\{(?P<key>[^{}!:]*)[^{}]*\}")
+_LIST_MUTATORS = frozenset(("insert", "remove", "pop", "clear"))
+
+
+class _PyView:
+    """Reads expressions of one parsed file: text (every value, joined with ` ; `), argv tokens, seconds."""
+
+    def __init__(self, tree):
+        self.tree, self.up, self.busy = tree, {}, set()
+        self.defs, self.uses = defaultdict(list), defaultdict(list)
+        for n in ast.walk(tree):
+            for ch in ast.iter_child_nodes(n):
+                self.up[ch] = n
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.defs[n.name].append(n)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                self.uses[n.id].append(n)
+            elif isinstance(n, ast.Attribute):
+                self.uses[n.attr].append(n)
+
+    def scope(self, n):
+        """The innermost def / lambda / module around ``n`` (class bodies are skipped, as Python name lookup does)."""
+        n = self.up.get(n)
+        while n is not None and not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Module)):
+            n = self.up.get(n)
+        return n or self.tree
+
+    def _local(self, call):
+        """The one function of this file ``call`` calls (by name, or self.m / cls.m), or None."""
+        f = call.func
+        method = isinstance(f, ast.Attribute)
+        if method and _name(f.value) not in ("self", "cls"):
+            return None
+        d = [x for x in self.defs.get(_call_name(call)[0], []) if isinstance(self.up.get(x), ast.ClassDef) == method]
+        return d[0] if len(d) == 1 else None
+
+    def _calls(self, fn) -> list | None:
+        """Every call of ``fn`` in this file; None when it has none, or its name is used as a value."""
+        method = isinstance(self.up.get(fn), ast.ClassDef)
+        if isinstance(fn, ast.Lambda) or sum(isinstance(self.up.get(x), ast.ClassDef) == method
+                                             for x in self.defs.get(fn.name, [])) != 1:
+            return None
+        out = []
+        for u in self.uses.get(fn.name, []):
+            if isinstance(u, ast.Attribute) != method:
+                continue
+            c = self.up.get(u)
+            if not isinstance(c, ast.Call) or c.func is not u:
+                return None
+            out.append(c)
+        return out or None
+
+    def arg(self, fn, name: str, call) -> ast.AST | None:
+        """The expression ``call`` hands parameter ``name`` of ``fn`` (its default when omitted); None: unreadable."""
+        a = fn.args
+        pos = [x.arg for x in a.posonlyargs + a.args]
+        if isinstance(self.up.get(fn), ast.ClassDef):
+            pos = pos[1:]
+        for k in call.keywords:
+            if k.arg == name:
+                return k.value
+        if any(k.arg is None for k in call.keywords):
+            return None
+        if name in pos:
+            i = pos.index(name)
+            if any(isinstance(x, ast.Starred) for x in call.args[:i + 1]):
+                return None
+            if i < len(call.args):
+                return call.args[i]
+        dflt = dict(zip([x.arg for x in a.posonlyargs + a.args][::-1], a.defaults[::-1]))
+        dflt.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        return dflt.get(name)
+
+    def _assigned(self, sc, name: str) -> list:
+        """[(kind, value)] ``sc`` itself gives ``name``, in source order: `=`, `+=`, one side of `a, b = x, y`, and
+        .append / .extend (a `+=`)."""
+        out = []
+        for x in sorted((x for x in _py_own_nodes(sc) if hasattr(x, "lineno")), key=lambda x: x.lineno):
+            if isinstance(x, ast.Assign):
+                for t in x.targets:
+                    if isinstance(t, ast.Name) and t.id == name:
+                        out.append(("=", x.value))
+                    elif isinstance(t, ast.Tuple) and isinstance(x.value, ast.Tuple) and len(t.elts) == len(x.value.elts):
+                        out += [("=", v) for e, v in zip(t.elts, x.value.elts) if isinstance(e, ast.Name) and e.id == name]
+            elif isinstance(x, (ast.AnnAssign, ast.AugAssign)):
+                if isinstance(x.target, ast.Name) and x.target.id == name and x.value is not None:
+                    out.append(("+=" if isinstance(x, ast.AugAssign) else "=", x.value))
+            elif isinstance(x, ast.Call) and _call_name(x) in (("append", name), ("extend", name)) and x.args:
+                out.append(("+=", ast.List([x.args[0]], ast.Load()) if x.func.attr == "append" else x.args[0]))
+        return out
+
+    def _bound_other(self, sc, name: str) -> bool:
+        """``name`` is bound in ``sc`` by something _assigned does not read, or changed in place another way."""
+        for n in _py_own_nodes(sc):
+            if isinstance(n, ast.Name) and n.id == name:
+                up = self.up.get(n)
+                if isinstance(up, ast.Tuple) and isinstance(self.up.get(up), ast.Assign):
+                    v = self.up[up].value
+                    up = self.up[up] if isinstance(v, ast.Tuple) and len(v.elts) == len(up.elts) else up
+                if isinstance(n.ctx, ast.Store) and not isinstance(up, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    return True
+                if isinstance(up, ast.Attribute) and up.attr in _LIST_MUTATORS and isinstance(self.up.get(up), ast.Call):
+                    return True
+                if isinstance(up, ast.Subscript) and up.value is n and not isinstance(up.ctx, ast.Load):
+                    return True   # argv[2] = .. / del argv[2]
+            elif isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+                return True
+            elif isinstance(n, ast.alias) and (n.asname or n.name) == name:
+                return True
+        return False
+
+    def values(self, n) -> list | None:
+        """[(kind, expression)] a name can hold: kind "=" or "+=" (source order). None: not readable."""
+        sc = self.scope(n)
+        while sc is not None:
+            out = []
+            if not isinstance(sc, ast.Module):
+                a = sc.args
+                if n.id in [x.arg for x in (a.vararg, a.kwarg) if x]:
+                    return None
+                if n.id in [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs]:
+                    vals = [self.arg(sc, n.id, c) for c in self._calls(sc) or [None] if c is not None]
+                    if not vals or None in vals:
+                        return None
+                    out += [("=", v) for v in vals]
+            out += self._assigned(sc, n.id)
+            if self._bound_other(sc, n.id):
+                return None
+            if out:
+                return out
+            sc = None if isinstance(sc, ast.Module) else self.scope(sc)
+        return None
+
+    def _each(self, n, depth: int, read) -> list | None:
+        """``read`` of every value ``n`` (a name, `a if c else b`, a file-local call) can hold; None: one is unread."""
+        if isinstance(n, ast.IfExp):
+            vals = [n.body, n.orelse]
+        elif isinstance(n, ast.Name):
+            vals = self.values(n)
+        elif isinstance(n, ast.Subscript):   # TABLE["key"] of a dict literal: every value it holds
+            vals = self.values(n.value) if isinstance(n.value, ast.Name) else None
+            vals = vals[0][1].values if vals and len(vals) == 1 and isinstance(vals[0][1], ast.Dict) else None
+        else:
+            f = self._local(n)
+            vals = f and [x.value for x in _py_own_nodes(f) if isinstance(x, ast.Return)]
+            vals = None if not vals or None in vals else vals
+        if not vals or depth > _VIEW_DEPTH:
+            return None
+        kinds = [v if isinstance(v, tuple) else ("=", v) for v in vals]
+        live = [(k, v) for k, v in kinds if v not in self.busy]   # `argv = [.. for a in argv]`: its other values
+        out = []
+        for k, v in live:
+            self.busy.add(v)
+            try:
+                got = read(v, depth + 1)
+            finally:
+                self.busy.discard(v)
+            if got is None:
+                return None
+            out.append((k, got))
+        return out or None
+
+    # ---- text
+    def text(self, n, depth: int = 0) -> str | None:
+        """Every text ``n`` can be, joined with ` ; `; None when it is not readable."""
+        got = self.texts(n, depth)
+        return " ; ".join(got) if got else None
+
+    def _cat(self, parts: list) -> list | None:
+        """Every concatenation of ``parts`` (each a list of texts, or None: unread, one _HOLE)."""
+        alts = [""]
+        for p in parts:
+            p = p or [_HOLE]
+            if len(alts) * len(p) > _VIEW_ALTS:
+                if any(_lead_word(x) in ("", "$()") for x in alts):
+                    return None
+                p = [" ; ".join(p)]   # every command word is already decided: what follows only has to be seen
+            alts = [x + y for x in alts for y in p]
+        return alts
+
+    def texts(self, n, depth: int = 0) -> list | None:
+        """Every text a string expression can be, each unknown part a _HOLE; None when no literal text is visible."""
+        if isinstance(n, ast.Constant):
+            v = n.value.decode("utf-8", "replace") if isinstance(n.value, bytes) else n.value
+            return [v] if isinstance(v, str) else None
+        if isinstance(n, ast.Attribute):
+            return ["python3"] if _name(n) == "sys.executable" or (
+                n.attr == "executable" and _name(n.value) == "sys") else None
+        if isinstance(n, ast.JoinedStr):
+            return self._cat([[v.value] if isinstance(v, ast.Constant) else self.texts(v.value, depth + 1)
+                              for v in n.values])
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            a, b = self.texts(n.left, depth + 1), self.texts(n.right, depth + 1)
+            return None if a is None and b is None else self._cat([a, b])
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod):
+            named = {k.value: v for k, v in zip(n.right.keys, n.right.values) if isinstance(k, ast.Constant)} \
+                if isinstance(n.right, ast.Dict) else {}
+            return self._fill(n.left, _PCT_FIELD, n.right.elts if isinstance(n.right, ast.Tuple) else [n.right],
+                              named, depth)
+        if isinstance(n, (ast.Name, ast.IfExp, ast.Subscript)) or (
+                isinstance(n, ast.Call) and self._local(n) is not None):
+            got = self._each(n, depth, self.texts)
+            if not got:
+                return None
+            alts = [t for k, ts in got if k == "=" for t in ts] or [_HOLE]
+            for k, ts in got:
+                if k == "+=" and alts:
+                    alts = self._cat([alts, ts])
+            return alts
+        return self._call_texts(n, depth) if isinstance(n, ast.Call) else None
+
+    def _fill(self, tmpl, field: re.Pattern, args: list, named: dict, depth: int) -> list | None:
+        """The texts of `tmpl % args` / `tmpl.format(*args, **named)`: each field is its argument's text, or a _HOLE
+        when the argument (or which argument it is) cannot be read."""
+        out = []
+        for t in self.texts(tmpl, depth + 1) or []:
+            if field is _FMT_FIELD and re.search(r"[{}]", field.sub("", t)):
+                return None   # a nested spec `{c:{w}}`
+            fields = [m for m in field.finditer(t) if m.group("esc") is None]
+            seen = not any(isinstance(a, ast.Starred) for a in args) and not (
+                field is _PCT_FIELD and (any("*" in m.group() for m in fields)
+                                         or not named and len(fields) != len(args)))   # `'%s %s' % pair`
+            parts, at, auto = [], 0, 0
+            for m in field.finditer(t):
+                parts.append([t[at:m.start()]])
+                at = m.end()
+                if m.group("esc") is not None:
+                    parts.append([m.group("esc")[0]])
+                    continue
+                key = m.group("key") or ""
+                if not key:
+                    key, auto = str(auto), auto + 1
+                a = named.get(key) or (args[int(key)] if key.isdigit() and int(key) < len(args) else None)
+                parts.append(self.texts(a, depth + 1) if seen and a is not None else None)
+            got = self._cat([*parts, [t[at:]]])
+            if got is None or len(out) + len(got) > _VIEW_ALTS:
+                return None
+            out += got
+        return out or None
+
+    def _call_texts(self, n, depth: int) -> list | None:
+        nm, _ = _call_name(n)
+        if nm == "join" and n.args:
+            if _name(n.func.value) == "shlex":
+                sep = " "
+            else:
+                sep = self.text(n.func.value, depth + 1)
+            if isinstance(n.args[0], ast.GeneratorExp) and self.texts(n.args[0].elt, depth + 1):
+                return self.texts(n.args[0].elt, depth + 1)   # every item is this text
+            alts = self.argvs(n.args[0], depth + 1) if sep is not None else None
+            if not alts or any(not isinstance(t[0], str) for t in alts if t) or not all(alts):
+                return None   # the first word is the command: unseen, nothing is visible
+            return [sep.join(x if isinstance(x, str) else _HOLE for x in t) for t in alts]
+        if nm == "format" and isinstance(n.func, ast.Attribute):
+            if any(k.arg is None for k in n.keywords):
+                return None
+            return self._fill(n.func.value, _FMT_FIELD, n.args, {k.arg: k.value for k in n.keywords}, depth)
+        if nm == "replace" and isinstance(n.func, ast.Attribute):
+            if len(n.args) != 2 or n.keywords:
+                return None
+            base, old = self.texts(n.func.value, depth + 1), self.texts(n.args[0], depth + 1)
+            new = self.texts(n.args[1], depth + 1) or [_HOLE]
+            if not base or not old or any(_HOLE in o for o in old) or len(base) * len(old) * len(new) > _VIEW_ALTS:
+                return None
+            return [t.replace(o, w) for t in base for o in old for w in new]
+        if nm in _STR_KEEP:
+            inner = isinstance(n.func, ast.Attribute) and nm not in ("quote", "dedent")
+            if inner and n.args and nm != "encode":
+                return None   # strip("..") cuts characters off the command word
+            return self.texts(n.func.value if inner else n.args[0], depth + 1) if inner or n.args else None
+        return None   # os.environ.get too: its value is the environment's, never only the default
+
+    # ---- argv
+    def argvs(self, n, depth: int = 0) -> list | None:
+        """Every token list ``n`` can be. A token is str, None (one unknown word) or ... (unknown words)."""
+        if depth > _VIEW_DEPTH:
+            return None
+        if isinstance(n, (ast.List, ast.Tuple)):
+            alts = [[]]
+            for e in n.elts:
+                star = isinstance(e, ast.Starred)
+                add = self._star(e.value, depth) if star else [[t] for t in self.texts(e, depth + 1) or [None]]
+                alts = [x + y for x in alts for y in add]
+                if len(alts) > _VIEW_ALTS:
+                    return None
+            return alts
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            if self.text(n, depth + 1) is not None:
+                return None   # a string, not an argv
+            alts = [x + y for x in self._star(n.left, depth) for y in self._star(n.right, depth)]
+            return alts if len(alts) <= _VIEW_ALTS else None
+        if isinstance(n, ast.GeneratorExp) and len(n.generators) == 1 and not n.generators[0].ifs:
+            e = n.elt.args[0] if isinstance(n.elt, ast.Call) and _call_name(n.elt)[0] in ("quote", "str") \
+                and n.elt.args else n.elt
+            same = isinstance(e, ast.Name) and isinstance(n.generators[0].target, ast.Name) \
+                and e.id == n.generators[0].target.id
+            return self.argvs(n.generators[0].iter, depth + 1) if same else None
+        if isinstance(n, ast.Call) and _call_name(n)[0] == "ssh_cmd" and self._local(n) is None:
+            return self._ssh_cmd(n, depth)
+        if isinstance(n, (ast.Name, ast.IfExp)) or (isinstance(n, ast.Call) and self._local(n) is not None):
+            got = self._each(n, depth, self.argvs)
+            if not got:
+                return None
+            alts = [t for k, ts in got if k == "=" for t in ts]
+            for k, ts in got:   # `argv += [..]` may or may not have run
+                if k == "+=":
+                    alts = [x + y for x in alts for y in ts] if len(alts) * len(ts) <= _VIEW_ALTS else None
+                if alts is None:
+                    return None
+            return alts or None
+        return None
+
+    def _star(self, v, depth: int) -> list:
+        """The token lists of `*v` (or one side of a list `+`); an unread one is [...]. `*shlex.split(host["ssh"])` is
+        the ssh target with its options, so it is ONE unknown word: the host. A `*SSH` base it cannot open (another
+        module's) is the ssh word and its options."""
+        got = self.argvs(v, depth + 1)
+        if got:
+            return got
+        if isinstance(v, ast.Call) and _call_name(v)[0] == "split":
+            return [[None]]
+        nm = v.id if isinstance(v, ast.Name) else v.attr if isinstance(v, ast.Attribute) else \
+            _call_name(v)[0] if isinstance(v, ast.Call) else ""
+        return [["ssh", ...]] if re.fullmatch(r"_?ssh(?:_cmd|_argv)?", nm, re.I) else [[...]]  # process-helper: ok -- a pattern this lint reads, never run
+
+    def _ssh_cmd(self, n, depth: int) -> list:
+        """ssh_run.ssh_cmd(dest, command=None, *, connect_timeout, opts=()) as tokens."""
+        kw = {k.arg: k.value for k in n.keywords}
+        cmd = n.args[1] if len(n.args) > 1 else kw.get("command")
+        opts = self.argvs(kw["opts"], depth + 1) or [[...]] if "opts" in kw else [[]]
+        return [["ssh", *o, None, *([] if cmd is None else [t])] for o in opts
+                for t in ([None] if cmd is None else self.texts(cmd, depth + 1) or [None])]  # process-helper: ok -- a pattern this lint reads, never run
+
+    # ---- seconds
+    def secs(self, n, env: dict | None = None, depth: int = 0) -> float | None:
+        """The most seconds ``n`` can be, or None. ``env``: {parameter: seconds} of one call being read."""
+        if depth > _VIEW_DEPTH or n is None:
+            return None
+        if isinstance(n, ast.Constant):
+            ok = isinstance(n.value, (int, float)) and not isinstance(n.value, bool)
+            return float(n.value) if ok else None
+        if isinstance(n, ast.Name):
+            if env is not None and n.id in env:
+                return env[n.id]
+            got = self._each(n, depth, lambda v, d: self.secs(v, env, d))
+            return max(s for _, s in got) if got and all(k == "=" for k, _ in got) else None
+        if isinstance(n, ast.IfExp):
+            a, b = self.secs(n.body, env, depth + 1), self.secs(n.orelse, env, depth + 1)
+            return None if a is None or b is None else max(a, b)
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Mult, ast.Add)):
+            a, b = self.secs(n.left, env, depth + 1), self.secs(n.right, env, depth + 1)
+            return None if a is None or b is None else a * b if isinstance(n.op, ast.Mult) else a + b
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("min", "max") and len(n.args) > 1:
+            vals = [self.secs(x, env, depth + 1) for x in n.args]
+            seen = [v for v in vals if v is not None]
+            if n.func.id == "min":
+                return min(seen) if seen else None   # min(300, <unread>) is at most 300
+            return max(seen) if len(seen) == len(vals) else None
+        return None
+
+    def bound(self, call, env: dict | None = None, depth: int = 0) -> float | None:
+        """The bound of a call that runs an argv: its own timeout=, or the one the file-local helper it calls puts on
+        its subprocess (read with the arguments of THIS call)."""
+        for k in call.keywords:
+            if k.arg == "timeout" and self._local(call) is None:
+                return self.secs(k.value, env)
+        f = self._local(call)
+        if f is None or depth > 3:
+            return None
+        names = [x.arg for x in f.args.posonlyargs + f.args.args + f.args.kwonlyargs]
+        sub = {x: self.secs(self.arg(f, x, call), env) for x in names}
+        runs = [n for n in _py_own_nodes(f) if isinstance(n, ast.Call) and (
+            _call_name(n)[0] in SUBP_ATTR | {"communicate"} or any(k.arg == "timeout" for k in n.keywords))]
+        vals = [self.bound(n, sub, depth + 1) for n in runs]
+        if "communicate" in {_call_name(n)[0] for n in runs}:   # Popen(..) then communicate(timeout=)
+            vals = [v for n, v in zip(runs, vals) if _call_name(n)[0] != "Popen"]
+        return max(vals) if vals and None not in vals else None
+
+    def ssh_calls(self, st) -> list:
+        """[(call, tokens from ssh on)] of every ssh argv a call inside statement ``st`` is handed."""
+        out = []
+        for c in (c for c in ast.walk(st) if isinstance(c, ast.Call)):
+            if _call_name(c)[0] == "ssh_cmd":
+                continue
+            for a in [*c.args, *(k.value for k in c.keywords if k.arg in ("args", "argv", "cmd"))]:
+                if isinstance(a, ast.Starred) or not isinstance(a, (ast.List, ast.Tuple, ast.BinOp, ast.Name, ast.Call,
+                                                                    ast.IfExp)):
+                    continue
+                for t in self.argvs(a) or []:
+                    at = next((i for i, x in enumerate(t) if x in ("ssh", "/usr/bin/ssh")), None)  # process-helper: ok -- a pattern this lint reads, never run
+                    if at is None and len(t) > 2 and t[0] in (None, ...) and isinstance(t[1], str) and t[1][:1] == "-":
+                        at = 0   # `[ssh_bin(), "-o", ..]`: the program is a name; the site rule already called it ssh
+                    if at is not None:
+                        out.append((c, ["ssh"] + t[at + 1:]))  # process-helper: ok -- a pattern this lint reads, never run
+                    elif t and not isinstance(t[0], str) and c.args and a is c.args[0]:
+                        out.append((c, ["ssh"]))  # process-helper: ok -- never run; one value of the argv starts with an unread program: unread
+        return out
+
+
+def _py_remote(toks: list) -> tuple:
+    """(remote command text or None, ssh backgrounds itself) of the argv ``toks``."""
+    sp = _ssh_split(toks)
+    if sp is not None and not sp[1] and isinstance(toks[-1], str) and " " in toks[-1].strip():
+        sp = (sp[0], toks[-1:])   # the options of an imported `SSH` base hold the host: a host has no blank in it
+    if sp is None or not sp[1]:
+        return None, False
+    cmd = " ".join(t if isinstance(t, str) else _HOLE for t in sp[1])
+    return None if _lead_hidden(cmd) else cmd.replace(_HOLE, "{}"), _ssh_forks(toks[1:sp[0]])
+
+
+def _py_popen_bound(view: _PyView, st) -> float | None:
+    """The communicate(timeout=) bound of a Popen statement's own function."""
+    if not any(isinstance(n, ast.Call) and _call_name(n)[0] == "Popen" for n in ast.walk(st)):
+        return None
+    sc = view.scope(st)
+    bs = [view.secs(k.value) for n in _py_own_nodes(sc) if isinstance(n, ast.Call)
+          and _call_name(n)[0] == "communicate" for k in n.keywords if k.arg == "timeout"]
+    return max(bs) if bs and None not in bs else None
+
+
+def _py_stmt_problem(view: _PyView, st, cls: str) -> str | None:
+    """Why the ssh of statement ``st`` does not show class ``cls``, or None."""
+    calls = view.ssh_calls(st)
+    if not calls:
+        return "remote command not visible"
+    for call, toks in calls:
+        why = _remote_problem(*_py_remote(toks), cls)
+        if why is None and cls == "readprobe":
+            b = view.bound(call)
+            b = _py_popen_bound(view, st) if b is None else b
+            if b is None or b > BOUND_MAX_S:
+                why = f"no timeout <= {BOUND_MAX_S}s on the call"
+        if why:
+            return why
+    return None
+
+
+def _py_site_problems(text: str, lines: list, cls: str, kind: str) -> list:
+    if kind == "kickstart":
+        return [(x, "not ssh") for x in lines if cls != "control"]
+    if kind != "ssh":
+        return [(x, f"{kind} is no control verb") for x in lines]
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return [(x, "file does not parse") for x in lines]
+    view = _PyView(tree)
+    stmts = [n for n in ast.walk(tree) if isinstance(n, ast.stmt) and not isinstance(n, _DEFS)]
+    bad = []
+    for x in lines:
+        cover = [n for n in stmts if n.lineno <= x <= (n.end_lineno or n.lineno)]
+        why = "site not found" if not cover else _py_stmt_problem(
+            view, min(cover, key=lambda n: (n.end_lineno or n.lineno) - n.lineno), cls)
+        if why:
+            bad.append((x, why))
+    return bad
+
+
+def site_problems(p: str, text: str, sc: str, lines: list, cls: str, kind: str) -> list:
+    """[(line, why)] for the sites of a readprobe / control row that do not show their class (see above)."""
+    if is_python(p, text):
+        return _py_site_problems(text, lines, cls, kind)
+    return _sh_site_problems(text, sc, lines, cls, kind)
+
+
+def no_row_sites(root: Path, sites: list) -> set:
+    """The ungated ssh sites (of collect_sites) that need no row: every ssh there runs only NO_ROW_VERBS."""
+    at = defaultdict(set)
+    for p, sc, k, ln, g in sites:
+        if k == "ssh" and not g:
+            at[(p, sc)].add(ln)
+    out, texts = set(), {}
+    for (p, sc), lines in at.items():
+        if p not in texts:
+            texts[p] = (root / p).read_text(encoding="utf-8", errors="replace")
+        bad = {x for x, _ in site_problems(p, texts[p], sc, sorted(lines), "no-row", "ssh")}
+        out |= {(p, sc, "ssh", ln, False) for ln in lines - bad}
+    return out
+
+
+def _readprobe_check(head: str, p: str, sc: str, k: str, text: str, kinds: set, lines: list) -> list[str]:
+    if k != "ssh":
+        return [f"{head}: a readprobe row is kind ssh only"]
+    out = []
+    other = sorted(kinds - {"ssh"})
+    if other:
+        out.append(f"{head}: {sc} also holds {', '.join(other)}: a read probe holds no other spawn kind")
+    bad = site_problems(p, text, sc, lines, "readprobe", k)
+    if bad:
+        out.append(f"{p}:{','.join(str(x) for x, _ in bad[:5])}: {sc} ssh: class readprobe not shown at the site "
+                   f"({bad[0][1]}): needs a timeout <= {BOUND_MAX_S}s on the whole call and a visible remote command "
+                   f"that does not detach, else a dated row")
+    return out
+
+
+def _py_host_picks(text: str, sc: str) -> list[str]:
+    try:
+        nodes = _py_scope_nodes(ast.parse(text)).get(sc, [])
+    except (SyntaxError, ValueError):
+        return []
+    picks = []
+    for n in (n for nd in nodes for n in _py_own_nodes(nd) if isinstance(n, ast.Call)):
+        nm, rv = _call_name(n)
+        if nm in HOST_PICK_NAMES or re.search(r"alloc|placement", f"{rv}.{nm}") or any(
+                kw.arg == "candidates" for kw in n.keywords):
+            picks.append(f"{rv + '.' if rv else ''}{nm}")
+    return picks
+
+
+def _control_check(head: str, p: str, sc: str, k: str, text: str, kinds: set, lines: list) -> list[str]:
+    if k not in CONTROL_KINDS:
+        return [f"{head}: a control row is kind {', '.join(sorted(CONTROL_KINDS))} only"]
+    out = []
+    never = sorted(kinds & CONTROL_NEVER)
+    if never:
+        out.append(f"{head}: {sc} also holds {', '.join(never)}: a control action places no work")
+    picks = _host_picks(p, sc, text)
+    if picks:
+        out.append(f"{head}: {sc} picks its host ({', '.join(sorted(set(picks))[:3])}): a control action names its "
+                   f"target; pool placement goes through alloc_client")
+    bad = site_problems(p, text, sc, lines, "control", k)
+    if bad:
+        out.append(f"{p}:{','.join(str(x) for x, _ in bad[:5])}: {sc} {k}: class control not shown at the site "
+                   f"({bad[0][1]}): needs a visible remote command whose every verb is a control verb "
+                   f"({', '.join(sorted(CONTROL_VERBS))}), else a dated row")
+    return out
+
+
+def _own_allocator_check(head: str, p: str, text: str) -> list[str]:
+    mods = set()
+    if is_python(p, text):
+        try:
+            for n in ast.walk(ast.parse(text)):
+                if isinstance(n, ast.Import):
+                    mods |= {a.name.split(".")[0] for a in n.names}
+                elif isinstance(n, ast.ImportFrom) and n.module:
+                    mods.add(n.module.split(".")[0])
+        except (SyntaxError, ValueError):
+            pass
+    if mods & set(OWN_ALLOCATORS):
+        return []
+    return [f"{head}: the file imports none of {', '.join(sorted(OWN_ALLOCATORS))}: an own-allocator row names a "
+            f"spawn its allocator gates"]
+
+
+def _host_picks(p: str, sc: str, text: str) -> list[str]:
+    if is_python(p, text):
+        return _py_host_picks(text, sc)
+    return [m.group() for _, ln, _ in _sh_scope_text(text).get(sc, []) if not ln.lstrip().startswith("#")
+            for m in SH_HOST_PICK.finditer(ln)]
+
+
+def _safety_drill_check(root: Path, head: str, p: str, sc: str, k: str, text: str) -> list[str]:
+    if k not in SAFETY_DRILL_KINDS:
+        return [f"{head}: a safety-drill row is kind {', '.join(sorted(SAFETY_DRILL_KINDS))} only"]
+    out = []
+    try:
+        reg = (root / DRILL_REGISTRY).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        reg = ""
+    name = os.path.basename(p)
+
+    def listed(stem):
+        return re.search(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])", reg) is not None
+    d = root / os.path.dirname(p)
+    hop = listed(Path(name).stem) or any(
+        sib.name != name and sib.suffix in (".py", ".sh") and listed(sib.stem)
+        and name in sib.read_text(encoding="utf-8", errors="replace") for sib in (d.iterdir() if d.is_dir() else []))
+    if not hop:
+        out.append(f"{head}: {name} is not a registered drill ({DRILL_REGISTRY} names neither it nor a drill that "
+                   f"runs it)")
+    picks = _host_picks(p, sc, text)
+    if picks:
+        out.append(f"{head}: {sc} picks its host ({', '.join(sorted(set(picks))[:3])}): a drill names its host")
+    return out
+
+
+def _fixed_host_check(head: str, p: str, sc: str, k: str, text: str, kinds: set, reason: str, same: int) -> list[str]:
+    if k not in FIXED_HOST_KINDS:
+        return [f"{head}: a fixed-host row is kind {', '.join(sorted(FIXED_HOST_KINDS))} only"]
+    out = []
+    never = sorted(kinds & CONTROL_NEVER)
+    if never:
+        out.append(f"{head}: {sc} also holds {', '.join(never)}: that places work, go through alloc_client")
+    picks = _host_picks(p, sc, text)
+    if picks:
+        out.append(f"{head}: {sc} picks its host ({', '.join(sorted(set(picks))[:3])}): a fixed-host call has no host "
+                   f"to pick; pool placement goes through alloc_client")
+    if len(reason) < FIXED_HOST_REASON_MIN or same > 1:
+        out.append(f"{head}: the reason must say what runs and why only that machine can run it, in "
+                   f">= {FIXED_HOST_REASON_MIN} characters no other fixed-host row repeats")
+    return out
+
+
+def class_findings(root: Path, rows: list, sites: list) -> list[str]:
+    """Findings for classed rows that fail their class check (ROW_CLASSES)."""
+    out = []
+    kinds = defaultdict(set)
+    site_lines = defaultdict(set)
+    for p, sc, k, ln, g in sites:
+        kinds[(p, sc)].add(k)
+        if not g:
+            site_lines[(p, sc, k)].add(ln)
+    texts: dict = {}
+    said = Counter(" ".join(str(r["reason"]).split()) for r in rows if r.get("class") == "fixed-host")
+    for r in (r for r in rows if r.get("class") is not None):
+        cls, p, sc, k = r["class"], r["path"], r["scope"], r["kind"]
+        if p not in texts:
+            try:
+                texts[p] = (root / p).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                texts[p] = None
+        if texts[p] is None:
+            continue   # the stale check names a row whose file is gone
+        head = f"{p}: {sc} {k}: class {cls}"
+        if cls == "readprobe":
+            out += _readprobe_check(head, p, sc, k, texts[p], kinds[(p, sc)], sorted(site_lines[(p, sc, k)]))
+        elif cls == "control":
+            out += _control_check(head, p, sc, k, texts[p], kinds[(p, sc)], sorted(site_lines[(p, sc, k)]))
+        elif cls == "safety-drill":
+            out += _safety_drill_check(root, head, p, sc, k, texts[p])
+        elif cls == "fixed-host":
+            why = " ".join(str(r["reason"]).split())
+            out += _fixed_host_check(head, p, sc, k, texts[p], kinds[(p, sc)], why, said[why])
+        else:
+            out += _own_allocator_check(head, p, texts[p])
+    return out
 
 
 def _row_keys(rows: list) -> list:
@@ -2120,18 +4068,68 @@ def _oneshot_ok(markers: dict) -> tuple[set, list[str]]:
     return ok, out
 
 
-def lint(root: Path, allowlist: Path, today: dt.date) -> list[str]:
+_PINNED_BODY_RE = re.compile(r"\$\(<\s*([^)\s]+)\s*\)")
+
+
+def _sha_pinned_step_bodies(root: Path) -> set:
+    """t_667c1690: files a workflow reads with `$(<path)` and checks against a sha256 pin on the same line. Their
+    bytes cannot change without re-pinning every job, so a oneshot marker the command-position rule left with no
+    ssh site is tolerated there instead of reported stale (the marker still documents the git transport)."""
+    out = set()
+    for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+        try:
+            text = wf.read_text(errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if "sha256sum" in line:
+                out.update(m.group(1) for m in _PINNED_BODY_RE.finditer(line))
+    return out
+
+
+def _readprobe_ok(probes: dict, sites: list) -> tuple[set, list[str]]:
+    """({(path, function)} whose ssh sites are exempt, findings for read-probe markers that are not honored)."""
+    ok, out = set(), []
+    ssh_scopes = {(p, s) for p, s, k, _, _ in sites if k == "ssh"}
+    for f, (marks, sched, defs) in sorted(probes.items()):
+        for fn, why in marks:
+            if defs[fn] > 1:
+                out.append(f"{f}: spawn-site-readprobe marker names {fn}, defined {defs[fn]} times in this file: the "
+                           f"exemption is keyed by name, so rename until it names ONE function")
+            elif len(why.replace(" ", "")) < ONESHOT_MIN_REASON:
+                out.append(f"{f}: spawn-site-readprobe marker needs `<function> <reason>` (reason >= "
+                           f"{ONESHOT_MIN_REASON} chars): say why this ssh is a fixed read-only probe")
+            elif sched is None:
+                out.append(f"{f}: spawn-site-readprobe marker on an unscheduled script: a hand-run script uses "
+                           f"spawn-site-oneshot")
+            elif (f, fn) not in ssh_scopes:
+                out.append(f"{f}: spawn-site-readprobe marker is stale ({fn} has no ssh site): delete the marker")
+            else:
+                ok.add((f, fn))
+    return ok, out
+
+
+def lint(root: Path, allowlist: Path, today: dt.date, only: set | None = None) -> list[str]:
+    """only (t_6ba9f9f3): parse spawn sites in these paths alone (pr_scan_set) and drop every finding owned by a
+    scanned file or row path outside them; a finding with any other owner (a policy file, no path) is kept."""
     markers: dict = {}
     live, every, single_findings = load_singletons(root, today)
-    read, sites = collect_sites(root, markers=markers, singletons=(live, every), findings=single_findings)
+    probes: dict = {}
+    read, sites = collect_sites(root, markers=markers, singletons=(live, every), findings=single_findings, only=only,
+                                probes=probes)
     if read == 0:
         return [f"lint-spawn-site: scanned 0 files under {root}: a lint that scans nothing is red (S6)"]
     rows = load_allowlist(allowlist)
     oneshot, marker_findings = _oneshot_ok(markers)
     has_ssh = {p for p, _, k, _, _ in sites if k == "ssh"}
     marker_findings += [f"{f}: spawn-site-oneshot marker is stale (no ssh site left): delete the marker"
-                        for f in sorted(oneshot - has_ssh)]
+                        for f in sorted(oneshot - has_ssh - _sha_pinned_step_bodies(root))]
     sites = [x for x in sites if not (x[2] == "ssh" and x[0] in oneshot)]
+    readprobe, probe_findings = _readprobe_ok(probes, sites)
+    marker_findings += probe_findings
+    sites = [x for x in sites if not (x[2] == "ssh" and (x[0], x[1]) in readprobe)]
+    no_row = no_row_sites(root, sites)
+    sites = [x for x in sites if x not in no_row]
     # Prism 64813682c743: findings about the allowlist name the SELECTED file (repo-relative), never the constant
     # default: the owner split attributes a duplicate-row finding to its path, and --allowlist may pick another file.
     try:
@@ -2145,12 +4143,14 @@ def lint(root: Path, allowlist: Path, today: dt.date) -> list[str]:
             lines[(p, s, k)].append(ln)
     allowed = {}
     findings = trigger_findings(root) + marker_findings + single_findings
+    if os.path.realpath(allowlist) == os.path.realpath(DEFAULT_ROOT / ALLOWLIST):   # this checkout's own file only
+        findings += allowlist_format_findings(allowlist, allow_name)
     for r in rows:
         key = (r["path"], r["scope"], r["kind"])
         if key in allowed:
             findings.append(f"{allow_name}: duplicate row {key}")
         allowed[key] = r
-        if dt.date.fromisoformat(r["expires"]) < today:
+        if "expires" in r and dt.date.fromisoformat(r["expires"]) < today:
             findings.append(f"{r['path']}: {r['scope']} {r['kind']}: allowlist row EXPIRED {r['expires']} "
                             f"(route it through alloc_client, or renew the row with a reason)")
     for key, n in sorted(ungated.items()):
@@ -2167,13 +4167,69 @@ def lint(root: Path, allowlist: Path, today: dt.date) -> list[str]:
         if n < r["count"]:
             findings.append(f"{r['path']}: {r['scope']} {r['kind']}: allowlist row is stale (count {r['count']}, "
                             f"{n} ungated now): lower the count or delete the row (the list only shrinks)")
+    findings += class_findings(root, rows, sites)
+    door_rows = load_door_sites(root)
     findings += door_findings(root, rows, every)
+    findings += door_site_findings(root, door_rows)
+    if only is not None:
+        known = set(scan_files(root)) | {r["path"] for r in rows} | {r["path"] for r in every.values()} \
+            | {r["path"] for r in door_rows}
+        findings = [f for f in findings if not ((o := f.split(":", 1)[0]) in known and o not in only)]
     return findings
+
+
+# t_6ba9f9f3: on a pull_request run lint_scope fails only findings in the PR's own files, yet the head was parsed whole
+# (187 s mean on PR runs, all of it py_sites). A finding on path p depends on p's bytes, p's allowlist/door rows, the
+# singleton rows and every pragma, the lint code and its helpers, and the date. With all of those unchanged except
+# p's rows and p's bytes, p's findings at head equal base's, so lint_scope prints them as INFO: parsing p cannot
+# change the verdict. pr_scan_set is the set that CAN: the PR's changed paths (lint_scope adds the paths whose
+# allowlist rows changed), every tracked symlink (its target may have changed; rule S then grades the run full),
+# every path that is not plain (RULE P fails its findings even when pre-existing). It answers None (whole tree,
+# today's scan) when a helper that decides WHAT is scanned changes, or when a changed file carries a singleton pragma
+# at head or base (a pragma's row and its use count are read across files). The lint file, lint_scope.py, the
+# singletons and door-sites files are lint_scope inputs: a change there is already full mode.
+PR_SCAN_HELPERS = ("scripts/lib/scan_scope.py", "scripts/lib/fleet_root.py", "scripts/lib/external_roots.py",
+                   "config/external-roots.json")
+PR_SCAN_ENV = "SPAWN_SITE_PR_SCAN"          # =full: the whole-tree PR scan again (the off switch)
+PR_ONLY_ENV = "SPAWN_SITE_SCAN_ONLY_FILE"   # internal: the scan set handed to lint_scope's base run (NUL-separated)
+
+
+def _scannable_name(f: str) -> bool:
+    """scan_files' path test without reading the file (an extensionless path counts): a superset, so it only widens."""
+    if EXCLUDE.search(f) or not is_live_source(f):
+        return False
+    return f.endswith(SCAN_EXT) or (f.split("/", 1)[0] in EXTLESS_DIRS and "/" in f
+                                    and "." not in f.rsplit("/", 1)[-1])
+
+
+def pr_scan_set(root: Path, sc, row_paths=()) -> tuple[set | None, str]:
+    """(the paths to parse on a PR run, why) or (None, why) for the whole tree. sc: the lint_scope.Scope (pr mode)."""
+    if os.environ.get(PR_SCAN_ENV, "").strip().lower() == "full":
+        return None, f"{PR_SCAN_ENV}=full"
+    changed, base = set(sc.changed), sc.base
+    helpers = sorted(changed.intersection(PR_SCAN_HELPERS))
+    if helpers:
+        return None, f"this PR changes scan-set helper(s) {', '.join(helpers)}"
+    for rev in (base, "HEAD"):
+        p = subprocess.run(["git", "-C", str(root), "grep", "--threads=4", "-l", "-z", "-F", "-e", SINGLETON_PREFIX, rev],
+                           capture_output=True, timeout=300)
+        if p.returncode not in (0, 1):
+            return None, f"git grep {rev[:12]} rc {p.returncode}"
+        hits = {n.split(":", 1)[1] for n in p.stdout.decode("utf-8", "surrogateescape").split("\0") if ":" in n}
+        hit = sorted(f for f in hits & changed if _scannable_name(f))
+        if hit:
+            return None, f"this PR changes a file carrying a singleton pragma ({hit[0]})"
+    import lint_scope
+    files, tracked = scan_files(root), sc.tracked()
+    only = changed | {f for f in (*files, *row_paths) if f not in tracked or not lint_scope.plain(f)
+                      or lint_scope.symlink_hazard(root, f, changed)}
+    return only, f"{len(changed)} changed path(s), {len(only)} parsed"
 
 
 def seed(root: Path, allowlist: Path) -> int:
     try:
-        read, sites = collect_sites(root, strict=True)
+        skipped = {}
+        read, sites = collect_sites(root, strict=True, skipped=skipped)
     except OSError as e:
         print(f"lint-spawn-site: read error during seed ({e}); refusing to write {allowlist}", file=sys.stderr)
         return 2
@@ -2183,30 +4239,35 @@ def seed(root: Path, allowlist: Path) -> int:
     old = {}
     if allowlist.exists():
         old = {(r["path"], r["scope"], r["kind"]): r for r in json.loads(allowlist.read_text(encoding="utf-8"))["sites"]}
-    c = Counter((p, s, k) for p, s, k, _, g in sites if not g)
+    no_row = no_row_sites(root, sites)
+    c = Counter(x[:3] for x in sites if not x[4] and x not in no_row)
     rows = []
     for (p, s, k), n in sorted(c.items()):
         o = old.get((p, s, k), {})
-        rows.append({"path": p, "scope": s, "kind": k, "count": n, "reason": o.get("reason", SEED_REASON),
-                     "expires": o.get("expires", SEED_EXPIRES)})
+        row = {"path": p, "scope": s, "kind": k, "count": n, "reason": o.get("reason", SEED_REASON)}
+        row.update({"class": o["class"]} if "class" in o else {"expires": o.get("expires", SEED_EXPIRES)})
+        rows.append(row)
+    # t_0723a402: a link into an absent external root was not read; its rows stay as they are, never dropped
+    rows = sorted(rows + [r for k, r in old.items() if k[0] in skipped and k not in c],
+                  key=lambda r: (r["path"], r["scope"], r["kind"]))
     doc = {"_doc": ("Spawn-site allowlist for scripts/lint-spawn-site.py (Router Core spec v5 §7.1, card t_3ca3dbc6). "
                     "Each row grandfathers up to `count` spawns of (path, scope, kind) that do not go through "
                     "alloc_client / placement.admit, until `expires`. The seeded rows are the Card B cutover "
                     "inventory. Never add a row for new code; the lint fails a stale row, so the list only shrinks."),
            "schema": 1, "sites": rows}
     allowlist.parent.mkdir(parents=True, exist_ok=True)
-    allowlist.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    allowlist.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")   # canonical (allowlist_format_findings)
     print(f"seeded {len(rows)} rows ({sum(c.values())} spawns) -> {allowlist}")
     return 0
 
 
-def differential(roots, base_ref: str) -> tuple[str, list]:
+def differential(roots, base_ref: str, git_root: Path | None = None) -> tuple[str, list]:
     """The ratchet's own invariant: this lint finds every spawn site the BASE lint finds (distinct (path, line,
     kind)) under each root: the real tree AND the selftest fixture corpus, so a shape class the tree happens not to
     contain is still measured (#4330 r5, r7 c649f6e76616). Returns (status, missing): status is 'skip: ...' when
     the base lint cannot be read or is this file byte for byte."""
     roots = [roots] if isinstance(roots, Path) else list(roots)
-    root = roots[0]
+    root = git_root or roots[0]
     try:
         p = subprocess.run(["git", "-C", str(root), "show", f"{base_ref}:scripts/lint-spawn-site.py"],
                            capture_output=True, timeout=60)
@@ -2220,13 +4281,100 @@ def differential(roots, base_ref: str) -> tuple[str, list]:
     mod.__dict__["__file__"] = __file__
     exec(compile(p.stdout, f"{base_ref}:scripts/lint-spawn-site.py", "exec"), mod.__dict__)
     missing: set = set()
+    dropped: list = []
+    DIFF_COUNTS[:] = [0, 0]
     for r in roots:
         _, base = mod.collect_sites(r)
         _, mine = collect_sites(r)
         have = {(f, ln, k) for f, _, k, ln, _ in mine}
-        missing |= {(f, ln, k) for f, _, k, ln, _ in base
-                    if (f, ln, k) not in have and not _noconnect_line(r, f, ln, k)}
-    return "ran", sorted(missing)
+        DIFF_COUNTS[0] += len({(f, ln, k) for f, _, k, ln, _ in base})
+        DIFF_COUNTS[1] += len(have)
+        lost = {(f, ln, k) for f, _, k, ln, _ in base if (f, ln, k) not in have and not _noconnect_line(r, f, ln, k)}
+        whys: dict = {}
+        for f, ln, k in sorted(lost):   # t_667c1690: a site the command-position rule drops must say why
+            if f not in whys:
+                whys[f] = _drop_reasons(r, f)
+            why = whys[f].get(ln)
+            if why:
+                dropped.append((f if r == root else f"{r.name}/{f}", ln, k, why))
+                lost.discard((f, ln, k))
+        missing |= lost
+    DIFF_DROPS[:] = dropped
+    return f"ran ({len(dropped)} dropped by the command-position rule, each with its reason)", sorted(missing)
+
+
+DIFF_DROPS: list = []   # (file, line, kind, why) of the last differential() run
+DIFF_COUNTS: list = [0, 0]   # distinct (path, line, kind) sites: [base lint, this lint] of the last run
+# Drops the automatic reasons cannot name, each read at its site by a person (t_667c1690): {path: {sha256[:12] of the
+# stripped line: why}}. A changed line no longer matches, so its drop is missing again until someone re-reads it.
+DROP_REVIEWED = {
+    # t_6e5d04b6: quoted text whose command is neither in DROP_ARG_OK nor a quiet file function, read at the site
+    "fleet/claude-cli-forwarder.sh": {
+        "0a7f14a70db6": "a python print(f\"..\") message inside a heredoc (`connect_via: ssh` is a config value)"},
+    "fleet/greenbone/install.sh": {"aa6c6272fa97": "the ufw rule's comment text ('greenbone self-scan ssh')"},
+    "scripts/ace-ai-ops-drift-nightly.sh": {
+        "9aa383736d41": "the reason argument of the run contract's `blind` verb (`ssh 255 to ..` is prose)"},
+    "scripts/boost-exit-check.sh": {"97967342651e": "the $NOTIFY --send page text (`Kill it: ssh ..` is advice)"},
+    "scripts/cliproxy-lineage-probe.sh": {
+        "2f1cebfd0a88": "the argument of note_issue, which appends it to probe_issues (a page text)"},
+    "fleet/dgx-spark/serve/glm-serve-config.sh": {
+        "cd7582fbefa1": "an echo message after the multi-line remote script closes (`ssh failed` is prose)"},
+    "fleet/dgx-spark/serve/glm-serve-mtp.sh": {
+        "ae8e5ea83312": "an echo message after the multi-line remote script closes (`ssh failed` is prose)"},
+    "scripts/fleet-drift-watch.sh": {
+        "f97f5b65b510": "a row of the multi-line HOSTS='..' data string (`deploy with: ssh ..` is a hint text)"},
+    "scripts/owner-worker-setup.sh": {
+        "2956a32b4684": "the <desc> argument of write_if_differs: a label act prints",
+        "3d965afe9dca": "the <desc> argument of write_if_differs: a label act prints",
+        "0830e7f5ba7e": "the <desc> argument of write_if_differs: a label act prints",
+        "0d948d6b5b8f": "the <desc> argument of write_if_differs: a label act prints",
+        "3e122ff51304": "the <name> argument of check (shifted off before \"$@\" runs): a label it prints",
+        "9e3e1ab4998e": "a sed s/// replacement (`note: worker ssh routes:` is a label prefix)",
+        "edb89a5f75ca": "a sed s/// replacement (`note: worker ssh routes:` is a label prefix)"},
+    "scripts/parakeet-asr-watchdog.sh": {
+        "25e1c08ba85f": "a line of the multi-line _pk_dbody page text (`Fix: ssh the host` is advice)"},
+}
+# an argument of these commands is text, a name or an operand, never a command the base lint should have counted
+DROP_ARG_OK = frozenset(("echo", "printf", "print", "say", "log", "_log", "warn", "info", "die", "err", "error",
+                         "usage", "note", "fail", "fatal", "read", "local", "declare", "typeset", "export", "readonly",
+                         "[", "[[", "test", "case", "for", "systemctl", "grep"))
+SH_SQ_SUBST = re.compile(r"'[^']*(?:\$\(|`)[^']*'")
+SH_ESC_SUBST = re.compile(r"\\\$\(|\\`")
+
+
+def _drop_reasons(root: Path, f: str) -> dict:
+    """{line: why} for the program words of shell file ``f`` the command-position rule drops WITH a reason a
+    reviewer accepts: text (a message, a quoted command word), a name or test operand, a bare or quoted argument of a
+    command in DROP_ARG_OK or of a function of this file that does not run its arguments, git's transport, an ssh `host` holding
+    `=`, or a $( .. ) inside single quotes or escaped. Any other drop (an argument of an unknown command: it may be a wrapper the
+    rule does not know) gets no reason, so the differential counts it missing."""
+    try:
+        text = (root / f).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    if is_python(f, text):
+        return {}
+    drops: dict = {}
+    sh_sites(text, drops)
+    defined = {m.group(2) or m.group(4) for m in map(SH_FUNC.match, text.split("\n")) if m} | {
+        m.group(1) for m in map(SH_ONE_LINE_FUNC.match, text.split("\n")) if m}
+    quiet = defined - _sh_exec_funcs(text)
+    out = {}
+    for ln, why in drops.items():
+        # a bare or a QUOTED argument (t_6e5d04b6: `in_guest "ssh h job"` runs its quoted text) names its command
+        w = why.split("`")[1] if why.startswith(("an argument of `", "quoted text, an argument of `")) else None
+        if w is None or w in DROP_ARG_OK or w in quiet:
+            out[ln] = why + (", a function of this file that does not run its arguments" if w in quiet else "")
+    lines = text.split("\n")
+    for i, line in enumerate(lines, 1):
+        rev = DROP_REVIEWED.get(f, {}).get(hashlib.sha256(line.strip().encode()).hexdigest()[:12])
+        if i in drops and i not in out and rev:
+            out[i] = f"reviewed: {rev}"
+        if i not in out and i not in drops and SH_SQ_SUBST.search(line):
+            out[i] = "a $( .. ) or backtick inside single quotes (text, never run)"
+        if i not in out and i not in drops and SH_ESC_SUBST.search(line):
+            out[i] = "an escaped \\$( .. ) or backtick (text, never run)"
+    return out
 
 
 PY_SSH_NOCONNECT = re.compile(r"""["'](?:/usr/bin/)?ssh["']((?:\s*,\s*["'][^"']*["'])+)""")
@@ -2257,6 +4405,12 @@ ONESHOT_WHY = "operator runs this by hand to enroll one fixed appliance"
 ONESHOT_SH = f"#!/bin/bash\n# spawn-site-oneshot: {ONESHOT_WHY}\nssh -o BatchMode=yes root@192.168.1.5 'ha info'\n"
 ONESHOT_PY = (f"#!/usr/bin/env python3\n# spawn-site-oneshot: {ONESHOT_WHY}\nimport subprocess\n"
               "subprocess.run(['ssh', '-o', 'BatchMode=yes', 'root@192.168.1.5', 'ha info'])\n")
+READPROBE_WHY = "scheduled monitor reads SMART counters with a fixed read-only script; places no work"
+READPROBE_PY = (f"#!/usr/bin/env python3\n# SCHEDULE: cron */15 * * * *\n# spawn-site-readprobe: _read {READPROBE_WHY}\n"
+                "import subprocess\n\ndef _read(h, script):\n"
+                "    subprocess.run(['ssh', '-o', 'BatchMode=yes', h, 'bash -s'], input=script)\n")
+READPROBE_SH = (f"#!/bin/bash\n# SCHEDULE: every 15m\n# spawn-site-readprobe: read_host {READPROBE_WHY}\n"
+                "read_host() {\n  ssh -o BatchMode=yes \"$1\" 'cat /proc/loadavg'\n}\n")
 # Prism 10dea09c29d3: a bare MENTION of the reservation (here: removing it) is not proof of gating
 PR2_ENV_U_MENTION = "import subprocess\n\ndef go(h):\n    subprocess.run(['ssh', h, 'env -u ALLOC_RESERVATION docker run image'])\n"
 PR2_DICT_ENV = ("import subprocess\nimport alloc_client\n\ndef go(job):\n    d, rid = alloc_client.admit('x', job_id=job)\n"
@@ -2377,7 +4531,7 @@ PR8_IFEXP_MUT = ("import os, subprocess\n\ndef go(rid):\n    env = dict(os.envir
 PR8_EVAL_ORDER = ("import subprocess\n\ndef go():\n    env = {}\n"
                   "    env.update(ALLOC_RESERVATION=subprocess.check_output(['ssh', 'ci-box', 'job'], env=env))\n")
 PR8_WHILE_TEST = ("import subprocess\n\ndef go():\n    cmd = ['echo', 'ready']\n    while subprocess.call(cmd) == 0:\n"
-                  "        cmd = ['ssh', 'ci-box', 'true']\n")
+                  "        cmd = ['ssh', 'ci-box', 'job']\n")
 PR8_DEFAULT_ARG = "import subprocess\n\ndef launch(proc=subprocess.Popen(['ssh', 'ci-box', 'job'])):\n    return proc\n"
 PR8_DECORATOR = "import subprocess\n\n@register(subprocess.run(['docker', 'run', 'img']))\ndef go():\n    pass\n"
 PR8_EXTEND = "import subprocess\n\ndef go():\n    cmd = []\n    cmd.extend(['ssh', 'ci-box', 'job'])\n    subprocess.run(cmd)\n"
@@ -2439,6 +4593,54 @@ INJ_FAKE_OTHER_DEFAULT = "def fake(*a, **k):\n    return 0\n\ndef go(h, run=fake
 INJ_SHADOWED = ("import subprocess\n\ndef outer(h, run=subprocess.run):\n    def inner(run):\n"
                 "        run(['ssh', h, 'job'])\n    return inner\n")
 INJ_ECHO = "import subprocess\n\ndef go(run=subprocess.run):\n    run(['echo', 'ssh'])\n"
+# t_72312655: an ssh argv HANDED to an executor is a spawn of the function that built it (nas-bmc-sampler shape)
+HAND_RUNNER_ARG = ("import subprocess\n\ndef _send(argv, runner):\n    return runner(argv, capture_output=True)\n\n"
+                   "def reset(*, runner=subprocess.run):\n"
+                   "    argv = ['/usr/bin/ssh', '-n', 'apollo@10.37.10.159', 'sudo -n ipmitool mc reset cold']\n"
+                   "    return _send(argv, runner)\n")
+HAND_EXEC_DEFAULT = ("import subprocess\n\ndef _go(argv, run=subprocess.run):\n    return run(argv)\n\n"
+                     "def reset():\n    return _go(['ssh', 'nas', 'reboot'])\n")
+HAND_LOGGED = ("import logging, subprocess\nlog = logging.getLogger()\n\n"
+               "def show(runner=subprocess.run):\n    argv = ['ssh', 'nas', 'reboot']\n"
+               "    log.info('would run %s', argv)\n    print(argv)\n    return argv == ['ssh', 'nas', 'reboot']\n")
+HAND_ECHO = ("import subprocess\n\ndef _send(argv, runner):\n    return runner(argv)\n\n"
+             "def go(runner=subprocess.run):\n    return _send(['echo', 'ssh', 'nas'], runner)\n")
+# t_836987d2: an ssh argv handed to a file-local helper that runs ITS PARAMETER through subprocess (no runner default)
+EXEC_DIRECT = ("import subprocess\n\ndef _run(argv, timeout=30):\n"
+               "    return subprocess.run(argv, capture_output=True, timeout=timeout)\n\n"
+               "def reset():\n    return _run(['ssh', 'nas', 'reboot'], timeout=60)\n")
+EXEC_METHOD = ("import subprocess\nSSH = ['ssh', '-o', 'BatchMode=yes']\n\nclass Nas:\n"
+               "    def _ssh(self, script):\n        return run(SSH + ['nas', script])\n\n"
+               "def run(cmd, data=None):\n    return subprocess.run(list(cmd), input=data)\n")
+EXEC_SELF = ("import subprocess\n\nclass Box:\n    def _x(self, argv):\n        return subprocess.run(argv)\n\n"
+             "    def go(self):\n        return self._x(['ssh', 'h', 'uptime'])\n")
+EXEC_CHAIN = ("import subprocess\nSSH = ['ssh', '-n']\n\ndef _run(argv):\n    return subprocess.run(argv)\n\n"
+              "def _go(cmd, t=5):\n    return _run(cmd + ['--'])\n\ndef reset():\n    return _go(SSH + ['nas', 'reboot'])\n")
+EXEC_LAMBDA = ("import subprocess\nrun = lambda a: subprocess.run(a)\n\n"
+               "def reset():\n    return run(['ssh', 'nas', 'reboot'])\n")
+EXEC_DOCKER = ("import subprocess\n\ndef _ssh(argv):\n    return subprocess.run(argv)\n\n"
+               "def start():\n    return _ssh(['ssh', 'nas', 'docker run img'])\n")
+EXEC_NEG = ("import subprocess, logging\nlog = logging.getLogger()\n\n"
+            "def _run(argv, label=None):\n    log.info('%s', label)\n    return subprocess.run(argv)\n\n"
+            "def note(msg):\n    log.info('%s', msg)\n\n"
+            "def show(client):\n    _run(['ls', '-l'], label=['ssh', 'nas', 'reboot'])\n"
+            "    _run(['echo', 'ssh', 'nas'])\n    note(['ssh', 'nas', 'reboot'])\n"
+            "    client._run(['ssh', 'nas', 'reboot'])\n")
+# t_836987d2 same-class rule: `self.run(..)` is a handoff only when run is an executor of the caller's own class
+EXEC_CLS_COLLIDE = ("import subprocess\n\nclass Worker:\n    def run(self, argv):\n        return subprocess.run(argv)\n\n"
+                    "class Preview:\n    def run(self, argv):\n        print(argv)\n\n"
+                    "    def show(self):\n        self.run(['ssh', 'nas', 'uptime'])\n")
+# ACCEPTED LIMIT (operator cut, t_836987d2): an executor inherited from a base is not counted, so this reads GREEN
+EXEC_CLS_INHERIT = ("import subprocess\n\nclass Base:\n    def run(self, argv):\n        return subprocess.run(argv)\n\n"
+                    "class Child(Base):\n    def go(self):\n        self.run(['ssh', 'nas', 'reboot'])\n")
+EXEC_CLS_NESTED = ("import subprocess\n\nclass Outer:\n    class Inner:\n        def run(self, argv):\n"
+                   "            return subprocess.run(argv)\n\n        def go(self):\n"
+                   "            self.run(['ssh', 'nas', 'reboot'])\n")
+EXEC_CLS_OUTER = ("import subprocess\n\nclass Outer:\n    def run(self, argv):\n        return subprocess.run(argv)\n\n"
+                  "    class Inner:\n        def go(self):\n            self.run(['ssh', 'nas', 'reboot'])\n")
+# Prism 8c46b1d3ee7e: an inline conditional argv handed to a helper keeps its ssh arm
+EXEC_IFEXP = ("import subprocess\n\ndef _run(argv):\n    return subprocess.run(argv)\n\n"
+              "def go(h, remote):\n    _run(['ssh', h, 'job'] if remote else ['true'])\n")
 # t_f7b70a42: the 10 Prism findings of the router-core re-pin wave (hermes-agent#2259, prism-router#683,
 # fleet-ops-scripts#285), each fixture verbatim from the reader repro (var/oneshot/desk-t_6b4d3881/repro.py)
 RP_DEF_BODY_LEAK = ("import subprocess\nfrom functools import partial\nfrom subprocess import run\ndef unused():\n"
@@ -2476,7 +4678,10 @@ RP_SHADOWED_ALIAS = ("import subprocess\nrunner = subprocess.run\ndef fake(*a, *
 RP_LOCAL_ALIAS_CHAIN = ("import subprocess\ndef go():\n    runner = subprocess.run\n    invoke = runner\n"
                         "    invoke(['ssh', 'ci-box', 'job'])\n")
 PY_NOT = ("import subprocess\nsubprocess.run(['ssh-keygen', '-t', 'ed25519'])\nsubprocess.run(['git', 'push'])\n"
-          "subprocess.run(['ssh', '-G', 'ci-box'], capture_output=True)\n")
+          "subprocess.run(['ssh', '-G', 'ci-box'], capture_output=True)\n"
+          "subprocess.run(ssh_run.ssh_cmd('remi@100.84.24.94', 'job'), timeout=9)\n")
+SSH_CMD_FLEET = ("import subprocess\nh = '100.84.24.94'\nsubprocess.run(ssh_run.ssh_cmd('ace@ci-box', 'job'), timeout=9)\n"
+                 "subprocess.run(ssh_run.ssh_cmd(h, 'job'), timeout=9)\nsubprocess.run(ssh_run.ssh_cmd('100.84.24.94x', 'job'))\n")
 # t_dbe07131: a G inside an option operand (`-oGSSAPIAuthentication=no`, `-i G`) is not -G; still a spawn
 SSH_G_OPERAND = ("#!/usr/bin/env bash\nssh -oGSSAPIAuthentication=no ci-box uptime\n")
 # Prism a95bfcad2fce: only ssh's option prefix (up to the host) can exempt; a remote command's -G/-V is still a spawn
@@ -2497,6 +4702,9 @@ SSH_TAG_OPERAND_PY = "import subprocess\nsubprocess.run(['ssh', '-P', '-G', 'ci-
 SSH_QUOTED_OPT_THEN_G = '#!/usr/bin/env bash\nssh -o "ConnectTimeout=5" -G ci-box\n'
 # the -G is literal and the host operand after it may expand: still config resolution (mem0-offhost-watchdog.sh)
 SSH_G_EXPANDED_HOST = '#!/usr/bin/env bash\nip="$(ssh -G "$HOST" 2>/dev/null | awk \'$1=="hostname"{print $2}\')"\n'
+# t_bc499ac6: the two fleetw-provision.sh lines that read as ssh spawns on #14467 (generic shell ssh rule)
+SH_PARAM_MSG = ("#!/bin/bash\nx() { cat <<'ALIAS'\nset -eu\nn=$1; ip=$2; d=${3:?worker ssh dir}\nALIAS\n}\n"
+                "item=$1; hn=$2; d=${3:?worker ssh dir}; tok=${4:?op token}\n")
 
 
 # Prism round 1 on #6512
@@ -2624,8 +4832,8 @@ RP_LOOP_DICT_OTHER_KEY = ("import subprocess\ndef go():\n    for cmd in [{'a': [
                           "        subprocess.run(cmd['a'])\n")
 
 
-# fixtures where the BASE lint reports a site that is not a spawn, fixed on purpose: kept out of the differential
-# corpus (each is a GREEN case above, so the fix itself is still gated)
+# fixtures where the BASE lint reports a site that is not a spawn, fixed on purpose (each is a GREEN case above, so
+# the fix itself is gated)
 # t_e9b7716d: the 5 Prism P1s on prism-router#597 still real at hermes-home main b9d8ad62
 RP_DYN_POP = ("import subprocess\nrid = 'x'\nbase = {'ALLOC_RESERVATION': rid}\nchild = base.copy()\n"
               "key = 'ALLOC_RESERVATION'\nchild.pop(key)\nsubprocess.run(['docker', 'run', 'img'], env=child)\n")
@@ -2691,7 +4899,249 @@ RP_WITH_IN_LOOP_BREAK = ("import contextlib, subprocess\nenv = dict(ALLOC_RESERV
 SH_CONT_TWO_SSH = '#!/usr/bin/env bash\nbash -c "ssh ci-box one; \\\nssh ci-box two"\n'
 SH_CONT_SSH_DOCKER = "#!/usr/bin/env bash\nbash -c 'ssh ci-box job; \\\ndocker run image'\n"
 
-DIFF_FP_FIXED = frozenset((RP_SHADOWED_ALIAS, RP_EXPORT_RHS_LOCAL, RP_EXPORT_RHS_LOCAL_NONLOCAL))
+# t_d365f4fd: argv bound in a function and spawned in a NESTED def (notes-sync-watch _look.once, voice-host-drift
+# probe_host._run): the closure scope sees the enclosing function's argv bindings, minus the names it binds itself
+CL_CLOSURE = ("import subprocess\n\ndef look(t):\n    argv = ['ssh', '-o', 'BatchMode=yes', t, 'job']\n"
+              "    def once():\n        return subprocess.run(argv, capture_output=True)\n    return once()\n")
+CL_STAR_CLOSURE = ("import subprocess\n\ndef look(t, wl):\n"
+                   "    opts, cmd = (wl.ssh_opts(), wl.guard('x')) if wl else ([], 'x')\n"
+                   "    argv = ['ssh', '-o', 'BatchMode=yes', *opts, t, cmd]\n"
+                   "    def once():\n        return subprocess.run(argv, capture_output=True)\n    return retry(once)\n")
+CL_CLOSURE_GATED = ("import os, subprocess\nimport alloc_client\n\ndef look(t, job):\n"
+                    "    rid = alloc_client.admit('x', job_id=job).reservation_id\n    argv = ['ssh', t, 'job']\n"
+                    "    def once():\n        return subprocess.run(argv, env={**os.environ, 'ALLOC_RESERVATION': rid})\n"
+                    "    return once()\n")
+CL_LOCAL_REBIND = ("import subprocess\n\ndef look(t):\n    argv = ['ssh', t, 'job']\n"
+                   "    def once():\n        r = subprocess.run(argv)\n        argv = ['echo', 'hi']\n        return r\n"
+                   "    def twice(argv):\n        return subprocess.run(argv)\n    return once(), twice(['echo'])\n")
+CL_DICT_REBIND = ("import subprocess\ncfg = {}\n\ndef look(t):\n    cmds = cfg = {'a': ['ssh', t, 'job']}\n"
+                  "    def once(cmds):\n        return subprocess.run(cmds['a'])\n"
+                  "    def twice():\n        global cfg\n        return subprocess.run(cfg['a'])\n"
+                  "    return once({'a': ['echo']}), twice()\n")
+CL_CLASS_BODY = ("import subprocess\n\ndef outer():\n    class K:\n        argv = ['ssh', 'ci-box', 'job']\n"
+                 "        def go(self):\n            return subprocess.run(argv)\n    return K\n")
+
+# t_667c1690 command position: the shapes of the 27 false-positive allowlist rows t_6b69ae2c read (fleet-autodeploy,
+# ci-runner-relay-common, prism-ingress, mba-backup-enumerate, boost-exit-check, dell-admin-install, autocommit,
+# live-tree-git-maint, main-protection-proof, fleet-drift-watch, claude-cli-front-posture, claude-cli-forwarder,
+# gbrain-deploy-parity, ha-mcp-alert, test-prism-requeue, test_lint_gateway_install_verbs, fleet-power-down). None is a
+# spawn: GREEN with no rows.
+CP_FP_SH = (
+    "#!/usr/bin/env bash\n"
+    "host_rows() {\n  local repo=\"$1\" n i alias ssh ssh_user owner co svc\n"
+    "  while IFS='|' read -r alias ssh ssh_user owner co svc; do :; done\n"
+    "  IFS='|' read -r ssh su ow co <<< \"$probe\"\n}\n"
+    "if [ \"$transport\" = ssh ] && [ \"$absence\" = required ]; then :; fi\n"
+    "\"$NOTIFY\" --send \"backup enumeration FAILED (ssh rc=$rc as ${SSH_USER}). Runbook residual still open.\"\n"
+    "\"$NOTIFY\" --send \"worker OUTLIVED the sync (watchdog couldn't see exit). Kill it: ssh root@10.0.0.9 then "
+    "temp-cron 'systemd-run /tmp/x.sh' as root.\"\n"
+    "else echo \"dell: FAIL (pinned ssh -l $DUSER $DELL)\"; rc=2; fi\n"
+    "why=\"$why a stale ControlMaster holding the port: ssh -O exit <host>)\"\n"
+    "export GIT_SSH_COMMAND=\"ssh -o BatchMode=yes\"\n"
+    "GIT_SSH_COMMAND=\"ssh -o BatchMode=yes -o ConnectTimeout=15\" \\\n  git -C \"$D\" fetch -q origin\n"
+    "ssh_push(){ env -u GIT_CONFIG_COUNT GIT_SSH_COMMAND=\"ssh -o BatchMode=yes\" git push \"git@github.com:$R.git\" \"$1\"; }\n"
+    "python3 - \"$HOST\" <<'PY' || { echo \"REFUSED: $HOST is not an ssh row\" >&2; exit 2; }\n"
+    "ssh = h.get(\"ssh\") or \"LOCAL\"\nif ssh == \"LOCAL\":\n"
+    "    print(\"ERR row %r host %r is not a plain ssh host/alias\" % (key, host)); sys.exit(0)\nPY\n"
+    "if ! { systemctl reload ssh 2>/dev/null || systemctl reload sshd; }; then :; fi\n"
+    "page --text \"Prism dead. Fix: launchctl kickstart -k gui/\\$(id -u)/$LABEL; check: curl x\"\n"
+    "add \"serve pid $PID started early: running stale code; \\`launchctl kickstart -k gui/\\$(id -u)/x\\` to reload\"\n"
+    "BODY=$'ha-mcp is down\\nRecovery: `ssh root@'\"$HAOS_HOST\"$' -p 22222 \\'ha apps restart x\\'`'\n"
+    "ckeq \"T2 ssh targets pool-x9\" \"$(cat \"$SSH_CALLS\")\" \"host=pool-x9\"\n"
+    "for v in 'hermes gateway install' \\\n         'ssh pool-x9-lan \"hermes gateway install\"'; do :; done\n"
+    "if nc -z -G 3 \"$addr\" 22; then s=\"SSH UP\"; else s=\"ssh down\"; fi\n"
+    "say \"  $addr: $s\"\n"
+    "fatal() { echo \"$2\" >&2; exit \"$1\"; }\n"
+    "st=\"$(cat /tmp/x)\" || fatal 3 \"cannot read the box lease on $H (ssh failed); refusing blind.\"\n"
+    "echo \"    && p=\\$(ssh truenas_admin@10.0.0.9 grep ^X=. $D/f.env) && [ -n \\\"\\$p\\\" ] \\\\\"\n"
+    "python3 -c 'print(\"%s UNREADABLE (ssh or probe failed)\" % n)'\n")
+# ...and the real spawn shapes the rule must keep: 9 ungated ssh sites (a function of this file as a wrapper, `--`,
+# a $VAR timeout, a multi-line $(ssh .., rsync -e, a helper variable run as a command, a check() script string,
+# a sudo path, a `$(..)` inside a message)
+CP_KEEP_SH = (
+    "#!/usr/bin/env bash\n"
+    "x() { \"$@\"; }\ncheck() { eval \"$2\"; }\n"
+    "x ssh -o BatchMode=yes h1 job\n"
+    "ledger_wrap --path a -- ssh -o BatchMode=yes h2 job\n"
+    "\"$TIMEOUT_BIN\" 60 ssh -o BatchMode=yes h3 job\n"
+    "out=\"$(ssh -o BatchMode=yes \"$h4\" \"\nuptime\")\"\n"
+    "rsync -a -e \"ssh -i k\" src h5:dst\n"
+    "SSH=\"ssh -o BatchMode=yes h6\"\n$SSH job\n"
+    "check \"name\" \"ssh -o BatchMode=yes h7 job\"\n"
+    "sudo /usr/bin/ssh -o BatchMode=yes h8 job\n"
+    "echo \"load: $(ssh -o BatchMode=yes h9 cat /proc/loadavg)\"\n")
+# t_667c1690 refusal gate (main-train-step.sh build_docker_argv)
+RF_GATED = ('#!/usr/bin/env bash\nbuild() {\n  [ -n "${ALLOC_RESERVATION:-}" ] || { echo "no reservation" >&2; return 2; }\n'
+            '  ARGV=(docker run --rm img)\n}\n')
+RF_AFTER = ('#!/usr/bin/env bash\nbuild() {\n  ARGV=(docker run --rm img)\n'
+            '  [ -n "${ALLOC_RESERVATION:-}" ] || { echo "no reservation" >&2; return 2; }\n}\n')
+RF_NO_EXIT = ('#!/usr/bin/env bash\nbuild() {\n  [ -n "${ALLOC_RESERVATION:-}" ] || { echo "no reservation" >&2; }\n'
+              '  ARGV=(docker run --rm img)\n}\n')
+RF_OTHER_SCOPE = ('#!/usr/bin/env bash\n[ -n "${ALLOC_RESERVATION:-}" ] || { echo "no reservation" >&2; exit 2; }\n'
+                  'build() {\n  ARGV=(docker run --rm img)\n}\n')
+# t_667c1690 row classes
+RC_PY_PROBE = "import subprocess\n\ndef _read(h):\n    return subprocess.run(['ssh', h, 'cat /proc/loadavg'], timeout=20)\n"
+RC_PY_PROBE_UNBOUNDED = "import subprocess\n\ndef _read(h):\n    return subprocess.run(['ssh', h, 'cat /proc/loadavg'])\n"
+RC_PY_PROBE_HELPER = ("import subprocess\n\ndef _run(argv):\n    return subprocess.run(argv, capture_output=True, timeout=30)\n\n"
+                      "def probe(h):\n    return _run(['ssh', '-o', 'BatchMode=yes', h, 'job'])\n")
+RC_PY_PROBE_REAPED = ("import subprocess\n\ndef stream(h):\n    proc = subprocess.Popen(['ssh', h, 'cat /x'], "
+                      "stdout=subprocess.PIPE)\n    out, _ = proc.communicate(timeout=30)\n    return out\n")
+RC_PY_PROBE_READ_WAIT = ("import subprocess\n\ndef stream(h):\n    proc = subprocess.Popen(['ssh', h, 'cat /x'], "
+                         "stdout=subprocess.PIPE)\n    out = proc.stdout.read()\n    proc.wait(timeout=30)\n    return out\n")
+RC_PY_PROBE_DOCKER = ("import subprocess\n\ndef _read(h):\n    subprocess.run(['ssh', h, 'cat /x'], timeout=5)\n"
+                      "    subprocess.run(['docker', 'run', 'img'])\n")
+RC_SH_PROBE = "#!/bin/bash\nread_host() {\n  timeout 20 ssh -o BatchMode=yes \"$1\" 'cat /proc/loadavg'\n}\n"
+RC_SH_PROBE_CT = "#!/bin/bash\nread_host() {\n  ssh -o BatchMode=yes -o ConnectTimeout=8 \"$1\" 'cat /proc/loadavg'\n}\n"
+RC_SH_PROBE_VAR = ("#!/bin/bash\nSSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes)\nread_host() {\n"
+                   "  ssh \"${SSH_OPTS[@]}\" \"$1\" 'cat /proc/loadavg'\n}\n")
+RC_SH_PROBE_UNBOUNDED = "#!/bin/bash\nread_host() {\n  ssh -o BatchMode=yes \"$1\" 'cat /proc/loadavg'\n}\n"
+RC_SH_CONTROL = "#!/bin/bash\nrestart() {\n  ssh -o BatchMode=yes \"$1\" 'sudo systemctl restart x'\n}\n"
+NO_ROW_SH = "#!/bin/bash\ngo() {\n  ssh \"$1\" true\n}\n"
+NO_ROW_SH_MIXED = "#!/bin/bash\ngo() {\n  ssh \"$1\" true\n  ssh \"$1\" 'python3 /x.py'\n}\n"
+NO_ROW_CASES = (   # (remote command, lint rc with no row)
+    ("test -d /x", 0), ("true", 0), ("id", 0), ("sha256sum /x", 0), ("test -e /x || test -e /y", 0),
+    ("true >/dev/null 2>&1", 0), ("bash -c true", 1), ("python3 -c 1", 1), ("git status", 1), ("rm /x", 1),
+    ("install /x /y", 1), ("hostname", 1), ("test -d /x && make", 1), ("true; bash /x", 1), ("true\nmake", 1),
+    ("true | sh", 1), ("true > /x", 1), ("true >/dev/null make > /x", 1), ("test -n \"$(make)\"", 1), ("id `make`", 1),
+    ("sha256sum <(make)", 1), ("test -e /x#1; make", 1), ("/tmp/true", 1), ("PATH=/tmp true", 1), ("sudo id", 1),
+    ("true & make", 1))
+NO_ROW_ARGS = (   # (local shell words after the host, lint rc with no row): what ssh joins into the remote command
+    ("true '>' /x", 1), ("true \">\" /x", 1), ("true \\> /x", 1), ("true '&&' make", 1), ("true ';' make", 1),
+    ("true \\; make", 1), ("true '|' sh", 1), ("true >/dev/null ';' make", 1), ("true 2>&1 ';' make", 1),
+    ("true >/dev/null 2>&1 &", 1), ("test -d /x", 0), ("test -d /x '||' true", 0), ("test -d /x >/dev/null 2>&1", 0),
+    ("true >\"$log\"", 0), ("true && make", 0), ("< <(true) pwd", 1), ("< <(true; id) pwd", 1), ("> >(true) pwd", 1),
+    ("true > $(mktemp) ';' make", 1), ("true >| /dev/null ';' make", 1), ("true <<<\"$(x)\"", 0))
+RC_SH_CONTROL_PICK = ("#!/bin/bash\nrestart() {\n  h=$(pick_host ci)\n  ssh -o BatchMode=yes \"$h\" 'sudo systemctl restart x'\n"
+                      "}\n")
+RC_PY_CONTROL_PICK = ("import subprocess\n\ndef go(pool):\n    h = choose_host(pool)\n"
+                      "    subprocess.run(['ssh', h, 'sudo systemctl restart x'])\n")
+RC_PY_CONTROL_ALLOC = ("import subprocess\nimport alloc_client\n\ndef go(job):\n    d = alloc_client.place('x', job)\n"
+                       "    subprocess.run(['ssh', d, 'sudo systemctl restart x'])\n")
+RC_SH_CONTROL_DOCKER = ("#!/bin/bash\nrestart() {\n  ssh -o BatchMode=yes \"$1\" 'sudo systemctl restart x'\n"
+                        "  docker run --rm img\n}\n")
+RC_SD_PY = ("import subprocess\nHOST = 'pool-x9'\n\ndef ssh(cmd, host=HOST):\n"
+            "    return subprocess.run(['ssh', host, 'bash -s'], input=open('x-restore-drill-remote.sh').read())\n")
+RC_SD_REMOTE = "#!/bin/bash\ndocker run --rm img\n"
+RC_SD_REG = '{"lanes": {"a": {"drill_max_age_why": "the drill is x-restore-drill (cron 1)"}}}'
+RC_SD_PICK = ("import subprocess\n\ndef ssh(cmd):\n    h = pick_host('drill')\n"
+              "    return subprocess.run(['ssh', h, cmd])\n")
+# Apollo 13:05 on t_667c1690: a class with no expiry is EARNED at the site. The two constructed misses first.
+RC_MISS_DETACH = "#!/bin/bash\nrun() {\n  ssh -o ConnectTimeout=10 \"$1\" 'nohup python3 train.py --epochs 500 &'\n}\n"
+RC_MISS_DETACH_T = "#!/bin/bash\nrun() {\n  timeout 60 ssh -o BatchMode=yes \"$1\" 'nohup python3 train.py --epochs 500 &'\n}\n"
+RC_MISS_BUILD = "#!/bin/bash\nbuild() {\n  ssh pool-x9 'make -j32 all'\n}\n"
+RC_SH_PROBE_LONG = "#!/bin/bash\nread_host() {\n  timeout 600 ssh -o BatchMode=yes \"$1\" 'cat /proc/loadavg'\n}\n"
+RC_SH_PROBE_HIDDEN = "#!/bin/bash\nread_host() {\n  timeout 20 ssh -o BatchMode=yes \"$1\" \"$cmd\"\n}\n"
+RC_SH_PROBE_LOCAL_BG = "#!/bin/bash\nread_host() {\n  timeout 20 ssh -o BatchMode=yes \"$1\" 'cat /x' &\n}\n"
+RC_SH_PROBE_SETSID = "#!/bin/bash\nread_host() {\n  timeout 20 ssh -o BatchMode=yes \"$1\" 'setsid ./job'\n}\n"
+RC_PY_PROBE_LONG = "import subprocess\n\ndef _read(h):\n    return subprocess.run(['ssh', h, 'cat /x'], timeout=900)\n"
+RC_PY_PROBE_PARAM = ("import subprocess\n\ndef _read(h, timeout):\n"
+                     "    return subprocess.run(['ssh', h, 'cat /x'], timeout=timeout)\n")
+RC_PY_PROBE_DEFAULT = ("import subprocess\nLIMIT = 45\n\ndef _read(h):\n    remote = f'cat /srv/{h}.json'\n"
+                       "    return subprocess.run(['ssh', '-o', 'BatchMode=yes', h, remote], timeout=LIMIT)\n")
+RC_PY_PROBE_HIDDEN = "import subprocess\n\ndef _read(h, cmd):\n    return subprocess.run(['ssh', h, cmd], timeout=20)\n"
+RC_PY_PROBE_DOCKER_D = ("import subprocess\n\ndef _read(h):\n"
+                        "    return subprocess.run(['ssh', h, 'docker run -d img'], timeout=20)\n")
+RC_SH_CONTROL_DOCKER_OK = ("#!/bin/bash\nrestart() {\n  ssh -o BatchMode=yes \"$1\" 'docker restart web && docker logs --tail 5 web "
+                           "| tail -3 || true'\n}\n")
+RC_SH_CONTROL_DOCKER_RUN = "#!/bin/bash\nrestart() {\n  ssh -o BatchMode=yes \"$1\" 'docker run --rm img'\n}\n"
+RC_SH_CONTROL_HIDDEN = "#!/bin/bash\nrestart() {\n  ssh -o BatchMode=yes \"$1\" \"$@\"\n}\n"
+RC_PY_CONTROL = ("import subprocess\n\ndef restart(h, unit):\n"
+                 "    subprocess.run(['ssh', h, 'sudo systemctl restart ' + unit], timeout=30)\n")
+RC_PY_CONTROL_PIPE = "import subprocess\n\ndef go(h):\n    subprocess.run(['ssh', h, 'bash -s'], input='make all')\n"
+# exec wrappers are transparent for command position (flock -n /tmp/l ssh host job counts on main and here)
+CP_WRAP_SH = ("#!/bin/bash\nretry() { local n=0; until \"$@\"; do n=$((n+1)); [ $n -lt 3 ] || return 1; done; }\n"
+              "flock -n /tmp/l ssh -o BatchMode=yes h1 job\n"
+              "taskset -c 0-3 ssh -o BatchMode=yes h2 job\n"
+              "chrt -i 0 ssh -o BatchMode=yes h3 job\n"
+              "/usr/bin/flock -w 5 /tmp/l nice -n 10 ssh -o BatchMode=yes h4 job\n"
+              "retry ssh -o BatchMode=yes h5 job\n")
+FH_SSH = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', 'nas', cmd])\n"
+FH_PICK = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', choose_host(), cmd])\n"
+FH_UNIT = "#!/bin/bash\nsystemd-run --unit=census /bin/bash ./census.sh loop\n"
+FH_WHY = "lists the backup folders of the NAS; the folders are only there"
+RC_OWN_ALLOC = "import subprocess\nimport ci_authority\n\ndef ssh(alias, script):\n    return subprocess.run(['ssh', alias, script])\n"
+RC_OWN_ALLOC_NONE = "import subprocess\n\ndef ssh(alias, script):\n    return subprocess.run(['ssh', alias, script])\n"
+# t_6e5d04b6: detach forms the timeout does not bound (ssh -f backgrounds the client; at / batch queue the job)
+RC_SH_PROBE_FORK = "#!/bin/bash\nread_host() {\n  timeout 60 ssh -f \"$1\" 'python3 train.py --epochs 500'\n}\n"
+RC_SH_PROBE_FORK_GROUP = "#!/bin/bash\nread_host() {\n  timeout 60 ssh -qfT \"$1\" 'python3 train.py'\n}\n"
+RC_SH_PROBE_FORK_OPT = ("#!/bin/bash\nread_host() {\n  timeout 60 ssh -o ForkAfterAuthentication=yes \"$1\" "
+                        "'python3 train.py'\n}\n")
+RC_SH_PROBE_AT = "#!/bin/bash\nread_host() {\n  timeout 60 ssh \"$1\" 'echo \"python3 train.py\" | at now'\n}\n"
+RC_SH_PROBE_BATCH = "#!/bin/bash\nread_host() {\n  timeout 60 ssh \"$1\" 'batch < /tmp/job.sh'\n}\n"
+RC_PY_PROBE_FORK = "import subprocess\n\ndef _read(h):\n    return subprocess.run(['ssh', '-f', h, 'python3 t.py'], timeout=20)\n"
+RC_SH_PROBE_NOFORK = ("#!/bin/bash\nread_host() {\n  timeout 20 ssh -p 2222 -F /etc/cfg -o ForkAfterAuthentication=no "
+                      "\"$1\" 'cat /proc/loadavg; date'\n}\n")
+# t_6e5d04b6: a function that hands its argument to `<runner> -c` behind another command word is an exec wrapper
+CP_BASHC_SH = ("#!/bin/bash\nin_guest() { \"$ORB\" -m \"$GUEST\" -u root bash -c \"$1\"; }\n"
+               "run_sh() { /usr/bin/env sh -c \"$@\"; }\n"
+               "in_guest \"ssh pool-x9 job\"\nrun_sh \"ssh pool-x9 job2\"\n")
+
+# t_c0c32993: what the lint can see. A helper's command / bound is what EVERY caller in the file hands it.
+_SV_SSH = ("import subprocess\n\ndef _ssh(h, cmd, timeout=20):\n"
+           "    return subprocess.run(['ssh', '-o', 'BatchMode=yes', h, cmd], timeout=timeout)\n\n")
+SV_CALLERS = _SV_SSH + "def a(h):\n    return _ssh(h, 'cat /x')\n\ndef b(h, n):\n    return _ssh(h, 'tail -n %d /y' % n, timeout=60)\n"
+SV_CALLER_HIDDEN = SV_CALLERS + "\ndef c(h, cmd):\n    return _ssh(h, cmd)\n"
+SV_CALLER_DETACH = SV_CALLERS + "\ndef c(h):\n    return _ssh(h, 'nohup python3 train.py &')\n"
+SV_CALLER_LONG = SV_CALLERS + "\ndef c(h):\n    return _ssh(h, 'cat /z', timeout=900)\n"
+SV_CALLER_NOBOUND = SV_CALLERS + "\ndef c(h):\n    return _ssh(h, 'cat /z', timeout=None)\n"
+SV_AS_VALUE = SV_CALLERS + "\ndef c(h, runner=None):\n    return (runner or _ssh)(h, input())\n"
+SV_ARMS = ("import subprocess\n\ndef _read(h, extra):\n    argv = ['sh', '-c', 'cat /x'] if h is None else ['ssh', h, 'cat /x']\n"
+           "    return subprocess.run(argv, timeout=20)\n")
+SV_ARM_HIDDEN = SV_ARMS.replace("['ssh', h, 'cat /x']", "['ssh', h, extra]")
+SV_LOOP = ("import subprocess\n\ndef _read(h, cmds):\n    cmd = 'cat /x'\n    for cmd in cmds:\n"
+           "        subprocess.run(['ssh', h, cmd], timeout=20)\n")
+SV_CHANGED = ("import subprocess\n\ndef _read(h, more):\n    argv = ['ssh', h, 'cat /x']\n    argv[2] = more\n"
+              "    subprocess.run(argv, timeout=20)\n")
+SV_STR_ADD = ("import shlex\nimport subprocess\n\nSRC = 'print(1)'\n\ndef _prog():\n    return 'X = 1; ' + SRC\n\n"
+              "def _read(h):\n    subprocess.run(['ssh', h, 'python3 -c ' + shlex.quote(_prog())], timeout=20)\n")
+SV_MIN = "import subprocess\n\ndef _read(h):\n    return subprocess.run(['ssh', h['a'], 'cat /x'], timeout=min(300, h['t'] + 15))\n"
+SV_MIN_UNREAD = SV_MIN.replace("min(300, ", "min(h['u'], ")
+SV_SH_LINES = "#!/bin/bash\nread_host() {\n  out=$(timeout 60 ssh -o BatchMode=yes \"$1\" '\nn=$(ls /x | wc -l)\necho \"$n\"\n')\n}\n"
+SV_SH_LINES_DETACH = SV_SH_LINES.replace("echo \"$n\"", "nohup ./job.sh &")
+
+
+def _hid_py(expr: str, pre: str = "") -> str:
+    return (f"import os\nimport subprocess\n\nT = '__CMD__'\n\ndef _read(h, c, d=None):\n    {pre or 'pass'}\n"
+            f"    return subprocess.run(['ssh', h, {expr}], timeout=20)\n")
+
+
+def _hid_sh(rem: str) -> str:
+    return f"#!/bin/bash\nread_host() {{\n  out=$(timeout 20 ssh -o BatchMode=yes \"$1\" {rem})\n}}\n"
+
+
+# (what the site hides, source, 1 red / 0 green): a command word or a detach the lint must not pass unseen (review B4)
+SV_HIDDEN = [
+    ("'%s' % cmd", _hid_py("'%s' % c"), 1),
+    ("'%s %s' % (cmd, arg)", _hid_py("'%s %s' % (c, d)"), 1),
+    ("'%s %s' % pair", _hid_py("'%s %s' % p", "p = ('cat', c)"), 1),
+    ("'{0}'.format(cmd)", _hid_py("'{0}'.format(c)"), 1),
+    ("'{}'.format(cmd)", _hid_py("'{}'.format(c)"), 1),
+    ("'{cmd}'.format(cmd=cmd)", _hid_py("'{cmd}'.format(cmd=c)"), 1),
+    ("'{c:{w}}'.format(..), a nested spec", _hid_py("'{c:{w}}'.format(c=c, w=9)"), 1),
+    ("'%s job' % 'nohup'", _hid_py("'%s job' % 'nohup'"), 1),
+    ("'{} job'.format('nohup')", _hid_py("'{} job'.format('nohup')"), 1),
+    ("'X job'.replace('X', 'nohup')", _hid_py("'X job'.replace('X', 'nohup')"), 1),
+    ("T.replace('__CMD__', cmd)", _hid_py("T.replace('__CMD__', c)"), 1),
+    ("'cat /x'.replace(cmd, 'y')", _hid_py("'cat /x'.replace(c, 'y')"), 1),
+    ("'#xcat /x'.strip('#')", _hid_py("'#xcat /x'.strip('#')"), 1),
+    ("os.environ.get('C', 'cat /x')", _hid_py("os.environ.get('C', 'cat /x')"), 1),
+    ("one arm f'{cmd}'", _hid_py("'cat /x' if d else f'{c}'"), 1),
+    ("('' if d else 'echo ') + cmd", _hid_py("('' if d else 'echo ') + c"), 1),
+    ("f'K=1 {cmd}'", _hid_py("f'K=1 {c}'"), 1),
+    ("f'sudo -n {cmd}'", _hid_py("f'sudo -n {c}'"), 1),
+    ("'cat %s' % path", _hid_py("'cat %s' % c"), 0),
+    ("'{} {}'.format('cat', path)", _hid_py("'{} {}'.format('cat', c)"), 0),
+    ("'%spython3 - %s' % ('sudo -n ' or '', arg)", _hid_py("'%spython3 - %s' % (p, d)", "p = 'sudo -n ' if c else ''"), 0),
+    ("'cat __CMD__'.replace('__CMD__', path)", _hid_py("'cat __CMD__'.replace('__CMD__', c)"), 0),
+    ("sh: K=$(cat /x); $CMD", _hid_sh("'K=$(cat /x); $CMD'"), 1),
+    ("sh: K=$(cat /x) $CMD", _hid_sh('"K=$(cat /x) $CMD"'), 1),
+    ("sh: K=$CMD; \\$K", _hid_sh('"K=$CMD; \\$K"'), 1),
+    ("sh: K=$($CMD)", _hid_sh("'K=$($CMD); echo \"$K\"'"), 1),
+    ("sh: sudo -S timeout 9 $1", _hid_sh('"sudo -S timeout 9 $1"'), 1),
+    ("sh: K=$(cat /x); echo $K", _hid_sh("'K=$(cat /x); echo \"$K\"'"), 0),
+    ("sh: P=/opt/x; $P/bin/show", _hid_sh("'P=/opt/x; $P/bin/show'"), 0),
+    ("sh: sudo -n timeout 9 cat $1", _hid_sh('"sudo -n timeout 9 cat $1"'), 0),
+]
 
 
 def selftest() -> int:
@@ -2720,11 +5170,19 @@ def _selftest(scratch: Path) -> int:
     def row(p, s, k, n=1, exp="2027-01-15"):
         return {"path": p, "scope": s, "kind": k, "count": n, "reason": "fixture", "expires": exp}
 
+    def crow(p, s, k, cls, n=1):
+        return {"path": p, "scope": s, "kind": k, "count": n, "reason": "fixture: " + cls, "class": cls}
+
+    def frow(p, s, k, why):
+        return {**crow(p, s, k, "fixed-host"), "reason": why}
+
     cases = [
         ("S6: empty scan root is RED", {}, [], 1),
         ("planted ungated docker run on a fleet host is RED", {"pool.sh": UNGATED_DOCKER}, [], 1),
         ("ungated python ssh spawn is RED", {"go.py": UNGATED_PY_SSH}, [], 1),
         ("ssh via a *ssh* helper (`_ssh_cmd() + [...]`) is RED", {"h.py": HELPER_SSH}, [], 1),
+        ("ssh_cmd to a fleet, unread or look-alike destination is RED, each counted", {"h.py": SSH_CMD_FLEET},
+         [{"path": "h.py", "scope": "<module>", "kind": "ssh", "count": 2, "reason": "r", "expires": "2099-01-01"}], 1),
         ("pool shape: docker-run script handed to ssh() is RED", {"p.py": POOL_SHAPE}, [], 1),
         ("CI runner mint (generate-jitconfig via a built argv) is RED", {"m.py": RUNNER_MINT}, [], 1),
         ("Prism r1: argv via args= keyword is RED", {"k.py": PR1_KW_ARGS}, [], 1),
@@ -2856,6 +5314,46 @@ def _selftest(scratch: Path) -> int:
          {"f.py": INJ_FAKE_OTHER_DEFAULT}, [], 0),
         ("t_c59fff64: an inner `run` param shadows the outer injected runner -> GREEN", {"s.py": INJ_SHADOWED}, [], 0),
         ("t_c59fff64: an injected runner running echo is not a spawn -> GREEN", {"e.py": INJ_ECHO}, [], 0),
+        ("t_72312655: ssh argv handed to _send(argv, runner) with runner=subprocess.run is RED",
+         {"b.py": HAND_RUNNER_ARG}, [], 1),
+        ("t_72312655: the handed-off site is keyed to the function that built the argv (row is GREEN)",
+         {"b.py": HAND_RUNNER_ARG}, [row("b.py", "reset", "ssh")], 0),
+        ("t_72312655: ssh argv handed to a file-local fn with run=subprocess.run default is RED",
+         {"g.py": HAND_EXEC_DEFAULT}, [], 1),
+        ("t_72312655: an ssh argv only logged / printed / compared is not a spawn -> GREEN",
+         {"l.py": HAND_LOGGED}, [], 0),
+        ("t_72312655: an echo argv handed to the runner is not a spawn -> GREEN", {"e.py": HAND_ECHO}, [], 0),
+        ("t_836987d2: ssh argv handed to a file-local fn that runs its param via subprocess is RED",
+         {"x.py": EXEC_DIRECT}, [], 1),
+        ("t_836987d2: that site is keyed to the CALLER (row is GREEN)",
+         {"x.py": EXEC_DIRECT}, [row("x.py", "reset", "ssh")], 0),
+        ("t_836987d2: a method building SSH + [..] for a module helper run(cmd) -> list(cmd) is RED",
+         {"m.py": EXEC_METHOD}, [], 1),
+        ("t_836987d2: the method site is keyed Class.method (row is GREEN)",
+         {"m.py": EXEC_METHOD}, [row("m.py", "Nas._ssh", "ssh")], 0),
+        ("t_836987d2: self._x(argv) to a method executor skips self; keyed Box.go (row is GREEN)",
+         {"s.py": EXEC_SELF}, [row("s.py", "Box.go", "ssh")], 0),
+        ("t_836987d2: an executor reached through another file-local executor (fixpoint) is RED",
+         {"c.py": EXEC_CHAIN}, [], 1),
+        ("t_836987d2: a `run = lambda a: subprocess.run(a)` executor is RED", {"l.py": EXEC_LAMBDA}, [], 1),
+        ("t_836987d2: an ssh helper shipping docker run is ssh too: a docker-run row alone stays RED",
+         {"d.py": EXEC_DOCKER}, [row("d.py", "start", "docker-run")], 1),
+        ("t_836987d2: ... and with both rows GREEN",
+         {"d.py": EXEC_DOCKER}, [row("d.py", "start", "docker-run"), row("d.py", "start", "ssh")], 0),
+        ("t_836987d2: ssh argv on a non-argv param, an echo argv, a logger fn, obj._run(..) -> GREEN",
+         {"n.py": EXEC_NEG}, [], 0),
+        ("t_836987d2: self.run(ssh) in a class whose own run() only prints (Worker.run executes) -> GREEN",
+         {"k.py": EXEC_CLS_COLLIDE}, [], 0),
+        ("t_836987d2: ACCEPTED LIMIT: self.run(ssh) to an executor inherited from a base is not counted -> GREEN",
+         {"k.py": EXEC_CLS_INHERIT}, [], 0),
+        ("t_836987d2: self.run(ssh) to an executor of the same (nested) class -> RED",
+         {"k.py": EXEC_CLS_NESTED}, [], 1),
+        ("t_836987d2: ... keyed Outer.Inner.go (row is GREEN)",
+         {"k.py": EXEC_CLS_NESTED}, [row("k.py", "Outer.Inner.go", "ssh")], 0),
+        ("t_836987d2: a nested class calling the OUTER class's executor via self.run -> GREEN",
+         {"k.py": EXEC_CLS_OUTER}, [], 0),
+        ("Prism 8c46b1d3ee7e: inline IfExp argv handed to a helper keeps the ssh arm -> RED",
+         {"i.py": EXEC_IFEXP}, [], 1),
         ("t_f7b70a42: a runner bound inside an unused def does not leak to the module -> RED (95af992489bd)",
          {"r.py": RP_DEF_BODY_LEAK}, [], 1),
         ("t_f7b70a42: env['NOTE'] = <reservation-shaped string> does not reserve env -> RED (89766342164e)",
@@ -3006,6 +5504,22 @@ def _selftest(scratch: Path) -> int:
         ("t_9a579e40: control: ssh -o \"X=Y\" -G host is no-connect -> GREEN", {"g.sh": SSH_QUOTED_OPT_THEN_G}, [], 0),
         ("t_9a579e40: control: ssh -G \"$HOST\" (literal -G, expanded host) is no-connect -> GREEN",
          {"g.sh": SSH_G_EXPANDED_HOST}, [], 0),
+        ("t_bc499ac6: ssh inside a ${v:?message} word (heredoc and top level) is no spawn -> GREEN",
+         {"p.sh": SH_PARAM_MSG}, [], 0),
+        ("t_bc499ac6: control: a ${v:-ssh h} that IS the command word still spawns -> RED",
+         {"p.sh": "#!/bin/bash\n${SSH:-timeout 5 ssh ci-box} job\n"}, [], 1),
+        ("t_bc499ac6: control: a real ssh after a ${v:?..ssh..} on the same line -> RED",
+         {"p.sh": "#!/bin/bash\nd=${3:?worker ssh dir}; ssh ci-box job\n"}, [], 1),
+        ("t_80e00c87: a ${v:-ssh} default that is not the first word still spawns -> RED",
+         {"p.sh": "#!/bin/bash\ntimeout 5 ${SSH:-ssh} ci-box job\n"}, [], 1),
+        ("t_80e00c87: a quoted \"${v:-ssh}\" after timeout still spawns -> RED",
+         {"p.sh": "#!/bin/bash\ntimeout 60 \"${S:-ssh}\" -o BatchMode=yes \"$t\" job\n"}, [], 1),
+        ("t_80e00c87: an argument ${v:-localhost} after a ${v:-ssh} command stays an unknown host -> RED",
+         {"p.sh": "#!/bin/bash\ntimeout 5 ${SSH:-ssh} \"${TARGET:-localhost}\" job\n"}, [], 1),
+        ("t_80e00c87: an argument ${v:-localhost} after a literal ssh stays an unknown host -> RED",
+         {"p.sh": "#!/bin/bash\nssh \"${TARGET:-localhost}\" job\n"}, [], 1),
+        ("t_80e00c87: control: a ${v:-ssh} default inside an assignment stores a value -> GREEN",
+         {"p.sh": "#!/bin/bash\nX=\"${Y:-ssh}\"\nSR=${Z:-systemd-run}\ncmd=\"${W:-ssh -o A=1 u@h} ls\"\nread -r -a Q <<<\"${P:-btop ssh}\"\n"}, [], 0),
         ("df2c474d178a: a break leaves the loop with the reservation dropped -> RED", {"r.py": RP_LOOP_BREAK}, [], 1),
         ("df2c474d178a: a continue's state reaches the loop exit -> RED", {"r.py": RP_LOOP_CONTINUE}, [], 1),
         ("df2c474d178a: control: no early exit -> GREEN", {"r.py": RP_LOOP_NO_EXIT}, [], 0),
@@ -3041,6 +5555,13 @@ def _selftest(scratch: Path) -> int:
          {"o.sh": "#!/bin/bash\n" + "true\n" * 20 + ONESHOT_SH.split("\n", 1)[1]}, [], 1),
         ("t_9a970a74: a stale marker (no ssh left) is RED",
          {"o.sh": f"#!/bin/bash\n# spawn-site-oneshot: {ONESHOT_WHY}\necho hi\n"}, [], 1),
+        ("t_667c1690: a stale marker on a sha256-pinned workflow step body is tolerated -> GREEN",
+         {"o.sh": f"#!/bin/bash\n# spawn-site-oneshot: {ONESHOT_WHY}\necho hi\n",
+          ".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - run: b=$(<o.sh); h=$(printf %s \"$b\" | "
+                                      "sha256sum); [ \"${h%% *}\" = 00 ] || exit 1; eval \"$b\"\n"}, [], 0),
+        ("t_667c1690: a workflow that reads the body WITHOUT a sha256 pin does not excuse a stale marker -> RED",
+         {"o.sh": f"#!/bin/bash\n# spawn-site-oneshot: {ONESHOT_WHY}\necho hi\n",
+          ".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - run: b=$(<o.sh); eval \"$b\"\n"}, [], 1),
         ("t_9a970a74: a marked file's ssh that is also allowlisted leaves a stale row -> RED",
          {"o.sh": ONESHOT_SH}, [row("o.sh", "<top>", "ssh")], 1),
         ("t_9a970a74: a marker inside a string (not a whole-line comment) is not honored -> RED",
@@ -3068,6 +5589,235 @@ def _selftest(scratch: Path) -> int:
                   "  ssh -o BatchMode=yes root@192.168.1.5 'ha info'\nfi\n"}, [], 1),
         ("t_9a970a74: a marker under a blank line and other header comments (sh) is GREEN",
          {"o.sh": ONESHOT_SH.replace("#!/bin/bash\n", "#!/bin/bash\n\n# tool: does a thing\n")}, [], 0),
+        ("t_d56918cb: scheduled read probe, ssh in the marked function (py) is GREEN", {"r.py": READPROBE_PY}, [], 0),
+        ("t_d56918cb: scheduled read probe, ssh in the marked function (sh) is GREEN", {"r.sh": READPROBE_SH}, [], 0),
+        ("t_d56918cb: an ssh in ANOTHER function of a read-probe file is RED",
+         {"r.py": READPROBE_PY + "\ndef other(h):\n    subprocess.run(['ssh', h, 'make'])\n"}, [], 1),
+        ("t_d56918cb: a docker run in the marked function is RED (ssh only)",
+         {"r.py": READPROBE_PY + "    subprocess.run(['docker', 'run', 'img'])\n"}, [], 1),
+        ("t_d56918cb: a read-probe marker with no reason is RED",
+         {"r.py": READPROBE_PY.replace(" " + READPROBE_WHY, "")}, [], 1),
+        ("t_d56918cb: a read-probe marker with a short reason is RED",
+         {"r.py": READPROBE_PY.replace(READPROBE_WHY, "reads")}, [], 1),
+        ("t_d56918cb: a read-probe marker naming a function with no ssh is RED (stale)",
+         {"r.py": READPROBE_PY.replace("readprobe: _read ", "readprobe: _gone ")}, [], 1),
+        ("t_d56918cb: a read-probe marker on an unscheduled (hand-run) script is RED",
+         {"r.py": READPROBE_PY.replace("# SCHEDULE: cron */15 * * * *\n", "")}, [], 1),
+        ("t_d56918cb: a read-probe marker inside a string is no marker -> RED",
+         {"r.py": READPROBE_PY.replace(f"# spawn-site-readprobe: _read {READPROBE_WHY}\n",
+                                      f"X = '# spawn-site-readprobe: _read {READPROBE_WHY}'\n")}, [], 1),
+        # Prism 14fea2365f93 (#17439): the exemption is keyed (path, function name); a second def of that name
+        # in the same file would ride it, so a marker that resolves to more than one definition is RED
+        ("t_4158c66e: a read-probe marker naming a function defined twice (py) is RED",
+         {"r.py": READPROBE_PY + "\ndef _read(h):\n    subprocess.run(['ssh', h, 'make'])\n"}, [], 1),
+        ("t_4158c66e: a read-probe marker naming a function defined twice (sh) is RED",
+         {"r.sh": READPROBE_SH + "read_host() {\n  ssh -o BatchMode=yes \"$1\" 'make'\n}\n"}, [], 1),
+        ("t_4158c66e: a same-named method in a class is another scope, the marked def stays GREEN",
+         {"r.py": READPROBE_PY + "\nclass C:\n    def _read(self):\n        return 1\n"}, [], 0),
+        ("t_d365f4fd: ssh argv bound in the outer def, spawned in a nested def is RED", {"c.py": CL_CLOSURE}, [], 1),
+        ("t_d365f4fd: notes-sync shape (*opts argv, nested once()) is RED", {"c.py": CL_STAR_CLOSURE}, [], 1),
+        ("t_d365f4fd: a closure spawning with the reservation dict literal is GREEN", {"c.py": CL_CLOSURE_GATED}, [], 0),
+        ("t_d365f4fd: a nested def that binds argv itself (assign, param) inherits no head -> GREEN",
+         {"c.py": CL_LOCAL_REBIND}, [], 0),
+        ("t_d365f4fd: a class body is not an enclosing function (method sees no class argv) -> GREEN",
+         {"c.py": CL_CLASS_BODY}, [], 0),
+        ("t_d365f4fd: a dict name bound by the nested def (param, `global`) shadows the parent's `cmds['a']` -> GREEN",
+         {"c.py": CL_DICT_REBIND}, [], 0),
+        # t_667c1690: command position
+        ("t_667c1690: the 27 false-positive row shapes (read target, [ = ssh ], prose, GIT_SSH_COMMAND, python "
+         "heredoc, systemctl reload ssh, page text) are no spawn -> GREEN", {"fp.sh": CP_FP_SH}, [], 0),
+        ("t_667c1690: real spawn shapes are kept: exactly 9 ssh, count 9 is GREEN", {"k.sh": CP_KEEP_SH},
+         [row("k.sh", "<top>", "ssh", 9)], 0),
+        ("t_667c1690: real spawn shapes are kept: count 8 is RED", {"k.sh": CP_KEEP_SH},
+         [row("k.sh", "<top>", "ssh", 8)], 1),
+        ("t_667c1690: flock / taskset / chrt / a path wrapper / a retry function are transparent: 5 ssh, count 5 GREEN",
+         {"w.sh": CP_WRAP_SH}, [row("w.sh", "<top>", "ssh", 5)], 0),
+        ("t_667c1690: the same 5 wrapped ssh with count 4 is RED", {"w.sh": CP_WRAP_SH}, [row("w.sh", "<top>", "ssh", 4)],
+         1),
+        ("t_6e5d04b6: a function running \"$1\" / \"$@\" through `<cmd> .. bash -c` / `sh -c` counts its ssh: no row RED",
+         {"g.sh": CP_BASHC_SH}, [], 1),
+        ("t_6e5d04b6: the same 2 ssh through the -c wrappers, count 2 is GREEN", {"g.sh": CP_BASHC_SH},
+         [row("g.sh", "<top>", "ssh", 2)], 0),
+        ("t_667c1690: a refusal without ALLOC_RESERVATION before the spawn, same function, gates it -> GREEN",
+         {"b.sh": RF_GATED}, [], 0),
+        ("t_667c1690: the refusal AFTER the spawn does not gate it -> RED", {"b.sh": RF_AFTER}, [], 1),
+        ("t_667c1690: a check that does not exit/return does not gate -> RED", {"b.sh": RF_NO_EXIT}, [], 1),
+        ("t_667c1690: a top-level refusal does not gate a function's spawn (same-scope rule) -> RED",
+         {"b.sh": RF_OTHER_SCOPE}, [], 1),
+        # t_667c1690: row classes
+        ("t_667c1690: readprobe row, ssh with timeout= (py) is GREEN, past any date", {"r.py": RC_PY_PROBE},
+         [crow("r.py", "_read", "ssh", "readprobe")], 0),
+        ("t_667c1690: readprobe row, ssh with no timeout (py) is RED", {"r.py": RC_PY_PROBE_UNBOUNDED},
+         [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, ssh through a helper that passes timeout= is GREEN", {"r.py": RC_PY_PROBE_HELPER},
+         [crow("r.py", "probe", "ssh", "readprobe")], 0),
+        ("t_667c1690: readprobe row, a Popen the function reaps with communicate(timeout=) is GREEN",
+         {"r.py": RC_PY_PROBE_REAPED}, [crow("r.py", "stream", "ssh", "readprobe")], 0),
+        ("t_667c1690: readprobe row, a blocking pipe read before wait(timeout=) is RED (Prism b87dc1d981d6)",
+         {"r.py": RC_PY_PROBE_READ_WAIT}, [crow("r.py", "stream", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row on a function that also docker-runs is RED", {"r.py": RC_PY_PROBE_DOCKER},
+         [crow("r.py", "_read", "ssh", "readprobe"), row("r.py", "_read", "docker-run")], 1),
+        ("t_667c1690: readprobe row, `timeout 20 ssh` (sh) is GREEN", {"r.sh": RC_SH_PROBE},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 0),
+        ("t_667c1690: readprobe row, ssh -o ConnectTimeout alone (sh) is RED: it bounds the connect only",
+         {"r.sh": RC_SH_PROBE_CT}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, ssh \"${SSH_OPTS[@]}\" set to -o ConnectTimeout (sh) is RED",
+         {"r.sh": RC_SH_PROBE_VAR}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, ConnectTimeout + 'nohup python3 train.py &' (Apollo's miss) is RED",
+         {"r.sh": RC_MISS_DETACH}, [crow("r.sh", "run", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, timeout 60 + a nohup ... & remote command is RED (detaches)",
+         {"r.sh": RC_MISS_DETACH_T}, [crow("r.sh", "run", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, timeout 600 (over 300 s) is RED", {"r.sh": RC_SH_PROBE_LONG},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, remote command \"$cmd\" (not visible) is RED", {"r.sh": RC_SH_PROBE_HIDDEN},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, ssh backgrounded with a local & is RED", {"r.sh": RC_SH_PROBE_LOCAL_BG},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, remote setsid is RED", {"r.sh": RC_SH_PROBE_SETSID},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, python timeout=900 is RED", {"r.py": RC_PY_PROBE_LONG},
+         [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, python timeout=<parameter with no default> is RED (any caller value)",
+         {"r.py": RC_PY_PROBE_PARAM}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, timeout=<module constant 45> and an f-string remote in a local is GREEN",
+         {"r.py": RC_PY_PROBE_DEFAULT}, [crow("r.py", "_read", "ssh", "readprobe")], 0),
+        ("t_667c1690: readprobe row, remote command a parameter (not visible) is RED", {"r.py": RC_PY_PROBE_HIDDEN},
+         [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, remote docker run -d is RED", {"r.py": RC_PY_PROBE_DOCKER_D},
+         [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_667c1690: readprobe row, unbounded ssh (sh) is RED", {"r.sh": RC_SH_PROBE_UNBOUNDED},
+         [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, timeout 60 ssh -f (client backgrounds, nothing bounded) is RED",
+         {"r.sh": RC_SH_PROBE_FORK}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, -f inside a flag group (ssh -qfT) is RED",
+         {"r.sh": RC_SH_PROBE_FORK_GROUP}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, -o ForkAfterAuthentication=yes is RED",
+         {"r.sh": RC_SH_PROBE_FORK_OPT}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, a remote command piped to `at now` is RED",
+         {"r.sh": RC_SH_PROBE_AT}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, a remote `batch < job` is RED",
+         {"r.sh": RC_SH_PROBE_BATCH}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, python ['ssh', '-f', ..] with timeout=20 is RED",
+         {"r.py": RC_PY_PROBE_FORK}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_6e5d04b6: readprobe row, -p / -F operands and ForkAfterAuthentication=no are no fork -> GREEN",
+         {"r.sh": RC_SH_PROBE_NOFORK}, [crow("r.sh", "read_host", "ssh", "readprobe")], 0),
+        # t_c0c32993: what the lint can see
+        ("t_c0c32993: readprobe row, the command is a parameter every caller fills with a literal is GREEN",
+         {"r.py": SV_CALLERS}, [crow("r.py", "_ssh", "ssh", "readprobe")], 0),
+        ("t_c0c32993: readprobe row, one caller hands a command the file does not show is RED",
+         {"r.py": SV_CALLER_HIDDEN}, [crow("r.py", "_ssh", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, one caller hands a command that detaches is RED",
+         {"r.py": SV_CALLER_DETACH}, [crow("r.py", "_ssh", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, one caller asks for timeout=900 is RED",
+         {"r.py": SV_CALLER_LONG}, [crow("r.py", "_ssh", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, one caller asks for timeout=None is RED",
+         {"r.py": SV_CALLER_NOBOUND}, [crow("r.py", "_ssh", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, the helper is also used as a value (its callers are not all seen) is RED",
+         {"r.py": SV_AS_VALUE}, [crow("r.py", "_ssh", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, a local arm or an ssh arm with a literal command is GREEN",
+         {"r.py": SV_ARMS}, [crow("r.py", "_read", "ssh", "readprobe")], 0),
+        ("t_c0c32993: readprobe row, the ssh arm's command is not visible is RED",
+         {"r.py": SV_ARM_HIDDEN}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, a literal rebound by a loop is RED",
+         {"r.py": SV_LOOP}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, an argv changed by index is RED",
+         {"r.py": SV_CHANGED}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, a remote program built by a helper with string + is GREEN",
+         {"r.py": SV_STR_ADD}, [crow("r.py", "_read", "ssh", "readprobe")], 0),
+        ("t_c0c32993: readprobe row, timeout=min(300, <unread>) is GREEN",
+         {"r.py": SV_MIN}, [crow("r.py", "_read", "ssh", "readprobe")], 0),
+        ("t_c0c32993: readprobe row, timeout=min(<unread>, <unread>) is RED",
+         {"r.py": SV_MIN_UNREAD}, [crow("r.py", "_read", "ssh", "readprobe")], 1),
+        ("t_c0c32993: readprobe row, a quoted remote script over several lines (sh) is GREEN",
+         {"r.sh": SV_SH_LINES}, [crow("r.sh", "read_host", "ssh", "readprobe")], 0),
+        ("t_c0c32993: readprobe row, a detach inside that script (sh) is RED",
+         {"r.sh": SV_SH_LINES_DETACH}, [crow("r.sh", "read_host", "ssh", "readprobe")], 1),
+        *((f"t_c0c32993: readprobe row, remote command {what} is {'RED' if rc else 'GREEN'}",
+           {("r.sh" if what.startswith("sh: ") else "r.py"): src},
+           [crow("r.sh", "read_host", "ssh", "readprobe") if what.startswith("sh: ") else crow("r.py", "_read", "ssh", "readprobe")],
+           rc) for what, src, rc in SV_HIDDEN),
+        ("t_667c1690: readprobe row of kind docker-run is RED", {"r.py": RC_PY_PROBE_DOCKER},
+         [crow("r.py", "_read", "ssh", "readprobe"), crow("r.py", "_read", "docker-run", "readprobe")], 1),
+        ("t_667c1690: control row on a fixed-host restart (sh) is GREEN", {"c.sh": RC_SH_CONTROL},
+         [crow("c.sh", "restart", "ssh", "control")], 0),
+        ("t_667c1690: control row, ssh pool-x9 'make -j32 all' (Apollo's miss) is RED: make is no control verb",
+         {"c.sh": RC_MISS_BUILD}, [crow("c.sh", "build", "ssh", "control")], 1),
+        ("t_667c1690: control row, docker restart && docker logs | tail || true is GREEN",
+         {"c.sh": RC_SH_CONTROL_DOCKER_OK}, [crow("c.sh", "restart", "ssh", "control")], 0),
+        ("t_667c1690: control row, remote docker run is RED", {"c.sh": RC_SH_CONTROL_DOCKER_RUN},
+         [crow("c.sh", "restart", "ssh", "control")], 1),
+        ("t_667c1690: control row, remote command \"$@\" (not visible) is RED", {"c.sh": RC_SH_CONTROL_HIDDEN},
+         [crow("c.sh", "restart", "ssh", "control")], 1),
+        ("t_667c1690: control row, python 'sudo systemctl restart ' + unit is GREEN", {"c.py": RC_PY_CONTROL},
+         [crow("c.py", "restart", "ssh", "control")], 0),
+        ("t_667c1690: control row, python 'bash -s' fed a script on stdin is RED", {"c.py": RC_PY_CONTROL_PIPE},
+         [crow("c.py", "go", "ssh", "control")], 1),
+        ("t_667c1690: control row whose function calls pick_host (sh) is RED", {"c.sh": RC_SH_CONTROL_PICK},
+         [crow("c.sh", "restart", "ssh", "control")], 1),
+        ("t_667c1690: control row whose function calls choose_host (py) is RED", {"c.py": RC_PY_CONTROL_PICK},
+         [crow("c.py", "go", "ssh", "control")], 1),
+        ("t_667c1690: control row whose function calls an alloc helper (py) is RED", {"c.py": RC_PY_CONTROL_ALLOC},
+         [crow("c.py", "go", "ssh", "control")], 1),
+        ("t_667c1690: control row on a function that also docker-runs is RED", {"c.sh": RC_SH_CONTROL_DOCKER},
+         [crow("c.sh", "restart", "ssh", "control"), row("c.sh", "restart", "docker-run")], 1),
+        ("t_667c1690: control row of kind docker-run is RED", {"c.sh": RC_SH_CONTROL_DOCKER},
+         [crow("c.sh", "restart", "ssh", "control"), crow("c.sh", "restart", "docker-run", "control")], 1),
+        ("t_667c1690: safety-drill rows in a registered drill and the remote script it runs are GREEN",
+         {"scripts/x-restore-drill.py": RC_SD_PY, "scripts/x-restore-drill-remote.sh": RC_SD_REMOTE,
+          "config/backup-lanes.json": RC_SD_REG},
+         [crow("scripts/x-restore-drill.py", "ssh", "ssh", "safety-drill"),
+          crow("scripts/x-restore-drill-remote.sh", "<top>", "docker-run", "safety-drill")], 0),
+        ("t_667c1690: safety-drill row in a file no drill registry names is RED",
+         {"scripts/x-restore-drill.py": RC_SD_PY, "config/backup-lanes.json": "{}"},
+         [crow("scripts/x-restore-drill.py", "ssh", "ssh", "safety-drill")], 1),
+        ("t_667c1690: safety-drill row whose function picks its host is RED",
+         {"scripts/x-restore-drill.py": RC_SD_PICK, "config/backup-lanes.json": RC_SD_REG},
+         [crow("scripts/x-restore-drill.py", "ssh", "ssh", "safety-drill")], 1),
+        ("t_915772da: fixed-host rows with their own reasons are GREEN (command not visible, no bound; systemd-run)",
+         {"f.py": FH_SSH, "u.sh": FH_UNIT},
+         [frow("f.py", "ask", "ssh", FH_WHY), frow("u.sh", "<top>", "systemd-run", FH_WHY + " (unit)")], 0),
+        ("t_915772da: a second site under a fixed-host row is RED", {"f.py": FH_SSH + FH_SSH.split("\n\n\n", 1)[1].replace(
+            "    subprocess", "    subprocess.run(['ssh', 'nas', cmd])\n    subprocess")},
+         [frow("f.py", "ask", "ssh", FH_WHY)], 1),
+        ("t_915772da: fixed-host rows that repeat one reason are RED, each", {"f.py": FH_SSH, "g.py": FH_SSH},
+         [frow("f.py", "ask", "ssh", FH_WHY), frow("g.py", "ask", "ssh", FH_WHY.replace(" ", "  "))], 1),
+        ("t_915772da: fixed-host row with a short reason is RED", {"f.py": FH_SSH},
+         [frow("f.py", "ask", "ssh", "runs on the nas")], 1),
+        ("t_915772da: fixed-host row whose function picks its host is RED", {"f.py": FH_PICK},
+         [frow("f.py", "ask", "ssh", FH_WHY)], 1),
+        ("t_915772da: fixed-host row of kind docker-run is RED, and so is the ssh row beside it",
+         {"c.sh": RC_SH_CONTROL_DOCKER}, [frow("c.sh", "restart", "ssh", FH_WHY),
+                                          frow("c.sh", "restart", "docker-run", FH_WHY + " too")], 1),
+        ("t_667c1690: own-allocator row in a file importing ci_authority is GREEN", {"p.py": RC_OWN_ALLOC},
+         [crow("p.py", "ssh", "ssh", "own-allocator")], 0),
+        ("t_667c1690: own-allocator row in a file importing no allocator is RED", {"p.py": RC_OWN_ALLOC_NONE},
+         [crow("p.py", "ssh", "ssh", "own-allocator")], 1),
+        ("t_667c1690: a classed row whose site is gone is stale -> RED", {"c.sh": "#!/bin/bash\ntrue\n"},
+         [crow("c.sh", "restart", "ssh", "control")], 1),
+        # t_4bb97725: only test, true, id and sha256sum pass with no row; a row that still counts such a site is stale
+        *((f"t_4bb97725: no row, sh remote command {cmd!r} is {'RED' if rc else 'GREEN'}",
+           {"n.sh": f'#!/bin/bash\ngo() {{\n  ssh -o BatchMode=yes "$1" \'{cmd}\'\n}}\n'}, [], rc)
+          for cmd, rc in NO_ROW_CASES),
+        *((f"t_4bb97725: no row, sh words after the host {a!r} are {'RED' if rc else 'GREEN'}",
+           {"n.sh": f'#!/bin/bash\ngo() {{\n  ssh -o BatchMode=yes "$1" {a}\n}}\n'}, [], rc) for a, rc in NO_ROW_ARGS),
+        *((f"t_4bb97725: no row, py remote command {cmd!r} is {'RED' if rc else 'GREEN'}",
+           {"n.py": f"import subprocess\n\ndef go(h):\n    subprocess.run(['ssh', h, {cmd!r}])\n"}, [], rc)
+          for cmd, rc in NO_ROW_CASES),
+        ("t_4bb97725: a row on a site that needs none is stale -> RED", {"n.sh": NO_ROW_SH}, [row("n.sh", "go", "ssh")], 1),
+        ("t_4bb97725: a dated row still covers python3 beside a bare true", {"n.sh": NO_ROW_SH_MIXED},
+         [row("n.sh", "go", "ssh")], 0),
+        ("t_4bb97725: that row removed is RED", {"n.sh": NO_ROW_SH_MIXED}, [], 1),
+        ("t_4bb97725: no row, ssh -f h true (backgrounds itself) is RED",
+         {"n.sh": NO_ROW_SH.replace("ssh ", "ssh -f ")}, [], 1),
+        ("t_4bb97725: control row, test -f x && systemctl restart y is GREEN",
+         {"c.sh": RC_SH_CONTROL.replace("sudo systemctl", "test -f /x && sudo systemctl")},
+         [crow("c.sh", "restart", "ssh", "control")], 0),
+        ("t_667c1690: a row with a class AND an expiry is malformed (blind)", {"c.sh": RC_SH_CONTROL},
+         [dict(crow("c.sh", "restart", "ssh", "control"), expires="2027-01-15")], 2),
+        ("t_667c1690: a row with an unknown class is malformed (blind)", {"c.sh": RC_SH_CONTROL},
+         [crow("c.sh", "restart", "ssh", "forever")], 2),
+        ("t_667c1690: an unclassed row with no expiry is malformed (blind)", {"c.sh": RC_SH_CONTROL},
+         [{k: v for k, v in row("c.sh", "restart", "ssh").items() if k != "expires"}], 2),
     ]
     bad = 0
     for name, files, rows, want in cases:
@@ -3183,27 +5933,64 @@ def _selftest(scratch: Path) -> int:
     print(f"{'ok  ' if rc == 2 else 'FAIL'} unreadable allowlist is blind (rc {rc}, want 2)")
     bad += rc != 2
     bad += _selftest_check_allowlist(row, scratch)
-    # differential arm: discovery is a superset of the base lint's over the real tree AND over a corpus of every
-    # selftest fixture file (SPAWN_LINT_BASE, default origin/main): a shape class absent from the tree is still
-    # measured (#4330 r7 c649f6e76616). Skipped, and said so, when there is no base ref or the lint is unchanged.
-    corpus = Path(tempfile.mkdtemp(prefix="spawn-site-corpus-", dir=scratch))
-    for i, (_, files, _, _) in enumerate(cases):
-        for n, b in files.items():
-            if b in DIFF_FP_FIXED:
-                continue   # a base false positive this lint removes on purpose: not a missing site
-            (corpus / f"c{i:03d}" / n).parent.mkdir(parents=True, exist_ok=True)
-            (corpus / f"c{i:03d}" / n).write_text(b)
-    ref = os.environ.get("SPAWN_LINT_BASE", "origin/main")
-    status, missing = differential([DEFAULT_ROOT, corpus], ref)
-    ok = not missing
-    print(f"{'ok  ' if ok else 'FAIL'} differential vs {ref}: {status}, {len(missing)} base-lint sites missing"
-          + ("" if ok else f": {missing[:10]}"))
-    bad += not ok
-    print(f"selftest: {len(cases) + 9 + CHECK_ALLOWLIST_CASES - bad}/{len(cases) + 9 + CHECK_ALLOWLIST_CASES} pass")
+    bad += _selftest_allowlist_format(row, scratch)
+    # t_667c1690: a drop the command-position rule makes carries a reason; an argument of an unknown command does not.
+    # The old-against-new comparison itself is `--differential REF`, run by hand (Apollo 15:30 12-18): not here.
+    corpus = Path(tempfile.mkdtemp(prefix="spawn-site-drops-", dir=scratch))
+    (corpus / "drop-ok.sh").write_text("#!/bin/bash\nfatal 3 \"ssh pool-x9 job failed\"\n")
+    (corpus / "drop-unknown.sh").write_text("#!/bin/bash\nfrobnicate ssh pool-x9 job\n")
+    # t_6e5d04b6: "quoted text, an argument of X" is a reason only for X in DROP_ARG_OK or a quiet file function
+    (corpus / "drop-quoted-unknown.sh").write_text("#!/bin/bash\nnotify --send \"ssh pool-x9 job failed\"\n")
+    (corpus / "drop-quoted-quiet.sh").write_text("#!/bin/bash\nmsg() { printf '%s\\n' \"$2\"; }\n"
+                                                "msg --send \"ssh pool-x9 down\"\n")
+    (corpus / "drop-quoted-runs.sh").write_text("#!/bin/bash\nin_guest() { \"$ORB\" -m g bash -c \"$1\"; }\n"
+                                               "in_guest \"ssh pool-x9 job\"\n")
+    for name, f, want in (("a message argument is dropped WITH a reason (quoted text)", "drop-ok.sh", True),
+                          ("an argument of an unknown command has NO reason (the differential counts it missing)",
+                           "drop-unknown.sh", False),
+                          ("t_6e5d04b6: quoted text, an argument of an unknown command, has NO reason",
+                           "drop-quoted-unknown.sh", False),
+                          ("t_6e5d04b6: quoted text, an argument of a file function that runs nothing, has a reason",
+                           "drop-quoted-quiet.sh", True),
+                          ("t_6e5d04b6: quoted text handed to a function that runs it (bash -c \"$1\") is no drop",
+                           "drop-quoted-runs.sh", False)):
+        ok = bool(_drop_reasons(corpus, f)) == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} t_667c1690: {name}")
+    print(f"selftest: {len(cases) + 13 + CHECK_ALLOWLIST_CASES + FORMAT_CASES - bad}/"
+          f"{len(cases) + 13 + CHECK_ALLOWLIST_CASES + FORMAT_CASES} pass")
     return 1 if bad else 0
 
 
 CHECK_ALLOWLIST_CASES = 5
+FORMAT_CASES = 3
+
+
+def _selftest_allowlist_format(row, scratch: Path | None = None) -> int:
+    """t_48126606: the committed allowlist is byte-equal to its canonical dump; red names the first off line."""
+    d = Path(tempfile.mkdtemp(prefix="spawn-allowlist-fmt-", dir=scratch))
+    f = d / "allow.json"
+    doc = {"sites": [row("scripts/a.sh", "<top>", "ssh"), row("scripts/b.sh", "<top>", "ssh")]}
+    canon = json.dumps(doc, indent=2) + "\n"
+    lines = canon.splitlines(keepends=True)
+    off = next(i for i, ln in enumerate(lines) if '"scripts/b.sh"' in ln)
+    lines[off] = lines[off][1:]   # one row line one space short (the wan-health-watch shape)
+    bad = 0
+    for name, text, want in (("canonical file is GREEN", canon, None),
+                             ("one off-indent row line is RED, naming that line", "".join(lines), off + 1),
+                             ("the real fleet/spawn-allowlist.json is canonical", None, None)):
+        if text is None:
+            # t_915772da: hermes-agent vendors this file at .github/router-core/, where DEFAULT_ROOT is not the repo root
+            own = next((b for b in (DEFAULT_ROOT, *DEFAULT_ROOT.parents) if (b / ".git").exists()), DEFAULT_ROOT)
+            got = allowlist_format_findings(own / ALLOWLIST)
+        else:
+            f.write_text(text)
+            got = allowlist_format_findings(f, "allow.json")
+        ok = (not got) if want is None else (len(got) == 1 and got[0].startswith(f"allow.json:{want}: "))
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} t_48126606: {name}" + ("" if ok else f": {got}"))
+    shutil.rmtree(d, ignore_errors=True)
+    return bad
 
 
 def _selftest_check_allowlist(row, scratch: Path | None = None) -> int:
@@ -3269,6 +6056,25 @@ def _allowlist_rows_by_path(text: str) -> dict:
     return {p: sorted(v) for p, v in by.items()}
 
 
+def run_differential(root: Path, ref: str) -> int:
+    """--differential REF (t_667c1690): the whole-tree comparison with the lint at REF, run by hand (Apollo 15:30
+    12-18: no CI row). rc 0 no site missing, 1 a site missing, 2 the lint at REF cannot be read."""
+    if not ref.strip():   # an empty ref would read the index (`git show :path`): never a comparison
+        print("FAIL: --differential needs a git ref (e.g. origin/main)")
+        return 2
+    status, missing = differential([root], ref)
+    for f, ln, k, why in DIFF_DROPS:
+        print(f"dropped {f}:{ln} {k}: {why}")
+    for f, ln, k in missing:
+        print(f"MISSING {f}:{ln} {k}: the base lint counts it, this one does not, and no drop reason applies")
+    print(f"differential vs {ref}: {status}; sites: {DIFF_COUNTS[0]} at {ref}, {DIFF_COUNTS[1]} here; "
+          f"{len(DIFF_DROPS)} dropped with a reason, {len(missing)} base-lint sites missing")
+    if status.startswith("skip:") and not status.endswith("is this file"):
+        print(f"FAIL: the base lint at {ref} could not be read, so nothing was compared (fail closed)")
+        return 2
+    return 1 if missing else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
@@ -3277,12 +6083,15 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--seed-allowlist", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--differential", metavar="REF",
+                    help="t_667c1690, run by hand: this lint finds every site the lint at git REF finds in the tree, "
+                         "each drop listed with its reason; rc 1 on a site missing, 2 when REF's lint is unreadable")
     ap.add_argument("--check-allowlist", action="store_true")
     ap.add_argument("--base")
     ap.add_argument("--main")
     a = ap.parse_args(argv)
-    if a.selftest:
-        return selftest()
+    if a.selftest or a.differential is not None:   # the fixture corpus, or the by-hand differential (t_667c1690)
+        return selftest() if a.selftest else run_differential(a.root.resolve(), a.differential)
     root = a.root.resolve()
     allow = a.allowlist or root / ALLOWLIST
     if a.check_allowlist:
@@ -3299,11 +6108,15 @@ def main(argv=None) -> int:
     if a.seed_allowlist:
         return seed(root, allow)
     if a.list:
-        markers: dict = {}
-        read, sites = collect_sites(root, markers=markers)
+        markers, probes = {}, {}
+        read, sites = collect_sites(root, markers=markers, probes=probes)
         oneshot, _ = _oneshot_ok(markers)
+        readprobe, _ = _readprobe_ok(probes, sites)
+        no_row = no_row_sites(root, sites)
         for p, s, k, ln, g in sites:
-            v = "gated  " if g else ("oneshot" if k == "ssh" and p in oneshot else "UNGATED")
+            v = "gated  " if g else ("oneshot" if k == "ssh" and p in oneshot else
+                                     "readprobe" if k == "ssh" and (p, s) in readprobe else
+                                     "no-row " if (p, s, k, ln, g) in no_row else "UNGATED")
             print(f"{v} {k:15} {p}:{ln} {s}")
         print(f"# {read} files read, {len(sites)} spawn sites, {sum(not x[4] for x in sites)} ungated")
         return 0
@@ -3311,17 +6124,12 @@ def main(argv=None) -> int:
     if not root.is_dir():
         print(f"lint-spawn-site: scan root {root} is not a directory: a lint that scans nothing is red (S6)")
         return 1
-    try:
-        findings = lint(root, allow, today)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
-        print(f"lint-spawn-site: blind: {e}", file=sys.stderr)
-        return 2
     # t_109bdf21: on a pull_request run only findings in the PR's own files fail; main's print as INFO.
     # An allowlist edit owns the paths whose rows it changed (a dropped row cannot hide the site it exposes).
     # The base scan and the row ownership read the SAME policy file the head scan used (the selected --allowlist,
     # repo-relative); one outside the repo or absent at base grades the whole tree (Prism 048d29f5be75).
     import lint_scope
-    sc = lint_scope.from_env(root, "spawn-site-lint", inputs=["scripts/lint-spawn-site.py", SINGLETONS])
+    sc = lint_scope.from_env(root, "spawn-site-lint", inputs=["scripts/lint-spawn-site.py", SINGLETONS, DOOR_SITES])
     # The SELECTED path, not its symlink target (Prism efcb3903ef49): a PR that repoints a symlinked allowlist
     # changes that path, and the base scan must read the base revision's link (and so its old target).
     allow_rel = ""
@@ -3345,6 +6153,29 @@ def main(argv=None) -> int:
     elif sc.pr and not sc._at_base(allow_rel):
         sc.force_full(f"--allowlist {allow_rel} is not readable at base {sc.base[:12]}; full tree (fail closed)")
     sc.own_registry_rows(allow_rel, _allowlist_rows_by_path)
+    # t_6ba9f9f3: a PR run parses only pr_scan_set (the verdict-equivalent set); lint_scope's base run reads the same
+    # set through PR_ONLY_ENV. A run that turns full after the split (rule S, a failed base run) is re-linted whole.
+    only, scratch = None, None
+    if os.environ.get(PR_ONLY_ENV):   # this IS the base run of a narrowed PR run: the same scan set
+        only = set(n for n in Path(os.environ[PR_ONLY_ENV]).read_text(encoding="utf-8").split("\0") if n)
+    elif sc.pr:
+        try:
+            rows = [r.get("path", "") for r in load_allowlist(allow)] + [r["path"] for r in load_door_sites(root)] \
+                + [r["path"] for r in load_singletons(root, today)[1].values()]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            rows = None   # the whole-tree lint below reports it (blind)
+        only, why = pr_scan_set(root, sc, rows) if rows is not None else (None, "a policy file is unreadable")
+        print(f"spawn-site: pr scan: {'whole tree (' + why + ')' if only is None else why}", file=sys.stderr)
+        if only is not None:
+            scratch = tempfile.mkdtemp(prefix="spawn-site-only-")
+            only_file = Path(scratch) / "only"
+            only_file.write_text("\0".join(sorted(only)), encoding="utf-8")
+            os.environ[PR_ONLY_ENV] = str(only_file)
+    try:
+        findings = lint(root, allow, today, only=only)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+        print(f"lint-spawn-site: blind: {e}", file=sys.stderr)
+        return 2
 
     def _base_args(br):
         base_allow = Path(br) / allow_rel
@@ -3353,8 +6184,20 @@ def main(argv=None) -> int:
         return ["--root", br, "--allowlist", base_allow, "--today", today.isoformat()]
     # RULE B: base's own lint-spawn-site.py on the base tree
     # RULE P2: owner = the text up to the FIRST ':' (every finding shape here is `<path>:...`)
-    findings = sc.split(findings, base_args=_base_args, base_parse=lambda out: [ln for ln in out.splitlines() if ln],
-                        owner_delim=":")
+    try:
+        findings = sc.split(findings, base_args=_base_args, base_parse=lambda out: [ln for ln in out.splitlines() if ln],
+                            owner_delim=":")
+    finally:
+        if scratch:
+            os.environ.pop(PR_ONLY_ENV, None)
+            shutil.rmtree(scratch, ignore_errors=True)
+    if scratch and not sc.pr:   # full after a narrowed parse: every finding of the whole tree fails, as before
+        print("spawn-site: pr scan: the run turned full; re-linting the whole tree", file=sys.stderr)
+        try:
+            findings = lint(root, allow, today)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
+            print(f"lint-spawn-site: blind: {e}", file=sys.stderr)
+            return 2
     for f in findings:
         print(f)
     return 1 if findings else 0
