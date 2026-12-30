@@ -10,10 +10,12 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   for the whole run (see run_tests_fork_child for what each child resets).
 
 ``retry_alone`` runs a unit the runner stopped once more, and ``retry_failed`` one that failed.
+Those runs load this module as a pytest plugin that records whether a test passed.
 
 ``runner_scratch_root`` is the directory every such process's temp root is made in.
 
 Stdlib only, like the runner: it runs before any test environment exists.
+PYTEST_DONT_REWRITE: a forked child has it imported already, which pytest warns about otherwise.
 """
 
 from __future__ import annotations
@@ -271,16 +273,53 @@ def start_pytest(
         return proc, None
 
 
-def _green_without_a_pass(rc: int, summary: dict) -> bool:
-    """Whether a retry exited 0 though no test passed, which does not show that the unit can pass.
+class _PassRecorder:
+    """The plugin side of ``_retry``: at session end, *path* exists if a test ran and passed."""
 
-    xfailed does not count as a pass: xfail(run=False) reports it without running the test.
+    def __init__(self, path: str) -> None:
+        self.path, self.passed = Path(path), False
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        # xpassed is a passed call; skipped and xfail(run=False) never have one
+        self.passed |= report.when == "call" and report.outcome == "passed"
+
+    def pytest_sessionfinish(self) -> None:
+        if self.passed:
+            self.path.touch()
+
+
+def pytest_addoption(parser: Any) -> None:
+    parser.addoption("--record-pass", help="touch this file if a test passed (run_tests_launch._retry)")
+
+
+def pytest_configure(config: Any) -> None:
+    if config.getoption("--record-pass"):
+        config.pluginmanager.register(_PassRecorder(config.getoption("--record-pass")))
+
+
+def _retry(
+    run: Callable[[list[str]], tuple[Path, int, str, dict, float]], pytest_args: list[str],
+) -> tuple[int, str, dict, float, bool]:
+    """(rc, output, summary, wall, hollow) of *run* with *pytest_args*.
+
+    *hollow*: it exited 0 but no test passed, which does not show that the unit can pass. pytest
+    itself reports that (``_PassRecorder``). The counts in *summary* cannot: they come from the last
+    output line that has any, and a test can print one at exit ("cleanup: 1 skipped").
     """
-    return rc == 0 and not (summary.get("passed") or summary.get("xpassed"))
+    with tempfile.TemporaryDirectory(prefix="retry-", dir=runner_scratch_root()) as scratch:
+        passed = Path(scratch, "passed")
+        cut = pytest_args.index("--") if "--" in pytest_args else len(pytest_args)
+        _file, rc, output, summary, wall = run(
+            [*pytest_args[:cut], "-p", __name__, f"--record-pass={passed}", *pytest_args[cut:]])
+        hollow = rc == 0 and not passed.exists()
+    if "pytest_args" in summary:  # a stopped retry is run again, with a file of its own
+        summary["pytest_args"] = pytest_args
+    return rc, output, summary, wall, hollow
 
 
 def retry_failed(
-    run_again: Callable[[], tuple[Path, int, str, dict, float]],
+    run: Callable[[list[str]], tuple[Path, int, str, dict, float]],
+    pytest_args: list[str],
     failed: tuple[int, str, dict],
     junit: Path | None,
 ) -> tuple[int, str, dict, float]:
@@ -290,16 +329,15 @@ def retry_failed(
     overwrites) is put back as the first run left it: the slice verdict reads the failure there.
     """
     evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
-    _file, rc, output, summary, wall = run_again()
-    if not _green_without_a_pass(rc, summary):
+    rc, output, summary, wall, hollow = _retry(run, pytest_args)
+    if not hollow:
         return rc, output, summary, wall
     if junit is not None:
         junit.unlink(missing_ok=True)
         if evidence is not None:
             junit.write_bytes(evidence)
-    rc, output, first_summary = failed
-    ran = f"{summary.get('skipped', 0)} skipped, {summary.get('xfailed', 0)} xfailed"
-    return rc, f"{output.rstrip()}\n(retried: exit 0 but no test passed ({ran}), so this failure stands)\n", first_summary, wall
+    rc, output, summary = failed
+    return rc, f"{output.rstrip()}\n(retried: exit 0 but no test passed, so this failure stands)\n", summary, wall
 
 
 def retry_alone(
@@ -315,7 +353,8 @@ def retry_alone(
     An exit 0 in which no test passed does not show that the unit can pass, so it comes back as
     the stop it was: rc 124 and *stop* itself.
     """
-    _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
-    if _green_without_a_pass(rc, summary):
+    rc, output, summary, wall, hollow = _retry(
+        lambda args: run_once(file, args, repo_root, file_timeout, idle_timeout), stop["pytest_args"])
+    if hollow:
         return 124, f"(no test passed, so the stop stands)\n{output}", stop, wall
     return rc, output, summary, wall

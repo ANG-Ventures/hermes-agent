@@ -1304,8 +1304,8 @@ def _run_one_file(
         first_output = output
         with slots.worker_slot(os.getcwd()):
             rc, output, summary, subproc_wall2 = retry_failed(
-                lambda: _run_one_file_once(file, pytest_args, repo_root, file_timeout, *_extra),
-                (rc, output, summary), _junit_path(file, repo_root))
+                lambda args: _run_one_file_once(file, args, repo_root, file_timeout, *_extra),
+                pytest_args, (rc, output, summary), _junit_path(file, repo_root))
         subproc_wall += subproc_wall2
         if rc == 0:
             output = (

@@ -17,6 +17,7 @@ import pytest
 from scripts import run_tests_parallel as runner
 from scripts.ci.flake_quarantine import slice_verdict
 from tests.scripts.test_run_tests_parallel import _probe_root
+from tests.scripts.test_run_tests_parallel_stop_cause import record_pass
 
 # `again` turns true once a test of the first run has failed, whichever -k chunk that is
 _HEAD = """
@@ -33,22 +34,31 @@ _SKIPS = "def test_a(): pytest.skip('no') if again else fail()\n"
 _XFAILS = "@pytest.mark.xfail(again, run=False, reason='probe')\ndef test_a(): fail()\n"
 _IMPORT = "again or fail()\n"
 _DIES = "if not again:\n    def test_a(): mark.touch(); print('first failure', flush=True); os._exit(3)\n"
+_AT_EXIT = "import atexit\nif again: atexit.register(print, 'cleanup: {}')\n"
+_LEAVES = "def test_a():\n    if again: print('1 passed', flush=True); os._exit(0)\n    print('first failure'); fail()\n"
 _OTHER = "def test_b(): pass\n"
 
 
-@pytest.mark.parametrize("body, split, extra, rc", [
-    pytest.param(_GONE, False, (), 1, id="retry-collects-nothing"),
-    pytest.param(_SKIPS, False, (), 1, id="retry-skips-all"),
-    pytest.param(_XFAILS, False, (), 1, id="retry-xfails-without-running"),
-    pytest.param(_IMPORT, False, (), 2, id="import-error-then-nothing"),
-    pytest.param(_DIES, False, ("-s",), 3, id="no-junit-from-the-first-run"),
+@pytest.mark.parametrize("body, mode, extra, rc", [
+    pytest.param(_GONE, "junit", (), 1, id="retry-collects-nothing"),
+    pytest.param(_SKIPS, "junit", (), 1, id="retry-skips-all"),
+    pytest.param(_XFAILS, "junit", (), 1, id="retry-xfails-without-running"),
+    pytest.param(_IMPORT, "junit", (), 2, id="import-error-then-nothing"),
+    pytest.param(_DIES, "junit", ("-s",), 3, id="no-junit-from-the-first-run"),
     # the other -k chunk passes, which says nothing about the failed one
-    pytest.param(_SKIPS + _OTHER, True, (), 1, id="chunk-retry-skips-all"),
-    pytest.param(_FAILS, False, (), 0, id="retry-passes"),
-    pytest.param(_FAILS + _OTHER, True, (), 0, id="chunk-retry-passes"),
-    pytest.param("@pytest.mark.integration\n" + _FAILS, False, ("-m", "not integration"), 0, id="filtered-from-the-start"),
+    pytest.param(_SKIPS + _OTHER, "split", (), 1, id="chunk-retry-skips-all"),
+    # a line printed at exit is the last one with counts in it, and it is not pytest's
+    pytest.param(_SKIPS + _AT_EXIT.format("1 passed"), "junit", (), 1, id="retry-skips-all-then-logs-a-pass"),
+    pytest.param(_SKIPS + _AT_EXIT.format("1 passed"), "local", (), 1, id="the-same-without-junit"),
+    pytest.param(_FAILS + _AT_EXIT.format("1 skipped"), "junit", (), 0, id="retry-passes-then-logs-a-skip"),
+    pytest.param(_FAILS + _AT_EXIT.format("1 skipped"), "local", (), 0, id="that-without-junit"),
+    pytest.param(_LEAVES, "junit", ("-s",), 1, id="retry-ends-before-pytest-reports"),
+    pytest.param(_LEAVES, "local", ("-s",), 1, id="that-end-without-junit"),
+    pytest.param(_FAILS, "junit", (), 0, id="retry-passes"),
+    pytest.param(_FAILS + _OTHER, "split", (), 0, id="chunk-retry-passes"),
+    pytest.param("@pytest.mark.integration\n" + _FAILS, "junit", ("-m", "not integration"), 0, id="filtered-from-the-start"),
 ])
-def test_a_retry_that_passes_no_test_leaves_the_failure(tmp_path, body, split, extra, rc):
+def test_a_retry_that_passes_no_test_leaves_the_failure(tmp_path, body, mode, extra, rc):
     root, junit = _probe_root(tmp_path), tmp_path / "junit"
     probe, other, gone = (str(Path("tests", f"test_{n}.py")) for n in ("probe", "other", "gone"))
     (root / "tests").mkdir()
@@ -60,12 +70,12 @@ def test_a_retry_that_passes_no_test_leaves_the_failure(tmp_path, body, split, e
     proc = subprocess.run(
         [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "-j", "2", "--file-timeout", "60",
          "--file-retries", "1", "--result-file", str(junit / "result.json"),
-         *(["--split-over", "500"] if split else ["--junit-dir", str(junit)]),
+         *{"junit": ["--junit-dir", str(junit)], "split": ["--split-over", "500"], "local": []}[mode],
          "tests/test_probe.py", "tests/test_other.py", "--", *extra],
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
     out = proc.stdout
     assert proc.returncode == (1 if rc else 0), out
-    assert ("runs as 2 parallel chunks" in out) == split, out
+    assert ("runs as 2 parallel chunks" in out) == (mode == "split"), out
     assert ("so this failure stands" in out and "FAILED: 1 of 2 files" in out) == bool(rc), out
     assert ("first failure" in out) != bool(extra and not rc), out
     assert ("1 FLAKY file" in out) == (not rc and not extra), out
@@ -77,8 +87,8 @@ def test_a_retry_that_passes_no_test_leaves_the_failure(tmp_path, body, split, e
         return slice_verdict(result, junit, {"entries": entries}, dt.date(2026, 12, 30))[0]
 
     assert green() is not bool(rc)
-    # the first run's junit still names the test that failed, so its quarantine entry applies as before
-    assert green("tests/test_probe.py::test_a") is (rc == 0 or rc == 1 and not split)
+    # with --junit-dir the first run's junit still names the test that failed, so its quarantine entry applies as before
+    assert green(f"{probe}::test_a") is (rc == 0 or rc == 1 and mode == "junit")
     durations = json.loads(cache.read_text(encoding="utf-8"))
     assert durations[gone] == 5.5 and other in durations
     # a failed or FLAKY file keeps its last healthy time
@@ -102,8 +112,9 @@ def test_every_retry_counts_against_the_budget_and_the_wall(tmp_path, monkeypatc
     todo = iter(runs)
 
     def once(file, args, *_a):
-        assert args == ["-k", "chunk"]
+        assert args[:2] == ["-k", "chunk"]
         rc, summary = next(todo)
+        record_pass(args, summary)
         return file, rc, f"rc {rc}", summary, 1.0
 
     monkeypatch.setattr(runner, "_run_one_file_once", once)
