@@ -7,11 +7,14 @@ A failed read raises ``sqlite3.Error``: the caller keeps its cursor and the wake
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
+
+_log = logging.getLogger(__name__)
 
 OPEN_STATES = ("owed", "deferred", "claimed")
 SETTLED_STATES = ("delivered", "handled", "dropped", "dead")
@@ -277,21 +280,23 @@ def _import_pending(conn, *, row, profile):
     return row
 
 
-def _boom_read(conn, *, profile, event=None, shadow=False):
-    if shadow:
+def _boom_read(conn, *, profile, event=None, events=None):
+    if events is not None:   # the comparison of shadow: one detail or None for each event asked for
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_shadow'").fetchone():
-            return None
-        row = conn.execute('SELECT detail FROM boomerang_shadow WHERE profile=? AND task=? AND event=?',
-                           (profile, *event)).fetchone()
-        return [[], [[None, None, 0, json.loads(row[0])]]] if row else None
+            return [None] * len(events)
+        rows = [conn.execute('SELECT detail FROM boomerang_shadow WHERE profile=? AND task=? AND event=?',
+                             (profile, *key)).fetchone() for key in events]
+        return [json.loads(row[0]) if row else None for row in rows]
     # Read only the hot set on a tick. Closed claims are fetched by event, never by archive scan.
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_imports'").fetchone():
         return None
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
     if not marker:
         return None
-    where = "task_id=? AND cause_event_id=?" if event else "state IN ('claimed','deferred','delivered','dead')"
-    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE holder='boomerang' AND "
+    # A closed claim can be recorded beside a delivery that somebody else settled: by event, the holder is not asked.
+    where = ("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?" if event else
+             "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')")
+    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE "
                         + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
     return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
 
@@ -346,20 +351,28 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
                 if not cid and pending:
                     cid = _boom_recipient(conn, task, next(iter(pending.values())))
                 if not cid:
-                    if not importing or phase != 'terminal' or pending:
-                        raise RuntimeError(f'no conversation for boomerang {task}/{event}')
-                    # Historical dead letters can outlive both card and conversation. Never route them.
-                    cid = 'retired:' + profile
+                    # An operator's card has no conversation, and its subscription ends with it. The claim is owned
+                    # by its card and event all the same; the gateway finds the chat by the route at delivery.
+                    cid = 'unlisted:' + profile
                 wid, _ = owe(conn, task_id=task, cause_event_id=event, recipient=cid,
                              trigger=sample.get('kind') or 'boomerang')
                 gen, state, holder, owner, old = conn.execute(
                     'SELECT gen,state,holder,holder_boot_id,detail FROM owed_wakes WHERE id=?', (wid,)).fetchone()
                 if importing and status == 'handled' and state in SETTLED_STATES:
-                    continue  # history cannot reopen or replace a settled delivery
+                    # History cannot reopen or replace a settled delivery. Its outcome is kept for who asks by event.
+                    conn.execute("UPDATE owed_wakes SET detail=? WHERE id=? AND detail IS NULL",
+                                 (_json({**detail, 'gateway_profile': profile}), wid))
+                    continue
+                mine = holder != 'boomerang' or json.loads(old or '{}').get('gateway_profile') == profile
+                # Until the import the files own what they hold: a receipt that shadow, or an earlier claim of the
+                # notifier or the owner's scan, left for the same event does not end a helper that still runs.
                 if not (state == 'owed' or (state == 'claimed' and owner == boot and holder in ('owner_wake','notifier'))
-                        or (importing and holder == 'boomerang' and
-                            json.loads(old)['gateway_profile'] == profile)):
-                    raise RuntimeError(f'boomerang wake already owned: {wid}')
+                        or (importing and mine)):
+                    if not importing:
+                        raise RuntimeError(f'boomerang wake already owned: {wid}')
+                    _log.warning('kanban boomerang-wake: %s/%s is owned by another gateway (%s), not imported',
+                                 task, event, wid)
+                    continue
         detail['gateway_profile'] = profile
         # A notifier/owner handoff is still attempt one. Only a fresh child increments it.
         attempt = detail.pop('attempts')

@@ -211,10 +211,15 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    if not event_ids or not state.path.exists():
+    if not event_ids:
         return {}
-    with ah._LOCK:
-        claims = state._claims_of(state._read(shared=True))
+    if ah._row_mode(state):
+        claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
+    elif not state.path.exists():
+        return {}
+    else:
+        with ah._LOCK:
+            claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 

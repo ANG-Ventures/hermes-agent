@@ -674,11 +674,15 @@ def _by_event(data):
     for section in ('claims', 'handbacks', 'dead_letters'):
         for name, value in data.get(section, {}).items():
             raw = name if section == 'claims' else value.get('claim_key')
-            if raw:
-                board, task, tail = raw.split('|')
-                event = int(tail.partition('#')[0])
-            else:
-                board, task, event = value.get('board') or 'default', value['task_id'], int(value['event_id'])
+            try:
+                if raw:
+                    board, task, tail = raw.split('|')
+                    event = int(tail.partition('#')[0])
+                else:   # an old dead letter names no event; it is kept under event 0
+                    board, task, event = value.get('board') or 'default', value['task_id'], int(value.get('event_id') or 0)
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.warning('kanban boomerang-wake: %s record %s names no card event, left out: %r', section, name, exc)
+                continue
             key = claim_key(board, task, event)
             item = events.setdefault(key, dict(handbacks={}, dead_letters={}, attempts=0))
             if section == 'claims':
@@ -691,6 +695,10 @@ def _by_event(data):
             else:
                 item[section][name] = dict(value, claim_key=key)
     return events
+
+
+#: Shadow: the events this process compared once, so a claim older than the switch is recorded, not reported.
+_COMPARED: set = set()
 
 
 class _RowState(BoomerangWakeState):
@@ -707,6 +715,7 @@ class _RowState(BoomerangWakeState):
         self.before = {}
         self.held = {}
         self.retired = set()
+        self.closing = set()
 
     def _op(self, action, board, **kwargs):
         from hermes_cli.kanban_wakes import gateway_op
@@ -730,18 +739,43 @@ class _RowState(BoomerangWakeState):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
 
-    def _read(self, key=None, *, shared=False):
+    def _open_events(self, data):
+        """Shadow: what can still change, by event. The closed claims of the archive (15,000) are not folded."""
+        pinned = {row.get('claim_key') for row in self._handbacks_of(data).values()} | self.closing
+        return _by_event({**data, 'claims': {k: v for k, v in self._claims_of(data).items()
+                                             if v.get('state') != STATE_TERMINAL or k in pinned}})
+
+    def _compare(self, data):
+        self.before = self._open_events(data)
+        boards = {}
+        for key, item in self.before.items():
+            if item.get('claim'):
+                board, task, event = key.split('|')
+                boards.setdefault(board, []).append([task, int(event)])
+        older = {}
+        for board, events in boards.items():
+            rows = self._op('boom_read', board, events=events)
+            for (task, event), row in zip(events, rows, strict=True):
+                key = claim_key(board, task, event)
+                if row is None and (self.path, key) not in _COMPARED:
+                    older[key] = copy.deepcopy(self.before[key])
+                elif (row or {}).get('claim') != self.before[key]['claim'] and (self.path, key, 'told') not in _COMPARED:
+                    _COMPARED.add((self.path, key, 'told'))
+                    logger.warning('record_mismatch name=owed_wakes key=%s boomerang', key)
+                _COMPARED.add((self.path, key))
+        if older:
+            self._commit(older)
+
+    def _append_archive(self, records):
+        super()._append_archive(records)
+        if self.mode == 'shadow':
+            self.closing = {r['key'] for r in records}
+
+    def _read(self, *keys, shared=False):
         if self.mode == 'shadow':
             data = super()._read(shared=shared)
-            self.before = _by_event(data)
             try:
-                for event_key, item in self.before.items():
-                    if item.get('claim', {}).get('state') == STATE_TERMINAL and not item['handbacks']:
-                        continue
-                    board, task, event = event_key.split('|')
-                    result = self._op('boom_read', board, event=[task, int(event)], shadow=True)
-                    if not result or not result[1] or result[1][0][3].get('claim') != item.get('claim'):
-                        logger.warning('record_mismatch name=owed_wakes key=%s boomerang', event_key)
+                self._compare(data)
             except Exception as exc:
                 logger.warning('record_mismatch name=owed_wakes key=%s boomerang read: %s', self.profile, exc)
             return data
@@ -761,7 +795,7 @@ class _RowState(BoomerangWakeState):
             result = self._op('boom_read', board)
             if result:
                 rows.extend(result[1])
-        if key:
+        for key in keys:
             board, task, event = key.split('|')
             found = self._op('boom_read', board, event=[task, int(event)])
             if found:
@@ -823,7 +857,23 @@ class _RowState(BoomerangWakeState):
         self.before[key] = dict(dead_letters=copy.deepcopy(dead), handbacks={}, attempts=0)
 
     def _write(self, data):
-        events = _by_event(data)
+        if self.mode == 'shadow':
+            self.closing = set()
+            super()._write(data)
+            try:
+                self._commit(self._changes(self._open_events(data)))
+            except Exception as exc:
+                logger.warning('record_mismatch name=owed_wakes key=%s boomerang: %s', self.profile, exc)
+            self.closing = set()
+            return
+        changes = self._changes(_by_event(data))
+        self._commit(changes)
+        # Only append newly closed rows; a partial snapshot must never compact the archive.
+        hot, cold = self._partition(data)
+        self._append_archive([row for k, row in cold.items() if k in changes])
+        super()._write(hot)
+
+    def _changes(self, events):
         changes = {}
         for key, item in events.items():
             old = self.before.get(key)
@@ -839,24 +889,18 @@ class _RowState(BoomerangWakeState):
         for key in self.before.keys() - events.keys():
             if key not in self.retired:
                 changes[key] = dict(attempts=self.before[key]['attempts'], handbacks={}, dead_letters={})
-        if self.mode == 'shadow':
-            super()._write(data)
-            try:
-                self._commit(changes)
-            except Exception as exc:
-                logger.warning('record_mismatch name=owed_wakes key=%s boomerang: %s', self.profile, exc)
-            return
-        self._commit(changes)
-        # Only append newly closed rows; a partial snapshot must never compact the archive.
-        hot, cold = self._partition(data)
-        self._append_archive([row for k, row in cold.items() if k in changes])
-        super()._write(hot)
+        return changes
 
     def get_claim(self, key):
-        if not key or self.mode != 'on':
-            return super().get_claim(key)
+        # Shadow: a lookup of one claim compares nothing; the reads of the tick do.
+        return self.claims_of([key]).get(key) if key else None
+
+    def claims_of(self, keys):
+        """These claims, the closed ones too: ``claims`` and ``_read`` alone give the open ones in *on*."""
         with _LOCK:
-            return self._read(key)['claims'].get(key)
+            data = self._read(*keys) if self.mode == 'on' else BoomerangWakeState._read(self, shared=True)
+            claims = self._claims_of(data)
+            return {k: dict(claims[k]) for k in keys if isinstance(claims.get(k), dict)}
 
     def has_claim(self, key):
         return self.get_claim(key) is not None
@@ -2631,6 +2675,8 @@ def _ended_home(store: Any, row: dict) -> Optional[dict]:
     if row.get('kind') == 'blocked':
         return None
     if record_switch.mode('owed_wakes') == 'on':
+        if _operator_home(row.get('home_sid')):
+            return None   # its route's chat stands in (_entry_home)
         chat = _conversation(row)
         if chat and chat.state == 'dead':
             return {'end_reason': 'conversation ended'}
@@ -3297,6 +3343,11 @@ def _entry_home(store, entry, sid):
     # Session asks share the parent resolver but have no card.
     if entry.get('task_id') and record_switch.mode('owed_wakes') == 'on':
         chat = _conversation(entry)
+        if store is not None and _operator_home(sid) and not entry.get('owner_only') and (
+                not chat or chat.state != 'live'):
+            # The subscription of a done card is gone, and the card itself has no conversation: the chat the
+            # helper was started for gets the report, as with the switch off.
+            return _route_chat_session(store, entry.get('route'))
         if store is None or not chat or chat.state != 'live' or not chat.session_key:
             return None
         home = store.lookup_by_session_key(chat.session_key)
@@ -3376,7 +3427,8 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 # Saved routes can agree even after a card moves. Refuse the entire
                 # batch before admission; the drain retries each member separately.
                 for member in batch[1:]:
-                    target = await asyncio.to_thread(_entry_home, runner.session_store, member, '')
+                    target = await asyncio.to_thread(_entry_home, runner.session_store, member,
+                                                     '' if member.get('kind') == 'blocked' else member.get('home_sid'))
                     if not target or target.session_key != home.session_key:
                         failure['error'] = 'batch homes changed'
                         return False

@@ -167,6 +167,41 @@ def test_closed_claims_are_seen(rig, mode):
     assert bw.review_episode_answered(fresh, None, rig.tid, page)
 
 
+def mismatches(caplog):
+    return [r.getMessage() for r in caplog.records if "record_mismatch name=owed_wakes" in r.getMessage()]
+
+
+def test_shadow_reports_a_difference_and_not_an_older_claim(rig, caplog):
+    rec.switch(rig.home, owed_wakes="off")
+    entry = dict(key=bw.claim_key(None, rig.tid, 7), board="default", task_id=rig.tid, event_id=7, kind="completed",
+                 row="completed", state="running", claimed_at=time.time(), delegation_id="del-7", route={}, home_sid="")
+    assert bw.BoomerangWakeState().claim(bw.claim_key(None, rig.tid, 7), entry)
+    rec.switch(rig.home, owed_wakes="shadow")
+    state = bw.BoomerangWakeState()
+    state.claims()
+    state.update_claim(bw.claim_key(None, rig.tid, 7), status="ready")
+    state.claims()
+    assert not mismatches(caplog)
+    rig.sql("UPDATE boomerang_shadow SET detail='{}'")
+    state.claims()
+    state.claims()
+    assert len(mismatches(caplog)) == 1
+
+
+@MODES
+def test_a_record_that_names_no_event_costs_only_itself(rig, mode):
+    path = bw.state_path()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"claims": {"odd": {"state": "running", "task_id": rig.tid}}, "handbacks": {},
+                                "dead_letters": {"d": {"task_id": rig.tid, "claim_key": None, "parts": ["turn"]}}}))
+    rec.switch(rig.home, owed_wakes=mode)
+    state = bw.BoomerangWakeState()
+    assert set(state.dead_letters()) == {"d"}
+    entry = dict(board="default", task_id=rig.tid, event_id=7, kind="completed", state="running", delegation_id="del-7")
+    key = bw.claim_key(None, rig.tid, 7)
+    assert state.claim(key, dict(entry, key=key)) and key in bw.BoomerangWakeState().claims()
+
+
 # --- deferred wakes (gateway/kanban_wake_defer.py) ---------------------------
 
 
