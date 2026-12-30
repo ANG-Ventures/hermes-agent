@@ -399,8 +399,9 @@ def _broadcast_skin_if_changed() -> None:
     served sibling profile home.
     """
     global _last_skin_sig
-    if not _skin_stat_first():
-        _skin_name_by_config.clear()  # every home's config is read on this pass
+    with contextlib.suppress(Exception):  # an unreadable root config must not cost the other homes this pass
+        if not _skin_stat_first():
+            _skin_name_by_config.clear()  # every home's config is read on this pass
     transports = by_home, host_scoped = _skin_transports()
     launch = _watcher_home()
     launch_resolved = _resolve_path_cached(launch)
