@@ -39,10 +39,11 @@ class WriteBatch:
     """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
     refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca). ``put_back_refused``: of the
     comments of ours that Linear refuses, for the input or for a permission, to put back over a person's edit
-    (t_5ec46d74)."""
+    (t_5ec46d74). ``priority_taken``: of the cards whose priority Linear said it took (t_989554ba)."""
 
     turned_away: set
     put_back_refused: set
+    priority_taken: set
 
     def _note_turned_away(self: Any, i: int, rev: lo.Revision, exc: Exception, start: int) -> None:
         code, queued = getattr(exc, "code", ""), len(self._collect) > start   # the code of a TransportRefused
@@ -86,10 +87,13 @@ class WriteBatch:
                 unsent = [n for n in unsent if n not in limited]
                 requests = deque(self._write_requests(queued, unsent) if unsent else ())
                 continue
-            err, paths = self._not_applied(op, data, err, paths, alias_of)
+            if self.large or self.person_edits:
+                err, paths = self._not_applied(op, data, err, paths, alias_of)
             for alias, n in alias_of.items():
                 if not err:   # W7: any error may have rolled back this request
-                    self._keep_stored(*queued[n], (data or {}).get(alias))
+                    self._keep_stored(*queued[n], reply := (data or {}).get(alias))
+                    if queued[n][0] == "IssueUpdate" and "priority" in queued[n][1]["input"] and (reply or {}).get("success") is True:
+                        self.priority_taken.add(owners[n])
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
                     if queued[n][0] == "CommentUpdate" and alias in self.refused:
@@ -101,8 +105,8 @@ class WriteBatch:
 
     @staticmethod
     def _not_applied(op: str, data: Any, err: str, paths: Any, alias_of: dict) -> tuple:
-        """``(err, paths)`` of the reply: missing or unsuccessful results cannot be prerequisites for a later chunk, nor a
-        baseline."""
+        """A large or ``person_edits`` board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites
+        for a later chunk, nor a baseline."""
         if err:
             return err, paths if op == "WriteBatch" else set(alias_of)
         unsuccessful = {a for a in alias_of if not isinstance(data.get(a), dict) or data[a].get("success") is not True}

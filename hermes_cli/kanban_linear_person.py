@@ -307,14 +307,14 @@ def _landed(conn: sqlite3.Connection, rev: lo.Revision) -> None:
             lo._set_texts(conn, rev.key, lo._text_values(texts), "hash")
 
 
-def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict], raised: bool) -> None:
-    """``rev`` was sent and its read-back failed. Linear took its priority all the same, on any board: one it has from now on
-    is a person's, also the older one. ``before``, the pre-read, None: a first record, which sends no priority."""
+def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, taken: bool, raised: bool) -> None:
+    """``rev`` was sent and its read-back failed. ``taken``: Linear said that it took its priority. Then, on any board, one it
+    has from now on is a person's, also the older one."""
     if raised:
         return
     if getattr(transport, "person_edits", False):
         _landed(conn, rev)
-    if before is not None and rev.kind == "card" and lo.confirmed_guard(conn, rev.key, "priority") is not None:
+    if taken and rev.kind == "card" and lo.confirmed_guard(conn, rev.key, "priority") is not None:
         with lo._txn(conn):
             lo._set_texts(conn, rev.key, {"priority": rev.payload["state"].get("priority")}, "hash")
 
