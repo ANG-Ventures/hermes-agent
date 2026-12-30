@@ -1122,24 +1122,20 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if not (args.title or "").strip():
         return kvi.refuse("create", "title is empty")
     from hermes_cli import kanban_requires_words as _krw
+    from hermes_cli.kanban_slash_surface import operator_flag_refusal
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
-        return _err("kanban create: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
+    if (why := operator_flag_refusal("create", args)):
+        return _err(why, 2)
     unknown = _krw.refusal(args.body)
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as --requires-unknown-ok
-        return _err("kanban create: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
-                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag; not gateway/web chat
-        return _err("kanban create: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
         return _err(f"kanban create: {retired}", 2)
@@ -4114,22 +4110,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             "--skill, --clear-skills, --started-by, --owner-notices, --boomerang-wake or "
             "--no-boomerang-wake)", 2)
     from hermes_cli import kanban_requires_words as _krw
+    from hermes_cli.kanban_slash_surface import operator_flag_refusal
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
-    if unknown_ok and kb.asked_from_gateway():  # operator flag: not from a gateway chat (Prism b882bd7e5b1c)
-        return _err("kanban edit: --requires-unknown-ok is an operator CLI flag; run it from a terminal", 2)
+    if (why := operator_flag_refusal("edit", args)):
+        return _err(why, 2)
     unknown = _krw.refusal(body) if body is not None else None
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
-        return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
     from hermes_cli.kanban_records import placement_attrs_for_edit
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
-    if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
-                        or (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0")):  # operator flag, as on create
-        return _err("kanban edit: --retired-repo-ok is an operator CLI flag; run it from a terminal", 2)
     retired = _krr.refusal(body) if body is not None else None
     # Before any independent edit (--priority etc.) commits: a refused body or fact must change nothing (Prism 7d7839735a85).
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main

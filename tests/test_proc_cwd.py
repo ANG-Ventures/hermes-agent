@@ -95,3 +95,21 @@ def test_probe_child_does_not_import_modules_from_the_callers_cwd(tmp_path, monk
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+def test_a_path_that_cannot_be_resolved_does_not_hide_the_cwd(tmp_path, monkeypatch):
+    """The probe child that hangs in the real path of a cwd it has read cannot be killed (uninterruptible sleep). The
+    plain cwd of that process is still answered: the scratch prune takes a missing one for "not working here"."""
+    hung = []
+    monkeypatch.setattr(hermes_proc_cwd, "_abandon", hung.append)
+    monkeypatch.setattr(hermes_proc_cwd, "_PROBE_CHILD",
+                        "import os, time\nos.path.realpath = lambda _p: time.sleep(600)\n" + hermes_proc_cwd._PROBE_CHILD)
+    sleeper = _sleeper(tmp_path)
+    try:
+        assert hermes_proc_cwd.probe_real_cwds([sleeper.pid]) == {} and len(hung) == 1
+        assert hermes_proc_cwd.probe_real_cwds([sleeper.pid]) == {} and len(hung) == 1, "one stuck child is enough"
+        assert os.path.realpath(hermes_proc_cwd.probe_cwds([sleeper.pid])[sleeper.pid]) == os.path.realpath(tmp_path)
+    finally:
+        for p in (sleeper, *hung):
+            p.kill()
+            p.wait()

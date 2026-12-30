@@ -37,6 +37,7 @@ from hermes_cli.archive_safe import normalize_archive_parts
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
@@ -513,6 +514,27 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
+def quick_walk_leaves_out(path: Path, rel: str) -> bool:
+    """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
+    private database copies, and every file SQLite keeps beside a live database."""
+    return (not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/"))
+            or is_database_sidecar(path))
+
+
+def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
+    """The ``files`` of a snapshot's manifest without the ``-wal`` and ``-shm`` an older version copied from the live
+    boards. Each is renamed ``*.not-restored`` first: beside the snapshot's copy, SQLite would replay it over that."""
+    kept = {}
+    for rel, size in files.items():
+        path = snap_dir / rel
+        if not (rel.endswith((".db-wal", ".db-shm", ".db-journal")) and path.resolve().is_relative_to(snap_dir.resolve())):
+            kept[rel] = size
+        elif path.is_file():
+            os.replace(path, f"{path}.not-restored")
+            logger.warning("Snapshot %s: %s is from the live database, not from its copy; not restored", snap_dir.name, rel)
+    return kept
+
+
 def restorable_store_copy(src: Path, dst: Path) -> bool:
     """False when ``dst``, the copy a snapshot took of the ``state.db`` at ``src``, is one no restore could read:
     the first thing a restore reads of it is its runtime epoch (``restore_epoch_floor``), on a read-only
@@ -939,7 +961,7 @@ def restored_snapshot_state(files, entry_paths, records_session_files: bool = Tr
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
     try:
-        if dst.suffix == ".db":
+        if is_database_file(src):
             # Restore through SQLite backup API so live connections
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
@@ -1508,6 +1530,12 @@ def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_f
     finally:
         _before_member_publish.reset(token)
     return True
+
+
+def _is_database_member(zf: zipfile.ZipFile, member: str) -> bool:
+    """Whether an archive member is a SQLite database by its header, whatever its name."""
+    with zf.open(member) as src:
+        return src.read(16) == b"SQLite format 3\0"
 
 
 def _import_db_member(

@@ -99,5 +99,8 @@ def _walk() -> list[Orphan]:
             procs.append(proc)
     if not procs:
         return []
-    cwds = _probe(p.pid for p in procs)
-    return [Orphan(p, cwds[p.pid], os.path.realpath(cwds[p.pid])) for p in procs if cwds.get(p.pid)]
+    from hermes_proc_cwd import probe_real_cwds
+
+    # The real paths out of process too: this may run under the lock every board's sweep waits for.
+    cwds = probe_real_cwds(p.pid for p in procs)
+    return [Orphan(p, *cwds[p.pid]) for p in procs if p.pid in cwds]
