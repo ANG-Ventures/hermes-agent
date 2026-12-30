@@ -4164,7 +4164,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK,
                     busy_s=busy_s)
         return
-    if await asyncio.to_thread(deadman_owner_acted, live):
+    if await wake_queue.owner_acted(live):
         logger.info("kanban boomerang-wake: stale surface refused task=%s stage=run_entry "
                     "reason=operator already acted delegation=%s", live["task_id"], live.get("delegation_id"))
         await asyncio.to_thread(enqueue_handback, live, {"summary": "operator already acted; stale wake ignored"},

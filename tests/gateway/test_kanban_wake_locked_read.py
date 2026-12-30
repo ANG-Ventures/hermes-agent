@@ -203,6 +203,46 @@ def test_an_obligation_wake(store, decisions, monkeypatch):
     assert _released([event, event]) == [event, event] and lock.raised
 
 
+def _deadman_child_answers(env):
+    """A review_deadman claim whose child comes back with its finding: the real run_entry from there on."""
+    tid = boom._card(env)
+    boom._human_handback(tid, 3520)
+    boom._raw_event(tid, "review_deadman", {})
+    entry = boom._claimed_entry(env, tid, row="review_deadman", kind="review_deadman")
+    boom._run(env, entry, "completed", boom._verdict(entry, "surface", summary="the finding"))
+
+
+@pytest.mark.parametrize("fault,reads", [
+    ({}, 2),                                               # busy once: read again
+    ({"always": True}, 3),                                 # busy for good: the finding goes out without the read
+    ({"message": "unable to open database file"}, 1),      # does not pass by itself: the same, at once
+])
+def test_a_deadman_finding_survives_a_failed_owner_read(env, monkeypatch, fault, reads):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    lock = LockedOnce(monkeypatch, "deadman_owner_acted", **fault)
+    _deadman_child_answers(env)
+    assert lock.seen.count("deadman_owner_acted") == reads
+    assert ["the finding" in t.text for t in env["adapter"].handled] == [True]
+    assert not [line for line in env["adapter"].sent if "failed" in line]
+
+
+def test_a_deadman_finding_is_still_dropped_when_the_retried_read_says_the_owner_acted(env, monkeypatch):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    real = ah.deadman_owner_acted
+    calls = []
+
+    def acted(entry):
+        calls.append(entry)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real(entry)
+        return True
+
+    monkeypatch.setattr(ah, "deadman_owner_acted", acted)
+    _deadman_child_answers(env)
+    assert len(calls) == 2 and env["adapter"].handled == []
+
+
 # An OperationalError that is not "busy" does not pass by itself: the wake goes on without the read, it never waits.
 _BROKEN = {"message": "unable to open database file", "always": True}
 
