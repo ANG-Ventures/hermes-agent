@@ -884,6 +884,8 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
 async def _send_on_behalf(behalf, platform_name, max_len, pconfig, chat_id, message, thread_id, notify):
     """Another computer's text (``gateway/platforms/on_behalf.py``): a bounded number of signed messages, or one file.
     A file that fails is an error: as messages it would be the flood the bound is there for."""
+    if behalf.full:
+        return _error(f"not sent: this delivery has posted its {behalf.posted} messages")
     sender, err = _plugin_standalone_sender(platform_name)
     if err:
         return err
