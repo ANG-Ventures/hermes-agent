@@ -16,10 +16,12 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .moved_rows import MovedRows
 from .sqlite_util import guard_connection
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -33,6 +35,7 @@ from .migrate_once import Opening, index_wants_a_look, migrate_once
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
 _SHARED_NODES_TABLE = "temp_lcm_shared_nodes"
+_NODE_SOURCES_TABLE = "temp_lcm_node_sources"
 from .search_query import (
     AGE_DECAY_RATE,
     compute_search_candidate_cap,
@@ -290,14 +293,15 @@ class SummaryDAG:
     @staticmethod
     def stage_delete_session_scope(
         conn: sqlite3.Connection,
-        session_ids: Sequence[str],
+        session_ids: Collection[str],
         *,
-        keep_shared: bool = False,
+        moved: MovedRows | None = None,
     ) -> int:
         """Stage an arbitrarily large caller-owned session scope in TEMP SQL.
 
-        With ``keep_shared``, ``delete_node_batch`` leaves the scope's nodes that also summarize a session outside
-        it. They are found through the raw messages, so stage before those are deleted.
+        With ``moved``, the messages that are no longer in this database, ``delete_node_batch`` leaves the scope's
+        nodes that also summarize a session outside it. They are found through the raw messages, so stage before
+        those are deleted, in either file.
         """
         normalized = tuple(sorted({str(value) for value in session_ids if value}))
         conn.execute(
@@ -312,14 +316,32 @@ class SummaryDAG:
             )
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_SHARED_NODES_TABLE}(node_id INTEGER PRIMARY KEY)")
         conn.execute(f"DELETE FROM {_SHARED_NODES_TABLE}")
-        if keep_shared:
-            SummaryDAG._stage_shared_nodes(conn)
+        if moved is not None:
+            SummaryDAG._stage_shared_nodes(conn, moved, set(normalized))
         return len(normalized)
 
     @staticmethod
-    def _stage_shared_nodes(conn: sqlite3.Connection) -> None:
-        """Walk each scoped node's whole source tree to its raw messages. A source that is already gone proves
-        nothing and does not make a node shared."""
+    def begin_delete(conn: sqlite3.Connection, session_ids: Collection[str], *, moved: MovedRows | None) -> None:
+        """Open the write transaction of a delete with its scope staged. Staging reads every source of every node, which
+        took 4.6 s for a chat of 400,000 messages, so it runs before the lock is taken, and again under it only when
+        the scope has other nodes by then."""
+        scoped = (f"SELECT n.node_id FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope "
+                  "JOIN summary_nodes AS n ON n.session_id = scope.session_id ORDER BY n.node_id")
+        conn.execute("BEGIN")
+        SummaryDAG.stage_delete_session_scope(conn, session_ids, moved=moved)
+        staged = conn.execute(scoped).fetchall()
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(scoped).fetchall() != staged:
+            SummaryDAG.stage_delete_session_scope(conn, session_ids, moved=moved)
+
+    @staticmethod
+    def _stage_shared_nodes(conn: sqlite3.Connection, moved: MovedRows, session_ids: set[str]) -> None:
+        """Walk each scoped node's whole source tree. It is shared when a node or a message in there is of another
+        session. A source that is nowhere proves nothing: the node stays too, because a wrong delete cannot be undone."""
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_NODE_SOURCES_TABLE}("
+                     "root_id INTEGER, source_type TEXT, source_id INTEGER)")
+        conn.execute(f"DELETE FROM {_NODE_SOURCES_TABLE}")
         conn.execute(
             f"""
             WITH RECURSIVE walk(root_id, source_type, source_id) AS (
@@ -333,14 +355,39 @@ class SummaryDAG:
                 JOIN summary_nodes AS child ON walk.source_type = 'nodes' AND child.node_id = walk.source_id
                 JOIN json_each(child.source_ids) AS j
             )
-            INSERT INTO {_SHARED_NODES_TABLE}(node_id)
-            SELECT DISTINCT walk.root_id
-            FROM walk
-            JOIN messages AS m ON walk.source_type = 'messages' AND m.store_id = walk.source_id
-            WHERE NOT EXISTS (SELECT 1 FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope
-                              WHERE scope.session_id = m.session_id)
+            INSERT INTO {_NODE_SOURCES_TABLE} SELECT root_id, source_type, source_id FROM walk
             """
         )
+        for source_type, table, key in (("messages", "messages", "store_id"), ("nodes", "summary_nodes", "node_id")):
+            conn.execute(
+                f"INSERT OR IGNORE INTO {_SHARED_NODES_TABLE}(node_id) SELECT walk.root_id "
+                f"FROM {_NODE_SOURCES_TABLE} AS walk JOIN {table} AS source ON source.{key} = walk.source_id "
+                "WHERE walk.source_type = ? AND NOT EXISTS (SELECT 1 "
+                f"FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope WHERE scope.session_id = source.session_id)",
+                (source_type,),
+            )
+        absent = {source_type: [int(row[0]) for row in conn.execute(
+            f"SELECT DISTINCT walk.source_id FROM {_NODE_SOURCES_TABLE} AS walk WHERE walk.source_type = ? "
+            f"AND walk.root_id NOT IN (SELECT node_id FROM {_SHARED_NODES_TABLE}) "
+            f"AND NOT EXISTS (SELECT 1 FROM {table} AS source WHERE source.{key} = walk.source_id)", (source_type,),
+        ).fetchall()] for source_type, table, key in (
+            ("messages", "messages", "store_id"), ("nodes", "summary_nodes", "node_id"))}
+        others, nowhere = moved.not_theirs(absent["messages"], session_ids)
+        SummaryDAG._keep_nodes_over(conn, "messages", others)
+        unknown = (SummaryDAG._keep_nodes_over(conn, "messages", nowhere)
+                   + SummaryDAG._keep_nodes_over(conn, "nodes", absent["nodes"]))
+        if unknown:
+            logger.info("LCM keeps %d summary node(s) of deleted session(s): what they were made from is in neither "
+                        "lcm.db nor lcm-archive.db, so they may also cover another session", unknown)
+
+    @staticmethod
+    def _keep_nodes_over(conn: sqlite3.Connection, source_type: str, source_ids: Collection[int]) -> int:
+        """Stage the scoped nodes with one of these sources as shared; returns how many were not yet."""
+        return conn.execute(
+            f"INSERT OR IGNORE INTO {_SHARED_NODES_TABLE}(node_id) SELECT root_id FROM {_NODE_SOURCES_TABLE} "
+            "WHERE source_type = ? AND source_id IN (SELECT value FROM json_each(?))",
+            (source_type, json.dumps(sorted(source_ids))),
+        ).rowcount
 
     @staticmethod
     def delete_node_batch(

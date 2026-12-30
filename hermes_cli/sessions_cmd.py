@@ -117,6 +117,13 @@ def _clear_search_index(store) -> None:
     if not done:
         print("The words of what you deleted are still in the search index file. A running gateway clears them in the "
               "next minutes; without one, run: hermes sessions optimize")
+    try:
+        left = store.maintenance.context_forget_due()
+    except Exception:  # health: allow BLE001 -- the store that cannot be read now was just as busy above
+        left = True
+    if left:
+        print("Text of what you deleted is still in the context engine's store, which was busy or is large. A running "
+              "gateway removes it in the next minutes; without one, the next 'hermes sessions delete' goes on with it")
 
 
 def _print_dry_run_preview(candidates, filters) -> None:

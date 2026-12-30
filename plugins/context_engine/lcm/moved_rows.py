@@ -1,0 +1,121 @@
+"""``lcm-archive.db``, the file beside ``lcm.db`` that a fleet job outside this repo moves old messages into.
+
+Its one table, ``archived_messages``, has the columns of ``messages``, some of them compressed, and an index on
+``(session_id, store_id)``. The job commits a message there before it deletes it from ``lcm.db``. LCM never writes to
+the file, except that a chat the user deletes leaves it too.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import time
+from collections.abc import Collection
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .sqlite_util import GuardedConnection, guard_connection
+
+logger = logging.getLogger(__name__)
+
+ARCHIVE_NAME = "lcm-archive.db"
+#: How long a delete waits for another writer of either file.
+LOCK_WAIT_S = 1.0
+#: The write lock is held for about this long at a time: one delete of a 100,000-message chat held it for 4.4 s.
+STEP_S = 0.1
+_STEP_ROWS = 25
+
+
+class MovedRows:
+    """The messages that were moved out of one ``lcm.db``. Without a file there are none."""
+
+    def __init__(self, conn: GuardedConnection | None = None) -> None:
+        self._conn = conn
+        self._theirs: set[int] = set()
+
+    def note(self, session_ids: Collection[str]) -> None:
+        """Read which moved messages are of these chats. Done once, before the write lock on ``lcm.db`` is taken: a chat
+        can have a million."""
+        if self._conn is not None:
+            for session_id in session_ids:
+                self._theirs.update(store_id for (store_id,) in self._conn.execute(
+                    "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,)))
+
+    def not_theirs(self, store_ids: Collection[int], session_ids: Collection[str]) -> tuple[set[int], set[int]]:
+        """Of messages that ``lcm.db`` lacks: those of other chats, and those that are in neither file."""
+        left = sorted(set(store_ids) - self._theirs)
+        owner: dict[int, str] = {}
+        if self._conn is not None:
+            for at in range(0, len(left), 10_000):
+                owner.update(self._conn.execute(
+                    "SELECT store_id, session_id FROM archived_messages WHERE store_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(left[at:at + 10_000]),)))
+        return {i for i, session_id in owner.items() if session_id not in session_ids}, set(left).difference(owner)
+
+    def forget(self, session_ids: Collection[str], budget_s: float) -> bool:
+        """Delete the moved messages of these chats, a short transaction at a time -> whether none is left. It stops
+        after about *budget_s* seconds."""
+        if self._conn is None:
+            return True
+        deadline, deleted = time.monotonic() + budget_s, 0
+        try:
+            for session_id in session_ids:
+                while self._conn.execute("SELECT 1 FROM archived_messages WHERE session_id = ? LIMIT 1",
+                                         (session_id,)).fetchone():
+                    if deleted and time.monotonic() >= deadline:
+                        return False
+                    began = time.monotonic()
+                    deleted += _delete_for_a_moment(self._conn, session_id)
+                    time.sleep(time.monotonic() - began)  # off the write lock for as long as it was held
+            return True
+        finally:
+            if deleted:
+                logger.info("LCM forgot %d message(s) in %s", deleted, ARCHIVE_NAME)
+
+
+def _delete_for_a_moment(conn: GuardedConnection, session_id: str) -> int:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        until, deleted = time.monotonic() + STEP_S, 0
+        while rows := conn.execute(
+                "DELETE FROM archived_messages WHERE store_id IN"
+                " (SELECT store_id FROM archived_messages WHERE session_id = ? LIMIT ?)",
+                (session_id, _STEP_ROWS)).rowcount:
+            deleted += rows
+            if time.monotonic() >= until:
+                break
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:  # a full disk ends it by itself
+            conn.execute("ROLLBACK")
+        raise
+    return deleted
+
+
+@contextmanager
+def moved_rows(store_path: Path) -> Iterator[MovedRows]:
+    """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist."""
+    path = store_path.with_name(ARCHIVE_NAME)
+    if not path.is_file():
+        yield MovedRows()
+        return
+    conn = guard_connection(sqlite3.connect(str(path), timeout=LOCK_WAIT_S, isolation_level=None,
+                                            check_same_thread=False))
+    try:
+        there = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_messages'").fetchone()
+        yield MovedRows(conn if there else None)
+    finally:
+        conn.close()
+
+
+def wait_for_the_store(store_path: Path) -> None:
+    """Raise ``database is locked`` when no write to ``lcm.db`` can start within ``LOCK_WAIT_S``. Opening an engine
+    first would find that out much later, with the 30 s its connections wait."""
+    conn = sqlite3.connect(str(store_path), timeout=LOCK_WAIT_S, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()

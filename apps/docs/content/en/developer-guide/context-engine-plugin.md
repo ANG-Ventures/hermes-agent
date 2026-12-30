@@ -124,7 +124,7 @@ When an agent starts a compaction attempt, Hermes calls `on_compaction_started(C
 
 ### Deleted chats
 
-An engine instance exists only while an agent does, so a process that just deletes a chat (`hermes sessions delete`) has none to notify. A bundled engine with its own store defines a module-level `forget_sessions(session_ids, hermes_home)` in its `__init__.py`; Hermes calls it for the engine `context.engine` names, after a delete commits. An engine you install yourself registers the [`on_session_delete`](../user-guide/features/hooks.md#on_session_delete) hook as a general plugin instead.
+An engine instance exists only while an agent does, so a process that just deletes a chat (`hermes sessions delete`) has none to notify. A bundled engine with its own store defines a module-level `forget_sessions(session_ids, hermes_home, budget_s)` in its `__init__.py`; Hermes calls it for the engine `context.engine` names, after a delete commits. It should not wait long for a busy store. When it raises, or returns `False` because it was not done after about `budget_s` seconds, the chats stay noted in `state.db`, and the gateway's next minute or the next `hermes sessions delete` calls it again with the same ids. An engine you install yourself registers the [`on_session_delete`](../user-guide/features/hooks.md#on_session_delete) hook as a general plugin instead.
 
 ### Session storage
 

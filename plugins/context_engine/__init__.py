@@ -150,21 +150,21 @@ def discover_engine_cli_commands() -> list[dict]:
         return []
 
 
-def forget_sessions(session_ids: Sequence[str]) -> None:
-    """Have the active home's configured engine drop what it stored of deleted chats.
+def forget_sessions(session_ids: Sequence[str], budget_s: float) -> bool:
+    """Have the active home's configured engine drop what it stored of deleted chats -> whether nothing is left.
 
     An engine loads per agent, so a plugin hook of its own is not there in a process that only deletes. A bundled
-    engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home)``.
-    A user engine can register ``on_session_delete`` as a general plugin.
+    engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home,
+    budget_s)``, which answers False when it is not done after about that many seconds, and raises when its store is
+    busy. A user engine can register ``on_session_delete`` as a general plugin.
     """
     name = _loader.read_plugin_choice("context", "engine", builtin=_BUILTIN_ENGINE_NAMES).selected
     engine_dir = find_engine_dir(name) if name else None
     if engine_dir is None or not _is_bundled(engine_dir):
-        return
+        return True
     with _LOAD_LOCK:
         forget = getattr(importlib.import_module(f"{__package__}.{name}"), "forget_sessions", None)
-    if forget is not None:
-        forget(session_ids, str(get_hermes_home()))
+    return forget is None or forget(session_ids, str(get_hermes_home()), budget_s)
 
 
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:
