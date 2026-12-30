@@ -96,6 +96,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_direct_delete_cap` | off | With keyed tools, direct deletes cannot use `force` to exceed `max_bulk` (default 25). Confirmed linked and filter deletes retain their review override. |
+| `hindsight_update` | off | with `hindsight_atomic_delete` and `destructive_tools_enabled`: `memory_update`, one memory's text edited in place ("Edit" below) |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
 | `hindsight_atomic_delete` | off | on `backend: hindsight`, run destructive tools as single-ID calls or batches over keyed changes and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
@@ -270,7 +271,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
-  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete`, `hindsight_curate` and
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete`, `hindsight_curate`, `hindsight_update` and
   `hindsight_direct_delete_cap` accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
   Search and save still use what they can read. Repair the file and start a new session.
   Only an explicit Busy can repeat the same key and generation, and only while 12 seconds of the call are left: the store
@@ -284,6 +285,14 @@ On `backend: hindsight` (`hindsight_backend.py`):
   receipt. On an unconfirmed restore check for partial changes; `restored_facts` and `unknown_facts` are what the store
   named. A store without that route (`FLEET_RECORDS` not `read`) means restore is switched off: the reply says so, for each
   ID of a list, and the attempt is given back to the hourly cap.
+- **Edit** (`hindsight_update: true`, needs the two switches of the keyed tools). `memory_update(memory_id, text, reason)`: one ID per
+  call, a `fact:` ID for one fact, a document ID for a whole save (refused for a turn with several live facts). In one transaction of
+  the store the old text is hidden as superseded by the new one, the new one can be found, and the receipt names the agent. The new
+  text has an ID of its own, `new_id`. At most 3,000 characters; a text or reason that looks like a secret, and an owner rule without its
+  message ID, are refused before anything is sent. It counts as one forget. Undo: `memory_forget` with the **old** ID and `restore=true`;
+  that hides the new text. Edits of edits are undone last one first. The store must have `HINDSIGHT_API_FLEET_CURATE` and
+  `HINDSIGHT_API_FLEET_INSTANT_DELIBERATE` on. Both texts, and who changed them when: `HindsightClient.history(memory_id)`; no tool
+  shows it, as with mem0. Proof on Aegis: `python -m plugins.memory.mem0.aegis_probe --apply-aegis --edit`.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
   Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and

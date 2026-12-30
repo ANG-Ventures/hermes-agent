@@ -12,6 +12,9 @@ import uuid
 from . import Mem0MemoryProvider, atomic_delete, capture_queue
 
 
+BEFORE, AFTER = "solar", "tidal"
+
+
 class _ProbeProvider(Mem0MemoryProvider):
     def _get_capture_pipeline(self):
         # initialize() must not start draining other agents' pending turns.
@@ -102,14 +105,63 @@ def _run():
     print(f"PASS siblings_intact=1 selective_restore={'1' if restore else 'OFF'} cleanup=1")
 
 
+def _found(provider, label):
+    """The words BEFORE and AFTER of the made-up memory that a search shows now."""
+    rows = json.loads(provider.handle_tool_call("memory_search", {"query": f"what powers the test observatory {label}"})).get("results", [])
+    texts = [f["memory"] for r in rows for f in (r, *r.get("same_document", ())) if label in f["memory"]]
+    return {w for w in (BEFORE, AFTER) if any(w in x for x in texts)}
+
+
+def _run_edit():
+    """One made-up save: edited, searched, read back with its history, undone, erased."""
+    p = _ProbeProvider()
+    _check(p._hermes_home().resolve().parts[-2:] == ("profiles", "aegis"), "not the Aegis home")
+    p.initialize("aegis-edit-" + uuid.uuid4().hex)
+    _check(p._agent_id == "aegis" and p._pin_user_id and p._updates() and p._destructive_enabled and not p._window_open(),
+           "need writable pinned Aegis, hindsight_update with hindsight_atomic_delete, and no maintenance")
+    client = p._get_client()
+    for op in ("forget", "delete"):
+        _check(p._velocity_count(op, strict=True) + 2 <= p._destructive_cfg[f"max_{op}_per_hour"], "hourly budget")
+    label = "zq" + uuid.uuid4().hex[:10]
+    text = f"The test observatory {label} runs on {{}} power."
+    old, = {r["id"] for r in client.add([{"role": "user", "content": text.format(BEFORE)}], **p._write_filters("deliberate"),
+                                        infer=False, wait=True)["results"]}
+    print(f"probe_document={old}", flush=True)
+    _check(_found(p, label) == {BEFORE}, "the planted memory is not found")
+    said = json.loads(p.handle_tool_call("memory_update", {"memory_id": old, "text": text.format(AFTER), "reason": "probe"}))
+    _check(said.get("updated") == 1 and not said.get("warning"), "edit not confirmed; check ledger")
+    new = said["results"][0]["new_id"]
+    print(f"replace operation_key={said['receipt']['operation_key']} new_document={new}", flush=True)
+    _check(_found(p, label) == {AFTER}, "the search does not show the new text alone")
+    past = client.history(old)
+    _check([e["event"] for e in past["events"]] == ["EDIT"] and past["events"][0]["actor"] == "aegis"
+           and BEFORE in past["memories"][old]["text"] and AFTER in past["memories"][new]["text"], "the history lacks a text or the actor")
+    until = time.monotonic() + 120
+    while _inspect(client, new)["queued"]:   # an undo waits for the new text's extraction
+        _check(time.monotonic() < until, "the new text is still being extracted")
+        time.sleep(1)
+    _check(_found(p, label) == {AFTER}, "the extraction changed what is found")
+    back = json.loads(p.handle_tool_call("memory_forget", {"memory_id": old, "restore": True}))
+    _check(back.get("result") == "restored" and back.get("hidden_id") == new and not back.get("warning"), "undo not confirmed; check ledger")
+    print(f"undo operation_key={back['receipt']['operation_key']}", flush=True)
+    _check(_found(p, label) == {BEFORE}, "the undo did not bring back the old text alone")
+    for mid in (new, old):
+        gone = json.loads(p.handle_tool_call("memory_delete", {"memory_id": mid}))
+        _check(gone.get("deleted") == 1 and not _inspect(client, mid)["stored"], "cleanup incomplete")
+    _check(not _found(p, label), "cleanup incomplete")
+    print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply-aegis", action="store_true", help="retain, hide and erase the synthetic turn")
-    if not parser.parse_args(argv).apply_aegis:
+    parser.add_argument("--edit", action="store_true", help="with --apply-aegis: prove memory_update on one made-up save instead")
+    args = parser.parse_args(argv)
+    if not args.apply_aegis:
         print("OFF: pass --apply-aegis to write one synthetic turn")
         return 0
     try:
-        _run()
+        _run_edit() if args.edit else _run()
     except Exception as exc:  # health: allow BLE001 -- operator output must not include a response body or stored text
         print("STOP:", str(exc) if isinstance(exc, _Stop) else type(exc).__name__, "— reconcile before cleanup")
         return 1
