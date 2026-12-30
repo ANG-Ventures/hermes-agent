@@ -131,30 +131,63 @@ def test_an_answer_that_comes_after_the_wait_is_read_by_the_next_tick_once(monke
         gate.set()
 
 
-def test_a_late_answer_still_proves_the_host_was_reached(monkeypatch):
-    """A host that always answers after the wait is not counted lost (Prism 66c21e0c2b72): the paths its late
-    answer read are reported reachable, as ``unknown``, never as the stale ``empty`` / ``nonempty``."""
+def test_a_host_that_always_answers_after_the_wait_keeps_its_continuations(monkeypatch):
+    """A host that always answers after the wait is not counted lost and its continuation cards are not stranded
+    (Prism 66c21e0c2b72): a ``nonempty`` one tick old stands, an ``empty`` that old reads ``unknown``."""
     monkeypatch.setattr(kwp, "_PROBE_MEMORY", kwp.ProbeMemory())
     hosts, gates, ended = [_host("alpha-box")], [], []
-    paths = {"alpha-box": ["/w/t_1", "/w/t_2"]}
+    paths = {"alpha-box": ["/w/t_1", "/w/t_2", "/w/t_3"]}
 
     def probe(h, **kw):
         gate = threading.Event()
         gates.append(gate)
         gate.wait(30)
         ended.append(h.name)
-        return kwp.HostSample(1.0, 16, workspace_states={"/w/t_1": "nonempty"})   # /w/t_2 was not read
+        return kwp.HostSample(1.0, 16, workspace_states={"/w/t_1": "nonempty", "/w/t_2": "empty"})  # t_3 not read
 
     def tick():
         return kwp.plan(hosts, {}, probe=fanout.tick(probe, hosts, paths), workspace_paths=paths)
 
     fanout = kgt.ProbeFanout(wait_s=0.05)
     assert tick().continuation_states == {}        # no answer yet: nothing proves the host was reached
-    gates[0].set()
-    wait_until(lambda: ended, what="the first probe to end")
-    assert tick().continuation_states == {("alpha-box", "/w/t_1"): "unknown"}
+    for n in (1, 2):                               # every tick: the answer of the tick before, never its own
+        gates[-1].set()
+        wait_until(lambda: len(ended) == n, what=f"probe {n} to end")
+        assert tick().continuation_states == {("alpha-box", "/w/t_1"): "nonempty", ("alpha-box", "/w/t_2"): "unknown"}
     for gate in gates:
         gate.set()
+
+
+def test_only_the_ticks_own_probe_may_say_a_workspace_is_empty(monkeypatch):
+    """A probe an earlier tick started and that ends while a later tick waits is an old answer (Prism
+    93c079bdc992): its ``empty`` must not clear a card's origin, and past one tick its ``nonempty`` is old too."""
+    monkeypatch.setattr(kwp, "_PROBE_MEMORY", kwp.ProbeMemory())
+    hosts, gate, ended = [_host("alpha-box")], threading.Event(), []
+    paths = {"alpha-box": ["/w/t_1", "/w/t_2"]}
+
+    def probe(h, **kw):
+        gate.wait(30)
+        ended.append(h.name)
+        return kwp.HostSample(1.0, 16, workspace_states={"/w/t_1": "empty", "/w/t_2": "nonempty"})
+
+    def plan(ask):
+        return kwp.plan(hosts, {}, probe=ask, workspace_paths=paths).continuation_states
+
+    fanout = kgt.ProbeFanout(wait_s=0.05)
+    assert plan(fanout.tick(probe, hosts, paths)) == {}
+    ask = fanout.tick(probe, hosts, paths)         # tick 2 starts while tick 1's probe is still out ...
+    gate.set()                                     # ... and that probe answers before tick 2 reads it
+    wait_until(lambda: ended, what="the first probe to end")
+    assert plan(ask) == {("alpha-box", "/w/t_1"): "unknown", ("alpha-box", "/w/t_2"): "nonempty"}
+    assert len(ended) == 1, "tick 2 read tick 1's answer; no probe of its own ran"
+
+    gate.clear()                                   # two ticks old: nothing it saw in a workspace stands
+    assert plan(fanout.tick(probe, hosts, paths)) == {}
+    fanout.tick(probe, hosts, paths)
+    held = fanout.tick(probe, hosts, paths)
+    gate.set()
+    wait_until(lambda: len(ended) == 2, what="the second probe to end")
+    assert plan(held) == {("alpha-box", "/w/t_1"): "unknown", ("alpha-box", "/w/t_2"): "unknown"}
 
 
 def test_a_host_that_takes_no_work_and_holds_no_state_is_not_probed(pool):
