@@ -40,6 +40,7 @@ NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   
          "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes", "board_refs")            # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
+                 "message_origin",     # A1, session readers
                  "turn_facts",         # G1, gateway/session_results.py
                  "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 

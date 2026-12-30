@@ -2308,6 +2308,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "message_origin": "shadow",
         "owed_wakes": "off",
         "placement": "off",
         "prs": "off",
