@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
+from gateway import inbound_record
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
@@ -478,8 +479,10 @@ async def _execute_claimed(authority, ref, row):
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments
-        event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+        text = row['payload']['text']
+        writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(live.source, text)
+        event = MessageEvent(text=text, source=live.source, message_id=row['admission_id'],
+                             **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)

@@ -66,7 +66,10 @@ def _label(speaker: dict[str, Any]) -> str:
 
 def user_side(text: str, speakers: Optional[list[dict[str, Any]]], *, shared: bool) -> str:
     """The user side as it is stored. In a *shared* chat every message is a block, behind its writer's name when several
-    wrote (*speakers*). Elsewhere there is one person, and it is *text*."""
+    wrote (*speakers*; a single record is the turn's one message as its writer sent it). Elsewhere there is one person,
+    and it is *text*."""
+    if speakers and len(speakers) == 1:
+        return _block(speakers[0]["text"])
     if speakers:
         return "\n\n".join(f"{_label(s)}: {_block(s['text'])}" for s in speakers)
     return _block(text) if shared else text
@@ -77,9 +80,10 @@ def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = Fal
     """``Telegram, sender Remi``. ``author`` is who wrote THIS turn, never who opened the session: a shared
     session has several senders. An unknown one is said to be unknown."""
     author = author or {}
-    several = [name for s in speakers for name in s["names"]] if speakers else author.get("names")
+    merged = speakers is not None and len(speakers) > 1
+    several = [name for s in speakers or () for name in s["names"]] if merged else author.get("names")
     name, sender_id = map(_one_line, (author.get("name"), author.get("id")))
-    if machinery and not speakers:
+    if machinery and not merged:
         who = "automatic notice, not a person's words"
     elif several:
         who = f"sender {_joined(several)}"
