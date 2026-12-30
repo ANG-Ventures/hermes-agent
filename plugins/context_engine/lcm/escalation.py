@@ -1117,56 +1117,12 @@ def _redact_summary_input(text: str) -> str:
 
 # t_cdf67f57 (Apollo 2026-09-30 18:20): when every summary route refused the
 # segment, the node never carries refusal text and never looks like a real
-# summary. It carries this explicit marker plus the deterministic excerpt, and
-# the operator is paged once per session.
+# summary. It carries this explicit marker plus the deterministic excerpt. The
+# fallback asks nothing of anyone, so it is a log line, not a page (t_9edec8ad).
 SUMMARY_UNAVAILABLE_MARKER = (
     "[summary_unavailable: every summary route refused this segment; "
     "deterministic excerpt follows, expand the node for the source]\n"
 )
-_PAGED_SUMMARY_UNAVAILABLE: set[str] = set()
-_PAGED_SUMMARY_UNAVAILABLE_LOCK = threading.Lock()
-
-
-def _send_summary_unavailable_page(message: str) -> None:
-    """Best-effort #alerts page via the fleet notify.py; never raises."""
-    try:
-        import subprocess
-        import sys
-        from pathlib import Path
-
-        try:
-            from hermes_cli.config import get_hermes_home
-            home = Path(str(get_hermes_home()))
-        except Exception:
-            home = Path(os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")))
-        script = home / "scripts" / "notify.py"
-        if not script.exists():
-            logger.warning("LCM summary_unavailable page skipped: %s missing", script)
-            return
-        subprocess.Popen(
-            [sys.executable, str(script), "--send", message,
-             "--channel", "discord", "--sev", "error"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            # detached-spawn: ok — one-shot notify.py page, must outlive the turn or process that raised it
-            stderr=subprocess.DEVNULL, start_new_session=True,
-        )
-    except Exception:
-        logger.warning("LCM summary_unavailable page failed", exc_info=True)
-
-
-def _page_summary_unavailable_once(session_id: str, routes: list[str]) -> bool:
-    """Page at most once per session; returns True when this call paged."""
-    key = session_id or "<no-session>"
-    with _PAGED_SUMMARY_UNAVAILABLE_LOCK:
-        if key in _PAGED_SUMMARY_UNAVAILABLE:
-            return False
-        _PAGED_SUMMARY_UNAVAILABLE.add(key)
-    _send_summary_unavailable_page(
-        "LCM summary_unavailable: every summary route refused a segment "
-        f"(session {key}, routes {', '.join(dict.fromkeys(routes))}); stored a "
-        "marker + deterministic excerpt instead. Card t_cdf67f57."
-    )
-    return True
 
 
 def summarize_with_escalation(
@@ -1253,7 +1209,6 @@ def summarize_with_escalation(
             "storing marker + deterministic excerpt",
             session_id or "<no-session>", ", ".join(dict.fromkeys(refused_routes)),
         )
-        _page_summary_unavailable_once(session_id, refused_routes)
         l3_result = SUMMARY_UNAVAILABLE_MARKER + l3_result
     logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
     return l3_result, 3

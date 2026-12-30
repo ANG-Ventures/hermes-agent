@@ -313,6 +313,17 @@ def card_waker(
     return dict(row) if row is not None else None
 
 
+def woken_block_at(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """When the card's latest block was written, if that block wakes a session (:func:`card_waker`); else None."""
+    if card_waker(conn, task_id) is None:
+        return None
+    row = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id DESC LIMIT 1",
+        (task_id, *_kb._BLOCK_REASON_EVENTS),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
 def _claim_wake(
     conn: sqlite3.Connection,
     *,
