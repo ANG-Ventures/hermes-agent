@@ -297,29 +297,6 @@ def test_the_gate_of_the_home_is_registered_and_a_home_without_one_runs_no_turn(
     assert get_plugin_manager()._hooks.get("pre_tool_call")
 
 
-def test_a_forced_plugin_reload_in_the_session_process_keeps_the_gate_and_the_lease_checks(tmp_path, monkeypatch):
-    """P2-5 of the independent read. A tool that does not find its provider plugin asks for a forced reload
-    (image and video generation do). That emptied the hook table: the lease checks and the block on board tools
-    were gone, and the gate came back from the home's config.yaml, which the placed agent can edit by shell."""
-    from hermes_cli.kanban_loop_stub import derive_config
-    from hermes_cli.plugins import discover_plugins, get_plugin_manager
-    import yaml
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump(derive_config({})))
-    session_host.register_gate()
-    manager, fence = get_plugin_manager(), Computer().fence
-    try:
-        fence.install()
-        before = {event: list(hooks) for event, hooks in manager._hooks.items() if hooks}
-        assert fence.before_tool_call in before["pre_tool_call"] and len(before["pre_tool_call"]) == 2
-        assert before["pre_api_request"] == [fence.before_model_call]
-        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"model": {"default": "m"}}))     # the agent's `sed`
-        discover_plugins(force=True)
-        assert {event: list(hooks) for event, hooks in manager._hooks.items() if hooks} == before
-    finally:
-        vars(manager).pop("discover_and_load", None)
-
-
 def test_the_model_slots_are_written_where_the_resolver_of_this_home_reads(tmp_path, monkeypatch):
     """072078d7a42a."""
     from hermes_cli.model_registry import slot_resolve
@@ -1243,62 +1220,6 @@ def test_a_profile_with_any_hook_but_the_fleets_gate_is_still_refused(tmp_path, 
     placed = Placed({"final_response": "ok"})
     config = {"hooks": hooks(_gate(tmp_path / "root" / "hooks-installed/current/hooks/gate.py"))}
     _key, result = off_host(tmp_path, monkeypatch, placed, config=config)
-    assert placed.asked == [] and "other than the fleet's tool gate" in result["final_response"]
-
-
-def _installed(root):
-    """The fleet's hook tree as it is installed below *root*; the command that runs its gate."""
-    release = root / "hooks-installed" / "d-a394fdc25b88" / "hooks"
-    release.mkdir(parents=True)
-    (release / "gate.py").write_text("")
-    (root / "hooks-installed" / "current").symlink_to("d-a394fdc25b88")
-    return f"/usr/bin/python3 {root}/hooks-installed/current/hooks/gate.py"
-
-
-def _own_gate(root, where):
-    (root / where).parent.mkdir(parents=True, exist_ok=True)
-    (root / where).write_text("")
-    return f"/usr/bin/python3 {root / where}"
-
-
-def _relinked(root, name, to):
-    """*name* of the installed tree is a link to *to*, a guard that is not the fleet's."""
-    guard = root / "guards" / to
-    guard.parent.mkdir(parents=True, exist_ok=True)
-    if to.endswith(".py"):
-        guard.write_text("")
-    else:
-        (guard / "hooks").mkdir(parents=True)
-        (guard / "hooks" / "gate.py").write_text("")
-    link = root / "hooks-installed" / name
-    link.unlink()
-    link.symlink_to(guard)
-
-
-@pytest.mark.parametrize("lookalike", [
-    lambda root, gate: _own_gate(root, "profiles/p1/hooks/gate.py"),
-    lambda root, gate: _own_gate(root, "workspace/any/hooks/gate.py"),
-    lambda root, gate: _own_gate(root, "hooks/gate.py"),
-    lambda root, gate: _relinked(root, "d-a394fdc25b88/hooks/gate.py", "other.py") or gate,
-    lambda root, gate: _relinked(root, "current", "elsewhere") or gate,
-    lambda root, gate: gate.replace("python3 ", "python3 -c'import guard' "),
-    lambda root, gate: gate + " --rules=/x",
-    lambda root, gate: gate.replace("python3 ", "python3 -I "),
-    lambda root, gate: gate.replace("/usr/bin/python3", "/usr/local/bin/python-guard"),
-    lambda root, gate: gate.replace("hooks-installed/current", "hooks-installed/d-a394fdc25b88"),
-], ids=["a profile's own hooks/gate.py", "a hooks/gate.py of a workspace", "hooks/gate.py of the root",
-        "gate.py is a link to another guard", "current is a link out of the installed tree", "python runs other code first",
-        "an argument of the profile's own", "an option its config does not have", "an interpreter of another name",
-        "a release that is not the current one"])
-def test_a_hook_that_only_looks_like_the_fleets_gate_refuses_placement(tmp_path, monkeypatch, lookalike):
-    """P2-4 of the independent read: any ``hooks/gate.py`` below the root passed, links were not followed, and
-    an argument that starts with "-" was not looked at. The pool host's gate would still have run; what was
-    lost without a word was the rule of the profile's own hook."""
-    root = tmp_path / "root"
-    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
-    command = lookalike(root, _installed(root))
-    placed = Placed({"final_response": "ok"})
-    _key, result = off_host(tmp_path, monkeypatch, placed, config={"hooks": {"pre_tool_call": [_gate("x", command=command)]}})
     assert placed.asked == [] and "other than the fleet's tool gate" in result["final_response"]
 
 

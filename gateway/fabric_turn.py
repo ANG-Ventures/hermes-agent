@@ -99,7 +99,7 @@ def waiting(home: Path, session_id: str) -> list[dict]:
     """The messages of the session that wait to be sent, oldest first. A line that is no entry (a write a kill
     cut short) is none."""
     try:
-        lines = _waiting_file(home, session_id).read_text(encoding="utf-8").splitlines()
+        lines = _waiting_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         return []
     held = []
@@ -119,10 +119,12 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
     if entry is not None:
         path = _waiting_file(home, session_id)
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as held:
-            held.write(json.dumps(entry) + "\n")
-            held.flush()
-            os.fsync(held.fileno())
+        held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(held, (json.dumps(entry) + "\n").encode())
+            os.fsync(held)
+        finally:
+            os.close(held)
     return waiting(home, session_id)
 
 
@@ -367,12 +369,20 @@ def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_i
 
 
 def _write_held(store: Any, home: Any, session_id: str, held: list) -> None:
-    """The messages *held* are rows of the gateway's record, each once (by its mark), and wait no more. Blocking,
-    and one call on one thread: a stop of the turn that waits for it does not end it half-way."""
-    for entry in held:
-        if not store.has_input_owner(session_id, entry["owner"]):
-            store.append_to_transcript(session_id, entry["row"])
-    release(home, session_id, {entry["owner"] for entry in held})
+    """The messages *held* are rows of the gateway's record, each once (by its mark), and wait no more: they were
+    sent, whatever becomes of the rows. Blocking, and one call on one thread: a stop of the turn that waits for
+    it does not end it half-way."""
+    from gateway.session_transcript import TranscriptReadError
+    try:
+        for entry in held:
+            try:    # a row from before a kill that came between the row and the release below
+                written = store.has_input_owner(session_id, entry["owner"])
+            except TranscriptReadError:
+                written = False
+            if not written:
+                store.append_to_transcript(session_id, entry["row"])
+    finally:
+        release(home, session_id, {entry["owner"] for entry in held})
 
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
