@@ -19,13 +19,15 @@ The tests import the runtime, so they need an interpreter with the test dependen
 so: a check that did not run is not a pass. pytest is started here and not through ``scripts/run_tests.sh``, which would
 provision an environment for each snapshot the push hook makes.
 
-One line per red test, then its message as ``note:`` lines. ``scripts/prepush-lints.py`` compares the lines that are not
-notes with the merge-base's, and a census message names every open finding, so it changes when one of two is fixed.
+One line per red test, its message as ``note:`` lines, then one line per name in that message. ``scripts/prepush-lints.py``
+compares the lines that are not notes with the merge-base's: a second offender in a test main already has red is a new
+line, and fixing one of two is only a line less.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,7 @@ GROUPS: tuple[tuple[str, ...], ...] = (
 )
 _TIMEOUT_S = 600  # limit-reason: 20 times the slowest group on a loaded pool host; a hang ends as a red, not a stuck push
 _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the whole map after the line that says what to do
+_NAME = re.compile(r"'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")  # a quoted word, or one with a separator in it: code, a path
 # The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
 _GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
@@ -100,6 +103,18 @@ def _notes(text: str) -> list[str]:
     return [f"note:   {line}" for line in lines[:_NOTE_LINES]] + more
 
 
+def _names(text: str) -> list[str]:
+    """The names a failure's message gives, once per mention: the author's own words, and what pytest's diff adds or drops.
+
+    pytest's ``assert <left> == <right>`` line and the rest of its diff hold the registered names too.
+    """
+    lines = [line.strip() for line in text.splitlines()]
+    start = next((i for i, line in enumerate(lines) if line.removeprefix("AssertionError: ").startswith("assert ")), len(lines))
+    diff = lines[lines.index("Full diff:"):] if "Full diff:" in lines else []
+    said = lines[:start] + [line[1:] for line in diff if line.startswith(("+", "-"))]
+    return sorted(name.strip("'") for line in said for name in _NAME.findall(line))
+
+
 def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[str]:
     """The report lines of one pytest process; none when every test passed."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV and k != "PYTEST_ADDOPTS"}
@@ -108,7 +123,7 @@ def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[st
         report = Path(tmp) / "report.xml"
         try:
             done = subprocess.run(
-                [python, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", *tests], cwd=root, env=env,
+                [python, "-m", "pytest", "-vv", "-p", "no:cacheprovider", f"--junitxml={report}", *tests], cwd=root, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 errors="replace", timeout=_TIMEOUT_S, check=False)
         except subprocess.TimeoutExpired:
@@ -119,8 +134,9 @@ def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[st
         for case in ET.parse(report).iter("testcase") if report.is_file() else ():
             for bad in (*case.findall("failure"), *case.findall("error")):
                 where = case.get("classname", "").replace(".", "/")
-                out += [f"{where}::{case.get('name')}: red" if where else f"{case.get('name')}: red",
-                        *_notes(bad.get("message") or bad.text or "")]
+                name = f"{where}::{case.get('name')}" if where else case.get("name")
+                message = bad.get("message") or bad.text or ""
+                out += [f"{name}: red", *_notes(message), *(f"{case.get('name')}: {found}" for found in _names(message))]
         # A test that was renamed, or a pytest that never got to run one, leaves no failed case.
         return out or [f"{tests[0]} and {len(tests) - 1} more: pytest exited {done.returncode} with no failed test",
                        *_notes("\n".join(done.stdout.splitlines()[-_NOTE_LINES:]))]

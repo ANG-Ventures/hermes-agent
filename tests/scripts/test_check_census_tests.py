@@ -39,7 +39,8 @@ def test_green_prints_nothing_and_red_names_the_test_and_its_message(tmp_path):
     assert _report(tmp_path, []) == []
     lines = _report(tmp_path, ["one"])
     assert lines[0] == "test_x::test_a: red"
-    assert all(line.startswith("note: ") for line in lines[1:]) and "unregistered: ['one']" in lines[1]
+    assert "unregistered: ['one']" in lines[1] and lines[-1] == "test_a: one"
+    assert all(line.startswith("note: ") for line in lines[1:-1])
 
 
 def test_a_renamed_test_and_a_file_that_does_not_import_are_red(tmp_path):
@@ -55,6 +56,24 @@ def test_the_push_hook_refuses_a_new_red_test_and_not_a_smaller_inherited_one(tm
     assert added({"census": _report(tmp_path, ["two"])}, base) == []
     assert added({"census": _report(tmp_path, ["one", "two"], b=False)}, base) == ["census"]
     assert added(base, {}) == ["census"]
+
+
+@pytest.mark.parametrize("check", [
+    "assert not found, f'unregistered: {found}'",
+    "assert not found, 'unregistered:\\n  ' + '\\n  '.join(found)",
+    "assert {*found, *ok} == set(ok)",
+    "assert found == []",
+])
+def test_the_push_hook_refuses_one_more_finding_in_a_test_main_has_red(tmp_path, check):
+    def red(found, ok=("a.py:reg_1",)):
+        (tmp_path / "test_x.py").write_text(f"def test_a():\n    found, ok = {found}, {ok}\n    {check}\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    many = [f"mod_{i}.py:scratch_pin" for i in range(40)]  # more than pytest prints without -vv
+    assert added(red([*many, "mod_z.py:scratch_pin"]), red(many)) == ["census"]
+    assert added(red(many[1:]), red(many)) == []
+    assert added(red(many, ok=("a.py:reg_1", "a.py:reg_2")), red(many)) == []  # a registered name is no finding
 
 
 def test_no_interpreter_with_pytest_is_red_and_says_so(monkeypatch, capsys):
