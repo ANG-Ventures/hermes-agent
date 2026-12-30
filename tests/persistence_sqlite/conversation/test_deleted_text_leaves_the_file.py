@@ -211,6 +211,17 @@ def test_a_snapshot_folder_that_leads_to_another_profile_is_left_alone(store, tm
     assert "behind a symbolic link" in caplog.text
 
 
+def test_a_home_that_is_itself_a_symlink_loses_the_snapshots_too(store, tmp_path, monkeypatch):
+    """The link leads to the profile's own folder, and nowhere else."""
+    home = tmp_path.with_name(tmp_path.name + "-link")
+    home.symlink_to(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    store.sessions.create(NewSession(session_id="one", source="tui"))
+    assert "error" not in server._methods["spawn_tree.save"](1, {"session_id": "one", "subagents": [{"goal": SAID}]})
+    after_sessions_removed(store, home, store.sessions.delete("one", media_root=str(tmp_path / "media")), reason="delete")
+    assert not (tmp_path / "spawn-trees" / "one").exists()
+
+
 def test_the_list_names_every_snapshot_left_after_a_delete_in_a_shared_folder(store, tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     save, listing = server._methods["spawn_tree.save"], server._methods["spawn_tree.list"]
