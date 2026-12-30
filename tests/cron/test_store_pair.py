@@ -803,7 +803,7 @@ def test_snapshot_pair_restore_never_writes_through_a_link(home, tmp_path, leg, 
             # the live count is read through the link; make it lower than the snapshot's
             (ocron / "jobs.json").write_bytes(json.dumps({"jobs": []}).encode())
             ojson = (ocron / "jobs.json").read_bytes()
-        assert backup.restore_cron_jobs_if_emptied(snap, hermes_home=home) is None
+        assert backup.restore_cron_jobs_if_emptied(snap, hermes_home=home)["restored"] is False
     assert (ocron / "jobs.json").read_bytes() == ojson
     assert _rows(ocron) == orows
     if link != "live_cron_dir":
@@ -828,7 +828,7 @@ def test_auto_restore_refuses_a_symlinked_snapshot_cron_dir(home, tmp_path):
     (sdir / "cron").rename(sdir / "cron-real")
     (sdir / "cron").symlink_to(other / "cron")
     live_json, live_rows = (home / "cron" / "jobs.json").read_bytes(), _rows(home / "cron")
-    assert backup.restore_cron_jobs_if_emptied(snap, hermes_home=home) is None
+    assert backup.restore_cron_jobs_if_emptied(snap, hermes_home=home)["restored"] is False
     assert (home / "cron" / "jobs.json").read_bytes() == live_json
     assert _rows(home / "cron") == live_rows and a in live_rows
 

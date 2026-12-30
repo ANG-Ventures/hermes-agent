@@ -1613,7 +1613,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
-                kb.sync_body(conn, card, found["body"])
+                kb.sync_body(conn, card, found["body"], local or "")
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

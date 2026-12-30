@@ -67,6 +67,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from hermes_cli.kanban_db_attrs import own_body
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
 
@@ -1705,7 +1706,7 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
         req = placement_requirements(conn, row=row)
     except RecordsUnreadable:
         return []  # keep the bind; never hand over on an unknown requirement
-    reqs, _none = _khc.derive(row["body"], skills, caps.cmap, requirements=req)
+    reqs, _none = _khc.derive(own_body(row), skills, caps.cmap, requirements=req)
     pool = tuple(getattr(caps, "pool_hosts", ()) or ()) + (host,)
     return sorted({r.cap for r in reqs if r.strength == "hard" and not _khc._satisfied(r.cap, caps, host)
                    and not any(r.cap in _khc._host_caps(caps, h.lower()) for h in pool)})
@@ -1764,7 +1765,7 @@ def bind_ends(conn, row, caps, host_name: Optional[str], elsewhere: Callable[[],
     from hermes_cli.kanban_loop_host import refused_by
     if not host_name:
         return [], False
-    missing = hard_missing(row, caps, host_name)
+    missing = hard_missing(row, caps, host_name, conn=conn)
     return missing, not missing and host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} \
         and declared_workspace(conn, row["id"])[0] == "worktree" and bool(elsewhere())
 
