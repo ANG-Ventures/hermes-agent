@@ -127,6 +127,7 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
+_cls("local_policy", "hermes_cli.kanban_records.", "placement_attrs_for_edit")  # the Studio-pin check of `kanban edit`
 _cls("local_only", "hermes_cli.kanban_records_schema.", "card_origin", "card_origins", "edit_card_origin")  # measurement (t_959718ee)
 _cls("local_only", "hermes_cli.kanban_notify_thread.", "resolve_subscribe_thread", "resolve_unsubscribe_thread")
 _cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)
@@ -146,7 +147,6 @@ _cls("local_policy", _KB, "board_identity_matches")
 _cls("local_policy", "hermes_cli.goals.", "kanban_handoff_rejection")
 _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_report")
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
-_cls("local_policy", "hermes_cli.kanban_records.", "placement_attrs_for_edit")   # edit's Studio pin check, read only (#2244)
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
 _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
 _cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_gate")  # Linear backend claim/delete gate (t_5d679c8f)

@@ -53,6 +53,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_open ON card_prs(task_id, repo, n
 CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_impl ON card_prs(repo, number)
     WHERE role = 'implements' AND ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_card_prs_pr ON card_prs(repo, number);
+CREATE INDEX IF NOT EXISTS idx_card_prs_task ON card_prs(task_id);
 
 CREATE TABLE IF NOT EXISTS review_cycles (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,

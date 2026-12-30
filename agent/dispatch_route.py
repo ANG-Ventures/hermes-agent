@@ -65,7 +65,8 @@ def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
     turn with no accepted call has only the live route to name (Prism 3931f89e7f03). A one-shot continuation
     names no effort (``sent_route``): the call before it does, most often the reply cut at the length limit
     that it continues, which is billed but not accepted (Prism 4f25acc823a6). With no accepted call, the
-    effort is still one that was sent on the live route, when a call was (Prism 38ef9125bff9)."""
+    effort is still one that was sent on the live route, when a call was: its row has the wire form of the
+    model, and ``live_model`` where that differs (Prism 38ef9125bff9)."""
     calls = list(turn_calls)
     while calls and not calls[-1].get("route"):
         calls.pop()
@@ -73,7 +74,8 @@ def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
         route = calls[-1]["route"]
     else:
         route = live_route(agent)
-        calls = [call for call in turn_calls if all(call.get(key) == route[key] for key in ("provider", "model", "base_url"))]
+        calls = [call for call in turn_calls if route["model"] in (call.get("model"), call.get("live_model"))
+                 and all(call.get(key) == route[key] for key in ("provider", "base_url"))]
     efforts = ((call.get("route") or call).get("reasoning_effort") for call in reversed(calls))
     effort = next((sent for sent in efforts if sent is not None), None)
     return {**route, **({} if effort is None else {"reasoning_effort": effort})}
@@ -127,18 +129,22 @@ def live_reasoning_effort(agent: Any) -> Optional[str]:
 
 def request_reasoning_effort(request: Any) -> str:
     """The effort ``request`` itself asks for: a known level, ``none`` for an explicit off, "" when it names
-    neither (a thinking budget, a provider's own field). ``extra_body`` is merged over the body, as the SDK does."""
+    neither (a thinking budget, a provider's own field). ``extra_body`` is merged over the body, as the SDK does;
+    Bedrock Converse carries the model's own fields in ``additionalModelRequestFields``."""
     from hermes_constants import VALID_REASONING_EFFORTS, reasoning_label
 
     if not isinstance(request, dict):
         return ""
-    extra = request.get("extra_body")
-    body = {**request, **extra} if isinstance(extra, dict) else request
-    thinking, output = body.get("thinking"), body.get("output_config")
-    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+    body = dict(request)
+    for nested in ("extra_body", "additionalModelRequestFields"):
+        if isinstance(fields := request.get(nested), dict):
+            body.update(fields)
+    thinking, output, nova = body.get("thinking"), body.get("output_config"), body.get("reasoningConfig")
+    if any(isinstance(switch, dict) and switch.get("type") == "disabled" for switch in (thinking, nova)):
         return "none"
     for asked in (body.get("reasoning_effort"), reasoning_label(body.get("reasoning")),
-                  output.get("effort") if isinstance(output, dict) else None):
+                  output.get("effort") if isinstance(output, dict) else None,
+                  nova.get("maxReasoningEffort") if isinstance(nova, dict) else None):
         label = asked.strip().lower() if isinstance(asked, str) else ""
         if label == "none" or label in VALID_REASONING_EFFORTS:
             return label
@@ -160,13 +166,17 @@ def built_request(agent: Any, request: Any) -> tuple[Any, Any, Optional[str]]:
 def sent_route(agent: Any, request: Any, built: tuple[Any, Any, Optional[str]]) -> dict[str, str]:
     """The live route with the model and the effort ``request`` carries, else the live effort: middleware can
     change either without the other (Prism af81170661e2). ``built`` is ``built_request``: the wire form of the
-    live model keeps the slot; a model middleware put in has none. A one-shot off still as the agent built it
-    leaves ``reasoning_effort`` out, for ``turn_route`` to take from the call before."""
+    live model keeps the slot and names that model as ``live_model``; a model middleware put in has neither. A
+    one-shot off still as the agent built it leaves ``reasoning_effort`` out, for ``turn_route`` to take from
+    the call before."""
     route = live_route(agent)
     sent = request.get("model") if isinstance(request, dict) else None
     if isinstance(sent, str) and sent:
-        if sent != route["model"] and (route["model"], sent) != built[:2]:
-            route["model_slot"] = ""
+        if sent != route["model"]:
+            if (route["model"], sent) == built[:2]:
+                route["live_model"] = route["model"]
+            else:
+                route["model_slot"] = ""
         route["model"] = sent
     try:
         effort = request_reasoning_effort(request)
