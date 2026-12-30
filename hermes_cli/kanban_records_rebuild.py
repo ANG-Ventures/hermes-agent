@@ -18,7 +18,7 @@ from hermes_cli import kanban_records_close as close, kanban_records_decisions a
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
 from hermes_cli import kanban_records_reviews as reviews, kanban_sign_grants as grants
 
-_TABLES = ('card_prs', 'review_cycles', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
+_TABLES = ('card_prs', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
 _OPEN = "t.status NOT IN ('done','archived')"
 # Archiving a card that was never done leaves completed_at empty; the status audit has the time.
 _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
@@ -105,9 +105,35 @@ def _cycle(c, tid, assignee, created):
                                and reviews._entered_again(c, tid, first[0], eid + 1)):
             first = (eid, kb._json_dict(payload).get('implementer'), at)
     event, implementer, at = first or (None, None, created)
-    reviewer = kb._latest_review_provenance(c, tid) or assignee
+    reviewer = kb._event_reviewer(c, tid) or assignee
     c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event) VALUES(?,?,?,?,?)',
               (tid, implementer, reviewer, at, event))
+
+
+def _review(c, tid, status, assignee, created):
+    """Seed the review the card is in, or waits to go back to, and say what the records still cannot tell about it."""
+    from hermes_cli import kanban_db as kb
+
+    parked = status in ('blocked', 'scheduled', 'todo', 'triage')
+    if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
+            or parked and kb._event_resume(c, tid) == 'review'):
+        return None
+    if not parked or kb._cycle_resume(c, tid) != 'review':
+        _cycle(c, tid, assignee, created)
+        row = reviews._open_row(c, tid)
+        if status in ('blocked', 'triage') or parked and reviews._blocked(c, tid, row[1] or 0, sys.maxsize):
+            # A block withdraws the cycle; reviews._parked finds it again as long as nothing else has happened since.
+            event = reviews._newest(c, tid, 'gave_up', *reviews.BLOCKS, 'review_requested', 'completed')
+            c.execute('UPDATE review_cycles SET outcome=?,close_event=?,'
+                      'closed_at=coalesce((SELECT created_at FROM task_events WHERE id=?),opened_at) WHERE id=?',
+                      (reviews.WITHDRAWN, event or 0, event, row[0]))
+    if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND cycle_id='
+                     '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, tid)).fetchone():
+        given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
+        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
+    if parked and kb._cycle_resume(c, tid) != 'review':
+        return 'lost'
+    return None if kb._last_cycle(c, tid)['implementer'] else 'unnamed'
 
 
 def _scope(args):
@@ -381,13 +407,13 @@ def restored(c, cid, *, actor_proof=None):
 
 
 def _fill(c, scope, states, copy, local):
-    from hermes_cli import kanban_db as kb
-
+    owed = {'lost': [], 'unnamed': []}
     _owners(c, scope, states, copy)
     for tid, status, assignee, created in c.execute(
             f'SELECT t.id,t.status,t.assignee,t.created_at FROM tasks t WHERE {scope}'):
-        if status == 'review' or (status == 'running' and kb._retry_status_for_run(c, tid) == 'review'):
-            _cycle(c, tid, assignee, created)
+        lacks = _review(c, tid, status, assignee, created)
+        if lacks:
+            owed[lacks].append(tid)
         holds = []
         for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)):
             row = dict(comment)
@@ -396,6 +422,7 @@ def _fill(c, scope, states, copy, local):
                 holds.append(row)
         if holds:
             _project_holds(c, tid, holds, copy)
+    return owed
 
 
 def _counts(c, default=None):
@@ -469,13 +496,17 @@ def _command(args):
             states = _states(c, scope, path.with_name(path.name + '.pr-lookups.jsonl'), args.rate)  # no network inside a write transaction
             with kb.write_txn(c):
                 before = _counts(c, default)
-                _fill(c, scope, states, copy, copy or not args.apply)
+                owed = _fill(c, scope, states, copy, copy or not args.apply)
                 after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
             print('Skipping approvals for open cards; rebuilt approvals never permit landing.')
         for table in _TABLES:
             print(f'{table}: {before[table]} -> {after[table]} (+{after[table] - before[table]})')
+        print(f"reviews that would go on as implementation with records.reviews on, unblock them first: {len(owed['lost'])}",
+              *owed['lost'])
+        print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
+              f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
         return 0
     except KeyboardInterrupt:
         print('records rebuild: interrupted, no records written; run the same command again to resume', file=sys.stderr)

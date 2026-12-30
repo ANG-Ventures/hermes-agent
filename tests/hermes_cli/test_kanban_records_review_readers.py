@@ -199,10 +199,12 @@ def test_pruned_claim_verdict(conn):
     assert board._verdicts(conn, "verdict", "run_id", "head_sha")[-1] == ("changes_requested", run, board.BASE)
 
 
-def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tmp_path):
-    tid = board._in_review(conn)
+@pytest.mark.parametrize("pruned", ["kind='claimed' AND run_id=(SELECT current_run_id FROM tasks WHERE id=task_id)", "1"])
+@pytest.mark.parametrize("reviewer", ["human:one", "reviewer-a"])
+def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tmp_path, pruned, reviewer):
+    tid = board._in_review(conn, reviewer=reviewer)
     assert kb.claim_review_task(conn, tid)
-    conn.execute("DELETE FROM task_events WHERE kind='claimed' AND run_id=?", (kb.get_task(conn, tid).current_run_id,))
+    conn.execute(f"DELETE FROM task_events WHERE task_id=? AND ({pruned})", (tid,))
     assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=2,
                                        release_claim=True, end_run=True)
     assert kb.get_task(conn, tid).status == "review"
@@ -249,6 +251,21 @@ def test_demoted_review_without_implementer_needs_a_name(conn, stamped):
     assert kb.get_task(conn, tid).assignee == "worker"
 
 
+def test_sendback_without_implementer_needs_a_worker_on_the_card(conn):
+    tid = board._card(conn)
+    board._raw(conn, tid, "review")
+    assert kb.assign_task(conn, tid, "human:one")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    kb.link_tasks(conn, kb.create_task(conn, title="parent", assignee="worker"), tid)
+    assert kb.assign_task(conn, tid, "human:two")
+    assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "todo"
+    ok, why = kb.request_sendback(conn, tid, payload=RED)
+    assert not ok and f"hermes kanban assign {tid} <worker>" in why
+    assert kb.assign_task(conn, tid, "builder")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "builder"
+
+
 def test_operator_names_the_implementer_of_a_card_in_review(conn):
     tid = board._card(conn)
     board._raw(conn, tid, "review")
@@ -273,16 +290,21 @@ def _comes_back_to_its_cycle(conn, tid):
     assert kb.get_task(conn, tid).assignee == "worker"
 
 
-def test_breaker_block_classified_in_place_keeps_the_cycle(conn):
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_breaker_block_classified_in_place_keeps_the_cycle(conn, tmp_path, caplog, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
     tid = board._in_review(conn)
     assert kb.claim_review_task(conn, tid)
     assert kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=1,
                                    release_claim=True, end_run=True)
     assert kb.block_task(conn, tid, kind="needs_input", reason="x")
     _comes_back_to_its_cycle(conn, tid)
+    assert "record_mismatch" not in caplog.text
 
 
-def test_stalled_review_escalation_keeps_the_cycle(conn, monkeypatch):
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_stalled_review_escalation_keeps_the_cycle(conn, tmp_path, monkeypatch, caplog, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
     tid = board._in_review(conn)
     assert kb.claim_review_task(conn, tid)
     run = kb.get_task(conn, tid).current_run_id
@@ -299,6 +321,7 @@ def test_stalled_review_escalation_keeps_the_cycle(conn, monkeypatch):
     assert kb.detect_progress_stalls(conn) == [tid]
     assert kb.get_task(conn, tid).status == "blocked"
     _comes_back_to_its_cycle(conn, tid)
+    assert "record_mismatch" not in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["on", "shadow"])

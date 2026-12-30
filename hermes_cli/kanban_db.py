@@ -15658,8 +15658,10 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
+            # The breaker's own event says which phase the card goes back to, and this one supersedes it.
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True, **declared,
+                "source_status": _resume_status_from_events(conn, task_id),
             })
             _krv.record_blocked_again(conn, task_id)
             return True
@@ -17655,11 +17657,12 @@ def request_sendback(
             # the demoted card -- even to a former reviewer -- made an explicit choice, and a sendback never
             # overwrites an assignment it did not set.
             implementer = _review_handoff_implementer(conn, task_id)
-            # Nobody to restore is a refusal only while the card still names its reviewer. Without a stamp a worker's
-            # name stands, as it does when the implementer is known; a human one leaves the card with nobody to work it.
-            if (implementer is None and record_switch.mode("reviews") == "on"
-                    and row["assignee"] in _review_cycle_reviewers(conn, task_id)
-                    and (_assignment_in_review(conn, task_id) or not is_worker_assignee(row["assignee"]))):
+            # Nobody to restore is a refusal only when no worker holds the card: a human or nobody does, or the
+            # reviewer it was given to in review. Any other worker's name stands, as it does with a known implementer.
+            if (implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id)
+                    and (not is_worker_assignee(row["assignee"])
+                         or _assignment_in_review(conn, task_id)
+                         and row["assignee"] in _review_cycle_reviewers(conn, task_id))):
                 return False, _missing_implementer(conn, task_id)
             extra: dict = {}
             if implementer is not None:
@@ -22541,8 +22544,8 @@ def detect_progress_stalls(
         with _krec.journal_at_commit(conn), write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
-            status = "blocked" if escalate else _kdb.work_policy(row).requeue_status(
-                _retry_status_for_run(conn, row["id"]))
+            retry_status = _retry_status_for_run(conn, row["id"], rid)
+            status = "blocked" if escalate else _kdb.work_policy(row).requeue_status(retry_status)
             cur = conn.execute(
                 "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
                 "worker_pid=NULL, last_heartbeat_at=NULL, block_kind=? "
@@ -22556,12 +22559,12 @@ def detect_progress_stalls(
                 error=reason, metadata={**evidence, **termination},
             )
             _append_event(conn, row["id"], "blocked" if escalate else "stalled_reclaimed",
-                          {"reason": reason, **evidence}, run_id=ended)
+                          {"reason": reason, **evidence, "source_status": retry_status}, run_id=ended)
             if escalate:
                 _krv.record_end(conn, row["id"], _krv.WITHDRAWN, "blocked")
             if not escalate and status == _kdb.PARKED_STATUS:
                 _kdb.park_event(conn, row["id"], outcome="stalled",
-                                retry_status=_retry_status_for_run(conn, row["id"], rid), run_id=ended)
+                                retry_status=retry_status, run_id=ended)
         reclaimed.append(row["id"])
     return reclaimed
 ORPHANED_TERMINAL_TASK_OUTCOME = "orphaned_terminal_task"

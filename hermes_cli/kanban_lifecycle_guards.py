@@ -143,7 +143,8 @@ def _trigger_definitions() -> dict[str, str]:
     # A REVIEW run handing the card back to review (unbound-claim release, TTL reclaim) continues the same
     # episode: its review->running claim is not an exit, and that run's profile is the reviewer, never the
     # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177). The run's role says so
-    # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review (t_4dbe4616).
+    # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review. With the
+    # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616).
     definitions["tasks_review_handoff"] = """
         CREATE TRIGGER tasks_review_handoff
         AFTER UPDATE OF status ON tasks
@@ -168,11 +169,12 @@ def _trigger_definitions() -> dict[str, str]:
             VALUES(NEW.id, 'review_requested', json_object(
                 'implementer', COALESCE(
                     (SELECT profile FROM task_runs WHERE id=OLD.current_run_id
-                     AND task_id=NEW.id AND length(profile)>0),
-                    (SELECT profile FROM task_runs WHERE task_id=NEW.id
+                     AND task_id=NEW.id AND length(profile)>0 AND role IS NOT 'review'),
+                    (SELECT profile FROM task_runs WHERE task_id=NEW.id AND role IS NOT 'review'
                      AND outcome IN ('completed','review_requested') AND profile IS NOT NULL
                      ORDER BY id DESC LIMIT 1),
                     CASE WHEN OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
+                          AND NOT EXISTS (SELECT 1 FROM task_runs WHERE id=OLD.current_run_id AND role='review')
                          THEN OLD.assignee END, 'human:operator'),
                 'reviewer', NEW.assignee, 'source', 'lifecycle_entry_repair',
                 'review_exit_id', (SELECT COALESCE(max(id), 0) FROM task_status_audit

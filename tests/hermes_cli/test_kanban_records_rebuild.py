@@ -281,6 +281,66 @@ def test_claimed_review(board):
                      'WHERE r.closed_at IS NULL AND r.task_id=?', (tid,)).fetchone()
 
 
+def _park(c, how):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    tid = _in_review(c, reviewer='reviewer-a')
+    if how in ('dependency', 'demoted', 'unblocked'):
+        kb.link_tasks(c, kb.create_task(c, title='parent', assignee='worker'), tid)
+    if how == 'demoted':
+        assert not kb.claim_review_task(c, tid)
+    elif how == 'breaker':
+        assert kb.claim_review_task(c, tid)
+        assert kb._record_task_failure(c, tid, 'boom', outcome='crashed', failure_limit=1, release_claim=True, end_run=True)
+    else:
+        until = {'until': int(time.time()) + 3600} if how == 'deferred' else {}
+        assert kb.block_task(c, tid, kind='needs_input' if how == 'unblocked' else how, reason='x', **until)
+    if how == 'unblocked':
+        assert kb.unblock_task(c, tid)
+    return tid
+
+
+@pytest.mark.parametrize('how,status', [('needs_input', 'blocked'), ('breaker', 'blocked'), ('deferred', 'scheduled'),
+                                        ('dependency', 'todo'), ('demoted', 'todo'), ('unblocked', 'todo')])
+def test_parked_review_is_seeded_and_goes_on(board, tmp_path, capsys, how, status):
+    c, _ = board
+    tid = _park(c, how)
+    assert kb.get_task(c, tid).status == status
+    assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT implementer,reviewer FROM review_cycles')] == [('worker', 'reviewer-a')]
+        assert [tuple(r) for r in c.execute('SELECT a.task_id,a.in_review FROM review_assignments a '
+                                            'JOIN review_cycles r ON r.id=a.cycle_id')] == [(tid, 1)]
+        out = capsys.readouterr().out
+        assert 'unblock them first: 0' in out and '"<reason>"): 0' in out
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    if status == 'todo':
+        assert kb.request_sendback(c, tid, payload={'source': 'ci-red', 'reason': 'red', 'summary': 'x'})[0]
+        assert kb.get_task(c, tid).assignee == 'worker'
+    else:
+        assert kb.unblock_task(c, tid)
+        assert kb.get_task(c, tid).status == 'review'
+        assert [tuple(r) for r in c.execute('SELECT implementer,reviewer,outcome FROM review_cycles')] == [
+            ('worker', 'reviewer-a', None)]
+
+
+def test_reviews_the_records_cannot_place_are_listed(board, capsys):
+    from tests.hermes_cli.test_kanban_records_reviews import _raw
+
+    c, plain = board
+    lost, unnamed = _park(c, 'needs_input'), kb.create_task(c, title='raw', assignee='someone')
+    c.execute('DELETE FROM task_status_audit WHERE task_id=?', (lost,))   # as an old gc_status_audit left it
+    _raw(c, unnamed, 'review')
+    c.execute("DELETE FROM task_events WHERE task_id=?", (unnamed,))
+    assert kb.block_task(c, plain, kind='needs_input', reason='x')
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        out = capsys.readouterr().out
+        assert f'unblock them first: 1 {lost}\n' in out and f'"<reason>"): 1 {unnamed}\n' in out
+    assert not c.execute('SELECT 1 FROM review_cycles WHERE task_id=?', (plain,)).fetchone()
+
+
 def test_unproven_dashboard(board):
     c, tid = board
     kb.add_comment(c, tid, 'default', 'close-on: manual: pending', unproven_author=True)
