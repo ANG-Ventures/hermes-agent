@@ -40,6 +40,8 @@ def _refused(args) -> str:
 
 
 def change(provider, client, args) -> dict:
+    if not provider._updates():   # off: as if there were no such tool
+        return {"error": "Unknown tool: memory_update"}
     if why := _refused(args):
         return {"tool": "memory_update", **single._no(why)}
     meta = provider._conclude_metadata({"dedup_hash": provider._bgr_norm_hash(args["text"])}, args["text"])

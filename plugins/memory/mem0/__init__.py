@@ -3004,7 +3004,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._record_failure()
                 return tool_error(f"{tool_name} failed: {e}. {save_text.write_failure_text(e)}", **getattr(e, "which_facts", {}))
 
-        elif tool_name == "memory_update" and self._updates():
+        elif tool_name == "memory_update":
             from . import atomic_update
             return json.dumps(atomic_update.change(self, client, args))
 
