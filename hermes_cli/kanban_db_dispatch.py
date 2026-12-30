@@ -8413,10 +8413,23 @@ def _dispatch_once_locked(
         what the failed start left: the host's back-off, the slot and the budget it gave back. So do the rows
         that only met the budget wall, when a start that did not happen gave budget back."""
         nonlocal record_only
+        from hermes_cli import kanban_worktree_port as _kwt
         counted = spawned
-        # The card as it is now, without the two board-wide marks card_facts adds: this is a routed row again.
-        back = [{k: v for k, v in facts.items() if not k.startswith("_")}
-                for r in _join_starts() if (facts := card_facts(conn, r.claimed.id)) is not None]
+        back = []
+        for r in _join_starts():
+            facts = card_facts(conn, r.claimed.id)
+            if facts is None:
+                continue
+            # A worktree card's first turn cloned it on that host and made it scratch there. Its route, port and
+            # carry of this tick were read before that, so a second turn could start it on another host with an
+            # empty workspace: it waits for the next tick, whose routing reads the port and binds it to its clone.
+            _bound = _kwt.ported_host(conn, facts["id"], facts["workspace_path"])
+            if _bound:
+                result.placement_waits[facts["id"]] = (
+                    f"{_pr.BIND_HOST}:{_bound}: its clone is there, and an earlier start of this tick failed there")
+                continue
+            # The card as it is now, without the two board-wide marks card_facts adds: this is a routed row again.
+            back.append({k: v for k, v in facts.items() if not k.startswith("_")})
         if spawned < counted and _walled:
             back += _walled
             for r in _walled:

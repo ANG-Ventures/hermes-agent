@@ -290,6 +290,49 @@ def test_a_hand_back_the_board_refuses_once_is_made_again_in_the_tick(kanban_hom
         assert _failures(conn, ids) == [0, 0, 0] and plan.slots == {"a-box": 3, "b-box": 1}
 
 
+def test_a_card_ported_to_the_host_that_stopped_gets_no_second_turn_on_another_host(
+        kanban_home, tmp_path, monkeypatch):
+    """A worktree card is cloned on the first host (it is scratch there now) and waits behind a start that then
+    fails on that host. Its clone is on that host only: it is handed back ready and bound there, and is not
+    started on the other host, where its workspace would be empty."""
+    import subprocess
+    from hermes_cli import kanban_worktree_port as kwt
+    slug = "ANG-Ventures/hermes-home"
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    for cmd in (["init", "-q", "-b", "main"], ["remote", "add", "origin", f"https://github.com/{slug}.git"]):
+        subprocess.run(["git", *cmd], cwd=anchor, check=True, capture_output=True)
+    kwt._origin_cache.clear()
+    (kanban_home / "fleet").mkdir()
+    (kanban_home / "fleet" / kwt.MIRRORS_FILE).write_text(json.dumps({"schema": 1, "repos": {
+        slug: {"mirror": "/srv/ci/git-mirrors/hermes-home-mirror.git", "hosts": ["a-box", "b-box"]}}}))
+    cloned = []
+    monkeypatch.setattr(kwt, "clone_on_host", lambda host, ws, *a, **kw: cloned.append(host.name))
+    monkeypatch.setattr(kwp, "_host_faults", {}, raising=False)
+    all_claimed, real_claim, seen = threading.Event(), kb.claim_task, []
+
+    def claim(conn, task_id, *a, **kw):
+        seen.append(task_id)
+        if len(seen) == 2:
+            all_claimed.set()
+        return real_claim(conn, task_id, *a, **kw)
+
+    monkeypatch.setattr(kb, "claim_task", claim)
+    starts = Starts(monkeypatch, fail={"a-box"}, before=all_claimed)
+    plan = _plan(_host("a-box", slots=3), _host("b-box", slots=3, priority=1))
+    with kb.connect_closing() as conn:
+        [first] = _make(conn, 1)
+        ported = kb.create_task(conn, title="wt", assignee="alpha", workspace_kind="worktree",
+                                workspace_path=str(anchor))
+        res = _tick(conn, plan)
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (ported,)).fetchone()
+        assert cloned == ["a-box"] and starts.calls == [(first, "a-box")]
+        assert res.placed == [] and row["status"] == "ready" and row["consecutive_failures"] == 0
+        assert kwt.ported_host(conn, ported, row["workspace_path"]) == "a-box"
+        assert res.placement_waits[ported].startswith("bind_host:a-box")
+        assert plan.slots == {"a-box": 3, "b-box": 3}
+
+
 def test_a_start_that_fails_on_its_card_does_not_stop_its_host(kanban_home, monkeypatch):
     """All three are handed to the one host before the first has failed on its own card: the two behind it
     start there, and none of them is handed back."""
