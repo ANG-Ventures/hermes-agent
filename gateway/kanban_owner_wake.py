@@ -1132,7 +1132,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 state.comment_floor[slug] = kb.max_event_id(conn) if since == now else cursor
             comment_floor = state.comment_floor[slug]
             state.unread.pop(slug, None)
-            late = each or _RowByRow(BoardsLeftOut(), None)     # reads the rows still owed
+            late = each or _RowByRow(BoardsLeftOut(), None, gives_up=True)     # reads the rows still owed
             owed = late.owed_next(state, slug)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(task_events)")}
             actor = "e.actor_session_id" if "actor_session_id" in cols else "NULL"
@@ -1149,11 +1149,14 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                      else each.rows(state, slug, stop, kbn.rows_one_by_one(
                          conn, one, ids_sql="SELECT e.id " + events + new, params=params)))
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
+            waits = False   # a new row failed: the new rows after it wait for it, the owed rows do not
             for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
                 # The cursor moves past a row only once it is classified and
                 # queued; a failure leaves it for the next tick (Prism P1).
                 fkey = f"{slug}|{r['id']}"
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
+                if waits and not passed:
+                    continue
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
                             else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
@@ -1167,7 +1170,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                     if n < ROW_RETRY_LIMIT:
                         logger.warning("kanban owner-wake: event %s on %s failed to classify "
                                        "(%s); retrying next tick", r["id"], slug, exc)
-                        break
+                        waits = True
+                        continue
                     logger.warning("kanban owner-wake: event %s on %s failed %d times (%s); "
                                    "skipping it", r["id"], slug, n, exc)
                 state.row_failures.pop(fkey, None)
