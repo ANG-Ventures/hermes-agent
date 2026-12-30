@@ -43,7 +43,8 @@ Format: one JSON object per line, newline-terminated, UTF-8::
 
 ``seq`` (epoch nanoseconds, taken under the board's write lock) gives the commit order, which is not always the
 order in the file: a board write puts its lines there once the lock is free. :func:`read_entries` sorts by it. It is
-the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order.
+the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order. Only the lines
+of one card's close verbs cannot: each has the version of its close row, which never goes back.
 ``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
 

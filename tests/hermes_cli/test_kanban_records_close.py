@@ -766,6 +766,69 @@ def test_a_comment_an_older_replay_renumbered_does_not_come_twice(conn, monkeypa
     assert [c.id for c in kb.list_comments(conn, tid)] == [1, twin]
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """Sets the wall clock to ``at`` seconds from a whole second a little ahead."""
+    now = int(kb.time.time()) + 5
+
+    def to(at):
+        monkeypatch.setattr(kb.time, "time", lambda: now + at)
+        monkeypatch.setattr(kb.time, "time_ns", lambda: now * 10**9 + int(at * 10**9))
+    return to
+
+
+def test_a_repeated_close_event_does_not_hide_the_close_before_it(conn, monkeypatch, tmp_path, clock):
+    """Prism 06c68b23dbb3: the second ``set`` writes the same event in the same second, and is not in the snapshot."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    one, two = (kb.create_task(conn, title=t, close_when="evidence: page loads") for t in ("one", "two"))
+    clock(0.1)
+    assert _cli("records", "close", "set", one, "manual") == 0
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.2)
+    assert _cli("records", "close", "met", two, "read") == 0
+    clock(0.3)
+    assert _cli("records", "close", "set", one, "evidence: page is fast") == 0
+    before, events = [close.close_condition(t) for t in (one, two)], _close_events(conn)
+    _recover(conn, snapshot)
+    assert [close.close_condition(t) for t in (one, two)] == before
+    assert _close_events(conn) == events
+
+
+def test_a_post_the_journal_missed_is_not_a_copy_of_the_next_one(conn, monkeypatch, tmp_path, clock):
+    """Prism 5b1cd543fcc7: the snapshot's comment has no line since the journal was off, not since it was renumbered."""
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    clock(0.1)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    with monkeypatch.context() as m:
+        m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        first = kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.7)
+    second = kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    assert close.close_condition(tid).comment_id == second
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [first, second]
+    assert close.close_condition(tid).comment_id == second
+
+
+def test_close_events_keep_their_order_when_the_clock_was_set_back(conn, monkeypatch, tmp_path, clock):
+    """Prism 5c01f2bbce9e: the newest close event by id says which comments a close covers."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(11.5)
+    assert _cli("records", "close", "set", tid, "evidence: page loads") == 0
+    covered = kb.add_comment(conn, tid, "worker", "it loads")
+    clock(0.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before = _close_events(conn)
+    assert [(e["action"], e["through_comment"]) for e in before] == [("set", 0), ("met", covered)]
+    _recover(conn, snapshot)
+    assert _close_events(conn) == before
+
+
 def test_an_older_build_reads_a_board_a_newer_one_opened(conn, monkeypatch):
     from hermes_cli import kanban_db_waits as waits, kanban_records_decisions as decisions
     from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs, kanban_run_workers as workers

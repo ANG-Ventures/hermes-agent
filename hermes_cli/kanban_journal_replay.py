@@ -179,6 +179,7 @@ def replay_into(
             result.entries_read += 1
             ts = kanban_journal.stamp(record)
             if ts <= watermark and (since is not None or not closes.after_snapshot(record)):
+                closes.passed(record)
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -262,7 +263,7 @@ def replay_into(
                     + ", ".join("?" * len(cols)) + ")",
                     vals,
                 )
-                closes.restored(cur.lastrowid)
+                closes.restored(cur.lastrowid or 0)
                 if has_actors:  # a snapshot can predate the actor columns
                     from hermes_cli.kanban_actors import stamp_comment
 

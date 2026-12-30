@@ -10175,10 +10175,10 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None, _status_after: Optional[str] = None,
+    run_id: Optional[int] = None, _status_after: Optional[str] = None, seq: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
-    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in."""
+    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in. ``seq``: the line's."""
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):
@@ -10256,7 +10256,7 @@ def _append_event(
     # the ~119 call sites. Outside the kanban home on purpose: the 2026-09-21
     # deleter took the whole kanban directory, so a journal inside it would
     # have died with the data it protects. Best-effort: a journal failure must never fail the board write.
-    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now)
+    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now, seq=seq)
 
 
 def _append_deferred_event_once(
