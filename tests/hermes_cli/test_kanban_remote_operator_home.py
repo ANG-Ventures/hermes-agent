@@ -51,11 +51,11 @@ def board(tmp_path, monkeypatch):
     return home, resumed.session_id
 
 
-def _create(*args):
+def _create(home, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(_IDENTITY)}
     proc = subprocess.run(
         [sys.executable, "-m", "hermes_cli.main", "kanban", "create", "card", "--board", "default",
-         "--assignee", "peer", "--json", *args],
+         "--assignee", "peer", "--json", "--home", home, *args],
         cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     return json.loads(proc.stdout)
@@ -63,7 +63,7 @@ def _create(*args):
 
 def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board):
     _, live_sid = board
-    card = _create("--created-by", "agora", "--home", "operator")
+    card = _create("operator", "--created-by", "agora")
     assert card["home"] == live_sid
     with kb.connect_closing() as conn:
         assert [(s["chat_id"], s["delivery_mode"]) for s in kbn.list_notify_subs(conn, card["id"])] == [
@@ -72,13 +72,13 @@ def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board):
 
 @pytest.mark.parametrize("creator", [["--created-by", "some-cron"], ["--created-by", "apollo"], []])
 def test_other_creators_keep_the_operator_pseudo_home(board, creator):
-    assert _create(*creator, "--home", "operator")["home"] == kb.OPERATOR_HOME_SESSION
+    assert _create("operator", *creator)["home"] == kb.OPERATOR_HOME_SESSION
 
 
 def test_an_explicit_pseudo_home_is_kept(board):
-    assert _create("--created-by", "agora", "--home", "operator:apollo")["home"] == kb.OPERATOR_HOME_SESSION
+    assert _create("operator:apollo", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION
 
 
 def test_no_live_operator_session_still_mints_on_the_pseudo_home(board):
     (board[0] / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_gone"}))
-    assert _create("--created-by", "agora", "--home", "operator")["home"] == kb.OPERATOR_HOME_SESSION
+    assert _create("operator", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION
