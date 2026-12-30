@@ -373,7 +373,7 @@ def _stop(_signum, _frame) -> None:
 def verb(_args: Any) -> int:
     from hermes_cli import kanban as kc
 
-    refusal = ("kanban: linear-watch never ends; it runs from a shell or a service, not from chat" if kc._IN_SLASH.get()
+    refusal = ("kanban: linear-watch never ends; it runs from a shell or a service, not from chat" if kc.kvi.IN_SLASH.get()
                else kc._web_chat_child_refusal("linear-watch"))
     return kc._err(refusal, 2) if refusal else main()
 

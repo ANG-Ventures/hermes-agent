@@ -35,6 +35,8 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from gateway.kanban_watchers_common import _run_in_fresh_context
+from hermes_cli.kanban_identity import actor_evaluation
+from hermes_cli.sqlite_util import is_busy_error
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +428,7 @@ class StartCheck:
     fields: dict = field(default_factory=dict)
 
 
+@actor_evaluation()
 def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     """The one place that decides what a wake that waited does, from what is true now (blocking): the emergency
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,
@@ -515,6 +518,20 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
         await asyncio.to_thread(_drop_comment, entry, reason)
     await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
+
+
+def done_parts(row: dict, delegation_id: str) -> Optional[set]:
+    """The parts of a pending handback the board has a receipt for (blocking). None: the board is busy, and they may
+    have been sent already, so the next drain asks again."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
+    except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
+        if is_busy_error(exc):
+            return None
+        logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
+        return set()
 
 
 async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,

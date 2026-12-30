@@ -577,6 +577,7 @@ _SPECS = [
              help="Per-card harness brain for a foreign-lane worker (cc-worker): "
                   f"{kc.CARD_BRAIN_ALLOWED}. Overrides the profile's "
                   "foreign_lane.brain for this card only; omit to inherit it."),
+        _arg("--close-when", metavar="CONDITION", help="merge, manual, or evidence: <observation>"),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
@@ -803,6 +804,7 @@ _SPECS = [
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
+        _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
         _cmd("serve-reader", help=argparse.SUPPRESS),
     ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),

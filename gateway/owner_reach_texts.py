@@ -39,20 +39,22 @@ def _address(value: str) -> str:
     return value.strip().lower() if "@" in value else "+" + re.sub(r"\D", "", value)
 
 
-def survey(root: Path, ids: frozenset[str], since: float, now: float) -> float | str | None:
+def survey(root: Path, ids: frozenset[str], since: float, now: float) -> tuple[float | str | None, list[str]]:
     """Up to when his texts were read, a reason to drop a question asked at ``since``, or None: this host has no
-    text store. Raises ``sqlite3.Error`` when the store cannot be read."""
+    text store. With it, the lines that are not read any more. Raises ``sqlite3.Error`` when the store cannot be read."""
     folder = root / "var" / "text-portal"
     if not ids:
-        return f"unknown: no owner id for {PLATFORM}" if (folder / "text.db").exists() else None
+        return f"unknown: no owner id for {PLATFORM}" if (folder / "text.db").exists() else None, []
     his = {f"id{n}": _address(value) for n, value in enumerate(sorted(ids))}
     with closing(connect_tracked((folder / "text.db").as_uri() + "?mode=ro", tracking_path=folder / "text.db",
                                  uri=True, timeout=5)) as db:
-        # Before the messages: a copy that ends in between then only makes this answer older than it is. Every line
-        # that ever worked must be fresh, because he can answer our text on the line it came from.
-        read_until, messages_read = db.execute(
-            "SELECT min(last_ok_at), max(source = 'iphone') FROM source_health WHERE last_ok_at IS NOT NULL").fetchone()
-        if not messages_read or abs(now - read_until) > STALE_S:
-            return "unknown: the text store is not up to date"
+        # Before the messages: a copy that ends in between then only makes this answer older than it is.
+        lines = dict(db.execute("SELECT source, last_ok_at FROM source_health WHERE last_ok_at IS NOT NULL"))
+        stale = sorted(source for source, read in lines.items() if abs(now - read) > STALE_S)
+        # Only the Mac's own Messages must be fresh. He can answer our text on another line, but one that stopped for
+        # hours must not silence every question: at worst he gets a text or call too many.
+        if "iphone" not in lines or "iphone" in stale:
+            return "unknown: the text store is not up to date", stale
+        read_until = min(read for source, read in lines.items() if source not in stale)
         row = db.execute(_HIS.format(ids=", ".join(f":{name}" for name in his)), {"since": since, **his}).fetchone()
-    return f"owner event: {PLATFORM} text ({row[0]})" if row else float(read_until)
+    return f"owner event: {PLATFORM} text ({row[0]})" if row else float(read_until), stale

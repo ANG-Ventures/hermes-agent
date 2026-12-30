@@ -179,6 +179,9 @@ def test_powershell_activate_exports_and_deactivates(tmp_path: Path):
         [str(spawnable_python()), "-m", "venv", "--without-pip", str(root / ".venv")],
         check=True, capture_output=True, env=env, timeout=60,
     )
+    elsewhere = tmp_path / "another checkout"  # the shell stands in it; its pm must not answer for root
+    (elsewhere / "pm").mkdir(parents=True)
+    (elsewhere / "pm" / "__init__.py").write_text("raise SystemExit('another checkout ran')\n", encoding="utf-8")
     ps = powershell()
     assert ps, "native Windows test requires PowerShell"
     result = subprocess.run(
@@ -187,7 +190,7 @@ def test_powershell_activate_exports_and_deactivates(tmp_path: Path):
          f". '{root / 'activate.ps1'}'; "
          "Write-Output ('active=' + $env:PYTHONPATH); deactivate; "
          "Write-Output ('after=' + $env:PYTHONPATH)"],
-        capture_output=True, text=True, cwd=str(tmp_path), env=env, timeout=40,
+        capture_output=True, text=True, cwd=str(elsewhere), env=env, timeout=40,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

@@ -625,8 +625,6 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
 _SLASH_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "kanban_slash_session_id", default=None
 )
-# True inside run_slash: a /kanban call has no body stream, so ``edit --body-file -`` is refused there.
-_IN_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_in_slash", default=False)
 
 
 def _caller_session_id() -> Optional[str]:
@@ -732,6 +730,9 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
 
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
     action = getattr(args, "kanban_action", None)
+    if (action == "records" and getattr(args, "records_verb", None) == "close"
+            and args.close_action in ("met", "waive") and args.grant):
+        return False  # checked under the write lock by kanban_records_close
     if action == "boards":
         if (getattr(args, "boards_action", None) or "list") not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
             return False
@@ -1034,18 +1035,6 @@ def _warn_if_silent_create(auto_subscribed: bool) -> None:
     print(_SILENT_CREATE_WARNING, file=sys.stderr)
 
 
-def _read_body_file(path: str) -> str:
-    """Read a card/comment body from ``path`` (``-`` = stdin).
-
-    Shell callers pass markdown through ``--body-file`` / a quoted heredoc
-    instead of a double-quoted argv string, where backticks and ``$(...)``
-    are executed by the shell as command substitution (t_f7e11e44).
-    """
-    if path == "-":
-        return sys.stdin.read()
-    return Path(path).expanduser().read_text(encoding="utf-8-sig")
-
-
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from hermes_cli import kanban_worker_policy as _kwp
@@ -1077,7 +1066,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if args.body is not None:
             return kvi.refuse("create", "--body and --body-file are mutually exclusive")
         try:
-            args.body = _read_body_file(body_file)
+            args.body = kvi.read_input(body_file)
         except OSError as exc:
             return kvi.refuse("create", f"--body-file: {exc}")
     else:
@@ -1236,6 +1225,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 goal_mode=bool(getattr(args, "goal_mode", False)),
                 goal_max_turns=getattr(args, "goal_max_turns", None),
                 completion_contract=getattr(args, "completion_contract", None),
+                close_when=getattr(args, "close_when", None),
                 # Only the caller's own choice; create_task applies the default and records which.
                 boomerang_wake=getattr(args, "boomerang_wake", None),
                 initial_status=getattr(args, "initial_status", "running"),
@@ -3503,7 +3493,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
       Saying "unknown" is the honest answer, and it is what the tri-state
       contract elsewhere in this codebase already does.
     """
-    body, error = kvi.resolve_text(args, "comment", words_attr="text")
+    body, error = kvi.resolve_text(args, "comment")
     if getattr(args, "why", False):
         with kbc.connect_closing() as conn:
             print(kvi.why_report(conn, "comment", args.task_id,
@@ -3863,7 +3853,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     ids, rc = _require_ids(args)
     if rc:
         return rc
-    summary, text_error = kvi.resolve_text(args, "complete", alias_attr="summary")
+    summary, text_error = kvi.resolve_text(args, "complete")
     json_meta, json_error = _json_alias(args, "metadata")
     if getattr(args, "why", False):
         problems = [e for e in (text_error, json_error) if e]
@@ -4075,11 +4065,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if body_file is not None:
         if body is not None:
             return _err("kanban edit: --body and --body-file are mutually exclusive", 2)
-        if body_file == "-" and _IN_SLASH.get():
-            # /kanban has no body stream: stdin is the gateway's / slash worker's own pipe.
-            return _err("kanban edit: '--body-file -' (stdin) is not available from /kanban; pass a file path", 2)
         try:
-            body = _read_body_file(body_file)
+            body = kvi.read_input(body_file)
         except OSError as exc:
             return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
@@ -4263,7 +4250,7 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
-    reason, text_error = kvi.resolve_text(args, "block", words_attr="reason")
+    reason, text_error = kvi.resolve_text(args, "block")
     if getattr(args, "why", False):
         with kbc.connect_closing() as conn:
             print("\n\n".join(kvi.why_report(conn, "block", tid, [text_error] if text_error else [])
@@ -4559,7 +4546,7 @@ def _cmd_reopen(args: argparse.Namespace) -> int:
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
     tid = args.task_id
-    summary, text_error = kvi.resolve_text(args, "request-review", alias_attr="summary")
+    summary, text_error = kvi.resolve_text(args, "request-review")
     summary = summary or None
     json_meta, json_error = _json_alias(args, "metadata")
     if getattr(args, "why", False):
@@ -4636,7 +4623,7 @@ def _cmd_sendback(args: argparse.Namespace) -> int:
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
-    reason, text_error = kvi.changes_text(args, in_slash=_IN_SLASH.get())
+    reason, text_error = kvi.resolve_text(args, "request-changes")
     reason = reason or ""
     operator = (getattr(args, "operator", None) or "").strip() or None
     rc = _resolve_change_coverage(args, tid, reason, text_error, operator)
@@ -6476,11 +6463,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
-    in_slash = _IN_SLASH.set(True)
+    in_slash = kvi.IN_SLASH.set(True)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
-        _IN_SLASH.reset(in_slash)
+        kvi.IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
 
