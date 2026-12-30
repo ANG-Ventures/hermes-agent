@@ -31,8 +31,8 @@ class Hold:
     lifted_head: Optional[str]
     lift_reason: Optional[str]
     held_head: Optional[str]
-    operator_heads: Optional[str]
     board: str
+    operator_heads: Optional[str] = None  # a board no writer has opened since the upgrade lacks the column
 
 
 @dataclass(frozen=True)
@@ -205,11 +205,12 @@ def _holds(c, tid, body, by, proof, grant_id):
                                 WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
                              (repo, n, tid)).fetchall()
             for row_id, held, prior, actor, released in rows:
-                # lifted_* holds one release. An operator's must outlive a grant's, whichever came first.
-                if not grant_id and head not in (released or '').split():
-                    c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?',
-                              (f'{released} {head}' if released else head, row_id))
                 granted = grants.parse_granted_author(actor)
+                # lifted_* holds one release. An operator's must outlive a grant's, whichever came first, also one
+                # written before this column.
+                mine = [h for h, operators in ((prior, not granted), (head, not grant_id)) if h and operators]
+                c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?',
+                          (' '.join(dict.fromkeys((released or '').split() + mine)) or None, row_id))
                 live = granted and any(
                     r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid))
                 # A direct release covers every carry from this stamp. Don't
@@ -296,12 +297,22 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
             _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
 
 
-def _implementing_run(c, tid):
-    """This process is the card's current run, and that run was not claimed from review."""
+def implements(c, tid, run):
+    """The run's stored role says so, or for a run without one its claim. Neither (events are pruned) is no proof."""
     from hermes_cli import kanban_db as kb
 
+    row = c.execute('SELECT * FROM task_runs WHERE task_id=? AND id=?', (tid, run)).fetchone()
+    role = kb._row_get(row, 'role')
+    if role:
+        return role == 'implement'
+    claim = kb._latest_event(c, tid, 'claimed', run) if row else None
+    return claim is not None and kb._json_dict(claim['payload']).get('source_status') != 'review'
+
+
+def _implementing_run(c, tid):
+    """This process is the card's current run, and that run implements."""
     run = rec.own_run(c, tid)
-    return run is not None and kb._retry_status_for_run(c, tid, run) != 'review'
+    return run is not None and implements(c, tid, run)
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
@@ -424,10 +435,10 @@ def _lift(c, args, who, proof):
 
 
 def _change(c, args, who, proof):
-    """hermes-home's lib/pr_change.py proves the change and is the only writer: as the webhook consumer's child or in the
-    lander, with the operator's proof. The first row of a head is final, so a claim without that proof is refused."""
+    # The landing reader trusts these rows. The webhook child and the lander present the operator token.
     if proof != 'operator':
-        raise ValueError(f'only the lander or the webhook records a change, with the operator token (you are {who}, {proof})')
+        raise ValueError(f'records change-set: only the webhook child and the lander write a change, with the operator '
+                         f'token (you are {who}, {proof}); nothing written')
     repo, n = _pr_key(args.pr)
     head, base = _sha(args.head), _sha(args.merge_base)
     prefix, _, first = args.change_id.partition(':')

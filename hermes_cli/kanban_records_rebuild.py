@@ -16,7 +16,7 @@ from hermes_cli import kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
-from hermes_cli import kanban_records_reviews as reviews, kanban_sign_grants as grants
+from hermes_cli import kanban_records_reviews as reviews, kanban_records_schema as schema, kanban_sign_grants as grants
 
 _TABLES = ('card_prs', 'review_cycles', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
 _OPEN = "t.status NOT IN ('done','archived')"
@@ -302,8 +302,6 @@ def _verdicts(c, row, said, copy, opened):
 
 
 def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
-    from hermes_cli import kanban_db as kb
-
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -328,7 +326,7 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
         if ('pr_links' in tables and 'card_prs' in tables
-                and (proof == 'operator' or proof == 'worker_run' and kb._retry_status_for_run(c, tid, run) != 'review')
+                and (proof == 'operator' or proof == 'worker_run' and state.implements(c, tid, run))
                 and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
             state._comment_links(c, tid, body, by, proof, local=local)
 
@@ -377,6 +375,7 @@ def restored(c, cid, *, actor_proof=None):
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
+    schema.migrate_holds(c)
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
     if actor_proof in ('token', 'gateway'):
         row['actor_proof'] = actor_proof
@@ -387,6 +386,7 @@ def restored(c, cid, *, actor_proof=None):
 def _fill(c, scope, states, copy, local):
     from hermes_cli import kanban_db as kb
 
+    schema.migrate_holds(c)
     _owners(c, scope, states, copy)
     for tid, status, assignee, created in c.execute(
             f'SELECT t.id,t.status,t.assignee,t.created_at FROM tasks t WHERE {scope}'):

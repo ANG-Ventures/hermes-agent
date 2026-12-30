@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -128,6 +129,29 @@ async def test_one_line_per_gateway_tick_with_every_field(two_boards):
     # (mutation) would leave it at 0.
     assert lines[0]["rows_routed"] == 13
     assert lines[0]["queries"] >= 2
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_tick_runs_with_the_short_switch_interval(two_boards, monkeypatch):
+    """t_28214568: every board of a gateway tick is dispatched with the short switch interval, and the interval the
+    gateway had is back between ticks. Mutation: a plain step scope in the tick -> the boards see 5 ms (RED)."""
+    from utils.gil import SHORT_SWITCH_INTERVAL_S
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(0.005)
+    seen = []
+    inner = kbd.dispatch_once
+
+    def recording(conn, **kw):
+        seen.append(sys.getswitchinterval())
+        return inner(conn, **kw)
+
+    monkeypatch.setattr(kbd, "dispatch_once", recording)
+    try:
+        await _run_ticks(two_boards.clock, 2)
+        assert len(seen) >= 2 and seen == pytest.approx([SHORT_SWITCH_INTERVAL_S] * len(seen)), seen
+        assert sys.getswitchinterval() == pytest.approx(0.005)
+    finally:
+        sys.setswitchinterval(before)
 
 
 @pytest.mark.asyncio
