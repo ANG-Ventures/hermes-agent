@@ -17,7 +17,7 @@ from persistence.sqlite.housekeeping import _index_scrub, maintenance
 from persistence_assembly import open_persistence, profile_scope
 from session_retention import after_sessions_removed, finish_deletes
 from sqlite_support import is_sqlite_wal_reset_vulnerable
-from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_holder import optimize_fts, raw_holder
 
 INDEXES = ("messages_fts", "messages_fts_trigram")
 
@@ -157,6 +157,56 @@ def test_a_chat_deleted_during_a_pass_gets_the_next_one(store, tmp_path, monkeyp
     for index in INDEXES:
         assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept")
     assert _held(tmp_path, "heron") == [] and _held(tmp_path, "plover") == []
+
+
+def _marked_rows(store, home):
+    """A second delete whose words an ordinary merge has left in both indexes, in one segment. The levels of the first
+    pass are still there, empty. One message longer than all the others brings every segment down to the first level, so
+    the merge writes to the second one, not to the last, and keeps the delete markers."""
+    _delete(store, home, "gone")
+    assert finish_deletes(store)
+    store.sessions.create(NewSession(session_id="second", source="cli"))
+    store.messages.append("second", NewMessage(role="user", content=" ".join(f"plover{n}" for n in range(3000))))
+    rows = _rows_of(store, "second")
+    _delete(store, home, "second")
+    for index in INDEXES:
+        raw_holder(store)._execute_write(
+            lambda conn, index=index: conn.execute(f"INSERT INTO {index}({index}, rank) VALUES('merge', -1000)"))
+        assert rows <= _rows_in_index(home, index)
+    return rows
+
+
+@pytest.mark.parametrize("words", [1, 60], ids=["one-page segments", "longer segments"])
+def test_every_later_delete_in_a_store_leaves_no_row_or_marker(tmp_path, words):
+    """Each pass leaves the index on other levels than it found it, and FTS5's own merges move it again."""
+    sizes = random.Random(7)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        _chat(store, "kept", "bittern", messages=20)
+        for n in range(12):
+            _chat(store, f"gone {n}", " ".join(f"heron{n}x{k}" for k in range(words)), messages=sizes.choice([1, 5, 30, 50]))
+            _delete(store, tmp_path, f"gone {n}")
+            while not store.maintenance.scrub_index(budget_s=0):
+                pass
+            for index in INDEXES:
+                assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept"), (n, index)
+        assert len(store.search.search_messages("bittern", limit=50)) == 20
+
+
+def test_a_pass_clears_markers_an_earlier_merge_kept(store, tmp_path):
+    rows = _marked_rows(store, tmp_path)
+    assert _index_due(store) and finish_deletes(store)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+
+
+def test_sessions_optimize_clears_markers_an_earlier_merge_kept(store, tmp_path):
+    """A store that an earlier release left like this has no delete due, so no pass comes: the command is the way out."""
+    rows = _marked_rows(store, tmp_path)
+    assert optimize_fts(store) == len(INDEXES)
+    for index in INDEXES:
+        assert not rows & _rows_in_index(tmp_path, index)
+        with raw_holder(store)._read_ctx() as conn:
+            assert not conn.execute(f"SELECT 1 FROM {index} WHERE {index} MATCH 'xxx'").fetchall()
 
 
 def test_a_busy_store_leaves_the_pass_to_the_next_tick(store, tmp_path, monkeypatch):

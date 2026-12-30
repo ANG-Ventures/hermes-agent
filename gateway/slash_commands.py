@@ -209,57 +209,6 @@ def _home_thread_from_source(source) -> Optional[str]:
 # below the sessions that actually go slow.
 _COMPRESS_PROGRESS_ACK_MIN_MESSAGES = 200
 
-# Default for ``model.stale_code_switch_guard``. The guard trades a rare
-# annoyance (a refused /model in the window between a deploy and a restart) for
-# a mid-conversation ImportError crash, so it ships ON; operators who deploy
-# often and accept the crash risk can turn it off in config.yaml.
-_STALE_CODE_SWITCH_GUARD_DEFAULT = True
-
-
-def _stale_code_switch_guard_enabled() -> bool:
-    """Runtime-read toggle for the model-switch stale-code guard.
-
-    Reads ``model.stale_code_switch_guard`` from ``config.yaml`` on every call
-    (no restart needed to flip it). A missing key, a malformed section, or any
-    read failure uses the safe default (guard ON) — a config problem must never
-    silently disarm a crash guard.
-    """
-    try:
-        from hermes_cli.config import read_raw_config
-
-        raw = read_raw_config() or {}
-        model_cfg = raw.get("model", {}) if isinstance(raw, dict) else {}
-        if not isinstance(model_cfg, dict):
-            logger.warning(
-                "Malformed model config section while reading "
-                "stale_code_switch_guard; defaulting to enabled"
-            )
-            return _STALE_CODE_SWITCH_GUARD_DEFAULT
-        value = model_cfg.get(
-            "stale_code_switch_guard", _STALE_CODE_SWITCH_GUARD_DEFAULT
-        )
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized in {"true", "1", "yes", "on"}:
-                return True
-            if normalized in {"false", "0", "no", "off"}:
-                return False
-        logger.warning(
-            "Malformed model.stale_code_switch_guard (%r); defaulting to enabled",
-            value,
-        )
-        return _STALE_CODE_SWITCH_GUARD_DEFAULT
-    except Exception as exc:
-        logger.warning(
-            "Could not read model.stale_code_switch_guard; defaulting to "
-            "enabled (error=%s)",
-            type(exc).__name__,
-        )
-        return _STALE_CODE_SWITCH_GUARD_DEFAULT
-
-
 def _with_resolved_route(label: str, result: Any) -> str:
     """Append the resolved ``provider/model`` pair to a /model confirmation.
 

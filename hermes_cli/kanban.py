@@ -4255,6 +4255,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             if (retired or "retired" in audit) and retired_ok and (note := _krr.override_note(audit.get("retired", body), retired_ok, actor=_profile_author())):
                 kb.SqliteRecordStore(conn).add_comment(args.task_id, _profile_author(), note)
             print(f"Edited {args.task_id}")
+            for clash in overrides.get("notes", ()):
+                print(clash)
     return rc
 
 
