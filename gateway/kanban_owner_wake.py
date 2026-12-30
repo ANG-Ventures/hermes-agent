@@ -1268,7 +1268,7 @@ def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Option
         return {**item, "trigger": TRIGGER_HANDBACK, "reason": _clip(payload.get("summary"), 400)}
     # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
     # operator writes a fresh review_requested that wakes as usual.
-    if kb.is_review_hold_assignee(payload.get("reviewer")):
+    if kb.review_on_hold(conn, r["task_id"], payload.get("reviewer")):
         return None
     verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
                                   r["run_id"], pr_health, memo)

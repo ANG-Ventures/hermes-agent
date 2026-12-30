@@ -818,7 +818,8 @@ class _WakeNoise:
         home_sid = self.ask["home_sid"]
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the operator
         # wakes it later.
-        if ev.kind == "review_requested" and not self.operator_home and self.kb.is_review_hold_assignee((ev.payload or {}).get("reviewer")):
+        if ev.kind == "review_requested" and not self.operator_home and self.kb.review_on_hold(
+                self.conn, ev.task_id, (ev.payload or {}).get("reviewer")):
             return "review-hold"
         # t_fa08b93d: an operator-homed card has no home chat; the operator's own transition is still an echo.
         if (self.s5_home and _ns.is_own_echo(ev, home_sid, True)) or (

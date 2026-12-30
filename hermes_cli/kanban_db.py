@@ -8404,6 +8404,7 @@ def assign_task(
             )
         else:
             conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
+        hold_handoff = hold_handoff and row['status'] == 'review' and review_on_hold(conn, task_id, row['assignee'])
         if clear_no_worker:
             _set_no_worker_locked(
                 conn, task_id, False, source="worker_ok", operator=operator,
@@ -8418,7 +8419,7 @@ def assign_task(
             _append_event(
                 conn, task_id, "assigned", {"assignee": profile, "from": row["assignee"]},
             )
-        if hold_handoff and row["status"] == "review" and is_review_hold_assignee(row["assignee"]):
+        if hold_handoff:
             # The operator's review starts now: a fresh review entry (deadman clock, owner wake),
             # same implementer, so a later send-back still restores the worker. It keeps the replaced entry's
             # run id (t_1e4649b7), so the owner wake still finds a PR named only in that run's metadata.
@@ -11492,6 +11493,9 @@ def _open_review_run(
     (t_be5633d4: a pause made operator review verbs refuse, 2026-10-18 05:58).
     """
     if spawns and not operator_claim:
+        gate = review_spawn_filter()
+        if gate and not conn.execute('SELECT 1 FROM tasks WHERE id=?' + gate, (task_id,)).fetchone():
+            return None
         from hermes_cli.kanban_pause_hold import refuse_if_held
         refuse_if_held(conn, task_id)
         from hermes_cli.kanban_failure_ownership import recheck_for_claim
@@ -16013,10 +16017,56 @@ def is_review_hold_assignee(assignee: Optional[str]) -> bool:
     return bool(hold and assignee == hold)
 
 
+def has_checks_wait(conn, task_id):
+    return _kwaits.mode() == 'on' and any(
+        w.kind == 'checks' for w in _kwaits.open_waits(conn, task_id, scope='review'))
+
+
+def review_on_hold(conn, task_id, lane):
+    return has_checks_wait(conn, task_id) or is_review_hold_assignee(lane)
+
+
+def review_spawn_filter():
+    """Shared by dispatch, telemetry and the final claim under the board lock."""
+    if _kwaits.mode() != 'on':
+        return ''
+    return """ AND EXISTS (
+        SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
+        AND w.kind='verdict' AND w.on_actor=tasks.assignee)
+        AND NOT EXISTS (
+        SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
+        AND w.kind!='verdict') """
+
+
+def undo_worker_review(conn, *, apply=False):
+    """Operator rollback with dispatch paused. Preview by default; no events or turn changes."""
+    holder, operator = configured_review_hold_assignee(), configured_review_assignee()
+    if not holder or not is_human_reviewer(operator):
+        raise ValueError('configure the review holder and human review assignee before undo')
+    moves = []
+    with write_txn(conn):
+        for tid, owner in conn.execute("SELECT id, assignee FROM tasks WHERE status='review'"):
+            if not is_worker_assignee(owner) or owner == holder:
+                continue
+            turns = _kwaits.open_waits(conn, tid, scope='review')
+            if any(w.kind == 'checks' for w in turns):
+                destination = holder
+            elif (_review_handoff_implementer(conn, tid) == owner and any(
+                    w.kind in ('land', 'live_evidence') or (w.kind == 'verdict' and w.on_actor == operator)
+                    for w in turns)):
+                destination = operator
+            else:
+                continue
+            moves.append((tid, owner, destination))
+            if apply:
+                conn.execute('UPDATE tasks SET assignee=? WHERE id=?', (destination, tid))
+    return moves
+
+
 def _review_hold_handoff_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """The holder's name when ``task_id`` sits in ``review`` on the review-hold lane, else None."""
+    """Current owner of a held review, or None outside that lane."""
     row = conn.execute("SELECT status, assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if row is None or row["status"] != "review" or not is_review_hold_assignee(row["assignee"]):
+    if row is None or row["status"] != "review" or not review_on_hold(conn, task_id, row["assignee"]):
         return None
     return row["assignee"]
 DEFAULT_MAX_REVIEW_ROUNDS = 3
@@ -16267,7 +16317,7 @@ def review_awaiting_human(
         "FROM tasks WHERE status = 'review' AND claim_lock IS NULL"
     ):
         assignee = row["assignee"]
-        if is_review_hold_assignee(assignee):
+        if review_on_hold(conn, row["id"], assignee):
             continue   # t_54f4fde6: the machine hold lane, not awaiting a human (the land evaluator times it out)
         since = int(row["since"] or now)
         age_minutes = max(0, (now - since) // 60)
@@ -16615,15 +16665,20 @@ def _request_review_txn(
             )
         if reviewer_error is not None:
             return _ret(False, reviewer_error)
-        assignee_sql = ", assignee = ?" if reviewer is not None else ""
+        # Keep the lane in the review event (including for delayed delivery),
+        # not in tasks.assignee. A factory card already on the lane stays there.
+        routed_prs = (metadata or {}).get('auto_routed_open_prs')
+        keep_worker = (routed_prs and _kwaits.mode() == 'on' and is_review_hold_assignee(reviewer)
+                       and is_worker_assignee(trow['assignee']) and trow['assignee'] != reviewer)
+        assignee_sql = ", assignee = ?" if reviewer is not None and not keep_worker else ""
         params: tuple[Any, ...]
         if expected_run_id is None:
-            params = (reviewer, task_id) if reviewer is not None else (task_id,)
+            params = (reviewer, task_id) if assignee_sql else (task_id,)
             run_guard = ""
         else:
             params = (
                 (reviewer, task_id, int(expected_run_id))
-                if reviewer is not None
+                if assignee_sql
                 else (task_id, int(expected_run_id))
             )
             run_guard = " AND current_run_id = ?"
@@ -16682,6 +16737,14 @@ def _request_review_txn(
                 if not _neg.draft_note_fits(cmds):
                     _insert_comment(conn, task_id, "kanban", _neg.draft_note_comment(cmds), int(time.time()))
         _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+        if keep_worker:
+            # PR records may still be off. T2b preserves a checks turn only
+            # with a target; the routed references came from the open-PR read.
+            turn = _kwaits.card_turn(conn, task_id)
+            if turn and turn.kind == 'checks' and not turn.target:
+                _kwaits.close_waits(conn, task_id, ids=[turn.id], state='released')
+                _kwaits.open_wait(conn, task_id, scope='review', kind='checks', target=routed_prs[0],
+                                  source='event', event_id=turn.opened_event_id, run_id=run_id)
         _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         if negative_result is not None:
             _append_event(
@@ -17410,6 +17473,16 @@ def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optio
         requested = _latest_event(conn, task_id, "review_requested")
         return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))
 
+    if _kwaits.mode() == 'on':
+        task = get_task(conn, task_id)
+        cycle = _last_cycle(conn, task_id)
+        if (task and task.status == 'review' and is_worker_assignee(task.assignee)
+                and not is_review_hold_assignee(task.assignee) and cycle and cycle['closed_at'] is None
+                and is_review_hold_assignee(cycle['reviewer'])):
+            # A retained owner is not a reviewer. Never redirect a send-back
+            # to another worker on conflicting provenance.
+            return task.assignee if task.assignee == cycle['implementer'] else None
+
     return _review_answer(task_id, "implementer", legacy,
                           lambda: _nonblank_str(_row_get(_last_cycle(conn, task_id), "implementer")))
 
@@ -17555,6 +17628,8 @@ def request_sendback(
                 return False, "task changed during sendback"
             if is_worker_assignee(implementer):
                 _set_no_worker_locked(conn, task_id, False, source="sendback")
+            if _kwaits.mode() == 'on':
+                _kwaits.close_waits(conn, task_id, scope='review', state='released')
             _append_event(
                 conn, task_id, SENDBACK_EVENT_KIND,
                 {**record, "delivery": "requeued", "status": new_status,

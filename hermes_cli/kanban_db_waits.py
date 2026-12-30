@@ -596,7 +596,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if automatic:
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
-            reroute=kind in ('assigned', 'review_requested', 'completion_routed_to_review'),
+            reroute=kind in ('assigned', 'review_requested') or (kind == 'completion_routed_to_review' and mode() != 'on'),
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', state='released')
