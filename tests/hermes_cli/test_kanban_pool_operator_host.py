@@ -22,7 +22,7 @@ CONSTANTS = {"studio", "mac-studio", "local"}
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, "gethostname", lambda: "elsewhere-box")
-    monkeypatch.setattr(kwp, "_operator_warned", set())
+    monkeypatch.setattr(kwp, "_operator_warned", set(), raising=False)
     (tmp_path / "fleet").mkdir()
     (tmp_path / "config").mkdir()
     (tmp_path / "fleet" / kwp.SIDECAR_FILE).write_text(json.dumps({"hosts": {"ace-ai": {}, "ace-media": {}}}))
