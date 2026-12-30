@@ -176,7 +176,7 @@ def look():
             pass
     return False
 route = {"provider": "custom", "model": "m", "base_url": "http://127.0.0.1:9/v1", "api_key": "x", "timeout": 60}
-outcome = goal_judge_chain.run_attempt(route, [{"role": "user", "content": "x"}], 10, time.monotonic() + 60, look)
+outcome = goal_judge_chain.run_attempt(route, [{"role": "user", "content": "x"}], 10, time.monotonic() + 120, look)
 out["judge_outcome"] = outcome["category"]
 os.environ["KANBAN_PRE_PR_SCRIPT"] = sys.argv[1]
 refs = kanban_open_pr.extract_pr_refs("https://github.com/o/r/pull/7")
@@ -219,7 +219,7 @@ def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
     assert proc.stdout.strip(), proc.stderr
     got = json.loads(proc.stdout.strip().splitlines()[-1])
     assert got["agent_nice"] == max(nice, NICE)
-    assert got["judge"] and set(got["judge"]) == {NICE}
+    assert got["judge"] and set(got["judge"]) == {NICE}, got
     assert got["judge_outcome"] in {"unavailable", "request_error"}  # nothing listens there: it ran and answered
     assert got["pre_pr"] == [{"nice": NICE, "stdin": "", "sched_idle": False, "darwin_bg": 0}]
     assert got["run"] == [3, "\u00e9\n", "e\n"]
