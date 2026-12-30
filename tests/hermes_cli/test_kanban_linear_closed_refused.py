@@ -36,7 +36,8 @@ def _line(card, what, field="body"):
 
 @pytest.mark.parametrize("withheld", [None, "true"])
 @pytest.mark.parametrize("field", ["title", "body"])
-def test_an_archived_card_that_was_never_sent_leaves_the_scope(unswitched, withheld, field):  # noqa: F811
+@pytest.mark.usefixtures("unswitched")
+def test_an_archived_card_that_was_never_sent_leaves_the_scope(withheld, field):
     _switch(withheld)
     good, card = _card("good", "plain"), _card(**{"title": "refused", "body": "plain", field: KEYED})
     _comment(card, "waits for its card")
@@ -56,7 +57,8 @@ def test_an_archived_card_that_was_never_sent_leaves_the_scope(unswitched, withh
     assert "checkpoint: confirmed" in _sync(0) and _state(card) == lo.CONFIRMED
 
 
-def test_the_issue_of_a_sent_card_stays_as_last_sent(unswitched):  # noqa: F811
+@pytest.mark.usefixtures("unswitched")
+def test_the_issue_of_a_sent_card_stays_as_last_sent():
     _switch("true")
     card = _card("sent", "plain")
     _sync(0)
@@ -69,7 +71,8 @@ def test_the_issue_of_a_sent_card_stays_as_last_sent(unswitched):  # noqa: F811
         assert "checkpoint: confirmed" in out and "withheld_texts=1" in out
 
 
-def test_a_closed_card_that_an_open_card_waits_for_is_still_pending(board):  # noqa: F811
+@pytest.mark.usefixtures("board")
+def test_a_closed_card_that_an_open_card_waits_for_is_still_pending():
     parent, child = _card("parent", BODY), _card("child", "plain")
     _link(parent, child)
     _sync(3)
@@ -82,7 +85,8 @@ def test_a_closed_card_that_an_open_card_waits_for_is_still_pending(board):  # n
     assert _line(parent, "it has no issue in Linear") in out and f"pending {parent}" not in out
 
 
-def test_a_dry_run_says_the_same_and_changes_nothing(board):  # noqa: F811
+@pytest.mark.usefixtures("board")
+def test_a_dry_run_says_the_same_and_changes_nothing():
     card = _card("refused", BODY)
     _sync(3)
     assert cli("archive", card)["exit"] == 0

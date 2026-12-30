@@ -29,9 +29,22 @@ def test_probe_requires_explicit_apply_and_both_switches(profile):
     assert aegis_probe.main(["--apply-aegis"]) != 0 and not hs.calls
 
 
-@pytest.mark.parametrize("mode", ["write", "read", "lost_sibling", "restore_all"])
-def test_captured_siblings(profile, mode, capsys):
+@pytest.fixture
+def extracts(monkeypatch):
+    """The store keeps this many facts of a save, each with the save's own words."""
+    kept, retain = {"n": 3}, backend._Hindsight.retain
+
+    def some(self, item):
+        retain(self, {**item, "content": "\n".join([item["content"].replace("\n", " ")] * kept["n"])})
+        self.docs[item["document_id"]] = item
+    monkeypatch.setattr(backend._Hindsight, "retain", some)
+    return kept
+
+
+@pytest.mark.parametrize("mode", ["write", "read", "lost_sibling", "restore_all", "no_facts"])
+def test_captured_siblings(profile, extracts, mode, capsys):
     hs, _ = profile
+    extracts["n"] = 0 if mode == "no_facts" else 3
     records = "read" if mode in ("read", "restore_all") else "write"
     handle, receipts = hs.handle, {}
 
@@ -76,7 +89,11 @@ def test_captured_siblings(profile, mode, capsys):
     assert not retain["async"] and item["metadata"]["capture_idem"] == item["document_id"]
     assert "write_kind:auto" in item["tags"] and "agent_id:aegis" in item["tags"]
     assert not any(line in output for line in item["content"].splitlines() if line)
-    if mode in ("lost_sibling", "restore_all"):
+    assert f"probe_document={item['document_id']}" in output and "probe_session=aegis-drill-" in output
+    if mode == "no_facts":
+        assert rc != 0 and "kept 0 facts" in output and "erased again" in output and not hs.docs
+        assert [r["action"] for r in receipts.values()] == ["erase"]
+    elif mode in ("lost_sibling", "restore_all"):
         assert rc != 0 and "PASS" not in output and hs.docs
         assert all(r["action"] == "hide" for r in receipts.values())
     else:
@@ -84,3 +101,39 @@ def test_captured_siblings(profile, mode, capsys):
         assert ("selective_restore=1" in output) == (mode == "read")
         assert len(receipts) == (3 if mode == "read" else 2)
         assert len([b for _, path, b, *_ in hs.calls if path == ROUTE and b["action"] == "receipt"]) == len(receipts)
+
+
+def test_another_agents_id_is_named(profile, monkeypatch, capsys):
+    hs, home = profile
+    conf = home / "mem0.json"
+    conf.write_text(json.dumps({k: v for k, v in json.loads(conf.read_text()).items() if k != "agent_id"}))
+    monkeypatch.setenv("MEM0_AGENT_ID", "apollo")
+    assert aegis_probe.main(["--apply-aegis"]) == 1 and not hs.calls
+    assert "agent id is apollo, set MEM0_AGENT_ID=aegis" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_a_lost_save_leaves_its_ids_and_its_step(profile, edit, capsys):
+    """The store takes the save and its answer is an error: what to look for is printed already, and where it stopped."""
+    hs, home = profile
+    conf = home / "mem0.json"
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), "hindsight_update": True}))
+    handle, before = hs.handle, []
+
+    def serve(method, path, body, params):
+        if path == "/ext/fleet/status":
+            return 200, {"fleet_records": "read"}
+        if path == ROUTE:
+            return 200, dict(document_id=body["id"], generation="v1", hard=False, stored=False, queued=0, facts=0, live=0)
+        if path.endswith("/memories") and method == "POST":
+            before.append(capsys.readouterr().out)
+            handle(method, path, body, params)
+            return 500, {"detail": "quoted: " + body["items"][0]["content"]}
+        return handle(method, path, body, params)
+    hs.handle = serve
+    assert aegis_probe.main(["--apply-aegis", *(["--edit"] if edit else [])]) == 1
+    doc, = hs.docs
+    assert f"probe_document={doc}" in before[0] and "probe_session=aegis-" in before[0]
+    after = capsys.readouterr().out
+    assert f"Error at step: save the {'first text' if edit else 'turn'}" in after and "quoted" not in after
+    assert hs.docs[doc]["content"] not in before[0] + after

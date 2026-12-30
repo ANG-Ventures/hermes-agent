@@ -262,9 +262,8 @@ def linear_leave_out(conn: sqlite3.Connection, card: str) -> bool:
     the ids reserved for it go. A reopen or a new prerequisite takes it back in. False, nothing written: this enrollment
     excludes none, an included card requires it, or Linear may hold a comment of it or a link that names it. Inside the
     caller's write transaction."""
-    children = [r[0] for r in conn.execute("SELECT child_id FROM task_links WHERE parent_id = ?", (card,)).fetchall()]
     if (not has_linear_exclusion_table(conn) or linear_mapped_comments(conn, card)
-            or any(card in kb.gating_parents(conn, child) and linear_card_included(conn, child) for child in children)
+            or any(card in kb.gating_parents(conn, child) and linear_card_included(conn, child) for child in kb.child_ids(conn, card))
             or conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND "
                             "substr(key, 1, instr(key, '>') - 1) = ?", (card,)).fetchone()):
         return False
