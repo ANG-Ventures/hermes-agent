@@ -232,6 +232,29 @@ def _copy_progress_guard(src: Path, timeout_seconds: float):
     return _check_backup_progress
 
 
+RESTORE_BUSY_SECONDS = 5.0  # sqlite3's own default: how long a restore waits for another connection's lock
+
+
+def _restore_lock_guard(progress=None):
+    """The ``sqlite3`` backup progress callback for a restore into a database others may hold open: ``backup()`` alone
+    retries a locked one for ever. Raises ``_SQLiteBackupTimeout``, which rolls the destination back, once it stayed
+    locked for ``RESTORE_BUSY_SECONDS``. *progress* is called for every other step. Only a lock ends a restore, not
+    ``_copy_progress_guard``'s budget: *progress* may copy the whole database first."""
+    waiting_since = time.monotonic()
+
+    def _check_lock(status: int, remaining: int, total: int) -> None:
+        nonlocal waiting_since
+        if status & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if time.monotonic() - waiting_since >= RESTORE_BUSY_SECONDS:
+                raise _SQLiteBackupTimeout(f"database remained locked for {RESTORE_BUSY_SECONDS:g} seconds")
+            return
+        if progress is not None:
+            progress(status, remaining, total)
+        waiting_since = time.monotonic()
+
+    return _check_lock
+
+
 def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
     """Copy a SQLite database with the backup() API (WAL-safe consistent snapshot).
 

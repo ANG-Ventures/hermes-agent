@@ -1,0 +1,83 @@
+"""A restore of state.db refuses, after a bounded wait, a store another process keeps locked."""
+
+import contextlib
+import sqlite3
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from hermes_cli import backup_restore, backup_sqlite
+from hermes_cli.sqlite_safe_read import connect_tracked
+
+
+def _make_db(path, marker, journal):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA journal_mode={journal}")
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES (?)", (marker,))
+        conn.commit()
+
+
+def _marker(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return conn.execute("SELECT v FROM t").fetchall()
+
+
+@contextlib.contextmanager
+def _held_by_another_process(db, begin):
+    code = ("import sqlite3, sys\n"
+            "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "con.execute(sys.argv[2])\n"
+            "con.execute('SELECT * FROM t').fetchall()\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n")
+    proc = subprocess.Popen([sys.executable, "-c", code, str(db), begin],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline() == "held\n"
+        yield proc.pid
+    finally:
+        proc.kill()
+        proc.communicate()
+
+
+@pytest.mark.parametrize("keeps_replaced_copy", [False, True])
+@pytest.mark.parametrize("journal,begin", [("wal", "BEGIN IMMEDIATE"), ("delete", "BEGIN"), ("delete", "BEGIN EXCLUSIVE")])
+def test_a_restore_refuses_a_store_another_process_keeps_locked(tmp_path, caplog, journal, begin, keeps_replaced_copy):
+    snap, state = tmp_path / "snap.db", tmp_path / "state.db"
+    _make_db(snap, "snapshot", journal)
+    _make_db(state, "live", journal)
+    before = state.read_bytes()
+    results = []
+
+    def restore():
+        hook = backup_restore.before_store_publish(lambda: None) if keeps_replaced_copy else contextlib.nullcontext()
+        with hook:
+            results.append(backup_restore._safe_restore_db(snap, state))
+
+    with _held_by_another_process(state, begin) as pid:
+        thread = threading.Thread(target=restore, daemon=True)
+        thread.start()
+        thread.join(45)
+        assert not thread.is_alive(), "still waiting for the lock"
+        assert results == [False]
+        assert f"PID {pid} " in caplog.text
+        assert state.read_bytes() == before
+    assert _marker(state) == [("live",)]
+    assert backup_restore._safe_restore_db(snap, state) is True
+    assert _marker(state) == [("snapshot",)]
+
+
+def test_only_a_lock_ends_a_restore(tmp_path, monkeypatch):
+    """The copy kept aside is taken during the page copy and may outlast every time limit a backup has."""
+    for limit in ("_SAFE_COPY_STALL_DEADLINE_S", "_SAFE_COPY_BASE_BUDGET_S", "_SAFE_COPY_BUDGET_PER_GB_S"):
+        monkeypatch.setattr(backup_sqlite, limit, 0.0)
+    snap, state = tmp_path / "snap.db", tmp_path / "state.db"
+    _make_db(snap, "snapshot", "wal")
+    _make_db(state, "live", "wal")
+    # An open store: the restore may not fall back to replacing the file.
+    with contextlib.closing(connect_tracked(state)), backup_restore.before_store_publish(lambda: None):
+        assert backup_restore._safe_restore_db(snap, state) is True
+    assert _marker(state) == [("snapshot",)]
