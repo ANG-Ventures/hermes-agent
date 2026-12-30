@@ -53,3 +53,62 @@ def test_shadow_gap_repaired_before_first_on_scan(store, monkeypatch):
     owner = jobs.claim_job_for_fire(jid, return_job=True)["fire_claim"]["by"]
     assert jobs.mark_job_run(jid, True, expected_fire_owner=owner)
     assert jobs.get_due_jobs() == []
+
+
+def switch(directory, mode):
+    (directory.parent / "config.yaml").write_text(f"records: {{cron_occurrences: '{mode}'}}\n")
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_restart_keeps_authoritative_slot(store, monkeypatch, mode):
+    directory, jid, now = store
+    switch(directory, "on")
+    assert not jobs.get_due_jobs()
+    at = (now + timedelta(minutes=30)).isoformat()
+    with runtime_state.transaction(directory) as conn:
+        conn.execute("UPDATE occurrences SET due_at=? WHERE job_id=?", (at, jid))
+    jobs._occ_brought_up.clear()
+    switch(directory, mode)
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime.fromisoformat(at))
+    assert [j["id"] for j in jobs.get_due_jobs()] == [jid]
+    assert jobs.get_job(jid)["next_run_at"] == at
+
+
+def test_rewind_a_day_blocks_scan_and_direct_claim(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, "on")
+    with runtime_state.transaction(directory) as conn:
+        row = occurrence_store.plan(conn, jid, (now + timedelta(days=1, hours=1)).isoformat(),
+                                    "schedule", schedule_key="every 60m")
+        assert occurrence_store.move(conn, row.id, expect="due", to="done")
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=1))
+    assert not jobs.claim_job_for_fire(jid)
+    assert not jobs.get_due_jobs()
+    assert jobs.get_job(jid)["next_run_at"] == (now + timedelta(days=1, hours=2)).isoformat()
+
+
+def test_claim_lost_rolls_back_job(store, monkeypatch):
+    directory, jid, now = store
+    switch(directory, "on")
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=1))
+    assert jobs.get_due_jobs()
+    jobs.advance_next_runs([jid])
+    monkeypatch.setattr(occurrence_store, "claim", lambda *a, **kw: False)
+    assert not jobs.claim_job_for_fire(jid)
+    assert not jobs.get_job(jid).get("fire_claim")
+    assert jobs.get_job(jid)["pending_slot"]
+
+
+def test_unavailable_neither_dispatches_nor_retires_once(store, monkeypatch):
+    directory, _, now = store
+    once = jobs.create_job("x", (now + timedelta(hours=1)).isoformat(), name="once")["id"]
+    switch(directory, "on")
+    assert not jobs.get_due_jobs()
+    def fail(*args):
+        raise occurrence_store.LedgerUnavailable("offline")
+    monkeypatch.setattr(occurrence_store, "open_for", fail)
+    for hours in (1, 48):
+        monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=hours))
+        assert once not in [j["id"] for j in jobs.get_due_jobs()]
+        assert not jobs.claim_job_for_fire(once)
+        assert jobs.get_job(once)["enabled"]

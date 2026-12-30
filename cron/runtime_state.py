@@ -1682,6 +1682,8 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
+                if has_open_occurrences(conn):
+                    raise ValueError("cannot fold open cron occurrences into a portable profile")
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
                     "SELECT job_id, fields FROM job_runtime").fetchall():
@@ -1727,6 +1729,13 @@ def overlay_row(job: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     merged = strip_runtime(job)
     apply_runtime(merged, row)
     return merged
+
+
+def has_open_occurrences(conn: sqlite3.Connection) -> bool:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='occurrences'").fetchone():
+        return False  # pre-occurrence profile archive
+    return conn.execute("SELECT 1 FROM occurrences WHERE state IN "
+                        "('due','claimed','running','held','interrupted') LIMIT 1").fetchone() is not None
 
 
 def fold_staged_copy(cron_dir: Path) -> bool:

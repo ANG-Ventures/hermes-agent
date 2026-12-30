@@ -3344,6 +3344,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
         with _rs.connect(cron_dir) as conn:
+            if retire and _rs.has_open_occurrences(conn):
+                raise RuntimeRetireRefused("cannot retire runtime database with open occurrences")
             records, stored, rows, unreadable, texts = _export_snapshot(conn)
         gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
                                            keep_orphans=keep_orphans)
