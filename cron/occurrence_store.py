@@ -242,7 +242,7 @@ def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) 
         return
     run_id = marker.get("run_id")
     cuts = sorted((r for r in open_for(conn, jid) if r.state == "interrupted"),
-                  key=lambda r: (run_id is not None and r.execution_id == run_id, r.due_at, r.created_at))
+                  key=lambda r: (run_id is not None and r.execution_id == run_id, r.updated_at, r.created_at))
     for older in cuts[:-1]:  # one re-fire is owed, for the newest interruption
         move(conn, older.id, expect="interrupted", to="done")
     cut = cuts[-1] if cuts else None

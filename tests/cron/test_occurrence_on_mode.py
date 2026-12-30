@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from cron import (executions, jobs, occurrence_store, quota_hold, run_outcome, shutdown_replay, skew_cuts, store_pair,
-                  unreachable_retry)
+from cron import (executions, jobs, occurrence_store, quota_hold, run_outcome, shutdown_replay, skew_cuts,
+                  store_health, store_pair, unreachable_retry)
 from cron import runtime_state as rs
 from tests.cron import test_occurrence_shadow as shadow
 from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
@@ -254,6 +254,23 @@ def test_a_store_that_refuses_the_row_read_does_not_stop_the_due_scan(home, cloc
     assert len(_said(caplog, "cron_occurrences")) == 1
     clock["now"] = datetime.fromisoformat(jobs.get_job(jid)["next_run_at"])
     assert _dispatch() == [jid]
+
+
+def test_a_scan_that_could_not_read_the_rows_keeps_the_recovery_window(home, clock, monkeypatch):
+    """Such a scan does not look at one-shots, so one that came due in a store outage still waits for its late fire."""
+    _switch(home, "on")
+    jid = _job(schedule="2026-12-28T09:00:00+00:00", catch_up=False)
+    assert jobs.get_due_jobs() == []
+    due = clock["now"] + timedelta(hours=1)
+    clock["now"] = due + timedelta(hours=2)
+    store = store_health.store_key(home)
+    ended = store_health.StoreDegraded(store, due.timestamp() - 60, "x", recovered_at=clock["now"].timestamp())
+    monkeypatch.setattr(store_health, "_recovered", {store: ended})
+    monkeypatch.setattr(jobs, "_OCC_SCAN_BUSY_S", 0.2)
+    with _locked(home):
+        assert jobs.get_due_jobs() == []
+    assert _dispatch() == [jid]
+    assert store_health._recovered == {}
 
 
 @pytest.mark.parametrize("damage", ["locked", "not a database"])
@@ -512,6 +529,20 @@ def test_a_new_interruption_closes_an_older_one(home, clock):
     assert shutdown_replay.mark_replay_pending(jid, fire_owner=owner, run_id="now")
     assert _sql(home, "SELECT execution_id, state FROM occurrences ORDER BY due_at") == [
         ("older", "done"), ("now", "interrupted")]
+
+
+def test_the_newest_interruption_is_the_last_one_cut_not_the_latest_slot(home, clock, monkeypatch):
+    at = {"now": "2026-12-28T12:00:00+00:00"}
+    monkeypatch.setattr(occurrence_store, "_now", lambda: at["now"])
+    jid = _job()
+    with rs.transaction(home / "cron") as conn:
+        for cut, slot, run in (("12:00", "12:10", "older"), ("12:06", "12:05", None)):
+            at["now"] = f"2026-12-28T{cut}:00+00:00"
+            row = occurrence_store.plan(conn, jid, f"2026-12-28T{slot}:00+00:00", "manual", schedule_key="x")
+            assert occurrence_store.move(conn, row.id, expect="due", to="interrupted", execution_id=run)
+        occurrence_store.stamp_interruption(conn, jid, {"restart_requeue": {"at": at["now"], "run_id": "now"}}, "x")
+    assert _sql(home, "SELECT execution_id, state FROM occurrences WHERE cause='manual' ORDER BY due_at") == [
+        ("now", "interrupted"), ("older", "done")]
 
 
 def test_the_refused_kill_switch_warns_once(home, clock, caplog, monkeypatch):

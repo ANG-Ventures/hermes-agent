@@ -8065,7 +8065,9 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
         for rj in scan.paused:
             _journal_toggled(True, rj)
     # Only now is a skipped one-shot claimed or durably due on disk: normal grace applies again.
-    if lane == "all" or not _outage_oneshot_waits_in_other_lane(raw_jobs, lane):
+    # A scan that could not read the rows has skipped every one-shot.
+    if not getattr(_jobs_lock_state, "occ_unavailable", False) and (
+            lane == "all" or not _outage_oneshot_waits_in_other_lane(raw_jobs, lane)):
         store_health.end_recovery_window(_current_cron_store().cron_dir)
     for emit in scan.on_saved:
         emit()
