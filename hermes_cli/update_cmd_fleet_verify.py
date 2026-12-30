@@ -517,7 +517,8 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         # the follow-up above.
         restart.record_receipt()
     from hermes_cli.update_launch_files import settle_not_updated
-    settle_not_updated(restart)
+    with _best_effort('Service definitions that were not updated could not be settled: %s'):
+        settle_not_updated(restart, _fleet_snapshot)
     update_id = None
     with _best_effort('Update receipt finalize failed: %s'):
         from hermes_cli import update_receipt

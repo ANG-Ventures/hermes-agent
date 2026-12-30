@@ -69,15 +69,16 @@ def _advice(path: str, code: int | None) -> str:
 
 
 def write_service_file(path: Path, data: bytes, *, private: bool = False) -> None:
-    """Replace *path* (a symlink's target) with *data* in one rename, keeping its mode and owner, or with mode 0600
-    when *private*. There is no in-place fallback: where a rename cannot replace the file (a bind mount), the write
-    fails. An ACL on the old file is not kept."""
-    real = Path(os.path.realpath(path))
+    """Replace *path* (a symlink's target) with *data* in one rename, keeping its mode and owner. A *private* file gets
+    mode 0600, and a link at *path* is replaced itself: its target can be another service's definition. There is no
+    in-place fallback: where a rename cannot replace the file (a bind mount), the write fails. An ACL on the old file
+    is not kept."""
+    real = path if private and path.is_symlink() else Path(os.path.realpath(path))
     # Neither launchd (*.plist) nor systemd (*.service) loads the temp name.
     staged = real.with_name(f".{real.name}.{secrets.token_hex(4)}.tmp")
     try:
         real.parent.mkdir(parents=True, exist_ok=True)
-        installed = os.stat(real) if real.exists() else None
+        installed = os.stat(real) if real.exists() and not real.is_symlink() else None
         if installed is not None:
             if not stat.S_ISREG(installed.st_mode):  # a masked unit links to /dev/null: never rename over that
                 raise OSError(errno.EINVAL, "it is not a regular file")
@@ -95,8 +96,9 @@ def write_service_file(path: Path, data: bytes, *, private: bool = False) -> Non
                     if (new.st_uid, new.st_gid) != (installed.st_uid, installed.st_gid):
                         with contextlib.suppress(PermissionError):  # only root can give a file away
                             os.chown(staged, installed.st_uid, installed.st_gid)
+                if installed is not None or private:
                     os.chmod(staged, mode)  # the umask narrowed it, a chown can clear bits
-                elif not private:  # a new definition ends as any new file does: `gateway status` reads a system unit without sudo
+                else:  # a new definition ends as any new file does: `gateway status` reads a system unit without sudo
                     os.umask(umask := os.umask(0o077))
                     os.chmod(staged, 0o666 & ~umask)
                 os.fsync(handle.fileno())

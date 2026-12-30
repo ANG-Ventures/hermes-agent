@@ -32,23 +32,60 @@ _RUNS = "its gateway runs on the old definition, so this does not fail the updat
 _DOWN = "its gateway is not confirmed running on the old definition, so this update exits 1"
 _outcome: dict[Path, str] = {}
 _recorded: set[Path] = set()
+_profiles: dict[Path, str] = {}
 
 
-def settle_not_updated(restart) -> None:
+def _scope(path: Path) -> str:
+    from hermes_cli.gateway import _SYSTEM_UNIT_DIR
+
+    return "system" if path.parent == _SYSTEM_UNIT_DIR else "user"
+
+
+def _definition_profiles() -> dict[Path, str]:
+    """The profile each definition in ``not_updated`` starts."""
+    from agent.runtime_scope import bind_state, scope_for_profile
+    from hermes_cli import gateway
+    from hermes_cli.update_receipt import _profile_homes
+
+    found = {}
+    for profile, home in _profile_homes():
+        with bind_state(scope_for_profile(home), hydrate_secrets=False, terminal=False):
+            names = {gateway.get_service_name(), gateway.get_launchd_label()}
+        found.update((path, profile) for path in not_updated if path.stem in names)
+    return found
+
+
+def _restart_command(path: Path) -> str:
+    profile = _profiles.get(path, "default")
+    system = path.suffix == ".service" and _scope(path) == "system"
+    return (f"{'sudo ' if system else ''}hermes {'' if profile == 'default' else f'-p {profile} '}gateway restart"
+            f"{' --system' if system else ''}")
+
+
+def settle_not_updated(restart, fleet_rows=()) -> None:
     """Before the receipt closes: record a definition whose write failed in the restart phase (a loaded launchd job's
-    plist is rewritten there) as owed, and one whose gateway did not come back as the user's to repair (exit 1)."""
+    plist is rewritten there) as owed, and one whose gateway did not come back as the user's to repair (exit 1).
+
+    A ``down`` row of the fleet check wins over the restart phase: a gateway can start and then exit."""
     from hermes_cli.update_receipt import _current, record_followup, record_user_action
 
     if not not_updated:
         return
     restarted = {name.removesuffix(".service") for name in restart.restarted_services}
     failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
+    down = {row.get("profile") for row in fleet_rows if row.get("state") == "down"}
+    _profiles.update(_definition_profiles())
     for path, exc in not_updated.items():
         if path not in _recorded:
             record_followup(FOLLOWUP_STEP, f"{path.name}: {exc}", retry=_RETRY)
-        if path.stem in restarted:
+        settled = path.stem in restarted
+        if path.suffix == ".service":  # the user and the system manager can each have a unit of this name
+            scopes = {unit.partition("/")[0] for unit in restart.restarted_scoped_units
+                      if unit.partition("/")[2].removesuffix(".service") == path.stem}
+            settled = _scope(path) in scopes or (settled and not scopes)  # no scope: the fleet check credited every one
+        if settled and _profiles.get(path) not in down:
             _outcome[path] = _RUNS
-        elif path.stem in failed or restart.phase_errors:
+        elif path.stem in failed or restart.phase_errors or _profiles.get(path) in down:
             _outcome[path] = _DOWN
             run = _current.get()
             if run is None or not run.data.get("user_action"):  # one slot: parked local changes keep it
@@ -59,7 +96,7 @@ def _not_updated_line(path: Path) -> str:
     exc, outcome = not_updated[path], _outcome.get(path)
     return (f"The service definition {path} was NOT updated ({exc.reason}); "
             f"{outcome or 'its service keeps the old definition, which does not fail the update'}. "
-            f"{exc.advice}, then run `hermes gateway restart`.")
+            f"{exc.advice}, then run `{_restart_command(path)}`.")
 
 
 def report_not_updated() -> bool:

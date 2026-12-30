@@ -37,6 +37,7 @@ def fresh_process(monkeypatch):
     """What one ``hermes`` process remembers about failed writes."""
     monkeypatch.setattr(update_launch_files, "_outcome", {})
     monkeypatch.setattr(update_launch_files, "_recorded", set())
+    monkeypatch.setattr(update_launch_files, "_profiles", {})
     gateway_service_file.not_updated.clear()
     yield
     gateway_service_file.not_updated.clear()
@@ -631,8 +632,44 @@ def test_the_updates_unit_repair_does_not_stop_the_start_that_follows_it(systemd
     _unit_untouched(systemd)
 
 
-def _restart_phase(restarted=(), failed=(), errors=()):
-    return SimpleNamespace(restarted_services=list(restarted), failed_or_stale_units=list(failed), phase_errors=list(errors))
+def _restart_phase(restarted=(), failed=(), errors=(), scoped=()):
+    return SimpleNamespace(restarted_services=list(restarted), failed_or_stale_units=list(failed), phase_errors=list(errors),
+                           restarted_scoped_units=set(scoped))
+
+
+@posix
+@pytest.mark.parametrize("scope, down", [("user", True), ("system", False)])
+def test_a_restart_in_one_systemd_scope_does_not_vouch_for_the_unit_of_that_name_in_the_other(
+        systemd, break_writes, monkeypatch, capsys, scope, down):
+    monkeypatch.setattr(gw, "_SYSTEM_UNIT_DIR", systemd.unit.parent)  # the unit that cannot be written is the system one
+    break_writes(systemd.unit, "locked")
+    gw.refresh_systemd_unit_if_needed()
+    name = "hermes-gateway"
+    update_launch_files.settle_not_updated(_restart_phase([name], [name], scoped=[f"{scope}/{name}"]))
+    assert update_launch_files.report_not_updated() is down
+    assert "then run `sudo hermes gateway restart --system`." in capsys.readouterr().out.splitlines()[-1]
+
+
+@posix
+@pytest.mark.parametrize("down_profile, down", [("coder", True), ("default", False)])
+def test_a_gateway_the_fleet_check_found_down_is_not_reported_as_running(
+        launchd, break_writes, monkeypatch, tmp_path, capsys, down_profile, down):
+    """It started (a fresh pid, so the restart phase counted it) and exited before the check."""
+    from hermes_cli import update_receipt
+    from hermes_constants import get_hermes_home
+    root = get_hermes_home()
+    monkeypatch.setattr(update_receipt, "_profile_homes", lambda: [("default", root), ("coder", root / "profiles" / "coder")])
+    monkeypatch.setattr(gw, "get_launchd_label",
+                        lambda: f"{LABEL}-coder" if get_hermes_home().name == "coder" else LABEL)
+    plist = launchd.plist.with_name(f"{LABEL}-coder.plist")
+    plist.write_text(OLD, encoding="utf-8")
+    break_writes(plist, "locked")
+    with pytest.raises(gateway_service_file.ServiceFileWriteError):
+        gateway_service_file.publish_service_definition(plist, NEW, lambda: None)
+    rows = [{"profile": down_profile, "pid": 7, "state": "down"}]
+    update_launch_files.settle_not_updated(_restart_phase([plist.stem]), rows)
+    assert update_launch_files.report_not_updated() is down
+    assert "then run `hermes -p coder gateway restart`." in capsys.readouterr().out.splitlines()[-1]
 
 
 @posix
