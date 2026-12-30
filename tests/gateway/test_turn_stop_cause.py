@@ -168,6 +168,23 @@ async def test_an_idle_cut_stores_timeout(tmp_path, monkeypatch, watchdog_first)
 
 
 @pytest.mark.asyncio
+async def test_a_turn_cut_before_its_agent_is_built_stores_timeout(tmp_path, monkeypatch):
+    from gateway.run_turn_setup_guard import PreagentSetupTimeout, preagent_setup_guard
+    turn = Running(tmp_path, monkeypatch)
+    monkeypatch.setenv('HERMES_AGENT_TIMEOUT', '0.05')
+
+    async def setup():
+        with pytest.raises(PreagentSetupTimeout):
+            async with preagent_setup_guard(turn.runner, 'route'):
+                await asyncio.sleep(30)
+    turn.body = setup
+    with turn.db:
+        await turn.start()
+        await turn.end()
+    assert turn.stopped() == [('timeout', None)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['refuses', 'hangs'])
 async def test_a_store_that_does_not_take_the_write_does_not_delay_the_exit(tmp_path, monkeypatch, caplog, fault):
     turn = Running(tmp_path, monkeypatch)
