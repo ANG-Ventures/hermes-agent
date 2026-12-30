@@ -1380,9 +1380,31 @@ hermes cloud transfer --replace --new my-agent --yes
 
 ```bash
 hermes lcm bind-stored [--session ID | --all] [--apply]
+hermes lcm check-copy FILE
 ```
 
-Available when `context.engine` is `lcm`. Gives messages that `lcm.db` stored before the host's message ids their id, so
+Available when `context.engine` is `lcm`.
+
+`check-copy` checks both search indexes of a copy of this profile's `lcm.db`, for example the one in last night's
+backup. It prints `pass`, `fail` or `unchecked` per index and keeps the result for `/lcm doctor`, which shows it with the
+age of the copy's newest data, unless a check of newer data is on record. The copy is only read; the check needs a file
+system that can clone it (APFS, XFS, Btrfs) when it is over 64 MB, and write access to its folder.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | all pass |
+| 1 | an index failed |
+| 2 | refused: no such file, a live database, or not a readable copy, such as a backup that was cut short |
+| 3 | not checked, or the result was not kept |
+
+A nightly job must alarm on 1, 2 and 3. After 2 or 3 nothing new is on record, and `/lcm doctor` goes on showing the last
+result, which may be a pass.
+
+A live `lcm.db`, of this or another profile, is refused by path, symbolic link and hard link, also where a profile's `.env`
+sets `LCM_DATABASE_PATH`. A live file that is named only in another process's environment is not recognised: it is read and,
+above 64 MB, cloned. Name only files that no process writes.
+
+`bind-stored` gives messages that `lcm.db` stored before the host's message ids their id, so
 a resume finds them by id instead of by text. A resume does this by itself, except for a session with more than 20,000
 rows since its last compaction and for one with a message the host merged from several; this command searches those.
 

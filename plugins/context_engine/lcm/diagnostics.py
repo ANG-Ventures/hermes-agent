@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .deep_check import HOW_TO_CHECK
+
 
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
 DOCTOR_ACTION_INSPECT = "inspect"
@@ -100,9 +102,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
     elif name in {"messages_fts_integrity", "nodes_fts_integrity", "fts_index_sync"}:
         if status == "warn" and isinstance(detail, dict) and detail.get("status") == "unchecked":
             action = DOCTOR_ACTION_INSPECT
-            command = "see the detail for why; `/lcm doctor repair` does the deep FTS check by hand and may block saves meanwhile"
+            command = f"see the detail for why; {HOW_TO_CHECK}"
             warning_only = True
-            rationale = "the deep FTS check could not run, but this is not evidence that the index is corrupt"
+            rationale = "no deep FTS check has a verdict, but this is not evidence that the index is corrupt"
         else:
             action = DOCTOR_ACTION_BACKUP_FIRST_CLEANUP
             command = "run `/lcm doctor repair` first; if it still recommends repair, run `/lcm backup` before `/lcm doctor repair apply`"
