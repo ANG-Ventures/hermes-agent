@@ -783,6 +783,17 @@ def _decision_sites() -> set:
             out.add("fail: " + guard(n.body[0]))
         elif getattr(n, "lineno", loop.lineno) < loop.lineno:
             routes(n)
+    # The start of a claimed card lives in kanban_dispatch_start (t_d5adfc2f): where launch() and its helpers
+    # leave without a worker is a decision site too, a guarded ``return`` or an ``except`` that hands the card back.
+    from hermes_cli import kanban_dispatch_start as kds
+    for helper in (kds.launch, kds._join_browser, kbd._start_kwargs):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(helper))).body[0]
+        parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Return) and isinstance(parents[n], ast.If):
+                out.add("start: " + guard(n))
+            elif isinstance(n, ast.ExceptHandler):
+                out.add("fail: " + guard(n.body[0]))
     return out
 
 
@@ -805,6 +816,9 @@ NOT_A_CARD_REFUSAL = {
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",
     "fail: except (TypeError, ValueError) (try: inspect.signature)": "spawn_fn signature back-compat",
+    "continue: _starts.defers(_row)": "not a refusal: the start runs on its host's thread; where it can end without "
+                                      "a worker is launch()'s own sites (the `start:` and `fail:` keys)",
+    "start: joined is None": "the join's two refusals are _join_browser's own returns, each a site",
     "fail: except Exception (try: _kb._load_dispatch_collision_scopes)": "collision check fails OPEN by design",
     "fail: except Exception (try: _kb._check_dispatch_file_collisions)": "collision check fails OPEN by design",
 }
@@ -1399,13 +1413,13 @@ def _site_triggers():
         "continue: except Exception (try: _kb._validate_workspace_admission)": workspace_error,
         "continue: not _kb._claim_still_held(conn, claimed)": claim_lost_before,
         "continue: except _kb.ClaimLost (try: _kb._validate_workspace_admission)": workspace_claim_lost,
-        "continue: _btok is not None": join_refused,
-        "continue: _btok is None and (not _kb._claim_still_held(conn, claimed))": join_claim_lost,
-        "fail: except Exception (try: result.browser_joins.get)": launch,
-        "fail: except DoorHeld (try: result.browser_joins.get)": door_held,
+        "start: btok is not None": join_refused,
+        "start: btok is None and (not _kbd._kb._claim_still_held(conn, claimed))": join_claim_lost,
+        "fail: except Exception (try: _kbd._start_kwargs)": launch,
+        "fail: except DoorHeld (try: _kbd._start_kwargs)": door_held,
         "return: _door_hold": door_hold,
-        "continue: outcome == _LAUNCH_NOT_OWNED": launch_not_owned,
-        "continue: outcome == _LAUNCH_CLAIM_LOST": launch_claim_lost,
+        "start: outcome == _kbd._LAUNCH_NOT_OWNED": launch_not_owned,
+        "start: outcome == _kbd._LAUNCH_CLAIM_LOST": launch_claim_lost,
         "return: (spillover is None or spillover.budget <= 0) and (not route_first)": load_gate_paused,
         "break: not local_free and (not pool_free)": load_gate_zero,
         "return: total_running >= max_in_progress": max_in_progress,

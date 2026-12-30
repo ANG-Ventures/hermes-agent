@@ -264,21 +264,22 @@ def launch(conn, tick: Tick, row: Row, read: Optional[PlanRead] = None) -> Done:
             if joined is not None:
                 _kbd._browser_release_joined(conn, claimed, *joined, "claim_lost")
             done.refund = host is not None
-        elif outcome == _kbd._LAUNCH_CLAIM_LOST:
+            return done
+        if outcome == _kbd._LAUNCH_CLAIM_LOST:
             if joined is not None:
                 _kbd._browser_release_joined(conn, claimed, *joined, "claim_lost_after_spawn")
-        else:
-            # NOTE: we intentionally do NOT reset consecutive_failures
-            # here. A successful spawn proves the worker can start but
-            # doesn't prove the run will succeed. Under unified
-            # failure counting, resetting on spawn would let a task
-            # that keeps timing out after spawn loop forever. The
-            # counter is cleared only on successful completion (see
-            # complete_task).
-            done.worker_route = _kbd._kb.effective_worker_route(claimed)
-            if row.pool is not None and claimed.current_run_id is not None:
-                _kbd._kb._stamp_run_pool(conn, int(claimed.current_run_id), row.pool)
-            done.started = True
+            return done
+        # NOTE: we intentionally do NOT reset consecutive_failures
+        # here. A successful spawn proves the worker can start but
+        # doesn't prove the run will succeed. Under unified
+        # failure counting, resetting on spawn would let a task
+        # that keeps timing out after spawn loop forever. The
+        # counter is cleared only on successful completion (see
+        # complete_task).
+        done.worker_route = _kbd._kb.effective_worker_route(claimed)
+        if row.pool is not None and claimed.current_run_id is not None:
+            _kbd._kb._stamp_run_pool(conn, int(claimed.current_run_id), row.pool)
+        done.started = True
     except DoorHeld as exc:
         defer(conn, claimed, exc)
         done.refund = host is not None
