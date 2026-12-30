@@ -227,10 +227,15 @@ def _protected_plist_report(plist_path: Path) -> str:
     (``_service_definition_is_protected``): whose launcher it starts, and how to replace it."""
     from hermes_cli._launchers import installation_command
     from hermes_cli.gateway import _profile_arg
+    from hermes_cli.gateway_migrate_backends_plan import pin_hermes_home
+    from hermes_constants import account_default_hermes_home, get_default_hermes_root
 
     kind = "launchd plist"
     # Always name the profile: a bare command follows the sticky ``active_profile`` and could replace its plist.
     install = f"hermes {_profile_arg() or '--profile default'} gateway install"
+    # A profile name is relative to its root, and a new shell starts from the account's own root.
+    if (root := get_default_hermes_root()).resolve() != account_default_hermes_home().resolve():
+        install = pin_hermes_home(root, install)
     leaves = (f"  This install leaves it alone. To replace it deliberately, run `{install}` with --force "
               f"or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
     try:

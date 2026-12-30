@@ -293,8 +293,8 @@ def launchd_pause(tmp_path, monkeypatch):
     monkeypatch.setattr(pause, "_RUN", pause._empty_token())
     yield plist, calls, monkeypatch
     if plist.exists():
+        _lock(plist, False)  # first: macOS refuses a chmod while the file is immutable
         plist.chmod(0o644)
-        _lock(plist, False)
 
 
 def _lock(path, locked):

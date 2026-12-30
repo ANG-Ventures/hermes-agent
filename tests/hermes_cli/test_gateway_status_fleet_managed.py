@@ -7,6 +7,7 @@ Profile line (the misreading was seen on the Mac only, and under sudo the unit h
 """
 
 import os
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 import hermes_cli.gateway as gateway_cli
 from hermes_cli._launchers import installation_command
 from hermes_cli.gateway_service_launcher import _launcher_of
+from hermes_constants import get_default_hermes_root
 
 START_HINT = "  Start it with the install or tool that wrote its service definition"
 LEAVES_ALONE = ("  This install leaves it alone. To replace it deliberately, run `hermes --profile default gateway "
@@ -71,6 +73,8 @@ def _launchd_status(monkeypatch, tmp_path, plist_text, *, listed, list_stdout=""
         monkeypatch.setattr(gateway_cli, "launchd_plist_is_current", lambda: is_current)
     monkeypatch.setattr(gateway_cli, "_launchd_unsupported_marker_exists", lambda: unsupported)
     monkeypatch.setattr("gateway.status.get_running_pid", lambda cleanup_stale=False: fallback_pid)
+    # The sandbox home stands for the account's own root, as on an ordinary install.
+    monkeypatch.setattr("hermes_constants.account_default_hermes_home", get_default_hermes_root)
 
     def fake_run(cmd, *a, **k):
         if isinstance(cmd, list) and cmd[:2] == ["launchctl", "list"]:
@@ -179,28 +183,37 @@ def test_hand_edited_plist_names_the_program_launchd_runs(monkeypatch, tmp_path,
     assert _out_lines(capsys)[2:6] == _hand_edited(starts or _this_install())
 
 
+@pytest.mark.parametrize("root_is", ["the account's", "custom"])
 @pytest.mark.parametrize(("reported", "sticky"), [("aegis", "default"), ("default", "aegis")])
-def test_the_replace_hint_reaches_the_profile_it_reports_on(monkeypatch, tmp_path, capsys, reported, sticky):
-    """Pasted into a new shell, the command must select the reported profile, not the sticky one."""
-    root = tmp_path / ".hermes"
-    aegis = root / "profiles" / "aegis"
-    aegis.mkdir(parents=True)
-    (aegis / "config.yaml").write_text("{}\n", encoding="utf-8")
-    (root / "active_profile").write_text(sticky, encoding="utf-8")
-    homes = {"default": root, "aegis": aegis}
+def test_the_replace_hint_reaches_the_home_it_reports_on(monkeypatch, tmp_path, capsys, reported, sticky, root_is):
+    """Pasted into a new shell, the command must select the reported home: not the sticky profile's, and not the
+    same profile of the account's own root when status reported on a custom one."""
+    account = tmp_path / "account"
+    roots = {"the account's": account / ".hermes", "custom": tmp_path / "hermes alt"}
+    for root in roots.values():
+        (root / "profiles" / "aegis").mkdir(parents=True)
+        (root / "profiles" / "aegis" / "config.yaml").write_text("{}\n", encoding="utf-8")
+        (root / "active_profile").write_text(sticky, encoding="utf-8")
+    root = roots[root_is]
+    home = root if reported == "default" else root / "profiles" / reported
     monkeypatch.setattr("sys.argv", ["hermes"])
-    monkeypatch.setenv("HERMES_HOME", str(homes[reported]))
     from hermes_cli import main as hermes_main
 
     _launchd_status(monkeypatch, tmp_path, FLEET_PLIST, listed=False)
+    monkeypatch.setattr("hermes_constants.account_default_hermes_home", lambda: roots["the account's"])
+    monkeypatch.setattr("hermes_constants._get_platform_default_hermes_home", lambda: roots["the account's"])
+    monkeypatch.setattr("hermes_cli.profiles._get_default_hermes_home", lambda: roots["the account's"])
+    monkeypatch.setenv("HERMES_HOME", str(home))
     gateway_cli.launchd_status()
-    command = _out_lines(capsys)[5].split("`")[1]
+    words = shlex.split(_out_lines(capsys)[5].split("`")[1])
 
-    monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("sys.argv", [*command.split(), "--force"])
+    monkeypatch.delenv("HERMES_HOME")
+    if words[0].startswith("HERMES_HOME="):
+        monkeypatch.setenv("HERMES_HOME", words.pop(0).partition("=")[2])
+    monkeypatch.setattr("sys.argv", [*words, "--force"])
     hermes_main._apply_profile_override()
-    assert os.environ["HERMES_HOME"] == str(homes[reported])
-    assert command.endswith("gateway install")
+    assert os.environ["HERMES_HOME"] == str(home)
+    assert words[0] == "hermes" and words[-2:] == ["gateway", "install"]
 
 
 def test_generated_stale_plist_keeps_start_advice(monkeypatch, tmp_path, capsys):
