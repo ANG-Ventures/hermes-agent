@@ -263,6 +263,10 @@ def _import_identity(conn, row):
     return (found and found[0], home and home[0])
 
 
+#: What a payload of an older gateway may leave out of its subscription.
+_NO_ADDRESS = dict.fromkeys(("thread_id", "user_id", "user_id_alt", "notifier_profile", "scope_id"))
+
+
 def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
@@ -274,11 +278,13 @@ def import_pending(row, profile):
     if not cid:
         # The payload was deferred for an address. ``session_key`` is the card creator's: it can only tell the
         # members of that chat apart, never name another chat.
-        cid = kanban_db_notify._sub_conversation(sub, conversations.live(), home)
+        address = {**_NO_ADDRESS, "platform": row.get("platform"), "chat_id": row.get("chat_id"), **sub}
+        cid = kanban_db_notify._sub_conversation(address, conversations.live(), home)
         key = row.get("session_key")
         named = conversations.of_key(key, profile=row.get("sub_profile") or profile) if key and not cid else None
         chat = conversations.get(named) if named else None
-        cid = cid or (chat and kanban_db_notify._sub_conversation(sub, [chat], None))
+        if chat:
+            cid = kanban_db_notify._sub_conversation(address, [chat], None)
     if not cid:
         return row  # no unambiguous recipient: retain the legacy route rather than lose the turn
     chat = conversations.get(cid)

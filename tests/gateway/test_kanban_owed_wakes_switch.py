@@ -1,5 +1,4 @@
 """What a gateway owes its chats is the same with ``records.owed_wakes`` off, shadow and on, and across a switch."""
-# ruff: noqa: F811 -- shared pytest fixture
 import asyncio
 import json
 import time
@@ -10,11 +9,12 @@ from gateway import kanban_boomerang_wake as bw, kanban_owner_wake as owner, kan
 from gateway import kanban_wake_queue as queue
 from gateway.config import Platform
 from gateway.session import SessionSource
-from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
+from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_wake_defer import _human_review_task, _tick
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import conversations, kanban_db as kb, kanban_db_connect as kbc
 
+rig = conversation_board.rig
 MODES = pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 
 

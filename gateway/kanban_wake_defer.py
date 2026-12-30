@@ -148,6 +148,9 @@ class PendingWakes:
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
 
+    def ready(self, on: bool) -> list[tuple[str, dict]]:
+        return [(k, row) for k, row in self.rows.items() if not on or k not in self.unimported]
+
     def write(self) -> None:
         """Blocking (fsync + rename): call via ``asyncio.to_thread`` from the loop.
 
@@ -486,7 +489,7 @@ def _import(state, profile):
         stored = kanban_wakes.gateway_op("pending", profile=profile)
     except (OSError, ValueError, RuntimeError) as exc:   # no pointer, or the board's home is silent
         logger.warning("kanban wake deferred: the board was not asked for its deferred wakes (%s); retrying", exc)
-        stored = {"rows": [], "unread": ["*"]}
+        stored: dict[str, list[Any]] = {"rows": [], "unread": ["*"]}
     for row in stored["rows"]:
         key = row_key(row["board"], row["sub"])
         if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
@@ -575,7 +578,7 @@ async def settle_filtered(d, events, kinds, recorded, wake_downgrade, defer_pend
         await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
 
 
-async def _evaluate_row(row, on):
+async def _evaluate_row(state, key, row, on):
     import asyncio
     from gateway.kanban_watchers_notifier import finish_pending
     from hermes_cli import kanban_db as kb
@@ -587,7 +590,12 @@ async def _evaluate_row(row, on):
         # Take only an expired claim for this exact payload, after the gate below.
         recorded = True
     if recorded:
-        drop = await asyncio.to_thread(_recorded_drop_reason, row)
+        try:
+            drop = await asyncio.to_thread(_recorded_drop_reason, row)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            if not on or not await asyncio.to_thread(_ended_with_board, state, key, row):
+                raise
+            drop = "its board was removed"
     else:
         drop = await asyncio.to_thread(_read_drop_reason, kb, row)
     return recorded, drop
@@ -623,7 +631,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     ceiling = ceiling_seconds()
     fired = 0
     dirty = False
-    for key, row in list(state.rows.items()):
+    for key, row in state.ready(on):
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         sub = dict(row.get("sub") or {})
         sub.setdefault("task_id", task_id)
@@ -631,10 +639,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         sub.setdefault("chat_id", chat_id)
         sub_profile = row.get("sub_profile") or None
         age = now - float(row.get("first_seen") or now)
-        if on and key in state.unimported:
-            continue
         try:
-            recorded, drop = await _evaluate_row(row, on)
+            recorded, drop = await _evaluate_row(state, key, row, on)
             try:
                 plat = _Platform(platform_str)
             except ValueError:
@@ -667,8 +673,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 row = row.copy()
                 row["wake_refs"] = list(held.values())
         except Exception as exc:
-            if on and await asyncio.to_thread(_ended_with_board, state, key, row):
-                continue
             logger.exception("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue
         if drop:

@@ -1449,8 +1449,8 @@ class UnlistedOwner(RuntimeError):
 
 
 def take_owner(runner, entry, board, task_id, events, protected=()):
-    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: the ids of the
-    events that are news to the owner even where the notifier dropped them as the owner's own echo."""
+    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
+    that are news to the owner even where the notifier dropped them as its own echo."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli import conversations, kanban_wakes
 
@@ -1535,8 +1535,7 @@ def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
     if cid and entry is None and record_switch.mode("owed_wakes") == "on":
         from gateway.kanban_home_route import recorded_chat
 
-        chat = recorded_chat(cid)
-        if chat and chat.state == "live":
+        if (chat := recorded_chat(cid)) and chat.state == "live":
             return None     # its session is loading here, or another gateway has it: not a subscriber's turn
     if entry is not None or not kb.is_operator_home(card["home_sid"]) \
             or _defer.human_owner(SimpleNamespace(assignee=current.get("assignee")), ()):
@@ -1765,6 +1764,18 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     return event._gateway_accepted is True
 
 
+def _scan_inputs(mode, state, now, pr_health, default_health, runner):
+    from gateway import kanban_wake_defer
+    if mode == "on":    # a deferred wake is owned before the scan can claim its event
+        kanban_wake_defer.prepare(runner)
+    return _scan_boards(state, now, pr_health, default_health, runner)
+
+
+def _owner_of_items(kb, runner, card, current, read_row):
+    card["items"] = _from_other_chats(card["items"])
+    return resolve_card_owner(kb, runner, card, current, read_row)
+
+
 def _live_items(card, current, now):
     # t_07ffc6cb: a card that went done/archived while its events were held
     # needs nothing from its owner any more.
@@ -1875,10 +1886,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         state = runner_state(runner)
     from hermes_cli import conversations, record_switch, kanban_wakes
     mode = record_switch.mode("owed_wakes")
-    if mode == "on":
-        from gateway import kanban_wake_defer
-        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
-    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
+    board = await asyncio.to_thread(_scan_inputs, mode, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
         await asyncio.to_thread(state.write_owner_wake_state, now)  # what the tick marked as held (board away)
         return 0
@@ -1924,9 +1932,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             _expire_held(state, key, now)
             continue
         try:
-            if any("home_chat" in i for i in card["items"]):
-                card["items"] = await asyncio.to_thread(_from_other_chats, card["items"])
-            entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
+            entry = await asyncio.to_thread(_owner_of_items, kb, runner, card, current, _hr.read_session_row)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
             if mode == "on" and cid and entry is None:
                 chat = await asyncio.to_thread(conversations.get, cid)
