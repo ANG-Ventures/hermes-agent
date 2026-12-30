@@ -97,17 +97,17 @@ def test_edit_skill_unknown_id(kanban_home):
 
 # -- 2. create auto-attaches sdlc-review to [milestone] QA --------------------
 
-def test_create_milestone_qa_auto_adds_sdlc_review(kanban_home):
+def test_create_milestone_qa_does_not_add_sdlc_review(kanban_home):
     out = kc.run_slash("--board default create '[milestone] QA: thing' --assignee argus")
     tid = _created_id(out)
-    assert "Added skill sdlc-review" in out
-    assert _skills(tid) == ["sdlc-review"]
-    assert _events(tid, "created")[0]["skills_auto_added"] == ["sdlc-review"]
+    assert "Added skill sdlc-review" not in out
+    assert _skills(tid) == []
+    assert "skills_auto_added" not in _events(tid, "created")[0]
 
 
 def test_create_milestone_qa_keeps_given_skills(kanban_home):
     out = kc.run_slash("--board default create '[Milestone] qa x' --assignee argus --skill qa")
-    assert _skills(_created_id(out)) == ["qa", "sdlc-review"]
+    assert _skills(_created_id(out)) == ["qa"]
 
 
 def test_create_milestone_qa_explicit_skill_not_duplicated(kanban_home):

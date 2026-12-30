@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from contextlib import nullcontext, suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urljoin
@@ -332,7 +333,6 @@ _DISCORD_MODEL_SELECT_CAPACITY = (_DISCORD_SELECT_MAX_ROWS - 2) * _DISCORD_SELEC
 _DISCORD_BUTTON_LABEL_LIMIT = 80
 # Embed titles cap at 256 chars.
 _DISCORD_EMBED_TITLE_LIMIT = 256
-_DISCORD_ELLIPSIS = "\u2026"
 _DISCORD_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
     "non_conversational", "non_conversational_history",
 })
@@ -420,12 +420,12 @@ from plugins.platforms.discord.restart_backfill_window import (
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
-from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_refusal
+from gateway.approval_actor import refusal_text, slash_confirm_refusal
 
 from gateway.platforms.helpers import (
     CoalescingJsonWriter,
     MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets, is_discord_channel_obfuscated,
-    numbered_clarify_choices, tag_safe_display_name,
+    tag_safe_display_name,
 )
 from gateway.platforms.helpers import cancel_task, inline_document_text, skipped_attachment_notice
 from utils import atomic_json_write, env_float
@@ -1183,6 +1183,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 from plugins.platforms.discord import ask_buttons
+from plugins.platforms.discord.adapter_clarify_card import MAX_CHOICES, build_clarify_choice_view, card_body, choice_text, small
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin, files_not_the_senders, replied_files_for_turn
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
@@ -1390,6 +1391,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from plugins.platforms.discord.recovery import DiscordRecoveryStore
         self._discord_recovery_store = DiscordRecoveryStore(get_hermes_home())
         self._asks_dir = get_hermes_home() / "gateway" / "asks"  # ask_buttons.py: one file per open question message
+        self._clarify_views = weakref.WeakValueDictionary()  # clarify id -> its card's view, while discord.py holds it
         # Dedup cache: Discord RESUME replays events after reconnects.
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
@@ -2098,7 +2100,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         latency = getattr(client, "latency", None)
         if not isinstance(latency, (int, float)) or not math.isfinite(latency):
             return False, "latency_non_finite"
-        if latency > self._max_latency_seconds:
+        if latency > self._max_latency_seconds and not (
+                self.heartbeat_race_rules and self._latency_reading_raced(keep_alive, latency)):
             return False, "latency_exceeded"
         # Dispatch-side dimension (#109521 incident 2): transport-green + event-starved is the
         # connected-but-deaf fingerprint. Gated HERE only — never in _start_liveness_probe — so an
@@ -2116,11 +2119,40 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return False, "event_silence"
         return True, "healthy"
 
+    # The two heartbeat rules below (a raced reading is no late ACK; one strike per ACK) are the connection
+    # holder's, which sets this on its adapter. A gateway that holds its own connection keeps the old rules:
+    # there a reconnect on a raced reading is also what sends a reply that found Discord's API unreachable.
+    heartbeat_race_rules = False
+    # How long after an ACK discord.py's heartbeat thread may take to note its own send (below).
+    _LATENCY_RACE_SECONDS = 5.0
+    # How much shorter than one interval a raced reading can be (the two clock reads are a thread hop apart).
+    _LATENCY_RACE_SHORT_SECONDS = 0.25
+
+    @classmethod
+    def _latency_reading_raced(cls, keep_alive: Any, latency: float) -> bool:
+        """Whether *latency* is discord.py's heartbeat race and not a late ACK.
+
+        discord.py reads latency as the ACK's time minus ``_last_send``, and its heartbeat thread sets
+        ``_last_send`` only AFTER the send has returned. An ACK the loop handles before that thread runs again
+        (a loaded host, a Gateway that answers at once) is measured against the heartbeat BEFORE it: one
+        whole interval too much, the "websocket is 41.3s behind" of a 41.25 s interval. Such a reading is at
+        one interval long, and the thread noted the send right after the ACK. A real ACK that late is
+        measured against the next heartbeat, so no real reading is that long; an ACK that is 36 to 41 s late
+        is shorter than an interval and stays a late ACK.
+        """
+        try:
+            interval, noted_after = float(keep_alive.interval), float(keep_alive._last_send - keep_alive._last_ack)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return (latency >= interval - cls._LATENCY_RACE_SHORT_SECONDS
+                and 0 <= noted_after <= cls._LATENCY_RACE_SECONDS)
+
     async def _liveness_loop(self) -> None:
         """Force a reconnect after repeated unhealthy Discord Gateway samples."""
         interval = self._liveness_interval_seconds
         threshold = self._liveness_failure_threshold
         failures = 0
+        late_ack: Any = None  # the ACK whose latency the last ``latency_exceeded`` strike was read from
         blocked_at_streak_start = _HEARTBEAT_BLOCKED_EMITTED
         while self._running:
             try:
@@ -2165,6 +2197,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         "[%s] Periodic command drift check failed", self.name, exc_info=True
                     )
                 continue
+            if reason == "latency_exceeded" and self.heartbeat_race_rules:
+                # discord.py measures latency once per heartbeat ACK (every ~41 s), so two samples 15 s apart
+                # read the SAME late heartbeat: one, on a loaded host, ended the connection. A strike per ACK.
+                ack = getattr(getattr(getattr(client, "ws", None), "_keep_alive", None), "_last_ack", None)
+                if failures and ack is not None and ack == late_ack:
+                    continue
+                late_ack = ack
             failures += 1
             logger.warning(
                 "[%s] Discord Gateway WebSocket unhealthy (%s, %d/%d)", self.name, reason, failures,
@@ -6510,7 +6549,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if not cleaned:
             return False
         # Thread names are budgeted in UTF-16 code units (emoji count double) — use the UTF-16 helpers.
-        from gateway.platforms.base import utf16_len, _prefix_within_utf16_limit
         if utf16_len(cleaned) > 80:
             cleaned = _prefix_within_utf16_limit(cleaned, 77).rstrip() + "..."
         try:
@@ -6808,63 +6846,33 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {"content": content, "embed": embed, "view": view}, view
         return await self._send_prompt(chat_id, metadata, _build)
 
+    clarify_has_skip_button = True  # so the turn runner adds no 'Reply "skip"' line
+
     async def send_clarify(
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
         session_key: str, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """Clarify prompt: one button per choice plus ``✏️ Other`` (text-capture); with no choices the
-        gateway's text-intercept captures the next message. Dict choices (LLMs emit
-        ``[{"description": ...}]``) are unwrapped via ``label``/``description``/``text``/``title``."""
-        def _flatten_choice(c):
-            if c is None:
-                return ""
-            if isinstance(c, str):
-                return c.strip()
-            if isinstance(c, dict):
-                # 'name'/'value' excluded: Discord-component-shaped fields would leak raw enum values.
-                for key in ("label", "description", "text", "title"):
-                    v = c.get(key)
-                    if isinstance(v, str) and v.strip():
-                        return v.strip()
-                return ""
-            if isinstance(c, (list, tuple)):
-                return " ".join(_flatten_choice(x) for x in c).strip()
-            return str(c).strip()
-
+        """Clarify prompt (``adapter_clarify_card.py``): one button per choice, ``✏️ Other`` (text-capture) and
+        Skip; with no choices Skip alone, and the gateway's text-intercept captures the next message."""
         def _build(_channel):
-            # Header-only card (same rule as the exec approval prompt): the question and hint live
-            # in content only, so embed-rendering clients don't see them twice (#114693).
-            clarify_title = t("platform.discord.prompt.clarify_title")
-            embed = discord.Embed(
-                title=_truncate_discord_component_text(f"❓ {clarify_title}", _DISCORD_EMBED_TITLE_LIMIT), color=discord.Color.orange())
-            # 5 buttons × 5 rows = 25; one slot is reserved for "Other".
-            clean_choices = [s for s in (_flatten_choice(c) for c in (choices or [])) if s][:24]
-            if clean_choices:
-                hint = t("platform.discord.prompt.clarify_hint_buttons")
-                # Button labels clip past ~40 columns on mobile with no tooltip (#78115): when
-                # any option is that long, the numbered full text goes in the content too.
-                # Capped at half the 2000-char content so the question keeps the rest; every
-                # option keeps its line (shortened) so each button still has one to match.
-                numbered = numbered_clarify_choices(clean_choices, max_label_cols=40, max_chars=1000,
-                                                    escape=lambda s: re.sub(r"([\\*_~`|<>\[\]])", r"\\\1", s))
-                if numbered:
-                    hint = f"{numbered}\n\n{hint}"
-                view = ClarifyChoiceView(
-                    choices=clean_choices, clarify_id=clarify_id,
-                    allowed_user_ids=self._allowed_user_ids,
-                    allowed_role_ids=self._allowed_role_ids, asks_dir=self._asks_dir,
-                )
-            else:
-                hint = t("platform.discord.prompt.clarify_hint_text")
-                view = None
-            content = self._self_contained_prompt_content(
-                f"❓ **{clarify_title}**", str(question or "").strip(), tail=f"\n\n{hint}",
-            )
-            send_kwargs = {"content": content, "embed": embed}
-            if view:
-                send_kwargs["view"] = view
-            return send_kwargs, view
-        return await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
+            texts = [s for s in map(choice_text, choices or []) if s][:MAX_CHOICES]
+            body = card_body(question, texts)
+            view = ClarifyChoiceView(
+                choices=texts, clarify_id=clarify_id, allowed_user_ids=self._allowed_user_ids,
+                allowed_role_ids=self._allowed_role_ids, asks_dir=self._asks_dir, body=body)
+            self._clarify_views[clarify_id] = view
+            content = body if texts else small(body, t("platform.discord.prompt.clarify_hint_text"))
+            return {"content": content, "view": view}, view
+        result = await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
+        view = self._clarify_views.get(clarify_id)
+        if result.success and view:
+            await view.sent()
+        return result
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """The gateway ended this question without a tap on its card."""
+        if view := self._clarify_views.get(clarify_id):
+            await view.retire(notice)
 
     async def send_ask(
         self, chat_id: str, questions: list[dict], *, source, session_key: str,
@@ -7620,6 +7628,7 @@ def _define_discord_view_classes() -> None:
 
     ExecApprovalView = build_exec_approval_view(discord, _HermesView, unauthorized=_unauthorized)
     VaultCodeView = build_vault_code_view(discord, _HermesView)
+    ClarifyChoiceView = build_clarify_choice_view(discord, _HermesView, unauthorized=_unauthorized)
 
     class SlashConfirmView(_HermesView):
         """Approve Once / Always Approve / Cancel for slash-command confirmations (``/reload mcp``,
@@ -7959,132 +7968,6 @@ def _define_discord_view_classes() -> None:
                     await msg.edit(embed=embed, view=self)
                 except Exception:
                     pass
-
-    class ClarifyChoiceView(_HermesView):
-        """One button per clarify choice (max 24) plus ``✏️ Other``. A numeric click resolves the
-        gateway clarify entry immediately; ``Other`` flips to text-capture (next message answers).
-        Single-use: after the first valid click all buttons disable."""
-
-        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
-                     asks_dir: Optional[_Path] = None):
-            super().__init__(allowed_user_ids, allowed_role_ids, timeout=_read_discord_prompt_timeout())
-            self.choices = list(choices)[:24]
-            self.clarify_id = clarify_id
-            self.asks_dir = asks_dir  # where the adapter keeps its questions; who tapped is saved beside them
-            for index, choice in enumerate(self.choices):
-                button = discord.ui.Button(
-                    label=self._button_label(index, choice), style=discord.ButtonStyle.primary,
-                    custom_id=f"clarify:{clarify_id}:{index}",
-                )
-                button.callback = self._make_choice_callback(index, choice)
-                self.add_item(button)
-            other_btn = discord.ui.Button(
-                label=_t_discord("platform.discord.prompt.other", _DISCORD_BUTTON_LABEL_LIMIT), style=discord.ButtonStyle.secondary,
-                custom_id=f"clarify:{clarify_id}:other",
-            )
-            other_btn.callback = self._on_other
-            self.add_item(other_btn)
-
-        @staticmethod
-        def _button_label(index: int, choice: str) -> str:
-            """``"N. <choice>"`` within Discord's 80-char (UTF-16) label cap.
-            Mobile wraps early, so long choices cut at a word boundary in the trailing half, else a
-            soft boundary (``- , . )``, inclusive), else hard."""
-            prefix = f"{index + 1}. "
-            budget = _DISCORD_BUTTON_LABEL_LIMIT - utf16_len(prefix)
-            if utf16_len(choice) <= budget:
-                return f"{prefix}{choice}"
-            truncated = _prefix_within_utf16_limit(choice, max(0, budget - utf16_len(_DISCORD_ELLIPSIS))).rstrip()
-            cut_at = -1
-            space = truncated.rfind(" ")
-            if space >= len(truncated) // 2:
-                cut_at = space
-            if cut_at < 0:
-                latest_soft = max((truncated.rfind(s) for s in ("-", ",", ".", ")")), default=-1)
-                if latest_soft >= len(truncated) // 2:
-                    cut_at = latest_soft + 1
-            if cut_at > 0:
-                truncated = truncated[:cut_at]
-            return f"{prefix}{truncated.rstrip() + _DISCORD_ELLIPSIS}"
-
-        def _make_choice_callback(self, index: int, choice: str):
-            async def _callback(interaction: discord.Interaction):
-                await self._resolve_choice(interaction, index, choice)
-            return _callback
-
-        async def _finish(self, interaction: discord.Interaction, color, footer: str, *, log_edit_failure: bool) -> None:
-            """Disable the buttons and stamp the embed; fall back to a bare defer."""
-            self.resolved = True
-            self._disable_all()
-            embed = self._first_embed(interaction.message) if interaction.message else None
-            if embed:
-                embed.color = color
-                embed.set_footer(text=footer)
-            try:
-                await interaction.response.edit_message(embed=embed, view=self)
-            except Exception:
-                if log_edit_failure:
-                    logger.debug("Discord clarify edit_message failed for %s", self.clarify_id, exc_info=True)
-                try:
-                    await interaction.response.defer()
-                except Exception:
-                    pass
-            finally:
-                self.stop()  # answered (or handed to typed text): release the view and its timeout
-
-        async def _resolve_choice(self, interaction: discord.Interaction, index: int, choice: str) -> None:
-            """Resolve the clarify with a chosen option."""
-            if not await self._gate(interaction, resolved_msg=t("platform.discord.prompt.clarify_already_answered"),
-                                    unauth_msg=_unauthorized(), refusal=lambda uid: clarify_refusal(self.clarify_id, uid, extra=self.answer_extra)):
-                return
-            display_name = getattr(getattr(interaction, "user", None), "display_name", "user")
-            await self._finish(
-                interaction, discord.Color.green(),
-                t("platform.discord.prompt.answered_by", user=display_name, choice=choice), log_edit_failure=True)
-            # Round-trip the canonical choice text from the entry, not the button label.
-            resolved_text: Optional[str] = None
-            try:
-                from approval.clarify_gateway import get_pending
-                entry = get_pending(self.clarify_id)
-                if entry and entry.choices and 0 <= index < len(entry.choices):
-                    resolved_text = entry.choices[index]
-            except Exception:
-                resolved_text = None
-            if resolved_text is None:
-                resolved_text = choice
-            elif entry and self.asks_dir:  # before the waiting agent gets the answer
-                await ask_buttons.record_tap(
-                    self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
-                    question=entry.question, choice=resolved_text, choice_index=index, session_key=entry.session_key)
-            resolved = False
-            try:
-                from approval.clarify_gateway import resolve_gateway_clarify
-                resolved = resolve_gateway_clarify(self.clarify_id, resolved_text)
-                logger.info(
-                    "Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
-                    self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved,
-                )
-                logger.debug("Discord clarify choice text (id=%s): %.100r", self.clarify_id, resolved_text)
-            except Exception as exc:
-                logger.error("Discord clarify resolve_gateway_clarify failed (id=%s): %s", self.clarify_id, exc)
-            if not resolved and self.asks_dir:
-                await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
-
-        async def _on_other(self, interaction: discord.Interaction) -> None:
-            """Flip the clarify entry into text-capture mode."""
-            if not await self._gate(interaction, resolved_msg=t("platform.discord.prompt.clarify_already_answered"),
-                                    unauth_msg=_unauthorized(), refusal=lambda uid: clarify_refusal(self.clarify_id, uid, extra=self.answer_extra)):
-                return
-            # Don't pop: the gateway text-intercept needs the entry until the user types.
-            try:
-                from approval.clarify_gateway import mark_awaiting_text
-                mark_awaiting_text(self.clarify_id)
-            except Exception as exc:
-                logger.warning("Discord clarify mark_awaiting_text failed (id=%s): %s", self.clarify_id, exc)
-            display_name = getattr(getattr(interaction, "user", None), "display_name", "user")
-            await self._finish(
-                interaction, discord.Color.blue(),
-                t("platform.discord.prompt.awaiting_typed", user=display_name), log_edit_failure=False)
 
 if DISCORD_AVAILABLE:
     _define_discord_view_classes()

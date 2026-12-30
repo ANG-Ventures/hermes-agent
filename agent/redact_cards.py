@@ -510,6 +510,19 @@ def mask_card_numbers_deep(obj: Any) -> Any:
     return obj
 
 
+def mask_card_numbers_speakers(speakers: List[dict]) -> List[dict]:
+    """A masked copy of a turn's ``{"names", "text"}`` records (``turn_author.turn_speakers``). The texts are masked as
+    the one text they were: a CVC in one message is found by the card number in another."""
+    sep = "\n\n"
+    whole = mask_card_numbers(sep.join(s["text"] for s in speakers), json_quoting=False)   # keeps every length
+    out, at = [], 0
+    for s in speakers:
+        end = at + len(s["text"])
+        out.append({**s, "names": mask_card_numbers_deep(s["names"]), "text": whole[at:end]})
+        at = end + len(sep)
+    return out
+
+
 _KNOB_DEFAULTS = {
     "mask_card_numbers_tool_results": True,
     "mask_card_numbers_user_messages": False,

@@ -22,3 +22,12 @@ def test_kanban_create_carries_the_warning_and_creates_the_card(request):
     assert out["ok"] is True and "does not say where to keep them" in out["output_warning"]
     out = json.loads(kanban_tools._handle_create({**card, "title": "Count the open cards"}))
     assert out["ok"] is True and "output_warning" not in out
+
+
+def test_kanban_create_says_what_the_operator_read_line_holds(request):
+    """t_6f7520dd: the CLI printed this, the tool did not."""
+    card = {"board": "default", "title": "Fix it", "assignee": "peer", "parents": [request.getfixturevalue("worker_env")]}
+    out = json.loads(kanban_tools._handle_create({**card, "body": "operator-read: required"}))
+    assert out["ok"] is True and "holds only a PR that changes a kept-class path" in out["operator_read_warning"]
+    out = json.loads(kanban_tools._handle_create({**card, "title": "Fix that", "body": "operator-read: not-needed -- x"}))
+    assert out["ok"] is True and "operator_read_warning" not in out

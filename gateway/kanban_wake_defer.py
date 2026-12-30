@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,9 @@ class PendingWakes:
         import threading
         self.import_lock = threading.Lock()
         self.prepared = False
+        # Rows without a receipt yet, because their board or the conversation store could not be read: they wait.
+        self.unimported: set[str] = set()
+        self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
         self._load()
 
@@ -143,6 +147,9 @@ class PendingWakes:
         rows = raw.get("pending") if isinstance(raw, dict) else None
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
+
+    def ready(self, on: bool) -> list[tuple[str, dict]]:
+        return [(k, row) for k, row in self.rows.items() if not on or k not in self.unimported]
 
     def write(self) -> None:
         """Blocking (fsync + rename): call via ``asyncio.to_thread`` from the loop.
@@ -308,6 +315,7 @@ def _session_is_owner(conn: sqlite3.Connection, sid: Any, profile: Any, owner: s
     return cache[key]
 
 
+@actor_evaluation()
 def verified_home_sid(conn: sqlite3.Connection, owner: str, home_sid: Any) -> Optional[str]:
     """Sync: ``home_sid`` when it is verified to belong to ``owner``, else None.
 
@@ -332,6 +340,7 @@ def verified_home_sid(conn: sqlite3.Connection, owner: str, home_sid: Any) -> Op
     return None
 
 
+@actor_evaluation()
 def owner_acted(conn: sqlite3.Connection, row: dict,
                 skip: Optional[Callable[[sqlite3.Row], bool]] = None) -> Optional[str]:
     """Why the owner has already acted on the card since the deferred cursor, else None.
@@ -405,6 +414,23 @@ def _read_drop_reason(kb: Any, row: dict) -> Optional[str]:
         conn.close()
 
 
+def home_drop_reason(board: str, row: dict) -> Optional[str]:
+    """On the computer that has the board (``kanban_coordinator.READERS``): :func:`evaluate`."""
+    from hermes_cli import kanban_db as kb
+
+    return _read_drop_reason(kb, {**row, "board": board})
+
+
+def _recorded_drop_reason(row: dict) -> Optional[str]:
+    """:func:`evaluate` where the board is. Raises when its home does not answer: the row waits."""
+    from hermes_cli import kanban_coordinator
+
+    pointer = kanban_coordinator.away()
+    if pointer is not None:
+        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=row)
+    return home_drop_reason(row["board"], row)
+
+
 def _state(runner: Any) -> PendingWakes:
     state = getattr(runner, "_kanban_pending_wakes", None)
     if state is None:
@@ -447,20 +473,51 @@ def prepare(runner: Any) -> None:
 
 
 def _import(state, profile):
+    """A row that cannot be imported costs itself only: it stays, and the next call tries it again."""
     from hermes_cli import kanban_wakes
+    state.unimported = set()
     for key, row in list(state.rows.items()):
-        if not row.get("wake_refs"):
+        if row.get("wake_refs") and not row.get("has_legacy_wake"):
+            continue
+        try:
             state.rows[key] = kanban_wakes.import_pending(row, profile)
-    for row in kanban_wakes.gateway_op("pending", profile=profile):
+        except Exception as exc:  # health: allow BLE001 -- one bad row or board must not stop the others
+            if not _ended_with_board(state, key, row):
+                state.unimported.add(key)
+                logger.warning("kanban wake deferred: %s not imported (%s); retrying", key, exc, exc_info=True)
+    try:
+        stored = kanban_wakes.gateway_op("pending", profile=profile)
+    except (OSError, ValueError, RuntimeError) as exc:   # no pointer, or the board's home is silent
+        logger.warning("kanban wake deferred: the board was not asked for its deferred wakes (%s); retrying", exc)
+        stored: dict[str, list[Any]] = {"rows": [], "unread": ["*"]}
+    for row in stored["rows"]:
         key = row_key(row["board"], row["sub"])
         if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
             state.rows[key] = row
-    if state.rows:
+            state.unimported.discard(key)
+    if state.rows or state.unsaved:
         try:
             state.write()
         except OSError:
             state.unsaved = True  # the board already owns the imported rows
-    state.prepared = True
+    state.prepared = not state.unimported and not stored["unread"]
+
+
+def _ended_with_board(state, key, row) -> bool:
+    """Blocking: end the wake when its board was archived or deleted. There is no card left to act on."""
+    from hermes_cli import kanban_wakes
+
+    try:
+        if not kanban_wakes.gateway_op("gone", row.get("board") or None):
+            return False
+    except (OSError, ValueError, RuntimeError):   # not known: the wake stays
+        return False
+    state.rows.pop(key, None)
+    state.unsaved = True
+    state.ended += 1
+    logger.warning("kanban wake deferred: %s ended, its board was removed (%d since the gateway started)",
+                   key, state.ended)
+    return True
 
 
 async def record(runner: Any, **fields: Any) -> dict:
@@ -521,10 +578,10 @@ async def settle_filtered(d, events, kinds, recorded, wake_downgrade, defer_pend
         await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
 
 
-async def _evaluate_row(row, on):
+async def _evaluate_row(state, key, row, on):
     import asyncio
     from gateway.kanban_watchers_notifier import finish_pending
-    from hermes_cli import kanban_db as kb, kanban_wakes
+    from hermes_cli import kanban_db as kb
 
     recorded = on and row.get("wake_refs")
     if (not on and row.get("wake_refs") and not await finish_pending(row, "reconcile")
@@ -533,7 +590,12 @@ async def _evaluate_row(row, on):
         # Take only an expired claim for this exact payload, after the gate below.
         recorded = True
     if recorded:
-        drop = await asyncio.to_thread(kanban_wakes.gateway_op, "evaluate", row["board"], row=row)
+        try:
+            drop = await asyncio.to_thread(_recorded_drop_reason, row)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            if not on or not await asyncio.to_thread(_ended_with_board, state, key, row):
+                raise
+            drop = "its board was removed"
     else:
         drop = await asyncio.to_thread(_read_drop_reason, kb, row)
     return recorded, drop
@@ -569,7 +631,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     ceiling = ceiling_seconds()
     fired = 0
     dirty = False
-    for key, row in list(state.rows.items()):
+    for key, row in state.ready(on):
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         sub = dict(row.get("sub") or {})
         sub.setdefault("task_id", task_id)
@@ -578,7 +640,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         sub_profile = row.get("sub_profile") or None
         age = now - float(row.get("first_seen") or now)
         try:
-            recorded, drop = await _evaluate_row(row, on)
+            recorded, drop = await _evaluate_row(state, key, row, on)
             try:
                 plat = _Platform(platform_str)
             except ValueError:

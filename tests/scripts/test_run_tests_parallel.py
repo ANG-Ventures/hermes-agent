@@ -776,7 +776,7 @@ def test_files_from_dash_reads_the_list_from_stdin(tmp_path: Path) -> None:
     """--files-from - reads the list from stdin."""
     probe_dir = _make_probe_dir(tmp_path)
 
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    repo_root = _probe_root(tmp_path)  # the runner writes its duration cache into its own checkout
     runner = repo_root / "scripts" / "run_tests_parallel.py"
     proc = subprocess.run(
         [sys.executable, str(runner), "--files-from", "-",
@@ -805,6 +805,7 @@ def test_scratch_root_is_per_user(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(scripts_dir))
     runner = importlib.import_module("run_tests_parallel")
 
+    monkeypatch.delenv("TMPDIR", raising=False)  # a fleet worker's RAM area would win
     # Exercise the non-/var/tmp arm so the probe never mints roots in the real shared dir.
     # (Narrow: on 3.14 ``Path.is_dir()`` itself goes through ``os.path.isdir``.)
     monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))

@@ -52,7 +52,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterator, Optional, Sequence, Tuple
+from typing import Callable, Iterator, Optional, Sequence, Tuple
 
 # GitHub owners whose repos get a shared mirror. Matched case-insensitively
 # (GitHub owners are); the canonical spelling here names the mirror directory.
@@ -423,6 +423,75 @@ def clone(url: str, dest: Optional[str] = None, git_opts: Sequence[str] = ()) ->
         except Exception as exc:  # noqa: BLE001 - the clone itself succeeded
             print(f"kanban clone: pre-push hook NOT armed ({exc})", file=sys.stderr)
     return rc
+
+
+# --- skills-shared/ in a hermes-home clone (card t_75fda1c5) -----------------
+#
+# hermes-home does not track skills-shared/: on the live tree it is a nested clone of hermes-skills, a real
+# directory (hermes-home config/external-roots.json), and CI places one too. A clone without it turned home's
+# tests red. A symlink will not do: home code that resolves its own path then leaves the checkout.
+
+HOME_REPO = ("ANG-Ventures", "hermes-home")
+SKILLS_REPO = "hermes-skills"
+SKILLS_DIR = "skills-shared"
+# Written into the placed clone: the commit it was placed at. The kanban survivor reads it to tell a copy
+# nobody worked in from a nested repository that holds work.
+PLACED_AT = "hermes.placedAt"
+# hermes-home's other untracked roots its tests import: hermes-browsers at the commit this home file pins, at the same
+# paths (card t_499005ff). Real files, as CI places them; home ignores the three paths.
+BROWSERS_REPO = "hermes-browsers"
+BROWSERS_PIN = Path("config") / "hermes-browsers.pin"
+BROWSERS_ROOTS = ("scripts/browsers", "scripts/browsers-gw", "fleet/browsers")
+
+
+def sibling_url(url: str, repo: str) -> Optional[str]:
+    """*repo*'s URL in the form *url* names hermes-home in (a local source: its origin's), else ``None``."""
+    local = local_source(url)
+    url = (_source_origin(local) if local is not None else url).strip()
+    match = _GITHUB_URL.match(url)
+    if not match or not _same_repo(parse_fleet_repo(url), HOME_REPO):
+        return None
+    return url[:match.start("repo")] + repo + url[match.end("repo"):]
+
+
+def place_browsers(url: str, home: Path) -> None:
+    """Move hermes-browsers' roots at *home*'s pin into *home*. The clone they come from is made inside ``.git`` and
+    deleted, so no nested repository is left for the survivor code to refuse."""
+    import tempfile
+
+    pin = (home / BROWSERS_PIN).read_text(encoding="utf-8-sig").strip()
+    with tempfile.TemporaryDirectory(prefix="browsers-", dir=home / ".git") as tmp:
+        made = Path(tmp) / BROWSERS_REPO
+        if clone(url, str(made), ["--quiet", "--no-checkout", "--single-branch", "--no-tags"]) != 0:
+            raise RuntimeError("git clone failed")
+        _must(_git("-C", str(made), "checkout", "--quiet", "--detach", pin), f"checkout of {BROWSERS_PIN} {pin}")
+        for root in BROWSERS_ROOTS:
+            os.replace(made / root, home / root)
+
+
+def mark_placed(dest: Path) -> None:
+    head = _git("-C", str(dest), "rev-parse", "HEAD")
+    _must(head, f"reading HEAD of {dest}")
+    _must(_git("-C", str(dest), "config", PLACED_AT, head.stdout.strip()), f"marking {dest}")
+
+
+def placed_untouched(repo: Path, git: Callable[..., subprocess.CompletedProcess],
+                     clean: Callable[[Path], bool]) -> bool:
+    """True for a placed ``skills-shared`` nobody has worked in: *clean* says so of its files, and it has no commit,
+    branch, tag or stash beyond the commit it was placed at and the remote's main. Any doubt is False, and the
+    survivor code then treats it as any nested repository. *git* and *clean* are the survivor's own readers."""
+    if repo.name != SKILLS_DIR:
+        return False
+    try:
+        placed = git(repo, "config", "--local", "--get", PLACED_AT, check=False)
+        sha = placed.stdout.decode().strip()
+        if placed.returncode or not sha:
+            return False
+        own = git(repo, "rev-list", "-n1", "HEAD", "--exclude=refs/remotes/*", "--all",
+                  "--not", sha, "--remotes=*/main", check=False)
+        return own.returncode == 0 and not own.stdout.strip() and clean(repo)
+    except (OSError, ValueError, subprocess.SubprocessError):   # SurvivorUnavailable is a ValueError
+        return False
 
 
 # --- fleet pre-push chain (card t_a8f5c76b) ---------------------------------

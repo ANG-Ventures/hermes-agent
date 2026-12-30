@@ -19,11 +19,11 @@ async def test_cancel_during_the_terminal_commit_keeps_the_completed_snapshot(ap
     entered, release = threading.Event(), threading.Event()
     real_put = store.put
 
-    def slow_put(response_id, data):
+    def slow_put(response_id, data, **kwargs):
         if data.get('response', {}).get('status') == 'completed':
             entered.set()
             release.wait(5)
-        return real_put(response_id, data)
+        return real_put(response_id, data, **kwargs)
 
     store.put = slow_put
     stream = _ResponsesStream(api, _Sink(), response_id='resp_cancel', model='m', created_at=0,

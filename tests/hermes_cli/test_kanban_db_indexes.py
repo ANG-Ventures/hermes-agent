@@ -7,13 +7,15 @@ Pinned on a real sqlite board:
 * the three tick queries plan as ``SEARCH ... USING INDEX`` on them (the SQL is captured from the real
   functions, not copied here);
 * the after-merge PR-less release starts from the open children and returns the same rows as the old
-  parent-first query on a board with closed parents and children in every status.
+  parent-first query on a board with closed parents and children in every status;
+* ``card_home_fields`` looks a card's creator up in that card's events (t_a5dfbca5).
 """
 
 from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -195,3 +197,76 @@ def test_prless_release_releases_only_the_open_child(kanban_home):
         assert am.release_prless_closed_parents(conn) == [(parent, open_child)]
         assert kb.parent_links(conn, open_child) == [(parent, kb.LINK_KIND_DERIVED_FROM)]
         assert kb.parent_links(conn, done_child) == [(parent, kb.LINK_KIND_AFTER_MERGE)]
+
+
+# The creator lookup of ``card_home_fields`` before t_a5dfbca5: the reference for its values.
+_OLD_CREATOR = ("SELECT COALESCE(creator_session_id, (SELECT actor_session_id FROM task_events "
+                "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1)) FROM tasks WHERE id = ?")
+
+
+def _bare_cards(conn, ids) -> list[SimpleNamespace]:
+    conn.executemany("INSERT INTO tasks (id, title, status, created_at) VALUES (?, 'card', 'ready', 1)",
+                     [(i,) for i in ids])
+    return [SimpleNamespace(id=i) for i in ids]
+
+
+def _event(conn, task_id: str, kind: str, actor: str | None) -> None:
+    conn.execute("INSERT INTO task_events (task_id, kind, actor_session_id, created_at) VALUES (?, ?, ?, 1)",
+                 (task_id, kind, actor))
+
+
+@pytest.mark.parametrize("partial_index", [True, False], ids=["current-board", "no-partial-index"])
+def test_card_home_fields_reads_events_per_card(kanban_home, partial_index):
+    """The creator lookup seeks one card's events; it never walks every ``created`` event per card."""
+    with kb.connect_closing() as conn:
+        cards = _bare_cards(conn, [f"t_{n:08x}" for n in range(3000)])
+        for card in cards:
+            _event(conn, card.id, "created", f"session-{card.id}")
+        if not partial_index:
+            conn.execute("DROP INDEX idx_events_non_heartbeat")
+        sql = _captured(conn, lambda: kb.card_home_fields(conn, cards[:900]), "FROM task_events")
+        steps = [s for s in _plan(conn, sql) if "task_events" in s]
+        assert len(steps) == 1 and steps[0].startswith("SEARCH") and "(task_id=?" in steps[0], steps
+        homes = kb.card_home_fields(conn, cards)
+    assert {i: h["creator_session_id"] for i, h in homes.items()} == {c.id: f"session-{c.id}" for c in cards}
+
+
+@pytest.mark.parametrize("partial_index", [True, False], ids=["current-board", "no-partial-index"])
+def test_backfill_task_actors_reads_events_per_card(kanban_home, partial_index, monkeypatch):
+    monkeypatch.setattr(kb._actors, "load", lambda _path: kb._actors.FALLBACK)
+    with kb.connect_closing() as conn:
+        if not partial_index:
+            conn.execute("DROP INDEX idx_events_non_heartbeat")
+        sql = _captured(conn, lambda: kb.backfill_task_actors(conn), "FROM task_events")
+        steps = [s for s in _plan(conn, sql) if "task_events" in s]
+    assert len(steps) == 1 and steps[0].startswith("SEARCH") and "(task_id=?" in steps[0], steps
+
+
+@pytest.mark.parametrize("partial_index", [True, False], ids=["current-board", "no-partial-index"])
+def test_card_home_fields_creator_is_the_first_created_event(kanban_home, partial_index):
+    with kb.connect_closing() as conn:
+        cards = _bare_cards(conn, ["t_once", "t_twice", "t_null_first", "t_no_created", "t_no_events", "t_column"])
+        for task_id, kind, actor in (
+            ("t_twice", "heartbeat", "beat"), ("t_twice", "claimed", "claimer"), ("t_twice", "created", "first"),
+            ("t_once", "created", "only"), ("t_twice", "created", "second"), ("t_null_first", "created", None),
+            ("t_null_first", "created", "late"), ("t_no_created", "claimed", "claimer"),
+            ("t_column", "created", "event"),
+        ):
+            _event(conn, task_id, kind, actor)
+        conn.execute("UPDATE tasks SET creator_session_id = 'column' WHERE id = 't_column'")
+        if not partial_index:
+            conn.execute("DROP INDEX idx_events_non_heartbeat")
+        old = {c.id: conn.execute(_OLD_CREATOR, (c.id,)).fetchone()[0] for c in cards}
+        got = {i: h["creator_session_id"] for i, h in kb.card_home_fields(conn, cards).items()}
+        assert got == old == {"t_once": "only", "t_twice": "first", "t_null_first": None, "t_no_created": None,
+                              "t_no_events": None, "t_column": "column"}
+
+
+def test_card_home_fields_without_the_event_actor_column(kanban_home):
+    with kb.connect_closing() as conn:
+        cards = _bare_cards(conn, ["t_event", "t_column"])
+        _event(conn, "t_event", "created", "event")
+        conn.execute("UPDATE tasks SET creator_session_id = 'column' WHERE id = 't_column'")
+        conn.execute("ALTER TABLE task_events DROP COLUMN actor_session_id")
+        homes = kb.card_home_fields(conn, cards)
+    assert {i: h["creator_session_id"] for i, h in homes.items()} == {"t_event": None, "t_column": "column"}

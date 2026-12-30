@@ -95,6 +95,9 @@ def mux(tmp_path, peer):
     (boot / 'config.yaml').write_text(json.dumps(config))
     env = hermes_child_env(('PATH', 'LANG', 'TZ'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(root), PYTHONPATH=str(ROOT),
+               # Every case boots one to three gateways, and importing every first-party module up front is half of a
+               # boot or more. tests/e2e/test_gateway_boot_preload_checkout_move.py owns the preload.
+               HERMES_GATEWAY_BOOT_PRELOAD='0',
                PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     return {'root': root, 'boot': boot, 'env': env, 'config': config, 'log': tmp_path / 'gateway.log'}
 

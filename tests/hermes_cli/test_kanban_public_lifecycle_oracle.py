@@ -35,8 +35,8 @@ REPO = Path(__file__).resolve().parents[2]
 CALL_SITE_MUTANTS = (
     (
         "hermes_cli.kanban", "hermes_cli/kanban.py",
-        "                conn, tid, wake_at=wake_at, actor=author, reason=reason,\n",
-        "                conn, tid, wake_at=wake_at + 1, actor=author, reason=reason,\n",
+        "                conn, tid, wake_at=wake_at, actor=author, reason=reason, wait=getattr(args, \"wait\", None),\n",
+        "                conn, tid, wake_at=wake_at + 1, actor=author, reason=reason, wait=getattr(args, \"wait\", None),\n",
         "schedule_timed",
     ),
     (

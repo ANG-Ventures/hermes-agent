@@ -341,11 +341,15 @@ class TurnEnded(Turn):
     failure_retryable: bool | None = None
     failure_resets_at: int | float | None = None
     failure_attempts: int | None = None
+    provisional: bool | None = None
+    """True when an exit cut the turn short: the turn's own `TurnEnded` may still follow."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InterruptedCleanup(TurnEnded):
-    """A `TurnEnded` from an interrupted exit that supplied no turn ID or exit reason."""
+    """A `TurnEnded` from an interrupted exit that supplied no exit reason and is not the turn's own end:
+    it names no turn, or it is `provisional`.
+    """
 
 
 CloseReason: TypeAlias = Literal["shutdown", "new_session", "expired", "closed"]

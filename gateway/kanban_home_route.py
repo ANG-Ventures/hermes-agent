@@ -25,9 +25,12 @@ subscriber's chat, as before.
 """
 from __future__ import annotations
 
+import logging
 import re
+from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+logger = logging.getLogger(__name__)
 ROUTE_HOME = "home"
 ROUTE_CHANNEL = "channel"
 # Kinds that follow the card home. changes_requested is new here: before this
@@ -122,6 +125,22 @@ def recorded_chat(cid: str):
         raise SessionLookupError(str(exc)) from exc
 
 
+def owner_unsettled(store, cid: str, hosted: set, card: dict, mode: str) -> bool:
+    """The recorded chat is served here and has no owner only until the conversation store, or the session store,
+    catches up. While the chat runs a session here, the store is what is behind: its wake does not age out either."""
+    chat = recorded_chat(cid)
+    if not chat or chat.state != "live" or chat.profile not in hosted or not chat.session_key:
+        return False
+    if store is not None and store.lookup_by_session_key(chat.session_key) is not None:
+        if not all(item.get("held_new_session") for item in card["items"]):   # once, not at every tick
+            logger.info("kanban owner-wake: %s waits for the conversation store to list the new session of %s",
+                        card["task_id"], cid)
+        for item in card["items"]:
+            item["held_new_session"] = True
+        return True
+    return mode == "on" and bool(chat.current_session_id)
+
+
 def chat_row(chat) -> dict:
     import json
 
@@ -130,19 +149,65 @@ def chat_row(chat) -> dict:
                                        "thread_id": chat.thread_id})}
 
 
-def read_session_row(session_id: str) -> Optional[dict]:
+def read_session_row(session_id: str, home: Optional[Path] = None) -> Optional[dict]:
     """Blocking, READ-ONLY state.db lookup (FleetReview #987); worker thread only.
 
-    ``None`` = the read worked and no such session exists. A failed read raises
-    :class:`SessionLookupError`, so a locked state.db never looks like no home."""
+    ``home`` is the profile home to read, the active one when None. Returns ``None`` when the read worked and no
+    such session exists. A failed read raises :class:`SessionLookupError`, so a locked state.db never looks like
+    no home."""
     try:
         from persistence_assembly import open_persistence_reader, profile_scope
 
-        with open_persistence_reader(profile_scope().profile_dir) as store:
+        with open_persistence_reader(home or profile_scope().profile_dir) as store:
             record = store.sessions.get(session_id)
             return None if record is None else record.as_session_row()
     except Exception as exc:
         raise SessionLookupError(f"state.db lookup for {session_id} failed: {exc}") from exc
+
+
+def session_owner_home(session_id: str) -> Optional[Path]:
+    """The home of the profile that owns ``session_id``, which may not be the caller's; None when none does."""
+    from hermes_cli.kanban_db_notify import owner_profile
+    from hermes_cli.profiles import get_profile_dir
+
+    owner = owner_profile(session_id)
+    return get_profile_dir(owner) if owner else None
+
+
+def read_owned_session_row(session_id: str) -> Optional[dict]:
+    """:func:`read_session_row` from the profile that owns the session, else from the active one."""
+    home = session_owner_home(session_id)
+    return read_session_row(session_id, home) if home else read_session_row(session_id)
+
+
+def read_routed_session_id(session_key: Optional[str], home: Optional[Path] = None) -> Optional[str]:
+    """Blocking, READ-ONLY: the session the gateway routes ``session_key`` to now, or ``None``.
+
+    ``home`` is the home of the profile that owns the chat, the active one when None. A key in a named profile's
+    namespace was made by the default profile's multiplexed gateway, which keeps every served profile's routes in
+    its own state.db; an ``agent:main`` key by the gateway that runs from ``home``.
+
+    This is the chat's current session even after ``/resume``, which links no parent. A failed read
+    raises :class:`SessionLookupError`."""
+    if not session_key:
+        return None
+    try:
+        import json
+
+        from gateway.config import gateway_sessions_dir
+        from persistence_assembly import open_persistence_reader, profile_scope
+        from session_keys import profile_from_session_key
+        from hermes_cli.profiles import get_profile_dir
+
+        if (profile_from_session_key(session_key) or "default") != "default":
+            home = get_profile_dir("default")
+        home = home or profile_scope().profile_dir
+        scope = str(gateway_sessions_dir(home).resolve())
+        with open_persistence_reader(home) as store:
+            entry = store.routing.load_routing_entries(routing_scope=scope).get(session_key)
+        return json.loads(entry).get("session_id") if entry else None
+    except Exception as exc:
+        raise SessionLookupError(f"gateway route lookup for {session_key} failed: {exc}") from exc
 
 
 class HomeCache:

@@ -32,6 +32,8 @@ _DB_LOCK = threading.Lock()
 # A restart authorizes the reserved attempt even when boot must defer it.
 # Only this process can claim its adoptions; another restart re-adopts them.
 _deferred_boot_claims: set[str] = set()
+# Claims this process holds (``spend=False``) whose attempt is not spent yet: ``spend_claim`` does it.
+_unspent_claims: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -291,6 +293,7 @@ def mark_delivered(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
         _deferred_boot_claims.discard(obligation_id)
+        _unspent_claims.discard(obligation_id)
 
 
 def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str] = None,
@@ -299,6 +302,7 @@ def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str
         store.coordination.mark_obligation_failed(
             obligation_id=obligation_id, error=error, error_kind=error_kind, retry_after=retry_after)
         _deferred_boot_claims.discard(obligation_id)
+        _spend_claim(store, obligation_id)
     try:
         report_failed_day()
     except Exception as exc:  # visibility only: never let it touch the send path
@@ -358,17 +362,38 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
     if started is None:
         return False
     with _DB_LOCK, _store() as store:
-        return store.coordination.release_runtime_obligation_claim(
-            obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started))
+        released = store.coordination.release_runtime_obligation_claim(
+            obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started),
+            refund=obligation_id not in _unspent_claims)
+        _unspent_claims.discard(obligation_id)
+        return released
 
 
-def _routing_snapshot(metadata: Optional[dict]) -> dict[str, str]:
-    """Persist only the routing discriminators, never arbitrary outbound metadata."""
-    return {key: value for key in ("scope_id", "user_id", "profile")
-            if isinstance(value := (metadata or {}).get(key), str) and value.strip()}
+def spend_claim(obligation_id: str) -> None:
+    """Spend the attempt of a ``spend=False`` claim, once: its request starts now."""
+    with _DB_LOCK, _store() as store:
+        _spend_claim(store, obligation_id)
 
 
-def _decode_routing_snapshot(raw: Optional[str]) -> dict[str, str]:
+def _spend_claim(store, obligation_id: str) -> None:
+    if obligation_id in _unspent_claims:
+        pid, started = _owner_stamp()
+        store.coordination.spend_obligation_attempt(
+            obligation_id=obligation_id, owner=OwnerStamp(pid=pid, started_at=started))
+        _unspent_claims.discard(obligation_id)
+
+
+def _routing_snapshot(metadata: Optional[dict]) -> dict[str, Any]:
+    """Persist only the routing discriminators and, for an attachment's row, which file it is
+    (``base_attachment_ledger``), never arbitrary outbound metadata."""
+    snapshot: dict[str, Any] = {key: value for key in ("scope_id", "user_id", "profile")
+                                if isinstance(value := (metadata or {}).get(key), str) and value.strip()}
+    if isinstance(attachment := (metadata or {}).get("attachment"), dict):
+        snapshot["attachment"] = attachment
+    return snapshot
+
+
+def _decode_routing_snapshot(raw: Optional[str]) -> dict[str, Any]:
     try:
         value = json.loads(raw) if raw else None
     except (TypeError, ValueError):
@@ -395,7 +420,7 @@ def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
 
 
 def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Optional[set] = None,
-                      deliverable_targets: Optional[set] = None) -> list[dict[str, Any]]:
+                      deliverable_targets: Optional[set] = None, spend: bool = True) -> list[dict[str, Any]]:
     """Claim undelivered rows owned by dead processes; return them for redelivery.
 
     Claiming atomically re-stamps the owner to THIS process, moves the row to 'attempting' and increments
@@ -413,8 +438,13 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
     like any other claimed row, but must not send it; the flood
     timer does once the wait has passed. A legacy row without ``adapter_profile`` is normalised to
     ``'default'`` on claim or adoption (the caller only accepts such rows when it is not multiplexed),
-    because the runtime sweep matches profiles exactly and could otherwise never claim it."""
+    because the runtime sweep matches profiles exactly and could otherwise never claim it.
+
+    ``spend=False`` is for rows that are queued: they may wait long for their turn or for the adapter's lock, and
+    if this process dies first the next boot must still send them, a last attempt too. ``spend_claim`` spends the
+    attempt when the request starts."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
+    spend = spend or started is None  # a later spend needs the exact owner
     with _DB_LOCK, _store() as store:
         # Owners are probed between the owner read and the sweep's write; an owner left out counts as live.
         dead = frozenset(owner for owner in store.coordination.list_obligation_owners()
@@ -423,8 +453,10 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
             now=now,
             deliverable_platforms=None if deliverable_platforms is None else frozenset(deliverable_platforms),
             deliverable_targets=None if deliverable_targets is None else frozenset(deliverable_targets),
-            owner=OwnerStamp(pid=pid, started_at=started), dead_owners=dead)
+            owner=OwnerStamp(pid=pid, started_at=started), dead_owners=dead, spend=spend)
         for row in claimed:
+            if not spend and not row.adopted:
+                _unspent_claims.add(row.obligation_id)
             if row.adopted and row.attempts == MAX_ATTEMPTS - 1 and row.not_before is not None:
                 _deferred_boot_claims.add(row.obligation_id)
     return [_claimed_dict(row) for row in claimed]
@@ -432,7 +464,7 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
 
 def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
                              profile: Optional[str] = None,
-                             relay_reconnected: bool = False) -> list[dict[str, Any]]:
+                             relay_reconnected: bool = False, spend: bool = True) -> list[dict[str, Any]]:
     """Claim this process's failed rows that are due for another send, for one adapter.
 
     ``profile`` scopes multiplexed gateways to the bot identity that owned the failed send (``None`` =
@@ -442,7 +474,7 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
     that gap without weakening ownership: only rows stamped to this exact process instance, only rows
     past their ``retry_not_before`` deadline, same attempts/staleness bounds, every update guarded by the
     prior owner stamp and ``failed`` state. Claimed rows always carry a marker (the failed send's ack is not safe to
-    infer): the reconnect one, or the rate-limit one for a flood-refused row."""
+    infer): the reconnect one, or the rate-limit one for a flood-refused row. ``spend``: ``sweep_recoverable``."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     if started is None:  # PID alone cannot distinguish this process from a stale row left after PID
         return []        # reuse; runtime replay is optional, so fail closed (startup recovery remains).
@@ -464,7 +496,9 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
                                     last_error=row.last_error, attempts=row.attempts, not_before=not_before,
                                     error_kind=row.error_kind, retry_after=row.retry_after))
         claimed = store.coordination.sweep_failed_obligations_for_runtime(
-            platform, now=now, profile=profile, owner=owner, due=due)
+            platform, now=now, profile=profile, owner=owner, due=due, spend=spend)
+        if not spend:
+            _unspent_claims.update(row.obligation_id for row in claimed)
     return [_claimed_dict(row) for row in claimed]
 
 

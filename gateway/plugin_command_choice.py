@@ -35,7 +35,7 @@ def chat_choices(runner, source, session_key: str):
 
 
 def _ask_chat(runner, source, session_key, loop, question, labels) -> Optional[str]:
-    from gateway.run_turn_runner_clarify_delivery import _clarify_send_then_wait, text_fallback_coro
+    from gateway.run_turn_runner_clarify_delivery import _clarify_send_then_wait, retire_card, text_fallback_coro
     from approval import clarify_gateway
     adapter = runner._delivery_adapter_for(source)
     if adapter is None:
@@ -54,13 +54,9 @@ def _ask_chat(runner, source, session_key, loop, question, labels) -> Optional[s
     card = asyncio.run_coroutine_threadsafe(adapter.send_clarify(**send), loop)
     response, answered = _clarify_send_then_wait(card, clarify_id=clarify_id, session_key=session_key,
                                                  clarify_mod=clarify_gateway, fallback=fallback)
-    if answered:
-        return response
-    retire = getattr(type(adapter), "retire_clarify_card", None)
-    if callable(retire):  # a persistent card must stop looking answerable
-        from gateway.run_turn_runner import _clarify_expired_notice
-        asyncio.run_coroutine_threadsafe(retire(adapter, clarify_id, _clarify_expired_notice()), loop)
-    return None
+    if (retired := retire_card(adapter, clarify_id, response, answered)) is not None:
+        asyncio.run_coroutine_threadsafe(retired, loop)
+    return response if answered else None
 
 
 def viewer_choices(live, session_id: str, owner: Optional[str] = None):

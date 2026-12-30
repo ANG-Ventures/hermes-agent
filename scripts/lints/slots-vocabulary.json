@@ -16,11 +16,11 @@
     }
   ],
   "baseline": {
-    "hermes_cli/kanban_headroom.py": 12,
+    "hermes_cli/kanban_headroom.py": 9,
     "hermes_cli/kanban_load_gate.py": 8,
-    "hermes_cli/kanban_placement_diag.py": 7,
+    "hermes_cli/kanban_placement_diag.py": 6,
     "hermes_cli/kanban_placement_reasons.py": 1,
-    "hermes_cli/kanban_placement_view.py": 10,
+    "hermes_cli/kanban_placement_view.py": 7,
     "hermes_cli/kanban_worker_pool.py": 63,
     "hermes_cli/placement_ledger.py": 3,
     "hermes_cli/allocation_policy.py": 9

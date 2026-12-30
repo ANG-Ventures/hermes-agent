@@ -5,6 +5,8 @@ Drives the actual CapturePipeline (real queue + drain worker + certified gate) a
 mem0 server, using a THROWAWAY user_id so nothing pollutes Ace's real memories. Proves the whole
 client path works end-to-end (not just the unit fakes), then cleans up.
 
+mem0.ace is stopped since 2026-12-25 (the fleet's store is Hindsight), so this fails until a rollback.
+
 Run on the Mac Studio (where mem0.json + the CA bundle live):
   PYTHONPATH=<worktree> venv/bin/python live_e2e_capture.py
 """

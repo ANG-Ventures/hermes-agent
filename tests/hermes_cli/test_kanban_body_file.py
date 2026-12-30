@@ -43,10 +43,11 @@ def test_create_body_file_path_is_byte_exact(kanban_home, tmp_path):
         assert HOSTILE.strip() in kb.get_task(conn, created["id"]).body
 
 
-def test_create_body_file_stdin(kanban_home, monkeypatch):
+def test_create_body_file_stdin(kanban_home, monkeypatch, capsys):
     import io
     monkeypatch.setattr("sys.stdin", io.StringIO(HOSTILE))
-    created = json.loads(kc.run_slash("--board default create 't' --assignee alice --body-file - --json"))
+    assert _cli(["--board", "default", "create", "t", "--assignee", "alice", "--body-file", "-", "--json"]) == 0
+    created = json.loads(capsys.readouterr().out)
     with kb.connect() as conn:
         # create_task prepends an origin stamp; the payload itself is literal.
         assert HOSTILE.strip() in kb.get_task(conn, created["id"]).body
@@ -65,7 +66,7 @@ def test_comment_body_file_stdin(kanban_home, monkeypatch):
     import io
     tid = json.loads(kc.run_slash("--board default create 't' --assignee alice --json"))["id"]
     monkeypatch.setattr("sys.stdin", io.StringIO(HOSTILE))
-    kc.run_slash(f"comment {tid} --body-file -")
+    assert _cli(["comment", tid, "--body-file", "-"]) == 0
     with kb.connect() as conn:
         bodies = [c.body for c in kb.list_comments(conn, tid)]
     assert HOSTILE.strip() in bodies

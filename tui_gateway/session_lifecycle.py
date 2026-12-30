@@ -544,11 +544,15 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     with _session_profile_runtime_scope(session):
         if agent is not None:
             with contextlib.suppress(Exception):
+                from agent.turn_finalizer import open_turn
                 from hermes_cli.lifecycle import invoke_hook
-                invoke_hook(
-                    "on_session_end", completed=False, interrupted=True,
-                    session_id=getattr(agent, "session_id", None) or session.get("session_key", ""),
-                    model=getattr(agent, "model", "unknown"), platform=getattr(agent, "platform", None) or "tui")
+                # Mostly closed between turns: then the hook names no turn.
+                with open_turn(agent) as turn:
+                    invoke_hook("on_session_end", **{
+                        "completed": False, "interrupted": True,
+                        "session_id": getattr(agent, "session_id", None) or session.get("session_key", ""),
+                        "model": getattr(agent, "model", "unknown"),
+                        "platform": getattr(agent, "platform", None) or "tui", **(turn or {})})
         if agent is not None and history and hasattr(agent, "commit_memory_session"):
             with contextlib.suppress(Exception):
                 agent.commit_memory_session(history)

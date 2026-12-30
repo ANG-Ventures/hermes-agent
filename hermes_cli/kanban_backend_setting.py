@@ -39,6 +39,7 @@ from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
 from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
+from hermes_cli.kanban_linear_switch import as_seen
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -115,6 +116,12 @@ def _profile_writes_backend() -> bool:
 
 
 def _board_owner_kanban_section() -> dict:
+    """:func:`owner_section_as_written` as every reader but the switch sees it: a board that ``linear-off`` switched off
+    is on ``hermes`` (:mod:`hermes_cli.kanban_linear_switch`), whatever the file says."""
+    return as_seen(owner_section_as_written())
+
+
+def owner_section_as_written() -> dict:
     """The board owner's ``kanban`` section as written (managed overlay applied, NO ``${VAR}``
     expansion: the value is validated literally, the same in every profile). Raises when unparseable."""
     from hermes_cli import kanban_db as kb
@@ -231,10 +238,11 @@ def person_edits(entry: Any) -> bool:
     its issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
     (t_9ff7880c, t_f5ea1a40): what a person changes beside a mark, or while a split receipt of ours is open, cannot always
     be told apart from our own text, and every profile can leave such a receipt. Nor on one that ever had masks: its first
-    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``)."""
+    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``). Nor on one
+    that takes in people's issues, not even with an empty list (t_f96b8f73), or has a card of one (``refusal`` there)."""
     on = _switch(entry, PERSON_EDITS_KEY)
-    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY):
-        if on and entry.get(key):
+    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY, INTAKE_KEY, INTAKE_SCOPE_KEY, MORATORIUM_INTAKE_KEY):
+        if on and entry.get(key) not in (None, False):
             raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(entry[key]).lower()} cannot have "
                              f"{PERSON_EDITS_KEY}; remove {PERSON_EDITS_KEY} from its entry")
     return on

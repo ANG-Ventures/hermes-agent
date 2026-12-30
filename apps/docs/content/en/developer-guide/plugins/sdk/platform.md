@@ -96,6 +96,14 @@ Run `read(*args)`, the adapter's own look at raw input. Never raises: a failure 
 CardAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 ```
 
+### CardAdapter.read_receipts [#card-adapter-read-receipts]
+
+Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. Never raises.
+
+```python
+CardAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any) -> None
+```
+
 ### CardAdapter.note_inbound [#card-adapter-note-inbound]
 
 Call where all input of the platform passes, before any filter, merge or queue. `idle`: how many seconds ago it was, for input that the platform repeats at a connect. Never raises.
@@ -464,6 +472,14 @@ Run `read(*args)`, the adapter's own look at raw input. Never raises: a failure 
 
 ```python
 PluginAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
+```
+
+### PluginAdapter.read_receipts [#plugin-adapter-read-receipts]
+
+Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. Never raises.
+
+```python
+PluginAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any) -> None
 ```
 
 ### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]

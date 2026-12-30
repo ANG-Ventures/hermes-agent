@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 
 import gateway.run as gateway_run
+from agent.gateway_notice import GATEWAY_NOTICE_OPEN
 from agent.prompt_builder import STEER_MARKER_OPEN
 from agent.tool_dispatch_helpers import make_tool_result_message
 from gateway.run import _build_gateway_agent_history
@@ -61,7 +62,7 @@ def _run_turn(agent, user_text, history, responses, *, steer=None, **kwargs):
 
     def _execute(assistant_message, messages, effective_task_id, api_call_count=0):
         if steer:
-            assert agent.steer(steer)
+            assert steer(agent)
         for tc in assistant_message.tool_calls:
             messages.append(make_tool_result_message("web_search", '{"output": "ok"}', tc.id))
             agent._flush_messages_to_session_db(messages)
@@ -76,7 +77,17 @@ def _run_turn(agent, user_text, history, responses, *, steer=None, **kwargs):
     return sent
 
 
-def test_steer_timestamp_replay_is_prefix_stable(tmp_path):
+def _steer(agent):
+    return agent.steer(STEER)
+
+
+def _notice(agent):
+    """The gateway's hand-over of the owner's answer: a queued wake's commit (``gateway.owner_inbox_steer``)."""
+    return agent.steer_ref(lambda: agent.add_gateway_notice(STEER) or True)
+
+
+@pytest.mark.parametrize(("joins", "opener"), [(_steer, STEER_MARKER_OPEN), (_notice, GATEWAY_NOTICE_OPEN)])
+def test_steer_timestamp_replay_is_prefix_stable(tmp_path, joins, opener):
     agent = _make_agent()
     db_path = tmp_path / "state.db"
     session_id = "steer-ts-append-only"
@@ -90,10 +101,10 @@ def test_steer_timestamp_replay_is_prefix_stable(tmp_path):
                            tool_calls=[_mock_tool_call(name="web_search", call_id="c1")]),
             _mock_response(content="DONE"),
         ],
-        steer=STEER, persist_user_message=persist_text, persist_user_timestamp=persist_ts,
+        steer=joins, persist_user_message=persist_text, persist_user_timestamp=persist_ts,
     )
     steer_sent = [m for m in sent_n[-1]["messages"] if m.get("role") == "user" and STEER in str(m.get("content"))]
-    assert steer_sent and steer_sent[0]["content"].startswith(STEER_MARKER_OPEN)
+    assert steer_sent and steer_sent[0]["content"].startswith(opener)
 
     history = _reload_replay(db_path, session_id)
     api_text, persist_text, persist_ts = gateway_run._compose_inbound_user_turn("next question")

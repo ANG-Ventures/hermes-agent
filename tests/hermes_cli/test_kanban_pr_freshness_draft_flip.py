@@ -38,7 +38,7 @@ def _gh(head_ref, *, draft=True):
             return {"behind_by": 0, "ahead_by": 1}
         if path.endswith("check-runs?per_page=100"):
             return {"check_runs": [{"status": "completed", "conclusion": "skipped"}]}
-        if path.endswith("/status"):
+        if path.split("?")[0].endswith("/status"):
             return {"state": "success", "total_count": 1}
         return None
     gh.calls = calls
@@ -122,7 +122,7 @@ def _gh_two(drafts: dict, runs: list):
             return {"behind_by": 0, "ahead_by": 1}
         if path.endswith("check-runs?per_page=100"):
             return {"check_runs": runs}
-        if path.endswith("/status"):
+        if path.split("?")[0].endswith("/status"):
             return {"state": "success", "total_count": 1}
         return None
     return gh
@@ -431,7 +431,7 @@ def test_e2e_partial_flip_record_persists_across_handoffs(board, monkeypatch):
             return {"behind_by": 0, "ahead_by": 1}
         if path.endswith("check-runs?per_page=100"):
             return {"check_runs": state["runs"]}
-        if path.endswith("/status"):
+        if path.split("?")[0].endswith("/status"):
             return {"state": "success", "total_count": 1}
         return None
     armed = []

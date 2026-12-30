@@ -209,57 +209,6 @@ def _home_thread_from_source(source) -> Optional[str]:
 # below the sessions that actually go slow.
 _COMPRESS_PROGRESS_ACK_MIN_MESSAGES = 200
 
-# Default for ``model.stale_code_switch_guard``. The guard trades a rare
-# annoyance (a refused /model in the window between a deploy and a restart) for
-# a mid-conversation ImportError crash, so it ships ON; operators who deploy
-# often and accept the crash risk can turn it off in config.yaml.
-_STALE_CODE_SWITCH_GUARD_DEFAULT = True
-
-
-def _stale_code_switch_guard_enabled() -> bool:
-    """Runtime-read toggle for the model-switch stale-code guard.
-
-    Reads ``model.stale_code_switch_guard`` from ``config.yaml`` on every call
-    (no restart needed to flip it). A missing key, a malformed section, or any
-    read failure uses the safe default (guard ON) — a config problem must never
-    silently disarm a crash guard.
-    """
-    try:
-        from hermes_cli.config import read_raw_config
-
-        raw = read_raw_config() or {}
-        model_cfg = raw.get("model", {}) if isinstance(raw, dict) else {}
-        if not isinstance(model_cfg, dict):
-            logger.warning(
-                "Malformed model config section while reading "
-                "stale_code_switch_guard; defaulting to enabled"
-            )
-            return _STALE_CODE_SWITCH_GUARD_DEFAULT
-        value = model_cfg.get(
-            "stale_code_switch_guard", _STALE_CODE_SWITCH_GUARD_DEFAULT
-        )
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized in {"true", "1", "yes", "on"}:
-                return True
-            if normalized in {"false", "0", "no", "off"}:
-                return False
-        logger.warning(
-            "Malformed model.stale_code_switch_guard (%r); defaulting to enabled",
-            value,
-        )
-        return _STALE_CODE_SWITCH_GUARD_DEFAULT
-    except Exception as exc:
-        logger.warning(
-            "Could not read model.stale_code_switch_guard; defaulting to "
-            "enabled (error=%s)",
-            type(exc).__name__,
-        )
-        return _STALE_CODE_SWITCH_GUARD_DEFAULT
-
-
 def _with_resolved_route(label: str, result: Any) -> str:
     """Append the resolved ``provider/model`` pair to a /model confirmation.
 
@@ -856,7 +805,7 @@ class GatewaySlashCommandsMixin(
         session_key = session_entry.session_key
         # A turn the app started while the chat was elsewhere still runs on its own key (/resume).
         run_key = chat_running_key(self, session_key, session_entry)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
+        reply_stopped = await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
 
         async def _stop(key: str, invalidation_reason: str) -> None:
             note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
@@ -964,7 +913,7 @@ class GatewaySlashCommandsMixin(
         await self._await_stop_durable_targets(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             self._schedule_stop_durable_targets(idle_targets))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # revoked: a pending slash confirmation of this chat was cancelled
-        if revoked or reply_still_sending(self._delivery_adapter_for(source), session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if revoked or reply_stopped or reply_still_sending(self._delivery_adapter_for(source), session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix())
 
         # No running agent for this scope. A status indicator can still be stuck: Slack's persistent
@@ -1997,6 +1946,9 @@ class GatewaySlashCommandsMixin(
         from gateway.approval_actor import opener_authority
         from gateway.run import _hermes_home, _resolve_hermes_bin
         from hermes_cli.config import is_managed, format_managed_message
+        from hermes_cli.update_contract import admin_managed_update_notice
+        if notice := await asyncio.to_thread(admin_managed_update_notice):
+            return notice
         # Block non-messaging platforms (API server, webhooks, ACP); plugin platforms with
         # allow_update_command=True are also allowed.
         src = event.source

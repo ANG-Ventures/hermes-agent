@@ -69,8 +69,16 @@ def unknown_words(body: Optional[str], cmap) -> List[str]:
     return [w for w in khc.declared_words(body) if w not in known]
 
 
-def refusal(body: Optional[str], *, fleet_dir: Optional[Path] = None) -> Optional[str]:
+def _declarations(body, conn, task_id):
+    from hermes_cli import kanban_db_attrs as attrs, record_switch
+    if conn is not None and task_id and record_switch.mode("placement") == "on":
+        return attrs.placement_lines(attrs.requirements(conn, task_id))
+    return body
+
+
+def refusal(body: Optional[str], *, fleet_dir: Optional[Path] = None, conn=None, task_id=None) -> Optional[str]:
     """The refusal text for ``body``, or None (no unknown word, or no valid map)."""
+    body = _declarations(body, conn, task_id)
     if not body or not enabled():
         return None
     cmap = _load(fleet_dir)
@@ -96,7 +104,7 @@ def refusal(body: Optional[str], *, fleet_dir: Optional[Path] = None) -> Optiona
 def record_override(conn, task_id: str, body: Optional[str], reason: str, *, verb: str,
                     actor: Optional[str] = None) -> Optional[dict]:
     """One :data:`OVERRIDE_EVENT` when ``body`` really holds unknown words; else nothing."""
-    bad = unknown_words(body, _load(None))
+    bad = unknown_words(_declarations(body, conn, task_id), _load(None))
     if not bad:
         return None
     from hermes_cli import kanban_db as kb
@@ -158,7 +166,7 @@ def wake_stranded(conn, *, now: Optional[int] = None, fleet_dir: Optional[Path] 
             since = _ready_since(conn, row)
             if not since or now - since < after_s:
                 continue
-            words = unknown_words(row["body"], cmap)
+            words = unknown_words(_declarations(row["body"], conn, row["id"]), cmap)
             cause = UNKNOWN_CAUSE
             if not words or _woken(conn, row["id"], cause, since):
                 continue

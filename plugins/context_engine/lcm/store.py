@@ -27,9 +27,8 @@ from .db_bootstrap import (
     integrity_flagged,
     is_migration_step_complete,
     mark_migration_step_complete,
-    refuse_schema_version_too_new,
 )
-from .migrate_once import migrate_once
+from .migrate_once import Opening, index_wants_a_look, migrate_once
 from .config import LCMConfig
 from .host_uid_columns import ensure_host_uid_columns, host_uid_values
 from .tail_check import maybe_check_store_tail
@@ -360,7 +359,6 @@ class MessageStore:
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = ""):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         ensure_lcm_file_permissions(self.db_path)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         self._hermes_home = hermes_home or str(self.db_path.parent)
@@ -393,8 +391,10 @@ class MessageStore:
 
     def _init_db(self):
         self._conn = guard_connection(sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False))
-        refuse_schema_version_too_new(self._conn)
-        configure_connection(self._conn)
+        assert self._conn is not None
+        conn = self._conn
+        opening, index = Opening(conn, self.db_path, "messages"), build_message_fts_spec()
+        configure_connection(conn)
         # Fork (t_ba5a93d0): keep this connection's temp storage in RAM. Every ingest INSERT runs
         # the msg_fts_insert trigger inside the batch transaction, so SQLite gives it a statement
         # journal, and past 64 KiB that journal spilled to an etilqs_* file: ~10.6 GB/day of SSD
@@ -406,6 +406,9 @@ class MessageStore:
         # After an unclean gateway exit, read back the tail the last checkpoints
         # wrote before any schema write touches it (t_6314cc2f). Bounded, never raises.
         self.tail_health = maybe_check_store_tail(self._conn, self.db_path, self._hermes_home)
+        if opening.known and not index_wants_a_look(conn, index):
+            self._backfill_search_content()
+            return
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -452,17 +455,14 @@ class MessageStore:
         #     session silently fell back to the built-in compressor).
         self._ensure_search_content_column()
         self._backfill_search_content()
-        ensure_external_content_fts(
-            self._conn,
-            build_message_fts_spec(),
-        )
-        assert self._conn is not None
-        migrate_once(self._conn)
+        repair = ensure_external_content_fts(conn, index)
+        migrate_once(conn)
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
-        ensure_host_uid_columns(self._conn)
-        self._conn.commit()
+        ensure_host_uid_columns(conn)
+        conn.commit()
+        opening.finish(index, repair)
         ensure_lcm_file_permissions(self.db_path)
 
     def _ensure_search_content_column(self) -> None:

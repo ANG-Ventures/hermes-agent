@@ -567,6 +567,7 @@ def stop_managed_turns(runner, reason=None):
     signalled = 0
     for authority in _authorities(runner):
         authority._stop_hands_off = True
+        authority.drain_budget_spent = True  # only reached past the drain: no reply is waited for (``reply_waits_over``)
         signalled += stop_authority_turns(authority, reason=reason)
     return signalled
 

@@ -11,6 +11,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 
+# Stored answers are read back here, which needs the home's state.db.
+pytestmark = pytest.mark.usefixtures("home_state_db")
+
 WAV = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 64).decode()
 CORE = {"type": "input_audio", "input_audio": {"data": WAV, "format": "wav"}}
 

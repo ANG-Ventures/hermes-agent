@@ -56,7 +56,16 @@ def checker_loaded() -> Iterator[None]:
         _LOADED.reset(token)
 
 
-def validate_fields(conn, fields) -> None:
+def body_now(conn, task_id: str) -> str:
+    """The card's body before an edit, for ``validate_fields(previous_body=...)``."""
+    from hermes_cli import kanban_db as kb
+    task = kb.get_task(conn, task_id)
+    return (task.body if task else None) or ""
+
+
+def validate_fields(conn, fields, *, previous_body: Optional[str] = None) -> None:
+    """Raise ValueError with the checker's refusal of ``fields``. ``previous_body``: the body an edit replaces; the
+    checker's operator-read-mint rule judges only an edit that adds the line (t_6f7520dd)."""
     # RULING_CITATION_LINT=0 turns off the citation rule and the broken-checker
     # refusal, not the checker's merge-hold-body rule (own off switch in
     # hermes-home: state/merge-hold-body.off; t_d478320e).
@@ -80,7 +89,9 @@ def validate_fields(conn, fields) -> None:
             rule = getattr(module, "merge_hold_body", None)
             reason = next((r for _, text in fields if rule and (r := rule(text))), None)
         else:
-            reason = module.check_fields(fields, comment_cites)
+            # a checker from before t_6f7520dd has neither the constant nor the parameter
+            extra = {"previous_body": previous_body} if getattr(module, "TAKES_PREVIOUS_BODY", False) else {}
+            reason = module.check_fields(fields, comment_cites, **extra)
     except Exception as exc:
         if disabled:
             return

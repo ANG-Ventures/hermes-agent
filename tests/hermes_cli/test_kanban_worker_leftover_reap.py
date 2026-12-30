@@ -413,3 +413,42 @@ def test_a_card_reopened_during_the_recheck_keeps_its_process(conn, tmp_path, wa
     with scan.shared({}):
         assert kb.sweep_terminal_workspace_orphans(conn, root=root, grace=2.0, min_terminal_age=0, notify=False) == {}
     assert kb._pid_alive(pid)
+
+
+def test_a_directory_that_cannot_be_resolved_costs_the_walk_only_that_process(tmp_path, monkeypatch):
+    """Prism 8ca129328cd1: the cwd was read, and looking its path up hangs (a dead mount). The walk holds the lock of
+    every board's sweep, so the lookup belongs in the probe child."""
+    import hermes_proc_cwd
+
+    dirs = [tmp_path / name for name in ("before", "dead-mount", "after")]
+    for d in dirs:
+        d.mkdir()
+    dead, real = os.path.realpath(dirs[1]), os.path.realpath
+
+    def realpath(path, *args, **kwargs):
+        assert str(path) != dead, "the walk looked the path up in its own process"
+        return real(path, *args, **kwargs)
+
+    procs = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], cwd=d) for d in dirs]
+    monkeypatch.setenv("T_DEAD_PATH", dead)
+    monkeypatch.setattr(hermes_proc_cwd, "_PROBE_CHILD", (
+        "import os, time\n"
+        "_real = os.path.realpath\n"
+        "os.path.realpath = lambda p: time.sleep(600) if p == os.environ['T_DEAD_PATH'] else _real(p)\n"
+    ) + hermes_proc_cwd._PROBE_CHILD)
+    monkeypatch.setattr(kb.psutil, "process_iter", lambda *a, **k: iter(
+        [SimpleNamespace(pid=p.pid, info={"pid": p.pid, "ppid": 1, "uids": SimpleNamespace(real=os.getuid())})
+         for p in procs]))
+    monkeypatch.setattr(scan, "_last", None)
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    try:
+        started = time.monotonic()
+        with scan.shared({}):
+            found = scan.orphans()
+        assert time.monotonic() - started < 30
+        assert [(o.proc.pid, o.real_cwd) for o in found] == [
+            (procs[0].pid, real(dirs[0])), (procs[2].pid, real(dirs[2]))]
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()

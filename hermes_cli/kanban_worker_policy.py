@@ -25,7 +25,8 @@ import json
 import re
 from typing import Optional
 
-from hermes_cli.kanban_identity import inherited_card
+from hermes_cli import kanban_actors
+from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -128,6 +129,7 @@ def configured_default_assignee() -> str:
     return value.strip()
 
 
+@actor_evaluation()
 def resolve_worker_assignee(
     assignee: str, *, parent_lane: Optional[str] = None,
 ) -> tuple[str, Optional[dict], Optional[str]]:
@@ -213,7 +215,13 @@ def is_placeholder_assignee(name: Optional[str]) -> bool:
     value = (name or "").strip().lower()
     if not value:
         return True
-    return value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
+    old = value in PLACEHOLDER_ASSIGNEES or value.startswith("human:")
+    mode = actor_mode()
+    if mode == "off" or old:
+        return old
+    actor = kanban_actors.resolve(value)
+    reserved = actor.kind in {"person", "operator_agent"} and not actor.spawnable
+    return actor_answer("placeholder", value, old, reserved, mode)
 
 
 class UnknownAssigneeRefused(ValueError, RuntimeError):
@@ -262,19 +270,36 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
        brake stays intact for recursive worker trees).
     """
     worker = inherited_card()
+    # The historical SQL allowlist is an authority ceiling, not an actor registry.
+    # In particular neither aegis nor agora can release triage, even with proof.
     authors = sorted(RULING_AUTHORS)
+    mode = actor_mode()
     for pid in parents or ():
         row = conn.execute(
             "SELECT id, status, assignee FROM tasks WHERE id = ?", (pid,),
         ).fetchone()
         if row is None:
             continue
-        ruling = conn.execute(
-            "SELECT id, author FROM task_comments WHERE task_id = ? AND "
-            "lower(author) IN (" + ",".join("?" * len(authors)) + ") "
-            "ORDER BY id LIMIT 1",
+        fields = "id, author" if mode == "off" else "id, author, actor_proof"
+        comments = conn.execute(
+            f"SELECT {fields} FROM task_comments WHERE task_id = ? AND "
+            "lower(author) IN (" + ",".join("?" * len(authors)) + ") ORDER BY id",
             (pid, *authors),
-        ).fetchone()
+        )
+        ruling = comments.fetchone()
+        if ruling is not None and mode != "off":
+            proven = ruling
+            # Only direct proof counts here. A scoped signing grant never
+            # authorized dispatch, even if its signer is a ruling author.
+            while proven is not None and not (
+                proven["actor_proof"] in ("gateway", "token")
+                and kanban_actors.may_rule(kanban_actors.resolve(proven["author"]), proven["actor_proof"])
+            ):
+                proven = comments.fetchone()
+            if mode == "on":
+                ruling = proven
+            else:
+                actor_answer("ruling", pid, ruling["id"], proven["id"] if proven else None, mode)
         base = {"parent": row["id"], "parent_status": row["status"],
                 "parent_assignee": row["assignee"]}
         if ruling is not None:

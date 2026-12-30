@@ -93,7 +93,7 @@ def test_a_turn_that_ends_right_after_a_sweep_is_still_asked_about(ledger, monke
     from plugins.blackbox import duet_late
     end, row, sweep, owed = ledger
     owed["t2"] = [_late(2, 4.2372)]
-    swept, ended = threading.Event(), threading.Event()
+    swept, ending, ended = threading.Event(), threading.Event(), threading.Event()
     real, lock = duet_late.sweep, threading.Lock()
 
     def once(url):
@@ -108,9 +108,10 @@ def test_a_turn_that_ends_right_after_a_sweep_is_still_asked_about(ledger, monke
 
         def __exit__(self, *exc):
             lock.release()
-            if swept.is_set() and not ended.is_set() and threading.current_thread().name == "blackbox-duet-late":
-                ended.set()
+            if swept.is_set() and not ending.is_set() and threading.current_thread().name == "blackbox-duet-late":
+                ending.set()   # t2's own end takes this lock too
                 end("t2", _step(2))
+                ended.set()   # only now does t2 have a row
     monkeypatch.setattr(duet_late, "sweep", once)
     monkeypatch.setattr(duet_late, "_lock", Lock())
     end("t1", _step(1, "1.0"))

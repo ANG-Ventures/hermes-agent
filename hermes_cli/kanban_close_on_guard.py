@@ -31,6 +31,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Optional
 
+from hermes_cli.kanban_identity import is_machine_author
+
 logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"close-on", re.I)
@@ -124,7 +126,7 @@ def check_comment(author: str, body: str, conn=None, answers_on: Optional[str] =
     a = str(author or "").strip().lower()
     if a.startswith("unverified:"):
         a = a.split(":", 1)[1].strip()
-    if a in MACHINE_AUTHORS:
+    if is_machine_author(a):
         return
     root = _fleet_root()
     if os.path.exists(root / "state" / "close-on-comment-policy-off"):
@@ -420,6 +422,16 @@ def _kernel_can_hold(author: str) -> bool:
     return is_operator_label(a)
 
 
+def comment_can_hold(author: str, body: str) -> bool:
+    """THE fleet's rule for whose comment can hold (``operator_identity.comment_can_hold``: an operator's own words, no
+    automation), or the kernel's author rule when the fleet library is absent or raises."""
+    fn = getattr(_load("operator_identity"), "comment_can_hold", None)
+    try:
+        return bool(fn(author, body)) if fn is not None else _kernel_can_hold(author)
+    except Exception:  # health: allow BLE001 -- fleet code of any version; the kernel rule still answers
+        return _kernel_can_hold(author)
+
+
 def check_hold_author(task_id: str, author: str, body: str) -> None:
     """Raise :class:`HoldAuthorRefused` when ``body`` carries a hold line ``author`` cannot hold with.
 
@@ -428,19 +440,14 @@ def check_hold_author(task_id: str, author: str, body: str) -> None:
     would drop the whole comment, sometimes after the write it records (t_5b3065cf). Stored and logged."""
     if not HOLD_RE.search(body or ""):
         return
-    if str(author or "").strip().lower() in MACHINE_AUTHORS:
+    label = str(author or "").strip().lower()
+    if not label.startswith("unverified:") and is_machine_author(label):
         logger.info("kanban comment by %s on %s quotes a deadman hold line; stored, holds nothing",
                     str(author).strip(), task_id)
         return
-    lib = _load("operator_identity")
-    fn = getattr(lib, "comment_can_hold", None)
-    try:
-        ok = bool(fn(author, body)) if fn is not None else _kernel_can_hold(author)
-    except Exception:  # noqa: BLE001 -- an unreadable fleet predicate falls back to the kernel rule
-        ok = _kernel_can_hold(author)
-    if ok:
+    if comment_can_hold(author, body):
         return
-    is_op = getattr(lib, "is_operator", None)
+    is_op = getattr(_load("operator_identity"), "is_operator", None)
     try:
         author_ok = bool(is_op(author)) if is_op is not None else False
     except Exception:  # noqa: BLE001 -- unreadable: fall back to the author message

@@ -1699,6 +1699,7 @@ export const frOverrides = {
     about: {
       updates: 'Mises à jour',
       channel: frUpdateChannel,
+      adminManaged: 'Les mises à jour de cet ordinateur sont installées par votre administrateur',
       prestageTitle: 'Préparer les mises à jour en arrière-plan',
       prestageDesc: 'Télécharger et préparer les mises à jour pendant que Hermes tourne pour un redémarrage en quelques secondes.',
       prestageFailed: 'Impossible d’enregistrer le réglage de préparation en arrière-plan'

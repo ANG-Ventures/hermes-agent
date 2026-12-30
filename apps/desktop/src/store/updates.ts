@@ -21,6 +21,7 @@ import type {
 } from '@/global'
 import { checkHermesUpdate, getActionStatus, setHermesUpdateChannel, updateHermes } from '@/hermes'
 import { translateNow } from '@/i18n'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { persistString, storedString } from '@/lib/storage'
 import {
   $backendUpdateWait,
@@ -292,6 +293,11 @@ function isInstallMethodToastSnoozed(): boolean {
  * doesn't nag on every thread switch.
  */
 export function reportBackendContract(contract: number | undefined, protocol?: string): void {
+  // Both warnings only ask the user to update, which a managed build leaves to its administrator.
+  if (adminManagesUpdates()) {
+    return
+  }
+
   // A canonical gateway speaks exactly the protocol this build targets. An
   // unknown explicit protocol must not fall back to a legacy version claim, so
   // it reads as an out-of-date backend.
@@ -1882,8 +1888,14 @@ export function startUpdatePoller(): void {
   }
 
   pollerStarted = true
-  startMachineVersionWatch({ backendStatus: $backendUpdateStatus, clientStatus: $updateStatus })
-  runPassiveChecks()
+
+  // A managed build only keeps the running version current; it never schedules a check.
+  if (!adminManagesUpdates()) {
+    startMachineVersionWatch({ backendStatus: $backendUpdateStatus, clientStatus: $updateStatus })
+    runPassiveChecks()
+    backgroundTimer = setInterval(runPassiveChecks, BACKGROUND_UPDATE_CHECK_MS)
+  }
+
   lastVersionScopeKey = versionScopeKey()
   void refreshDesktopVersion()
   bridge.onProgress(ingestProgress)
@@ -1930,7 +1942,6 @@ export function startUpdatePoller(): void {
   }
 
   window.addEventListener('focus', onFocus)
-  backgroundTimer = setInterval(runPassiveChecks, BACKGROUND_UPDATE_CHECK_MS)
 }
 
 export function stopUpdatePoller(): void {
@@ -1956,7 +1967,7 @@ export function stopUpdatePoller(): void {
 function onFocus(): void {
   void refreshDesktopVersion()
 
-  if (passiveCheckDue(Date.now())) {
+  if (!adminManagesUpdates() && passiveCheckDue(Date.now())) {
     runPassiveChecks()
   }
 }

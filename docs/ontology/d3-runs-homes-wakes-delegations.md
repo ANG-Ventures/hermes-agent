@@ -221,6 +221,16 @@ One hole remains: a task variable with no owner stamp counts as authority. See d
 
 **Order:** D3-06 now; D3-05, D3-07, D3-25. **Switch:** `workspaces`.
 
+**A reader follows its path.** A card made with `--workspace-of` is bound to the host that holds the path it copied. When the owner drops that directory or gives it to a `--continues` child, and then runs elsewhere, the reader stays. The rule is the same in `off`, `shadow` and `on`.
+
+**Turning `workspaces` on:**
+
+1. Back the boards up with their own command, `bash ~/.hermes/scripts/kanban-boards-backup.sh`. It retries under a busy writer, checks the copy, and prints nothing when it worked. Do not run a bare `sqlite3` `VACUUM INTO` or `.backup` on a live board file.
+2. In the root `config.yaml`, set `workspaces: 'shadow'` under `records:` (quoted).
+3. `python -m hermes_cli.kanban_workspaces backfill` (a dry run), then the same with `--apply`. It also records a drop that was made in `off`.
+4. `python -m hermes_cli.kanban_workspaces compare` exits 0, and `grep 'record_mismatch name=workspaces' ~/.hermes/logs/gateway.log` finds nothing.
+5. Run step 3 again, then set `'on'`. After any time in `off`, start again at step 2.
+
 ## 13. Pinned interface
 
 Slices D3-00, D3-01 and D3-02 add exactly this. Later slices call it and do not change it.

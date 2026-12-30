@@ -9,6 +9,7 @@ and plaintext-path policy checks.
 
 import base64
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,17 @@ def aead_available() -> bool:
     return AESGCM is not None
 
 
+def _tighten(path: Path, mode: int) -> bool:
+    """Give *path* this mode unless it has it; False when it is not there."""
+    try:
+        current = path.stat().st_mode
+    except OSError:
+        return False
+    if stat.S_IMODE(current) != mode:
+        _chmod_best_effort(path, mode)
+    return True
+
+
 def _chmod_best_effort(path: Path, mode: int) -> None:
     try:
         path.chmod(mode)
@@ -52,11 +64,11 @@ def sqlite_sidecar_paths(db_path: str | Path) -> list[Path]:
 def ensure_lcm_file_permissions(db_path: str | Path) -> None:
     """Enforce private modes for the LCM DB parent and SQLite sidecars."""
     path = Path(db_path)
-    path.parent.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    _chmod_best_effort(path.parent, _PRIVATE_DIR_MODE)
+    if not _tighten(path.parent, _PRIVATE_DIR_MODE):
+        path.parent.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+        _tighten(path.parent, _PRIVATE_DIR_MODE)
     for candidate in sqlite_sidecar_paths(path):
-        if candidate.exists():
-            _chmod_best_effort(candidate, _PRIVATE_FILE_MODE)
+        _tighten(candidate, _PRIVATE_FILE_MODE)
 
 
 def _default_key_path(hermes_home: str | Path, db_path: str | Path) -> Path:

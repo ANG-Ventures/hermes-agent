@@ -318,3 +318,41 @@ async def test_leases_are_renewed_before_the_pool_is_probed_and_the_boards_dispa
     monkeypatch.setattr(kbd, "dispatch_once", lambda conn, **kw: (order.append("dispatch"), real_dispatch(conn, **kw))[1])
     await _run_ticks(two_boards.clock, 2)
     assert order[:3] == ["renew", "plan", "dispatch"], order
+
+
+def _tick_line(ts: float, wall_s: float) -> dict:
+    return {"ts": ts, "tick_ms_wall": wall_s * 1000.0, "slowest_step": "spawn.unlocked", "slowest_ms": wall_s * 600.0}
+
+
+def test_status_file_carries_the_last_tick_and_the_15_minute_median(tmp_path):
+    """t_d8da4bc1: the tick's total and slowest step, where a monitor reads them without the rotating agent.log."""
+    p, window, t0 = tmp_path / "var" / "gate-ticks.jsonl", series.TickWindow(), 1_800_000_000.0
+    for i, wall in enumerate((10.0, 30.0, 50.0)):
+        status = series.publish(p, _tick_line(t0 + 60 * i, wall), window=window)
+    assert json.loads((p.parent / series.STATUS_FILE).read_text()) == status
+    assert (status["ticks"], status["median_s"], status["max_s"], status["tick_s"]) == (3, 30.0, 50.0, 50.0)
+    assert (status["slowest_step"], status["slowest_s"]) == ("spawn.unlocked", 30.0)
+    assert status["target_s"] == series.TICK_TARGET_S and status["over_target"] is True
+    assert len(p.read_text().splitlines()) == 3                       # the series still gets its one line a tick
+    # A tick the window no longer covers is not in the median.
+    status = series.publish(p, _tick_line(t0 + 120 + series.TICK_WINDOW_S + 1, 5.0), window=window)
+    assert (status["ticks"], status["median_s"], status["over_target"]) == (1, 5.0, False)
+
+
+def test_a_restarted_gateway_refills_the_window_from_the_series(tmp_path):
+    p, t0 = tmp_path / "var" / "gate-ticks.jsonl", 1_800_000_000.0
+    before = series.TickWindow()
+    for i, wall in enumerate((40.0, 60.0, 80.0)):
+        series.publish(p, _tick_line(t0 + 60 * i, wall), window=before)
+    status = series.publish(p, _tick_line(t0 + 240, 20.0), window=series.TickWindow())
+    assert (status["ticks"], status["median_s"]) == (4, 50.0)
+
+
+def test_the_slowest_step_is_a_top_level_step_never_a_sub_step():
+    rec = series.tick_record(ts=0.0, gate=SimpleNamespace(), tick=SimpleNamespace(remote_plan=None, band="admitting", spill_reason=None),
+                             builder=SimpleNamespace(), allowance=0, pool_budget=None, spawn_paused=None,
+                             local_spawned=0, results=[], tick_ms_cpu=1.0, tick_ms_wall=20000.0, boards=1, queries=0,
+                             steps={"gate_build": 9000.0, "gate_build/pool_probe": 8000.0, "spawn.unlocked": 4000.0,
+                                    "spawn/identity_probe": 99999.0})
+    assert (rec["slowest_step"], rec["slowest_ms"]) == ("gate_build", 9000.0)
+    assert rec["steps_ms"]["unattributed"] == 7000.0

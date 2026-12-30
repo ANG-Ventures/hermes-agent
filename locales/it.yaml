@@ -606,6 +606,7 @@ gateway:
       message: "the last message"
     now_at: "↦ Now at — {who}:\n“{preview}”"
   update:
+    admin_managed: "Gli aggiornamenti su questo computer vengono installati dall'amministratore"
     platform_not_messaging: "✗ /update è disponibile solo dalle piattaforme di messaggistica. Esegui `hermes update` dal terminale."
     not_git_repo: "✗ Non è un repository git — impossibile aggiornare."
     hermes_cmd_not_found: "✗ Impossibile localizzare il comando `hermes`. Hermes è in esecuzione, ma il comando di aggiornamento non ha trovato l'eseguibile nel PATH o tramite l'interprete Python attuale. Prova a eseguire `hermes update` manualmente nel terminale."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} di {total})"
   clarify:
     hint_single: "Rispondi con il numero, il testo dell'opzione o una tua risposta."
+    hint_several: 'Rispondi con il numero della domanda e la lettera dell''opzione, anche più di una insieme (es. "1a, 2b"), o con parole tue.'
     hint_multi: "Selezione multipla consentita — rispondi con i numeri separati da virgole o spazi (es. \"1, 3\"), il testo dell'opzione o una tua risposta."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"
@@ -1228,8 +1230,6 @@ platform:
       resolved_cancel: "Annullato"
     prompt:
       truncated_marker: "... [troncato]"
-      clarify_title: "Hermes ha bisogno del tuo contributo"
-      clarify_hint_buttons: "Scegli un'opzione qui sotto oppure clicca ✏️ Altro per digitare una risposta personalizzata."
       clarify_hint_text: "Rispondi in questo canale con la tua risposta."
       default_hint: " (predefinito: {default})"
       update_title: "L'aggiornamento richiede il tuo intervento"
@@ -1238,6 +1238,8 @@ platform:
       affirm: "Sì"
       negate: "No"
       other: "✏️ Altro (digita la risposta)"
+      clarify_skip: "Salta"
+      clarify_skipped: "Saltata da {user}"
       clarify_already_answered: "A questa richiesta è già stata data risposta~"
       clarify_not_delivered: "La tua risposta non è stata consegnata. Tocca di nuovo tra un momento."
       answered_by: "Risposta di {user}: {choice}"

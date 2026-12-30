@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
+from gateway.inbound_record import share_as_stored
 from gateway.kanban_home_link import unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
@@ -475,6 +476,19 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
                 conn.close()
 
 
+def rewind_together(board: Optional[str], rows: list[tuple[dict, int, int]]) -> bool:
+    """Undo the claims ``(sub, claimed cursor, old cursor)`` of one board in one transaction: all of them or, when it
+    raises, none. False: the board is on another computer, whose code may know only the call for one claim."""
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is not None:
+        return False
+    with _pin_first(), contextlib.closing(_kbc().connect(board=board)) as conn:
+        _kbn().rewind_notify_cursors(conn, [
+            {**_sub_key(sub), "claimed_cursor": cursor, "old_cursor": old, "claim": sub.get("open_claim") or None}
+            for sub, cursor, old in rows])
+    return True
+
+
 def _wake_mode(sub):
     from hermes_cli import record_switch
 
@@ -817,7 +831,8 @@ class _WakeNoise:
         home_sid = self.ask["home_sid"]
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the operator
         # wakes it later.
-        if ev.kind == "review_requested" and not self.operator_home and self.kb.is_review_hold_assignee((ev.payload or {}).get("reviewer")):
+        if ev.kind == "review_requested" and not self.operator_home and self.kb.review_on_hold(
+                self.conn, ev.task_id, (ev.payload or {}).get("reviewer")):
             return "review-hold"
         # t_fa08b93d: an operator-homed card has no home chat; the operator's own transition is still an echo.
         if (self.s5_home and _ns.is_own_echo(ev, home_sid, True)) or (
@@ -1300,8 +1315,11 @@ class _Collector:
             tries = claim.tries
         elif _claimant_lives(claim):
             # On another computer it may be dead all the same, and here it may hang: news on the card do not wait for it.
+            # On the batch's last try they do: the count stays at the cap, so a takeover would be one more last try. That
+            # is until FOREIGN_CLAIM_S (an hour) after the claim when the claimant is on another computer, and until its
+            # process ends when it is here; then the batch is given up with a page and a comment, and the news go out.
             elsewhere = not claim.claimant.startswith(f"{_claim_host()}|") or time.time() - claim.at > FOREIGN_CLAIM_S
-            if not elsewhere or not news():
+            if claim.tries >= MAX_CLAIMS or not elsewhere or not news():
                 return None
         elif claim.tries >= MAX_CLAIMS:
             try:
@@ -1746,6 +1764,7 @@ class _KanbanNotification:
             parent_chat_id=_delivery_meta.get("parent_chat_id"),
         )
         _source._transport_adapter_ref = weakref.ref(self.adapter)
+        share_as_stored(self.runner, _source)
         from gateway.run import _async_profile_runtime_scope
         if self.sub_profile and getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
             from hermes_cli.profiles import profile_exists

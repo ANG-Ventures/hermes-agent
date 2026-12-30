@@ -57,6 +57,18 @@ def test_first_generation_derives_room_and_local_chains(backend, scope_a):
     assert store.runtime.first_generation(local, start=3).session_id == str(local_session_id("default", "bot", generation_request_id("bot-chat", 3)))
 
 
+def test_deleted_sessions_names_the_users_deletes_only(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = store.runtime.begin_epoch(instance_id="instance-reads")
+    _retire_with_turn(store, epoch, "s-deleted")
+    store.runtime.seed_retirement("s-older-release")
+    store.sessions.create(NewSession(session_id="api-0123456789abcdef", source="api_server"))
+    store.sessions.end("api-0123456789abcdef", "test")
+    assert store.sessions.delete_empty(media_root="/media") == ("api-0123456789abcdef",)  # a sweep, whose marker of a derived id stays
+    assert store.runtime.deleted_sessions(
+        ["s-deleted", "s-older-release", "api-0123456789abcdef", "s-live"]) == {"s-deleted"}
+
+
 def test_expiring_retirements_names_sweep_markers_only(backend, scope_a):
     store = backend.open(scope_a)
     epoch = store.runtime.begin_epoch(instance_id="instance-reads")

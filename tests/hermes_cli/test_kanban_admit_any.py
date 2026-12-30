@@ -299,6 +299,34 @@ def test_any_counts_leases_on_the_same_ram_and_an_earlier_run_of_the_card(pool, 
     assert "WARNING box-b has 1 GB room, this card's class books 3 GB" in capsys.readouterr().err
 
 
+def test_any_never_takes_an_older_booking_of_the_card_for_the_one_it_holds(pool, monkeypatch, capsys):
+    """Prism 064d4a50d9f9: the booking was found by card id. With this start's own booking not in the ledger here (the
+    allocator keeps its own), an earlier run's 8 GB row of the same card was quoted as what this start books."""
+    ledger = kb.kanban_home() / placement.RESERVATIONS_REL
+    tid = _card()
+    placement.reserve("box-b", "kanban", placement.Footprint(ram_gb=8, threads=1), ttl_s=600, job_id=tid, path=ledger)
+    _allocd_sees({"box-b": 60.0})
+    read = ka.placed_room
+
+    def elsewhere(*a):
+        kept = ledger.read_text()
+        doc = json.loads(kept)
+        newest = max((r for r in doc["rows"] if str(r.get("job_id")).split("#")[0] == tid), key=lambda r: r["at"])
+        assert newest["ram_gb"] == 3.0
+        doc["rows"].remove(newest)
+        ledger.write_text(json.dumps(doc))
+        try:
+            return read(*a)
+        finally:
+            ledger.write_text(kept)             # the start itself needs its booking
+    monkeypatch.setattr(ka, "placed_room", elsewhere)
+    assert _admit_cli(tid, monkeypatch) == 0
+    [ev] = _events(tid)
+    err = capsys.readouterr().err
+    assert (ev["host"], ev["mem_room_gb"], ev["need_ram_gb"]) == ("box-b", None, None), ev
+    assert "8 GB" not in err and "memory room is not known (this card's booking is not in the ledger here)" in err
+
+
 def test_any_says_unknown_when_the_booking_is_in_another_hosts_ledger(pool, monkeypatch, capsys):
     """Prism 098d17b0cc1e: off the allocator's host the local ledger lacks its leases, so no number is claimed."""
     _allocd_sees({"box-b": 100.0})

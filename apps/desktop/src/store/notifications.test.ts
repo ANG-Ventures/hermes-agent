@@ -431,3 +431,18 @@ test('a typed transport failure is named by its kind, not by matching its text',
 
   expect(lastMessage()).toBe(en.notifications.errors.gatewayRestarting)
 })
+
+test.each([
+  [true, undefined],
+  [false, en.notifications.updateHermes]
+])('a version mismatch on a build with adminManagedUpdates=%s offers %s', (adminManagedUpdates, label) => {
+  vi.stubGlobal('hermesDesktop', { adminManagedUpdates })
+
+  try {
+    notifyError(new Error('App and backend out of sync (different versions)'), 'Failed')
+    expect($notifications.get()[0]?.message).toBe(en.notifications.errors.rpcOutOfSync)
+    expect($notifications.get()[0]?.action?.label).toBe(label)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

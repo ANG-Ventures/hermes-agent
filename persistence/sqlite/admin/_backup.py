@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from persistence.sqlite._state.holders import foreign_state_db_holders, read_only_db_uri
-from hermes_cli.backup_sqlite import _copy_progress_guard
+from storage_errors import is_sqlite_lock_error
+from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _copy_progress_guard, _lock_wait_guard, _SQLiteBackupTimeout
 from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
-from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
+from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, zero_freed_pages
 
 from .._backend import _store_error, translated
 from ..authority.state_compat import read_state_compat_facts
@@ -395,6 +396,10 @@ def _restore_destination_epoch(dst: Path) -> int:
     try:
         return _restore_epoch(dst)
     except (OSError, sqlite3.Error, ValueError) as exc:
+        if isinstance(exc, sqlite3.Error) and is_sqlite_lock_error(exc):
+            from hermes_cli.backup_restore import held_db_message
+
+            raise OSError(f"Restore refused: {held_db_message(dst, LOCK_WAIT_SECONDS)}") from exc
         raise OSError(
             f"Cannot read the canonical runtime epoch at {dst}; refusing in-place restore. "
             "Use `hermes sessions recover --source <snapshot> --output <separate-path>` "
@@ -453,6 +458,8 @@ def _restore_db_pages(src: Path, dst: Path, before_publish: Optional[Callable[[]
     process or in-process connection holds the file: replacing the inode
     under a live holder is the split-brain, so that branch fails
     closed (returns ``False``) and the caller reports the file as skipped.
+    A lock another connection keeps past ``LOCK_WAIT_SECONDS`` is a live
+    holder too: refused (``False``) with *dst* unchanged.
     Callers go through ``restore_from``, which validates *src* and holds
     the maintenance reservation and epoch floor around this publication.
 
@@ -465,6 +472,7 @@ def _restore_db_pages(src: Path, dst: Path, before_publish: Optional[Callable[[]
     dst_conn: Optional[sqlite3.Connection] = None
     try:
         dst_conn = connect_tracked(str(dst), tracking_path=dst)
+        zero_freed_pages(dst_conn)  # as every writer of state.db (``dbfile._connect_tracked_db``)
         # Fork (t_e8c62e86): this connection checkpoints and rewrites every page of a possibly live state.db, so it
         # needs the same macOS F_FULLFSYNC barrier as the owner's writer.
         _apply_macos_checkpoint_barrier(dst_conn)
@@ -480,7 +488,7 @@ def _restore_db_pages(src: Path, dst: Path, before_publish: Optional[Callable[[]
         src_conn = sqlite3.connect(read_only_db_uri(src), uri=True)  # health: allow HX015 -- the backup being restored, not a live store
         try:
             if before_publish is None:
-                src_conn.backup(dst_conn)
+                src_conn.backup(dst_conn, progress=_lock_wait_guard())
             else:
                 _backup_with_writers_held_off(src_conn, dst_conn, before_publish)
         finally:
@@ -497,6 +505,12 @@ def _restore_db_pages(src: Path, dst: Path, before_publish: Optional[Callable[[]
     except _PrePublishFailed as exc:
         _close_quietly(dst_conn)
         logger.error("Restore of %s stopped before publication: %s", dst, exc)
+        return False
+    except _SQLiteBackupTimeout:  # no fallback: it would replace a file that is in use
+        from hermes_cli.backup_restore import held_db_message
+
+        _close_quietly(dst_conn)
+        logger.error("Restore refused: %s", held_db_message(dst, LOCK_WAIT_SECONDS))
         return False
     except (sqlite3.Error, OSError, ValueError) as exc:  # ValueError: an unrepresentable path
         logger.warning("SQLite safe restore failed for %s -> %s: %s", src, dst, exc)
@@ -539,7 +553,7 @@ def _backup_with_writers_held_off(src_conn: sqlite3.Connection, dst_conn: sqlite
         except Exception as exc:  # health: allow BLE001 -- any failure stops the publication
             raise _PrePublishFailed(str(exc)) from exc
 
-    src_conn.backup(dst_conn, pages=1, progress=_progress)
+    src_conn.backup(dst_conn, pages=1, progress=_lock_wait_guard(_progress))
 
 
 def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[], None]]) -> bool:

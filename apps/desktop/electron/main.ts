@@ -46,6 +46,7 @@ import {
 import type { BrowserWindowConstructorOptions, Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
+import { assertUpdateRequestAllowed, assertUpdatesAllowed, checkForUpdatesMenuItems, helpMenu } from './admin-managed-updates'
 import { ExpectedApiNotFound } from './api-expected-404'
 import {
   destroyKeepaliveAgents,
@@ -6057,17 +6058,14 @@ function sendWindowStateChanged(nextIsFullscreen?: boolean, target = mainWindow)
 function buildApplicationMenu() {
   const template: MenuItemConstructorOptions[] = []
 
-  const checkForUpdatesItem = {
-    label: 'Check for Updates…',
-    click: () => sendOpenUpdatesRequested()
-  }
+  const checkForUpdatesItems = checkForUpdatesMenuItems(sendOpenUpdatesRequested)
 
   if (IS_MAC) {
     template.push({
       label: APP_NAME,
       submenu: [
         { label: `About ${APP_NAME}`, click: () => showAboutPanelFresh() },
-        checkForUpdatesItem,
+        ...checkForUpdatesItems,
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
@@ -6159,11 +6157,7 @@ function buildApplicationMenu() {
     ]
   })
   template.push(windowMenuTemplate(IS_MAC))
-  template.push({
-    label: 'Help',
-    role: 'help',
-    submenu: [checkForUpdatesItem]
-  })
+  template.push(...helpMenu(checkForUpdatesItems))
 
   return Menu.buildFromTemplate(template)
 }
@@ -14084,6 +14078,7 @@ ipcMain.handle('hermes:plugin:ws-url', (event, payload) => pluginWsUrl(payload ?
 // dials, drains only exact Desktop-owned processes, runs the launcher outside
 // those serves, proves the correlated receipt, and restores every prior scope.
 async function requestManagedSshUpdate(rawId) {
+  assertUpdatesAllowed()
   const connectionId = String(rawId || '').trim()
   const existing = managedConnectionUpdates.get(connectionId)
 
@@ -14135,6 +14130,7 @@ ipcMain.handle('hermes:connections:update-managed', async (_event, rawId) => req
 // app's own update pipeline; Desktop-managed SSH uses the transactional
 // drain/update/restore lifecycle; URL remotes POST their backend updater.
 ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
+  assertUpdatesAllowed()
   const results = await updateAllConnections(
     readDesktopConnectionsRegistry().connections,
     payload,
@@ -14985,6 +14981,7 @@ async function teardownConnectionScopedProfileBackend(connectionId, profile) {
 }
 
 async function handleHermesApiRequest(request) {
+  assertUpdateRequestAllowed(request)
   // Registry-pinned request (request.connectionId): the renderer is working
   // against a REGISTERED gateway connection, so the data — cron jobs and their
   // run sessions included — lives in THAT host's state.db, not any local

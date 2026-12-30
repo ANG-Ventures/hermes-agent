@@ -33,6 +33,9 @@ from approval import gate as approval_mod
 from approval import gateway_wait as approval_gateway_wait
 from tests.waiting import async_wait_until
 
+# Stored answers are read back here, which needs the home's state.db.
+pytestmark = pytest.mark.usefixtures("home_state_db")
+
 
 # ---------------------------------------------------------------------------
 # Helpers

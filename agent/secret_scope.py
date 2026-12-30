@@ -15,7 +15,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional, Tuple
+from typing import Callable, Container, Dict, Iterator, Mapping, Optional, Tuple
 
 from hermes_cli import profile_env
 # Kept importable from here: old updaters load load_env_file and _is_global_env after the checkout swap
@@ -111,17 +111,24 @@ def override_home_secret(name: str) -> Optional[str]:
     """*name* as the HERMES_HOME override's own scope would hold it (its ``.env``, secret sources,
     managed ``.env`` last), for a read that runs under that override with no scope bound; None when
     that profile does not hold it, never the launch profile's ``os.environ`` value."""
-    from hermes_constants import get_hermes_home_override, hermes_home_key
+    from hermes_constants import get_hermes_home_override
     override = get_hermes_home_override()
     if not override:
         return None
+    return unbound_home_scope(Path(override)).get(name)
+
+
+def unbound_home_scope(home: Path) -> dict[str, str]:
+    """*home*'s secret mapping for a read with no scope bound: built now, or once within an
+    ``override_scope_read`` block."""
+    from hermes_constants import hermes_home_key
     memo = _OVERRIDE_SCOPE_MEMO.get()
     if memo is None:
-        return build_profile_secret_scope(Path(override)).get(name)
-    key = hermes_home_key(override)
+        return build_profile_secret_scope(home)
+    key = hermes_home_key(home)
     if key not in memo:
-        memo[key] = build_profile_secret_scope(Path(override))
-    return memo[key].get(name)
+        memo[key] = build_profile_secret_scope(home)
+    return memo[key]
 
 
 # One config read (expansion, its env snapshot, a cache-hit check) resolves many refs; building the
@@ -131,10 +138,11 @@ _OVERRIDE_SCOPE_MEMO: ContextVar[Optional[dict[str, dict[str, str]]]] = ContextV
 
 
 @contextmanager
-def override_scope_read():
-    """Within this block (also usable as a decorator) ``override_home_secret`` builds each override
-    home's scope at most once; nested blocks share the outermost memo."""
-    token = _OVERRIDE_SCOPE_MEMO.set({}) if _OVERRIDE_SCOPE_MEMO.get() is None else None
+def override_scope_read(*, fresh: bool = False):
+    """Within this block (also usable as a decorator) ``unbound_home_scope`` builds each
+    home's scope at most once; nested blocks share the outermost memo. *fresh* starts an empty
+    one instead, for a block that must not see what was read before it."""
+    token = _OVERRIDE_SCOPE_MEMO.set({}) if fresh or _OVERRIDE_SCOPE_MEMO.get() is None else None
     try:
         yield
     finally:
@@ -242,7 +250,65 @@ def _environ_or(name: str, default: Optional[str]) -> Optional[str]:
     return val if val is not None else default
 
 
+# Which secrets the work in this context asked for: name -> ``_read_mark`` of what it got.
+_SECRET_READS: ContextVar[Optional[dict[str, object]]] = ContextVar("_SECRET_READS", default=None)
+
+
+@contextmanager
+def trace_secret_reads(reads: Optional[dict[str, object]] = None) -> Iterator[dict[str, object]]:
+    """Yield a dict (*reads* if given) that fills with every profile secret ``get_secret`` is asked for inside the
+    block, so an answer derived there can be kept for any context where ``secret_reads_hold``. Values are kept as
+    hashes. Not seen: a raw read of the scope mapping or ``os.environ`` without ``note_secret_read``, and a
+    ``${VAR}`` in config.yaml, which only the probe that happens to load the config would show."""
+    reads = {} if reads is None else reads
+    token = _SECRET_READS.set(reads)
+    try:
+        yield reads
+    finally:
+        _SECRET_READS.reset(token)
+        note_secret_reads(reads)
+
+
+def note_secret_reads(reads: Mapping[str, object]) -> None:
+    """Add what an answer was derived from to the enclosing trace, if there is one."""
+    outer = _SECRET_READS.get()
+    if outer is not None:
+        for name, mark in dict(reads).items():
+            outer.setdefault(name, mark)
+
+
+def note_secret_read(name: str) -> None:
+    """Trace a read of *name* that does not go through ``get_secret``. Process-global names are the same for all."""
+    reads = _SECRET_READS.get()
+    if reads is not None and name not in reads and not profile_env.is_global_env(name):
+        reads[name] = _read_mark(name)
+
+
+def _read_mark(name: str) -> object:
+    try:
+        value = resolve_secret(name)
+    except UnscopedSecretError:
+        return "unscoped"
+    return None if value is None else hash(value)
+
+
+def secret_reads_hold(reads: Mapping[str, object], *, unknown: Container[str] = ()) -> bool:
+    """Whether this context's secrets give the same answer to every read in *reads*. A name in *unknown* that this
+    context holds no value for says nothing either way."""
+    for name, mark in dict(reads).items():
+        own = _read_mark(name)
+        if own != mark and not (own is None and name in unknown):
+            return False
+    return True
+
+
 def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
+    """``resolve_secret``, seen by ``trace_secret_reads``."""
+    note_secret_read(name)
+    return resolve_secret(name, default)
+
+
+def resolve_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     """Resolve a credential by env-var name, honoring the active profile scope.
 
     Global vars always read ``os.environ``. With a scope installed, a miss returns

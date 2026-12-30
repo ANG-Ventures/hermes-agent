@@ -902,6 +902,7 @@ export const zhHantSettings = {
     about: {
       updates: '更新',
       channel: zhHantUpdateChannel,
+      adminManaged: '這部電腦的更新由你的管理員安裝',
       prestageTitle: '在背景準備更新',
       prestageDesc: '在 Hermes 執行時下載並準備應用程式更新，讓重新啟動只需幾秒鐘。',
       prestageFailed: '無法儲存背景更新設定'

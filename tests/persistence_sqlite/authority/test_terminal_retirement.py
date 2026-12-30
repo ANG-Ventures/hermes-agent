@@ -344,6 +344,31 @@ def test_no_state_meta_value_holds_a_deleted_chats_text(store, path):
     assert _secrets(store) == _text_keys('kept', kept), 'the deleted chat can still be read in state_meta'
 
 
+def test_a_delete_drops_the_rows_a_dead_turn_left_waiting(store):
+    """A mirror that waited for a turn whose process died has no release left to append it: the delete drops its text."""
+    for sid in ('gone', 'kept'):
+        create_session(store.holder(), sid, 'cli')
+        assert store.coordination.try_acquire_turn_lease(session_id=sid, holder='dies', ttl_seconds=300.0) is True
+        assert store.messages.append_outside_turn(sid, 'assistant', 'SECRET mirror') is None
+    assert _secrets(store) == {'after_turn_rows:gone', 'after_turn_rows:kept'}
+    store.holder()._execute_write(lambda c: c.execute('UPDATE session_turn_leases SET expires_at=1'))
+    assert store.sessions.delete('gone', media_root=MEDIA_ROOT) == ('gone',)
+    assert _secrets(store) == {'after_turn_rows:kept'}
+
+
+def test_deleting_a_continuation_drops_the_rows_waiting_for_it(store):
+    """The compacted parent stays, but the text was written to the continuation and leaves with it."""
+    create_session(store.holder(), 'root', 'discord')
+    store.sessions.end('root', 'compression')
+    create_session(store.holder(), 'tip', 'discord', parent_session_id='root')
+    assert store.coordination.try_acquire_turn_lease(session_id='tip', holder='dies', ttl_seconds=300.0) is True
+    assert store.messages.append_outside_turn('tip', 'assistant', 'SECRET mirror') is None
+    assert _secrets(store) == {'after_turn_rows:tip'}
+    store.holder()._execute_write(lambda c: c.execute('UPDATE session_turn_leases SET expires_at=1'))
+    assert store.sessions.delete('tip', media_root=MEDIA_ROOT) == ('tip',)
+    assert _secrets(store) == set()
+
+
 def test_the_text_an_earlier_releases_delete_left_goes_at_once(store):
     """Deletes used to keep the result, goal, loop and heartbeat. The next pass drops them however young the delete is,
     and leaves a live chat and an id recreated beside its marker alone."""

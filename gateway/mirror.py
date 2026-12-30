@@ -51,7 +51,8 @@ def mirror_to_session(
     platform: str, chat_id: str, message_text: str, source_label: str = "cli", thread_id: Optional[str] = None,
     user_id: Optional[str] = None, role: str = "assistant", session_id: Optional[str] = None,
 ) -> Mirror:
-    """Append a delivery-mirror message to the target session's SQLite transcript.
+    """Append a delivery-mirror message to the target session's SQLite transcript; while a turn runs there, the
+    message waits in the store and lands behind that turn's rows when it ends.
 
     Pass ``session_id`` when the caller already holds the exact session (e.g. the
     cron in_channel seed) to skip the origin scan, which drops the mirror when a bare
@@ -183,8 +184,8 @@ def _append_to_sqlite(session_id: str, message: dict) -> None:
     Raises on failure: ``mirror_to_session`` reports ``False`` (and warns) only when the
     exception reaches it — swallowing it here made every failed write look mirrored (#10130).
     """
-    from persistence.conversation.messages import NewMessage
     from persistence_assembly import open_persistence, profile_scope
 
     with open_persistence(profile_scope()) as store:
-        store.messages.append(session_id, NewMessage(role=message.get("role", "assistant"), content=message.get("content")))
+        # Never into a running turn: the agent's own ``hermes send`` commits here while its tool call runs.
+        store.messages.append_outside_turn(session_id, message.get("role", "assistant"), message.get("content"))

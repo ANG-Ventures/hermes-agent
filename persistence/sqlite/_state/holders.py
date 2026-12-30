@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Set, Tuple
 
-from sqlite_support import read_only_db_uri
+from sqlite_support import name_holder_pid, read_only_db_uri
 from storage_errors import is_sqlite_lock_error
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -53,7 +53,9 @@ def _read_proc_argv(pid: int) -> Optional[list[str]]:
 
 
 def describe_holder_pid(pid: int) -> str:
-    """``PID 123 (hermes gateway run)`` for operator-facing holder lists; /proc argv first, psutil elsewhere."""
+    """``PID 123 (hermes gateway run)``; /proc argv first, psutil elsewhere. The arguments can hold a password, so only
+    for text that stays on the operator's terminal: each caller has a row in ``scripts/check_holder_pid_callers.py``.
+    Everything else uses :func:`sqlite_support.name_holder_pid`."""
     argv = _read_proc_argv(pid)
     if argv is None and psutil is not None:
         try:
@@ -177,6 +179,15 @@ def _argv_env_home(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _home_of_store(db_path: str) -> str:
+    """The Hermes home a store belongs to: its directory, or for a background unit's own store
+    (``<home>/delegation-units/<attempt>/state.db``) the home the units are in. Read as a home of its own, a
+    unit's directory is no install layout, and then no other instance's process was ever dismissed for it."""
+    directory = os.path.dirname(db_path)
+    units = os.path.dirname(directory)
+    return os.path.dirname(units) if os.path.basename(units) == "delegation-units" else directory
+
+
 def _store_install_layout(this_home: str) -> tuple[Optional[str], Optional[str]]:
     """``(<install root>, <our profile name>)`` for the home holding the store, else ``(None, None)``.
 
@@ -279,7 +290,7 @@ def _argv_scoped_to_other_home(argv: Sequence[str], db_path: Path) -> bool:
        under ``~/.hermes`` — dismissing on it admits maintenance under a live writer).
     """
     db_path_str = os.path.abspath(os.fspath(db_path))
-    this_home = os.path.dirname(db_path_str)
+    this_home = _home_of_store(db_path_str)
     install_root, our_profile = _store_install_layout(this_home)
     sidecars = {os.path.normcase(candidate) for candidate in _sqlite_family(db_path_str)}
     this_home_norm = os.path.normcase(this_home)
@@ -613,7 +624,7 @@ def held_store_refusal(db_path: Path, *, command: str, force_hint: Optional[str]
         else:
             by_pid.setdefault(pid, set()).add(Path(target.removesuffix(" (deleted)")).name)
     lines = [f"Refusing `hermes sessions {command}`: another process is using {db_path}."]
-    lines += [f"  {describe_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}" for pid in sorted(by_pid)]
+    lines += [f"  {name_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}" for pid in sorted(by_pid)]
     if unknown:
         lines.append(f"  cannot prove the database is quiet (holder scan incomplete: {unknown[0][:120]})")
     profile_arg = profile_cli_selector()

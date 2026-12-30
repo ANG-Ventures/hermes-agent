@@ -51,7 +51,8 @@ from .presets import (
     unsupported_runtime_fields_text,
 )
 from .fts_index import ExternalContentFtsSpec
-from .fts_integrity import check_external_content_fts_integrity, check_for_repair, repair_apply_lines, repair_state, unchecked_reason
+from .deep_check import HOW_TO_CHECK, ask_before_a_copy, doctor_row
+from .fts_integrity import check_for_repair, index_note, repair_apply_lines, repair_state
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
@@ -451,6 +452,8 @@ def _help_text(error: str | None = None) -> str:
         "LCM command help",
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
+        "- /lcm doctor deep: the same with a deep check of the search indexes now; saves may wait for seconds",
+        "- `--i-know` after `doctor deep`, `doctor repair`, `doctor repair apply` or `backup`: run it although a gateway is running",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
@@ -1287,19 +1290,7 @@ def _doctor_source_apply_text(engine) -> str:
     ])
 
 
-def _doctor_index_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> tuple[int | str, str, dict[str, str]]:
-    """``(row count, ok | fail | unchecked | error: ..., the check's result)``."""
-    try:
-        count = int(conn.execute(f"SELECT COUNT(*) FROM {spec.table_name}").fetchone()[0])
-        result = check_external_content_fts_integrity(conn, spec)
-    except Exception as exc:  # health: allow BLE001 -- the doctor reports whatever went wrong
-        if says_nothing_about_the_data(exc):
-            return f"error: {exc}", "unchecked", {"status": "unchecked", "detail": str(exc)}
-        return f"error: {exc}", f"error: {exc}", {"status": "fail", "detail": str(exc)}
-    return count, "ok" if result["status"] == "pass" else result["status"], result
-
-
-def _doctor_text(engine) -> str:
+def _doctor_text(engine, *, deep: bool = False) -> str:
     db_path = Path(engine._store.db_path)
     runtime_identity = engine.get_runtime_identity()
     store_conn = engine._store.connection
@@ -1330,11 +1321,11 @@ def _doctor_text(engine) -> str:
         integrity = f"error: {exc}"
         issues.append("sqlite_integrity")
 
-    store_fts_count, store_fts, store_fts_integrity = _doctor_index_check(store_conn, build_message_fts_spec())
-    node_fts_count, node_fts, node_fts_integrity = _doctor_index_check(dag_conn, build_nodes_fts_spec())
+    store_fts_count, store_fts, store_fts_integrity = doctor_row(store_conn, build_message_fts_spec(), deep=deep)
+    node_fts_count, node_fts, node_fts_integrity = doctor_row(dag_conn, build_nodes_fts_spec(), deep=deep)
     for label, kind, status in (("messages_fts", "messages", store_fts), ("nodes_fts", "nodes", node_fts)):
         if status == "unchecked":
-            recommended_actions.append(f"deep {kind} FTS check not done; `/lcm doctor repair` does it by hand and may block saves meanwhile")
+            recommended_actions.append(f"deep {kind} FTS check not done; {HOW_TO_CHECK}")
         elif status != "ok":
             issues.append(label)
 
@@ -1701,9 +1692,9 @@ def _doctor_text(engine) -> str:
         f"message_sessions_total: {total_message_sessions}",
         f"summary_nodes_total: {total_nodes}",
         f"summary_node_sessions_total: {total_node_sessions}",
-        f"messages_fts: {store_fts}{unchecked_reason(store_fts_integrity)}",
+        f"messages_fts: {store_fts}{index_note(store_fts_integrity)}",
         f"messages_fts_rows: {store_fts_count}",
-        f"nodes_fts: {node_fts}{unchecked_reason(node_fts_integrity)}",
+        f"nodes_fts: {node_fts}{index_note(node_fts_integrity)}",
         f"nodes_fts_rows: {node_fts_count}",
         f"largest_content_rows: {payload_risks['largest_content_rows']}",
         f"largest_tool_calls_rows: {payload_risks['largest_tool_calls_rows']}",
@@ -4991,9 +4982,9 @@ def _embedding_backfill_status(
 
 
 def handle_lcm_command(raw_args: str | None, engine) -> str:
-    tokens = [part.strip() for part in (raw_args or "").strip().split() if part.strip()]
-    if not tokens:
-        return _status_text(engine)
+    tokens, refusal = ask_before_a_copy(raw_args or "", engine)
+    if refusal or not tokens:
+        return refusal or _status_text(engine)
 
     head = tokens[0].lower()
     rest = tokens[1:]
@@ -5004,8 +4995,8 @@ def handle_lcm_command(raw_args: str | None, engine) -> str:
         return _status_text(engine)
 
     if head == "doctor":
-        if not rest:
-            return _doctor_text(engine)
+        if " ".join(rest).lower() in ("", "deep"):
+            return _doctor_text(engine, deep=bool(rest))
         if len(rest) == 1 and rest[0].lower() == "clean":
             return _doctor_clean_text(engine)
         if len(rest) == 1 and rest[0].lower() == "repair":
@@ -5033,7 +5024,7 @@ def handle_lcm_command(raw_args: str | None, engine) -> str:
             return _doctor_repair_schema_stamp_apply_text(engine)
         if len(rest) == 2 and rest[0].lower() == "source" and rest[1].lower() == "apply":
             return _doctor_source_apply_text(engine)
-        return _help_text("`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, and `retention` as extra subcommands.")
+        return _help_text("`/lcm doctor` currently supports `deep`, `clean`, `clean apply`, `clean lifecycle`, `clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, `repair schema-stamp apply`, `source`, `source apply`, and `retention` as extra subcommands.")
 
     if head == "backup":
         if rest:

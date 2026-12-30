@@ -311,12 +311,13 @@ def measure_remote(host, signal, workspaces_root: Optional[str] = None) -> Measu
     }, threshold_error=err, boards=boards)
 
 
-def placed_room(table, name: str, task_id: str) -> dict:
+def placed_room(table, name: str, task_id: str, reservation: Optional[str] = None) -> dict:
     """``{mem_room_gb, need_ram_gb}`` for the host the allocator just picked (``--host any``, t_81402f5c): its pushed
     sample and the shared ledger, folded over the venues that share its RAM as the allocator does
-    (``AdmitContext.for_host``), through ``admission.admit``, before this card (whose newest booking is left out and is
-    ``need_ram_gb``; an earlier run's still counts). A reading that is missing says why in ``mem_room_unknown``; it never raises, so it never stops
-    a start."""
+    (``AdmitContext.for_host``), through ``admission.admit``, before this card: the booking with the id the
+    dispatcher holds, ``reservation``, is left out and is ``need_ram_gb``. Another booking of this card on the host, an
+    earlier run's, still counts and is never taken for this one (Prism 064d4a50d9f9). A reading that is missing says
+    why in ``mem_room_unknown``; it never raises, so it never stops a start."""
     from hermes_cli.fleet_placement import admission as _ad
     from hermes_cli.fleet_placement import alloc_client
     from hermes_cli.fleet_placement import placement as pl
@@ -328,14 +329,18 @@ def placed_room(table, name: str, task_id: str) -> dict:
         hid, limits, _, leases, err = _fwa_inputs(table, name, _ad.Estimate(), now=now)
         if err or table is None or hid not in table.hosts:
             return unknown(err or f"{name} is not in the placement table")
-        own = [le for le in leases if le.host == hid and str(le.job_id or "").split("#", 1)[0] == task_id]
-        if not own:     # allocd keeps its ledger on another host: this file shows neither this booking nor the others
+        row = next((r for r in pl._read_ledger(pl.fleet_root() / pl.RESERVATIONS_REL)["rows"]
+                    if reservation and r.get("id") == reservation), None)
+        mine = next((le for le in leases if row is not None and le.host == hid and le.job_id == row.get("job_id")
+                     and str(le.job_id or "").split("#", 1)[0] == task_id and le.at == row.get("at")
+                     and le.need.ram_gb == float(row["ram_gb"])), None)
+        if mine is None:    # allocd keeps its ledger on another host: this file shows neither this booking nor the others
             return unknown("this card's booking is not in the ledger here")
-        need = round(own[-1].need.ram_gb, 2)
+        need = round(mine.need.ram_gb, 2)
         sample = pl.sample_for(table, alloc_client.read_samples(now=now), hid)
         if sample is None or sample.status != "fresh":
             return unknown("no fresh sample", need)
-        others = pl.AdmitContext(CONSUMER, _ad.Estimate(), (), tuple(le for le in leases if le is not own[-1]))
+        others = pl.AdmitContext(CONSUMER, _ad.Estimate(), (), tuple(le for le in leases if le is not mine))
         free = _ad.admit(pl._sample_row(table.hosts[hid], sample), _ad.Estimate(), others.for_host(table, hid).leases,
                          host=hid, limits=limits, now=now).free
         return {"mem_room_gb": round(free["mem_gb"], 2), "need_ram_gb": need} if "mem_gb" in free else \
@@ -424,8 +429,8 @@ def admit(task_id: str, host_word: str, reason: str, *, kanban_cfg: Optional[dic
             table = getattr(getattr(plan, "signal", None), "placement_table", None)
             room: dict = {}
 
-            def room_of(name: str) -> dict:
-                room.update(placed_room(table, name, task_id))
+            def room_of(name: str, reservation: Optional[str]) -> dict:
+                room.update(placed_room(table, name, task_id, reservation))
                 return room
         if studio_loop:
             payload["studio_loop"] = True

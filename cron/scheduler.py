@@ -68,6 +68,7 @@ from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.own_python import own_python
 
 logger = logging.getLogger(__name__)
 
@@ -981,6 +982,7 @@ from cron.jobs import (
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron import job_args as _job_args, run_outcome, store_health
+from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -2356,6 +2358,14 @@ def _is_restart_killed(job_id: Any) -> bool:
     delivery path only needs to know it so a restart kill is not paged."""
     with _script_procs_lock:
         return _inflight_key(str(job_id)) in _restart_killed_job_ids
+
+
+def _is_owed_skew_cut(job: dict, error: str) -> bool:
+    """Whether this run was cut by a deploy and the due scan settles it: re-fired, or filed as lost
+    (``cron/skew_cuts.py``). False for a job no scan will visit again, which then pages here."""
+    outcome = running_outcome(job, error)
+    return (outcome is not None and outcome.cut_by == "code_skew"
+            and _refire_allowed(str(job["id"]), skew_cut=True))
 
 
 def _consume_restart_killed(job_id: Any) -> bool:
@@ -4129,6 +4139,16 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
             "delivery_error": None,
             "output_file": None,
         }
+    if not rows_for_this_host([job]):  # its own computer's scheduler runs it too (t_087e291a)
+        return {
+            "processed": False,
+            "success": False,
+            "job_id": job["id"],
+            "final_response": "",
+            "error": f"not run: this job belongs to another computer (runs_on: {job.get('runs_on')}); run it there",
+            "delivery_error": None,
+            "output_file": None,
+        }
     # Stand down beside a live run: this path holds no fire_claim, so running (and then writing
     # the job's terminal record) would clear the live owner's claim and the scheduler would kill
     # that healthy run (x-feed-brief 10-27 04:39). Defer with no job-record write.
@@ -4340,7 +4360,7 @@ def _compose_run_delivery(
     elif success:
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
-    elif _is_restart_killed(job["id"]):
+    elif _is_restart_killed(job["id"]) or _is_owed_skew_cut(job, err):
         # Fork (#1429, t_e0aa9875): killed by the gateway shutdown drain (-15/-9 while draining) —
         # not a job failure. The run is still recorded and run_one_job re-queues one fire after
         # restart; only the page and the failure incident are skipped.
@@ -5120,8 +5140,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # Captured so a worker that dies before its acknowledgement can name the cause (#112729).
     stderr_path = handoff_dir / f"{execution_id}.stderr"
     command = [
-        sys.executable,
-        "-m",
+        own_python(), "-m",
         "cron.scheduler",
         "--external-worker-file",
         str(payload_path),
@@ -5926,7 +5945,7 @@ from cron.scheduler_delivery import (
     _resolve_delivery_target, _resolve_delivery_targets,
 )
 from cron.scheduler_script import (
-    _get_script_timeout, _get_session_db_timeout, _run_job_script, _run_job_script_with_claim_heartbeat,
+    _get_script_timeout, _get_session_db_timeout, _refire_allowed, _run_job_script, _run_job_script_with_claim_heartbeat,
     _start_heartbeat_thread,
 )
 from cron.scheduler_prompt import (

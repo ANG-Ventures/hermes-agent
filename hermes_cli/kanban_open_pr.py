@@ -45,7 +45,7 @@ import subprocess
 import time
 from typing import Callable, Iterable, Optional
 
-from hermes_cli import kanban_pr_gate as _prg
+from hermes_cli import kanban_pr_gate as _prg, kanban_records_prs as _prs, record_switch
 
 _log = logging.getLogger(__name__)
 
@@ -59,6 +59,40 @@ QueryFn = Callable[[str, int], Optional[dict]]
 
 # Repo owners whose PRs the fleet merges. Lower-case; matched case-insensitively.
 FLEET_OWNERS = frozenset({"ang-ventures", "kyzcreig"})
+
+
+def read_prs(key, field, legacy, rows, *, home=None):
+    """Keep the two reads independent: neither evaluates the other outside shadow."""
+    mode = record_switch.mode("prs", home=home)
+    if mode == "off":
+        return legacy()
+    try:
+        answer = rows()
+    except _prs.AmbiguousOwner:
+        # Both boards answered, but there is no single owner to compare.
+        if mode == "on":
+            raise
+        return compare_prs(key, field, legacy(), "AmbiguousOwner")
+    if mode == "on":
+        return answer
+    old = legacy()
+    return compare_prs(key, field, old, answer)
+
+
+def compare_prs(key, field, old, answer):
+    if old != answer:
+        _log.warning("record_mismatch name=prs key=%s field=%s old=%s new=%s", key, field, old, answer)
+    return old
+
+
+def implementing_refs(task_id: str, *, conn=None, open_only: bool = False) -> list:
+    """A merge ends work, not attribution. Corrections and supersessions remove attribution."""
+    return implementation_refs_from(_prs.prs_for_card(task_id, open_only=open_only, conn=conn))
+
+
+def implementation_refs_from(rows):
+    return list(dict.fromkeys(_prg.PrRef(r.repo, r.number) for r in rows
+                              if r.role == _prs.IMPLEMENTS and (r.ended_at is None or r.end_reason == "merged")))
 
 
 def is_fleet_ref(ref) -> bool:
@@ -1109,6 +1143,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     the completion gate."""
     if query_fn is None:
         query_fn = _prg.query_pr
+    from hermes_cli import kanban_card_state as landing, kanban_records as records
+    use_rows = record_switch.mode("landing") == "on"
     cutoff = int((now if now is not None else time.time()) - days * 86400)
     rows = conn.execute(
         "SELECT id, title, result, completed_at FROM tasks "
@@ -1118,19 +1154,37 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     cache = {}
     budget = MAX_LINT_LOOKUPS
     hits = []
+    mode = record_switch.mode("prs")
     for row in rows:
-        run = conn.execute(
-            "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        summary = run["summary"] if run else None
-        try:
-            meta = json.loads(run["metadata"]) if run and run["metadata"] else None
-        except (TypeError, ValueError):
-            meta = None
-        refs = split_fleet(extract_pr_refs(row["result"], summary,
-                                           metadata=meta if isinstance(meta, dict) else None))[0]
+        if mode != "off":
+            typed = split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
+        if mode == "on":
+            refs = typed
+        else:
+            run = conn.execute(
+                "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            summary = run["summary"] if run else None
+            try:
+                meta = json.loads(run["metadata"]) if run and run["metadata"] else None
+            except (TypeError, ValueError):
+                meta = None
+            refs = split_fleet(extract_pr_refs(row["result"], summary,
+                                               metadata=meta if isinstance(meta, dict) else None))[0]
+            if use_rows:
+                try:
+                    implemented = landing.implementing(conn, row["id"])
+                except records.RecordsUnreadable:
+                    implemented = []  # keep the legacy lint rather than hide a possible open PR
+                if implemented:
+                    # Typed endings supersede only the matching legacy reference.
+                    known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
+                    refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
+                    refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
+            if mode == "shadow":
+                compare_prs(row["id"], "done", refs, typed)
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

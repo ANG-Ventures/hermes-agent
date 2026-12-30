@@ -16,7 +16,12 @@ Known limits, accepted rather than handled:
 - This covers pruning only: a screen or log that fails while the snapshot is still being copied can still fail it.
 - Only an ``Exception`` is contained: Ctrl-C or a kill during the prune still ends the update.
 - The prunes a person asks for (``/backup snapshot prune``, and the newest-20 rule after a manual snapshot) go by age
-  alone and do not read manifests.
+  and by the manifest's own record of soundness; they judge no manifest that lacks the record.
+
+Soundness. A snapshot is counted toward retention only when it is a recovery point (:func:`is_sound`). One that is
+not (a database copy failed or was left out for its size, or it holds a file a restore refuses) is kept for
+salvage, the newest ``SALVAGE_KEEP`` of them, and never takes the slot of a sound one: the last sound snapshot is
+not deleted while only unsound ones are newer. During an update a manifest from before the record is judged then.
 """
 
 from __future__ import annotations
@@ -24,12 +29,16 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.backup_restore import snapshot_faults
+
 logger = logging.getLogger(__name__)
+
+SALVAGE_KEEP = 2  # snapshots no restore takes, kept beside the sound ones for `hermes sessions recover`
 
 # Every field ``create_quick_snapshot`` writes, with the exact type an automatic snapshot has there.
 _FIELDS = {"id": str, "timestamp": str, "label": str, "rotated": bool, "file_count": int, "total_size": int,
@@ -91,8 +100,36 @@ def why_kept(snap_dir: Path, label: str | None) -> str | None:
     return None
 
 
+def is_sound(snap: Path, judge: Callable[[Path, dict], list[str]] | None = None) -> bool:
+    """Whether the snapshot in ``snap`` is a recovery point by its manifest's own record: no database it failed
+    to copy or left out for its size, and nothing a restore would refuse (``unrestorable``, what the judge of a
+    restore found in it when it was made). A manifest from before that record is judged now by ``judge``; without
+    one it counts as sound, as it did. A manifest that cannot be read is not sound."""
+    try:
+        meta = json.loads((snap / "manifest.json").read_text(encoding="utf-8-sig"))
+        faults = meta["unrestorable"] if "unrestorable" in meta else judge(snap, meta["files"]) if judge else []
+        return not (meta.get("failed_dbs") or meta.get("oversized_skipped") or faults)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def beyond_slots(snaps: Iterable[Path], keep: int, judge: Callable[[Path, dict], list[str]] | None = None) -> Iterator[Path]:
+    """Those of ``snaps`` (newest first) to delete: the sound ones (:func:`is_sound`) after the newest ``keep``,
+    and those that are not after the newest ``SALVAGE_KEEP``. The two are counted apart, so a snapshot no restore
+    takes never has the slot of one a restore does, however many newer ones there are."""
+    left = {True: keep, False: SALVAGE_KEEP}
+    for snap in snaps:
+        kind = is_sound(snap, judge)
+        if left[kind] > 0:
+            left[kind] -= 1
+        else:
+            yield snap
+
+
 def prune_automatic_snapshots(root: Path, new_id: str, label: str | None, keep: int) -> None:
-    """Delete the oldest automatic ``label`` snapshots so ``keep`` remain, counting ``new_id``, which is never deleted."""
+    """Delete the oldest automatic ``label`` snapshots so ``keep`` sound ones remain (:func:`beyond_slots`; at
+    least one, so the last sound one outlives any number of newer unsound ones), counting ``new_id``, which is
+    never deleted."""
     automatic, kept, pruned = [], [], []
     for snap in sorted(root.iterdir(), key=lambda p: p.name, reverse=True):
         if snap.name == new_id or snap.name.startswith(".") or snap.name.endswith(".partial") or not snap.is_dir():
@@ -101,7 +138,9 @@ def prune_automatic_snapshots(root: Path, new_id: str, label: str | None, keep: 
             kept.append(f"{snap.name} ({reason})")
         else:
             automatic.append(snap)
-    for snap in automatic[max(keep - 1, 0):]:
+    for snap in beyond_slots([root / new_id, *automatic], max(keep, 1), snapshot_faults):
+        if snap.name == new_id:
+            continue
         try:
             shutil.rmtree(snap)
             pruned.append(snap.name)

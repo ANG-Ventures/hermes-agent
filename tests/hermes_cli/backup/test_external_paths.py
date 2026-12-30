@@ -312,10 +312,11 @@ class TestMemoryProviderExternalPaths:
         (".memstore", "_external/.other/peer.json"),
         (None, "_external/.mem/peer.json"),
     ], ids=["a-path-it-does-not-declare", "a-provider-declaring-nothing"])
-    def test_a_second_run_that_restores_nothing_more_starts_the_gateway(
+    def test_a_second_run_that_restores_nothing_more_says_how_to_start_the_gateway(
             self, tmp_path, monkeypatch, capsys, install_memory_provider, declared, member):
         """When the memory provider plugin an import brings turns out not to declare the left-out
-        file, the second run reports it as not restored and starts the gateway service as usual."""
+        file, the second run reports it as not restored and, as any import that did not finish, starts
+        nothing: it names the command that does."""
         import hermes_cli.backup as backup_mod
         dst_home = tmp_path / "dst"
         hermes_home = dst_home / ".hermes"
@@ -338,7 +339,7 @@ class TestMemoryProviderExternalPaths:
         assert backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True)) == 1
 
         out = capsys.readouterr().out
-        assert revived == [hermes_home]
+        assert revived == [] and "hermes gateway start" in out
         assert f"{member}: no installed memory provider declares this path" in out
         assert "may restore" not in out
 

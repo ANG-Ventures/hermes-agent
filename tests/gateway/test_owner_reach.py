@@ -185,7 +185,7 @@ async def test_a_gateway_counts_only_with_a_platform_that_has_an_owner_id(fleet,
 async def test_the_asking_gateway_alone_without_an_owner_platform_sends_nothing(fleet, monkeypatch, text_store):
     reach = fleet.start()
     monkeypatch.setattr(owner_reach.owner_reach_texts, "survey",
-                        lambda *_: float(fleet.clock()) if text_store else None)
+                        lambda *_: (float(fleet.clock()) if text_store else None, []))
     _peer_state(fleet, "aegis", alive=False)  # the gateway that would hear him: down since before the question
     tick = reach.tick
     reach.tick = lambda *_: tick(*owner_reach._intake(_runner({Platform.API_SERVER: HEARS}), IDS))

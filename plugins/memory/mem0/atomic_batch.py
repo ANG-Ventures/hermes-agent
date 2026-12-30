@@ -151,7 +151,9 @@ def _by_id(provider, client, tool, args, op, until):
         if not all(isinstance(v, str) and v for v in versions.values()):
             return single._no("missing linked memory version")
     force = args.get("force", False)
-    over = provider._cap_check(op, len(ids), force=force)
+    direct = op == "delete" and not args.get("delete_linked")
+    can_force = not (direct and provider._config.get("hindsight_direct_delete_cap") is True)
+    over = provider._cap_check(op, len(ids), force=force and can_force, can_force=can_force)
     if args.get("delete_linked"):
         # A listed root may be deleted live, an inferred predecessor never may.
         # Don't let a second request present the same set with different roles.

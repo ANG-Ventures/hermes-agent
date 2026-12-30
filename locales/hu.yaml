@@ -609,6 +609,7 @@ gateway:
       assistant: "my reply"
       tool: "a tool result"
   update:
+    admin_managed: "Ezen a számítógépen a frissítéseket a rendszergazda telepíti"
     platform_not_messaging: "✗ A /update csak üzenetküldő platformokról érhető el. Futtasd a `hermes update` parancsot a terminálból."
     not_git_repo: "✗ Nem git-tárhely — frissítés nem lehetséges."
     hermes_cmd_not_found: "✗ Nem sikerült megtalálni a `hermes` parancsot. A Hermes fut, de a frissítőparancs nem találta a futtatható fájlt a PATH-on vagy a jelenlegi Python interpreteren keresztül. Próbáld futtatni a `hermes update` parancsot manuálisan a terminálban."
@@ -787,6 +788,7 @@ gateway:
     page_info: " ({start}–{end} / {total})"
   clarify:
     hint_single: "Válaszolj a sorszámmal, az opció szövegével vagy a saját válaszoddal."
+    hint_several: 'Válaszolj a kérdés számával és az opció betűjével, akár többre egyszerre (pl. "1a, 2b"), vagy a saját szavaiddal.'
     hint_multi: "Több választás is lehetséges — válaszolj a sorszámokkal vesszővel vagy szóközzel elválasztva (pl. \"1, 3\"), az opció szövegével vagy a saját válaszoddal."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"
@@ -1245,8 +1247,6 @@ platform:
       resolved_cancel: "Megszakítva"
     prompt:
       truncated_marker: "... [csonkolva]"
-      clarify_title: "A Hermes a válaszodra vár"
-      clarify_hint_buttons: "Válassz lentről, vagy kattints az ✏️ Egyéb gombra saját válaszhoz."
       clarify_hint_text: "Válaszolj ebben a csatornában."
       default_hint: " (alapértelmezett: {default})"
       update_title: "A frissítés a válaszodra vár"
@@ -1255,6 +1255,8 @@ platform:
       affirm: "Igen"
       negate: "Nem"
       other: "✏️ Egyéb (válasz beírása)"
+      clarify_skip: "Kihagyás"
+      clarify_skipped: "{user} kihagyta"
       clarify_already_answered: "Erre a kérdésre már érkezett válasz~"
       clarify_not_delivered: "A válaszod nem lett kézbesítve. Koppints újra egy pillanat múlva."
       answered_by: "{user} válasza: {choice}"

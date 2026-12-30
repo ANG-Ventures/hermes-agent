@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +38,11 @@ _released: deque[str] = deque()
 # Private, randomised name so no caller overloads it by accident (that would free the release
 # object early, while the connection is still open).
 _RELEASE_FUNCTION = f"_hermes_release_{secrets.token_hex(8)}"
+
+# What the kanban worker's turn-end guard waits for another thread's raw copy of the board (sqlite3's own default lock
+# timeout): a long copy must not hold up the worker's exit. Every other reader waits the copy out: a cold 1 GB copy
+# takes longer than this, and a gateway wake that waits is better than one whose read failed.
+TURN_END_WAIT_SECONDS = 5.0
 
 
 class UntrackableConnectionError(RuntimeError):
@@ -183,17 +189,18 @@ def _tracking_factory(factory: type) -> type:
 
 
 def connect_tracked(
-    path: Path | str, *, tracking_path: Path | str | None = None, connect_fn=None, **kwargs,
+    path: Path | str, *, tracking_path: Path | str | None = None, connect_fn=None,
+    offline_wait: float | None = None, **kwargs,
 ) -> sqlite3.Connection:
     """``sqlite3.connect`` that registers the connection for the lifetime of the fd (released on
     ``close()``). Use for any database that might be byte-probed (``state.db``, ``kanban.db``).
     Open and registration happen together under ``_live_lock`` so a concurrent
-    :func:`read_header_bytes_preopen` cannot slip between them and cancel this connection's locks."""
+    :func:`read_header_bytes_preopen` cannot slip between them and cancel this connection's locks.
+    ``offline_wait``: seconds to wait for another thread's raw I/O, then ``sqlite3.OperationalError``; None waits it out."""
     opener = connect_fn if connect_fn is not None else sqlite3.connect
     kwargs["factory"] = _tracking_factory(kwargs.get("factory", sqlite3.Connection))
 
-    with _live_lock:
-        _wait_while_offline(_key(tracking_path) if tracking_path is not None else _key(path))
+    with _open_slot(_key(tracking_path) if tracking_path is not None else _key(path), offline_wait):
         conn = opener(str(path), **kwargs)
         try:
             resolved = _key(tracking_path) if tracking_path is not None else _canonical_db_path(conn)
@@ -329,6 +336,24 @@ def read_header_bytes_preopen(path: Path | str, *, length: int = 100, force: boo
             return None
 
 
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def is_database_file(path: Path) -> bool:
+    """Whether *path* is to be copied as a SQLite database: named ``*.db``, or a file with SQLite's header under any
+    other name (``kanban.db.bak-<tag>``, ``history.sqlite``)."""
+    if path.suffix == ".db" or has_live_connection(path):
+        return True
+    return (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+
+
+def is_database_sidecar(path: Path) -> bool:
+    """Whether *path* is the ``-wal``, ``-shm`` or ``-journal`` of a database. It belongs to the live file alone: a
+    copy made with the backup API already holds what is in it, and SQLite replays one found beside a copy over it."""
+    return any(path.name.endswith(side) and is_database_file(path.with_name(path.name.removesuffix(side)))
+               for side in SQLITE_SIDECARS)
+
+
 @contextlib.contextmanager
 def offline_file_access(path: Path | str, *, what: str = "read"):
     """Hold the connection-lifecycle lock across a raw read of a database file: checking
@@ -351,11 +376,29 @@ def _refuse_if_live(path: Path | str, what: str) -> None:
             "handles (stop the gateway/dashboard) and retry.")
 
 
-def _wait_while_offline(key: str) -> None:
+def _wait_while_offline(key: str, until: float | None = None) -> None:
     """Block while another thread holds *key* in :func:`database_offline` (caller holds
-    ``_live_lock``; the wait releases it, so other databases keep opening and closing)."""
+    ``_live_lock``; the wait releases it, so other databases keep opening and closing). Past the
+    monotonic time ``until`` it raises instead."""
     while _offline_paths.get(key, threading.get_ident()) != threading.get_ident():
-        _offline_released.wait()
+        left = None if until is None else until - time.monotonic()
+        if left is not None and left <= 0:
+            raise sqlite3.OperationalError(f"database is locked: {key} is out of service in this process")
+        _offline_released.wait(left)
+
+
+@contextlib.contextmanager
+def _open_slot(key: str, wait: float | None):
+    """``_live_lock`` for one tracked open of *key*, once no other thread holds that database offline.
+    ``wait`` bounds both, the lock and the offline mark."""
+    until = None if wait is None else time.monotonic() + wait
+    if not _live_lock.acquire(timeout=-1 if wait is None else wait):
+        raise sqlite3.OperationalError(f"database is locked: raw database I/O in this process outlasted {wait:g} s")
+    try:
+        _wait_while_offline(key, until)
+        yield
+    finally:
+        _live_lock.release()
 
 
 @contextlib.contextmanager

@@ -776,21 +776,15 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = float("-inf")  # see _auto_heartbeat_last_attempt
 _comment_watermark: dict[str, int] = {}
-# Machine authors whose card comments are status lines or reads for the card OWNER, never an
-# instruction to the running worker: they stay on the card (kanban_show) but are not steered in
-# as "from the operator" (t_718e6208: a boomerang child's owner read became an unasked gate change
-# on t_949dac2e). Worker-addressed automation (fleetreview-route, pr-only-ci-reds, the dispatcher's
-# SOFT DEADLINE, kanban-dispatcher collision warnings) and every human/operator author still deliver.
-_MIDRUN_SKIP_AUTHORS = frozenset({
-    "boomerang-wake", "kanban", "detached-run", "obligations", "review-failsafe", "ci-dead-run",
-})
+
 # ``<fleet root>/state/<flag>`` present: deliver machine authors mid-run again (pre-t_718e6208).
 MIDRUN_MACHINE_NOTES_FLAG = "kanban-midrun-machine-notes.enabled"
 
 
 def _skip_midrun_author(author: str) -> bool:
-    a = str(author or "").strip().lower()
-    if a not in _MIDRUN_SKIP_AUTHORS:
+    from hermes_cli.kanban_identity import skip_midrun_note
+
+    if not skip_midrun_note(str(author or "").strip().lower()):
         return False
     try:
         from hermes_constants import get_default_hermes_root
@@ -830,8 +824,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
     # re-enter the live turn as fake operator steering).
     own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()
-             and not _skip_midrun_author(c.author)]
+    from hermes_cli.kanban_identity import actor_evaluation
+    with actor_evaluation():
+        fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()
+                 and not _skip_midrun_author(c.author)]
     if not fresh:
         return False
     lines = [
@@ -1132,11 +1128,11 @@ def _handle_list(args: dict, **kw) -> str:
         if not flat:
             from agent.subagents.background import _current_origin_session_id
 
-            for sid in (_current_origin_session_id(), _current_session_id()):
-                home |= kb.home_ids(sid)
+            callers = [sid for sid in (_current_origin_session_id(), _current_session_id()) if sid]
+            home = home.union(*map(kb.home_ids, callers))
         if home:
-            mine = [t for t in tasks if t.session_id and t.session_id in home]
-            others = [t for t in tasks if not (t.session_id and t.session_id in home)]
+            own = kb.own_cards(conn, tasks, callers=callers, lineage=home)
+            mine, others = [t for t in tasks if t.id in own], [t for t in tasks if t.id not in own]
             grouped = {
                 "grouped": True,
                 "this_session_count": len(mine),
@@ -1324,7 +1320,13 @@ def _handle_block(args: dict, **kw) -> str:
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
         from hermes_cli import kanban_human_ask
-        ask_refusal = kanban_human_ask.refusal(kind, reason)
+        if args.get("wait") is not None:
+            from hermes_cli.kanban_db_schedule import wait_input
+            try:
+                wait_input(args["wait"], reason, block=True)
+            except ValueError as exc:
+                return tool_error(str(exc))  # switch refusals must not post a comment
+        ask_refusal = kanban_human_ask.refusal(kind, reason, args.get("wait"))
         _check(ask_refusal is None, ask_refusal or "")
         until = None
         if until_raw not in (None, ""):
@@ -1350,7 +1352,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"the completion judge will evaluate it.")
         try:
             ok = store.block_task(tid, reason=reason, kind=kind,
-                                  expected_run_id=_worker_run_id(tid), until=until)
+                                  expected_run_id=_worker_run_id(tid), until=until, wait=args.get("wait"))
         except kb.BlockRefused as exc:
             raise _Reject(str(exc))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
@@ -1392,7 +1394,7 @@ def _handle_schedule(args: dict, **kw) -> str:
             raise _Reject(f"unparseable until {until!r} (ISO-8601 or epoch seconds)" if until else
                           f"invalid SCHEDULED_UNTIL={stamp!r} (ISO-8601 or epoch seconds)")
         ok = store.schedule_task(
-            tid, reason=reason, expected_run_id=_worker_run_id(tid), wake_at=wake_at)
+            tid, reason=reason, expected_run_id=_worker_run_id(tid), wake_at=wake_at, wait=args.get("wait"))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked/review)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
@@ -1921,6 +1923,8 @@ def _handle_create(args: dict, **kw) -> str:
         try:
             new_tid = store.create_task(
                 title=_redact(str(title).strip()), body=_redact_opt(args.get("body")), assignee=str(assignee),
+                typed_attrs=[(name, value, _redact_opt(reason))
+                             for name, value, reason in kb.card_flags(args)],
                 parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
                 workspace_of=args.get("workspace_of") or None,
                 tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
@@ -2203,7 +2207,7 @@ def routable_home_target(home_sid: Optional[str], *,
     if not home_sid or _kb.is_operator_home(home_sid):
         return None
     try:
-        row = _hr.read_session_row(home_sid)
+        row = _hr.read_owned_session_row(home_sid)
     except _hr.SessionLookupError as exc:
         logger.warning("kanban: home %s unreadable (%s); no home default", home_sid, exc)
         return None
@@ -2236,7 +2240,7 @@ def _home_target(task_id: str, home_sid: str, caller_sid: Optional[str],
             or (caller_sid and home_sid in _kb.home_ids(caller_sid))):
         return target
     try:
-        row = _hr.read_session_row(home_sid)
+        row = _hr.read_owned_session_row(home_sid)
     except _hr.SessionLookupError as exc:
         logger.warning("kanban: %s home %s unreadable (%s); not subscribing caller chat %s",
                        task_id, home_sid, exc, target["chat_id"])

@@ -197,7 +197,8 @@ def test_preserve_example_or_unicode(board, prose):
     attrs.set_attr(conn, tid, 'host', 'ci-b', source='reroute')
     assert backfill.main(['--to-body', '--apply']) == 0
     body = kb.get_task(conn, tid).body
-    assert body.startswith('host: ci-b\n') and body.endswith(prose)
+    header, rest = body.split('\n\n', 1)
+    assert header.startswith('origin:') and rest.startswith('host: ci-b\n') and body.endswith(prose)
 
 
 def test_planless_header_vs_flag(board, monkeypatch):

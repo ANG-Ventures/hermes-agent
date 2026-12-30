@@ -211,12 +211,41 @@ async def test_a_store_that_is_stale_or_unreadable_is_unknown(fleet, store, brok
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped", ["iphone", "gvoice"])
-async def test_one_line_that_is_not_read_any_more_is_unknown(fleet, store, stopped):
+@pytest.mark.parametrize("missing", [False, True])
+async def test_without_the_macs_own_messages_it_is_unknown(fleet, store, missing):
     await store.run(fleet, 60)
     await fleet.ask()
-    await store.run(fleet, 3600, *(s for s in store.sources if s != stopped))
+    if missing:
+        store.do("DELETE FROM source_health WHERE source = 'iphone'")
+    await store.run(fleet, 3600, "gvoice")
     assert fleet.sent == [] and fleet.why() == ["unknown: the text store is not up to date"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stops", ["6 h before", "after the question"])
+async def test_another_line_that_is_not_read_any_more_is_named_and_silences_nothing(fleet, store, stops):
+    if stops == "6 h before":
+        await store.run(fleet, 6 * 3600, "iphone")
+    else:
+        await store.run(fleet, 60)
+    await fleet.ask()
+    await store.run(fleet, 3600, "iphone")
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"] and fleet.why() == []
+    named = [(row["event"], row["unread_lines"]) for row in fleet.ledger() if "unread_lines" in row]
+    assert named == [("would_text", ["gvoice"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["iphone", "gvoice"])
+async def test_his_text_in_the_store_cancels_also_when_a_line_stopped(fleet, store, line):
+    """Also one that the stopped line still brought."""
+    await store.run(fleet, 60)
+    await fleet.ask()
+    store.text("in", PHONE, None, source=line)
+    fleet.clock.now += 6 * 3600
+    store.filled("iphone")
+    await fleet.run(60)
+    assert fleet.sent == [] and fleet.why() == [f"owner event: imessage text ({line})"]
 
 
 @pytest.mark.asyncio
@@ -247,9 +276,9 @@ async def test_his_number_counts_as_yaml_reads_it(fleet, store, tmp_path, monkey
     from gateway.owner_reach_texts import survey
     for sender in (PHONE, APPLE_ID):
         asked = store.clock()
-        assert survey(fleet.root, ids["imessage"], asked, asked) == asked
+        assert survey(fleet.root, ids["imessage"], asked, asked) == (asked, [])
         store.text("in", sender, None)
-        assert survey(fleet.root, ids["imessage"], asked, asked) == "owner event: imessage text (iphone)"
+        assert survey(fleet.root, ids["imessage"], asked, asked) == ("owner event: imessage text (iphone)", [])
         store.do("DELETE FROM messages")
 
 

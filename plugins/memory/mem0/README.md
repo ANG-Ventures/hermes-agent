@@ -1,6 +1,14 @@
-# Mem0 Memory Provider
+# Fleet memory provider (plugin `mem0`)
 
-Server-side LLM fact extraction with semantic search and hybrid multi-signal retrieval via the Mem0 Platform v3 API.
+**The fleet's memory store is Hindsight** (`https://hindsight.ace`, bank `ace`) for reads and writes since 2026-12-24:
+`"backend": "hindsight"` in `mem0.json` ("Backends" below). Our mem0 server is stopped since 2026-12-25 and kept for a
+rollback only. The plugin folder, `mem0.json` and the `MEM0_*` variables keep their historical names. The store itself is
+documented in `ANG-Ventures/mem0-selfhost-deploy`: `docs/HINDSIGHT-OPS.md` and `hindsight/README.md`.
+
+The tools are named `memory_*`. The old `mem0_*` names still work as hidden aliases for one release.
+
+Without a `backend` key the plugin talks to Mem0: the Platform v3 API, a self-hosted server, or the in-process SDK. The next
+sections, up to "Backends", and "OSS (Self-Hosted) Mode" are about that.
 
 ## Requirements
 
@@ -87,6 +95,8 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `hindsight_direct_delete_cap` | off | With keyed tools, direct deletes cannot use `force` to exceed `max_bulk` (default 25). Confirmed linked and filter deletes retain their review override. |
+| `hindsight_update` | off | with `hindsight_atomic_delete` and `destructive_tools_enabled`: `memory_update`, one memory's text edited in place ("Edit" below) |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
 | `hindsight_atomic_delete` | off | on `backend: hindsight`, run destructive tools as single-ID calls or batches over keyed changes and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
@@ -126,8 +136,49 @@ The surface is the platform's label. The sender is the display name the platform
 merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
-`Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep
-their text, and `memory_conclude` saves get no such line.
+`Telegram, automatic notice, not a person's words`. In a merged turn a bot is `bot Relay` behind the people:
+`Telegram, sender Dana and bot Relay`. A name is shown as its owner chose it: somebody called `Lee and Dana` reads as two
+people.
+
+In a shared chat (anything but a DM of one person) the text of each message is a block: every line of it starts with
+`> `, so nothing a person writes can read as a name, as the first line or as somebody else's message. One person's turn is
+`user: > I ordered gloves`. When several wrote, each message stands behind its writer's name: `user: Dana: > I ordered
+gloves`, then `Lee: > please order masks`. Messages the queue merged into one turn (`queue_release_mode: merged`, a photo
+burst) are the exception: they are one block behind all the names, and who wrote which part is not recorded. In front of a
+block a name keeps only its letters, digits, emoji and usual name marks. In a DM of one person the text is stored as he
+wrote it, without names or `> `. Neither the names nor the `> ` count toward the
+16,000-character limit of a captured turn.
+
+A group DM is a shared chat: Slack's, and a Matrix room without a name that has more than two members or whose member count
+is not known, and a Buzz DM that `buzz dms list` names more than one other participant of. Some Buzz relays return an empty
+list there; such a DM is stored as one person's. A chat behind the relay connector counts as a group DM when the connector
+sends `shared_session`. A turn the gateway starts itself in a group DM knows it once somebody has written there. A Matrix
+member count that fails counts as shared for that one message only.
+
+In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
+
+- `queue`: that message becomes its own turn, under its sender's name.
+- `steer`: a message the running turn did not read becomes the next turn, under its own sender's name. **One the turn
+  did read is in no document**, with the setting on or off.
+- `interrupt` (the default): it depends on what the turn is doing when the message comes.
+  - The model is answering: the message corrects the running turn, and one document holds both. The first line names
+    everyone, and the correction says when it came: `Lee, during the turn: > please order masks`. A correction by the
+    turn's own sender adds no names. Two accounts whose display names look alike (`Sam` and `Sam!`) get their ids
+    behind it (`Sam (U1)`).
+  - A tool is running: the message is handed over as in `steer`. **Once the turn has read it, it is in no document.**
+  - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
+
+A message the running turn did not read keeps its sender when the gateway restarts before its turn runs. An automatic
+notice that was handed back unread is stored as a notice.
+
+Text that a Desktop or API client writes, into a running turn or into an idle chat, carries no sender. In a shared chat it
+is `an unknown sender`'s (a turn of nothing else: `sender not known`); in a DM of one person it counts as the one person's.
+
+Before hermes-agent had this (t_cca42d0c, 2026-12-29) `steer` and `interrupt` always stored the second person's words
+under the first one's name in a shared chat. A gateway still on an older build needs `queue`.
+
+The setting is read when a provider is built (a new session). Turns stored before keep their text, and `memory_conclude`
+saves get no such line.
 
 **What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
 when absent, and none touches a foreground save or a replayed fact.
@@ -220,8 +271,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
-  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
-  accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete`, `hindsight_curate`, `hindsight_update` and
+  `hindsight_direct_delete_cap` accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
   Search and save still use what they can read. Repair the file and start a new session.
   Only an explicit Busy can repeat the same key and generation, and only while 12 seconds of the call are left: the store
   takes up to 10 to say that another transaction holds the memory. Then the call ends with **not applied** and the store's
@@ -234,6 +285,14 @@ On `backend: hindsight` (`hindsight_backend.py`):
   receipt. On an unconfirmed restore check for partial changes; `restored_facts` and `unknown_facts` are what the store
   named. A store without that route (`FLEET_RECORDS` not `read`) means restore is switched off: the reply says so, for each
   ID of a list, and the attempt is given back to the hourly cap.
+- **Edit** (`hindsight_update: true`, needs the two switches of the keyed tools). `memory_update(memory_id, text, reason)`: one ID per
+  call, a `fact:` ID for one fact, a document ID for a whole save (refused for a turn with several live facts; search shows `fact:` IDs only with `hindsight_curate`). In one transaction of
+  the store the old text is hidden as superseded by the new one, the new one can be found, and the receipt names the agent. The new
+  text has an ID of its own, `new_id`. At most 3,000 characters; a text or reason that looks like a secret or that the memory manager would mask (a signed link, a card number), and an owner rule without its
+  message ID, are refused before anything is sent. It counts as one forget. Undo: `memory_forget` with the **old** ID and `restore=true`;
+  that hides the new text. Edits of edits are undone last one first. The store must have `HINDSIGHT_API_FLEET_CURATE` and
+  `HINDSIGHT_API_FLEET_INSTANT_DELIBERATE` on. Both texts, and who changed them when: `HindsightClient.history(memory_id)`; no tool
+  shows it, as with mem0. Proof on Aegis: `python -m plugins.memory.mem0.aegis_probe --apply-aegis --edit`.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
   Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
@@ -569,7 +628,7 @@ not done; the boundary is the label.
 
 ## Troubleshooting
 
-### "mem0 memory store is DOWN"
+### "memory store is DOWN"
 
 The tool reply says DOWN when the store cannot be reached (connection refused, timeout, DNS,
 5xx) or the circuit breaker is open. It is never an empty result, and the model is told to say
@@ -594,7 +653,9 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
-is dropped. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
+is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
+stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
+`prefetch_wait_s`. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
@@ -624,7 +685,7 @@ whose agent tree predates the module: `ssh host 'python3 - --home ~/.hermes' < p
 Self-hosted mode: the store was unreachable (connection refused, timeout, 5xx, or the
 circuit breaker was open), so the fact went into the durable capture queue
 (`<home>/state/mem0-capture/capture_queue.db`, row `kind='conclude'`) and the tool returned
-`{"result": "queued (store unreachable); will land when mem0 is back", "queued": true}`.
+`{"result": "queued (store unreachable); will land when the store is back", "queued": true}`.
 The drain worker lands it with an `infer=false` POST once the store answers again. On `backend: mem0`
 extraction never runs on these rows; on `hindsight` it does ("Saves" above). They drain even when `capture` is off. Before each
 write it looks the fact up by `dedup_hash`, so a retried or re-issued conclude is written once.

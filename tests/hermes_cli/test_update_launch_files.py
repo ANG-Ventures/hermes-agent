@@ -42,6 +42,7 @@ def systemd_update(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_cli, "supports_systemd_services", lambda: True)
     monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: unit)
     monkeypatch.setattr(gateway_cli, "generate_systemd_unit", _generator_reads_node_bin(root))
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/home/u"))  # the install _LAUNCHER starts
     monkeypatch.setattr(gateway_cli, "_prepare_service_launcher", lambda **kw: None)
     monkeypatch.setattr(
         gateway_cli, "_run_systemctl",

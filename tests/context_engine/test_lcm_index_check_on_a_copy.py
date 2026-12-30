@@ -243,15 +243,15 @@ def _live_lock_takers(monkeypatch):
 def test_a_large_database_that_cannot_be_cloned_is_not_checked_and_the_doctors_say_so(db, no_clones, monkeypatch):
     engine = _engine(db)
     on_live = _live_lock_takers(monkeypatch)
-    text = handle_lcm_command("doctor", engine)
+    text = handle_lcm_command("doctor deep", engine)
     assert "messages_fts: unchecked: this file system cannot snapshot" in text
     assert "nodes_fts: unchecked: this file system cannot snapshot" in text
-    checks = {c["check"]: c for c in json.loads(lcm_tools.lcm_doctor({}, engine=engine))["checks"]}
-    assert checks["messages_fts_integrity"]["status"] == "warn"
-    assert "cannot snapshot" in checks["messages_fts_integrity"]["detail"]["detail"]
 
     engine._store._conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity%'")
     engine._store._conn.commit()
+    checks = {c["check"]: c for c in json.loads(lcm_tools.lcm_doctor({}, engine=engine))["checks"]}
+    assert checks["messages_fts_integrity"]["status"] == "warn"
+    assert "last check-copy: none on record" in checks["messages_fts_integrity"]["detail"]["detail"]
     db_bootstrap._run_background_integrity_scan(str(db), SPEC, time.time())
     assert db_bootstrap._load_integrity_checked_at(engine._store._conn, SPEC) is None
     assert db_bootstrap.load_integrity_failed(engine._store._conn, SPEC) is None
@@ -293,7 +293,7 @@ def test_a_full_disk_is_unchecked_and_never_repair_needed(db, monkeypatch, where
     on_live = _live_lock_takers(monkeypatch)
     module, _, name = where.rpartition(".")
     monkeypatch.setattr(getattr(fts_integrity, module) if module else fts_integrity, name, broken)
-    assert "messages_fts: unchecked: no space" in handle_lcm_command("doctor", engine)
+    assert "messages_fts: unchecked: no space" in handle_lcm_command("doctor deep", engine)
     text = handle_lcm_command("doctor repair", engine)
     assert "status: unchecked" in text and "messages_fts: unchecked: no space" in text
     assert "repair-needed" not in text and on_live == []

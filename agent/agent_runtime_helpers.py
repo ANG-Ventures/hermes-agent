@@ -24,6 +24,7 @@ from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
+from agent.gateway_notice import insert_gateway_notice
 from agent.voice_turn_route import spoken_steer_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
@@ -3667,8 +3668,6 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     The steer is emitted as a NEW ``role:"user"`` message appended after the
     last tool result (marker text included), so:
 
-    - the model still sees the self-describing out-of-band marker (same text,
-      same provenance semantics);
     - message-role alternation stays legal — ``assistant(tool_calls) → tool →
       user`` is the documented "user jumped in mid-run" pattern that
       ``repair_message_sequence`` deliberately keeps;
@@ -3694,6 +3693,8 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     if target_idx is not None and target_idx < len(messages) - num_tool_msgs:
         target_idx = None
     commit_steer_refs_at_injection(agent, target_idx is not None)
+    at = len(messages)
+    insert_gateway_notice(agent, messages, at)
     steer_text = agent._drain_pending_steer()
     if not steer_text:
         return
@@ -3703,11 +3704,9 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
         # user message (which persists like any other user turn).
         _requeue_pending_steer(agent, steer_text)
         return
-    messages.append(spoken_steer_row(agent, steer_text))
+    messages.insert(at, spoken_steer_row(agent, steer_text))  # the user's words stay next to the tool result
     note_steer_injected(agent, steer_text)
-    _ra().logger.info(
-        "Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text),
-    )
+    _ra().logger.info("Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text))
     from agent.interrupt_control import notify_steer_drained
     notify_steer_drained(agent, steer_text, "after_tools")
 

@@ -87,9 +87,18 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
 
 def expiring_retirements(holder, session_ids):
     """The ids among *session_ids* whose own marker in *holder*'s store is a sweep's (ages out at the horizon)."""
+    return _marked(holder, session_ids, '$.expires')
+
+
+def deleted_sessions(holder, session_ids):
+    """The ids among *session_ids* the user deleted; a sweep's, or one an earlier release retired, is not named."""
+    return _marked(holder, session_ids, '$.deleted')
+
+
+def _marked(holder, session_ids, field):
     from ..conversation._store.retirement import RETIRED_PREFIX
     with holder._read_ctx() as conn:
         return {key[len(RETIRED_PREFIX):] for (key,) in conn.execute(
             "SELECT key FROM state_meta WHERE key IN (SELECT ? || value FROM json_each(?)) "
-            "AND json_valid(value) AND json_extract(value, '$.expires')",
-            (RETIRED_PREFIX, json.dumps(list(session_ids))))}
+            "AND CASE WHEN json_valid(value) THEN json_extract(value, ?) END",
+            (RETIRED_PREFIX, json.dumps(list(session_ids)), field))}

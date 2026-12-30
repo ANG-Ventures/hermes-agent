@@ -606,6 +606,7 @@ gateway:
     now_at: "↦ Now at — {who}:\n“{preview}”"
     error: "⚠️ Couldn't complete /undo (internal error — nothing was changed). It's been logged."
   update:
+    admin_managed: "As atualizações neste computador são instaladas pelo administrador"
     platform_not_messaging: "✗ /update só está disponível em plataformas de mensagens. Executa `hermes update` a partir do terminal."
     not_git_repo: "✗ Não é um repositório git — não é possível atualizar."
     hermes_cmd_not_found: "✗ Não foi possível localizar o comando `hermes`. O Hermes está em execução, mas o comando de atualização não conseguiu encontrar o executável no PATH nem através do interpretador Python atual. Tenta executar `hermes update` manualmente no teu terminal."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} de {total})"
   clarify:
     hint_single: "Responda com o número, o texto da opção ou sua própria resposta."
+    hint_several: 'Responda com o número da pergunta e a letra da opção, várias de uma vez se quiser (ex.: "1a, 2b"), ou com suas próprias palavras.'
     hint_multi: "Várias seleções permitidas — responda com os números separados por vírgulas ou espaços (ex.: \"1, 3\"), com o texto da opção ou com sua própria resposta."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"
@@ -1228,8 +1230,6 @@ platform:
       resolved_cancel: "Cancelado"
     prompt:
       truncated_marker: "... [truncado]"
-      clarify_title: "O Hermes precisa da sua resposta"
-      clarify_hint_buttons: "Escolha uma opção abaixo ou clique em ✏️ Outro para digitar uma resposta personalizada."
       clarify_hint_text: "Responda neste canal com a sua resposta."
       default_hint: " (padrão: {default})"
       update_title: "A atualização precisa da sua resposta"
@@ -1238,6 +1238,8 @@ platform:
       affirm: "Sim"
       negate: "Não"
       other: "✏️ Outro (digitar resposta)"
+      clarify_skip: "Pular"
+      clarify_skipped: "Pulada por {user}"
       clarify_already_answered: "Este prompt já foi respondido~"
       clarify_not_delivered: "A sua resposta não foi entregue. Toque novamente daqui a pouco."
       answered_by: "Respondido por {user}: {choice}"

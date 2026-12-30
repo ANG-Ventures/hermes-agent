@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as records
 from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
-from hermes_cli import kanban_sign_grants as grants
+from hermes_cli import kanban_journal as journal, kanban_records_close as close, kanban_sign_grants as grants
 from tests.hermes_cli import kanban_records_board as rec, test_kanban_linear_transport as wire
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from tests.hermes_cli.test_kanban_records_reviews import _linear
@@ -369,3 +369,407 @@ def test_sessionless_sendback_gate(conn, monkeypatch):
                                  coverage=_coverage(close_on="manual: acceptance pending"))
     assert ok, why
     assert close.close_condition(tid).kind == "manual"
+
+
+def _snapshot(conn, tmp_path):
+    with sqlite3.connect(tmp_path / "snapshot.db") as copy:
+        conn.backup(copy)
+    copy.close()
+    return tmp_path / "snapshot.db"
+
+
+def _recover(conn, snapshot):
+    """Lose the board, rebuild it from the snapshot and the journal tail, and open it in place of the lost one."""
+    from hermes_cli.kanban_journal_replay import replay_into
+
+    result = replay_into("default", snapshot, snapshot.with_name("recovered.db"))
+    recovered = sqlite3.connect(snapshot.with_name("recovered.db"))
+    recovered.backup(conn)
+    recovered.close()
+    return result
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_replay_applies_an_explicit_close(conn, home, monkeypatch, tmp_path, mode):
+    from hermes_cli.kanban_records_close import close_condition
+
+    rec.switch(home, close=mode)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before = close_condition(tid)
+    assert _recover(conn, snapshot).closes_restored == 1
+    assert close_condition(tid) == before
+    assert (before.state, before.evidence, before.settled_by) == ("met", "page loaded", "apollo")
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_replay_applies_a_gate_and_an_offer(conn, home, monkeypatch, tmp_path, mode):
+    from hermes_cli.kanban_records_close import close_condition
+
+    rec.switch(home, close=mode)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    # The snapshot never had this card: its comments stay lost, and their ids stay unused.
+    newer = kb.create_task(conn, title="after the snapshot")
+    for n in range(5):
+        kb.add_comment(conn, newer, "worker", f"note {n}")
+    with monkeypatch.context() as m:
+        m.setattr(ident, "operator_label_proven", lambda name: True)
+        kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    assert _cli("records", "close", "met", tid, "HTTP 200") != 0
+    before = close_condition(tid)
+    assert (before.detail, before.state, before.evidence) == ("page loads", "open", "HTTP 200")
+    _recover(conn, snapshot)
+    assert close_condition(tid) == before
+    assert [c.id for c in kb.list_comments(conn, tid)] == [before.comment_id]
+
+
+def test_a_gate_after_the_replay_still_counts(conn, monkeypatch, tmp_path):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    newer = kb.create_task(conn, title="after the snapshot")
+    for n in range(5):
+        kb.add_comment(conn, newer, "worker", f"note {n}")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    assert _cli("records", "close", "met", tid, "loaded") == 0
+    _recover(conn, snapshot)
+    assert close_condition(tid).state == "met"
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: read again")
+    assert (close_condition(tid).kind, close_condition(tid).state) == ("manual", "open")
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_rolled_back_shadow_row_leaves_no_line(conn, home, monkeypatch, journal_mode):
+    rec.switch(home, close="shadow")
+    assert conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+
+    def full(*a):
+        raise sqlite3.OperationalError("almost full")
+
+    monkeypatch.setattr(records, "_leave_room", full)
+    tid = kb.create_task(conn, title="full", close_when="manual")
+    assert not conn.execute("SELECT 1 FROM close_conditions").fetchone()
+    assert [r["kind"] for r in journal.read_entries("default") if r["task_id"] == tid] == ["created"]
+
+
+def test_replay_into_a_board_without_the_table_says_so(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="old", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    with sqlite3.connect(snapshot) as old:
+        old.execute("DROP TABLE close_conditions")
+    old.close()
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "waive", tid, "cancelled") == 0
+    result = _recover(conn, snapshot)
+    assert (result.closes_restored, result.closes_dropped) == (0, 1)
+
+
+def test_granted_settlement_outlives_the_grant(conn, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    gid = grants.mint(conn, cards=[tid], by="apollo", parent_profiles=["apollo"], verbs=["release"],
+                      child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "met", tid, "read", "--grant", gid) == 0
+    settled = close_condition(tid)
+    expiry = "UPDATE sign_grants SET created_at = ?, expires_at = ?"
+    conn.execute(expiry, (settled.settled_at - 60, settled.settled_at + 1))
+    monkeypatch.setattr(kb.time, "time", lambda: settled.settled_at + 7200.0)
+    assert close_condition(tid) == settled
+    conn.execute(expiry, (settled.settled_at - 60, settled.settled_at))   # expired when it was written
+    with pytest.raises(records.RecordsUnreadable):
+        close_condition(tid)
+
+
+def test_replay_keeps_grant_proof_and_a_later_revocation(conn, monkeypatch, tmp_path):
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    gid = grants.mint(conn, cards=[tid], by="apollo", parent_profiles=["apollo"], verbs=["release"],
+                      child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
+    snapshot = _snapshot(conn, tmp_path)
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "met", tid, "read", "--grant", gid) == 0
+    settled = close_condition(tid)
+    _recover(conn, snapshot)
+    assert close_condition(tid) == settled and settled.proof == "grant"
+    grants.revoke(conn, gid)
+    _recover(conn, snapshot)
+    with pytest.raises(records.RecordsUnreadable):
+        close_condition(tid)
+
+
+def test_off_writes_no_row_and_no_line(conn, home, monkeypatch):
+    rec.switch(home, close="off")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="off", close_when="manual")
+    kb.add_comment(conn, tid, "apollo", "close-on: merged")
+    assert _cli("records", "close", "met", tid, "read") == 1
+    assert not conn.execute("SELECT 1 FROM close_conditions").fetchone()
+    assert [r["kind"] for r in journal.read_entries("default")] == ["created", "commented", "comment_body"]
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_refused_verb_leaves_no_line(conn, monkeypatch, journal_mode):
+    assert conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    with pytest.raises(RuntimeError), kb.write_txn(conn):
+        close._journal(conn, tid)
+        raise RuntimeError("refused")
+    with kb.write_txn(conn):
+        close._journal(conn, tid)
+    lines = [r["payload"]["seq"] for r in journal.read_entries("default") if r["kind"] == close.JOURNAL_KIND]
+    assert len(lines) == 2 and lines[-1] == close.close_condition(tid).seq
+
+
+def test_replay_keeps_a_snapshot_row_newer_than_the_journal(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    with monkeypatch.context() as m:
+        m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        assert _cli("records", "close", "met", tid, "HTTP 200") != 0
+    before = close.close_condition(tid)
+    assert before.evidence == "HTTP 200"
+    # The line of the create is in the snapshot's last second, so the watermark lets it through.
+    assert _recover(conn, _snapshot(conn, tmp_path)).closes_restored == 0
+    assert close.close_condition(tid) == before
+    assert _cli("records", "close", "met", tid, "HTTP 204") != 0
+    assert close.close_condition(tid).seq > before.seq
+
+
+def _close_events(conn):
+    return [json.loads(r[0]) for r in conn.execute("SELECT payload FROM task_events WHERE kind='close_record' ORDER BY id")]
+
+
+def test_replay_keeps_what_a_close_covers(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    newer = kb.create_task(conn, title="after the snapshot")
+    kb.add_comment(conn, newer, "worker", "lost")
+    covered = kb.add_comment(conn, tid, "apollo", "covered")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "waive", tid, "cancelled") == 0
+    later = kb.add_comment(conn, tid, "apollo", "later")
+    entries = list(journal.read_entries("default"))   # request_changes journals its comment after its commit
+    late = [r for r in entries if r["kind"] == "comment_body" and r["payload"]["body"] == "covered"]
+    monkeypatch.setattr(journal, "read_entries", lambda board: [r for r in entries if r not in late] + late)
+    _recover(conn, snapshot)
+    assert {c.body: c.id for c in kb.list_comments(conn, tid)} == {"covered": covered, "later": later}
+    assert covered <= _close_events(conn)[0]["through_comment"] < later
+
+
+def test_second_recovery_does_not_mix_up_comments(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    newer = kb.create_task(conn, title="after the snapshot")
+    kb.add_comment(conn, newer, "worker", "lost")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    gate = kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    kb.add_comment(conn, newer, "worker", "lost, the newest id of the board")
+    _recover(conn, snapshot)
+    note = kb.add_comment(conn, tid, "worker", "an ordinary note")
+    _recover(conn, snapshot)
+    assert {c.body: c.id for c in kb.list_comments(conn, tid)} == {"close-on: page loads": gate, "an ordinary note": note}
+    assert close.close_condition(tid).comment_id == gate
+
+
+def test_same_second_twin_comment_stays_covered(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    first = kb.add_comment(conn, tid, "apollo", "looks fine")
+    assert _cli("records", "close", "met", tid, "read") == 0
+    twin = kb.add_comment(conn, tid, "apollo", "looks fine")
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [first, twin]
+    assert _close_events(conn)[0]["through_comment"] == first
+    assert kb.add_comment(conn, tid, "apollo", "close-on: manual: read again") > twin
+    assert close.close_condition(tid).state == "open"
+
+
+def test_replay_keeps_both_comments_that_had_one_id(conn, tmp_path):
+    tid = kb.create_task(conn, title="live")
+    snapshot = _snapshot(conn, tmp_path)
+    first = kb.add_comment(conn, tid, "worker", "before the loss")
+    with sqlite3.connect(snapshot) as copy:
+        copy.backup(conn)   # restored without its journal
+    copy.close()
+    assert kb.add_comment(conn, tid, "worker", "after it") == first
+    _recover(conn, snapshot)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["before the loss", "after it"]
+
+
+def test_an_id_two_histories_used_does_not_move_a_later_gate(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    first = kb.add_comment(conn, tid, "worker", "before the loss")
+    with sqlite3.connect(snapshot) as copy:
+        copy.backup(conn)   # restored without its journal
+    copy.close()
+    assert kb.add_comment(conn, tid, "worker", "after it") == first
+    gate = kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    assert _cli("records", "close", "met", tid, "loaded") == 0
+    before = close.close_condition(tid)
+    _recover(conn, snapshot)
+    ids = {c.body: c.id for c in kb.list_comments(conn, tid)}
+    assert (ids["before the loss"], ids["close-on: page loads"]) == (first, gate)
+    assert ids["after it"] > gate
+    assert close.close_condition(tid) == before and before.comment_id == gate
+    assert _close_events(conn)[0]["through_comment"] == gate
+
+
+def test_replay_keeps_a_gate_posted_twice_in_one_second(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    snapshot = _snapshot(conn, tmp_path)
+    ids = [kb.add_comment(conn, tid, "apollo", "close-on: page loads") for _ in range(2)]
+    before = close.close_condition(tid)
+    assert before.comment_id == ids[1]
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == ids
+    assert close.close_condition(tid) == before
+    _recover(conn, _snapshot(conn, tmp_path))   # both are in this snapshot, in its last second: none comes twice
+    assert [c.id for c in kb.list_comments(conn, tid)] == ids
+
+
+def test_replay_restores_each_close_event_of_one_second(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    assert _cli("records", "close", "set", tid, "evidence: page loads") == 0
+    snapshot = _snapshot(conn, tmp_path)   # has the first of the four, and its second
+    assert _cli("records", "close", "set", tid, "evidence: page is fast") == 0
+    assert _cli("records", "close", "set", tid, "manual") == 0
+    assert _cli("records", "close", "met", tid, "read") == 0
+    before = _close_events(conn)
+    assert [e["action"] for e in before] == ["set", "set", "set", "met"]
+    _recover(conn, snapshot)
+    assert _close_events(conn) == before
+    assert close.close_condition(tid).state == "met"
+
+
+def test_board_from_before_the_row_version(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    conn.execute("ALTER TABLE close_conditions DROP COLUMN seq")
+    assert close.close_condition(tid).state == "open"   # a read migrates nothing
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    kb.init_db()
+    assert _cli("records", "close", "met", tid, "read") == 0
+    assert close.close_condition(tid).seq
+    assert _recover(conn, snapshot).closes_restored == 1
+    assert close.close_condition(tid).state == "met"
+
+
+@pytest.mark.parametrize("version", [True, False])
+def test_a_gate_rebuilt_from_its_comment(conn, monkeypatch, tmp_path, version):
+    """The switch was off when the comment came, so it has no close line and replay reads the gate out of its text."""
+    from hermes_cli.kanban_journal_replay import replay_into
+
+    tid = kb.create_task(conn, title="live", close_when="merge")
+    if not version:   # a snapshot from before the column
+        conn.execute("ALTER TABLE close_conditions DROP COLUMN seq")
+    snapshot = _snapshot(conn, tmp_path)
+    journal.append("default", tid, "comment_body", {"comment_id": 7, "author": "apollo", "actor_proof": "gateway",
+                                                    "body": "close-on: page loads\nOPERATOR OVERRIDE: round cap"})
+    lines = list(journal.read_entries("default"))
+    result = replay_into("default", snapshot, tmp_path / "recovered.db", since=lines[-1]["ts"] - 1e-6)
+    assert (result.comments_restored, result.comment_record_failures) == (1, 0)
+    assert list(journal.read_entries("default")) == lines   # a recovery adds nothing to the journal it reads
+    with sqlite3.connect(tmp_path / "recovered.db") as db:
+        assert db.execute("SELECT detail, proof, comment_id FROM close_conditions").fetchall() == [("page loads", "rebuilt", 7)]
+        assert db.execute("SELECT count(*) FROM decisions").fetchone() == (1,)
+    db.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "Prism 32d81436b704: replay skips a close written while the clock is set back behind the snapshot's newest timestamp"))
+def test_replay_applies_a_close_written_while_the_clock_was_set_back(conn, monkeypatch, tmp_path):
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+
+    def clock(at):
+        monkeypatch.setattr(kb.time, "time", lambda: at)
+        monkeypatch.setattr(kb.time, "time_ns", lambda: int(at * 10**9))
+
+    clock(now + 0.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(now - 0.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before, events = close.close_condition(tid), _close_events(conn)
+    if (before.state, len(events)) != ("met", 1):
+        raise RuntimeError("the live board must be met before the recovery")   # not the expected failure
+    _recover(conn, snapshot)
+    assert (close.close_condition(tid), _close_events(conn)) == (before, events)
+
+
+def test_replay_does_not_bring_back_a_close_the_live_board_lost(conn, monkeypatch, tmp_path):
+    """What a fix of 32d81436b704 must not do: here only the snapshot's timestamp tells the lost close from a new one."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    first = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(kb.time, "time", lambda: now + 10.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    with sqlite3.connect(first) as copy:
+        copy.backup(conn)   # restored without its journal
+    copy.close()
+    monkeypatch.setattr(kb.time, "time", lambda: now + 20.5)
+    kb.add_comment(conn, tid, "worker", "still working on it")
+    assert close.close_condition(tid).state == "open"
+    _recover(conn, _snapshot(conn, tmp_path))
+    assert close.close_condition(tid).state == "open"
+
+
+_ROW = {"task_id": "x", "kind": "manual", "state": "met", "set_by": "apollo", "proof": "operator", "set_at": 1, "seq": 2**62}
+
+
+@pytest.mark.parametrize("age, kind, payload, bodies, dropped", [
+    (0, "comment_body", {"comment_id": "abc", "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (1000, "comment_body", {"comment_id": "abc", "author": "a", "body": "odd"}, ["good"], 0),   # before the snapshot
+    (0, "comment_body", {"comment_id": 1.5, "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (0, "comment_body", {"comment_id": 2**70, "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (0, "commented", {"comment_id": {"a": 1}}, ["good"], 0),
+    (0, ["comment_body"], {"comment_id": 1}, ["good"], 0),
+    (0, "close_record", {"action": "met", "through_comment": "seven"}, ["good"], 0),
+    (0, "close_record", {"action": ["met"], "through_comment": [7]}, ["good"], 0),
+    (0, "close_condition", {k: v for k, v in _ROW.items() if k != "set_by"}, ["good"], 1),
+    (0, "close_condition", "met", ["good"], 1),
+])
+def test_one_odd_journal_line_costs_only_itself(conn, home, tmp_path, age, kind, payload, bodies, dropped):
+    rec.switch(home)
+    tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
+    snapshot = _snapshot(conn, tmp_path)
+    now = kb.time.time() + 5   # later than the snapshot's newest second
+    journal.append("default", tid, kind, payload, ts=now - age)
+    journal.append("default", other, "close_condition", {**_ROW, "task_id": other}, ts=now)
+    journal.append("default", tid, "comment_body", {"comment_id": 7, "author": "a", "body": "good"}, ts=now)
+    result = _recover(conn, snapshot)
+    assert [r[0] for r in conn.execute("SELECT body FROM task_comments ORDER BY body DESC")] == bodies
+    assert conn.execute("SELECT id FROM task_comments WHERE body='good'").fetchone()[0] == 7
+    assert [tuple(r) for r in conn.execute("SELECT task_id, state FROM close_conditions")] == [(other, "met")]
+    assert (result.closes_restored, result.closes_dropped) == (1, dropped)

@@ -122,6 +122,7 @@ async def test_body_room_policy_without_grant_is_refused(adapter, room_fields):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("home_state_db")
 async def test_ordinary_run_uses_operator_toolsets_not_a_room_policy(adapter):
     app = _create_runs_app(adapter)
     async with TestClient(TestServer(app)) as cli:

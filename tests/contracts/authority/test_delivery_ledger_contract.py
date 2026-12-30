@@ -132,6 +132,44 @@ def test_release_runtime_claim_refunds_only_this_owners_attempting_row(backend, 
     assert coord.release_runtime_obligation_claim(obligation_id="o-run", owner=ME) is False
 
 
+def test_spending_an_attempt_touches_only_this_owners_claimed_or_failed_row(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    record(coord, "o-run", owner=ME)
+
+    def spend(owner=ME):
+        return coord.spend_obligation_attempt(obligation_id="o-run", owner=owner)
+    assert spend() is False, "pending: no claim"
+    coord.mark_obligation_attempting(obligation_id="o-run")
+    assert spend() is True
+    assert spend(OLD) is False
+    assert spend(OwnerStamp(pid=22, started_at=None)) is False
+    coord.mark_obligation_failed(obligation_id="o-run", error="boom")
+    assert spend() is True
+    row = coord.list_owned_failed_obligations(owner=ME)[0]
+    assert (row.attempts, row.last_error) == (2, "boom")
+    coord.mark_obligation_attempting(obligation_id="o-run")
+    assert coord.release_runtime_obligation_claim(obligation_id="o-run", owner=ME, refund=False) is True
+    assert coord.list_owned_failed_obligations(owner=ME)[0].attempts == 2
+    coord.mark_obligation_delivered(obligation_id="o-run")
+    assert spend() is False
+
+
+def test_a_claim_without_spend_leaves_the_stored_attempts(backend, scope_a, clock):
+    # CONTRACT: both sweeps still report the attempt the claim is for; only the row keeps the old count.
+    coord = backend.open(scope_a).coordination
+    record(coord, "o-run")
+    (claimed,) = coord.sweep_recoverable_obligations(owner=ME, dead_owners=DEAD, spend=False)
+    assert claimed.attempts == 1
+    coord.mark_obligation_failed(obligation_id="o-run", error="send_path_degraded")
+    (row,) = coord.list_runtime_retry_candidates("telegram", owner=ME)
+    assert row.attempts == 0
+    due = [RetryDue(obligation_id="o-run", updated_at=row.updated_at, last_error=row.last_error, attempts=0, not_before=NOW)]
+    (claimed,) = coord.sweep_failed_obligations_for_runtime("telegram", owner=ME, due=due, spend=False)
+    assert claimed.attempts == 1
+    coord.mark_obligation_failed(obligation_id="o-run", error="boom")
+    assert coord.list_owned_failed_obligations(owner=ME)[0].attempts == 0
+
+
 def test_recoverable_sweep_claims_dead_owners_rows(backend, scope_a, clock):
     # CONTRACT: ``sweep_recoverable_obligations`` with the probe as data: a live owner's row is skipped; a never-claimed pending row is claimed plainly; others carry the marker; the claim moves to attempting, +1 attempt, stamped to the sweeper.
     coord = backend.open(scope_a).coordination

@@ -737,6 +737,10 @@ class SessionRuntimeRepository(Protocol):
         """The ids whose own marker is a sweep's (it ages out)."""
         ...
 
+    def deleted_sessions(self, session_ids: Sequence[str]) -> set[str]:
+        """The ids a user's delete retired. A sweep's are not named, nor are those retired before the marker recorded which it was."""
+        ...
+
     def viewer_close(self, session_id: str) -> str | None:
         """The stored close record."""
         ...

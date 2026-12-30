@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import time
+import types
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -558,6 +559,48 @@ def test_a_git_elsewhere_exiting_mid_scan_is_gone_not_a_hidden_holder(repo: Path
     monkeypatch.setattr(er, "_counts_as_holder", exits_after_its_argv_was_read)
     try:
         assert er._held_open(lock, repo) is False
+    finally:
+        Path(f"{other / '.git' / 'COMMIT_EDITMSG'}.go").write_text("", encoding="utf-8")
+        proc.wait(timeout=20)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir() or os.geteuid() == 0,
+                    reason="ownership proof via /proc (Linux); root may write everywhere")
+@pytest.mark.parametrize("access, answer", [
+    ("another group", False), ("its group", None), ("everyone", None), ("an ACL", None)])
+def test_another_accounts_git_counts_only_when_it_may_write_the_checkout(
+        repo: Path, tmp_path: Path, monkeypatch, access: str, answer) -> None:
+    """Under umask 002 a checkout is group-writable, and any other account's git anywhere on the machine
+    (its cwd is unreadable) read as one that may work here: the launch repair was postponed ("a running
+    git holds the index"), and test_update_recovery_closure.py failed whenever a CI runner on the host
+    ran git. A real git in another repository; the checkout's owner and the refused cwd are injected."""
+    from hermes_cli import _early_recovery as er
+
+    other = tmp_path / "other"
+    shutil.copytree(repo, other, ignore=shutil.ignore_patterns("*.lock"))
+    git_dir = repo / ".git"
+    lock = git_dir / "index.lock"
+    lock.write_bytes(b"")  # a killed git's: nothing holds it
+    marker = "hermes.test=another-account"
+    proc = _git_in_the_editor(other, tmp_path, ["git", "-c", marker, "commit", "-a"])
+    foreign_gid = max(os.getgroups() + [os.getgid()]) + 1
+    owner = types.SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=0o40777 if access == "everyone" else 0o40775,
+                                  st_gid=os.getgid() if access == "its group" else foreign_gid)
+    real_stat, real_readlink = os.stat, os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if str(path) == f"/proc/{proc.pid}/cwd":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_readlink(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(er.os, "stat", lambda path, *args, **kwargs: (
+                owner if str(path) == str(git_dir) else real_stat(path, *args, **kwargs)))
+            patched.setattr(er.os, "readlink", readlink)
+            patched.setattr(er, "_counts_as_holder", lambda args, _any_git: marker in args)  # not the host's own gits
+            patched.setattr(er.os, "listxattr", lambda _path: ["system.posix_acl_access"] if access == "an ACL" else [])
+            assert er._held_open(lock, repo) is answer
     finally:
         Path(f"{other / '.git' / 'COMMIT_EDITMSG'}.go").write_text("", encoding="utf-8")
         proc.wait(timeout=20)

@@ -10,6 +10,7 @@ hermes_cli/kanban_cost.py	read-only session rows for the card cost report, opene
 hermes_cli/kanban_db.py	the kanban store's own database, plus a read-only session lookup by file
 hermes_cli/kanban_db_notify.py	the kanban store's own database, plus a read-only session lookup by file
 hermes_cli/kanban_evidence_bundle.py	read-only message lookup by file for the evidence bundle
+hermes_cli/kanban_records_close.py	the kanban store's own database: a journal replay keeps the ids of lost comments unused (sqlite_sequence)
 hermes_cli/kanban_session_closeout.py	read-only session rows for the closeout report
 hermes_cli/kanban_work_obligations.py	read-only session lookup by file
 plugins/context_engine/lcm/assertion_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
@@ -17,6 +18,7 @@ plugins/context_engine/lcm/aux_session.py	lcm.db, the LCM engine's own database,
 plugins/context_engine/lcm/command.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/dag.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/db_bootstrap.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/deep_check.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/engine.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/host_uid.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/host_uid_columns.py	lcm.db, the LCM engine's own database, whose tables share names with state.db

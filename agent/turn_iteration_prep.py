@@ -19,7 +19,8 @@ from typing import Any, Dict, List, Tuple
 
 from agent import execution
 from agent.display import KawaiiSpinner
-from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
+from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason, steer_senders
+from agent.turn_author import note_corrections
 from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
@@ -348,10 +349,12 @@ def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any, current_turn_
     # Fork: steer references commit only where the steer is injected (t_e74ebaf9), and a delegate child's
     # steer ledger settles once a model reads the row (#1585/#1595).
     from agent.agent_runtime_helpers import commit_steer_refs_at_injection, note_steer_injected
+    from agent.gateway_notice import insert_gateway_notice
     commit_steer_refs_at_injection(agent, True)
+    noticed = insert_gateway_notice(agent, messages, at)  # a steer drained below goes in ahead of it
     steer_text = agent._drain_pending_steer()
     if not steer_text:
-        return False
+        return noticed
     from agent.interrupt_control import notify_steer_drained
     from agent.voice_turn_route import spoken_steer_row
     messages.insert(at, spoken_steer_row(agent, steer_text))
@@ -442,6 +445,7 @@ def begin_iteration(
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
+            note_corrections(agent, original_user_message, vars(agent).get("_redirect_last_drain_words") or ())
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
             )
@@ -571,7 +575,9 @@ def apply_retry_restarts(
             if _unapplied:
                 from agent.voice_turn_route import spoken_mode
                 _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
-                agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
+                _words = vars(agent).get("_redirect_last_drain_words") or ()
+                with steer_senders(None, tuple(_words)):
+                    agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical
         # iteration after the outer loop appends partial context + correction.

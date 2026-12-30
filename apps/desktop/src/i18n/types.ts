@@ -1073,6 +1073,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     about: {
       updates: string
       channel: UpdateChannelCopy
+      adminManaged: string
       prestageTitle: string
       prestageDesc: string
       prestageFailed: string

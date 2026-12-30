@@ -300,8 +300,94 @@ def _blob(rev: str, rel: str) -> str | None:
 
 
 # Later edits OF a line a slice commit wrote, reviewed one by one: (file, text now, text the commit wrote). The revert
-# runs on the commit's text and the later edit is put back, so both arms carry it.
+# runs on the commit's text and the later edit is put back, so both arms carry it. When the later edit REMOVED a store
+# call the commit routed, a fourth text says what stood there before the commit: the revert turns the third into it.
 LATER_LINE_EDITS = (
+    # D2 X1: block forwards wait; edit_fields performs the edit; Studio audits include typed pins.
+    ("tools/kanban_tools.py",
+     '''expected_run_id=_worker_run_id(tid), until=until, wait=args.get("wait"))''',
+     '''expected_run_id=_worker_run_id(tid), until=until)'''),
+    ("hermes_cli/kanban.py",
+     '''            if not typed_attrs and not edit_fields():''',
+     '''            ok = kb.SqliteRecordStore(conn).edit_task(
+                args.task_id, title=title, body=body,
+                result=result, summary=summary, metadata=metadata,
+            )
+            if not ok:''',
+     '''            ok = kb.edit_task(
+                conn, args.task_id, title=title, body=body,
+                result=result, summary=summary, metadata=metadata,
+            )
+            if not ok:'''),
+    ("hermes_cli/kanban.py",
+     '''_ksbp.record_override(conn, task_id, audit.get("studio", args.body), studio_pin_ok''',
+     '''_ksbp.record_override(conn, task_id, args.body, studio_pin_ok'''),
+    # 918e0da5a97 (D2 P5) moved the Studio-pin check of `kanban edit` into _ksbp.edit_preflight
+    ("hermes_cli/kanban.py",
+     '''        refusal, studio_pin = _ksbp.edit_preflight(
+            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            lambda: placement_attrs_for_edit(conn, args.task_id),
+        )
+        if refusal:
+            return _err(f"kanban edit: {refusal}", 2)
+''',
+     '''        if studio_pin:
+            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
+            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
+            if old is None or _ksbp.verdict(old.body) is not None:
+                studio_pin = None
+            elif not studio_pin_ok:
+                return _err(f"kanban edit: {studio_pin}", 2)
+''',
+     '''        if studio_pin:
+            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
+            old = kb.get_task(conn, args.task_id)
+            if old is None or _ksbp.verdict(old.body) is not None:
+                studio_pin = None
+            elif not studio_pin_ok:
+                return _err(f"kanban edit: {studio_pin}", 2)
+'''),
+    # #2215 writes the send-back comment inside request_changes (human_mirror=), so the separate add_comment is gone
+    ("hermes_cli/kanban.py",
+     '''            return 1
+
+        print(
+            f"Requested changes for {tid}"
+''',
+     '''            return 1
+        if worker_run is None:
+            # Human lane: the implementer resumes from the thread, so the
+            # verdict lands there as the rework comment (the run summary
+            # carries it too).
+            _unused_run, session_ref = safe_comment_provenance(tid)
+            kb.SqliteRecordStore(conn).add_comment(
+                tid, _profile_author(), sendback_body,
+                run_id=(
+                    held_run if held_run is not None
+                    else getattr(kb.SqliteRecordStore(conn).latest_run(tid), "id", None)
+                ),
+                session_ref=session_ref,
+            )
+        print(
+            f"Requested changes for {tid}"
+''',
+     '''            return 1
+        if worker_run is None:
+            # Human lane: the implementer resumes from the thread, so the
+            # verdict lands there as the rework comment (the run summary
+            # carries it too).
+            _unused_run, session_ref = safe_comment_provenance(tid)
+            kb.add_comment(
+                conn, tid, _profile_author(), sendback_body,
+                run_id=(
+                    held_run if held_run is not None
+                    else getattr(kb.latest_run(conn, tid), "id", None)
+                ),
+                session_ref=session_ref,
+            )
+        print(
+            f"Requested changes for {tid}"
+'''),
     # D3-18 resolves the owned task through Execution immediately above the routed self_task read.
     ("tools/kanban_tools.py", 'self_tid = _owned_worker_task_id()',
      'self_tid = (os.environ.get("HERMES_KANBAN_TASK")\n                    if _is_dispatcher_owned_worker() else None)'),
@@ -387,14 +473,21 @@ def _frozen_overrides(root: Path) -> dict:
                 (root / rel).unlink()
                 continue
             current = (root / rel).read_text(encoding="utf-8")
-            edits = [(now, wrote) for path, now, wrote in LATER_LINE_EDITS if path == rel and wrote in post]
-            for now, wrote in edits:
+            edits = [(now, wrote, (before or [wrote])[0]) for path, now, wrote, *before in LATER_LINE_EDITS
+                     if path == rel and wrote in post]
+            for now, wrote, _before in edits:
                 assert (current.count(now), current.count(wrote)) == (1, 0), f"stale LATER_LINE_EDITS row: {now!r}"
                 current = current.replace(now, wrote)
             reverted = revert_onto(current, post, pre, f"{c[:12]} {rel}")
-            for now, wrote in edits:
-                assert reverted.count(wrote) == 1, f"{c[:12]} {rel}: the revert lost {wrote!r}"
-                reverted = reverted.replace(wrote, now)
+            for now, _wrote, before in edits:
+                assert reverted.count(before) == 1, f"{c[:12]} {rel}: the revert lost {before!r}"
+                reverted = reverted.replace(before, now)
+            # X1 moved the routed edit into edit_fields, outside the original hunk.
+            # The pre-adapter arm must still perform that edit, with the same flags.
+            if c.startswith("ab0e399b8916") and rel == CLI_REL:
+                moved = "return kb.SqliteRecordStore(conn).edit_task("
+                assert reverted.count(moved) == 1
+                reverted = reverted.replace(moved, "return kb.edit_task(conn,")
             _write(root, rel, reverted)
     out = {}
     # load order matters: a module loaded first imports the CHECKOUT's copy of any module not yet

@@ -73,9 +73,9 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
 def _worker_run_ended(task_id: str, run_id: str) -> bool:
     """Check the pinned run, never the task's mutable current_run_id/status."""
     try:
-        from hermes_cli import kanban_db
+        from hermes_cli import kanban_db, sqlite_safe_read
 
-        with closing(kanban_db.connect_readonly()) as conn:
+        with closing(kanban_db.connect_readonly(offline_wait=sqlite_safe_read.TURN_END_WAIT_SECONDS)) as conn:
             row = conn.execute(
                 "SELECT outcome, ended_at FROM task_runs WHERE id = ? AND task_id = ?",
                 (int(run_id), task_id),

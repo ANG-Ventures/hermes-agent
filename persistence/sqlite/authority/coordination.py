@@ -34,6 +34,7 @@ from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
 
 from .._backend import SQLiteStore, register_repository, translated
+from ..conversation._store.after_turn import release_turn_lease_on_conn
 from ..conversation._store.compression import _session_turn_lease_key_on_conn, get_session_turn_lease_holder
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._delivery_ledger import LEDGER_PATIENCE_S, DeliveryObligationVerbs
@@ -356,13 +357,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         if not session_id or not holder:
             return
         store = self._store.holder()
-        def _do(conn):
-            conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
-            conn.execute(
-                "DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
-                (conversation_id, holder))
         with translated():
-            store._execute_write(_do)
+            store._execute_write(lambda conn: release_turn_lease_on_conn(store, conn, session_id, holder))
 
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> Optional[float]:
         if not session_id or not holder:

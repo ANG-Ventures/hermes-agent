@@ -78,6 +78,7 @@ async def test_transport_reads_the_approved_file_after_a_later_directory_swap(wo
         [(attachment, _voice)] = out.media_files
         assert Path(attachment).read_text() == "workspace-copy"
         assert not Path(attachment).stat().st_mode & 0o077
+        assert Path(out.staged_from[attachment]).parts[-2:] == ("out", "report.txt"), "a restart resends the original"
     assert not Path(attachment).exists()
 
 

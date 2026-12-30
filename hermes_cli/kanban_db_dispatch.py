@@ -20,17 +20,18 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
-from typing import Any
-from typing import Callable
+from typing import Any, Callable
 from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
-from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
+from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
+from hermes_cli.own_python import module_hermes_argv as _module_hermes_argv
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -1579,37 +1580,80 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
     does not). For any other branch, or no recorded start head, the server-side push time of
     that exact head must be at or after the run start (:func:`_pushed_during_run`); a commit's
     own date is never read. Returns ``{"pr": "o/r#n", "sha": <head>, "url": ...}`` or None.
-    Lookup errors return None, so the run retries exactly as before.
+    In row mode an active implementation supplies the branch identity before
+    the walk. Record errors propagate; legacy GitHub walk failures still retry.
     """
-    from hermes_cli.kanban_open_pr import branch_names_card
+    from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs
 
     repo = _card_repo(conn, task_id)
-    if not repo:
+    start = _run_start_head(conn, task_id) if repo else None
+
+    def proven(base, pr):
+        head = pr.get("head") or {}
+        if not head.get("ref") or not head.get("sha"):
+            return None
+        # The spawn baseline proves a push only for the same repo and branch,
+        # never for a fork or another repository linked to the card.
+        head_repo = (head.get("repo") or {}).get("full_name") or base
+        if start and start["branch"] == head["ref"] and head_repo == repo and base == repo:
+            produced = head["sha"] != start.get("sha")
+        else:
+            produced = _pushed_during_run(base, head, run_started_at)
+        if produced:
+            return {"pr": f"{base}#{pr['number']}", "sha": head["sha"], "url": pr.get("html_url")}
         return None
-    start = _run_start_head(conn, task_id)
-    try:
-        for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
-            pulls = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
-                             f"&sort=updated&direction=desc&page={page}") or []
-            for pr in pulls:
-                head = pr.get("head") or {}
-                if not branch_names_card(head.get("ref"), task_id) or not head.get("sha"):
-                    continue
-                head_repo = ((head.get("repo") or {}).get("full_name")) or repo
-                # Prism e3d4632ea5e3: start_head was read from the BASE repo's branch; it only answers for a
-                # same-repo PR. A fork head with a same-named branch takes the push-time path instead.
-                if start is not None and start["branch"] == head["ref"] and head_repo == repo:
-                    produced = head["sha"] != start.get("sha")
-                else:
-                    produced = _pushed_during_run(repo, head, run_started_at)
-                if produced:
-                    return {"pr": f"{repo}#{pr['number']}", "sha": head["sha"],
-                            "url": pr.get("html_url")}
-            if len(pulls) < 100:
-                break
-    except Exception as exc:
-        _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
-    return None
+
+    @functools.cache
+    def open_page(page):
+        return _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
+                        f"&sort=updated&direction=desc&page={page}") or []
+
+    def walk(excluded=None):
+        if not repo:
+            return None
+        try:
+            for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
+                pulls = open_page(page)
+                for pr in pulls:
+                    if not op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
+                        continue
+                    if excluded is not None and (pr["number"] in excluded or any(
+                        link.role == prs.IMPLEMENTS and link.task_id != task_id
+                        for link in prs.cards_for_pr(repo, pr["number"], conn=conn)
+                    )):
+                        continue
+                    if answer := proven(repo, pr):
+                        return answer
+                if len(pulls) < 100:
+                    break
+        except _krec.RecordsUnreadable:
+            raise
+        except Exception as exc:
+            _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
+        return None
+
+    def rows():
+        links = prs.prs_for_card(task_id, open_only=False, conn=conn)
+        known, active = set(), set()
+        for link in links:
+            same_repo = repo and prs._key(repo, link.number) == (link.repo, link.number)
+            if same_repo:
+                known.add(link.number)
+            if link.role != prs.IMPLEMENTS or link.ended_at is not None:
+                continue
+            if same_repo:
+                active.add(link.number)
+            base = repo if same_repo else link.repo
+            try:
+                pr = _gh_json(f"repos/{base}/pulls/{link.number}")
+                if pr["state"] == "open" and (answer := proven(base, pr)):
+                    return answer
+            except Exception as exc:
+                _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
+        # Discover missing links, never reverse a correction via the branch name.
+        return walk(known - active)
+
+    return op.read_prs(task_id, "timeout", walk, rows)
 
 
 # Test hook for the spawn-time start-head read; None = the real read outside pytest.
@@ -1829,6 +1873,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
     # Phase 2: every overdue worker is already dead (Prism 61fefd32c672). The network-bound
     # handback lookups (up to 30 s per gh call) run here, so they can no longer push a later
     # overdue worker past its hard limit.
+    read_error = None
     for row, termination, elapsed, limit in terminated:
         pid = int(row["worker_pid"])
         tid = row["id"]
@@ -1841,6 +1886,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
             try:
                 handback = handback_fn(conn, tid, int(row["active_started_at"]))
+            except _krec.RecordsUnreadable as exc:
+                # Finish accounting for all killed workers before surfacing the failed read.
+                read_error = exc
+                error = f"{error}; handback records unreadable: {exc}"
             except Exception as exc:
                 _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
                 handback = None
@@ -1876,7 +1925,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     outcome="timed_out", status="timed_out",
                     summary=(f"timed-out handback: PR {handback['pr']} @{handback['sha'][:10]}"
                              if handback else None),
-                    error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
+                    error=error,
                     metadata=payload,
                 )
                 _kb._append_event(
@@ -1900,6 +1949,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
+    if read_error is not None:
+        raise read_error
     return timed_out
 
 # A running task with no heartbeat for this long is inactive regardless of
@@ -2857,9 +2908,9 @@ def detect_crashed_workers(
                     if stderr_tail:
                         event_payload["stderr_tail"] = stderr_tail
             elif kind == "infra_unavailable":
-                # The worker HARNESS could not be executed (126/127) — the CLI
-                # path was missing or unrunnable, so no worker code ran and the
-                # task never had a chance to fail. Blaming the card for this is
+                # The worker HARNESS could not be executed (126/127): the CLI
+                # path was missing or unrunnable, or a pool host's loop was lost
+                # (``infra_exit`` says which). Blaming the card for this is
                 # what happened on 2026-09-21: a 38-minute deploy-tree outage
                 # flipped six innocent argus runs to crashed/blocked.
                 #
@@ -2870,14 +2921,10 @@ def detect_crashed_workers(
                 # happened.
                 protocol_violation = False
                 rate_limited_exit = True
-                error_text = (
-                    f"pid {pid} exited {code} — the worker CLI could not be "
-                    f"executed (infrastructure, not this task); requeued "
-                    f"without counting a failure"
-                )
+                error_text, lost_loop = _klh.infra_exit(conn, row["id"], row["current_run_id"], pid, code)
                 event_kind = "infra_unavailable"
                 event_payload = {
-                    "pid": pid, "claimer": row["claim_lock"],
+                    "pid": pid, "claimer": row["claim_lock"], **lost_loop,
                     "exit_code": code,
                     "exit_class": "infra_unavailable",
                     "next_eligible_at": int(time.time()) + _kb._resolve_rate_limit_cooldown_seconds(),
@@ -3361,7 +3408,7 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     blocked = False
-    with _kbc.write_txn(conn):
+    with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id, card_kind, "
             "block_kind, block_recurrences "
@@ -3527,6 +3574,7 @@ def _record_task_failure(
                     },
                     run_id=run_id,
                 )
+            _kb._krv.record_end(conn, task_id, _kb._krv.WITHDRAWN, "gave_up", *_kb._krv.BLOCKS)
             blocked = True
         else:
             # Below threshold.
@@ -3683,6 +3731,33 @@ def _set_worker_pid(
     from hermes_cli.kanban_headroom import report_started
     report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
+
+
+def _pidless_claims(conn: sqlite3.Connection) -> list:
+    """Running cards that hold a claim and no worker pid, each with its run's ``claimed`` payload
+    (``kanban_dispatcher_gone``: the claims a dispatcher killed mid-start leaves behind)."""
+    return conn.execute(
+        "SELECT t.id, t.card_kind, t.claim_lock, t.current_run_id, e.payload AS claimed, "
+        "e.created_at AS claimed_at, r.host AS start_host FROM tasks t "
+        "JOIN task_events e ON e.task_id = t.id AND e.run_id = t.current_run_id AND e.kind = 'claimed' "
+        "JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running' AND t.worker_pid IS NULL AND t.claim_lock IS NOT NULL").fetchall()
+
+
+def _recorded_workers(conn: sqlite3.Connection) -> list:
+    """Running cards with the worker pid and start fingerprint the board holds for each."""
+    return conn.execute(
+        "SELECT worker_pid, worker_started_at, claim_lock FROM tasks WHERE status = 'running' "
+        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL").fetchall()
+
+
+def _release_pidless_claim(conn: sqlite3.Connection, task_id: str, claim_lock: str, run_id: int, status: str) -> bool:
+    """Inside the caller's txn: hand a pid-less claim back as ``status``, only while the card is still that
+    run's under that lock and no worker registered a pid. The caller has proven no worker exists."""
+    return conn.execute(
+        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+        "worker_started_at = NULL WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+        "AND current_run_id IS ? AND worker_pid IS NULL", (status, task_id, claim_lock, run_id)).rowcount == 1
 
 
 def _write_placement(conn: sqlite3.Connection, task_id: str, run_id: Optional[int], payload: dict) -> None:
@@ -3905,7 +3980,8 @@ def dispatch_profile_allowlist_summary() -> str:
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
+        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL"
+        + (_kb.review_spawn_filter() if status == 'review' else ''),
         (status,),
     ).fetchall()
     if not rows:
@@ -4124,8 +4200,9 @@ def dispatch_once(conn: sqlite3.Connection, **kwargs) -> DispatchResult:
     """One dispatcher tick (:func:`_dispatch_once_steps`) inside a tick step scope (t_97a78e19): the result's
     ``steps_ms`` is where this board's tick wall went, and an enclosing gateway tick scope receives the same steps."""
     from hermes_cli import kanban_tick_steps as _kts
-    with _kts.scope() as steps:
-        result = _dispatch_once_steps(conn, **kwargs)
+    # release_tick is the outer one: the starts kept() waits for on a raise still read releases inside the tick.
+    with _kts.scope() as steps, _kb.release_tick(), _kds.HostStarts().kept(conn) as starts:
+        result = _dispatch_once_steps(conn, _starts=starts, **kwargs)
     if result is not None:
         result.steps_ms = {k: round(v, 3) for k, v in sorted(steps.items())}
     return result
@@ -4155,7 +4232,7 @@ def _dispatch_once_steps(
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
     lock_wait_s: float = 0.0,
-    may_dispatch: Optional[Callable[[], bool]] = None,
+    may_dispatch: Optional[Callable[[], bool]] = None, _starts=None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock (#35240).
 
@@ -4216,7 +4293,7 @@ def _dispatch_once_steps(
             spillover=spillover,
             max_new=max_new,
             entry=entry,
-            defer_maintenance=defer_maintenance,
+            defer_maintenance=defer_maintenance, _starts=_starts,
         )
         _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
         return result
@@ -4250,7 +4327,7 @@ def _dispatch_once_steps(
                 entry=entry,
                 lock_window=window,
                 defer_pool_clone=defer_pool_clone,
-                defer_maintenance=defer_maintenance,
+                defer_maintenance=defer_maintenance, _starts=_starts,
             )
             # Still under the dispatch lock: run the periodic PASSIVE WAL
             # checkpoint (see _maybe_checkpoint_wal; the -wal file size is
@@ -4387,7 +4464,7 @@ def _release_finished_resources(conn: sqlite3.Connection, board: Optional[str]) 
                         ("owed release", lambda: kanban_headroom.retry_owed_releases(conn)),
                         ("resource release", lambda: kanban_resources.release_finished(conn, board=board))):
         try:
-            sweep()
+            _timed("release_resources/" + what.replace(" ", "_"), sweep)
         except Exception as exc:
             _kb._log.warning("kanban %s sweep failed (%s: %s)", what, type(exc).__name__, exc)
 
@@ -4494,7 +4571,7 @@ def _launch_claimed(
         from hermes_cli.kanban_evidence_bundle import maybe_attach
         maybe_attach(conn, claimed, host=host, board=board)
     from hermes_cli.kanban_priority_door import spawn as _priority_spawn
-    if spawn is _default_spawn and "board" in spawn_kwargs:
+    if spawn is _REAL_SPAWN and "board" in spawn_kwargs:
         spawn_kwargs["board"] = _refs.for_launch(conn, board)
     pid = _priority_spawn(conn, claimed, workspace, host=host, spawn=spawn,
                           spawn_kwargs=spawn_kwargs, state=state, reservation_id=reservation_id)
@@ -4520,6 +4597,32 @@ def _launch_claimed(
     # contract. Best-effort — can never break the dispatch loop.
     _kb._fire_worker_spawned_hook(conn, claimed, workspace, pid, board=board)
     return _LAUNCH_OK
+
+
+def _start_kwargs(spawn, board: Optional[str], placed_host, exempt: bool) -> dict:
+    """What this ``spawn`` callable is passed beside the task and its workspace."""
+    # Back-compat: older spawn_fn signatures accept only
+    # (task, workspace). Test stubs in the suite rely on that.
+    # Introspect the callable and pass `board` only when supported.
+    import inspect
+    spawn_kwargs: dict = {"host_loop": True} if exempt and _accepts_kw(spawn, "host_loop") else {}
+    try:
+        sig = inspect.signature(spawn)
+        if "board" in sig.parameters:
+            spawn_kwargs["board"] = board
+        if placed_host is not None:
+            if "placement" not in sig.parameters and not any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                raise RuntimeError(
+                    "worker-host spillover: spawn_fn takes no placement"
+                )
+            spawn_kwargs["placement"] = placed_host
+    except (TypeError, ValueError):
+        if placed_host is not None:
+            raise
+    return spawn_kwargs
 
 
 def _stop_own_spawn(proc: Optional[subprocess.Popen], grace: float = 5.0) -> None:
@@ -4745,7 +4848,8 @@ def _run_reclaim_phase(
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
-    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    result.reclaimed = _kdg.recover(conn, failure_limit=failure_limit)
+    result.reclaimed += _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
@@ -4879,7 +4983,7 @@ def _workspace_binds(conn, rows, *, dry_run: bool = False) -> dict:
         tid = r["id"]
         of = _kb._row_get(r, "workspace_of")
         if of:
-            owner, host = _kbw.resolve_bind(conn, of)
+            owner, host = _kbw.resolve_bind(conn, of, r["workspace_path"])
             prow = conn.execute("SELECT status, workspace_path FROM tasks WHERE id = ?",
                                 (owner,)).fetchone()
             gone = prow is None or (host is None and prow[0] in _kbw._TERMINAL_STATUSES and not (
@@ -5262,13 +5366,13 @@ def _placement_inputs(conn, rows):
 
 
 def _placement_diff(conn, tid, body, rows):
-    if body == rows:  # no event lookup on agreement
-        return
-    pair = json.dumps([body, rows], separators=(",", ":"))
-    with _kb.write_txn(conn):
-        if not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='placement_diff' "
-                            "AND json_extract(payload,'$.pair')=? LIMIT 1", (tid, pair)).fetchone():
-            _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
+    if body != rows:  # no event lookup on agreement; asked every tick, so the write lock is taken only to write
+        pair = json.dumps([body, rows], separators=(",", ":"))
+        told, today = conn.execute("SELECT MAX(json_extract(payload,'$.pair')=?), SUM(created_at>?) FROM task_events WHERE "
+                                   "task_id=? AND kind='placement_diff'", (pair, int(time.time()) - 86400, tid)).fetchone()
+        if not told and (today or 0) < _attrs.PLACEMENT_DIFFS_PER_DAY:
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
             _kb._log.warning("kanban placement_diff %s %s", tid, pair)
 
 
@@ -5312,18 +5416,20 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _narrowed = _khl.preferred(_only, _khl.preferences(row["body"], _skills, _targets, plan, caps,
                                                            prose=_prose_on(plan, caps)))
         if _narrowed:
-            _only = _ProsePreferred(_narrowed, _only)
+            _only = _ProsePreferred(_narrowed[0], _only, _narrowed[1:])
     return _only, _job
 
 
 class _ProsePreferred(tuple):
     """The prose-preferred hosts (t_efd1497a, t_f1b1a9c8) that remember the hard set they narrowed: ``fallback`` (None =
-    any pool host). take() tries the preferred hosts first and falls back; ``kanban admit --host`` judges
-    eligibility on ``fallback`` (Prism 77c519869eff)."""
+    any pool host). take() tries the preferred hosts first, then each wider preferred set in ``wider``, and falls
+    back; ``kanban admit --host`` judges eligibility on ``fallback`` (Prism 77c519869eff)."""
 
-    def __new__(cls, hosts, fallback):
+    wider: tuple = ()
+
+    def __new__(cls, hosts, fallback, wider=()):
         self = super().__new__(cls, hosts)
-        self.fallback = None if fallback is None else tuple(fallback)
+        self.fallback, self.wider = None if fallback is None else tuple(fallback), tuple(tuple(w) for w in wider)
         return self
 
 
@@ -5336,13 +5442,14 @@ def _reroute_off_held_origin(conn, row, host: str, pause_cache: Optional[dict], 
     transfer exists, keep the origin and hold this card only. Empty origins
     already fall through origin_route after positive state-loss proof.
     """
-    from hermes_cli import kanban_pause_hold as _kph
+    from hermes_cli import kanban_pause_hold as _kph, kanban_studio_capability as _ksc
     cache = {} if pause_cache is None else pause_cache
     if _kph.follows_origin() or not _kph.enabled():
         return ("origin", host)
     why = _kph.destination_wait(host, cache)
     try:
-        pinned = _kph.pinned_to(row["body"], host, cache) if why else False
+        pinned = _kph.pinned_to(row["body"], host, cache,
+                                requirements=_ksc.placement_requirements(conn, row=row)) if why else False
     except Exception:
         return "wait", f"continuity_hold (origin_host_paused:{host} pin_registry_unreadable)"
     if why is None or pinned:
@@ -5499,8 +5606,11 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_c
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
-    why = _ksc.justify(rule=rule, affinity=aff.get(tid), body=row["body"], skills=skills,
-                       assignee=row["assignee"] or default_assignee, cmap=getattr(caps, "cmap", None))
+    try:
+        why = _ksc.justify(rule=rule, affinity=aff.get(tid), body=row["body"], skills=skills, conn=conn, row=row,
+                           assignee=row["assignee"] or default_assignee, cmap=getattr(caps, "cmap", None))
+    except _krec.RecordsUnreadable:
+        return "wait", "attrs_unreadable"
     kind = row["workspace_kind"] or "scratch"
     if why is None and rule == "workspace_kind":
         tail = (route[1] or "").rsplit(":", 1)[-1] if (route[1] or "").startswith("not_portable:workspace_kind:") \
@@ -5558,18 +5668,6 @@ def _studio_deny_unrouted(conn, row, ctx: dict, lane: str, default_assignee: Opt
                 "admit": _ksa.ADMIT_CAP}.get(lane, _ksa.NO_PLAN_CAP)
     return _ksa.unrouted_hold(conn, row, ctx.get("caps"), studio_on=ctx.get("studio_on", False), kcfg=ctx["kcfg"],
                               stand_in=stand_in, default_assignee=default_assignee)
-
-
-def _review_studio_capability(row, origin_host, caps, ctx: dict) -> Optional[dict]:
-    """What default-deny resolves for a LOCAL review start (declared / attached skill / ``review_lane``), or None
-    for a pool start or a tick with no capability map."""
-    if origin_host is not None:
-        return None
-    caps = caps if caps is not None else ctx.get("caps")
-    if caps is None:
-        return None
-    from hermes_cli import kanban_studio_allowlist as _ksa
-    return _ksa.resolved_capability(row, caps, _ksa.REVIEW_CAP)
 
 
 def _carry_split_plan(workspace_path, carry_budget):
@@ -5670,7 +5768,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     from hermes_cli import kanban_continuation as _kcont
     if held and row["id"] in held:
         return held[row["id"]]
-    req = getattr(row, "requirements", None)
+    req, own_body = getattr(row, "requirements", None), _attrs.own_body(row)
     _origin = _kcont.origin_route(
         conn, row, plan.config, config=_root_kanban_cfg(),
         states=getattr(plan, "continuation_states", {}), caps=caps,
@@ -5702,13 +5800,13 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # placement.continuation says; an absent host waits, never re-clones.
         from hermes_cli import kanban_worktree_port as _kwt
         _ported = _kwt.ported_host(conn, row["id"], row["workspace_path"])
-        _missing = _kwt.hard_missing(row, caps, _ported) if _ported else []
-        if _missing:
-            # t_f914c529: the card now needs what the port host cannot serve (t_cf13ff3b: re-routed with
-            # requires: studio-state after a ci-box run). Hand it over once the clone there is proven clean and
-            # pushed; else it waits named on that host and clone. Any other ported card keeps its bind.
+        _missing, _refused = _kwt.bind_ends(conn, row, caps, _ported, lambda: _klh.loop_hosts(
+            conn, row, None, plan, row["assignee"] or default_assignee, board, {} if pause_cache is None else pause_cache))
+        if _missing or _refused:
+            # t_f914c529: the card now needs what the port host cannot serve, or that host refused its worker loop (Prism
+            # dd82f445e06c). Handed over once the clone there is proven clean and pushed; else it waits named there.
             _held = _kwt.release_port_bind(conn, row, _ported, _missing, getattr(plan.config, "pool_hosts", ()) or (),
-                                           dry_run=getattr(plan, "continuation_dry_run", False))
+                                           dry_run=getattr(plan, "continuation_dry_run", False), refused=_refused)
             if _held is not None:
                 if rules_out is not None:
                     rules_out[row["id"]] = _kwt.STRANDED_PREFIX
@@ -5802,7 +5900,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # A remote workspace binding is mandatory, just like a body host pin.
         cap_pin = bind[2] if bind and bind[2] else pin
         verdict = _khc.evaluate(
-            row["body"], skills, caps,
+            own_body, skills, caps,
             pin_host=cap_pin if cap_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None,
             any_pin=cap_pin == _kwp.PIN_ANY, requirements=req)
         if studio_on:
@@ -6442,31 +6540,11 @@ def _caps_into_result(result, caps, caps_out: dict) -> None:
         result.placement_caps.setdefault(tid, {})["body_ignored"] = f"requires_body_ignored:{req.cap}"
 
 
-def _unplanned_routes(conn, ready_rows, unknown):
-    from hermes_cli import kanban_worker_pool as _kwp
+def _unplanned_routes(conn, ready_rows, pins) -> dict:
+    """The routes of a tick with no pool plan: the waits in ``pins`` (``unplanned_pin`` per row, None when the pin
+    asks for none) stand, and the holds that are not a pin fill in the rest."""
     row_route = {}
-    _known = None
-    _aliases = None
-    for r in ready_rows:
-        if _kwp.card_pin(r["body"]) is None:
-            continue
-        if _known is None:
-            _known = _kwp.known_host_ids(_kb.kanban_home() / "fleet")
-            _aliases = _kwp.pin_aliases(_kb.kanban_home() / "fleet")
-        _pin, _ignored = _kwp.resolve_pin(r["body"], _known, _aliases)
-        if _ignored is not None:
-            _kwp.note_ignored_pin(r["id"], _ignored)
-            explicit = isinstance(r, _PlacementRow) and not r.requirements.host_from_body
-            if _pin is None and (_known or explicit):
-                # No plan this tick, but a pool is configured: an unknown
-                # pin is refused, never run locally (t_229d6bca).
-                from hermes_cli import kanban_placement_reasons as _pr_np
-                unknown[r["id"]] = _ignored
-                row_route[r["id"]] = ("wait", _pr_np.pin_unknown_host(_ignored))
-        # Not ``elif``: a prose ``Host:`` line above a real pin returns
-        # BOTH, and the pin must still wait (Prism 56085b64).
-        if _pin is not None and _pin not in (_kwp.PIN_ANY, _kwp.PIN_STUDIO):
-            row_route[r["id"]] = ("wait", "pool_unavailable")
+    row_route.update((tid, wait) for tid, wait in pins.items() if wait is not None)
     # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
     # never runs on the Studio's stale copy, whatever the host_preference switch says.
     for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
@@ -6505,7 +6583,7 @@ def _identity_only_unplanned(rows) -> dict:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
+            v = _khc.evaluate(_attrs.own_body(r), skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY) else None,
                               any_pin=pin == _kwp.PIN_ANY)
             need = sorted(c.cap for c in v.enforced if c.cap in caps.cmap.identity_only
@@ -6543,7 +6621,7 @@ def _capabilities_unplanned(rows, result) -> None:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
+            v = _khc.evaluate(_attrs.own_body(r), skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None)
             # portable() returns a pin route before the soft rule: only an
             # unpinned card is held by a soft requirement (Prism 9c7ca62a7410).
@@ -6879,7 +6957,7 @@ def _dispatch_once_locked(
     lock_window=None,
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
-    preview: bool = False,
+    preview: bool = False, _starts=None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7028,6 +7106,9 @@ def _dispatch_once_locked(
                 )
             if not dry_run:
                 _kb._workspace_startup_scanned.add(startup_key)
+        with _kts.step("reclaim_promote/dispatcher_gone"):
+            # Before the crash sweep: a worker found here has its pid on the card when that sweep reads it.
+            _gone_released = _kdg.recover(conn, failure_limit=failure_limit)
         with _kts.step("reclaim_promote/crashed"):
             result.crashed = detect_crashed_workers(conn, board=board)
         if reconcile_orphans:
@@ -7039,7 +7120,7 @@ def _dispatch_once_locked(
         # running cards only, so nothing else can ever close these rows.
         result.ended_terminal_runs = _kb.end_orphaned_terminal_runs(conn)
         # Classify dead workers before TTL/staleness can erase their terminal status.
-        result.reclaimed = _kb.release_stale_claims(conn)
+        result.reclaimed = _gone_released + _kb.release_stale_claims(conn)
         result.stale = detect_stale_running(
             conn, stale_timeout_seconds=stale_timeout_seconds,
         )
@@ -7353,6 +7434,8 @@ def _dispatch_once_locked(
     if _mode == "on":
         ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
+    # The shadow preview asks the hold about the rows' pin: the text's pin may hold a card they would release.
+    _shadow_held = _kph.held_routes(_typed, dict(_pause_cache), conn) if _mode == "shadow" and not dry_run else {}
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
@@ -7417,7 +7500,7 @@ def _dispatch_once_locked(
                 tid = candidate["id"]
                 shadow_caps, shadow_ports, shadow_rules = {}, {}, {}
                 answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
-                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_pause_held,
+                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_shadow_held,
                                     worktree_out=shadow_ports, board=board, carry_out={}, rules_out=shadow_rules,
                                     pause_cache=dict(_pause_cache),
                                     carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
@@ -7445,23 +7528,17 @@ def _dispatch_once_locked(
         # locally (I-11). It waits until a plan can place it.
         # A pin is only a host the pool files name: with no pool configured
         # a ``host: <word>`` line is prose and the card runs locally.
-        row_route = _unplanned_routes(conn, ready_rows, result.unknown_pins)
-
+        # This loop stays in this arm: the queue-loop lint reads it here, not in a helper.
+        row_route, _fleet = {}, []
+        for r in ready_rows:
+            row_route[r["id"]] = _kha.unplanned_pin(r, _fleet, result.unknown_pins)
+        row_route = _unplanned_routes(conn, ready_rows, row_route)
         if dry_run:
             from hermes_cli.kanban_host_affinity import studio_affinity_unplanned
             studio_affinity_unplanned(
-                ready_rows, (default_assignee or "").strip() or None, result)
+                ready_rows, (default_assignee or "").strip() or None, result, conn=conn)
             _capabilities_unplanned(ready_rows, result)
-        _unplanned = sum(1 for v in row_route.values() if v == ("wait", "pool_unavailable"))
-        if _unplanned:
-            # No plan this tick: the gateway tick and the one-shot CLI both
-            # plan the pool, so this is a disabled/refused/empty pool,
-            # proc_paused, or the standalone daemon (which never places).
-            _kb._log.info(
-                "kanban dispatch: %d remote-pinned card(s) wait pool_unavailable: no pool "
-                "plan this tick (pool disabled/refused/no hosts, proc_paused, or a "
-                "standalone daemon, which never places remotely)", _unplanned,
-            )
+        _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
     from hermes_cli import kanban_continuation as _kcont_unplanned
     if spillover is None and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
@@ -7487,23 +7564,22 @@ def _dispatch_once_locked(
             if _held is not None:
                 row_route[r["id"]] = ("wait", _held)
         if _mode == "shadow" and not dry_run and _typed:
-            other = _unplanned_routes(conn, _typed, {})
+            _fleet = []
+            other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
             for candidate in _typed:
                 tid = candidate["id"]
-                if tid in _pause_held:
-                    continue
-                if candidate["origin_host"] and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+                if (tid not in _shadow_held and candidate["origin_host"]
+                        and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce"):
                     other[tid] = _kcont_unplanned.origin_route(
                         conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
                         caps=_capability_tick(_unplanned_pool)) or ("local", None)
-                if other.get(tid, ("local", None))[0] == "local":
+                if tid not in _shadow_held and other.get(tid, ("local", None))[0] == "local":
                     why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
                     if why is not None:
                         other[tid] = ("wait", why)
-                _placement_diff(conn, tid, row_route.get(tid, ("local", None)), other.get(tid, ("local", None)))
-    # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8): after BOTH routing branches, before any spawn. The
-    # pre-route holds win over anything a no-plan branch wrote; the post-route pass applies resume pins and
-    # catches a row whose manifest appeared mid-tick.
+                _placement_diff(conn, tid, _pause_held.get(tid) or row_route.get(tid, ("local", None)),
+                                _shadow_held.get(tid) or other.get(tid, ("local", None)))
+    # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8), after BOTH branches: pre-route holds win, then resume pins.
     row_route.update(_pause_held)
     _kph.gate_rows(conn, ready_rows, result, row_route, dry_run, _pause_cache, lane="ready",
                    planned=spillover is not None, entry=entry,
@@ -7545,7 +7621,7 @@ def _dispatch_once_locked(
             "SELECT id, assignee, no_worker, body, skills, workspace_path, workspace_kind, origin_host, "
             "priority, asap, card_kind FROM tasks "
             "WHERE status = 'review' AND claim_lock IS NULL "
-            "ORDER BY priority DESC, created_at ASC"
+            + _kb.review_spawn_filter() + "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
         review_rows = _kb._drop_no_worker_rows(
             conn, review_rows, result, dry_run=_review_dry,
@@ -8297,9 +8373,84 @@ def _dispatch_once_locked(
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     # A tick decides each row with the board lock handed back and starts it under the lock (t_64d384ee).
+    _hs: _kds.HostStarts = _starts or _kds.HostStarts()   # no keeper (spawn_now, a preview): nothing waits
+
+    def _count_start(r, by: int = 1) -> None:
+        nonlocal spawned, local_spawned
+        if by > 0:
+            charge_pool(r.claimed.id)
+        elif r.pool is not None and admitted_this_tick.get(r.pool):
+            admitted_this_tick[r.pool] -= 1
+        spawned += by
+        local_spawned += by * (r.placed_host is None)
+        # Track the new in-flight count for this profile so later iterations in this same tick respect the
+        # per-profile cap (#21582). Subsequent ticks re-query from the DB.
+        if _per_profile_cap is not None and r.claimed.assignee and _kdb.work_policy(r.claimed).counts_capacity:
+            _per_profile_running[r.claimed.assignee] = max(0, _per_profile_running.get(r.claimed.assignee, 0) + by)
+
+    def _settle(r, done) -> None:
+        _hs.refund(r, done)
+        done.record(result, r)
+        if not done.started:
+            _count_start(r, -1)     # counted when it was handed to its host: no worker, so its budget is back
+
+    def _join_starts() -> list:
+        """Wait for the pool starts handed to their hosts' threads (t_d5adfc2f), with the board lock handed back.
+        Returns the rows a host that stopped after a failed start did not start: ready again, nothing charged."""
+        if not _hs.waiting:
+            return []
+        _lw.mark("decide")
+        _release_lock()
+        back = _hs.run(conn, _settle)
+        _lw.mark("spawn")
+        for r in back:
+            _count_start(r, -1)
+        return back
+
+    _walled: list = []      # rows that only met the tick's budget or slot wall, in their order
+
+    def _second_turns() -> list:
+        """The first turns are over. A card whose host stopped gets one more turn in this tick, decided against
+        what the failed start left: the host's back-off, the slot and the budget it gave back. So do the rows
+        that only met the budget wall, when a start that did not happen gave budget back."""
+        nonlocal record_only
+        from hermes_cli import kanban_worktree_port as _kwt
+        counted = spawned
+        back = []
+        for r in _join_starts():
+            facts = card_facts(conn, r.claimed.id)
+            if facts is None:
+                continue
+            # A worktree card's first turn cloned it on that host and made it scratch there. Its route, port and
+            # carry of this tick were read before that, so a second turn could start it on another host with an
+            # empty workspace: it waits for the next tick, whose routing reads the port and binds it to its clone.
+            _bound = _kwt.ported_host(conn, facts["id"], facts["workspace_path"])
+            if _bound:
+                result.placement_waits[facts["id"]] = (
+                    f"{_pr.BIND_HOST}:{_bound}: its clone is there, and an earlier start of this tick failed there")
+                continue
+            # The card as it is now, without the two board-wide marks card_facts adds: this is a routed row again.
+            back.append({k: v for k, v in facts.items() if not k.startswith("_")})
+        if spawned < counted and _walled:
+            back += _walled
+            for r in _walled:
+                result.placement_waits.pop(r["id"], None)
+            _walled.clear()
+        if back:
+            record_only = None      # the budget moved: each of these rows is judged against it again
+        return back
+
     ready_rows = ReadyTurns(conn, ready_rows, active=_lw.active and not (_admit or dry_run), release=_release_lock,
                             hold=_hold_lock, budget=lambda: (spawn_budget, local_budget, {
-                                a for a, n in _per_profile_running.items() if n >= (_cap_for(a) or n + 1)}))
+                                a for a, n in _per_profile_running.items() if n >= (_cap_for(a) or n + 1)}),
+                            more=_second_turns)
+    # The local memory guard reads this host as it is: a start still in flight is not in its sample yet, so
+    # where the guard is in force every start is made before the next row is decided, as before t_d5adfc2f.
+    _hs.open(_kds.Tick(
+        board, entry, failure_limit, spawn_fn if spawn_fn is not None else _default_spawn, spawn_paused, spillover,
+        tick_gate, row_rules, _studio_why, _prose_adv, _caps, result.browser_joins, require_flagship_verdict),
+        enabled=spawn_fn is None and not _admit and pressure == "unknown")
+
     for row_index, row in enumerate(ready_rows):
         route, route_arg = row_route.get(row["id"], ("local", None))
         if route == "wait" and route_arg == "attrs_unreadable":
@@ -8308,12 +8459,14 @@ def _dispatch_once_locked(
             result.placement_waits[row["id"]] = (
                 record_only if record_only != "wall"
                 else _wall_reason(route, route_arg, spillover))
+            _walled.append(row)
             continue
         if spawn_budget is not None and spawned >= spawn_budget:
             ready_scan_complete = False
             if route_first:
                 record_only = _pr.total(budget_gate or _pr.TOTAL_MAX_SPAWN)
                 result.placement_waits[row["id"]] = record_only
+                _walled.append(row)
                 continue
             break
         # Review rows that outrank this row spawn first: they own that much of
@@ -8335,6 +8488,7 @@ def _dispatch_once_locked(
                 # No slot anywhere: this row and every one after it say why.
                 record_only = "wall"
                 result.placement_waits[row["id"]] = _wall_reason(route, route_arg, spillover)
+                _walled.append(row)
                 continue
             # No slot anywhere: same early stop the intersected budget gave.
             # The row that hit the wall still says why it waits.
@@ -8530,7 +8684,7 @@ def _dispatch_once_locked(
             # A host-bound portable card only lands on a host the reach matrix proves (t_1e9ea7e9); None = any.
             _only = None
             _job = None
-            _excluded = None
+            _excluded, _first = None, []
             if route == "portable":
                 _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
@@ -8540,12 +8694,12 @@ def _dispatch_once_locked(
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
-            _only, _prefer = (_only.fallback, tuple(_only)) if isinstance(_only, _ProsePreferred) else (_only, None)
-            _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
+            _only, _prefer = (_only.fallback, _only) if isinstance(_only, _ProsePreferred) else (_only, None)
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
-                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
+                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board, first=_first,
                                          left_out=lambda n: _khl.left_out(_host_limits(
                                              _input, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
+            _pref_kw = _klh.asked_first(_first, _prefer, _any_host)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8594,8 +8748,8 @@ def _dispatch_once_locked(
                     continue
                 if _any_host or not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])
-                    result.placement_waits[row["id"]] = (_pr.worktree_pin(_wt_pin, _refusal) if _wt_pin
-                                                         else _refusal)
+                    result.placement_waits[row["id"]] = _klh.untaken(conn, row, route, force_host, _start_held, (
+                        _pr.worktree_pin(_wt_pin, _refusal) if _wt_pin else _refusal))
                     continue
             _dest_wait = _kph.destination_wait(placed_host.name, _pause_cache) if placed_host is not None else None
             if _dest_wait is not None:                     # belt: the chosen host is re-checked before any start
@@ -8686,7 +8840,8 @@ def _dispatch_once_locked(
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)
             claimed = _kb.gated_claim(conn, row["id"], _kb.claim_task, ttl_seconds=ttl_seconds,
-                                      expect_assignee=row_assignee)
+                                      expect_assignee=row_assignee, event_extra=_kdg.mark(
+                                          spawn_fn, spillover if placed_host is not None else None, _rid))
         except _kph.PauseHeld as exc:
             _pause_held_at_claim(conn, result, exc)
             claimed = None
@@ -8918,186 +9073,19 @@ def _dispatch_once_locked(
             if placed_host is not None:
                 spillover.release(placed_host, _rid)  # nothing launched: refund
             continue
-        _spawn = spawn_fn if spawn_fn is not None else _default_spawn
-        _launch = _LaunchState()  # .launched: a worker process exists (refund guard)
-        _joined = None  # (join, lease env) once the s7 join took a lease for this claim
-        from hermes_cli.kanban_priority_door import DoorHeld, defer
-        try:
-            # Back-compat: older spawn_fn signatures accept only
-            # (task, workspace). Test stubs in the suite rely on that.
-            # Introspect the callable and pass `board` only when supported.
-            import inspect
-            spawn_kwargs: dict = {"host_loop": True} if _exempt and _accepts_kw(_spawn, "host_loop") else {}
-            try:
-                sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
-                    spawn_kwargs["board"] = board
-                if placed_host is not None:
-                    if "placement" not in sig.parameters and not any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    ):
-                        raise RuntimeError(
-                            "worker-host spillover: spawn_fn takes no placement"
-                        )
-                    spawn_kwargs["placement"] = placed_host
-            except (TypeError, ValueError):
-                if placed_host is not None:
-                    raise
-            _join = result.browser_joins.get(claimed.id)
-            if _join is not None:
-                _benv, _btok = ((None, "BROWSER_JOIN_SPAWN_UNSUPPORTED") if not _accepts_kw(_spawn, "browser_env")
-                                else _browser_join_lease(conn, claimed, _join, placed_host))
-                if _btok is None and not _kb._claim_still_held(conn, claimed):
-                    # The relay can take minutes: a claim lost meanwhile is not ours to clean up (Prism 375e680b84c1).
-                    _browser_release_joined(conn, claimed, _join, _benv, "claim_lost")
-                    _kb._abort_lost_claim_spawn(conn, claimed, None)
-                    if placed_host is not None:
-                        spillover.release(placed_host, _rid)
-                    continue
-                if _btok is not None:
-                    if placed_host is not None:
-                        spillover.release(placed_host, _rid)  # nothing launched: refund
-                    _browser_join_refused(conn, claimed, _btok, result, failure_limit)
-                    continue
-                spawn_kwargs["browser_env"] = _benv
-                _joined = (_join, _benv)
-            def _after_launch(pid):
-                if placed_host is None:
-                    return
-                band = getattr(spillover, "band", None)
-                spill_reason = getattr(spillover, "spill_reason", None)
-                reason = "admission_override" if force_host is not None else (
-                    "pin" if route in ("pin", "origin") else (
-                        "band_paused" if band == "paused" else
-                        "band_spilling" if band == "spilling" else "overflow"))
-                probe = spillover.probe(placed_host.name)
-                from hermes_cli import kanban_headroom as _kh_res
-                from hermes_cli import kanban_studio_allowlist as _ksa_note
-                # t_a94fafef: a --once Studio override this pool run does NOT use up; the line says it still waits.
-                _ovr_note = _ksa_note.unspent_override_note(conn, claimed.id)
-                # _rid was written by take() under the ledger lock BEFORE launch.
-                _kb._append_event(
-                    conn, claimed.id, _kb._kwh.PLACED_EVENT,
-                    {"host": placed_host.name, "target": placed_host.target,
-                     "workspace": str(workspace), "reason": reason,
-                     "band": band, "spill_reason": spill_reason, "probe": probe,
-                     "local_gate": str(spawn_paused) if spawn_paused else None,
-                     "pid": pid,
-                     # t_26acfaa2: the release finds the run's ssh master by user@host:port
-                     **({"ssh_port": placed_host.ssh_port} if getattr(placed_host, "ssh_port", 22) != 22 else {}),
-                     **({_kh_res.RESERVATION_KEY: _rid} if _rid else {}),
-                     **({_kh_res.RESERVATION_VIA_KEY: _kh_res.VIA_ALLOC_CLIENT}
-                        if _rid and spillover.reservation_via(_rid) else {}),
-                     **({"rule": _decision.rule} if _rid and _decision is not None else {}),
-                     **({"studio_override_unspent": _ovr_note} if _ovr_note else {})},
-                    run_id=claimed.current_run_id,
-                )
-                _kb._log.info(
-                    "kanban dispatch: placed %s (%s) on worker host %s pid=%s "
-                    "band=%s spill_reason=%s reason=%s probe=%s; local gate: %s%s",
-                    claimed.id, claimed.assignee, placed_host.name, pid,
-                    band, spill_reason, reason, probe, spawn_paused,
-                    f"; {_ovr_note}, still waiting for a Studio run" if _ovr_note else "",
-                )
+        _row = _kds.Row(claimed, str(workspace), placed_host, _rid, route, route_arg, route_source, row, _exempt,
+                        force_host, _decision, _take_refusal, admission_event, admitted_routes.get(claimed.id))
+        if _hs.defers(_row):
+            _count_start(_row)      # its host's thread starts it now; the rows after it decide against it
+            continue
+        _done = _hs.now(conn, _row)
+        _lw.mark("spawn")
+        _hs.refund(_row, _done)
+        _done.record(result, _row)
+        if _done.started:
+            _count_start(_row)
 
-            require_flagship_verdict(claimed)
-            if admission_event is not None:
-                with _kbc.write_txn(conn):
-                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host),
-                                      run_id=claimed.current_run_id)
-            outcome = _launch_claimed(
-                conn, claimed, str(workspace), board=board, spawn=_spawn,
-                spawn_kwargs=spawn_kwargs, host=placed_host.name if placed_host else None,
-                pool=admitted_routes.get(claimed.id), state=_launch,
-                after_launch=_after_launch, reservation_id=_rid,
-                placement_record=lambda: _placement_payload(
-                    run_id=claimed.current_run_id, route=route, arg=route_arg,
-                    rule=row_rules.get(claimed.id), placed_host=placed_host, plan=spillover,
-                    entry=entry, gate=tick_gate, take_refusal=_take_refusal,
-                    studio=_studio_why.get(claimed.id), advisory=_khl.placed_advisories(_prose_adv, row, placed_host, spillover, _caps),
-                ),
-            )
-            _lw.mark("spawn")
-            if outcome == _LAUNCH_NOT_OWNED:
-                # The run no longer owns the card: nothing launched, refund.
-                if _join is not None:
-                    _browser_release_joined(conn, claimed, _join, spawn_kwargs.get("browser_env"), "claim_lost")
-                if placed_host is not None:
-                    spillover.release(placed_host, _rid)
-                continue
-            if outcome == _LAUNCH_CLAIM_LOST:
-                if _joined is not None:
-                    _browser_release_joined(conn, claimed, *_joined, "claim_lost_after_spawn")
-                continue
-            # NOTE: we intentionally do NOT reset consecutive_failures
-            # here. A successful spawn proves the worker can start but
-            # doesn't prove the run will succeed. Under unified
-            # failure counting, resetting on spawn would let a task
-            # that keeps timing out after spawn loop forever. The
-            # counter is cleared only on successful completion (see
-            # complete_task).
-            result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
-            # placed is a subset of spawned: a placement the loop then aborted
-            # never counts as one (the gateway books local spawns by id).
-            if placed_host is not None:
-                result.placed.append((claimed.id, placed_host.name))
-            else:
-                local_spawned += 1
-            result.spawn_routes[claimed.id] = _kb.effective_worker_route(claimed)
-            result.spawn_route_sources[claimed.id] = route_source
-            charge_pool(claimed.id, claimed.current_run_id)
-            spawned += 1
-            # Track the new in-flight count for this profile so later
-            # iterations in this same tick respect the per-profile cap
-            # (#21582). Subsequent ticks re-query from the DB.
-            if _per_profile_cap is not None and claimed.assignee and _kdb.work_policy(claimed).counts_capacity:
-                _per_profile_running[claimed.assignee] = (
-                    _per_profile_running.get(claimed.assignee, 0) + 1
-                )
-        except DoorHeld as exc:
-            defer(conn, claimed, exc)
-            if placed_host is not None:
-                spillover.release(placed_host, _rid)
-            if _joined is not None:
-                _browser_release_joined(conn, claimed, *_joined, "door_held")
-            result.placement_waits[claimed.id] = str(exc)
-        except Exception as exc:
-            if placed_host is not None and not _launch.launched:
-                from hermes_cli.kanban_priority_door import reservation_owned
-                if not reservation_owned(conn, claimed.id, claimed.current_run_id):
-                    spillover.release(placed_host, _rid)  # door owns any upgraded row
-            if _joined is not None and not _launch.launched:
-                _browser_release_joined(conn, claimed, *_joined, "spawn_failed")  # Prism d598b2a71104
-            # A host that cannot place the worker (no restart-safe scope,
-            # eb28bc1bf7; no board mount on a pool host, t_9fb4d477) is not
-            # the card's failure: the run is closed with ``infrastructure:
-            # true`` and the breaker is never charged.
-            host_fault = _host_fault(exc)
-            infrastructure = host_fault is not None
-            if infrastructure:
-                _kb._log.warning(
-                    "kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s",
-                    claimed.id, exc,
-                )
-            auto = _record_task_failure(
-                conn, claimed.id, str(exc),
-                outcome="spawn_failed", release_claim=True, end_run=True,
-                force_trip=isinstance(exc, _AliasPinRefused),
-                block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
-                failure_limit=failure_limit, infrastructure=infrastructure,
-                run_metadata_extra=host_fault or None,
-                restore_origin=_origin_restore(host_fault, claimed),
-                expected_run_id=claimed.current_run_id,
-            )
-            if auto is None:    # a successor run owns the card now (t_f60f502f, Prism 09fab0fa405f)
-                _kb._abort_lost_claim_spawn(conn, claimed, _launch.pid if _launch.launched else None)
-            else:
-                # Record EVERY spawn failure (not just breaker trips) so a
-                # pre-circuit-breaker stall is visible to health telemetry.
-                result.spawn_failed.append(claimed.id)
-                if auto:
-                    result.auto_blocked.append(claimed.id)
+    _join_starts()      # the loop left early (a budget wall): what a stopped host gives back waits for the next tick
 
     ready_rows = ready_rows.routed
     _lw.mark("decide")
@@ -9264,6 +9252,7 @@ def _dispatch_once_locked(
                 result.placement_waits[row['id']] = _deny_wait
                 _review_deny_waits[row['id']] = _deny_wait
                 continue
+        _review_why = _ksallow.review_capability(conn, row, _caps or _deny_ctx.get("caps"), _review_origin_host)
         _dest_wait = (_kph.destination_wait(_review_origin_host.name, _pause_cache) if _review_origin_host is not None
                       else _klh.local_wait(_pause_cache))
         if _dest_wait is not None:                         # FWA destination fence, review lane (fe6a1ad69c44)
@@ -9433,7 +9422,7 @@ def _dispatch_once_locked(
                         raise
                 else:
                     if "board" in sig.parameters:
-                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _default_spawn else board
+                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _REAL_SPAWN else board
                 # Execution errors may follow process creation; never retry a spawn.
                 return _spawn(task, path, **kwargs)
             # The review start is a start like any other (round 5, Prism 7851057bf109): one door authorization,
@@ -9451,8 +9440,7 @@ def _dispatch_once_locked(
                 placement={"route_class": "pin" if _review_origin_host else "local", "entry": "review",
                            # t_5d63270d (Prism c-0d4f28b3daf38893): the capability default-deny resolves for this
                            # local review start, for the replay; None = a pool start, or no capability map.
-                           "studio_capability": _review_studio_capability(row, _review_origin_host, _caps,
-                                                                          _deny_ctx)},
+                           "studio_capability": _review_why},
             ):
                 _kb._abort_lost_claim_spawn(conn, claimed, int(pid))
                 continue
@@ -9543,7 +9531,7 @@ def _dispatch_once_locked(
         if result.placement_waits:
             try:
                 from hermes_cli.kanban_studio_load_wake import notify_waits
-                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache)
+                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache, ask=provider_admission)
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
         if result.respawn_guard_details:
@@ -9608,16 +9596,6 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _module_hermes_argv() -> list[str]:
-    """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package).
-
-    ``-P`` keeps the worker's cwd (its task workspace) off its own sys.path, so
-    a helper there named like a package (``attr.py``) cannot shadow an import.
-    Not PYTHONSAFEPATH: tool subprocesses inherit env and need script-dir imports."""
-    return [sys.executable, "-P", "-m", "hermes_cli.main"]
 
 
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
@@ -10433,12 +10411,12 @@ def _default_spawn(
     log_dir = _kb.worker_logs_dir(board=board)
     log_dir.mkdir(parents=True, exist_ok=True)
     if placement is not None:
-        _kb._kwh.prepare_remote_workspace(placement, workspace, board=pool_board)
+        _timed("spawn/remote_workspace", _kb._kwh.prepare_remote_workspace, placement, workspace, board=pool_board)
         _kb._kwh.apply_placement(
             env, placement, workspace, run_id=task.current_run_id, task_id=task.id,
             log_file=str(_kb.worker_log_path(task.id, board=board)))
         # t_db46f06b: the worker's own terminal, from this exact env, prints the identity it will commit with.
-        _kb._kwh.check_worker_identity(placement, workspace, env, profile_arg, board=pool_board)
+        _timed("spawn/identity_probe", _kb._kwh.check_worker_identity, placement, workspace, env, profile_arg, board=pool_board)
         # Layer 0 inputs (t_ecfd5591, F1): the card's hard requirements and the
         # route hash, so the worker can tell a stale route at boot.
         try:
@@ -10637,6 +10615,7 @@ def _default_spawn(
     _kb._register_worker_identity(proc.pid, task.id, task.current_run_id, spawned_at, spawned_boot)
     return proc.pid
 
+_REAL_SPAWN = _default_spawn    # it alone takes a BoardRef: a stand-in for ``_default_spawn`` gets the board's name
 
 # ---------------------------------------------------------------------------
 # Long-lived dispatcher daemon
@@ -10758,8 +10737,10 @@ from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
-from hermes_cli.kanban_tick_steps import scope as _tick_scope
-from hermes_cli.kanban_ready_turns import ReadyTurns, claim_refusal, fallback_route_source, note_lane_route
+from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
+from hermes_cli import kanban_dispatch_start as _kds
+from hermes_cli import kanban_dispatcher_gone as _kdg
+from hermes_cli.kanban_ready_turns import ReadyTurns, card_facts, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests. The window

@@ -3,12 +3,15 @@ restore, and the path-targeted verify, recovery and ledger probes."""
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 
-from persistence.core.admin import SessionCopyWhole, SessionFileFetch
+from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFilesAside
+from persistence.core.errors import SessionFileRefused
 
 from .._backend import translated
-from . import session_whole
+from . import session_file, session_move, session_whole
 from ._backup import BackupAdmin
 from ._doctor import DoctorAdmin
 from ._maintenance import MaintenanceAdmin
@@ -24,3 +27,33 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
         with translated():
             return session_whole.make_whole_file(
                 self.db_path, session_whole.fetch_from(fetch) if isinstance(fetch, Path) else fetch)
+
+    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False) -> list[str]:
+        with translated():
+            return session_whole.named_in(self.db_path, live=live, strict=strict)
+
+    def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
+        moved, left, home = [], [], self.db_path.parent
+        for session_id in session_ids:
+            try:
+                place = session_file.path_for(home, session_id)
+                if place.resolve() != home.resolve() / place.relative_to(home):
+                    raise SessionFileRefused("unknown", f"{place} leads out of the home (a link)")
+                kept = session_move.set_aside(home, session_id)
+            except (SessionFileRefused, OSError, sqlite3.Error) as exc:  # the store is replaced by now: go on
+                left.append((session_id, str(exc)))
+            else:
+                moved.extend(() if kept is None else (kept,))
+        return SessionFilesAside(tuple(moved), tuple(left))
+
+    def keep_aside(self, home: Path) -> Path:
+        return session_move.keep_aside(self.db_path, home)
+
+    def is_session_file(self) -> bool:
+        return session_move.record_of(self.db_path) is not None
+
+    def is_other_programs_database(self) -> bool:
+        return session_whole.other_programs(self.db_path)
+
+    def session_place(self, session_id: str) -> Path:
+        return session_file.path_for(self.db_path.parent, session_id)

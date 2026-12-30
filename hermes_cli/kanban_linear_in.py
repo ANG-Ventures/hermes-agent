@@ -65,8 +65,10 @@ _DDL = (
 )
 RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
+WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
+BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -128,6 +130,7 @@ class RemoteIssue:
     verified_human: Optional[object] = None
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
+    record_lost: bool = False       # our record names neither status nor priority (LinearTransport._lost_record)
     observed_status: Optional[str] = None
     # t_5ec46d74, only on a ``person_comments`` board (None: any other): kanban_linear_person.CommentChanges of this read.
     comment_changes: Any = None
@@ -266,6 +269,22 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
 
 
+def mark_written(conn, iid: str, at: Optional[str]) -> None:
+    """t_c1caab00: ``at``, the ``updatedAt`` in Linear's answer to our write: an older read is from before it. In the
+    transaction that keeps the receipt of that write."""
+    if at:
+        conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+        _mark(conn, iid, [WRITTEN], at)
+
+
+def written_at(conn, iid: str) -> str:
+    """'' for a receipt from before :func:`mark_written`."""
+    try:
+        return _watermark(conn, iid, WRITTEN)
+    except sqlite3.OperationalError:   # no poll and no dated write yet
+        return ""
+
+
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     """Advance watermarks with no card write, in one transaction that re-checks pending. False = pending."""
     with kb.write_txn(conn):
@@ -323,7 +342,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        if merges:   # one that ``person.takeable`` does not ask: the flush holds the text and says so in Linear
+        if merges and changes.keys() & set(lo.TEXT_FIELDS):   # not asked by ``person.takeable``: the flush holds it and says so
             person.leave_to_flush(conn, task.id)
             raise _Pending() from None
         report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
@@ -345,8 +364,6 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
-        if merges and "priority" in given:
-            person.agree(conn, task.id, given["priority"])
     report.applied.append((task.id, sorted(changes)))
 
 
@@ -563,6 +580,9 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
         return True
     if res.outcome == intake.CREATED and why:
         report.intake_staged.append((iid, res.task_id, why))
+    if res.outcome == intake.EXISTING and not _pending(conn, res.task_id):   # our record on it was lost
+        from hermes_cli import kanban_linear_person as person
+        person.leave_to_flush(conn, res.task_id)
     if res.outcome == intake.EXISTING and why is None:
         bound = intake.admission(conn, enr.intake, iid)
         if bound is not None and bound["promoted_at"] is None:
@@ -606,7 +626,7 @@ def _apply_seen(conn, it: RemoteIssue, task) -> None:
     from hermes_cli import kanban_linear_out as lo
     if it.observed_status and lo.included(conn, task.id):
         if it.status_request:
-            lo.status_request(conn, task.id, task.status, it.status_request)
+            lo.status_request(conn, task.id, task.status, it.status_request, it.record_lost)
         elif it.native_record and lo.status_hold(conn, task.id):
             # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
             with kb.write_txn(conn):
@@ -654,7 +674,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, t
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
             if getattr(transport, "person_edits", False):
-                try:   # a text the board cannot take is held, the other one and a priority are not
+                try:   # a text the board cannot take is held, the other one is not
                     _apply_fields(conn, enr, it, iid, task, report, transport)
                 except _Pending:   # its flush judges the texts, or sends what a release let stand over them
                     report.skipped_pending.append(task.id)

@@ -11,4 +11,7 @@ INTERNAL_NOTIFICATION_DISPLAY_KIND = "internal_notification"
 # Async-result cards the in-process TUI persisted: a producer's internal event naming one (with a
 # display_text) persists as that row kind instead of internal_notification.
 PRODUCER_NOTICE_DISPLAY_KINDS = frozenset({"process_complete", "async_delegation_complete"})
+# A gateway notice handed to a running turn after its tool results (``agent.gateway_notice``). Not a
+# machinery kind: the turn it joins may be a person's, and that turn still owes a reply.
+GATEWAY_NOTICE_DISPLAY_KIND = "gateway_notice"
 MACHINERY_DISPLAY_KINDS = frozenset({INTERNAL_NOTIFICATION_DISPLAY_KIND, *PRODUCER_NOTICE_DISPLAY_KINDS})

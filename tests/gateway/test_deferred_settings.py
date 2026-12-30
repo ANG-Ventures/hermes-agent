@@ -24,6 +24,9 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from agent.i18n import t as _t
 from gateway.session import SessionSource, build_session_key
+from tests.waiting import async_wait_until
+
+HANG = 60.0  # a deadline, not a delay: only a hang ever waits this long
 
 
 class _Adapter(BasePlatformAdapter):
@@ -206,11 +209,7 @@ class _Rig:
     async def start_first_turn(self):
         self.adapter._start_session_processing(_msg("first"), KEY)
         self.first_task = self.adapter._session_tasks[KEY]
-        for _ in range(300):
-            if self.first_started.is_set():
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("first turn never started")
+        await async_wait_until(self.first_started.is_set, timeout=HANG, what="the first turn to start")
 
     async def busy(self, text):
         """Type *text* while the first turn runs; return what the real handler replied."""
@@ -219,11 +218,17 @@ class _Rig:
         return reply
 
     async def settle(self, expect):
-        for _ in range(600):
-            if len(self.timeline) >= expect and not any(
-                    not t.done() for t in list(self.adapter._session_tasks.values())):
+        """Wait for the session's tasks to end. A queued hand-off writes the delivery ledger, and each
+        write scans every process's open files, so a chain takes seconds on a busy host."""
+        deadline = time.monotonic() + HANG
+        while (left := deadline - time.monotonic()) > 0:
+            live = [t for t in self.adapter._session_tasks.values() if not t.done()]
+            if live:
+                await asyncio.wait(live, timeout=left)
+            elif len(self.timeline) >= expect:
                 return
-            await asyncio.sleep(0.01)
+            else:
+                await asyncio.sleep(0.01)
         raise AssertionError(f"did not settle: {self.timeline}")
 
 

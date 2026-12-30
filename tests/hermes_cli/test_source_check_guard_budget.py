@@ -29,7 +29,7 @@ def test_stalled_guard_probes_share_one_budget_and_defer_to_github(tmp_path, mon
     stalling_git.chmod(0o755)
     asked = []
     monkeypatch.setattr(sc, "_github_predates_runtime", lambda repository, sha, cache: asked.append(sha) or True)
-    monkeypatch.setattr(guard, "_ledgered_profiles", lambda home: [("", tmp_path)])
+    monkeypatch.setattr(guard, "_ledgered_homes", lambda home: [tmp_path])
     co = sc._Checkout(root=root, git=str(stalling_git), embedded=None, head="a" * 40, current_branch="main",
                       origin="https://github.com/NousResearch/hermes-agent.git",
                       repository="NousResearch/hermes-agent", dirty=False)

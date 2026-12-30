@@ -260,13 +260,14 @@ def only_fleet_gate(hooks: Any) -> bool:
 
 
 def derive_config(cfg: dict) -> dict:
-    """The loop's config: the profile's without cron, gateway and platform blocks, on the local terminal, behind the
-    host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the Studio's
-    gate judges the board calls here."""
+    """The loop's config: the profile's without cron, gateway, platform and persistence blocks, on the local terminal,
+    behind the host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the
+    Studio's gate judges the board calls here. Without ``persistence`` a run home never puts sessions in files of their
+    own: ``send_transcript_home`` brings back only its ``state.db``, and the hosts' backups read run homes raw."""
     from gateway.config import Platform, platform_value
     platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
     out = {k: v for k, v in cfg.items()
-           if k not in ("cron", "gateway", "platforms", "hooks") and platform_value(k) not in platforms}
+           if k not in ("cron", "gateway", "platforms", "hooks", "persistence") and platform_value(k) not in platforms}
     out = _portable(out)
     if isinstance(out.get("platform_toolsets"), dict):
         out["platform_toolsets"] = {k: v for k, v in out["platform_toolsets"].items() if k == "cli"}
@@ -911,6 +912,12 @@ def main() -> int:
         _log(refusal)
         write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
         return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from hermes_cli.kanban_board_ref import start_refusal
+    if refusal := start_refusal():      # every board call of the loop would be refused here; do not start it
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(1)
+        return 1
     stub = Stub(commit)
     tied = os.environ.pop(WAITS_ENV, None) is None
     if not stub.kt.register_current_worker_from_env():

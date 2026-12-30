@@ -484,6 +484,9 @@ _FUNCTION_LOCAL_CONNECTIONS = {
     ("retrieval_core.py", "hydrate_semantic_nodes"): "deadline-bounded read, closed in finally",
     ("tools.py", "invoke"): "deadline-bounded lcm_grep readers, closed in finally",
     ("tools.py", "_lcm_recall_summary_source_hits"): "deadline-bounded read, closed in finally",
+    ("deep_check.py", "report"): "per-call reader, closed before return",
+    ("deep_check.py", "_why_refused"): "per-call reader of a backup's copy, closed before return",
+    ("fts_integrity.py", "_clone_live_file"): "per-call read transaction around a clone, closed before return",
     ("trajectory_store.py", "backup_to"): "backup destination, closed before return",
     ("vector_store.py", "_load_binary_with_deadline"): "per-call reader copy, closed in finally",
 }

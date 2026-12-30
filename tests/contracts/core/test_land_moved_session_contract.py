@@ -152,6 +152,31 @@ def test_usage_is_merged_by_bucket_and_never_lowered(move, here, outcome, counts
     assert bool(move.missing()) is (outcome == "differs")
 
 
+@pytest.mark.parametrize("counters", [{}, {"input_tokens": 9}, {"input_tokens": 5}], ids=["equal", "ahead", "behind"])
+@pytest.mark.parametrize("here, both", [((20.0, 30.0), (10.0, 40.0)), ((5.0, 50.0), (5.0, 50.0)), ((20.0, 50.0), (10.0, 50.0)),
+                                        ((None, None), (10.0, 40.0))], ids=["narrower", "wider", "later", "unset"])
+def test_the_time_a_usage_bucket_covers_is_both_stores(move, counters, here, both):
+    """Whichever side counted more: the source is deleted next, and its first and last use with it (Prism d41393b27b43)."""
+    _change_store(move.source, "UPDATE session_model_usage SET first_seen = 10.0, last_seen = 40.0")
+    move.payload = move.source.export_session_for_move("child")
+    move.put(usage=[{**move.payload["usage"][0], **counters, "first_seen": here[0], "last_seen": here[1]}])
+    whole = here == both and counters.get("input_tokens", 7) >= 7
+    # CONTRACT: a bucket whose range lacks a part of the source's is not wholly here, and landing widens it only.
+    assert bool(move.missing()) is not whole
+    assert move.land() == ("present" if whole else "imported") and move.missing() == {}
+    usage = move.admin.export_session_for_move("child")["usage"]
+    assert [(u["first_seen"], u["last_seen"], u["input_tokens"]) for u in usage] == [(*both, max(7, counters.get("input_tokens", 7)))]
+
+
+def test_what_follows_a_clean_comparison_runs_only_while_it_still_holds(move):
+    """``then`` is what lets the source go: not when something is missing, and with nothing missing exactly once."""
+    calls = []
+    move.put(messages=move.payload["messages"][:2])
+    assert move.missing(then=lambda: calls.append("gap")) and calls == []
+    assert move.land() == "imported"
+    assert (move.missing(then=lambda: calls.append("clean")), calls) == ({}, ["clean"])
+
+
 def test_a_session_continued_here_is_present(move):
     move.put()
     seed_messages(move.home, "child", {"role": "user", "content": "newer"})

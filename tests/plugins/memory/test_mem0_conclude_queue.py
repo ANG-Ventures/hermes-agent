@@ -144,7 +144,7 @@ def _drain(provider):
 def test_refused_conclude_is_queued_then_lands_when_store_returns(env):
     provider, store, server, qpath = env
     out = _conclude(provider, "Ace's NAS is at 192.168.1.50.")
-    assert out == {"result": "queued (store unreachable); will land when mem0 is back",
+    assert out == {"result": "queued (store unreachable); will land when the store is back",
                    "queued": True}
     rows = _rows(qpath)
     assert len(rows) == 1 and rows[0]["kind"] == "conclude" and rows[0]["status"] == "pending"

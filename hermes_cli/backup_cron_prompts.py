@@ -8,6 +8,7 @@ the count-based net); ``backup`` names are late-imported so its patch seams
 
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
@@ -74,7 +75,8 @@ def _snapshot_prompts_by_id(snap_doc: Any) -> dict[str, str]:
 def _restore_degraded_prompts(
     jobs: list[Any], snap_prompts: dict[str, str], *, apply: bool
 ) -> list[str]:
-    """Ids of jobs whose prompt is degraded AND the snapshot has a usable prompt for;
+    """Ids of jobs whose prompt is degraded AND the snapshot has another, usable prompt for (an
+    unnamed job is named after its own prompt, so prompt == name alone is no loss);
     with ``apply`` the prompt field (only) is restored in place."""
     restored: list[str] = []
     for job in jobs:
@@ -82,7 +84,7 @@ def _restore_degraded_prompts(
             continue
         job_id = str(job.get("id", ""))
         snap_prompt = snap_prompts.get(job_id)
-        if snap_prompt is None:
+        if snap_prompt in (None, job.get("prompt")):
             continue
         if apply:
             job["prompt"] = snap_prompt
@@ -109,6 +111,16 @@ def _restore_under_cron_lock(home: Path, snap_prompts: dict[str, str]) -> list[s
 
     store_pair.publish_definitions(home, _edit)
     return restored_ids
+
+
+def _refusal_reason(home: Path, exc: Exception) -> str:
+    """Why the prompts of *home* were not put back; names the process that keeps the cron database locked."""
+    if (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return str(exc)
+    from cron.runtime_state import BUSY_TIMEOUT_S, db_path
+    from hermes_cli.backup_restore import held_db_message
+
+    return held_db_message(db_path(home / "cron"), BUSY_TIMEOUT_S)
 
 
 def restore_cron_prompt_fields_if_degraded(
@@ -144,9 +156,11 @@ def restore_cron_prompt_fields_if_degraded(
         hermes_home: Override for the Hermes home directory (tests/siblings).
 
     Returns:
-        ``None`` when no action was taken (the common, healthy path). On a
+        ``None`` when no prompt was lost (the common, healthy path). On a
         successful restore, ``{"restored": True, "prompts": N,
-        "snapshot_id": ...}`` so the caller can warn the user.
+        "snapshot_id": ...}`` so the caller can warn the user. When prompts were lost
+        and could NOT be put back, ``{"restored": False, "lost": N, "reason": ...,
+        "snapshot_id": ...}``: the caller must tell the user.
     """
     if not snapshot_id:
         return None
@@ -164,26 +178,28 @@ def restore_cron_prompt_fields_if_degraded(
     # Unlocked pre-check keeps the healthy path free of lock/dir side effects. It only gates:
     # the patch itself is decided on a fresh read under the cron writer lock below.
     live_doc = _load_cron_jobs_doc(live_path)
-    if live_doc is None or not _restore_degraded_prompts(
-        _cron_jobs_list(live_doc), snap_prompts, apply=False
-    ):
+    if live_doc is None:
+        return None
+    degraded = _restore_degraded_prompts(_cron_jobs_list(live_doc), snap_prompts, apply=False)
+    if not degraded:
         return None
 
     try:
         restored_ids = _restore_under_cron_lock(home, snap_prompts)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        reason = _refusal_reason(home, exc)
         logger.error(
             "Cron job prompts were degraded during update but auto-restore "
             "failed: %s",
-            exc,
+            reason,
         )
-        return None
+        return {"restored": False, "lost": len(degraded), "reason": reason, "snapshot_id": snapshot_id}
     if not restored_ids:
         return None
 
     logger.warning(
         "Restored %d cron job prompt(s) from pre-update snapshot %s — job(s) "
-        "%s had their prompt replaced by the job name (#82990)",
+        "%s had a prompt that was blank, missing or replaced by the job name (#82990)",
         len(restored_ids),
         snapshot_id,
         ", ".join(restored_ids),
@@ -204,8 +220,8 @@ def restore_cron_prompt_fields_all_profiles(
 
     Same contract as :func:`restore_cron_jobs_all_profiles`: each profile's
     live ``cron/jobs.json`` is compared against ITS OWN same-generation
-    pre-update snapshot. Returns one result dict per restored profile, each
-    with a ``profile`` key added. Never raises.
+    pre-update snapshot. Returns one result dict per profile that lost prompts
+    (``restored`` False: not put back), each with a ``profile`` key added. Never raises.
     """
     restored: list[dict[str, Any]] = []
     if not profile_snapshots:

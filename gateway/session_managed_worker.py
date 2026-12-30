@@ -12,7 +12,6 @@ import threading
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
-import sys
 import time
 
 from agent.managed_worker import (
@@ -21,6 +20,7 @@ from agent.managed_worker import (
 from approval import preapproved
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
+from hermes_cli.own_python import own_python
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -797,7 +797,7 @@ def _worker_launch(authority, row, policy):
     the worker's own env. Without a scope there (``degraded``) the restart kills the worker anyway,
     so it is not detachable and keeps the ordinary Stop. Everywhere else ``start_new_session``
     already detaches it, with ``_worker_env`` unchanged."""
-    argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
+    argv, env = [own_python(), '-m', 'agent.managed_worker'], _worker_env(authority)
     from gateway.session_detached_workers import detach_enabled
     if policy is None or not detach_enabled(policy):
         return argv, env, False

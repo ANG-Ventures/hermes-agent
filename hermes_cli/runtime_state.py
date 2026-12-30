@@ -17,8 +17,8 @@ import uuid
 
 from pm.environments import (
     INCOMPLETE_GENERATION_MARKER,
-    dependency_home_root,
     install_state_dir,
+    installs_root,
     runtime_facts_path,
 )
 # Private aliases: this module calls them through its globals (tests patch ``_atomic_bytes``
@@ -74,7 +74,7 @@ def _recover_plugin_publication(project: Path, row: dict, journal: Path) -> None
     from hermes_cli.fs_utils import rmtree_force
 
     target, backup, metadata = (Path(row[key]) for key in ("target", "backup", "metadata"))
-    home = dependency_home_root().resolve()
+    home = installs_root().parent.resolve()  # the journal may be another run's (pm.environments.host_root)
     if (not target.resolve().is_relative_to(home) or target.parent.name != "plugins"
             or backup.parent != target.parent or not backup.name.startswith(".previous-")
             or metadata != target.parent / ".install-metadata.json"):
@@ -176,7 +176,7 @@ def recover_publication(project: Path) -> None:
         configs = []
         for entry in entries:
             config = Path(entry["config"])
-            if config.name != "config.yaml" or not config.resolve().is_relative_to(dependency_home_root().resolve()):
+            if config.name != "config.yaml" or not config.resolve().is_relative_to(installs_root().parent.resolve()):
                 raise ValueError("config path is outside Hermes state")
             previous = base64.b64decode(entry["previous"], validate=True) if entry["previous"] is not None else None
             configs.append((config, previous, entry.get("config_after")))
@@ -323,7 +323,8 @@ def held_generations() -> list[Path]:
 
 
 def collect_generations(
-    project: Path, *, min_age_seconds: float = 86400, leased_generations: list[Path] | None = None
+    project: Path, *, min_age_seconds: float = 86400, leased_generations: list[Path] | None = None,
+    dry_run: bool = False,
 ) -> list[Path]:
     """Remove unselected lease-managed generations after their readers exit.
 
@@ -331,6 +332,7 @@ def collect_generations(
     ``leased_generations`` when given, so a caller like ``pm gc`` can report them
     instead of printing a bare zero that reads as "nothing to reclaim".
     An interrupted build is eligible immediately once the install lock is free.
+    ``dry_run`` returns what would be removed and leaves it, the leases and any journal alone.
 
     A process whose launcher named its state folder collects nothing: no generation of the install is
     its to reclaim, and the journal the collector replays first would come from a folder the process
@@ -343,7 +345,8 @@ def collect_generations(
     with runtime_lock(project) as held:
         if not held:
             return removed  # maintenance: another process owns the install, skip rather than queue
-        recover_publication(project)
+        if not dry_run:
+            recover_publication(project)
         selected = selected_venv(project).parent.resolve()
         generations = root / "environments"
         if not generations.is_dir():
@@ -356,20 +359,23 @@ def collect_generations(
                 continue
             # A pin is reported whatever the age: right after a plugin install the superseded
             # generation is young, and that is exactly when "removed 0" needs explaining.
-            if leases_held(generation):
+            if leases_held(generation, prune=not dry_run):
                 if leased_generations is not None:
                     leased_generations.append(generation)
             elif (generation / INCOMPLETE_GENERATION_MARKER).is_file():
                 try:
-                    _remove_interrupted_build(generation)
+                    if not dry_run:
+                        _remove_interrupted_build(generation)
                 except OSError as exc:
                     LOG.warning("interrupted dependency build kept for the next collection: %s", exc)
                     continue
                 removed.append(generation)
             elif time.time() - marker.stat().st_mtime >= min_age_seconds:
-                shutil.rmtree(long_root(generation))
+                if not dry_run:
+                    shutil.rmtree(long_root(generation))
                 removed.append(generation)
-        collect_lease_dirs(root / "leases" / "environments", generations)
+        if not dry_run:
+            collect_lease_dirs(root / "leases" / "environments", generations)
     return removed
 
 
@@ -401,9 +407,10 @@ def _remove_interrupted_build(generation: Path) -> None:
         raise
 
 
-def leases_held(generation: Path) -> bool:
-    """True while any process still holds a lease taken by ``lease_directory``."""
-    return any([_prune_unlocked_leases(leases) for leases in lease_dirs(generation)])
+def leases_held(generation: Path, *, prune: bool = True) -> bool:
+    """True while any process still holds a lease taken by ``lease_directory``.
+    ``prune=False`` leaves abandoned lease files where they are."""
+    return any([_prune_unlocked_leases(leases, unlink=prune) for leases in lease_dirs(generation)])
 
 
 def collect_lease_dirs(leases: Path, generations: Path) -> None:
@@ -449,7 +456,7 @@ def _open_lease_probe(lease: Path) -> int:
         raise
 
 
-def _prune_unlocked_leases(leases: Path) -> bool:
+def _prune_unlocked_leases(leases: Path, *, unlink: bool = True) -> bool:
     """Remove abandoned lease files and report whether any live lock remains.
 
     Kernel locks disappear even when ``execv``, ``os._exit`` or a crash bypasses
@@ -458,25 +465,28 @@ def _prune_unlocked_leases(leases: Path) -> bool:
 
     Fail closed: a lease this user cannot open or remove is held, never a boot failure.
     """
-    held = False
-    for lease in leases.glob("*"):
-        try:
-            fd = _open_lease_probe(lease)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            held = True
-            continue
-        try:
-            if not _lock(fd, wait=False):
-                held = True
-            else:
-                try:
-                    lease.unlink()
-                except FileNotFoundError:
-                    pass  # A peer already removed it.
-                except OSError:
-                    held = True
-        finally:
-            os.close(fd)
-    return held
+    return any([lock_file_held(lease, unlink=unlink) for lease in leases.glob("*")])
+
+
+def lock_file_held(path: Path, *, unlink: bool = False) -> bool:
+    """Whether a process holds the lock on *path*, never creating it; a file that cannot be opened
+    counts as held. ``unlink`` removes a free one, and one that cannot be removed counts as held."""
+    try:
+        fd = _open_lease_probe(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if not _lock(fd, wait=False):
+            return True
+        if unlink:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass  # A peer already removed it.
+            except OSError:
+                return True
+        return False
+    finally:
+        os.close(fd)

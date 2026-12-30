@@ -6,13 +6,14 @@ entry-point tests drive ``_busy_queue_command`` / ``_hm_cmd_queue`` themselves.
 """
 
 import asyncio
+import copy
 import importlib
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from gateway import queue_mgmt as qm
+from gateway import inbound_record, queue_mgmt as qm
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource
@@ -108,6 +109,23 @@ def test_indices_span_slot_and_overflow_and_slot_stays_item_one(rig):
     assert _active(runner, adapter) == ["c", "b"] and adapter._pending_messages[KEY].text == "c"
     qm.apply_management(runner, qm.QueueOp("edit", index=2, text="B!"), KEY, adapter)
     assert _active(runner, adapter) == ["c", "B!"]
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_an_edit_marks_the_inbound_record_edited_and_keeps_the_original_words(rig, held):
+    """Prism 7c47e071f841: the turn runs the replacement, so the replaced words must not still read as an approval."""
+    runner, adapter = rig
+    [item] = _seed(runner, adapter, "place it")
+    item.metadata = {inbound_record.KEY: {"text": "place it", "edited": False, "quoted": False}, "other": 1}
+    copied = copy.copy(item)
+    if held:
+        assert qm.rewrite_active(runner, KEY, adapter, [])
+        runner._session_state(KEY).conversation.held_queue = [item]
+    qm.apply_management(runner, qm.QueueOp("edit", index=1, text="do not place it"), KEY, adapter)
+    assert item.text == "do not place it" and item.metadata["other"] == 1
+    assert inbound_record.display_metadata(item) == {
+        inbound_record.KEY: {"text": "place it", "edited": True, "quoted": False}}
+    assert copied.metadata[inbound_record.KEY]["edited"] is False   # a copy of the message keeps its own record
 
 
 def test_rewrite_keeps_overflow_list_identity(rig):

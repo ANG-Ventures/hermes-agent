@@ -77,8 +77,8 @@ def test_fleet_restart_budget_preserves_user_scope_and_verifies_health(monkeypat
     monkeypatch.setattr(fleet, "_wait_for_service_active", check_health)
     monkeypatch.setattr("hermes_cli.gateway.supports_systemd_services", lambda: True)
     monkeypatch.setattr("hermes_cli.gateway._ensure_user_systemd_env", lambda: None)
-    restarted, failed, scoped = [], [], set()
-    fleet._restart_systemd_gateway_units(restarted, failed, scoped, drain_budget=45)
+    restarted, failed, scoped, failed_scoped = [], [], set(), set()
+    fleet._restart_systemd_gateway_units(restarted, failed, scoped, drain_budget=45, failed_scoped_units=failed_scoped)
 
     attempts = 1 if healthy else 2
     assert health_checks == [(scope, name)] * attempts
@@ -86,6 +86,7 @@ def test_fleet_restart_budget_preserves_user_scope_and_verifies_health(monkeypat
     assert restarted == ([name] if healthy else [])
     assert scoped == ({f"user/{name}"} if healthy else set())
     assert failed == ([] if healthy else [name])
+    assert failed_scoped == (set() if healthy else {f"user/{name}"})
 
 
 @pytest.mark.parametrize("limits", ["", "TimeoutStopUSec=infinity\nTimeoutStartUSec=invalid", "TimeoutStopUSec=70000000\nTimeoutStartUSec=90s"])

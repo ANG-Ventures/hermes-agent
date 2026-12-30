@@ -42,9 +42,9 @@ KNOWN_SOURCES = frozenset({
 SESSIONS_LEGACY_MINIMAL_NFIELD = 14
 # session_model_usage record widths: 18 = pre-UNKNOWN-provenance rows (also every
 # row written before the five ``*_unknown`` columns were ALTERed in -- SQLite does
-# not rewrite old records), 23 = current schema. Recovery must accept BOTH or it
+# not rewrite old records), 23 = with them, 24 = with billing_name (current). Recovery must accept ALL or it
 # silently drops every usage row written after the migration.
-SESSION_MODEL_USAGE_NFIELDS = (18, 23)
+SESSION_MODEL_USAGE_NFIELDS = (18, 23, 24)
 SESSION_MODEL_USAGE_NFIELD = SESSION_MODEL_USAGE_NFIELDS[0]  # legacy alias
 
 # Per-table cells whose salvaged value must look like what the column name
@@ -368,7 +368,7 @@ def classify_lost_and_found_row(nfield: int, cells: tuple[Any, ...]) -> Optional
     if not _is_session_id(cells[0] if cells else None):
         return None
     second = cells[1] if len(cells) > 1 else None
-    if nfield in SESSION_MODEL_USAGE_NFIELDS:  # 18 (legacy) or 23 fields: session id first, model second
+    if nfield in SESSION_MODEL_USAGE_NFIELDS:  # 18 (legacy), 23 or 24 fields: session id first, model second
         return "session_model_usage" if isinstance(second, str) and second else None
     # Any historical sessions width: session id first + recognizable source (every sessions layout ever
     # shipped has at least the 14 original columns). Stores created at the runtime-authority schema carry

@@ -373,6 +373,8 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
+  content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically
   after the recorded penalty expires, without requiring a reconnect or restart.
   A restart during the penalty adopts the stored reply without spending a retry
@@ -385,7 +387,14 @@ Semantics are honest at-least-once:
   permanently unreachable chat (blocked bot, deleted group) is not retried.
 - Each chat (or topic) resends on its own, oldest reply first, at most 2 chats at a time per bot. A
   blocked resend does not hold other chats. A new reply that is not streamed waits for the older ones
-  of its chat; a chat that is still blocked after 2 minutes is retried later and no longer waited for.
+  of its chat, 2 minutes at most: then it goes out first and the older ones follow it, marked as
+  recovered. The one that was being sent at that moment is cut and comes last.
+- A resend that takes longer than 2 minutes is cut and tried again later. If a long reply is cut after
+  some of its messages are out, you later see the whole reply again from its first part, marked as a
+  possible duplicate. On Telegram a resend that only waited behind another send of the same chat, such
+  as a long upload, uses up no attempt.
+- A reply you stopped with `/stop`, `/new` or `/reset` while it was being sent is not sent again. Its
+  row in the ledger reads `delivered`, which there means that nothing is owed any more.
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 
@@ -419,8 +428,9 @@ gateway:
   a text or call. A gateway that runs no platform with an id is ignored as a whole.
 - iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
   `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
-  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
-  reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
+  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind with the Mac's own Messages.
+  Another phone line that is behind stops nothing: the text's ledger line names it under `unread_lines`, and an answer
+  he sent there may be missed. A text can take a minute to reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
   texts on to the Mac.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.
@@ -438,6 +448,29 @@ gateway:
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.
 
+### Signed receipts of the owner's messages
+
+A script that waits for the owner's word (a restart gate, a purchase) needs proof that he wrote a message and that he did
+not take it back. On a host with a signing key, the Discord, Telegram and Matrix adapters append one signed line per message
+of his to `~/.local/state/hermes-owner-receipts/ledger.jsonl`, read from the platform's own event before anything else handles
+it: platform, chat, message and sender id, the time he sent it, text or voice, forwarded, edited, on Discord
+whether it was a direct message, and the SHA-256 of the words (not the words). An edit adds a line, and so does a deletion on Discord or Matrix; Telegram tells a bot of none.
+
+```yaml
+gateway:
+  owner_receipts:
+    owner_ids: {}         # platform -> id(s), as for owner_reach; empty (default) = the ids of owner_reach
+```
+
+- Make the key with `ssh-keygen -t ed25519 -N '' -C <host name> -f /etc/hermes-owner-receipts/signing.key`, owned by root and
+  readable by the gateway's account only through its group (`chmod 0440`), then restart the gateway. Without a key nothing is
+  written. No environment variable names another key or ledger.
+- A reader checks a line's `sig` over the exact text of its `body` with `ssh-keygen -Y verify -n hermes-owner-receipt`, and
+  compares the sender with an id of its own.
+- The key protects against a line written by anybody who cannot read it. A process that runs as the gateway's own account
+  can read it.
+- Encrypted Matrix messages get no line, and neither does a message the gateway fetched after it had been offline on Discord.
+
 ### Open asks in the owner's inbox
 
 Agents can file decisions for the owner in the approvals ledger of the host (`scripts/approvals/approve.py` under the
@@ -449,10 +482,23 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
+    fast_close: true      # default; false = an option key takes a model turn too
     reach: false          # default; true = text and call him about blocking asks
+    steer_answers: true   # default; false = an answer waits until the asking session's turn ends
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
+With `fast_close`, the gateway records an option key itself and starts no model turn. This covers his first typed
+message in a decision's own Discord forum post, when the whole message is one option key, alone or after `rec`, `option`
+or `pick` ("A", "rec b"). The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
+turn: every answer to an approval (the agent reads whether it is a yes), a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
+seconds, and every message after a session has already replied in that post.
+
+When he answers an ask, `approve.py` wakes the session that asked. With `steer_answers` and `busy_input_mode: steer`, a
+session that is inside a turn reads the answer after its next tool result. It arrives as a `[GATEWAY NOTICE ...]` block,
+not as a message from the user, and tells the agent to confirm the answer in the ledger first. If the turn makes no
+further tool call, or one of his own messages is already waiting in the queue, the answer runs as its own turn.
 
 With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
 were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after
@@ -959,7 +1005,11 @@ hermes ALL=(root) NOPASSWD: /usr/bin/systemctl --no-ask-password reset-failed he
 
 Avoid keeping both the user and system gateway units installed at once unless you really mean to. Hermes will warn if it detects both because start/stop/status behavior gets ambiguous.
 
-An installed unit (or launchd plist) belongs to the `HERMES_HOME` it pins. A gateway started from a different home, such as a test or scratch home that happens to resolve to the same service name, never rewrites it: `gateway run`, `start`, `restart` and `install --force` refuse with a message naming both homes and leave the file alone. To deliberately point an existing service at the current home, run `hermes gateway install --force-unit-path`.
+An installed unit (or launchd plist) belongs to the `HERMES_HOME` it pins. A gateway started from a different home, such as a test or scratch home that happens to resolve to the same service name, never rewrites it: `gateway run`, `start`, `restart` and `install --force` refuse with a message naming both homes and leave the file alone. To deliberately point an existing service at the current home, run `hermes gateway install --force-unit-path`. A service that starts another Hermes install is left alone too, even when both installs share one `HERMES_HOME`; the message names both launchers, and `hermes gateway install --force` moves the service to the install you run it from.
+
+Hermes updates the file by writing a new one and renaming it into place. The owner and mode are kept; an access control list (ACL) you set on the file is not, so set it again after an update. `hermes gateway uninstall` refuses, and leaves the gateway running, when the file is locked, or its folder is locked or read-only.
+
+Moving an install to another folder counts as another install: run `hermes gateway install --force` once from the new folder.
 
 :::note[Inside a container, only the system scope is offered]
 `hermes gateway install` (and the `hermes gateway setup` wizard) refuse to install a **user** service when Hermes detects it is running inside a container. A user unit lands in `~/.config/systemd/user`, and when that home is bind-mounted from the host (podman/distrobox), the host's own `systemd --user` enables and starts the same unit — a second gateway polling the same bot token. Run the gateway as the container's main process (`hermes gateway run`, with a container restart policy), or in a systemd container (systemd as PID 1) install the isolated system scope: `sudo hermes gateway install --system --run-as-user <user>`.

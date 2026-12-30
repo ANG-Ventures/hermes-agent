@@ -10,7 +10,8 @@ Added to that:
 
 - every SQLite store of the agent (its chats in ``state.db``, :data:`AGENT_ROOT_DBS`, and any other
   SQLite ``*.db`` the copy would carry), each taken with SQLite's online backup API: a raw copy of a
-  live WAL database can be torn;
+  live WAL database can be torn. The copy of ``state.db`` is brought to hold what the session files it
+  names hold (``sessions/<2 hex>/<id>.db``), or the pack fails; a file folded into it is not carried;
 - its projects, ids kept, out of this host's shared project store
   (:func:`~hermes_cli.projects_db.clone_profile_projects`): the other agents' projects stay here;
 - its chat media (:func:`media_dirs`), which saved messages point at by path; the receiver
@@ -225,6 +226,7 @@ def _copy_media(profile_dir: Path, staged: Path) -> None:
 
 def stage_profile(name: str, staged: Path) -> Path:
     """A copy of profile *name* at *staged*, ready to archive (see the module docstring)."""
+    from hermes_cli.backup_restore import copy_out_run, folded_into_copy, is_session_file
     from hermes_cli.profiles import _default_export_ignore, _existing_profile_dir
     canon, profile_dir = _existing_profile_dir(name)
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
@@ -239,10 +241,14 @@ def stage_profile(name: str, staged: Path) -> Path:
     from hermes_cli.projects_db import clone_profile_projects
     stores = set(found) | {profile_dir / rel for rel in AGENT_ROOT_DBS if (profile_dir / rel).is_file()}
     stores.discard(profile_dir / "projects.db")  # a named agent's pre-shared-store file: superseded
-    for source in sorted(stores):
-        target = staged / source.relative_to(profile_dir)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        backup_database(source, target)
+    # state.db before the files in the shards of sessions/: one it folded into its copy is not carried too.
+    with copy_out_run():
+        for source in sorted(stores, key=lambda path: (is_session_file(path.relative_to(profile_dir).as_posix()), path)):
+            if folded_into_copy(source):
+                continue
+            target = staged / source.relative_to(profile_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            backup_database(source, target)
     clone_profile_projects(profile_dir, staged, keep_ids=True)
     return profile_dir
 

@@ -1,4 +1,4 @@
-"""/stop and /new are acknowledged while the reply they stop is still being sent (t_83c41311).
+"""/stop, /new and /reset are acknowledged while the reply they stop is still being sent (t_83c41311).
 
 Telegram sends one message at a time per chat. The command's answer waited for that lock, held by the blocked
 reply, and the reply was cancelled only after the answer: 16 s on the in-process chat queue.
@@ -55,7 +55,7 @@ def busy(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["/stop", "/new"])
+@pytest.mark.parametrize("command", ["/stop", "/new", "/reset"])
 async def test_the_command_is_answered_before_the_blocked_reply_ends(busy, command):
     adapter, message = busy
     await adapter.handle_message(message("one"))

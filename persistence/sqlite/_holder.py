@@ -444,6 +444,7 @@ class StoreHolder:
         self._wal_lock_guard: dict = {}  # lockguard.hold() record, see _open_writer
         self._db_corrupt, self._db_corrupt_reason = False, ""  # sticky quarantine (StateDbCorruptError)
         self._fts_usermerge_floor_applied = False  # one-shot usermerge-floor write guard
+        self._index_scrub_stalled = 0  # calls in a row in which ``scrub_index`` got no step done
         self._fts_enabled = self._fts_stale = self._trigram_available = False
         self._fts_unavailable_warned = False
         self._trigram_unavailable_warned = False
@@ -1376,9 +1377,9 @@ class StoreHolder:
                 self._db_file_application_id = int(pragma_row[0])
 
     def _db_file_was_replaced(self) -> bool:
-        """True when the path no longer names the file this instance opened."""
-        recorded = self._db_file_identity
-        if recorded is not None and _stat_db_file_identity(self.db_path) != recorded:
+        """True when the path no longer names the file this instance opened, or a unit's own store had gone before its identity was read."""
+        recorded, current = self._db_file_identity, _stat_db_file_identity(self.db_path)
+        if (recorded or self.moved_when_imported) and (current != recorded or not (current or self.db_path.exists())):
             return True
         recorded_app = int(self._db_file_application_id or 0)
         if not recorded_app:
@@ -1646,12 +1647,10 @@ class StoreHolder:
             self._ckpt_conn = open_checkpoint_connection(self.db_path)
         return self._ckpt_conn
 
-    def _try_wal_checkpoint(self) -> None:
-        """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
-        TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
-
-        Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
-        exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
+    def _try_wal_checkpoint(self, checkpoint: Callable[[sqlite3.Connection, Path], Optional[bool]] = passive_checkpoint) -> Optional[bool]:
+        """Best-effort WAL checkpoint -> what *checkpoint* answers, None when it did not run; never raises. PASSIVE never
+        blocks writers; a periodic TRUNCATE corrupted B-trees on 65K+ page databases under the exclusive-lock I/O
+        pressure of checkpointing thousands of frames at once (issue #45383): only a user's delete asks for one.
 
         The PRAGMA runs on a dedicated connection OUTSIDE self._lock: SQLite's PASSIVE mode does not block
         writers, but holding the process-wide Python write lock around it did (every writer queued for the
@@ -1659,7 +1658,7 @@ class StoreHolder:
         The guard refresh (an fd-table scan) runs only on the checkpoint conn's first use or a new -shm inode.
         """
         if self._quarantine_reason() is not None:
-            return
+            return None
         with self._ckpt_lock:
             try:
                 try:  # stat outside _lock: under GIL load one syscall pays a full handoff
@@ -1670,11 +1669,11 @@ class StoreHolder:
                 if not self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S):
                     # Best-effort maintenance: a writer busy past the bound has work in flight, and the
                     # WAL will be checkpointed on its next attempt rather than pinning this timer thread.
-                    logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
-                    return
+                    logger.debug("WAL checkpoint skipped: the writer mutex stayed busy")
+                    return None
                 try:
                     if self._conn is None or self._db_replaced:
-                        return  # closed or replaced underneath the timer: nothing to checkpoint
+                        return None  # closed or replaced underneath the timer: nothing to checkpoint
                     first_use = self._ckpt_conn is None
                     conn = self._checkpoint_conn_locked()
                     guard = self._wal_lock_guard
@@ -1683,9 +1682,10 @@ class StoreHolder:
                         _lockguard.hold(self.db_path, guard)
                 finally:
                     self._lock.release()
-                passive_checkpoint(conn, self.db_path)
+                return checkpoint(conn, self.db_path)
             except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
-                logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+                logger.warning("WAL checkpoint failed: %s", exc)
+                return None
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
@@ -1883,7 +1883,7 @@ class StoreHolder:
     # apply in order (the last write wins in the column) rather than merging.
     _TOKEN_DELTA_ROUTE_FIELDS = (
         "model", "cost_status", "cost_source", "pricing_version", "billing_provider", "billing_base_url",
-        "billing_mode", "source", "task", "prompt_cache_clock",
+        "billing_mode", "source", "task", "prompt_cache_clock", "billing_name",
     ) + _TOKEN_DELTA_FLAG_FIELDS
 
     # ── Meta key/value (scheduler bookkeeping) ──

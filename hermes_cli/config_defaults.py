@@ -557,7 +557,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_local_for_private_urls": True,
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
-        "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
+        "named_browsers": {}, "named_browsers_explicit_only": [],  # {name: "http://127.0.0.1:<port>"}, [name] (browser/named.py)
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -918,18 +918,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,
     # oneshot, webhook, kanban, api_server, tool, batch, curator); falsy ("off", null, ...) disables caching.
     # route_ttl_ceilings {<provider>: "5m"|"1h"} overrides a profile's prompt_cache_max_ttl.
-    # preserve_thinking_window: the thinking replay window
-    # of every preserve_thinking lane (a-family Claude): "contiguous" sends every turn's thinking back
-    # until compaction (each request reads the last one from cache); "latest" is the kill switch back
-    # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
+    # preserve_thinking_window: the thinking replay window of every preserve_thinking lane (a-family Claude):
+    # "contiguous" sends every turn's thinking back until compaction (each request reads the last one from cache);
+    # "latest" is the kill switch back to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
     # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
     # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
     # session_tail_split: OpenAI-wire routes send the API-time tail (personality, task brief) as its own
     # system part; false sends two parts everywhere (read per send). Anthropic-wire routes and Claude
     # relay lanes always send two (agent.prompt_caching.session_tail_split_prompt).
+    # relay_seat_hint: name the conversation's last seat to our pool relay, so another relay host keeps it (per send).
     "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {},
                        "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True,
-                       "session_tail_split": True},
+                       "session_tail_split": True, "relay_seat_hint": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):
@@ -1724,6 +1724,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        "prompt_wording": "default",  # when to load a skill: "default" = any partial match, "calm" = a real match
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
@@ -1736,8 +1737,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
-        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
-        # still load by name and skill_search still finds them. false = list them.
+        # Leave folded stubs (metadata.hermes.redirect_to) out of the index; they still load by name. false = list.
         "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
@@ -2291,7 +2291,33 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
     # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
-    "records": {"close": "off", "actors": "off", "attrs": "off", "placement": "off", "waits": "off", "prs": "off", "reviews": "off", "decisions": "off", "holds": "off", "changes": "off", "links": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "owed_wakes": "off", "board_refs": "off", "delegation_units": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
+    # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
+    # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
+    "records": {
+        "actors": "off",
+        "attrs": "off",
+        "board_refs": "off",
+        "card_homes": "off",
+        "changes": "off",
+        "close": "off",
+        "conversations": "off",
+        "conversation_address": "off",
+        "cron_occurrences": "off",
+        "decisions": "off",
+        "delegation_units": "off",
+        "executions": "off",
+        "holds": "off",
+        "landing": "off",
+        "links": "off",
+        "owed_wakes": "off",
+        "placement": "off",
+        "prs": "off",
+        "reviews": "off",
+        "run_workers": "off",
+        "turn_facts": "off",
+        "waits": "off",
+        "workspaces": "off",
+    },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2301,10 +2327,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         # Undated Apollo todos: remind the oldest quiet cards first.
         "apollo_idle_wake": True,
-        "apollo_idle_wake_per_tick": 3,
-        "apollo_idle_wake_per_day": 12,
+        "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
+        "clone_skills_shared": True, "clone_browsers": True,  # `kanban clone` of hermes-home also places these two repos
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
@@ -2572,7 +2598,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Needs-input pager (t_c8ca40b4): a card blocked needs_input with
         # priority >= 100, or whose origin: line names a Discord channel id,
         # pages that channel once per (card, reason) and re-pages every 2 h
-        # while it waits (#alerts too at priority >= 200). Per card:
+        # while it waits; a block that woke a session pages at 20 min. Per card:
         # `hermes kanban edit <id> --no-page`.
         "needs_input_pager": True,
         # Also page a card parked as `dependency` on a parent that is blocked.
@@ -2641,13 +2667,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # python -m hermes_cli.kanban_receipt --days 7
         "receipt_gate": True,
         # "all" (default): every request_review routes to review_assignee.
-        # "milestone_only": only cards whose title/body carry "[milestone]"
-        # or "qa:required" get a reviewer session (being a task_links parent
-        # does NOT count — fan-in QA makes every slice a parent); every
-        # other card that asks for review is completed in place with a
-        # review_skipped event (CI is the gate for slice work) — even when
-        # the worker names a reviewer profile; only reviewer=human or
-        # --force bypasses it.
+        # "milestone_only": the name is kept, the "[milestone]" and
+        # "qa:required" markers are retired and select nothing. A card that
+        # asks for review is completed in place with a review_skipped event
+        # (CI is the gate), even when the worker names a reviewer profile;
+        # only reviewer=human or --force bypasses it.
         # "none": no card gets a reviewer session (same bypasses).
         # A present-but-unknown/empty value fails to "none" (never "all")
         # and logs review_policy_invalid.
@@ -2846,9 +2870,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
-        # In-flight tool calls per local session kernel when a script calls stubs from threads.
-        # 1 = the serial one-call-at-a-time wire (kill switch). Read at kernel spawn.
+        # In-flight tool calls per local kernel from script threads; 1 = serial (kill switch). Read at spawn.
         "max_parallel_tool_calls": 4,
+        "git_lane_settings": True,  # script git gets GIT_CONFIG_* useHttpPath/insteadOf/hooksPath; False = helpers only
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.
@@ -3118,7 +3142,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_inbox
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_*, profile_secret_cache
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than
@@ -3247,6 +3271,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "updates": {
+        # True on a host whose administrator installs updates: /update answers that in every chat and
+        # starts nothing. Read from the ROOT config for all profiles; `hermes update` still runs.
+        "managed": False,
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
         # Pre-update backup. quick = snapshot small critical state (pairing JSONs, cron jobs,

@@ -81,5 +81,5 @@ def test_slash_edit_body_file_dash_refuses_and_keeps_body(kanban_home, monkeypat
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     before = _body(kanban_home)
     out = kc.run_slash(f"edit {kanban_home} --body-file -")
-    assert "--body-file -" in out and "Edited" not in out
+    assert "not available from /kanban" in out and "Edited" not in out
     assert _body(kanban_home) == before

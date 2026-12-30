@@ -26,6 +26,7 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
+from ._store.after_turn import append_outside_turn
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
@@ -38,7 +39,7 @@ from ._store.identity import _restore_row_identity, _uid_map
 from ._store.messages import (
     _append_messages_in_transaction, _check_transcript_write_guards, _ensure_display_order, _execute_transcript_write,
     _needs_tail_seed, _row_to_message_dict, active_user_row_by_message_uid, active_user_row_ids_flagged, append_message, append_messages_batch, archive_and_compact, assert_resume_safe,
-    clear_messages, conversation_revision, deactivate_messages_by_display_kind, display_message_count,
+    conversation_revision, deactivate_messages_by_display_kind, display_message_count,
     find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
     get_messages_by_ids, has_steered_platform_message_id, user_message_contains,
     get_messages_around, get_messages_as_conversation, resume_projections, gateway_input_owner_row, has_gateway_input_owner,
@@ -49,6 +50,7 @@ from ._store.messages import (
 from ._store.mutation_transcript import deactivate_message
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
+from ._store.retirement import clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
 from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
@@ -334,6 +336,12 @@ class SQLiteMessageRepository:
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
                 message_uid=message.message_uid, origin=message.origin))
+
+    def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            row_id = append_outside_turn(holder, session_id, role, content)
+        return None if row_id is None else MessageId(row_id)
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,

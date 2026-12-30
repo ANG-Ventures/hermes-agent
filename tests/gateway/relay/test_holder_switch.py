@@ -254,6 +254,37 @@ def test_a_relay_switched_off_is_read_from_the_same_read_as_the_holder(load, mon
     assert _connections(load_gateway_config()) == (True, False)
 
 
+def test_the_dials_to_a_holder_stay_seconds_apart_and_a_relays_keep_their_ladder(load, monkeypatch, no_relay_registered):
+    """The sixth reader's g, and the run of 12-29: after a holder restart the gateway dialled again at +0.8, +2,
+    +6.2 and +18.5 s on the relay's ladder (windows doubling to 60 s), and a gateway started before its holder
+    linked 111 s after the holder was up, on the watcher's 30, 60, 120 s. A holder has one gateway: both stay
+    within ``HOLDER_REDIAL_MAX_S``. A relay's connector keeps both ladders."""
+    from gateway.config import PlatformConfig
+    from gateway.platform_registry import platform_registry
+    from gateway.run import GatewayRunner
+
+    def waits(config):
+        assert relay.register_relay_adapter()
+        redial = platform_registry.get("relay").adapter_factory(PlatformConfig(enabled=True))._transport._redial
+        runner = GatewayRunner(config)
+        start = runner._startup_retry_entry(Platform.RELAY, None, PlatformConfig(enabled=True))
+        watcher = [runner._bump_reconnect_backoff(Platform.RELAY, {}, attempt, None, "refused") for attempt in range(1, 8)]
+        other = runner._bump_reconnect_backoff(Platform.TELEGRAM, {}, 7, None, "refused")
+        platform_registry.unregister("relay")
+        return max(redial.next_delay() for _ in range(200)), redial.window(), max(watcher), other, start
+    monkeypatch.setattr(GatewayRunner, "_update_platform_runtime_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(GatewayRunner, "_adapter_credential_claim", lambda *args: None)
+    monkeypatch.setattr(GatewayRunner, "_adapter_listener_claim", lambda *args: None)
+    import time
+    longest, window, watcher, other, start = waits(load({"connection": "holder", "holder": HOLDER}))
+    assert longest <= window == watcher == holder_switch.HOLDER_REDIAL_MAX_S <= 5.0 and other == 300
+    assert start["next_retry"] - time.monotonic() <= holder_switch.HOLDER_REDIAL_MAX_S
+    monkeypatch.setenv("GATEWAY_RELAY_URL", "wss://connector.example")
+    monkeypatch.setenv("GATEWAY_RELAY_ID", "aegis")
+    _longest, window, watcher, other, start = waits(load({"connection": "local"}))
+    assert (window, watcher, other) == (60.0, 300, 300) and start["next_retry"] - time.monotonic() > 25
+
+
 def _runner(monkeypatch, config):
     """A gateway on *config* as its start leaves it, with its adapter starts and stops recorded, not run:
     ``(runner, retired, started)``; *started* holds each platform and the relay URL registered for it by then."""
@@ -344,15 +375,15 @@ def test_a_home_that_never_named_a_holder_connects_from_its_token_whatever_canno
     before there was a switch, Discord connects from the token in ``.env``."""
     load({"require_mention": True})
     holder_switch._answers.clear()                               # the next process
-    read_text = Path.read_text
+    read_bytes = Path.read_bytes
 
     def no_descriptor(path, *args, **kwargs):
         if path.name == holder_switch.LAST_ANSWER_FILE:
             _too_many_open_files()
-        return read_text(path, *args, **kwargs)
+        return read_bytes(path, *args, **kwargs)
     with monkeypatch.context() as failing:
         failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
-        failing.setattr(Path, "read_text", no_descriptor)
+        failing.setattr(Path, "read_bytes", no_descriptor)
         started = load_gateway_config()
     assert (started.yaml_unreadable, _connections(started)) == (True, (True, False))
 
@@ -611,6 +642,91 @@ def test_a_variable_that_goes_while_the_environment_is_copied_does_not_fail_the_
     assert (discord_holder(), first_use, discord_holder()) == (Holder(URL, "999", "aegis"), [], Holder(URL, "999", "aegis"))
 
 
+def test_discord_switched_off_with_a_holder_named_does_not_connect_from_the_token_at_an_unreadable_start(
+        load, monkeypatch, tmp_path):
+    """Prism 8e444f9384ac, the sixth reader's b: start 1 behind the holder, start 2 with ``enabled: false`` and
+    the holder still named deleted the kept answer, start 3 on a config.yaml that cannot be read connected to
+    Discord from the token in ``.env``, beside a holder that may still run. ``connection: local`` still does."""
+    kept = tmp_path / holder_switch.LAST_ANSWER_FILE
+    _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))
+    assert json.loads(kept.read_text()) == HOLDER
+    off = load({"enabled": False, "connection": "holder", "holder": HOLDER})
+    assert (_connections(off), discord_holder()) == ((False, False), None)
+    _runner(monkeypatch, off)
+    assert kept.exists()
+    for _start in range(2):                                      # the next process, and the one after it
+        holder_switch._answers.clear()
+        with monkeypatch.context() as failing:
+            failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+            started = load_gateway_config()
+            assert (started.yaml_unreadable, _connections(started), discord_holder()) == (True, (False, False), None)
+            _runner(monkeypatch, started)
+    holder_switch._answers.clear()
+    _runner(monkeypatch, load({"connection": "local", "holder": HOLDER}))
+    assert not kept.exists()
+    holder_switch._answers.clear()
+    with monkeypatch.context() as failing:
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        assert _connections(load_gateway_config()) == (True, False)
+
+
+def test_a_read_that_fails_under_a_secret_scope_before_the_answer_is_kept_stays_on_the_holder(load, monkeypatch, tmp_path):
+    """Prism a8bb3091f75a, the sixth reader's b: a gateway's first load names the holder; the file that keeps it
+    is written later, off the loop. A second read of the same home under a profile's secret scope, config.yaml
+    half-written, found no answer for that asker and no file: "no holder", and Discord connected from here."""
+    load({"connection": "holder", "holder": HOLDER})
+    assert not (tmp_path / holder_switch.LAST_ANSWER_FILE).exists()
+    token = set_secret_scope({"SOME_PROFILE_SECRET": "x"})
+    try:
+        with monkeypatch.context() as failing:
+            failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+            assert discord_holder() == Holder(URL, "999", "aegis")
+            assert _connections(load_gateway_config()) == (False, True)
+    finally:
+        reset_secret_scope(token)
+
+
+@pytest.mark.parametrize("damage", ["", '{"url": "http://127.0.0.1:18840", "bot_', "not json", '{"holder": 1}', "[1, 2]",
+                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage"],
+                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8"])
+def test_a_damaged_kept_answer_is_said_and_connects_nowhere_until_a_read_writes_it_anew(
+        load, monkeypatch, tmp_path, caplog, damage):
+    """The sixth reader's d: read as "no holder was ever named", with no log line; with config.yaml unreadable
+    too the gateway connected to Discord itself, beside the holder."""
+    kept = tmp_path / holder_switch.LAST_ANSWER_FILE
+    _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))
+    kept.write_bytes(damage if isinstance(damage, bytes) else damage.encode())
+    holder_switch._answers.clear()
+    with monkeypatch.context() as failing, caplog.at_level("ERROR", logger="gateway.relay"):
+        failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
+        assert _connections(load_gateway_config()) == (False, False)
+    assert [record for record in caplog.records if "is damaged" in record.getMessage() and str(kept) in record.getMessage()]
+    holder_switch._answers.clear()
+    _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))
+    assert json.loads(kept.read_text()) == HOLDER
+
+
+@pytest.mark.parametrize("discord", [{"require_mention": True}, {"connection": "local", "holder": HOLDER}],
+                         ids=["no-switch", "local"])
+def test_a_gateway_with_its_own_connection_never_opens_the_kept_answer(load, monkeypatch, tmp_path, discord):
+    """The reader of PR 2381, B3: a kept answer of bytes that are not UTF-8, left in a home that once named a
+    holder, stopped the gateway from starting (``UnicodeDecodeError``), also with ``connection: local``: on the
+    way back. A config.yaml that names no holder is the whole answer; the file is not read, and is removed."""
+    kept = tmp_path / holder_switch.LAST_ANSWER_FILE
+    kept.write_bytes(b"\x80\x81\xfe garbage")
+    def not_read(read):
+        def reads(path, *args, **kwargs):
+            assert path.name != holder_switch.LAST_ANSWER_FILE, "the kept answer was opened"
+            return read(path, *args, **kwargs)
+        return reads
+    monkeypatch.setattr(Path, "read_bytes", not_read(Path.read_bytes))
+    monkeypatch.setattr(Path, "read_text", not_read(Path.read_text))
+    config = load(discord)
+    assert _connections(config) == (True, False) and discord_holder() is None
+    _runner(monkeypatch, config)
+    assert not kept.exists()
+
+
 def test_a_switched_off_discord_stays_off(load):
     config = load({"enabled": False, "connection": "holder", "holder": HOLDER})
     assert not config.platforms[Platform.DISCORD].enabled
@@ -690,3 +806,43 @@ def test_while_the_holder_is_away_the_kanban_notifier_has_no_discord(load):
     assert found() == (False, None, None)
     up[0] = True
     assert found() == (True, Runner.through, Runner.through)
+
+
+@pytest.mark.asyncio
+async def test_a_long_reply_that_finds_no_link_is_sent_whole_when_the_link_is_back(load):
+    """The reader of PR 2381, B1: a reply of 5,500 characters came due with the holder away. "not connected" was
+    no error the keyed send knew, so the base sender made its plain-text fallback, the link came back while that
+    waited, and the chat got "(Response formatting failed, plain text:)" and the first 3,500 characters, for
+    good (3 of 4). Nothing was written by a try that found no link: it is made again, whole."""
+    from gateway.config import PlatformConfig
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+    from gateway.relay.holder_link import SendOnce
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert discord_holder() is not None
+    sent, link = [], asyncio.Event()
+
+    class Adapter(SendOnce, BasePlatformAdapter):
+        async def connect(self, *, is_reconnect=False):
+            return True
+
+        async def disconnect(self):
+            pass
+
+        async def get_chat_info(self, chat_id):
+            return {}
+
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            if not link.is_set():
+                link.set()  # back while the gateway still works on this reply, as in the reader's case
+                return SendResult(success=False, error="relay transport not connected")
+            sent.append(content)
+            return SendResult(success=True, message_id="1")
+
+    async def wait_platform_ready(_platform, _wait_s):
+        await link.wait()
+    adapter = Adapter(PlatformConfig(enabled=True, typing_indicator=False), Platform.RELAY)
+    adapter._transport = SimpleNamespace(wait_platform_ready=wait_platform_ready, is_platform_ready=lambda _p: link.is_set())
+    reply = "word " * 1100
+    result = await adapter._send_with_retry("13", reply)
+    assert result.success and sent == [reply]

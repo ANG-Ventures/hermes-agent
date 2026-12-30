@@ -3214,7 +3214,7 @@ def _two_repo_project_skill_sessions(tmp_path, monkeypatch) -> tuple[Path, Path]
         f"skills:\n  external_dirs: []\n  trusted_project_dirs: ['{repo_a}', '{repo_b}']\n")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(skills_tool, "SKILLS_DIR", home / "skills")
-    monkeypatch.setattr(skill_utils, "_skills_cfg", lambda: {
+    monkeypatch.setattr(skill_utils, "_skills_cfg", lambda *_: {
         "external_dirs": [], "trusted_project_dirs": [str(repo_a), str(repo_b)]})
     skill_utils._external_dirs_cache_clear()
     monkeypatch.setattr(skill_commands, "_skill_commands_by_key", {})

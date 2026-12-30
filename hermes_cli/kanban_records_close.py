@@ -7,10 +7,11 @@ import os
 import re
 import sqlite3
 import time
+from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
-from gateway.session_context import is_cron_session
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
 from hermes_cli import kanban_close_on_guard as guard
 
@@ -18,6 +19,8 @@ _CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
 _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
 # Scheduler job ids, not caller-supplied actor names (review-merge-pass and review-card-closer).
 _CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
+JOURNAL_KIND = "close_condition"
+EVENT_KIND = "close_record"
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,7 @@ class CloseCondition:
     settled_at: int | None
     comment_id: int | None
     board: str
+    seq: int | None = None   # a board no writer has opened since the column came
 
 
 def close_condition(task_id: str) -> CloseCondition | None:
@@ -52,14 +56,11 @@ def close_condition(task_id: str) -> CloseCondition | None:
             path = dict(rec._layout())[row.board]
             with closing(kb.connect_readonly(path)) as conn:
                 conn.row_factory = sqlite3.Row
-                signer = grants.parse_granted_author(row.settled_by)
-                if signer:
-                    grant = grants.get(conn, signer[1], task_id)
-                    live = grants.enabled() and grants._grant_live(grant, signer[0], int(time.time()))
-                else:
-                    live = any(c["id"] == row.comment_id for c in grants.operator_rows_with_live_grants(conn, task_id))
-                if not live:
-                    raise rec.RecordsUnreadable(f"{task_id}: close grant no longer live")
+                by, gid = grants.parse_granted_author(row.settled_by) or ("", "")
+                # Expiry ends the right to settle, not a settlement made in time. A revocation still voids it.
+                grant = grants.get(conn, gid, task_id)
+                if not (grants.enabled() and row.settled_at and grants._grant_live(grant, by, row.settled_at)):
+                    raise rec.RecordsUnreadable(f"{task_id}: close grant revoked, unknown or expired when it settled")
     return row
 
 
@@ -101,9 +102,11 @@ def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id:
             return None
         # A run may be the operator's own CLI review claim. Verify the binding
         # under the comment write lock before accepting any such gate.
+        from gateway.session_context import is_cron_session  # kanban show loads this file: no gateway at import
         from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
 
         proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
+        from gateway.session_context import is_cron_session   # here: `kanban show` loads no gateway code
         if proof != "operator" or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
             return None
         authors = guard._load("our_authors")
@@ -139,6 +142,110 @@ def _set(conn, tid, gate, now, cid=None):
                  (tid, gate.kind, gate.detail, gate.who, gate.proof, now, cid))
 
 
+def _journal(conn, tid):
+    """The row as this transaction leaves it: no event or comment carries all of it, and a restored board needs it.
+    ``seq`` is stamped with the journal off, too: replay must know a snapshot row newer than the last line. The line
+    waits for the commit on a rollback-journal board as well: replay installs it, so it must not outlive a rollback."""
+    from hermes_cli import kanban_db as kb
+
+    # A reconstruction migrates nothing: a board from before the column gets its row without a version or a line.
+    if rec._replay_proof.get() and not conn.execute(
+            "SELECT 1 FROM pragma_table_info('close_conditions') WHERE name='seq'").fetchone():
+        return
+    conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
+    cur = conn.execute("SELECT * FROM close_conditions WHERE task_id=?", (tid,))
+    row = dict(zip([c[0] for c in cur.description], cur.fetchone()))
+    at_commit = rec._AT_COMMIT.set(True)
+    try:
+        kb._journal_append(conn, tid, JOURNAL_KIND, row, seq=row["seq"])
+    finally:
+        rec._AT_COMMIT.reset(at_commit)
+
+
+def _id(value: object) -> int | None:
+    """A comment id out of a journal line; anything SQLite could not have given a comment is no id."""
+    return value if type(value) is int and 1 <= value < 2**63 else None
+
+
+class Replay:
+    """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A gate is ordered
+    by comment id and a close event covers comments up to an id, so ids keep their meaning: a comment comes back under
+    its own, and no id in ``entries``, the whole journal, is given to another one, now or later. An odd line costs
+    only itself: a recovery restores everything it can read."""
+
+    def __init__(self, conn: sqlite3.Connection, entries: Iterable[dict]) -> None:
+        self._conn = conn
+        last_id = max((self._named_id(r) for r in entries), default=0)
+        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
+        self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
+        self._rows: dict[str, dict] = {}
+        self._dropped = 0
+        # Read before the replay adds anything: a line is compared with what the snapshot had.
+        self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
+                         if "seq" in self._columns else ())
+        self._had_events = Counter((r[0], r[1], str(r[2]), _id(r[3])) for r in conn.execute(
+            "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
+            "FROM task_events WHERE kind=?", (EVENT_KIND,)))
+
+    @staticmethod
+    def _named_id(record: dict) -> int:
+        kind, payload = record.get("kind"), record.get("payload")
+        if not (isinstance(kind, str) and isinstance(payload, dict)):
+            return 0
+        field = {"commented": "comment_id", "comment_body": "comment_id", JOURNAL_KIND: "comment_id",
+                 EVENT_KIND: "through_comment"}.get(kind)
+        return _id(payload.get(field)) or 0
+
+    def comment_id(self, payload: dict) -> int | None:
+        """The id to restore a comment under. None, the next free one, when a comment has it: this one, or one of
+        another history of the board, which was then restored without its journal."""
+        cid = _id(payload.get("comment_id"))
+        return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
+
+    def took(self, kind: str, tid: str | None, payload: dict) -> bool:
+        if kind != JOURNAL_KIND:
+            return False
+        if not isinstance(payload.get("seq"), int):
+            self._drop(tid, "not a row")
+        elif tid:
+            self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
+        return True
+
+    def _drop(self, tid: str | None, why: object) -> None:
+        self._dropped += 1
+        logging.getLogger(__name__).warning("journal replay: %s close condition dropped: %r", tid, why)
+
+    def had_event(self, tid: str, payload: dict, second: int) -> bool:
+        """One line for one event of the snapshot: two closes of a card in one second are two events."""
+        key = (tid, second, str(payload.get("action")), _id(payload.get("through_comment")))
+        self._had_events[key] -= 1
+        return self._had_events[key] >= 0
+
+    def finish(self) -> tuple[int, int]:
+        """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
+        if not self._columns:
+            if self._rows:
+                logging.getLogger(__name__).warning(
+                    "journal replay: %d close condition(s) lost (snapshot predates close_conditions)", len(self._rows))
+            return 0, len(self._rows) + self._dropped
+        newer = {tid: row for tid, row in self._rows.items() if tid not in self._had or row["seq"] > self._had[tid]}
+        restored = 0
+        for tid, row in newer.items():
+            self._conn.execute("SAVEPOINT close_row")
+            try:
+                self._conn.execute(f"INSERT OR REPLACE INTO close_conditions({', '.join(self._columns)}) "
+                                   f"VALUES({', '.join('?' * len(self._columns))})",
+                                   [{**row, "task_id": tid}.get(c) for c in self._columns])
+                restored += 1
+            except (sqlite3.Error, OverflowError, ValueError) as exc:   # ValueError: text that is not UTF-8
+                self._conn.execute("ROLLBACK TO close_row")
+                self._drop(tid, exc)
+            finally:
+                self._conn.execute("RELEASE close_row")
+        return restored, self._dropped
+
+
 def created(conn, tid, gate, now):
     if gate is None:
         return
@@ -148,7 +255,8 @@ def created(conn, tid, gate, now):
             logging.getLogger(__name__).warning("%s: would refuse Done when without %s", tid, _CHOICES)
         elif not conn.execute("SELECT 1 FROM close_conditions WHERE task_id=?", (tid,)).fetchone():
             _set(conn, tid, gate, now)
-    rec.write(conn, "close", write)
+            _journal(conn, tid)
+    rec.write(conn, "close", write, journals=True)
 
 
 def commented(conn, tid, gate, cid, now):
@@ -172,7 +280,8 @@ def commented(conn, tid, gate, cid, now):
                             "AND detail IS ? AND (comment_id IS NULL OR comment_id<?)",
                             (cid, tid, gate.kind, gate.detail, cid)).rowcount:
             _set(conn, tid, gate, now, cid)
-    rec.write(conn, "close", write)
+        _journal(conn, tid)
+    rec.write(conn, "close", write, journals=True)
 
 
 def setup_parser(sub):
@@ -190,7 +299,8 @@ def setup_parser(sub):
         p.set_defaults(records_switch="close", records_off_rc=1, records_run=_command)
 
 
-def _authority(conn, args):
+def _authority(conn, args, now):
+    from gateway.session_context import is_cron_session
     from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, cron_comment_receipt
 
     if args.grant:
@@ -203,7 +313,8 @@ def _authority(conn, args):
         if not condition:
             raise ValueError(f"{args.task_id}: no open condition")
         gate = " ".join((condition[1] or condition[0]).splitlines())
-        grants.validate_comment(conn, args.grant, args.task_id, by, f"close-on: {gate}", caller_session_ref=None)
+        grants.validate_comment(conn, args.grant, args.task_id, by, f"close-on: {gate}", caller_session_ref=None,
+                                now=now)
         return grants.granted_author(by, args.grant), "grant"
     who, proof = rec.caller_proof()
     # Gateway ancestry alone also covers scheduled scripts. Only a receipt can authorize those.
@@ -211,6 +322,7 @@ def _authority(conn, args):
         receipt = cron_comment_receipt()
         if receipt and receipt[0] in _CLOSERS:
             return receipt[0], "machine"
+        from gateway.session_context import is_cron_session   # here: `kanban show` loads no gateway code
         if receipt or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
             return who, None
     if proof == "operator":
@@ -230,15 +342,16 @@ def _command(args: argparse.Namespace) -> int:
           kb.delegated_child_write(conn) if args.grant else nullcontext(),
           kb.write_txn(conn)):
         kb._require_task(conn, tid)
-        who, proof = _authority(conn, args)
+        now = int(time.time())   # the grant is judged at the time the row records
+        who, proof = _authority(conn, args, now)
         if not proof:
             if verb == "met" and rec.own_run(conn, tid) and conn.execute(
                     "UPDATE close_conditions SET evidence=? WHERE task_id=? AND state='open' AND kind='evidence'",
                     (value, tid)).rowcount:
+                _journal(conn, tid)
                 print(f"{tid}: evidence offered; condition still open")
                 return 1
             raise ValueError("only an operator, live release grant or verified closer can change a condition")
-        now = int(time.time())
         if verb == "set":
             if proof != "operator":
                 raise ValueError("only an operator can replace a condition")
@@ -250,6 +363,7 @@ def _command(args: argparse.Namespace) -> int:
                                 "WHERE task_id=? AND state='open'", (state, value, who, now, proof, tid)).rowcount:
                 raise ValueError(f"{tid}: no open condition")
         through = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
-        kb._append_event(conn, tid, "close_record", {"action": verb, "through_comment": through})
+        kb._append_event(conn, tid, EVENT_KIND, {"action": verb, "through_comment": through})
+        _journal(conn, tid)
     print(f"{tid}: {state}")
     return 0

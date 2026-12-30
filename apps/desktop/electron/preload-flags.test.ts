@@ -21,7 +21,7 @@ it('publishes the feature flags answered by main before the renderer starts', as
   const registration = host.exposeInMainWorld.mock.calls.find(([name]): boolean => name === 'hermesDesktop')
 
   expect(registration).toBeDefined()
-  expect(registration![1]).toMatchObject({ localModelsEnabled: true, assumeFreshInstall: true })
+  expect(registration![1]).toMatchObject({ localModelsEnabled: true, assumeFreshInstall: true, adminManagedUpdates: false })
   expect(host.sendSync).toHaveBeenCalledWith('hermes:feature-flags')
 })
 

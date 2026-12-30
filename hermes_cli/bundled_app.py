@@ -32,6 +32,7 @@ __all__ = [
     "NotBundledApp",
     "launch_detached",
     "resolve_bundle_layout",
+    "same_appimage",
 ]
 
 #: The resources-resident payload directory every bundled artifact ships.
@@ -190,6 +191,24 @@ def _marker_image(marker: dict) -> Path | None:
         return Path(raw.strip()).resolve()
     except OSError:
         return None
+
+
+def same_appimage(build: Path, previous: Path) -> bool:
+    """Whether payload copies *build* and *previous* are two versions of one installed AppImage.
+
+    Independent AppImages share the bundle store, so only the copies' markers can tell. An update keeps
+    the AppImage's path, or (a versioned file name) deletes the old file and stays on its channel. A copy
+    without a valid marker has no known owner, and a commit build's marker may record no channel.
+    """
+    ours, theirs = _read_marker(build), _read_marker(previous)
+    if ours is None or theirs is None or theirs.get("key") != previous.name:
+        return False
+    image, previous_image = _marker_image(ours), _marker_image(theirs)
+    if image is None or previous_image is None:
+        return False
+    channel = ours.get("channel")
+    return image == previous_image or (
+        bool(channel) and channel == theirs.get("channel") and not previous_image.exists())
 
 
 def _appimage_owner(build: Path, payload: Path) -> tuple[Path | None, str | None]:

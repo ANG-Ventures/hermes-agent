@@ -1,3 +1,4 @@
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { hostHas } from '@/lib/host-capabilities'
 
 import type { SettingsSubpage } from './subpages'
@@ -13,7 +14,11 @@ export const OTHER_SUBPAGES: Record<string, SettingsSubpage[]> = {
   gateway: [
     { id: 'connection', labelKey: 'gatewayConnection', available: nativeHostOnly },
     { id: 'devices', labelKey: 'gatewayDevices', available: nativeHostOnly },
-    { id: 'managed-updates', labelKey: 'gatewayManagedUpdates', available: nativeHostOnly }
+    {
+      id: 'managed-updates',
+      labelKey: 'gatewayManagedUpdates',
+      available: () => nativeHostOnly() && !adminManagesUpdates()
+    }
   ],
   keybinds: [
     { id: 'shortcuts', labelKey: 'keyboardShortcuts' },

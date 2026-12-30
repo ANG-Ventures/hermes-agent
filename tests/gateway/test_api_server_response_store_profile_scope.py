@@ -41,11 +41,14 @@ async def test_a_profile_key_never_reaches_another_profiles_responses(tmp_path, 
     from gateway.config import GatewayConfig, PlatformConfig
     from gateway.platforms import api_server as api
     from gateway.platforms.api_server import APIServerAdapter
+    from persistence_assembly import open_persistence, profile_scope
 
     home = tmp_path / ".hermes"
     for name, key in (("alice", ALICE), ("bob", BOB)):
         (home / "profiles" / name).mkdir(parents=True)
         (home / "profiles" / name / ".env").write_text(f"API_SERVER_KEY={key}\n", encoding="utf-8")
+    for served in (home, home / "profiles" / "alice", home / "profiles" / "bob"):
+        open_persistence(profile_scope(home=served), eager=True).close()
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": DEFAULT}))

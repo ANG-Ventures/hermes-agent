@@ -1,6 +1,7 @@
 import { atom } from 'nanostores'
 
 import type { DesktopManagedConnectionUpdateResult, DesktopManagedUpdateReceipt } from '@/global'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 
 /** Renderer-side lifecycle of one managed SSH update (#93042 renderer unit,
  * slimmed to what #95942's engine actually exposes today: a single
@@ -32,7 +33,7 @@ const inFlight = new Map<string, Promise<ManagedUpdateState>>()
 const IN_PROGRESS_PATTERN = /managed[\s-]update[\s\w]*\bin[\s-]progress|managed-update-in-progress|already in progress/i
 
 function managedUpdater(): ((id: string) => Promise<DesktopManagedConnectionUpdateResult>) | null {
-  if (typeof window === 'undefined') {
+  if (typeof window === 'undefined' || adminManagesUpdates()) {
     return null
   }
 

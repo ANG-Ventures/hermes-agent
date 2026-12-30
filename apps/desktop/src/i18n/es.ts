@@ -1694,6 +1694,7 @@ export const esOverrides = {
     about: {
       updates: 'Actualizaciones',
       channel: esUpdateChannel,
+      adminManaged: 'Tu administrador instala las actualizaciones en este equipo',
       prestageTitle: 'Preparar actualizaciones en segundo plano',
       prestageDesc: 'Descargar y preparar actualizaciones mientras Hermes se ejecuta para reiniciar en segundos.',
       prestageFailed: 'No se pudo guardar el ajuste de preparación en segundo plano'

@@ -247,7 +247,7 @@ class TurnExplainersMixin:
                 # Name who held the write lock (t_c54736c9): the raw diagnostic, like a Details: line.
                 # Carried by the refused write itself, never looked up: another write of this process (an
                 # activity stamp, another profile's store) must not reach this chat (Prism eb32d69446e1).
-                from agent.redact import redact_sensitive_text  # argv reaches chat here, not only the log
+                from agent.redact import redact_sensitive_text
                 body = (f"{body} [state.db write-lock holder: {redact_sensitive_text(lock_wait.holder)}; "
                         f"refused write: {lock_wait.write} after {lock_wait.waited_s:.0f}s]")
         else:

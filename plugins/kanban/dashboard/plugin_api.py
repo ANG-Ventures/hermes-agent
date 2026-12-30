@@ -866,7 +866,7 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
     with kanban_db.write_txn(conn):
-        sets, vals = [], []
+        sets, vals, old = [], [], kanban_db.body_before(conn, task_id)
         if payload.title is not None:
             if not payload.title.strip():
                 raise HTTPException(status_code=400, detail="title cannot be empty")
@@ -879,7 +879,7 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
         fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
         if payload.body is not None:
-            kanban_db.sync_body(conn, task_id, payload.body)
+            kanban_db.sync_body(conn, task_id, payload.body, old)
         kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
     kanban_db.notify_task_updated(conn, task_id, fields, board=board)
 

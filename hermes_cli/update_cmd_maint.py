@@ -534,9 +534,15 @@ def _tables_missing_after_restore(state_path: Path, snap_state: Path) -> list[st
 
 
 def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
+    """Publish the snapshot's ``state.db`` whole, as an import and a snapshot restore do: the session files it
+    names are folded into a copy first, and the files the damaged ``state.db`` had named are set aside once it
+    is replaced, so that no session is split between the restored ``state.db`` and a file it does not name."""
     from hermes_cli.backup import verify_sqlite_integrity
-    from hermes_cli.backup_restore import _safe_restore_db, before_store_publish
+    from hermes_cli.backup_restore import (
+        _safe_restore_db, before_store_publish, fetch_from_snapshot, not_whole_reason, replaced_registry,
+        set_replaced_aside, whole_state_db)
     from hermes_cli.sqlite_safe_read import has_live_connection
+    from persistence.core.errors import CopyNotWhole
 
     if has_live_connection(state_path):
         # The failure check and the restore's fallback both refuse raw access under it, so a
@@ -555,8 +561,15 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
             copy_failures.append(exc)
             raise
 
-    with before_store_publish(keep_aside):
-        published = _safe_restore_db(snap_state, state_path)
+    try:
+        with whole_state_db(snap_state, state_path.parent, fetch_from_snapshot(snap_state.parent)) as whole:
+            replaced = replaced_registry(state_path)
+            with before_store_publish(keep_aside):
+                published = _safe_restore_db(whole, state_path)
+    except CopyNotWhole as exc:
+        print(f"  ✗ {not_whole_reason(f'The state.db of snapshot {snap_state.parent.name}', exc)};"
+              " state.db was not restored.")
+        return False
     if copy_failures:
         print(f"  ✗ Auto-restore file copy failed: {copy_failures[-1]}")
         print("    state.db was not restored.")
@@ -575,6 +588,8 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
     print(f"  ⚠ Replaced state.db kept at {kept}")
     print(f"    Rows newer than snapshot {snap_state.parent.name} are only there: salvage them with")
     print(f"    `hermes sessions recover --source {kept} --output <new-path> --allow-partial`")
+    for line in set_replaced_aside(state_path, replaced):
+        print(f"  ⚠ {line}")
     # The restore ran; only SQLite finding bad bytes in the result is a failure (#147938).
     restored = verify_sqlite_integrity(state_path, check_header=True, run_pragma=True)
     # Only a result SQLite read cleanly is compared; a locked one (valid None) stays deferred (#147938).

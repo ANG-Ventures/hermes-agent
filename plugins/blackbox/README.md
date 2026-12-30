@@ -43,6 +43,10 @@ and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host t
 is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
+In `state.db` the same name is `session_model_usage.billing_name`, which the
+dashboard's Models page and `hermes insights` read; the route columns of that
+table and of `sessions` stay `custom`, because a resume reads them.
+
 ## Which route a turn row names
 
 `provider`, `model` and `model_slot` of a turn are those its last accepted call
@@ -50,7 +54,16 @@ was sent on. A route that was only live when the turn ended (a primary the
 session was put back on, and which then failed) does not name the turn. A turn
 with no accepted call names the live route. When a turn's billed calls ran on
 more than one route, `lane_family`, `vendor` and `served_provider` read `mixed`
-where the calls disagree. `reasoning_effort` is still the live route's.
+where the calls disagree. `reasoning_effort` is the effort that same accepted
+call carried (after any clamp to a level its route takes); when the request names
+none, the effort the session was set to at that call. The one-shot "answer
+without thinking" continuation does not count: the row keeps the effort of the
+call before it, also when that reply was cut at the length limit. With no accepted
+call it is the effort last sent on the live route, else the live one.
+
+A turn cut short by an exit (quit, session close, a signal) is stored under its
+own id as interrupted, until the turn's own row replaces it. A session closed
+between turns stores nothing.
 
 ## Seat history of a conversation
 

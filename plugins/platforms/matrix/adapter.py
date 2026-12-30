@@ -87,7 +87,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
-from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error, matrix_receipts
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -256,6 +256,7 @@ class MatrixRoomIdentity:
     has_explicit_name: bool
     chat_type: str
     conflict: bool = False
+    counted_at: float | None = None  # time.monotonic() when the members were counted
 
 
 @dataclass
@@ -2010,6 +2011,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         self._warn_encrypted_drops(rooms_join, client)
         nb = sync_data.get("next_batch")  # incremental syncs resume from here
         await self._backfill_limited_timelines(client, rooms_join, known, since)
+        self.read_receipts(matrix_receipts, sync_data)  # after the backfill: a deletion can lie in the part cut off
         if self._catchup_rooms is not None and since:
             # The first batch after a resumed cursor: its events in rooms we were already in, and
             # those after our own join in a room joined meanwhile, are new to us by stream
@@ -2331,6 +2333,8 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         # bypass on) fails closed when the count is unknown.
         members = getattr(identity, "joined_member_count", None)
         source.shared_session = bool(is_dm and (members is None or members > 2))
+        source.shared_unproven = bool(is_dm and members is None)
+        source.members_counted_at = None if members is None else getattr(identity, "counted_at", None)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
         self._background_read_receipt(room_id, event_id)
@@ -3064,7 +3068,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         room_name = await self._get_room_state_value(room_id, "m.room.name", "name")
         room_topic = await self._get_room_state_value(room_id, "m.room.topic", "topic")
         canonical_alias = await self._get_room_state_value(room_id, "m.room.canonical_alias", "alias")
-        member_count = await self._get_room_member_count(room_id)
+        counted_at, member_count = time.monotonic(), await self._get_room_member_count(room_id)
         has_explicit_name = bool(room_name)
         is_direct = bool(self._dm_rooms.get(room_id, False))
         # <=2 members is necessarily a DM regardless of m.direct/name (clients auto-name DMs
@@ -3076,7 +3080,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             joined_member_count=member_count,
             is_direct_account_data=is_direct, display_name=room_name or canonical_alias or room_id,
             has_explicit_name=has_explicit_name, chat_type="dm" if is_likely_dm else "room",
-            conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)))
+            conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)), counted_at=counted_at)
         if len(self._room_identities) >= self._room_identity_cache_max:
             oldest = min(self._room_identity_cached_at, key=self._room_identity_cached_at.get, default=None)
             if oldest:

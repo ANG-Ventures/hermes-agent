@@ -72,14 +72,13 @@ def brief_warnings(workspace_kind: Optional[str], title: Optional[str], body: Op
                    skills: Optional[Iterable[str]]) -> dict[str, str]:
     """``{key: warning}`` for what a card's text leaves out, only the ones that apply."""
     found = {"skill_warning": missing_skill_note(assignee, body, skills),
-             "output_warning": card_output_warning(workspace_kind, title, body)}
+             "output_warning": card_output_warning(workspace_kind, title, body),
+             "operator_read_warning": OPERATOR_READ_WARNING if REQUIRED_RE.search(body or "") else None}
     return {key: text for key, text in found.items() if text}
 
 
 def create_warnings(task: Any) -> dict[str, str]:
     """``{key: warning}`` for ``task``, only the ones that apply."""
-    body = task.body or ""
-    found = {"scope_warning": kb.inferred_scope_warning(task.body),
-             "operator_read_warning": OPERATOR_READ_WARNING if REQUIRED_RE.search(body) else None}
-    return {**{key: text for key, text in found.items() if text},
+    scope = kb.inferred_scope_warning(task.body)
+    return {**({"scope_warning": scope} if scope else {}),
             **brief_warnings(task.workspace_kind, task.title, task.body, task.assignee, task.skills)}

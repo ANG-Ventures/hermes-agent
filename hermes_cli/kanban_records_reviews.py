@@ -154,7 +154,7 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
     head: only a posted record is. The PR and the head come from the newest record the reviewer's run posted, then from
     the event and the card's own PR; what nobody named stays NULL. ``by`` None: another process ended it."""
     event = None if raw else conn.execute(
-        "SELECT kind, payload, actor_profile FROM task_events WHERE id = ?", (seen.event,)).fetchone()
+        "SELECT kind, payload, actor_profile, run_id FROM task_events WHERE id = ?", (seen.event,)).fetchone()
     kind, said, actor = (event[0], json.loads(event[1] or "{}") or {}, event[2]) if event else ("", {}, None)
     if event:
         have = conn.execute("SELECT id FROM pr_verdicts WHERE task_id = ? AND event_id = ?", (task_id, seen.event)).fetchone()
@@ -162,9 +162,14 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
             if by:
                 conn.execute("UPDATE pr_verdicts SET by_actor = ?, proof = ? WHERE id = ?", (*by, have[0]))
             return
-    run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_extract(payload, "
-                       "'$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
-    record, comment_id = _run_record(conn, task_id, run[0]) if run and run[0] is not None else ({}, None)
+    # The closing verb knows which run it ended. A surviving earlier claim
+    # may belong to a different reviewer and a different head.
+    run_id = event[3] if kind == "changes_requested" else None
+    if run_id is None:
+        run = conn.execute(f"SELECT run_id {_EVENTS} ('claimed') AND id > ? AND id <= ? AND json_extract(payload, "
+                           "'$.source_status') = 'review' ORDER BY id DESC LIMIT 1", (task_id, opened, seen.event)).fetchone()
+        run_id = run[0] if run else None
+    record, comment_id = _run_record(conn, task_id, run_id) if run_id is not None else ({}, None)
     pr, head = _pr(record), _sha(record.get("head_sha"))
     named = _pr({"pr": f"{said.get('repo')}#{said.get('pr')}"}) if kind == "sendback" else _routed(conn, task_id)
     read = _sha(said.get("head" if kind == "sendback" else "head_sha"))   # the head of ``named``
@@ -180,7 +185,7 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
         record = {**record, "operator_kind": "machine"}
     _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict", head=head,
          by=who, proof=proof, posted=json.dumps(record) if comment_id else "{}", pr=pr, cycle_id=cycle_id,
-         comment_id=comment_id, event_id=seen.event if event else None, run_id=run[0] if run else None)
+         comment_id=comment_id, event_id=seen.event if event else None, run_id=run_id)
 
 
 def _run_record(conn: sqlite3.Connection, task_id: str, run_id: int) -> tuple[dict, Optional[int]]:
@@ -382,6 +387,18 @@ def record_exit(conn: sqlite3.Connection, task_id: str) -> None:
     rec.write(conn, "reviews", rows, in_statement=True, when=open_now)
 
 
+def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: bool) -> None:
+    # Keep the assignment even while a block has closed the cycle. Shadow
+    # callbacks can arrive late; never stamp a newer cycle or undo a newer choice.
+    conn.execute(
+        "INSERT INTO review_assignments(task_id, cycle_id, event_id, in_review) "
+        "SELECT task_id, id, ?, ? FROM review_cycles WHERE task_id = ? AND COALESCE(open_event, 0) <= ? "
+        "ORDER BY id DESC LIMIT 1 ON CONFLICT(task_id) DO UPDATE SET cycle_id=excluded.cycle_id, "
+        "event_id=excluded.event_id, in_review=excluded.in_review WHERE excluded.event_id >= review_assignments.event_id",
+        (seen.event, in_review, task_id, seen.event),
+    )
+
+
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
                   status: str, run_id: Optional[int]) -> None:
     """The card was handed to ``reviewer``. ``status`` and ``run_id`` are the card's before the hand-off: from review,
@@ -412,17 +429,22 @@ def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[
             if old is not None:
                 _close(conn, task_id, old, WITHDRAWN, seen, None)
             _insert(conn, task_id, implementer, reviewer, seen.event)
+        _assignment(conn, task_id, seen, True)
     rec.write(conn, "reviews", rows)
 
 
 def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], *, status: str) -> None:
     """A card in review, or one that waits outside it and comes back (todo, scheduled), was given to another reviewer.
     A block closed the cycle: :func:`record_resume` names the reviewer of that time."""
-    if status == "ready":
-        return
     seen = rec.prepare("reviews", lambda: _seen(conn, task_id, "assigned", "review_requested"))
-    if seen is not None:
-        rec.write(conn, "reviews", lambda: _hand_over(conn, task_id, reviewer, seen, in_review=status == "review"))
+    if seen is None:
+        return
+
+    def rows() -> None:
+        if status != "ready":
+            _hand_over(conn, task_id, reviewer, seen, in_review=status == "review")
+        _assignment(conn, task_id, seen, status == "review")
+    rec.write(conn, "reviews", rows)
 
 
 def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str) -> None:
@@ -502,6 +524,8 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
             _reopen(conn, row[0], reviewer)
         else:   # closed without a review: the reopen's own hand-off event names the implementer it bound
             _insert(conn, task_id, handed.get("implementer"), handed.get("reviewer"), asked)
+        if to_status == "review" and reviewer:
+            _assignment(conn, task_id, seen, True)
     rec.write(conn, "reviews", rows)
 
 

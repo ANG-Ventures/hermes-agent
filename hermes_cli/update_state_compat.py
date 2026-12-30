@@ -366,11 +366,10 @@ def read_target_release_from_tree(target_root: Path) -> TargetReleaseRead:
 
 def _iter_profile_homes(home: Path | None) -> list[tuple[str, Path]]:
     from hermes_cli.backup import _sibling_profile_homes
-    from hermes_cli.update_downgrade_guard import _named_profile
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, profile_name_for_home
 
     invoking = Path(home) if home is not None else Path(get_hermes_home())
-    candidates = [(_named_profile(invoking), invoking), *_sibling_profile_homes(invoking, strict=True)]
+    candidates = [(profile_name_for_home(invoking), invoking), *_sibling_profile_homes(invoking, strict=True)]
     seen: set[Path] = set()
     profiles: list[tuple[str, Path]] = []
     for name, candidate in candidates:

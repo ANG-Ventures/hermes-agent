@@ -582,7 +582,7 @@ def test_a_conflict_comment_without_a_masked_text_quotes_the_whole_local_body(un
 def _claims(card, child, iid):
     with contextlib.closing(kb.connect()) as conn:
         gate = lo.linear_gate(conn)
-        return gate.claim_refusal(conn, card), gate.claim_refusal(conn, child), lo._blocker_refusal(conn, (iid,))
+        return gate.claim_refusal(conn, card), gate.claim_refusal(conn, child), lo._blocker_refusal(conn, (iid,), True)
 
 
 def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):
@@ -601,8 +601,8 @@ def test_a_withheld_comment_holds_no_claim_and_a_withheld_body_does(unswitched):
     assert _release(card, f"comment:{note}")["exit"] == 0                         # released: it has to go out first
     assert _claims(card, child, _iid(fake, card)) == (lo.REFUSE_PENDING, lo.REFUSE_PARENT_PENDING, "linear_native_blocked")
     assert cli("linear-sync")["exit"] == 0 and _claims(card, child, _iid(fake, card)) == (None, None, None)
-    _comment(card, BIG_COMMENT)                                                   # refused, but not as a secret
-    assert cli("linear-sync")["exit"] == 3 and _gate(card) == lo.REFUSE_PENDING
+    _comment(card, BIG_COMMENT)                                                   # t_6a52cbd0: refused for its size
+    assert cli("linear-sync")["exit"] == 3 and _claims(card, child, _iid(fake, card)) == (None, None, None)
     _edit(child, body=BODY)
     assert cli("linear-sync")["exit"] == 3 and _gate(child) == lo.REFUSE_PENDING
 

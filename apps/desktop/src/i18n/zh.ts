@@ -1401,6 +1401,7 @@ export const zhOverrides = {
     about: {
       updates: '更新',
       channel: zhUpdateChannel,
+      adminManaged: '此电脑的更新由你的管理员安装',
       prestageTitle: '在后台准备更新',
       prestageDesc: '在 Hermes 运行时下载并准备应用更新，以便数秒内完成重启更新。',
       prestageFailed: '无法保存后台更新设置'

@@ -586,6 +586,10 @@ def _launch_tui(
     # preserve_inherited=False keeps --tui and other flags out of the subcommand.
     if code == 42:
         from hermes_cli.relaunch import relaunch
+        from hermes_cli.update_contract import admin_managed_update_notice
+        if notice := admin_managed_update_notice():
+            print(f"\n{notice}")
+            sys.exit(0)
         print("\n☤ Launching update...\n")
         relaunch(["update"], preserve_inherited=False)
 

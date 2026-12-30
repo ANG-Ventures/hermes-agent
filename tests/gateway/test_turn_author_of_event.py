@@ -122,8 +122,16 @@ def test_an_observed_group_keeps_the_sender_the_event_knows():
 def test_a_merged_queue_release_names_every_sender_and_no_single_id():
     merged = merge_user_events([_event(), _event("U2", "Lee"), _event()])
     assert _handed_to_agent(merged)[0] == {
-        "id": None, "name": "Dana Example and Lee", "names": ["Dana Example", "Lee"], "is_bot": False}
+        "id": None, "name": "Dana Example and Lee", "names": ["Dana Example", "Lee"],
+        "senders": [("U1", "Dana Example"), ("U2", "Lee")], "is_bot": False}
     assert _handed_to_agent(merge_user_events([_event(), _event()]))[0] == DANA
+
+
+def test_a_bot_in_a_merged_release_stands_behind_the_people():
+    """In "bot Relay and Lee" Lee would read as a bot."""
+    relay = _event("B1", "Relay")
+    relay.source.is_bot = True
+    assert _handed_to_agent(merge_user_events([relay, _event("U2", "Lee")]))[0]["name"] == "Lee and bot Relay"
 
 
 def test_no_bound_event_reads_the_source():

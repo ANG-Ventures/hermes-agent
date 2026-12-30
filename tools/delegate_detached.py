@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.own_python import own_python
 from tools import macos_spawn
 
 logger = logging.getLogger(__name__)
@@ -678,7 +679,7 @@ def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
     except OSError:
         pass
     # -P: the workspace cwd is never on sys.path, so a workspace ``tools`` package cannot shadow the worker.
-    command = [sys.executable, "-P", "-m", "tools.delegate_detached", "--job", str(job_dir)]
+    command = [own_python(), "-P", "-m", "tools.delegate_detached", "--job", str(job_dir)]
     dispatch = restart_safe_gateway_child_argv(
         command, unit_suffix=f"delegation-{job_dir.name}",
         require_restart_safe_scope=False, outlives_parent=True,

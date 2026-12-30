@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -33,10 +34,13 @@ except ImportError:
 
 from agent.route_note_ingest import relabel_client_history
 from gateway.platforms import api_server_drain
+from gateway.platforms.api_server_deleted_sessions import deleted_sessions
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_busy import apply_if_busy, cancel_queued_run, parse_if_busy
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from hermes_cli.update_contract import admin_managed_update_reply
+from hermes_constants import get_hermes_home
 from persistence import AuthorityRefusal
 
 
@@ -313,7 +317,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     # All keyed by run_id: SSE fanout streams (+creation time for the TTL sweep), live
     # agent/task refs for cooperative stop (the executor thread may outlive the request,
     # hence the separate stopping set), pollable statuses, and approval session keys
-    # (approval core resolves by session key, clients by run_id).
+    # (approval core resolves by session key, clients by run_id), and every session a run
+    # named: the one it was admitted on and the one it answered on.
     self._run_idempotency_ids: set[str] = set()
     self._stopping_run_ids: set[str] = set()
     self._shutdown_interrupted_run_ids: set[str] = set()
@@ -322,8 +327,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     self._run_admission_aliases: dict[str, str] = {}
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
-        self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
-    ) = ({} for _ in range(7))
+        self._active_run_tasks, self._run_statuses, self._run_approval_sessions, self._run_sessions,
+    ) = ({} for _ in range(8))
 
 
 def _http_routes(self) -> list[tuple[str, str, Any]]:
@@ -375,6 +380,7 @@ def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, 
     if status != "waiting_for_approval":
         current.pop("approval", None)
     self._run_statuses[run_id] = current
+    _name_run_sessions(self, run_id, current.get("session_id"))
     should_persist = (
         status != previous_status
         or status in TERMINAL_STATUSES
@@ -382,10 +388,24 @@ def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, 
             "output", "error", "usage", "pending_steer", "session_id", "shutdown_requested_at", "delivery"}))
     if run_id in self._run_idempotency_ids and should_persist:
         try:
-            self._run_idempotency_store.update_status(run_id, current)
+            self._run_idempotency_store.update_status(run_id, current, sessions=self._run_sessions.get(run_id, ()))
         except Exception:
             logger.exception("[api_server] failed to persist idempotent run status %s", run_id)
     return current
+
+
+def _name_run_sessions(self, run_id: str, *session_ids: Optional[str]) -> None:
+    self._run_sessions.setdefault(run_id, set()).update(sid for sid in session_ids if sid)
+
+
+def _forget_deleted_run(self, run_id: str) -> bool:
+    """Whether the user deleted a session the run came from; what this process holds of it (status, event backlog)
+    and its stored text go then. Refuses ``storage_unavailable`` when that cannot be told."""
+    if not self._run_idempotency_store.session_deleted(run_id) and not deleted_sessions(
+            get_hermes_home(), self._run_sessions.get(run_id, ())):
+        return False
+    _forget_run(self, run_id, self._run_statuses, self._run_streams, self._run_streams_created, self._run_idempotency_ids)
+    return True
 
 
 async def settle_run(self, run_id: str, status: str, reply: str, convert, **fields: Any) -> str:
@@ -542,6 +562,8 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
             retained = dict(record["status"]) if record is not None else {}
         return {"object": "hermes.run", **{key: retained[key] for key in ("model", "runtime", "created_at", "delivery")
                                            if key in retained}, **canonical}
+    if _forget_deleted_run(self, run_id):
+        return None
     status = self._run_statuses.get(run_id)
     if status is not None:
         if run_id in self._run_idempotency_ids:
@@ -591,7 +613,10 @@ def _resolve_conversation_history(
             logger.debug("Both conversation_history and previous_response_id provided; using conversation_history")
     stored_session_id = None
     if not conversation_history and previous_response_id:
-        stored = self._current_response_store().get(previous_response_id)
+        response_store = self._current_response_store()
+        stored = response_store.get(previous_response_id)
+        if stored is None and response_store.was_deleted(previous_response_id):
+            return [], instructions, None, _json_error(_openai_error, "session_deleted", code="session_deleted", status=409)
         if stored:
             conversation_history = list(stored.get("conversation_history", []))
             stored_session_id = stored.get("session_id")
@@ -615,10 +640,13 @@ async def _resolve_chained_history(self, body: dict, raw_input: Any, *, _openai_
     its next generation (an explicit body ``session_id`` still wins in the caller), and a store
     that cannot answer is the retryable store verdict (``continued_session``). The last item is the
     stored session the chain moved past (``walked_from``), else None."""
-    from gateway.platforms.api_server_authority_runs import continued_session
+    from gateway.platforms.api_server_authority_runs import continued_session, store_error_response
     # Off the loop: a previous_response_id chain reads (and json-decodes) the stored history.
-    history, instructions, chain_root, error = await api_server_drain.drain_gate(self).to_thread(
-        _resolve_conversation_history, self, body, raw_input, _openai_error=_openai_error)
+    try:
+        history, instructions, chain_root, error = await api_server_drain.drain_gate(self).to_thread(
+            _resolve_conversation_history, self, body, raw_input, _openai_error=_openai_error)
+    except AuthorityRefusal as exc:
+        return [], None, None, store_error_response(_openai_error, exc), None
     stored_session_id = chain_root
     if error is None:
         stored_session_id, error = await continued_session(self, chain_root)
@@ -678,7 +706,13 @@ async def _replay_or_conflict(self, request, outcome, record, gateway_session_ke
             assert web is not None
             headers = {k: v for k, v in refused.headers.items() if k.lower() != "content-length"}
             return web.Response(status=refused.status, body=refused.body, headers=headers)
-    status = self._durable_run_status(request, original_id)
+    try:
+        if _forget_deleted_run(self, original_id):
+            raise AuthorityRefusal("session_deleted")
+        status = self._durable_run_status(request, original_id)
+    except AuthorityRefusal as exc:
+        from gateway.platforms.api_server_authority_runs import store_error_response
+        return store_error_response(_openai_error, exc)
     if status is None:
         if waited:
             return _json_error(
@@ -712,6 +746,7 @@ class _RunLaunch:
     turn_author: Optional[dict[str, Any]] = None  # memory-attribution label only; grants nothing
     admission: Any = None
     walked_from: Optional[str] = None  # the swept stored session the chain moved past (``bind_api_steps``)
+    managed_reply: Optional[str] = None  # ``/update`` on an administrator-managed host: the whole answer, no turn
 
     @property
     def approval_session_key(self) -> str:
@@ -990,7 +1025,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         outcome, record = self._run_idempotency_store.reserve(
             idempotency_scope, idempotency_key, idempotency_fingerprint, run_id, initial_status,
             owner_pid=self._run_owner_pid, owner_started=self._run_owner_started,
-            retention_until=_room_retention_until(request))
+            retention_until=_room_retention_until(request), home=get_hermes_home())
         if outcome != "created":
             _forget_run(
                 self, run_id, self._run_streams, self._run_streams_created, self._run_approval_sessions,
@@ -1006,15 +1041,17 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
                 route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
                 **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
             request_profile=_api_server._api_request_profile.get(),
-            turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
+            turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None,
+            managed_reply=await asyncio.to_thread(admin_managed_update_reply, user_message))
+        no_turn = launch.managed_reply is not None
         # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
         # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
         # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
         # Under session authority the same call admits the turn to the Bot Chat's own FIFO, which is
         # why it is decided BEFORE ``admit_api_turn`` would bind the chat as an API conversation.
-        admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id else None
+        admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id and not no_turn else None
         _retarget_to_delivered_chat(self, launch, admitted)
-        if admitted is None and getattr(self.gateway_runner, 'session_authority', None) is not None:
+        if admitted is None and not no_turn and getattr(self.gateway_runner, 'session_authority', None) is not None:
             refused = await _admit_run_to_authority(
                 self, launch, run_id, session_history_delivery, _declared_selected,
                 idempotency_scope, idempotency_key, _openai_error)
@@ -1033,7 +1070,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             task.add_done_callback(self._background_tasks.discard)
         # After the launch: the admitted run executes (and its drain is scheduled) whatever the busy
         # policy step does. The decision is recorded so an exact keyed retry reports it again.
-        delivery = await apply_if_busy(launch, if_busy)
+        delivery = await apply_if_busy(launch, None if no_turn else if_busy)
     return _accepted_response(run_id, "started", gateway_session_key, replayed=False, delivery=delivery)
 
 
@@ -1278,8 +1315,12 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         if run_id in self._stopping_run_ids:
             _finish("cancelled")
             return
+        if run.managed_reply is not None:
+            _finish("completed", output=run.managed_reply, usage=_run_usage(None), runtime={})
+            return
         if run.admission is not None:
             from gateway.session_api_turn import observe_api_controls, observe_api_turn
+            _name_run_sessions(self, run_id, run.admission[1].session_id)
             tool_cb = self._make_run_event_callback(run_id, loop)
 
             def _control_cb(event_type, prompt):
@@ -1324,6 +1365,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         self._record_api_metrics(usage, time.perf_counter() - _run_started_at)
         if not isinstance(result, dict):
             result = {}
+        _name_run_sessions(self, run_id, result.get("session_id"))
         # The committed outcome decides: a stop issued over WS by another viewer interrupts
         # this run just as much as one issued through this adapter's own /stop.
         status, fields = terminal_run_status(result)
@@ -1382,6 +1424,7 @@ def _release_run_owner_if_forgotten(self, run_id: str) -> None:
             self._run_approval_sessions)
     if not any(run_id in table for table in live):
         self._run_owners.pop(run_id, None)
+        self._run_sessions.pop(run_id, None)
 
 
 def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
@@ -1413,7 +1456,11 @@ def _load_owned_run(self, request, *, _api_server, permission: Optional[str], ac
         return run_id, None, None, None, _run_not_found(_openai_error, run_id)
     agent = self._active_run_agents.get(run_id)
     task = self._active_run_tasks.get(run_id)
-    status = self._durable_run_status(request, run_id)
+    try:
+        status = self._durable_run_status(request, run_id)
+    except AuthorityRefusal as exc:
+        from gateway.platforms.api_server_authority_runs import store_error_response
+        return run_id, None, agent, task, store_error_response(_openai_error, exc)
     if status is None and active_fallback and (agent is not None or task is not None):
         status = self._set_run_status(run_id, "running")
     if status is None:
@@ -1448,6 +1495,12 @@ async def _handle_run_events(self, request: web.Request, *, _api_server) -> web.
         await asyncio.sleep(0.05)
     else:
         return _run_not_found(_api_server._openai_error, run_id)
+    try:
+        if _forget_deleted_run(self, run_id):
+            return _run_not_found(_api_server._openai_error, run_id)
+    except AuthorityRefusal as exc:
+        from gateway.platforms.api_server_authority_runs import store_error_response
+        return store_error_response(_api_server._openai_error, exc)
     stream = self._run_streams[run_id]
     raw_last_seq = request.headers.get("Last-Event-ID") or request.query.get("last_seq")
     try:
@@ -1759,6 +1812,16 @@ async def _sweep_orphaned_runs(self) -> None:
     while True:
         await asyncio.sleep(60)
         self._sweep_orphaned_runs_once(time.time())
+        await _scrub_stores(self)
+
+
+async def _scrub_stores(self) -> None:
+    """Empty the ``-wal`` files a session delete could not, now that their reader may be gone."""
+    for store in (self._response_store, *list(self._response_stores.values()), self._run_idempotency_store):
+        try:
+            await api_server_drain.drain_gate(self).to_thread(store.scrub_if_due)
+        except sqlite3.Error:
+            logger.warning("[api_server] the retry of a store's -wal failed", exc_info=True)
 
 
 def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:

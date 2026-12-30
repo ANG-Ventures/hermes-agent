@@ -1,4 +1,6 @@
 """LCM configuration with defaults and env var overrides."""
+import contextlib
+import contextvars
 import copy
 import logging
 import math
@@ -187,7 +189,38 @@ def _reset_config_yaml_cache() -> None:
         _config_yaml_cache = None
 
 
+# While one engine is built: config path -> what it held at the first look. Emptied and marked done at the end,
+# because a thread started meanwhile keeps a copy of the context.
+_BUILD_CONFIGS: contextvars.ContextVar[dict[str, dict[str, Any]] | None] = contextvars.ContextVar(
+    "lcm_build_configs", default=None)
+_BUILD_DONE = "done"
+
+
+@contextlib.contextmanager
+def one_config_read():
+    """Every setting of one engine build comes from one look at config.yaml: ~20 reads and copies of it before."""
+    held: dict[str, dict[str, Any]] = {}
+    token = _BUILD_CONFIGS.set(held)
+    try:
+        yield
+    finally:
+        _BUILD_CONFIGS.reset(token)
+        held.clear()
+        held[_BUILD_DONE] = {}
+
+
 def _hermes_config_yaml() -> dict[str, Any]:
+    """Return the parsed config.yaml; callers only read it."""
+    held = _BUILD_CONFIGS.get()
+    if held is None or _BUILD_DONE in held:
+        return _read_config_yaml()
+    path = str(_hermes_config_path())
+    if path not in held:
+        held[path] = _read_config_yaml()
+    return held[path]
+
+
+def _read_config_yaml() -> dict[str, Any]:
     """Return the parsed config.yaml (a private copy); parse only on change."""
     global _config_yaml_cache
     cfg_path = _hermes_config_path()
@@ -401,13 +434,15 @@ def side_checkpoint_enabled() -> bool:
 
 
 INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
-DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
+# Off: the check clones a large live lcm.db, and a save after that waited for seconds. ``hermes lcm check-copy`` checks a
+# backup's copy instead.
+DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = -1.0
 
 
 def integrity_check_interval() -> tuple[float, str]:
     """``(hours between automatic deep checks of the search index, where that came from)``.
 
-    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then 24. ``0`` checks at every engine start, a
+    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then never (-1). ``0`` checks at every engine start, a
     negative value never. A source without a finite number is passed over: ``nan`` would stop the checks unnoticed, and
     YAML's ``off`` is ``False``, which as a number would mean a check at every start.
     """

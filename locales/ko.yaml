@@ -606,6 +606,7 @@ gateway:
     now_at: "↦ Now at — {who}:\n“{preview}”"
     error: "⚠️ Couldn't complete /undo (internal error — nothing was changed). It's been logged."
   update:
+    admin_managed: "이 컴퓨터의 업데이트는 관리자가 설치합니다"
     platform_not_messaging: "✗ /update는 메시징 플랫폼에서만 사용할 수 있습니다. 터미널에서 `hermes update`를 실행하세요."
     not_git_repo: "✗ git 저장소가 아닙니다 — 업데이트할 수 없습니다."
     hermes_cmd_not_found: "✗ `hermes` 명령을 찾을 수 없습니다. Hermes는 실행 중이지만 PATH나 현재 Python 인터프리터를 통해 실행 파일을 찾을 수 없습니다. 터미널에서 `hermes update`를 직접 실행해 보세요."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} / {total})"
   clarify:
     hint_single: "번호, 선택지 텍스트, 또는 직접 작성한 답으로 답해 주세요."
+    hint_several: '질문 번호와 선택지 글자로 답해 주세요. 여러 개를 한 번에 답해도 되고(예: "1a, 2b"), 직접 작성해도 됩니다.'
     hint_multi: "여러 개를 선택할 수 있어요 — 쉼표나 공백으로 구분한 번호(예: \"1, 3\"), 선택지 텍스트, 또는 직접 작성한 답으로 답해 주세요."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"
@@ -1228,8 +1230,6 @@ platform:
       resolved_cancel: "취소됨"
     prompt:
       truncated_marker: "... [잘림]"
-      clarify_title: "Hermes가 입력을 기다리고 있어요"
-      clarify_hint_buttons: "아래에서 하나를 고르거나, ✏️ 기타를 눌러 직접 답변을 입력하세요."
       clarify_hint_text: "이 채널에 답변을 남겨 주세요."
       default_hint: " (기본값: {default})"
       update_title: "업데이트에 입력이 필요해요"
@@ -1238,6 +1238,8 @@ platform:
       affirm: "예"
       negate: "아니요"
       other: "✏️ 기타 (직접 입력)"
+      clarify_skip: "건너뛰기"
+      clarify_skipped: "{user}님이 건너뛰었어요"
       clarify_already_answered: "이 프롬프트는 이미 답변되었어요~"
       clarify_not_delivered: "답변이 전달되지 않았어요. 잠시 후 다시 눌러 주세요."
       answered_by: "{user}의 답변: {choice}"

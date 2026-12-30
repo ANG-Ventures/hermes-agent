@@ -648,13 +648,26 @@ def git_works_in(args: list[str], cwd: str | None, env: dict[str, str] | None, p
     return any(inside((env or {}).get(key, "")) for key in _GIT_LOCATION_ENV)
 
 
-def _could_write(uid: int | None, git_dir: Path) -> bool:
-    """A process running as ``uid`` may write ``git_dir`` (root, its owner, or a group/world-writable dir)."""
+def _could_write(uid: int | None, git_dir: Path, pid_dir: Path | None = None) -> bool:
+    """A process running as ``uid`` may write ``git_dir`` (root, its owner, or a group/world-writable dir).
+
+    With ``pid_dir`` (its /proc entry) a group-writable dir counts only for a member of that group: under
+    umask 002 every checkout is one, and any other account's git on the machine (a CI runner's, a mirror
+    refresh's) postponed the launch repair. An ACL can let others in, so there any process still counts."""
     try:
         st = os.stat(git_dir)
     except OSError:
         return True
-    return uid is None or uid in (0, st.st_uid) or bool(st.st_mode & 0o022)
+    if uid is None or uid in (0, st.st_uid) or st.st_mode & 0o002:
+        return True
+    if not st.st_mode & 0o020 or pid_dir is None:
+        return bool(st.st_mode & 0o020)
+    try:
+        status = (pid_dir / "status").read_text(encoding="utf-8-sig", errors="replace")
+        groups = {gid for line in status.splitlines() if line.startswith(("Gid:", "Groups:")) for gid in line.split()[1:]}
+        return str(st.st_gid) in groups or any("acl" in name for name in os.listxattr(git_dir))
+    except (OSError, AttributeError):  # no listxattr off Linux
+        return True
 
 
 def _held_open(path: Path, root: Path | None = None, *, any_git: bool = False) -> _Holder | bool | None:
@@ -732,7 +745,7 @@ def _held_open_proc(path: Path, root: Path | None, any_git: bool) -> _Holder | b
             args = _git_argv((pid_dir / "cmdline").read_bytes())
             comm = (pid_dir / "comm").read_bytes().decode("ascii", "replace").strip()
         except OSError:
-            if pid_dir.exists() and _could_write(uid, path.parent):
+            if _could_write(uid, path.parent, pid_dir) and pid_dir.exists():
                 unknowable = True  # hidden from us (hidepid) yet able to write here: it may be a git
             continue
         if not args:
@@ -750,7 +763,7 @@ def _held_open_proc(path: Path, root: Path | None, any_git: bool) -> _Holder | b
                 continue  # exited since its argv was read: no cwd/environ left, and it holds nothing
             if git_works_in(args, None, None, places):
                 return _Holder(f"pid {pid_dir.name} ({name(args, pid_dir)})")
-            if pid_dir.exists() and _could_write(uid, path.parent):
+            if _could_write(uid, path.parent, pid_dir) and pid_dir.exists():
                 unknowable = True  # a lock-keeping git we cannot place may be working here
             continue
         if git_works_in(args, cwd, env, places):

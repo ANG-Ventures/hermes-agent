@@ -199,6 +199,19 @@ def test_every_store_writer_masks_assistant_rows(fleet, db):
     assert VALUE not in json.dumps([r["content"] for r in db.get_messages(SID) if r["role"] == "assistant"])
 
 
+def test_a_mirror_waiting_for_the_turn_to_end_is_masked_while_it_waits(fleet, db):
+    """The waiting copy in ``state_meta`` is the first durable write of the text, and a crash can leave it there."""
+    _serve(fleet, VALUE)
+    _tool_output_pass()
+    store = db._store
+    assert store.coordination.try_acquire_turn_lease(session_id=SID, holder="turn", ttl_seconds=300.0) is True
+    assert store.messages.append_outside_turn(SID, "assistant", REPLY) is None
+    waiting = store.state_meta.get(f"after_turn_rows:{SID}")
+    assert VALUE not in waiting and json.loads(waiting)[0]["content"] == MASKED
+    store.coordination.release_turn_lease(session_id=SID, holder="turn")
+    assert _stored(db) == [MASKED]
+
+
 def test_compaction_recognises_a_masked_row_from_the_callers_unmasked_copy(fleet, db):
     """The live message keeps what the model said while its row is masked; carrying it through a compaction
     must still name that row, not leave the old copy beside the carried one."""

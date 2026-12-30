@@ -142,6 +142,31 @@ def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool
     return _is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info if version_info is None else version_info)
 
 
+def zero_freed_pages(conn: sqlite3.Connection) -> None:
+    """Have *conn* zero what it frees, so deleted text does not stay readable in the file. The FAST setting does not
+    zero whole pages; this one writes about a quarter more bytes. It reads no page, so a damaged file is fine."""
+    conn.execute("PRAGMA secure_delete=ON")
+
+
+def empty_wal(conn: sqlite3.Connection, *, wait_ms: int) -> bool:
+    """Bring the whole ``-wal`` into the database and truncate it, for text a delete removed; *conn* has no
+    transaction open. True for a database that keeps no ``-wal``. False while another connection's read or write stops
+    it, after waiting *wait_ms* for that, and always on a SQLite with the WAL-reset bug, which such a checkpoint beside
+    a live writer can trigger."""
+    if is_sqlite_wal_reset_vulnerable():
+        return conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+    waited = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout={min(waited, wait_ms)}")
+    try:
+        return not conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if is_sqlite_lock_error(exc):
+            return False
+        raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={waited}")
+
+
 def sqlite_source_id() -> str:
     """Return ``sqlite_source_id()``, or an empty string when unavailable."""
     try:
@@ -904,31 +929,15 @@ def read_only_db_uri(db_path) -> str:
     return Path(db_path).resolve().as_uri() + "?mode=ro"
 
 
-def _read_proc_argv(pid: int) -> Optional[list[str]]:
-    """Read /proc/<pid>/cmdline without losing argv boundaries."""
+def name_holder_pid(pid: int) -> str:
+    """``PID 123 (python3)``: the program without its arguments, which can hold a password no redaction pattern
+    knows; for text that can leave this host (a chat reply, the dashboard, a ``/debug`` log upload). The executable's
+    file name, never ``name()``: a process can set that to its whole command line (``setproctitle``)."""
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            raw = handle.read()
-        if not raw:
-            return None
-        argv = raw.decode("utf-8", "replace").split("\x00")
-        if argv[-1] == "":
-            argv.pop()
-        return argv or None
-    except OSError:
-        return None
-
-
-def describe_holder_pid(pid: int) -> str:
-    """``PID 123 (hermes gateway run)`` for operator-facing holder lists; /proc argv first, psutil elsewhere."""
-    argv = _read_proc_argv(pid)
-    if argv is None and psutil is not None:
-        try:
-            argv = psutil.Process(pid).cmdline() or None
-        except Exception:  # health: allow BLE001 -- a process that vanished or hides its argv is described without it
-            argv = None
-    who = " ".join(" ".join([os.path.basename(argv[0]), *argv[1:]]).split())[:80] if argv else "command line unavailable"
-    return f"PID {pid} ({who})"
+        program = os.path.basename(psutil.Process(pid).exe())
+    except Exception:  # health: allow BLE001 -- no psutil, another user's process, or one that vanished: PID alone
+        program = ""
+    return f"PID {pid} ({program})" if program else f"PID {pid}"
 
 
 def secure_db_files(

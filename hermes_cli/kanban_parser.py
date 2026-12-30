@@ -72,6 +72,11 @@ def _json_flag(**kw):
     return _arg("--json", action="store_true", **kw)
 
 
+def _switch_boards():
+    return _arg("--board", dest="switch_boards", action="extend", nargs="+", default=[], metavar="<slug>",
+                help="Only this board (repeatable); default: every Linear board")
+
+
 def _reason(help: str):
     return _arg("--reason", help=help)
 
@@ -198,6 +203,12 @@ def _obligation_setup(p: argparse.ArgumentParser) -> None:
 
 
 _TASK_ID = _arg("task_id")
+_ATTR_FLAGS = [_arg("--host"), *(_arg("--" + name, action="append")
+                               for name in ("requires", "reach", "repo", "kind", "scope"))]
+_WAIT = _arg("--wait", action="append", metavar="KIND:TARGET",
+             help="Additional park condition (repeatable). An ADDED gate: a timed card (--at, --until) wakes only when "
+                  "its time has passed AND every --wait is closed. An 'unblock_when:' line in the text is an early "
+                  "exit instead: the time OR the predicate, whichever comes first.")
 # Operator-Surface S2 (t_cd1bcea4): ONE convention on every lifecycle verb that takes prose /
 # structured input / can refuse. Mapping to each verb's historic field is in the handler.
 _BODY = _arg("--body", metavar="TEXT", help="The verb's text (comment / summary / reason).")
@@ -482,6 +493,7 @@ _SPECS = [
              "'default' and always exists."
          )),
     _cmd("create", [
+        *_ATTR_FLAGS,
         _arg("title", help="Task title"),
         _arg("--body", help="Optional opening post"),
         _arg("--body-file", metavar="PATH",
@@ -608,7 +620,9 @@ _SPECS = [
              help="Home the card on the fleet operator pseudo-session (operator:apollo) that "
                   "any operator-profile session may act on. For cron/script minters with no "
                   "session of their own: create REFUSES a card that would be born unhomed. "
-                  "Accepts 'operator' or 'operator:<name>'; exclusive with --session."),
+                  "Accepts 'operator' or 'operator:<name>'; exclusive with --session. "
+                  "With --created-by <an operator agent on another host> it homes on the live "
+                  "operator session instead."),
         _arg("--home-with-parent", action="store_true", default=False, dest="home_with_parent",
              help="Home the child on its --parent's session even when that is ANOTHER session's "
                   "home. Without it a caller with a session keeps a child of a foreign parent in "
@@ -804,6 +818,7 @@ _SPECS = [
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
+        _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
         _cmd("serve-reader", help=argparse.SUPPRESS),
     ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),
@@ -942,7 +957,7 @@ _SPECS = [
     ], help="Set a task's dispatch priority (higher dispatches first among ready cards; ties go "
             "oldest-first). Records a priority_set event with actor + old/new. Same as edit --priority."),
     _cmd("edit", [
-        _TASK_ID,
+        _TASK_ID, *_ATTR_FLAGS,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--body-file", metavar="PATH",
@@ -1002,7 +1017,7 @@ _SPECS = [
     ], aliases=["update"],
        help="Edit task fields or recovery fields on an already-completed task, or (re)stamp its home session with --session"),
     _cmd("block", [
-        _TASK_ID,
+        _TASK_ID, _WAIT,
         _arg("reason", nargs="*", help="Reason (also appended as a comment; or --body / --body-file)"),
         _BODY, _BODY_FILE, _WHY,
         _bulk_ids("block"),
@@ -1023,8 +1038,12 @@ _SPECS = [
         _arg("--board", dest="budget_board", help="Report a single board instead of every board."),
         _json_flag(help="Emit machine-readable JSON"),
     ], help="Report per-board 24h worker spend against kanban.budget.usd_per_24h"),
+    _cmd("waits", [
+        _arg("parts", nargs="*"), _arg("--check", action="store_true"), _arg("--on"), _arg("--reason"),
+    ], help="CARD | open CARD KIND:TARGET [--on ACTOR] | close ID --reason TEXT | --check"),
+    _cmd("attr", [_arg("parts", nargs="+")], help="CARD | set/rm CARD NAME VALUE"),
     _cmd("schedule", [
-        _TASK_ID,
+        _TASK_ID, _WAIT,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _bulk_ids("schedule"),
         _group(
@@ -1235,6 +1254,16 @@ _SPECS = [
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("linear-watch", [], help="Linear backend: long-running owner-side doorbell; starts a board's linear-sync "
          "seconds after a local write or a change in Linear (one instance; exit 0: no Linear board; exit 2: no login)"),
+    _cmd("linear-off", [_switch_boards()],
+         help="Operator-only: switch Linear off, for every board (a kill file, at once) or for the ones named, and put them "
+              "back on SQLite only. The board's own state stands, nothing is deleted in Linear, config.yaml is not written. "
+              "Needs KANBAN_OPERATOR_TOKEN (exit 3: off, but a board's Linear tables are still in place; run it again)"),
+    _cmd("linear-on", [_switch_boards()],
+         help="Operator-only: the way back of linear-off; the next linear-sync enrols each board over the issues it has "
+              "(exit 2: a board stays off, said why)"),
+    _cmd("linear-status", [_json_flag()],
+         help="Linear backend: per board on or off, cards pending and held, the last confirmed checkpoint; whether the kill "
+              "file is there. Local and read-only"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
              help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),
@@ -1554,7 +1583,7 @@ _BOARD_HELP = ("Board slug to operate on. When omitted, a dispatched worker's HE
 # Verbs that take no verb-position ``--board``: ``clone`` is a git operation with no board state,
 # ``budget`` owns ``--board`` as a report filter. ``boards …`` accepts it for parity and its
 # dispatch ignores it, exactly like the top-level position.
-VERB_BOARD_EXCLUDED = frozenset({"clone", "budget"})
+VERB_BOARD_EXCLUDED = frozenset({"clone", "budget", "linear-off", "linear-on"})   # the last two take several boards
 
 
 def _add_verb_board_flag(sub: argparse._SubParsersAction) -> None:

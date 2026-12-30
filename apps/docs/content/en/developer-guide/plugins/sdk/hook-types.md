@@ -896,7 +896,8 @@ See [`SessionId`](./hook-types.md#session-id), [`TurnId`](./hook-types.md#turn-i
 
 ## InterruptedCleanup [#interrupted-cleanup]
 
-A `TurnEnded` from an interrupted exit that supplied no turn ID or exit reason.
+A `TurnEnded` from an interrupted exit that supplied no exit reason and is not the turn's own end:
+it names no turn, or it is `provisional`.
 
 `from hermes_sdk.hooks import InterruptedCleanup`
 
@@ -917,6 +918,7 @@ InterruptedCleanup(
     failure_retryable: bool | None = None,
     failure_resets_at: int | float | None = None,
     failure_attempts: int | None = None,
+    provisional: bool | None = None,
 )
 ```
 
@@ -1861,6 +1863,7 @@ TurnEnded(
     failure_retryable: bool | None = None,
     failure_resets_at: int | float | None = None,
     failure_attempts: int | None = None,
+    provisional: bool | None = None,
 )
 ```
 

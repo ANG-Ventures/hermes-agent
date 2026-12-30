@@ -13,6 +13,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
+from agent.fork_ext.seat_hint import merge_seat_hint
 from agent.prompt_cache_lifecycle.economics import (
     CacheWarmingDecision,
     evaluate_economics,
@@ -841,6 +842,7 @@ class PromptCacheWarmer:
         kwargs = dict(run.api_kwargs)
         kwargs.pop("stream", None)
         kwargs.pop("timeout", None)  # the warm request keeps its own short timeout
+        merge_seat_hint(self.agent, kwargs)  # the seat that served the replayed request, not the one it asked for
         if run.api_mode == "chat_completions":
             kwargs = bounded_chat_replay(kwargs, run.model)
             # A byte-identical replay inside OpenRouter's response-cache TTL would be answered

@@ -250,11 +250,13 @@ def require_next_sequence(worker: dict[str, Any], sequence: int) -> None:
         )
 
 
-def record_retirement(state: dict[str, Any], session_id: SessionId, *, expires: bool = False) -> None:
-    """Publish the retirement marker for a session id; re-recording is a no-op fact, never a conflict. ``expires`` marks a sweep's marker, which ages out at the retry horizon; a user delete's marker never does."""
+def record_retirement(state: dict[str, Any], session_id: SessionId, *, expires: bool = False, deleted: bool = False) -> None:
+    """Publish the retirement marker for a session id; re-recording is a no-op fact, never a conflict. ``expires`` marks a sweep's marker, which ages out at the retry horizon; a user delete's marker never does and says ``deleted``."""
     marker = state["retired"].setdefault(session_id, {})
     if expires and not marker:
         marker["expires"] = True
+    if deleted:
+        marker["deleted"] = True
 
 
 def require_not_retired(state: dict[str, Any], session_id: SessionId) -> None:

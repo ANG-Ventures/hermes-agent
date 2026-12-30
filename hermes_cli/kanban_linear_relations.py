@@ -40,6 +40,7 @@ from typing import Any, Iterable, Iterator, NamedTuple, Optional
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_out as lo
 from hermes_cli.kanban_backend_setting import PERSON_RELATIONS_KEY
 
+_RELEASED = "released-after-merge"  # was: a satisfied edge, not a board-owned gate
 LOOKS = 5
 RECHECK = 600
 AUTHOR = lo.COMMENT_WORKER
@@ -100,7 +101,7 @@ def _status(conn: sqlite3.Connection, card: str) -> str:
 
 
 def _gating(conn: sqlite3.Connection, child: str, parent: str) -> bool:
-    return dict(kb.parent_links(conn, child)).get(parent) in kb.GATING_LINK_KINDS
+    return parent in kb.gating_parents(conn, child)
 
 
 def _boards_own(conn: sqlite3.Connection, row: _Row) -> bool:
@@ -427,7 +428,9 @@ class _Run:
         if not why:
             try:
                 with kb.event_actor(f"linear:{who}"), cap.link_unedited(conn, at):
-                    if row.was:
+                    if row.was == _RELEASED:
+                        kb.link_tasks(conn, row.parent, row.child, kind=kb.LINK_KIND_AFTER_MERGE, _linear_overlay=True)
+                    elif row.was:
                         kb.link_tasks(conn, row.parent, row.child, kind=row.was)
                     else:
                         kb.unlink_tasks(conn, row.parent, row.child)
@@ -482,7 +485,9 @@ class _Run:
         before is written first: a run killed after the link finds that row (no looks, not linked) and keeps it."""
         conn, at = self.conn, cap.link_at(self.conn, row.parent, row.child)
         was = dict(kb.parent_links(conn, row.child)).get(row.parent, "")
-        gates = was in kb.GATING_LINK_KINDS
+        gates = _gating(conn, row.child, row.parent)
+        if was == kb.LINK_KIND_AFTER_MERGE and not gates:
+            was = _RELEASED
         if gates and (row.child, row.blocker) in self.rows and not row.looks:
             was = row.was
         row = row._replace(was=was, looks=0)
@@ -491,7 +496,7 @@ class _Run:
         if not gates:
             try:
                 with kb.event_actor(f"linear:{who}"), cap.link_unedited(conn, at):
-                    kb.link_tasks(conn, row.parent, row.child)
+                    kb.link_tasks(conn, row.parent, row.child, _linear_overlay=was == _RELEASED)
             except cap.LinkEdited:
                 return self._link(row, who)
             except ValueError:

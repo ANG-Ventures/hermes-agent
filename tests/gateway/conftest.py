@@ -32,6 +32,7 @@ incident.
 """
 
 import ast
+import asyncio
 import importlib.util
 import os
 import sys
@@ -72,6 +73,20 @@ def durable_chat_queue(monkeypatch):
     from gateway.run import GatewayRunner
 
     monkeypatch.setattr(GatewayRunner, "_load_chat_queue_in_process", staticmethod(lambda: False))
+
+
+@pytest.fixture
+def later(monkeypatch):
+    """``later(seconds)`` moves the loop's clock: every timer due by then fires now."""
+    loop_offset = [0.0]
+
+    def move(seconds):
+        loop = asyncio.get_running_loop()
+        if not loop_offset[0]:
+            real = loop.time
+            monkeypatch.setattr(loop, 'time', lambda: real() + loop_offset[0], raising=False)
+        loop_offset[0] += seconds
+    return move
 
 
 @pytest.fixture(autouse=True)
@@ -979,6 +994,17 @@ def owner(tmp_path):
 
 
 @pytest.fixture
+def home_state_db():
+    """The profile home has a ``state.db``, as the home of every running gateway: the API server serves no stored
+    answer without one, since nothing could say whether the user deleted its chat."""
+    from persistence_assembly import open_persistence, profile_scope
+    from hermes_constants import get_hermes_home
+
+    with open_persistence(profile_scope(home=get_hermes_home()), eager=True):
+        yield
+
+
+@pytest.fixture
 def api_store(monkeypatch):
     """``api_store(db)``: a storage interface handle on the file of ``db`` (a storage interface handle or a store
     with a ``db_path``), which every API server session lookup in the test answers with (an adapter opens none beside
@@ -1018,7 +1044,6 @@ def api(owner, tmp_path, monkeypatch):
 @pytest.fixture
 def hosted_owner(tmp_path, monkeypatch):
     """A hosted-room source authority on its own loop thread: ``(authority, loop, principal, agent)``."""
-    import asyncio
     import threading
     from types import SimpleNamespace
 

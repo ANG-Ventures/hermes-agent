@@ -5,6 +5,7 @@ import { windowPrimaryRowId } from '@/app/gateway/hooks/cloud-primary'
 import { Button } from '@/components/ui/button'
 import type { DesktopConnectionUpdateResult, DesktopRegistryConnection } from '@/global'
 import { type Translations, useI18n } from '@/i18n'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { sortConnectionsForDisplay } from '@/lib/connection-display'
 import { Loader2 } from '@/lib/icons'
 import { confirm } from '@/store/confirm'
@@ -274,7 +275,7 @@ export function useUpdateAllMachines(connections: readonly DesktopRegistryConnec
     }
   }, [connections, locale, redesign, s, t.common.cancel, updateAll, versionCopy])
 
-  return { available: Boolean(updateAll) && connections.length > 1, busy, run }
+  return { available: Boolean(updateAll) && connections.length > 1 && !adminManagesUpdates(), busy, run }
 }
 
 /** A row's waiting update: its badge and, when the app may update that machine, its Update action. */

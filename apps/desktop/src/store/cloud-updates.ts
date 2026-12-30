@@ -6,12 +6,16 @@
  *   every update target is Cloud's, because the app itself comes from it;
  * - native Desktop CONNECTED to a Cloud agent: only the backend target is;
  *   the Desktop app on this machine still updates itself.
+ *
+ * An administrator-managed Desktop build (lib/admin-managed-updates.ts) has the same rule for
+ * every target: nothing in the app updates it, so it takes the same gate.
  */
 
 import { isHermesCloudUrl } from '@hermes/shared'
 import { computed } from 'nanostores'
 
 import type { HermesConnection } from '@/global'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { servedByHermesCloud } from '@/lib/hermes-cloud-host'
 import type { UpdateTarget } from '@/lib/update-copy'
 import { $connection } from '@/store/session'
@@ -21,9 +25,9 @@ export function connectedToHermesCloud(connection: HermesConnection | null): boo
   return connection?.mode === 'remote' && (connection.remoteKind === 'cloud' || isHermesCloudUrl(connection.baseUrl))
 }
 
-/** Whether Hermes Cloud owns updates for `target` under `connection`. */
+/** Whether Hermes Cloud (or, on a managed build, an administrator) owns updates for `target`. */
 export function cloudOwnsUpdates(target: UpdateTarget, connection: HermesConnection | null = $connection.get()): boolean {
-  return servedByHermesCloud() || (target === 'backend' && connectedToHermesCloud(connection))
+  return adminManagesUpdates() || servedByHermesCloud() || (target === 'backend' && connectedToHermesCloud(connection))
 }
 
 /**

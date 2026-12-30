@@ -23,6 +23,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.fork_ext.relay_headers import fork_seat_lane, takes_fork_pin
+from agent.fork_ext.seat_hint import inherit_seat_binding
 from agent.lane_facts import pool_capabilities
 
 logger = logging.getLogger("tools.delegate_tool")
@@ -337,10 +338,12 @@ def served_since_compaction(parent: Any) -> bool:
 def mark_fork_cut(parent: Any, rows: list[dict[str, Any]], finished: int) -> list[dict[str, Any]]:
     """The *rows* of the request being built, a copy of the one a fork would be cut at (among the first *finished*)
     carrying :data:`FORK_CUT_KEY` when the request must put a cache breakpoint there. t_444f25a0: a cache entry exists only where a breakpoint
-    was sent. A turn's first request marks the last answer, but a compaction inside the turn rewrites the rows
-    under it, and the next request marks only its own newest rows: every fork of that turn then read nothing.
+    was sent. A turn's first request marks the last answer, the later ones only their own newest rows, so a request that
+    writes the whole prompt cold inside a turn left the cut uncached and every fork of that turn read nothing. Two
+    things cause one: a compaction rewrites the rows, and a pool moves the conversation to another seat (t_fd6a681f,
+    17 of 36 misses on 12-29). The move is known only from the answer, so a pooled lane marks the cut every time.
     A lane that never records a serve has no forks and keeps its usual breakpoints."""
-    if not _last_served(parent) or served_since_compaction(parent):
+    if not _last_served(parent) or (served_since_compaction(parent) and not takes_fork_pin(parent.provider)):
         return rows
     cut = len(fork_prefix_messages(rows[:finished]) or ()) - 1
     return rows if cut < 0 else [*rows[:cut], {**rows[cut], FORK_CUT_KEY: True}, *rows[cut + 1:]]
@@ -386,6 +389,22 @@ def _parent_history(parent: Any) -> Any:
     return getattr(parent, "conversation_history", None) if history is None else history
 
 
+def fork_seat_unrecorded(parent: Any) -> bool:
+    """*parent* is on a lane whose fork names the parent's seat, and holds none that lane accepts: it was built
+    since its last answer there (a gateway boot, an evicted agent) or no response named one. An OpenAI-seat or
+    direct lane reports no seat; its account is the session id / key. A lane with no forks needs none either."""
+    from agent.fork_ext.relay_headers import (
+        OPENAI_SEAT_PROVIDERS, _on_affinity_relay, _on_lane_relay, _provider_of, direct_api_lane, fork_lane_seat_ok,
+        fork_seat_lane,
+    )
+
+    provider = _provider_of(parent)
+    if provider in OPENAI_SEAT_PROVIDERS or direct_api_lane(parent):
+        return False
+    names_a_seat = bool(fork_seat_lane(provider)) or _on_affinity_relay(parent) or _on_lane_relay(parent)
+    return names_a_seat and not fork_lane_seat_ok(provider, getattr(parent, "last_served_by", None))
+
+
 def fork_eligible(
     parent: Any, rt: Dict[str, Any], delegation_cfg: Any, *, now: Optional[float] = None,
 ) -> Tuple[bool, str]:
@@ -396,7 +415,7 @@ def fork_eligible(
 
     from agent.fork_ext.relay_headers import (
         OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay, _on_lane_relay,
-        credit_pin_url, direct_api_lane, direct_lane_cache_class, direct_warm_bound_s, fork_lane_seat_ok, fork_seat_lane,
+        credit_pin_url, direct_api_lane, direct_lane_cache_class, direct_warm_bound_s, fork_seat_lane,
     )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
@@ -442,10 +461,9 @@ def fork_eligible(
         return False, "same_model"
     if not _cut_route_servable(parent, provider, now):
         return False, "cut_route_unservable"
-    seat = getattr(parent, "last_served_by", None)
-    if not (openai_seat or direct) and (not fork_lane_seat_ok(provider, seat) or (
-            fork_seat_lane(provider) == "elr" and not credit_pin_url(getattr(parent, "base_url", None), seat))):
-        return False, "seat_known"   # an OpenAI-seat or direct lane reports no seat; its account is the session id / key
+    if fork_seat_unrecorded(parent) or (fork_seat_lane(provider) == "elr" and not credit_pin_url(
+            getattr(parent, "base_url", None), getattr(parent, "last_served_by", None))):
+        return False, "seat_known"
     served_at = getattr(parent, "last_served_at", None)
     if openai_seat or direct:   # warm only if the parent's last served call was on THIS provider (F91 low)
         on = getattr(parent, "last_served_on", None)   # direct: (provider, at, model); the model must be the current one
@@ -711,6 +729,7 @@ def install_fork(child: Any, parent: Any) -> None:
     """:func:`apply_fork_overlay`, then the caller's allow-list: every other name is denied like a leaf-denied one.
     The request bytes do not change (t_ca2719f5)."""
     apply_fork_overlay(child, parent)
+    inherit_seat_binding(child, parent)
     allowed = FORK_TOOL_ALLOWLIST.get()
     if allowed is None:
         return

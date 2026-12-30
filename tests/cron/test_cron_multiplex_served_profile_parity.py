@@ -6,7 +6,9 @@ in its secret scope / home override. Every knob cron reads from ``.env`` and eve
 builds must resolve exactly as it would under a standalone ``hermes -p <name> gateway run``.
 """
 
+from datetime import timedelta
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -148,3 +150,90 @@ def test_child_env_keeps_launch_managed_dir(two_homes, monkeypatch):
     finally:
         reset_secret_scope(token)
     assert env.get("HERMES_MANAGED_DIR") == "/launch/admin-dir"
+
+
+def test_a_store_section_on_the_tick_thread_builds_the_profiles_secrets_once(two_homes, monkeypatch):
+    """Every store setting is alpha's own, and each one read under the jobs lock built alpha's whole secret scope:
+    10 for one advance, while 29 threads waited (t_2df41ecd). A later section reads afresh."""
+    from cron import jobs
+    from hermes_cli import secret_snapshot
+
+    _root, alpha = two_homes
+    ids = [jobs.create_job(prompt="p", schedule="every 5m", name=f"j{n}")["id"] for n in range(3)]
+    builds, build, held = [], secret_snapshot.build_profile_secret_snapshot, []
+    monkeypatch.setattr(secret_snapshot, "build_profile_secret_snapshot",
+                        lambda *a, **k: builds.append(jobs._jobs_lock_state.depth) or build(*a, **k))
+    monkeypatch.setattr(jobs, "_hermes_now", lambda now=jobs._hermes_now() + timedelta(hours=1): now)
+
+    assert jobs.advance_next_runs(ids) == 3
+    assert sum(map(bool, builds)) == 1, "one build while the lock is held"
+
+    with jobs._jobs_lock():
+        held.append(jobs.cron_env_setting("HERMES_CRON_TIMEOUT"))
+    (alpha / ".env").write_text("HERMES_CRON_TIMEOUT=333\n")
+    with jobs._jobs_lock():
+        held.append(jobs.cron_env_setting("HERMES_CRON_TIMEOUT"))
+    assert held == ["222", "333"]
+
+
+_OVERRIDES_ENV = "HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_MIRROR_INTERVAL_S=0\nHERMES_CRON_OVERRIDES="
+
+
+def test_a_queued_mirror_flush_reads_the_overrides_mode_after_it_has_the_lock(two_homes, monkeypatch):
+    """The due check runs before the flush has the lock. With its settings reused under the lock, a flush that waited
+    while the profile switched overrides on folded the pause just saved into jobs.json and deleted its record."""
+    from cron import jobs, runtime_state
+
+    _root, alpha = two_homes
+    env = _OVERRIDES_ENV
+    (alpha / ".env").write_text(env + "0\n")
+    jid = jobs.create_job(prompt="p", schedule="every 5m", name="j")["id"]
+    flush, paused = jobs._flush_runtime_mirror_locked, []
+
+    def pause_elsewhere():
+        token = set_hermes_home_override(str(alpha))
+        try:
+            paused.append(jobs.pause_job(jid, reason="hold"))
+        finally:
+            reset_hermes_home_override(token)
+
+    def queued_flush(store):
+        if not paused:
+            (alpha / ".env").write_text(env + "only\n")
+            other = Thread(target=pause_elsewhere)
+            other.start()
+            other.join(60)
+        return flush(store)
+
+    monkeypatch.setattr(jobs, "_flush_runtime_mirror_locked", queued_flush)
+    assert jobs.claim_job_for_fire(jid)  # dirties the mirror; its section exit runs the flush
+    assert paused and paused[0]["state"] == "paused"
+    with runtime_state.connect(alpha / "cron", create=False) as conn:
+        assert conn.execute('SELECT job_id, "group" FROM job_override').fetchall() == [(jid, "pause")]
+    assert jobs.get_job(jid)["state"] == "paused"
+
+
+def test_overrides_switched_on_inside_a_section_keep_the_records_it_would_fold(two_homes, monkeypatch):
+    """A flush that began in mode 0 deletes the records jobs.json now shows, so it asks for the mode again first."""
+    from cron import jobs, runtime_state
+
+    _root, alpha = two_homes
+    (alpha / ".env").write_text(_OVERRIDES_ENV + "0\n")
+    jid = jobs.create_job(prompt="p", schedule="every 5m", name="j")["id"]
+    (alpha / ".env").write_text(_OVERRIDES_ENV + "only\n")
+    jobs.pause_job(jid, reason="hold")
+    (alpha / ".env").write_text(_OVERRIDES_ENV + "0\n")
+    load, in_section = jobs.load_jobs, []
+
+    def switched_on_load():
+        in_section.append(jobs._jobs_lock_state.depth)
+        (alpha / ".env").write_text(_OVERRIDES_ENV + "only\n")
+        return load()
+
+    with runtime_state.transaction(alpha / "cron") as conn:
+        runtime_state.mark_due(conn)
+    monkeypatch.setattr(jobs, "load_jobs", switched_on_load)
+    jobs.maybe_flush_runtime_mirror(force=True)
+    assert in_section and in_section[0]
+    with runtime_state.connect(alpha / "cron", create=False) as conn:
+        assert conn.execute('SELECT job_id, "group" FROM job_override').fetchall() == [(jid, "pause")]

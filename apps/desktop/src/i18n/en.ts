@@ -1264,6 +1264,7 @@ export const en: Translations = {
     about: {
       updates: 'Updates',
       channel: enUpdateChannel,
+      adminManaged: 'Updates on this computer are installed by your administrator',
       prestageTitle: 'Prepare updates in the background',
       prestageDesc: 'Download and stage app updates while Hermes runs so restarting takes seconds.',
       prestageFailed: 'Could not save background update setting'

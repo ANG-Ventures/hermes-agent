@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel
-from tests.tools.test_delegate_resumable import _db_rows, _git
+from tests.tools.test_delegate_resumable import _db_rows, _git, raw_holder
 
 
 class _AlwaysLimited(_ScriptedModel):
@@ -216,3 +216,88 @@ def test_a_transcript_still_being_moved_in_delays_the_resume_and_does_not_end_it
         tick(_scheduler(parent, dispatched), capacity=3)
         assert len(dispatched) == 1
         _settled(dispatched[0])
+
+
+def test_a_leftover_store_with_no_readable_file_holds_back_only_the_children_of_its_unit(tmp_path):
+    """Nothing in such a store says whose it is. The child's record names the unit it ran in; a store of any other
+    unit does not refuse its continue, with ``delegation.unit_store: home`` too (t_0ce5befd, reader fault 7)."""
+    import shutil
+
+    from agent.subagents.continuation import continue_subagent
+    from agent.subagents.spawn import delegate_task
+    from persistence_assembly import profile_scope
+    from tools.delegation_unit_store import STILL_MOVING, unit_store_dir
+    from tools.terminal_tool import record_session_cwd
+
+    def _unreadable(unit_id):
+        directory = unit_store_dir(profile_scope().profile_dir, f"{unit_id}:g0:0000aaaa")
+        directory.mkdir(parents=True)
+        for name in ("state.db", "unit.json"):
+            (directory / name).write_bytes(b"not a database" * 500)
+        return directory
+
+    _enable()
+    model, parent = _AlwaysLimited(), _parent()
+    parent._current_task_id = "parent-task"
+    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
+    with patch("run_agent.AIAgent", side_effect=model):
+        out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}], background=True, parent_agent=parent))
+        _settled(out["delegation_id"])
+        sid = out["subagent_ids"][0]
+        record = _db_rows(parent)[sid][2]
+        own = _unreadable(record.get("unit_id") or record["delegation_id"])
+        refused = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert STILL_MOVING in refused["error"] and own.name in refused["error"]
+        shutil.rmtree(own)
+        _unreadable("deleg_of_another_parent")
+        went_on = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert "error" not in went_on, went_on
+        _settled(went_on["delegation_id"])
+
+
+def _forget_unit_store(parent, sid):
+    """The child's record as versions before ``unit_store`` wrote it."""
+    holder = raw_holder(parent.persistence)
+    with holder._lock:
+        holder._conn.execute("UPDATE resumable_subagents SET record_json = json_remove(record_json, '$.unit_store')"
+                             " WHERE subagent_id = ?", (sid,))
+        holder._conn.commit()
+
+
+@pytest.mark.parametrize("written_by", ["this version", "an older one"])
+@pytest.mark.parametrize("mode", ["home", "own"])
+def test_a_grandchild_is_held_by_the_unreadable_store_it_wrote_to(mode, written_by):
+    """A child joined inside a unit's child writes the outer unit's store, while its record names only its own inline
+    delegation (Prism f7cd5e929c6f): it went on from the part of its transcript that had reached the home store."""
+    import shutil
+
+    from agent.subagents.continuation import continue_subagent
+    from agent.subagents.spawn import delegate_task
+    from persistence_assembly import profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tools.delegation_unit_store import STILL_MOVING, open_unit_store, unit_store_dir
+
+    _enable(unit_store=mode)
+    model, parent, attempt = _ScriptedModel(), _parent(), "deleg_outer:g0:0000aaaa"
+    with patch("run_agent.AIAgent", side_effect=model):
+        with open_unit_store(attempt, parent.session_id) as own:
+            out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}], background=False,
+                                           parent_agent=_parent(db=own)))
+        (sid, (_state, _pinned, record)), = _db_rows(parent).items()
+        assert "deleg_outer" not in (record["unit_id"], record["delegation_id"]), out
+        if written_by == "an older one":
+            _forget_unit_store(parent, sid)
+        seed_session(parent.persistence, record["session_id"], "subagent", parent_session_id=parent.session_id)
+        seed_messages(parent.persistence, record["session_id"], {"role": "user", "content": "write the parser"})
+        directory = unit_store_dir(profile_scope().profile_dir, attempt)
+        for name in ("state.db", "unit.json"):
+            (directory / name).write_bytes(b"not a database" * 500)
+        refused = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert STILL_MOVING in refused.get("error", "") and directory.name in refused["error"], refused
+        directory.rename(directory.with_name("deleg_outer_g0_0000bbbb"))  # another attempt's
+        if written_by == "an older one":  # nothing says that it is another's
+            assert STILL_MOVING in json.loads(continue_subagent(sid, "go on", parent, background=True)).get("error", "")
+            shutil.rmtree(directory.parent)
+        went_on = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert "error" not in went_on, went_on
+        _completion(went_on["delegation_id"])

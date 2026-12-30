@@ -49,6 +49,10 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from hermes_cli import record_switch
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
+
 KNOB = "studio_default_deny"
 WAIT_PREFIX = "studio_default_deny"
 OVERRIDE_EVENT = "studio_override"
@@ -270,11 +274,14 @@ def unrouted_hold(conn, row, caps, *, studio_on: bool, kcfg: Optional[Mapping], 
     enabled, allow = config(kcfg)
     if not enabled or not studio_on:
         return None
-    why = resolved_capability(row, caps, stand_in)
+    try:
+        why = resolved_capability(row, caps, stand_in, conn=conn)
+    except RecordsUnreadable:
+        return "attrs_unreadable"
     return decide(conn, row, why, enabled=enabled, allow=allow, assignee=row["assignee"] or default_assignee)
 
 
-def resolved_capability(row, caps, stand_in: str) -> dict:
+def resolved_capability(row, caps, stand_in: str, *, conn=None) -> dict:
     """The capability :func:`unrouted_hold` judges a local start by: the card's declared or attached-skill
     Studio-only capability, else ``stand_in``. The review lane records it in its placement event (Prism
     c-0d4f28b3daf38893), so the replay reads what the gate would have resolved instead of assuming the stand-in."""
@@ -284,10 +291,27 @@ def resolved_capability(row, caps, stand_in: str) -> dict:
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
-    why = _ksc.studio_capability(_khc.declared_words(row["body"]), skills, getattr(caps, "cmap", None))
+    # Post-spawn review replay has neither a board handle nor a routing view.
+    # Mark evidence unknown rather than inventing a capability from stale prose.
+    if conn is None and getattr(row, "requirements", None) is None and record_switch.mode("placement") == "on":
+        return {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
+    req = placement_requirements(conn, row=row)
+    words = req.hard if req is not None else _khc.declared_words(row["body"])
+    why = _ksc.studio_capability(words, skills, getattr(caps, "cmap", None))
     if why is None:
         why = {"capability": stand_in, "source": "dispatch", "evidence": _STAND_IN_EVIDENCE.get(stand_in, stand_in)}
     return why
+
+
+def review_capability(conn, row, caps, origin_host=None) -> Optional[dict]:
+    """What default-deny resolves for a LOCAL review start, or None for a pool start or a tick with no capability
+    map. Asked at admission, so the placement event records what the gate admitted on (Prism 96a035aa8f84)."""
+    if origin_host is not None or caps is None:
+        return None
+    try:
+        return resolved_capability(row, caps, REVIEW_CAP, conn=conn)
+    except RecordsUnreadable:
+        return {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
 
 
 # t_f914c529: a ported card whose clone on the port host still holds work waits ``port_stranded:<host> (...)``

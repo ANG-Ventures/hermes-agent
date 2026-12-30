@@ -5,7 +5,7 @@ import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
-from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, stop_wait
+from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, question_block, stop_wait
 
 
 def inherit_creator_origin(
@@ -305,7 +305,7 @@ def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
             (assignee, *_LANE_STATUSES)).fetchall()
         return [{**dict(card), "waiting": [row["title"] for row in conn.execute(
             "SELECT c.title FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ? "
-            "AND l.kind IN (?, ?) AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
+            f"AND l.kind IN (?, ?){_kb.unreleased_sql(conn)} AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
             (card["id"], *_kb.GATING_LINK_KINDS))]}
             for card in cards if _kb._parents_satisfied(conn, card["id"])]
 
@@ -348,6 +348,16 @@ def block_that_says(conn: sqlite3.Connection, task_id: str, begins: str) -> "tup
     after = conn.execute(f"SELECT * FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({','.join('?' * len(kinds))}) "
                          "ORDER BY id LIMIT 1", (task_id, block, *kinds)).fetchone()
     return block, after and _kb.Event.from_row(after)
+
+
+def question_to_answer(conn: sqlite3.Connection, task_id: str, run_id: int, read: Optional[int]) -> int:
+    """Block event that ``unblock --start-beside run_id`` answers: the newest question about that run. ``read``: the one
+    the caller had read, if he says so; a ``ValueError`` when the card asked again after it."""
+    asked = question_block(conn, task_id, run_id)
+    if read not in (None, asked):
+        raise ValueError(f"cannot unblock {task_id}: this answers block event {read}, but the newest question about run "
+                         f"{run_id} is block event {asked or '(none)'}; nothing was changed")
+    return asked
 
 
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:

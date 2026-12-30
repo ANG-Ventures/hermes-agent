@@ -27,6 +27,8 @@ import importlib
 import logging
 import sys
 
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -314,6 +316,29 @@ async def test_effect_sentinel_logs_when_group_zero_filters_the_update_out(monke
         assert timeline == [("sentinel", 701), ("sentinel", 702)], (
             f"filtered-out updates must still leave one ingest line each; timeline={timeline!r}"
         )
+    finally:
+        await _disconnect(adapter)
+
+
+@pytest.mark.asyncio
+async def test_his_message_gets_a_receipt_from_the_real_update(monkeypatch):
+    from gateway import owner_receipts
+    adapter, _ = await _connect(monkeypatch)
+    app, rows = adapter._app, []
+    monkeypatch.setattr(owner_receipts, "_active", SimpleNamespace(
+        owner_ids={"telegram": frozenset({"571820863"})}, profile="default", knows=lambda *_a: False,
+        add=lambda _platform, _profile, row: rows.append((row["event"], row["message_id"], row["forwarded"]))))
+    him = {"id": 571820863, "is_bot": False, "first_name": "Ace"}
+    message = {"message_id": 7, "date": 1798550000, "from": him, "chat": {"id": 571820863, "type": "private"}, "text": "restart"}
+    origin = {"type": "user", "date": 1798540000, "sender_user": {"id": 5, "is_bot": False, "first_name": "X"}}
+    try:
+        for n, update in enumerate((
+                {"message": message}, {"message": {**message, "message_id": 8, "forward_origin": origin}},
+                {"edited_message": {**message, "edit_date": 1798550009}},
+                {"callback_query": {"id": "1", "from": him, "chat_instance": "1", "data": "x", "message": message}},
+                {"message": {**message, "message_id": 9, "from": {**him, "id": 6}}})):
+            await app.process_update(Update.de_json({"update_id": 900 + n, **update}, app.bot))
+        assert rows == [("message", "7", False), ("message", "8", True), ("edited", "7", False)]
     finally:
         await _disconnect(adapter)
 

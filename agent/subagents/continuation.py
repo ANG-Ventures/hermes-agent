@@ -167,6 +167,14 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
     return stored_child_session(db, sid, [session_id]) or session_id
 
 
+def _wrote_to(record: dict[str, Any]) -> Optional[list[Any]]:
+    """What the child's record says of the store it last wrote to, for ``transcript_hold``; None when it was written before
+    ``unit_store`` was: its two ids are those of the child's own delegation, which may have run inside another unit's."""
+    if "unit_store" not in record:
+        return None
+    return [record.get(key) for key in ("unit_store", "unit_id", "delegation_id")]
+
+
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
     record: Optional[dict[str, Any]] = None, run_origin: str = "continue",
@@ -189,7 +197,7 @@ def _start(
             return None, "Not continued: this session cannot receive a detached result."
     with _transcript_store(parent_agent) as db:
         if db is not None and db.scope.store_dir is None and (
-                hold := transcript_hold(db.scope.profile_dir, sid, spec["session_id"])):
+                hold := transcript_hold(db.scope.profile_dir, sid, spec["session_id"], _wrote_to(record or {}))):
             return None, f"Subagent '{sid}': {hold}"
         session_id = _segment_tip(db, sid, spec["session_id"])
         history = _conversation(db, session_id) if db is not None else []

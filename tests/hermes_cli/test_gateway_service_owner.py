@@ -25,7 +25,7 @@ LEGACY_DROPIN = ("# Added to end the gateway respawn storm\n[Service]\nExecStart
 
 REAL_UNIT = (
     "[Service]\n"
-    "ExecStart=/home/ace/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
+    "ExecStart=/home/someone/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
     "WorkingDirectory={home}\n"
     'Environment="HERMES_HOME={home}"\n'
     "SuccessExitStatus=75\n"
@@ -77,8 +77,9 @@ class TestSystemdWriters:
 
     def test_boot_refresh_still_rewrites_its_own_stale_unit(self, systemd_unit, homes, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(homes.real))
-        # A generator-shaped launcher, so main's foreign-definition guard (#1742) admits the rewrite.
-        systemd_unit.path.write_text("ExecStart=/opt/v/.hermes/bin/hermes gateway run --old\n"
+        # This install's launcher, so the foreign-definition guard (#1742) admits the rewrite.
+        monkeypatch.setattr(gw, "PROJECT_ROOT", Path("/opt/v"))
+        systemd_unit.path.write_text("ExecStart=/opt/v/.hermes/bin/hermes gateway run --replace\n"
                                      + f'Environment="HERMES_HOME={homes.real}"\n')
         # refresh's own test belt refuses a generated unit naming a pytest tmpdir; any marker-free body works.
         monkeypatch.setattr(gw, "generate_systemd_unit", lambda system=False, run_as_user=None: "ExecStart=new\n")
@@ -666,8 +667,10 @@ class TestChokepointLint:
             "def ok(plist_path):\n    assert_may_mutate(plist_path, 'x')\n    plist_path.write_text('a')\n"
             "def via_helper(plist_path):\n    ok(plist_path)\n    plist_path.unlink()\n"
             "def bad(unit_path):\n    unit_path.write_text('b')\n"
+            "def worse(plist_path):\n    publish_service_definition(plist_path, 'b', prepare)\n"
             "def marker(path):\n    path.write_text('not a definition')\n")
-        assert len(problems) == 1 and "bad() mutates unit_path" in problems[0]
+        assert ["bad() mutates unit_path" in problems[0], "worse() mutates plist_path" in problems[1]] == [True, True]
+        assert len(problems) == 2
 
     def test_an_unreachable_chokepoint_call_is_flagged(self, scan):
         """Apollo's mutation: `pass; if False: assert_may_mutate(...)` passed the presence check."""
@@ -923,7 +926,7 @@ class TestDropInsDecideTheOwner:
 # ---- upstream cases (#135340 and the temp-home guard that moved here from test_gateway_service.py)
 UNIT = (
     "[Service]\n"
-    "ExecStart=/home/ace/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
+    "ExecStart=/home/someone/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
     "WorkingDirectory={home}\n"
     'Environment="HERMES_HOME={home}"\n'
 )
@@ -961,6 +964,7 @@ def test_refresh_from_another_home_leaves_the_unit_untouched(unit, monkeypatch, 
 
 
 def test_refresh_from_the_pinned_home_still_rewrites_a_stale_unit(unit, monkeypatch):
+    monkeypatch.setattr(gw, "PROJECT_ROOT", Path("/home/someone/.hermes/hermes-agent"))  # the install the unit starts
     monkeypatch.setenv("HERMES_HOME", str(unit.real))
     assert gw.refresh_systemd_unit_if_needed(system=False) is True
     assert unit.path.read_text(encoding="utf-8") == "ExecStart=new\n"

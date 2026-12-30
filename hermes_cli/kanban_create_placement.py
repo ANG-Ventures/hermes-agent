@@ -157,6 +157,9 @@ def preview_line(conn, task_id: str) -> Optional[str]:
         row = conn.execute(_ROW_SQL, (task_id,)).fetchone()
         if row is None:
             return None
+        from hermes_cli import kanban_db_attrs as attrs, record_switch
+        if record_switch.mode("placement") == "on":
+            row = kbd._PlacementRow(row, attrs.requirements(conn, task_id))
         body = row["body"] or ""
         door = _door_note(conn, task_id)
         # Fleet pause hold first, as the dispatcher does (t_133d6efd), plan or no plan: a held card is never handed

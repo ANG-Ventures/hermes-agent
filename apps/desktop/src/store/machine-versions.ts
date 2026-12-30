@@ -13,6 +13,7 @@ import { computed, map, type ReadableAtom } from 'nanostores'
 
 import { checkHermesUpdate } from '@/api/system'
 import type { DesktopRegistryConnection, DesktopUpdateStatus } from '@/global'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { shortVersion } from '@/lib/version-label'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $connectionSockets, type ConnectionSocketState } from '@/store/connection-sockets'
@@ -172,6 +173,11 @@ export async function refreshMachineVersion(
   row: DesktopRegistryConnection,
   options: ProbeOptions = {}
 ): Promise<MachineVersion> {
+  // The probe is the machine's own update check, and a managed build runs none.
+  if (adminManagesUpdates()) {
+    return { state: 'unknown' }
+  }
+
   const target = connectionTargetKey(row)
   const previous = probes.get(row.id)
   const generation = (previous?.generation ?? 0) + 1

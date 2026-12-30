@@ -291,6 +291,10 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             marker = job.get(REPLAY_PENDING_KEY)
             if not marker:
                 continue
+            # Boot precedes the first due scan. Repair a crash between the marker
+            # commit and its mirror before consuming the evidence of interruption.
+            if job.get("id"):
+                J._write_occurrences({str(job["id"]): job})
             changed = True
             job.pop(REPLAY_PENDING_KEY, None)
             job_id = str(job.get("id") or "")
@@ -299,6 +303,15 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             name = job.get("name") or job_id
             run_id = marker.get("run_id") if isinstance(marker, dict) else None
             marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
+            from cron.occurrence_store import active_row
+
+            interrupted = active_row(job, state="interrupted")
+            if interrupted:
+                # A stale shadow must never substitute a different execution's proof.
+                if interrupted.execution_id != run_id or _parse(interrupted.updated_at) != marked_at:
+                    run_id = None
+                else:
+                    run_id, marked_at = interrupted.execution_id, _parse(interrupted.updated_at)
             age = (now - marked_at).total_seconds() if marked_at else None
             verdict, detail = (
                 _classify_run(run_id, marked_at) if marked_at is not None

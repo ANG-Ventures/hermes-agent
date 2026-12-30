@@ -104,7 +104,7 @@ def _reason_pin(reason: str, pool) -> Optional[str]:
 def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], body: Optional[str],
              pool, rerouted_before: bool, assignee: Optional[str] = None,
              workspace_kind: Optional[str] = None, studio_reasons: Optional[frozenset] = None,
-             strict: Optional[bool] = None) -> Optional[Tuple[str, Optional[str]]]:
+             strict: Optional[bool] = None, declarations=None) -> Optional[Tuple[str, Optional[str]]]:
     """``("reroute", host)``, ``("clone", None)``, ``("unroutable", why)``, ``("owner", reason)`` or None (not a
     placement block).
 
@@ -125,8 +125,8 @@ def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], bo
         return "unroutable", f"re-routed once already and blocked again: {(reason or '')[:160]}"
     if placed_host is None and not PLACEMENT_REASON_RE.search(reason or ""):
         return None
-    card_pin, _ign = _kwp.resolve_pin(body, getattr(pool, "hosts", ()) or (),
-                                      getattr(pool, "pin_aliases", None))
+    card_pin, _ign = _kwp.resolve_pin(body if declarations is None else declarations,
+                                      getattr(pool, "hosts", ()) or (), getattr(pool, "pin_aliases", None))
     if card_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO):
         return "unroutable", f"operator pin host:{card_pin} lacks the capability; the pin is not overridden"
     want = _reason_pin(reason, pool)
@@ -285,6 +285,48 @@ def _json(raw) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def _write_reroute_rows(conn, row, rows_only, text, host: str, words, reason, note):
+    """Validate the snapshot inside the caller's body-write transaction; retry stale cards next tick."""
+    from hermes_cli import kanban_db as _kb, kanban_db_attrs as attrs, record_switch
+    from hermes_cli import kanban_host_capabilities as _khc
+
+    tid = row["id"]
+    written = []
+    if rows_only != (record_switch.mode("placement") == "on"):
+        return None  # retry next tick with a consistent placement view
+    current = _kb.get_task(conn, tid)
+    if not current or current.status != 'blocked' or current.body != row["body"]:
+        return None
+    if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
+        return None
+    if rows_only or record_switch.mode("attrs") != "off":
+        changes = [] if attrs.requirements(conn, tid).host == host else [("host", host)]
+        changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
+        for name, value in changes:
+            previous = conn.execute(
+                "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                (tid, name, value)).fetchone()
+            attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
+            written.append((previous, conn.execute(
+                "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                (tid, name, value)).fetchone()[0]))
+        if rows_only:
+            note += " Undo with " + " and ".join(
+                f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
+    return written, note
+
+
+def _rollback_reroute_rows(conn, written, now):
+    """Undo our row changes before the caller restores and syncs the body."""
+    # A replacement, even for the same value, has a fresh id.
+    for previous, rid in written:
+        retired = conn.execute(
+            "UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL", (now, rid))
+        if retired.rowcount and previous:
+            # Only our still-live replacement can undo a soft-to-hard promotion.
+            conn.execute("UPDATE task_attrs SET removed_at=NULL WHERE id=?", (previous[0],))
+
+
 def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                              studio_reasons: Optional[frozenset] = None) -> Tuple[List[Tuple[str, str]], List[str]]:
     """One pass over the board: ``([(task_id, host)] re-routed, [task_id] newly unroutable)``.
@@ -298,8 +340,11 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
     for row in _latest_blocks(conn):
         blk = _json(row["blk"])
         placed_host = row["placed"]
-        verdict = classify(kind=blk.get("kind"), reason=str(blk.get("reason") or ""), placed_host=placed_host,
-                           body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
+        from hermes_cli import kanban_db_attrs as attrs, record_switch
+        rows_only = record_switch.mode("placement") == "on"
+        text = attrs.placement_lines(attrs.requirements(conn, row["id"])) if rows_only else row["body"]
+        verdict = classify(declarations=text, kind=blk.get("kind"), reason=str(blk.get("reason") or ""),
+                           placed_host=placed_host, body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
                            assignee=row["assignee"], workspace_kind=row["workspace_kind"],
                            studio_reasons=studio_reasons, strict=strict)
         if verdict is None:
@@ -336,12 +381,11 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                                                               "cure": CLONE_CURE, "run_id": row["run_id"]})
             rerouted.append((tid, CLONE_CURE))
             continue
-        if action == CLONE_CURE:
-            action = "reroute"               # triage / too old: the same escalation as a pin re-route
-        if action == "reroute" and row["status"] != "blocked":
+        # Triage / too old: a clone cure follows the same escalation as a pin re-route.
+        if action in ("reroute", CLONE_CURE) and row["status"] != "blocked":
             # The unblock-loop breaker already sent it to triage (a 2nd same-kind block): a human's card.
             action, arg = "unroutable", "in triage after a repeated capability block"
-        elif action == "reroute" and now - int(row["blocked_at"] or now) > REROUTE_MAX_AGE_SECONDS:
+        elif action in ("reroute", CLONE_CURE) and now - int(row["blocked_at"] or now) > REROUTE_MAX_AGE_SECONDS:
             action, arg = "unroutable", f"blocked > {REROUTE_MAX_AGE_SECONDS // 3600} h ago; re-pin or close it by hand"
         if action == "unroutable":
             if row["noted"]:
@@ -352,7 +396,8 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             unroutable.append(tid)
             continue
         reason = str(blk.get("reason") or "")
-        new_body = pin_body(row["body"], arg, reason=reason, studio_reasons=studio_reasons, pool=pool,
+        assert arg is not None  # Only CLONE_CURE has no host, handled above.
+        new_body = pin_body(text, arg, reason=reason, studio_reasons=studio_reasons, pool=pool,
                             strict=strict)
         if new_body is None:
             # t_9392860c: no word the reason supports; never invent one.
@@ -376,17 +421,27 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         # and the placement_rerouted marker ONLY after the unblock landed. A failed unblock reverts the pin
         # under the same CAS, so the card stays blocked, unmarked, and is retried next tick, never escalated.
         with _kb.write_txn(conn):
-            cur = conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
-                               (new_body, tid, row["body"]))
-            if cur.rowcount != 1:
+            result = _write_reroute_rows(conn, row, rows_only, text, arg, words, reason, note)
+            if result is None:
                 continue
-            _kb.sync_body(conn, tid, new_body)
-        if not _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None)):
-            with _kb.write_txn(conn):
-                cur = conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
-                                   (row["body"], tid, new_body))
-                if cur.rowcount == 1:
-                    _kb.sync_body(conn, tid, row["body"])
+            written, note = result
+            if not rows_only:
+                conn.execute("UPDATE tasks SET body=? WHERE id=?", (new_body, tid))
+                _kb.sync_body(conn, tid, new_body)
+        unblocked = False
+        try:
+            unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
+        finally:
+            if not unblocked:
+                with _kb.write_txn(conn):
+                    _rollback_reroute_rows(conn, written, now)
+                    if not rows_only:
+                        conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
+                                     (row["body"], tid, new_body))
+                        current = _kb.get_task(conn, tid)
+                        if current:
+                            _kb.sync_body(conn, tid, current.body)
+        if not unblocked:
             continue
         with _kb.write_txn(conn):
             _kb._append_event(conn, tid, REROUTED_EVENT,

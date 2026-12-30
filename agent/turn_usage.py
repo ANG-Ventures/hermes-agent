@@ -75,6 +75,12 @@ def cache_clock_column(event: Any) -> dict[str, str]:
     return {"prompt_cache_clock": event_to_json(event)}
 
 
+def billing_name_column(recorded: Optional[str], dispatched: Optional[str]) -> dict[str, str]:
+    """``billing_name`` kwarg for the token batch: only when usage is recorded under another name than the
+    dispatch provider (a named custom endpoint). ``billing_provider`` stays the route a resume reads."""
+    return {"billing_name": recorded} if recorded and recorded != dispatched else {}
+
+
 def queue_usage(agent: Any, session_id: Any = None, source: Optional[str] = None, **counts: Any) -> None:
     """Enqueue one API call's accounting (``queue_token_counts`` keywords) on the agent's store: through its
     storage interface handle when it has one, else on its own store (a worker's ``RuntimeSessionStore``).
@@ -633,7 +639,11 @@ def _append_turn_call(
                 "context_cache_read_tokens": usage.cache_read_tokens,
                 "context_cache_write_tokens": usage.cache_write_tokens,
                 "route": dict(route),  # what the turn row is recorded under (``turn_route``)
-            } if accepted else {"accepted": False}),
+            } if accepted else {
+                "accepted": False,
+                # ``turn_route``: the effort of a turn that ends on the one-shot continuing this reply.
+                **{key: route[key] for key in ("reasoning_effort", "live_model") if key in route},
+            }),
             **tier,
             "latency_s": api_duration,
             "composition": call_composition,
@@ -920,6 +930,7 @@ def record_response_usage(
                 cost_status=commit.cost_status,
                 cost_source=cost_result.source,
                 billing_provider=_route["provider"] or None,
+                **billing_name_column(_cost_provider, _route["provider"]),
                 billing_base_url=_route["base_url"] or None,
                 billing_mode="subscription_included"
                 if cost_result.status == "included" else None,

@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from .db_bootstrap import configure_connection, refuse_schema_version_too_new
-from .migrate_once import migrate_once
+from .db_bootstrap import configure_connection
+from .migrate_once import Opening, migrate_once
 from .sqlite_util import StoreClosed, connect_read, guard_connection
 
 
@@ -78,12 +78,16 @@ class LifecycleStateStore:
             check_same_thread=False,
             isolation_level=None,
         ))
-        refuse_schema_version_too_new(self._conn)
-        configure_connection(self._conn)
-        self._conn.row_factory = sqlite3.Row
         assert self._conn is not None
-        migrate_once(self._conn)
-        self._conn.commit()
+        conn = self._conn
+        opening = Opening(conn, self.db_path, "lifecycle")
+        configure_connection(conn)
+        conn.row_factory = sqlite3.Row
+        if opening.known:
+            return
+        migrate_once(conn)
+        conn.commit()
+        opening.finish()
 
     def close(self) -> None:
         lock = getattr(self, "_lock", None)

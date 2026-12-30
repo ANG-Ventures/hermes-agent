@@ -12,6 +12,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.platforms.api_server_deleted_sessions import (
+    deleted_sessions, mark_scrub_due, prepare_scrub, scrub, scrub_if_due, session_store)
+from persistence import STORE_FAILURES, AuthorityRefusal
 from sqlite_support import add_column_if_missing, apply_wal_with_fallback, secure_db_files
 
 # Logger parity with the origin module (moved log records keep their name).
@@ -43,6 +46,22 @@ def _without_live_turn_keys(data: dict[str, Any]) -> dict[str, Any]:
     return {k: without_live_turn_keys(v) if isinstance(v, list) else v for k, v in data.items()}
 
 
+def forget_deleted_sessions(home: Path) -> None:
+    """Drop what *home*'s response store holds of the chats the user deleted: opening the store does it. Then empty its
+    ``-wal``, also when nothing was dropped: a response evicted or deleted before its chat left its text there.
+
+    A connection of its own: the delete may run in another process than the gateway's. It waits a second at most
+    for a lock, and what it misses is refused and dropped by the store's next read or write."""
+    path = home / "response_store.db"
+    if not path.exists():
+        return
+    store = ResponseStore(db_path=str(path), busy_s=1.0)
+    store.scrub()
+    store.close()
+    if store._db_path is None:
+        raise OSError("the store could not be opened")
+
+
 class ResponseStore:
     """SQLite-backed LRU store for Responses API state (full conversation history per response
     for ``previous_response_id`` chaining). Persists across restarts; in-memory fallback.
@@ -59,10 +78,14 @@ class ResponseStore:
 
     An expired or deleted key is not a new request: the canonical admission still carries the
     request id, so a reuse is refused with ``admission_conflict`` and never re-executes.
+
+    Each body names the sessions it came from (``response_sessions``). ``state.db`` says which of them the user
+    deleted: such a body is never read back, and every write and open drops it. Its public id stays in
+    ``deleted_responses``, without text, so a chain from it is refused with ``session_deleted``.
     """
 
     def __init__(self, max_size: int = MAX_STORED_RESPONSES, db_path: Optional[str] = None,
-                 max_identities: Optional[int] = None, drain_gate: Optional[Any] = None):
+                 max_identities: Optional[int] = None, drain_gate: Optional[Any] = None, busy_s: float = 5.0):
         self._lock = threading.RLock()
         self._max_size = max_size
         self._max_identities = max_identities
@@ -73,12 +96,13 @@ class ResponseStore:
                 from hermes_cli.config import get_hermes_home
                 db_path = str(get_hermes_home() / "response_store.db")
         self._db_path: Optional[str] = db_path if db_path != ":memory:" else None
+        self._home = Path(db_path).parent if self._db_path else None  # whose state.db names the deleted sessions
         try:
             if self._db_path and os.name != "nt":
                 # Keep the profile path for settlement, but prepare the same files SQLite opens.
                 db_path = str(Path(self._db_path).resolve())
                 self._tighten_file_permissions(Path(db_path))
-            self._conn = sqlite3.connect(db_path, check_same_thread=False)
+            self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=busy_s)
         except Exception as exc:  # health: allow BLE001 -- preserve fallback without logging profile paths
             logger.warning(
                 "Could not prepare or open response_store.db (%s). Using memory only: "
@@ -89,6 +113,7 @@ class ResponseStore:
             self._db_path = None
         if self._db_path is not None:
             apply_wal_with_fallback(self._conn, db_label="response_store.db")
+        prepare_scrub(self._conn)
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS responses ("
             "response_id TEXT PRIMARY KEY, data TEXT NOT NULL, accessed_at REAL NOT NULL)")
@@ -109,6 +134,11 @@ class ResponseStore:
         add_column_if_missing(self._conn, 'response_keys', 'response_id', 'response_id TEXT')
         self._conn.execute('CREATE INDEX IF NOT EXISTS response_keys_settled ON response_keys(settled_at)')
         self._conn.execute('CREATE INDEX IF NOT EXISTS response_keys_response ON response_keys(response_id)')
+        self._conn.execute('CREATE TABLE IF NOT EXISTS response_sessions '
+            '(response_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(response_id, session_id))')
+        self._conn.execute(
+            'CREATE TABLE IF NOT EXISTS deleted_responses (response_id TEXT PRIMARY KEY, deleted_at REAL NOT NULL)')
+        self._name_sessions_of_older_rows()
         # Rows written before settlement was tracked: settled iff their replay record survives.
         self._mark_settled('1', ())
         self._settle_terminal_admissions()
@@ -164,10 +194,15 @@ class ResponseStore:
 
     @_locked
     def get(self, response_id: str) -> Optional[dict[str, Any]]:
-        """Retrieve a stored response by ID (updates access time for LRU)."""
+        """Retrieve a stored response by ID (updates access time for LRU). Refuses ``storage_unavailable`` when
+        ``state.db`` cannot say whether its session was deleted."""
+        scrub_if_due(self._conn, "response_store.db")
         row = self._conn.execute(
             "SELECT data FROM responses WHERE response_id = ?", (response_id,)).fetchone()
         if row is None:
+            return None
+        if deleted_sessions(self._home, self._sessions_of(response_id)):
+            self._evict_and_commit()  # drops it: the delete's own cleanup did not get here
             return None
         self._conn.execute(
             "UPDATE responses SET accessed_at = ? WHERE response_id = ?",
@@ -182,16 +217,66 @@ class ResponseStore:
             return None
 
     @_locked
-    def put(self, response_id: str, data: dict[str, Any]) -> None:
-        """Store a response, evicting the oldest if at capacity."""
+    def put(self, response_id: str, data: dict[str, Any], *, sessions: tuple = (), more: bool = False) -> bool:
+        """Store a response, evicting the oldest if at capacity. *sessions*: the ones it came from, beside its own
+        ``session_id``. False when one of them was deleted: nothing is stored. ``state.db`` is asked inside this
+        write, so a delete that commits later finds the body here, waiting on this store's write lock. *more*: the
+        same request writes again, and that write asks; ``get`` asks for itself."""
+        scrub_if_due(self._conn, "response_store.db")
         data = _without_live_turn_keys(data)
         insert = 'INSERT OR IGNORE' if response_id.startswith('idem:') else 'INSERT OR REPLACE'
         self._conn.execute(
             insert + " INTO responses (response_id, data, accessed_at) VALUES (?, ?, ?)",
             (response_id, json.dumps(data, default=str), time.time()))
+        self._conn.executemany('INSERT OR IGNORE INTO response_sessions VALUES (?,?)',
+                               [(response_id, sid) for sid in {data.get('session_id'), *sessions} if sid])
         if response_id.startswith('idem:'):
             self._mark_settled('request_key = ?', (response_id,))
-        self._evict_and_commit()
+        return response_id not in self._evict_and_commit(ask=not more)
+
+    def _sessions_of(self, response_id: str) -> list[str]:
+        return [sid for (sid,) in self._conn.execute(
+            'SELECT session_id FROM response_sessions WHERE response_id=?', (response_id,))]
+
+    def _name_sessions_of_older_rows(self) -> None:
+        """The sessions of the bodies an earlier release stored: a snapshot's own, a replay record's header and
+        those of the snapshot it answered with."""
+        for response_id, own, header in self._conn.execute(
+                "SELECT response_id, json_extract(data, '$.session_id'), json_extract(data, '$.headers.\"X-Hermes-Session-Id\"') "
+                "FROM (SELECT response_id, CASE WHEN json_valid(data) THEN data END AS data FROM responses "
+                "WHERE response_id NOT IN (SELECT response_id FROM response_sessions)) "
+                "ORDER BY response_id LIKE 'idem:%'").fetchall():
+            self._conn.executemany('INSERT OR IGNORE INTO response_sessions VALUES (?,?)',
+                                   [(response_id, sid) for sid in (own, header) if sid])
+            if response_id.startswith('idem:'):
+                self._conn.execute(
+                    'INSERT OR IGNORE INTO response_sessions SELECT k.request_key, s.session_id FROM response_keys k '
+                    'JOIN response_sessions s ON s.response_id=k.response_id WHERE k.request_key=?', (response_id,))
+
+    def _drop_deleted(self) -> set[str]:
+        """Drop every body of a deleted session, inside the caller's transaction -> the dropped ids."""
+        self._conn.execute('DELETE FROM response_sessions WHERE response_id NOT IN (SELECT response_id FROM responses)')
+        try:
+            deleted = deleted_sessions(self._home, [
+                sid for (sid,) in self._conn.execute('SELECT DISTINCT session_id FROM response_sessions')])
+        except AuthorityRefusal:
+            return set()  # they stay unserved (``get`` asks too), and the next write or read drops them
+        dropped = {response_id for sid in deleted for (response_id,) in self._conn.execute(
+            'SELECT response_id FROM response_sessions WHERE session_id=?', (sid,))}
+        ids = [(response_id,) for response_id in dropped]
+        for table in ('responses', 'response_sessions', 'conversations'):
+            self._conn.executemany(f'DELETE FROM {table} WHERE response_id=?', ids)
+        self._conn.executemany('INSERT OR IGNORE INTO deleted_responses VALUES (?,?)',
+                               [(rid, time.time()) for rid in dropped if not rid.startswith('idem:')])
+        self._conn.execute('DELETE FROM deleted_responses WHERE rowid NOT IN '
+                           '(SELECT rowid FROM deleted_responses ORDER BY deleted_at DESC LIMIT ?)', (self._identity_bound(),))
+        return dropped
+
+    @_locked
+    def was_deleted(self, response_id: str) -> bool:
+        """Whether *response_id* went with its deleted session."""
+        return self._conn.execute(
+            'SELECT 1 FROM deleted_responses WHERE response_id=?', (response_id,)).fetchone() is not None
 
     def _mark_settled(self, selector: str, params: tuple) -> None:
         """A stored terminal replay record settles its identity; only then may it age out."""
@@ -218,18 +303,14 @@ class ResponseStore:
         pending = dict(self._conn.execute(
             'SELECT a.admission_id, k.request_key FROM response_keys k JOIN response_admissions a '
             'ON a.request_key=k.request_key WHERE k.settled_at IS NULL').fetchall())
-        from persistence import STORE_FAILURES
-        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
-        scope = profile_scope(home=Path(self._db_path).parent)
-        if not pending or not store_exists(scope):
+        if not pending:
             return
         try:
-            with open_persistence_reader(scope.profile_dir) as canon:
-                terminal = canon.admissions.terminal_ids(list(pending))
+            with session_store(self._home) as canon:
+                terminal = canon.admissions.terminal_ids(list(pending)) if canon is not None else ()
         except STORE_FAILURES:
             # Unreadable canonical store: nothing is proven terminal, so nothing is settled.
-            logger.debug('Responses identity settlement skipped: the store of %s is unreadable', scope.profile_dir,
-                         exc_info=True)
+            logger.debug('Responses identity settlement skipped: the store of %s is unreadable', self._home, exc_info=True)
             return
         from gateway.platforms.api_server_response_identity import durable_response_id
         self._conn.executemany(
@@ -251,7 +332,10 @@ class ResponseStore:
             self._conn.execute(f'DELETE FROM {table} WHERE {column} IN ({keys})', params)
         return self._conn.execute(f'DELETE FROM response_keys WHERE request_key IN ({keys})', params).rowcount
 
-    def _evict_and_commit(self) -> None:
+    def _evict_and_commit(self, *, ask: bool = True) -> set[str]:
+        """The bounds and the deleted sessions' bodies, then the commit -> the ids dropped for a deleted session.
+        Without *ask* it leaves what needs ``state.db`` to the write that follows."""
+        dropped = self._drop_deleted() if ask else set()
         count = self._conn.execute("SELECT COUNT(*) FROM responses").fetchone()[0]
         if count > self._max_size:
             evict_ids = [row[0] for row in self._conn.execute(
@@ -262,7 +346,8 @@ class ResponseStore:
                 # Conversation mappings pointing at evicted responses go too.
                 self._conn.execute(f"DELETE FROM conversations WHERE response_id IN ({placeholders})", evict_ids)
                 self._conn.execute(f"DELETE FROM responses WHERE response_id IN ({placeholders})", evict_ids)
-        self._settle_terminal_admissions(time.time())
+        if ask:
+            self._settle_terminal_admissions(time.time())
         excess = self._conn.execute(
             'SELECT COUNT(*) FROM response_keys WHERE settled_at IS NOT NULL').fetchone()[0] - self._identity_bound()
         if excess > 0:
@@ -270,7 +355,29 @@ class ResponseStore:
             # A late observer of an already-retired key may have re-allocated derivative rows.
             for table in ('response_output_order', 'response_admissions'):
                 self._conn.execute(f'DELETE FROM {table} WHERE request_key NOT IN (SELECT request_key FROM response_keys)')
+        if dropped:
+            mark_scrub_due(self._conn)
         self._conn.commit()
+        if dropped:
+            self.scrub()
+        return dropped
+
+    @_locked
+    def scrub(self) -> None:
+        """Take text a user's delete removed out of the ``-wal`` too."""
+        if self._db_path is not None:
+            scrub(self._conn, "response_store.db")
+
+    @_locked
+    def scrub_if_due(self) -> None:
+        """The minute timer's turn at the ``-wal`` a delete could not empty."""
+        scrub_if_due(self._conn, "response_store.db")
+
+    @_locked
+    def has_answer(self, response_id: str) -> bool:
+        """Whether a body with an answer is stored under the id. Nothing of it is served, so ``state.db`` is not asked."""
+        return self._conn.execute(f"SELECT 1 FROM responses WHERE response_id=? AND {_RECORD}') IS NOT NULL",
+                                  (response_id,)).fetchone() is not None
 
     @_locked
     def bind_request_key(self, key: str, fingerprint: str, *, model=None) -> bool:
@@ -344,12 +451,14 @@ class ResponseStore:
     @_locked
     def delete(self, response_id: str) -> bool:
         """Remove a response, conversation mappings to it and its settled Idempotency-Key
-        identity (replay record included). True if anything was found and deleted."""
+        identity (replay record included); their text leaves the ``-wal`` too. True if anything was found and deleted."""
         self._conn.execute("DELETE FROM conversations WHERE response_id = ?", (response_id,))
         cursor = self._conn.execute("DELETE FROM responses WHERE response_id = ?", (response_id,))
         self._settle_terminal_admissions(time.time())
         forgotten = self._forget_identities('response_id = ?', (response_id,))
+        mark_scrub_due(self._conn)
         self._conn.commit()
+        self.scrub()
         return cursor.rowcount > 0 or forgotten > 0
 
     @_locked

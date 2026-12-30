@@ -12,7 +12,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol
 
 from hermes_scope import carry as ctx_bound
 
@@ -153,6 +153,10 @@ class MemoryProvider(ABC):
     # PRE_COMPRESS_CHECKPOINT_API_VERSION; 1 = best-effort legacy.
     pre_compress_checkpoint_api_version = 1
 
+    # {tool: its arguments that replace stored text}. MemoryManager masks credentials and card numbers in tool
+    # arguments; for these it refuses the call instead, or the mask would take the place of the old text.
+    exact_text_args: Mapping[str, tuple[str, ...]] = {}
+
     @property
     @abstractmethod
     def name(self) -> str:
@@ -217,8 +221,8 @@ class MemoryProvider(ABC):
         turn_author: Optional[dict[str, Any]] = None,
     ) -> None:
         """Persist a completed turn (non-blocking). ``messages`` is the OpenAI-style list so far.
-        ``turn_author`` (``{"id", "name", "is_bot"}``) is who wrote the user side (``names`` too when
-        several people did); the manager sends it only to signatures that accept it."""
+        ``turn_author`` (``{"id", "name", "is_bot"}``) is who wrote the user side (``names`` and
+        ``senders``, ``(id, name)`` each and ``True`` behind a bot's, too when several did); the manager sends it only to signatures that accept it."""
 
     @abstractmethod
     def get_tool_schemas(self) -> list[dict[str, Any]]:

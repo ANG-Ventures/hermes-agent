@@ -19,6 +19,7 @@ from ..core.identity import JsonValue, SessionId
 from .search import SenderScope
 
 __all__ = [
+    "AFTER_TURN_ROWS_PREFIX",
     "ACTIVITY_DESCRIPTION_MAX",
     "ACTIVITY_PROVENANCES",
     "ACTIVITY_PROVENANCE_UNKNOWN",
@@ -152,9 +153,13 @@ RETAG_GATE_PREFIX = "kanban_worker_source_retagged:"
 #: ``:``, then a colon-free route digest. A session delete drops the chat's records.
 PROVIDER_OUTAGE_PREFIX = "provider_outage:"
 
-#: State-meta key prefixes, before the session id, of what the user wrote for one chat: its ``/goal``, its ``/loop`` and
-#: the ``/heartbeat`` older builds stored. A session delete drops them.
-SESSION_TEXT_PREFIXES = ("goal:", "loop:", "heartbeat:")
+#: State-meta key prefix, before the session id, of the rows written to it that wait for the conversation's
+#: running turn to end (``append_outside_turn``).
+AFTER_TURN_ROWS_PREFIX = "after_turn_rows:"
+
+#: State-meta key prefixes, before the session id, of one chat's text: its ``/goal``, its ``/loop``, the ``/heartbeat``
+#: older builds stored and its waiting rows. A session delete drops them.
+SESSION_TEXT_PREFIXES = ("goal:", "loop:", "heartbeat:", AFTER_TURN_ROWS_PREFIX)
 RETAG_SOURCE_FROM = "cli"
 RETAG_SOURCE_TO = "kanban"
 

@@ -63,6 +63,19 @@ _MAX_INFLIGHT_CALLS = 16
 
 
 
+def _would_mask(args: dict[str, Any], names: tuple[str, ...]) -> bool:
+    """Whether the archival scrub or the card mask changes one of these arguments. They are stored as text: one word
+    and a text that begins with ``data:`` are checked too."""
+    from agent.redact_cards import card_knob, mask_card_numbers
+    texts = [str(args[n]) for n in names if n in args]
+    return any(_scrub(t) != t or (card_knob("mask_card_numbers_memory_capture") and mask_card_numbers(t) != t) for t in texts)
+
+
+def _masked_text_refused(tool_name: str) -> str:
+    return (f"not applied: an argument of {tool_name} holds a credential, a link with one in it, or a card number, and this tool "
+            "replaces stored text by exactly what it is given. Name where the secret is kept instead.")
+
+
 def _note_card_masked(result: Any) -> Any:
     """A memory tool result with a plain note that card numbers in the call were masked (t_0171c33b)."""
     note = "A card number in this call was masked to its last four digits before it reached memory; anything this call saved holds the masked number."
@@ -292,6 +305,7 @@ class MemoryManager:
         # construction path keeps writing.
         self._agent_context = "primary"
         self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
+        self._chat_shared = False  # the last turn said several people write there: a group DM has chat_type "dm"
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -325,7 +339,7 @@ class MemoryManager:
         provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
         gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
         that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
-        return self._chat_type not in ("", "dm") and not in_owner_home(self._bound_scope, group_memory_capture)()
+        return (self._chat_shared or self._chat_type not in ("", "dm")) and not in_owner_home(self._bound_scope, group_memory_capture)()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or
@@ -440,8 +454,8 @@ class MemoryManager:
     # ``[<sender>]`` prefix in group chats. Judging recall gates or embedding capture on the
     # decorated text instead of the user's words breaks both (observed live 2026-08-08, fork #518).
     @staticmethod
-    def _strip_skill_scaffolding(text: str):
-        return extract_user_instruction_from_skill_message(MemoryManager._strip_harness_metadata(text))
+    def _strip_skill_scaffolding(text: str, *, labelled: Optional[bool] = None):
+        return extract_user_instruction_from_skill_message(MemoryManager._strip_harness_metadata(text, labelled=labelled))
 
     _HARNESS_LEADING_PATTERNS = (
         re.compile(r"^\[\w{3} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [^\]\n]{1,8}\]\s*"),
@@ -451,10 +465,12 @@ class MemoryManager:
     )
     # "[IMPORTANT: ...]" opens skill scaffolding or a typed look-alike, never a sender name.
     _HARNESS_SENDER_PREFIX = re.compile(r"^\[(?!IMPORTANT: )[^\]\n]{1,80}\] ")
+    _HARNESS_SENDER_LABEL = re.compile(r"^\[(?!IMPORTANT: )[^\]\n]+\] ")   # known to be one: a batch's names have no limit
 
     @staticmethod
-    def _strip_harness_metadata(text: str) -> str:
-        """Remove gateway per-turn decoration, returning the user's own text.
+    def _strip_harness_metadata(text: str, *, labelled: Optional[bool] = None) -> str:
+        """Remove gateway per-turn decoration, returning the user's own text. *labelled*: whether the gateway put a
+        ``[Name]`` in front of it. False: a leading bracket is the user's. None (not said): only a short one goes.
 
         Fail-safe: any error — or a strip that would leave nothing — returns
         the input unchanged (better to gate on decorated text than to lose the
@@ -478,7 +494,8 @@ class MemoryManager:
                         cleaned = cleaned[m.end():]
                         stripped_something = True
             cleaned = cleaned.lstrip()
-            m = MemoryManager._HARNESS_SENDER_PREFIX.match(cleaned)
+            label = MemoryManager._HARNESS_SENDER_LABEL if labelled else MemoryManager._HARNESS_SENDER_PREFIX
+            m = label.match(cleaned) if labelled is not False else None
             if m:
                 cleaned = cleaned[m.end():]
             cleaned = cleaned.strip()
@@ -614,33 +631,43 @@ class MemoryManager:
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
-                 turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None) -> None:
+                 turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
+                 turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None,
+                 turn_labelled: Optional[bool] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
-        ``turn_author``, ``turn_user_at`` (when this turn's user message arrived) and ``turn_is_machinery`` (the
-        runtime wrote the user side, not ``turn_author``) reach only providers whose ``sync_turn`` accepts them.
+        ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
+        runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
+        each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``:
+        whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
+        self._chat_shared = bool(turn_shared)   # per turn: a room whose members could not be counted is shared for that turn
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
-        clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
+        clean_user_content = self._strip_skill_scaffolding(user_content, labelled=turn_labelled) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
         redacted_messages = None  # never the raw transcript
+        if turn_speakers:
+            turn_speakers = [{**{k: v for k, v in s.items() if k != "labelled"}, "text": self._strip_skill_scaffolding(
+                s["text"], labelled=turn_labelled if s.get("labelled") else False) or ""} for s in turn_speakers]
+        labels = (turn_author, turn_speakers)
         if messages is not None and any(self._may_take_messages(p) for p in providers):
-            clean_user_content, assistant_content, redacted_messages, turn_author = _redact_for_provider(
-                clean_user_content, assistant_content, messages, labels=(turn_author,))
+            clean_user_content, assistant_content, redacted_messages, turn_author, turn_speakers = _redact_for_provider(
+                clean_user_content, assistant_content, messages, labels=labels)
         else:
-            clean_user_content, assistant_content, turn_author = _redact_for_provider(
-                clean_user_content, assistant_content, unsent=messages, labels=(turn_author,))
+            clean_user_content, assistant_content, turn_author, turn_speakers = _redact_for_provider(
+                clean_user_content, assistant_content, unsent=messages, labels=labels)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
-                           "turn_is_machinery": turn_is_machinery}
+                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: dict[str, Any] = {"session_id": session_id}
@@ -811,6 +838,7 @@ class MemoryManager:
         accepted = self._tool_call_keywords(provider)
         if accepted is not None:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
+        given = args
         args = _redact_for_provider(args, urls=False)  # the provider may fetch a URL argument
         from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
         # t_0171c33b: card numbers in a memory tool call (a saved fact, a search) are masked before any provider.
@@ -819,6 +847,8 @@ class MemoryManager:
         try:
             from agent.redact_cards import card_knob, mask_card_numbers
             card_masked = False
+            if _would_mask(given, getattr(provider, "exact_text_args", {}).get(tool_name, ())):
+                return tool_error(_masked_text_refused(tool_name))
             if isinstance(args, dict) and card_knob("mask_card_numbers_memory_capture"):
                 masked_args = {k: mask_card_numbers(v) if isinstance(v, str) and len(v.split()) > 1 else v
                                for k, v in args.items()}

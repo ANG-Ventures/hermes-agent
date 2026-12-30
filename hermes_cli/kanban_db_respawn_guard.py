@@ -10,6 +10,7 @@ keep reading/patching ``kanban_db_dispatch.check_respawn_guard``.
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -19,6 +20,8 @@ from typing import Iterator
 from typing import Optional
 
 from hermes_cli import kanban_loop_host as _klh
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import _PrStateResolver
@@ -169,6 +172,8 @@ def check_respawn_guard(
     reset the task to ``ready`` only after verifying the lock is
     genuinely dead (no live PID on this host).
     """
+    from . import kanban_db_waits as waits
+
     row = conn.execute(
         "SELECT last_failure_error, next_eligible_at FROM tasks WHERE id = ?",
         (task_id,),
@@ -177,21 +182,22 @@ def check_respawn_guard(
         return None
 
     now = int(time.time())
+    reason, rows, writable = _spawn_check(conn, task_id, lane, detail, now)
 
-    # 0. Same-incident overlap hold (t_ba30f0de). A card minted while another
-    #    session's card for the same incident was <30 min old waits in ready
-    #    for 10 min so the minting session can merge or withdraw it. An
-    #    operator requeue verb after the hold releases it early.
-    if lane == "ready":
-        from . import kanban_overlap as _kov
+    def finish(reason, **hold):
+        # Dispatch resolves stale ownership after this check. Keep the same wait
+        # until the reassignment or refusal event records its final decision.
+        if writable and not (reason is None and detail and detail.get("pr_owner_stale")):
+            try:
+                waits.sync_spawn(conn, task_id, rows, hold)
+            except (sqlite3.Error, ValueError) as exc:
+                _log.warning("spawn wait update failed for %s: %s", task_id, exc)
+                if waits.mode() == "on":
+                    return "waits_unreadable"
+        return reason
 
-        hold_until = _kov.overlap_hold_until(
-            conn, task_id, _kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS,
-        )
-        if hold_until is not None and now < hold_until:
-            if detail is not None:
-                detail["eligible_at"] = hold_until
-            return "overlap_hold"
+    if reason:
+        return finish(reason)
 
     # 0b. One running card per PR (t_cb70d390). A fresh owner holds the card;
     #     a stale one (run, heartbeat and PR head all >2 h old) is left in
@@ -208,12 +214,12 @@ def check_respawn_guard(
                     pr=fresh[0]["pr"], owner=fresh[0]["task_id"],
                     pr_owner=fresh[0]["pr_owner"], hold=_kpo.describe(fresh[0]),
                 )
-            return _kpo.GUARD_REASON
+            return finish(_kpo.GUARD_REASON, kind="pr_owner", target=fresh[0]["task_id"])
         if owners:
             if detail is None:
                 # No out-param means nobody can reclaim the stale owner:
                 # hold rather than spawn a second writer beside it.
-                return _kpo.GUARD_REASON
+                return finish(_kpo.GUARD_REASON, kind="pr_owner", target=owners[0]["task_id"])
             detail["pr_owner_stale"] = owners
 
     # 1. Rate-limit cooldown. The most recent run ended ``rate_limited``
@@ -232,7 +238,7 @@ def check_respawn_guard(
     #    to the provider lane the task was on when it hit it.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, error, metadata FROM task_runs "
+        "SELECT id, outcome, ended_at, error, metadata FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -257,12 +263,13 @@ def check_respawn_guard(
             if failed_at is not None and (now - failed_at) < rl_cooldown:
                 if detail is not None:
                     detail.update(recorded_at=failed_at, eligible_at=failed_at + rl_cooldown)
-                return "infrastructure_cooldown"
+                return finish("infrastructure_cooldown", kind="cooldown", target=str(latest_run["id"]),
+                              run_id=latest_run["id"], due_at=failed_at + rl_cooldown)
     if latest_outcome in ("rate_limited", "infra_unavailable"):
         if failed_at is not None and _kb._respawn_guard_failure_reset_after(
             conn, task_id, failed_at,
         ):
-            return None
+            return finish(None)
         eligible_at = _kb._respawn_guard_eligible_at(
             row["next_eligible_at"], failed_at, rl_cooldown,
         )
@@ -283,13 +290,14 @@ def check_respawn_guard(
                 )
                 if streak > 1:
                     detail["backoff_streak"] = streak
-            return "rate_limit_cooldown"
+            return finish("rate_limit_cooldown", kind="cooldown", target=str(latest_run["id"]),
+                          run_id=latest_run["id"], due_at=int(eligible_at))
         # Cooldown elapsed (or disabled) — allow the respawn. Return early
         # so the blocker_auth check below doesn't catch the rate-limit text
         # we stamped on the task; this path intentionally retries forever
         # (cheaply, spaced by the cooldown) until quota returns or a real
         # crash/completion supersedes it.
-        return None
+        return finish(None)
 
     # 2. Quota / auth blocker: retrying immediately will not help. The
     #    stamped text is only evidence while it is CURRENT:
@@ -315,29 +323,29 @@ def check_respawn_guard(
             latest_outcome is not None
             and latest_outcome not in _kb._RESPAWN_GUARD_FAILURE_OUTCOMES
         ):
-            return None
+            return finish(None)
         if failed_at is not None and _kb._respawn_guard_failure_reset_after(
             conn, task_id, failed_at,
         ):
-            return None
+            return finish(None)
         eligible_at = _kb._respawn_guard_eligible_at(
             row["next_eligible_at"], failed_at, rl_cooldown,
         )
         if eligible_at is not None and now >= int(eligible_at):
-            return None
+            return finish(None)
         if detail is not None:
             detail.update(
                 error=err,
                 recorded_at=failed_at,
                 eligible_at=int(eligible_at) if eligible_at is not None else None,
             )
-        return "blocker_auth"
+        return finish("blocker_auth")
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR
     # URL comment are the canonical *inputs* to a review handoff (worker
     # opened a PR, then requested review), not signals of duplicate work.
     if lane == "review":
-        return None
+        return finish(None)
 
     # 3. Completed run within guard window — proof of recent success.
     #    Exception: an explicit re-queue AFTER that success (an operator
@@ -350,7 +358,7 @@ def check_respawn_guard(
         "AND outcome IN " + _kb._SUCCESS_RUN_OUTCOMES_SQL)), default=None)
     if success is not None and not any(_rows_since(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
-        return "recent_success"
+        return finish("recent_success")
 
     # 4. Recent GitHub PR comments. Guard while ANY referenced PR is open,
     #    unparseable, unqueryable, or beyond this tick's query budget. The
@@ -359,17 +367,34 @@ def check_respawn_guard(
     #    comment means the open PR is the fix-round target, not duplicate
     #    work. Worker dependency_wait followed by promotion grants the same
     #    one-shot continuation. Both are consumed by the next spawn.
+    from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs, record_switch
+
+    mode = record_switch.mode("prs")
+    owned = {}
+    last_link = 0
+    if mode != "off":
+        for link in prs.prs_for_card(task_id, conn=conn):
+            if link.role == prs.IMPLEMENTS:
+                last_link = max(last_link, link.created_at)
+                owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
+    owned_comment_id = 0
     assignee_row = conn.execute(
         "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     assignee = str(assignee_row["assignee"] or "") if assignee_row else ""
     for commented_at, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                       cols=", body, author", unreadable=now):  # duplicate-PR risk: fail closed
+                                       cols=", body, author, id", unreadable=now):  # duplicate-PR risk: fail closed
         body = _kb._lossy_text(c["body"]) or ""
         found = [match.group(0) for match in _RESPAWN_GUARD_PR_URL_RE.finditer(body)]
+        if mode == "on":
+            # Comments still date handoffs, but an unrelated mention cannot
+            # supersede a send-back or nominate work for automatic landing.
+            found = [url for url in found if (key := _kb._parse_github_pr_url(url))
+                     and prs._key(*key) in owned]
         if found:
+            owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
             # Only the assignee's own PR comment (or the kernel's completion
             # routing comment, author ``kanban``) can supersede a handoff: the
@@ -379,9 +404,22 @@ def check_respawn_guard(
             # active_pr and paged #alerts (t_da538470).
             if c["author"] in {assignee, "kanban"} - {""}:
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
+    if mode == "on":
+        newest_pr_comment_at = max(newest_pr_comment_at, last_link)
+        pr_urls = list(owned.values())
+    elif mode == "shadow":
+        legacy = set()
+        for url in pr_urls:
+            key = _kb._parse_github_pr_url(url)
+            legacy.add(f"https://github.com/{key[0].lower()}/pull/{key[1]}" if key else "unparseable")
+        op.compare_prs(task_id, "respawn_candidates", sorted(legacy), sorted(owned.values()))
     if pr_urls:
-        if _kb._unused_operator_intent_after_pr(conn, task_id):
-            return None
+        if mode == "on":
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id, (owned_comment_id, newest_pr_comment_at))
+        else:
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id)
+        if resume:
+            return finish(None)
         # A handoff AFTER the assignee's newest PR comment (operator reassign
         # to a different profile, reviewer changes_requested, a ``sendback``
         # from a PR producer (Forge L0 §2.4), review reopen) names the profile
@@ -392,20 +430,24 @@ def check_respawn_guard(
                 conn, "task_events", task_id, newest_pr_comment_at,
                 "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')",
                 cols=", kind, payload", strict=True)):
-            return None
+            return finish(None)
         resolver = pr_state_resolver or _kb._PrStateResolver()
         for url in dict.fromkeys(pr_urls):
             parsed = _kb._parse_github_pr_url(url)
             if parsed is None:
                 if detail is not None:
                     detail.update(pr=url, pr_state="unparseable")
-                return "active_pr"
+                return finish("active_pr")
             repo, number = parsed
             state = resolver.resolve(repo, number)
             if state in {"MERGED", "CLOSED"}:
                 continue
             # Another card's PR mentioned here is not this card's work.
-            if _kb._pr_belongs_to_other_card(repo, number, task_id):
+            row_owned = prs._key(repo, number) in owned
+            other = mode != "on" and _kb._pr_belongs_to_other_card(repo, number, task_id)
+            if mode == "shadow":
+                op.compare_prs(task_id, "respawn_other", other, not row_owned)
+            if other:
                 continue
             health = _kb._PR_MERGE_HEALTH_CACHE.get((repo.lower(), int(number))) or {}
             merge_state = health.get("merge_state")
@@ -427,17 +469,17 @@ def check_respawn_guard(
                     pr=f"https://github.com/{repo}/pull/{number}",
                     pr_state=state or "unknown",
                     hold=hold,
-                    # Only a PR whose head branch names THIS card may be
-                    # landed automatically (Prism #1545 cd0457757028).
-                    pr_owned=_kb._pr_owned_by_card(repo, number, task_id),
+                    pr_owned=row_owned if mode == "on" else _kb._pr_owned_by_card(repo, number, task_id),
                 )
+                if mode == "shadow":
+                    op.compare_prs(task_id, "respawn_owned", detail["pr_owned"], row_owned)
                 if merge_state:
                     detail["merge_state"] = merge_state
                 if fixable is not None:
                     detail["pr_needs"] = fixable
-            return "active_pr"
+            return finish("active_pr")
 
-    return None
+    return finish(None)
 
 
 # Before every other rule: a loop of the card that its dead stub never stopped may still work (t_49ce70da).
@@ -449,6 +491,38 @@ _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_
 # Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together
 # with closing the run: when such a run carries no text of its own, the stamp stands in for it.
 _STAMPING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up", "provider_rejected"})
+
+
+def _spawn_check(conn, task_id, lane, detail, now):
+    from . import kanban_db_waits as waits, kanban_overlap as overlap
+
+    mode = waits.mode() if lane == "ready" else "off"
+    kinds = _kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS
+    until = None
+    if lane == "ready" and mode != "on":
+        until = overlap.overlap_hold_until(conn, task_id, kinds)
+    rows = ()
+    writable = False
+    if mode != "off":
+        try:
+            rows = waits.open_waits(conn, task_id, scope="spawn")
+            writable = not conn.execute("PRAGMA query_only").fetchone()[0]
+            deadline = waits.spawn_deadline(conn, task_id, rows, now, kinds, writable)
+            if mode == "on":
+                until = deadline
+            elif deadline != (until if until and until > now else None):
+                _log.warning("shadow overlap %s: event=%s wait=%s", task_id, until, deadline)
+        except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
+            _log.warning("%s spawn waits unreadable for %s: %s", mode, task_id, exc)
+            if mode == "on":
+                return "waits_unreadable", (), False
+            writable = False
+    if until is not None and now < until:
+        if detail is not None:
+            detail["eligible_at"] = until
+        return "overlap_hold", rows, writable
+
+    return None, rows, writable
 
 
 def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional[str]:

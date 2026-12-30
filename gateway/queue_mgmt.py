@@ -538,6 +538,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         try:
             ev.text = op.text  # D19: text only; attachments stay
             ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
+            inbound_record.mark_edited(ev)
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):

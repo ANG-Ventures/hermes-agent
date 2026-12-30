@@ -170,14 +170,21 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
             if row is None or row["status"] != "running" or row["current_run_id"] != int(run_id):
                 return None
             if prior_reroutes(conn, task_id) == 0:
-                body = _with_requires_line(row["body"], cap, f"re-routed after {token} on {host or 'a pool host'}")
+                from hermes_cli import kanban_db_attrs as attrs, record_switch
+                reason = f"re-routed after {token} on {host or 'a pool host'}"
+                rows_only = record_switch.mode("placement") == "on"
+                body = row["body"] if rows_only else _with_requires_line(row["body"], cap, reason)
+                if rows_only or record_switch.mode("attrs") != "off":
+                    if cap not in attrs.requirements(conn, task_id).hard:
+                        attrs.set_attr(conn, task_id, "requires", cap, source="reroute", reason=reason)
                 # A reviewer run goes back to the review queue, never to ready (#1963 Prism).
                 back_to = kb._retry_status_for_run(conn, task_id, int(run_id))
                 conn.execute(
                     "UPDATE tasks SET status = ?, body = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL WHERE id = ? AND current_run_id = ?",
                     (back_to, body, task_id, int(run_id)))
-                kb.sync_body(conn, task_id, body)
+                if not rows_only:
+                    kb.sync_body(conn, task_id, body)
                 kb._end_run(conn, task_id, outcome=REROUTE_OUTCOME, status=REROUTE_OUTCOME,
                             summary=message.split("\n", 1)[0])
                 kb._append_event(conn, task_id, REROUTE_EVENT,
@@ -185,9 +192,9 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                                   "to": back_to,
                                   **({"cause": absent_cause(message)} if absent_cause(message) else {})},
                                  run_id=int(run_id))
-                kb.add_comment(conn, task_id, "dispatcher",
-                               f're-routed: {cap}, ran on {host}; I added a "requires: {cap} (...)" line to the body. '
-                               f"Delete that line to undo.")
+                undo = (f"undo with `kanban attr rm {task_id} requires {cap}`." if rows_only else
+                        f'I added a "requires: {cap} (...)" line to the body. Delete that line to undo.')
+                kb.add_comment(conn, task_id, "dispatcher", f"re-routed: {cap}, ran on {host}; {undo}")
                 decided = "rerouted"
         if decided:
             return decided
@@ -335,14 +342,14 @@ def snapshot_map(snapshot: Tuple[Optional[bytes], Optional[bytes]]):
     return khc.map_from_bytes(*snapshot)
 
 
-def hard_requirements(cmap, body: Optional[str], skills: Iterable[str]) -> List[str]:
+def hard_requirements(cmap, body: Optional[str], skills: Iterable[str], *, requirements=None) -> List[str]:
     """Declared + attached-skill capabilities (HARD, s2.2) under ``cmap``. A word the map
     does not define stays ``unknown:<word>`` (F4): an unresolved requirement is still a
     requirement, never read as "needs nothing" (470af3484c95). [] for an absent/invalid map."""
     from hermes_cli import kanban_host_capabilities as khc
     if cmap is None or not cmap.valid:
         return []
-    reqs, _none = khc.derive(body, skills, cmap)
+    reqs, _none = khc.derive(body, skills, cmap, requirements=requirements)
     return sorted({r.cap for r in reqs if r.strength == khc.HARD})
 
 
@@ -498,7 +505,7 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
     # the exit seam; the env record may since have been dropped or rewritten (0c0e383033ed). An
     # explicit ``environ`` is a complete fixture and speaks for itself.
     host = (kwh.BOOT_PLACED_HOST if environ is None else None) or record.get("host")
-    if not kwh.is_pool_host(host):
+    if host is None or not kwh.is_pool_host(host):
         return None
     if record.get("host") != host:
         record = {}         # a stamp for another (or no) placement is not trusted: re-derive
@@ -509,7 +516,12 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
     own = conn is None
     conn = kb.connect() if own else conn
     try:
+        from hermes_cli.kanban_db_attrs import from_attrs
+        from hermes_cli.kanban_records import placement_attrs_for_edit
         row = conn.execute("SELECT body, skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        # The body hash cannot attest to row-only edits. Re-derive on every row-mode boot.
+        declared = placement_attrs_for_edit(conn, task_id) if row else None
+        requirements = None if declared is None else from_attrs(declared)
     finally:
         if own:
             conn.close()
@@ -524,7 +536,9 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
 
     def check(snapshot):
         cmap = snapshot_map(snapshot)
-        if (isinstance(stamped, list) and record.get(ROUTE_HASH_KEY)
+        if requirements is not None:
+            reqs = hard_requirements(cmap, row["body"], skills, requirements=requirements)
+        elif (isinstance(stamped, list) and record.get(ROUTE_HASH_KEY)
                 == route_hash(row["body"], skills, fleet_dir, snapshot=snapshot)):
             reqs = [c for c in stamped if isinstance(c, str)]
         else:

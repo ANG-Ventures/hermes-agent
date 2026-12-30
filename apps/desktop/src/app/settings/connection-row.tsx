@@ -13,6 +13,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { Tip } from '@/components/ui/tooltip'
 import type { DesktopConnectionKind, DesktopRegistryConnection } from '@/global'
 import { useI18n } from '@/i18n'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { sameBackendPeerLabel } from '@/lib/connection-display'
 import { triggerHaptic } from '@/lib/haptics'
 import { Check, Cloud, Globe, Loader2, Monitor, MoreHorizontal, Pencil, RefreshCw, Terminal, Trash2 } from '@/lib/icons'
@@ -174,7 +175,8 @@ function PortalConnectionRow({ cloudOrigin, isCurrent, kindMeta, peerHint, ...ac
     cloudOrigin
       ? cloudCopy.rowTeam(accountTeamName(cloudOrigin.account))
       : connectionAddress(conn) || kindMeta[conn.kind].desc,
-    machineVersionLine(version, versionCopy),
+    // A managed build never asks a machine for its version (the answer is its update check).
+    adminManagesUpdates() ? null : machineVersionLine(version, versionCopy),
     agents === null ? null : pages.gateway.agents(agents),
     conn.kind === 'ssh' && conn.agentExec ? agentToolsCopy.rowBadge : null,
     isPrimary ? s.primaryPill : null,

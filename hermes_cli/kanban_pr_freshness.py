@@ -63,6 +63,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, ci_statuses, is_review_run, newest_is_review
+
 _log = logging.getLogger(__name__)
 
 STALE_BEHIND_MAX = 20
@@ -166,13 +168,22 @@ def _default_gh() -> Optional[GhFn]:
     return gh_api
 
 
+CHECK_PAGES = 10
+
+
 def _check_runs(gh: GhFn, repo: str, sha: str):
-    """One check-runs snapshot for ``sha``: the list, or None when unreadable."""
-    runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-    items = (runs or {}).get("check_runs")
-    if not isinstance(items, list) or not all(isinstance(r, dict) for r in items):
-        return None
-    return items
+    """One check-runs snapshot for ``sha``, without the review App's own run (a review is not CI): the whole list, or
+    None when unreadable or longer than CHECK_PAGES pages (a red run past the cut must not read green)."""
+    items: list = []
+    for page in range(1, CHECK_PAGES + 1):
+        runs = gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100" + (f"&page={page}" if page > 1 else "")) or {}
+        got = runs.get("check_runs")
+        if not isinstance(got, list) or not all(isinstance(r, dict) for r in got):
+            return None
+        items += got
+        if len(got) < 100 or len(items) == runs.get("total_count"):
+            return [r for r in items if not is_review_run(r)]
+    return None
 
 
 _UNREAD = object()
@@ -187,8 +198,6 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         items = _check_runs(gh, repo, sha)
     if not isinstance(items, list):
         return "check-runs unreadable"
-    if not items:
-        return "no check runs"
     red, pending = [], []
     for run in items:
         if not isinstance(run, dict):
@@ -203,8 +212,21 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         parts.append("red: " + ", ".join(sorted(set(red))[:5]))
     if pending:
         parts.append("pending: " + ", ".join(sorted(set(pending))[:5]))
-    status = gh(f"repos/{repo}/commits/{sha}/status")
-    state = str((status or {}).get("state") or "")
+    status = gh(f"repos/{repo}/commits/{sha}/status?per_page=100")
+    state, current = str((status or {}).get("state") or ""), (status or {}).get("statuses") or []
+    unjudged = all(r.get("conclusion") == "skipped" for r in items)
+    if len(current) < 100 and any(s.get("context") == REVIEW_CONTEXT for s in current):
+        # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status, and only it
+        # holds a red `prism` of someone else under a newer one of the App.
+        rows = (gh(f"repos/{repo}/commits/{sha}/statuses?per_page=100", "--jq", "{statuses: .}") or {}).get("statuses")
+        mine = newest_is_review(rows)
+        if mine:
+            current = ci_statuses(current, rows)
+            state = ci_state(current)
+        elif mine is None and state == "success":
+            parts.append("commit status list unreadable")
+    if unjudged and all(str(s.get("context")).startswith("fleet/") for s in current):  # the landing lane's own posts
+        return "no CI result: every check run was skipped" if items else "no check runs"
     # "pending" with zero statuses is GitHub's shape for "no legacy statuses".
     if state in ("failure", "error") or (state == "pending" and (status or {}).get("total_count")):
         parts.append(f"commit status {state}")
@@ -333,10 +355,19 @@ def handoff_refs(metadata=None, survivor_pr=None) -> list:
 
 
 def _owns_draft(ref, pr: dict, task_id: str) -> bool:
-    """The worker's own draft: head branch names THIS card and the repo is a worker-draft repo."""
-    from hermes_cli.kanban_open_pr import branch_names_card
+    return _owns_pr(ref, pr, task_id) and _unread_refuses(ref)
+
+
+def _owns_pr(ref, pr: dict, task_id: str) -> bool:
+    from hermes_cli.kanban_open_pr import branch_names_card, read_prs
+    from hermes_cli.kanban_records_prs import implementer_card
+
+    def owns():
+        row = implementer_card(ref.repo, ref.number)
+        return row is not None and row.task_id == task_id
+
     head_ref = str(((pr.get("head") or {}).get("ref")) or "")
-    return branch_names_card(head_ref, task_id) and ref.repo.casefold() in worker_draft_repos()
+    return read_prs(task_id, f"draft:{ref}", lambda: branch_names_card(head_ref, task_id), owns)
 
 
 def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:
@@ -407,8 +438,8 @@ def _lookup_pr(gh: GhFn, ref) -> Optional[dict]:
     return pr if isinstance(pr, dict) else None
 
 
-def _unread_refuses(ref, key: str, armable_keys) -> bool:
-    """An unreadable PR refuses (instead of failing open) only where a worker PR may be a draft: the card's own
+def _unread_refuses(ref, key: str = "", armable_keys=None) -> bool:
+    """Worker draft eligibility, shared by the ownership and unreadable-PR checks. The card's own
     handoff PR (``armable_keys``; None = every ref) in a ``config/worker-pr-draft.json`` repo (t_5c6c67c5)."""
     # Not gated on worker_draft_flip_enabled(): that switch decides only whether we flip, never
     # whether the draft gate opens (Prism 6632d57be41c).
@@ -520,8 +551,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
                 # An explicit draft_ok is the audited override path, unchanged (Prism 400b19850a8f).
             drafts.append(key)
             entry["draft"] = True
-            from hermes_cli.kanban_open_pr import branch_names_card
-            if branch_names_card(str(((pr.get("head") or {}).get("ref")) or ""), task_id):
+            if _owns_pr(ref, pr, task_id):
                 # Prism 759df257d672: this read's head-branch provenance, for a ref whose first lookup failed.
                 report.setdefault("draft_owned", []).append(key)
             if worker_draft_flip_enabled() and _owns_draft(ref, pr, task_id):
@@ -574,12 +604,10 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     if proof is not None:
         # t_3e0a8bd2: the handback's proof as a `worker-proof` PR artifact on each OWN PR, pinned to the head
         # read above and written BEFORE (b) can update-branch it away. Never raises, never refuses.
-        from hermes_cli.kanban_open_pr import branch_names_card
         for ref, key, pr, entry in views:
             head = str(((pr.get("head") or {}).get("sha")) or "")
-            head_ref = str(((pr.get("head") or {}).get("ref")) or "")
             if not head or not (armable_keys is None or key.lower() in armable_keys
-                                or branch_names_card(head_ref, task_id)):
+                                or _owns_pr(ref, pr, task_id)):
                 continue
             try:
                 entry["proof"] = proof(ref.repo, ref.number, head)

@@ -157,14 +157,11 @@ class Settings:
 
 
 def host_root() -> Path:
-    """The root whose config.yaml holds this host's switches. A card's loop on a pool host runs in a
-    throwaway home, ``~/.hermes-worker/runs/<run>/profiles/<name>`` (``kanban_loop_remote.make_home``),
-    whose own root carries no host settings: the host's are in ``~/.hermes-worker`` (t_b1f717cf)."""
-    from hermes_constants import get_default_hermes_root
+    """The root whose config.yaml holds this host's switches: a card's run home on a pool host carries
+    none, the host's are in ``~/.hermes-worker`` (t_b1f717cf)."""
+    from pm.environments import host_root as shared_root
 
-    root = get_default_hermes_root()
-    worker = Path.home() / ".hermes-worker"
-    return worker if root.parent.resolve() == (worker / "runs").resolve() else root
+    return shared_root()
 
 
 def host_config() -> dict:
@@ -1300,9 +1297,59 @@ _KANBAN_CLONE_SERVED = ("--filter=blob:none",)
 
 def kanban_clone_entry(url: str, dest: Optional[str], git_opts: Sequence[str] = (),
                        s: Optional[Settings] = None) -> int:
-    """``hermes kanban clone`` (scope ``kanban_clone``): one branch of a fleet repo unless the caller chose
-    (``kanban_clone.one_branch_opts``). Cache off or out of scope: ``kanban_clone.clone``, no ledger row."""
+    """``hermes kanban clone``: the clone, then hermes-home's untracked roots inside it when it is hermes-home."""
     s = s or settings()
+    rc = _kanban_clone(url, dest, git_opts, s)
+    if rc == 0:
+        home = Path(dest or kanban_clone.default_dest(url))
+        _place_skills(url, home, git_opts, s)
+        _place_browsers(url, home)
+    return rc
+
+
+def _switched_off(key: str) -> bool:
+    kanban = host_config().get("kanban")
+    return isinstance(kanban, dict) and kanban.get(key) is False
+
+
+def _place_browsers(url: str, home: Path) -> None:
+    """hermes-browsers' roots at the clone's own pin. Off: ``kanban.clone_browsers: false`` in the host root config.
+    Not without a pin file (another repo, an older commit, no full working tree), nor over a root the commit carries.
+    A failure is said, never fails the clone."""
+    browsers = kanban_clone.sibling_url(url, kanban_clone.BROWSERS_REPO)
+    if (browsers is None or not (home / kanban_clone.BROWSERS_PIN).is_file()
+            or any(os.path.lexists(home / root) for root in kanban_clone.BROWSERS_ROOTS)
+            or _switched_off("clone_browsers")):
+        return
+    try:
+        kanban_clone.place_browsers(browsers, home)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:   # the clone the caller asked for succeeded
+        print(f"kanban clone: {', '.join(kanban_clone.BROWSERS_ROOTS)} NOT placed in {home} ({exc}); hermes-home tests "
+              f"that import them will fail", file=sys.stderr)
+
+
+def _place_skills(url: str, home: Path, git_opts: Sequence[str], s: Settings) -> None:
+    """Clone hermes-skills' default branch at ``<home>/skills-shared``, as the live tree has it. Off:
+    ``kanban.clone_skills_shared: false`` in the host root config. Not for a clone that asked for no full working
+    tree, nor over a ``skills-shared`` the checked-out commit carries. A failure is said, never fails the clone."""
+    skills = kanban_clone.sibling_url(url, kanban_clone.SKILLS_REPO)
+    target = home / kanban_clone.SKILLS_DIR
+    if skills is None or os.path.lexists(target) or {"--no-checkout", "--sparse"} & set(git_opts):
+        return
+    if _switched_off("clone_skills_shared"):
+        return
+    try:
+        if _kanban_clone(skills, str(target), ["--quiet"], s) != 0:
+            raise RuntimeError("git clone failed")
+        kanban_clone.mark_placed(target)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:   # the clone the caller asked for succeeded
+        print(f"kanban clone: {target} NOT placed ({exc}); hermes-home tests that read it will fail. By hand: "
+              f"hermes kanban clone {kanban_clone.strip_userinfo(skills)} {target}", file=sys.stderr)
+
+
+def _kanban_clone(url: str, dest: Optional[str], git_opts: Sequence[str], s: Settings) -> int:
+    """One repo of ``hermes kanban clone`` (scope ``kanban_clone``): one branch of a fleet repo unless the caller chose
+    (``kanban_clone.one_branch_opts``). Cache off or out of scope: ``kanban_clone.clone``, no ledger row."""
     asked, added = list(git_opts), kanban_clone.one_branch_opts(url, git_opts)
     git_opts = [*asked, *added]
 

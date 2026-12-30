@@ -9,19 +9,27 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
+Every per-file run loads this module as a pytest plugin that records the session's outcomes.
+``retry_alone`` runs a unit the runner stopped once more, and ``retry_failed`` one that failed.
+
+``runner_scratch_root`` is the directory every such process's temp root is made in.
+
 Stdlib only, like the runner: it runs before any test environment exists.
+PYTEST_DONT_REWRITE: a forked child has it imported already, which pytest warns about otherwise.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 # Third-party modules nearly every test file imports. The fork server imports
 # them once; product code and tests/conftest.py stay out so each file imports
@@ -147,6 +155,79 @@ class _ForkedPytest:
             pass
 
 
+# A fleet worker's own temp area: TMPDIR=/wtmp/<4 hex>, a size-capped tmpfs whose sweep removes
+# the folder once the worker's runs have ended.
+_WORKER_RAM_MOUNT = "/wtmp"
+# Room the RAM area must have, both of them; with less, temp roots go to disk.
+_RAM_MIN_FREE_BYTES = 8 * 1024**3
+_RAM_MIN_FREE_SHARE = 0.25
+
+
+def _is_tmpfs_mount(mount: str) -> bool:
+    """Whether *mount* is itself a tmpfs mount point (Linux; False where there is no mountinfo)."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            rows = [line.split() for line in fh]
+    except OSError:
+        return False
+    # Field 5 is the mount point; the type follows the "-" separator. The last row is the top mount.
+    types = [row[row.index("-") + 1] for row in rows if row[4] == mount]
+    return bool(types) and types[-1] == "tmpfs"
+
+
+def _worker_ram_root() -> str | None:
+    """``/wtmp/<hex>/hermes-pytest`` when TMPDIR is in a worker's RAM area with room, else None.
+
+    Always directly under the worker's folder: a runner nested in a test inherits that test's
+    TMPDIR, and roots stacked inside roots would push AF_UNIX test sockets past sun_path. The
+    subfolder is the runner's alone, because the sweep of idle roots deletes what it finds there.
+    """
+    mount = _WORKER_RAM_MOUNT
+    tmpdir = os.path.realpath(os.environ.get("TMPDIR") or os.sep)
+    if not tmpdir.startswith(mount + os.sep) or not _is_tmpfs_mount(mount):
+        return None
+    worker_dir = os.path.join(mount, tmpdir[len(mount) + 1:].split(os.sep, 1)[0])
+    try:
+        usage = shutil.disk_usage(worker_dir)
+        if usage.free < max(_RAM_MIN_FREE_BYTES, usage.total * _RAM_MIN_FREE_SHARE):
+            return None
+        root = os.path.join(worker_dir, "hermes-pytest")
+        os.makedirs(root, exist_ok=True)
+    except OSError:  # the worker's folder is gone or not ours
+        return None
+    return root
+
+
+def runner_scratch_root() -> str:
+    """The directory per-run temp roots are made in, chosen anew for each one.
+
+    A worker's RAM area when it has room (``_worker_ram_root``): a file's temp root is small and
+    gone in seconds, and on disk those writes only wear the drive.
+
+    Else DISK, never the system temp dir: a full-suite run writes
+    gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
+    the FHS disk-backed temp root and is used because the alternatives fail tests that assume
+    the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
+    (~/.cache) the hidden-dir search tests see every fixture as hidden; anything longer than
+    the old /tmp root pushes AF_UNIX test sockets past sun_path.
+
+    The name is per-USER because a fixed literal in a world-writable sticky dir belongs to
+    whoever created it first: a root-owned root (a container or system-service run) makes every
+    later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
+    back that does not need root. Keying by uid means no run is blocked by another's leftovers.
+    """
+    ram_root = _worker_ram_root()
+    if ram_root is not None:
+        return ram_root
+    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
+    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
+        root = os.path.join(tempfile.gettempdir(), name)
+    else:
+        root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
 def start_pytest(
     file: Path, pytest_args: list[str], repo_root: Path, env: dict[str, str], scratch_dir: str,
 ) -> tuple[Any, int | None]:
@@ -191,3 +272,194 @@ def start_pytest(
         return proc, os.getpgid(proc.pid)
     except (ProcessLookupError, PermissionError):
         return proc, None
+
+
+# the runner's name for each outcome, and pytest's
+_OUTCOMES = {"passed": "passed", "failed": "failed", "skipped": "skipped", "errors": "error",
+             "xfailed": "xfailed", "xpassed": "xpassed"}
+
+
+def pytest_addoption(parser: Any) -> None:
+    parser.addoption("--record-outcomes", help="write this session's outcomes here (scripts/run_tests_parallel.py)")
+
+
+def pytest_sessionfinish(session: Any) -> None:
+    """Write pytest's own outcome counts, and the ids of the tests behind them.
+
+    The runner used to read the counts from the last output line that has any, and a test can
+    print one at exit ("cleanup: 1 failed").
+    """
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        return
+
+    def ids(*outcomes: str) -> set[str]:
+        # a collection error is no test: its id never comes back as a passed one
+        return {r.nodeid for o in outcomes for r in reporter.stats.get(o, ()) if r.when != "collect"}
+
+    counts = {ours: len(reporter.stats.get(theirs, ())) for ours, theirs in _OUTCOMES.items()}
+    # a call can pass and its teardown fail or skip: only a test with no other outcome has passed
+    failed = ids("failed", "error")
+    passed = ids("passed", "xpassed") - failed - ids("skipped", "xfailed")
+    record = {**{k: n for k, n in counts.items() if n}, "passed_ids": sorted(passed),
+              "failed_ids": sorted(failed),
+              "uncollected_ids": sorted(r.nodeid for r in reporter.stats.get("error", ()) if r.when == "collect")}
+    path = Path(session.config.getoption("--record-outcomes"))
+    part = path.with_suffix(".part")  # the runner may kill this process at any point
+    part.write_text(json.dumps(record), encoding="utf-8")
+    os.replace(part, path)
+
+
+def read_outcomes(path: Path) -> dict:
+    """What ``pytest_sessionfinish`` wrote to *path*; empty when the session never got there."""
+    return json.loads(path.read_bytes()) if path.is_file() else {}
+
+
+def parse_pytest_summary(output: str) -> dict[str, int]:
+    """Extract per-file test pass/fail/skip counts from pytest output.
+
+    pytest prints a summary line like ``12 passed, 3 skipped, 1 failed in 2.1s``
+    as the last non-empty line before the short test summary.  We scrape that
+    line for the individual counts so the progress display can show test-level
+    granularity instead of just file-level pass/fail.
+
+    Returns a dict with keys ``passed``, ``failed``, ``skipped``, ``errors``,
+    ``xfailed``, ``xpassed`` (only keys found in the output are present).
+    """
+    result: dict[str, int] = {}
+    # Walk backwards from the end — the summary line is always near the tail.
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        # Match "N passed", "N failed", "N skipped", "N errors", "N xfailed", "N xpassed"
+        for m in re.finditer(r"(\d+)\s+(passed|failed|skipped|errors|xfailed|xpassed)", line):
+            result[m.group(2)] = int(m.group(1))
+        # Also match "N error" (singular — pytest uses this sometimes).
+        for m in re.finditer(r"(\d+)\s+error\b", line):
+            result.setdefault("errors", result.get("errors", 0) + int(m.group(1)))
+        if result:
+            # Found the counts line — done.
+            break
+        # Stop at the short test summary header (if any) — everything above
+        # that is individual failure details, not the counts line.
+        if line.startswith("FAILED") or line.startswith("SHORT TEST SUMMARY"):
+            break
+    return result
+
+
+def outcomes_of(rc: int, recorded: dict, output: str) -> dict:
+    """The summary of a run: what pytest *recorded*, or what *output* shows of a run that died before it could.
+
+    ``unrecorded`` marks one that claims to have ended well: its output is no proof (``refuse_unproven_exit_0``).
+    """
+    return recorded or {**parse_pytest_summary(output), **({"unrecorded": 1} if rc in (0, 5) else {})}
+
+
+def _owed(earlier: dict, retry: dict) -> list[str]:
+    """The tests that failed in *earlier* or in *retry* and have not passed since, by exact id.
+
+    A case whose id holds a pid or a time gets another id in the retry, so it stays owed: nothing
+    tells it from a case that is gone.
+    """
+    return sorted({*earlier.get("failed_ids", ())} - {*retry.get("passed_ids", ())} | {*retry.get("failed_ids", ())})
+
+
+def refuse_recorded_failure(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
+    """*rc*, *output* and *summary* of any run, turned into a failure when a hook hid one behind an exit 0."""
+    if rc == 0 and not summary.get("unrecorded") and (summary.get("failed") or summary.get("errors")):
+        return 1, f"(exit 0, but pytest recorded failures: this is no pass)\n{output}", summary
+    return rc, output, summary
+
+
+def refuse_unproven_exit_0(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
+    """*rc*, *output* and *summary* of a first run, turned into a failure when its exit 0 is no pass.
+
+    A test or hook can end the process itself: os._exit(0) before pytest recorded anything, whatever
+    counts it printed, or after pytest recorded a failure.
+    """
+    if rc == 0 and summary.get("unrecorded"):
+        return 1, f"(exited as passed, but pytest died before it recorded any outcome: this is no pass)\n{output}", {"crashed": 1}
+    return refuse_recorded_failure(rc, output, summary)
+
+
+def why_unproven(earlier: dict, retry: dict) -> str:
+    """Why an exit 0 with the summary *retry* does not clear the run that ended in *earlier*; "" when it does.
+
+    Some test must have passed, and every test known to have failed must be among those. A run that
+    was killed or died has no record of its tests, so after one the first half is all there is: any
+    passing test clears it, also when the test that hung or died is skipped or gone.
+    """
+    if not retry.get("passed_ids"):
+        return "no test passed"
+    owed = _owed(earlier, retry)
+    return f"{owed[0]}{f' and {len(owed) - 1} more' if owed[1:] else ''} did not pass" if owed else ""
+
+
+def keep_owed(earlier: dict, output: str, summary: dict, junit: Path | None) -> tuple[str, dict]:
+    """*output* and *summary* of a retry that failed too, with the tests of *earlier* it did not pass.
+
+    Its junit does not name them as failed. Without a junit, no quarantine entry for the tests it
+    does name can excuse the file.
+    """
+    owed = _owed(earlier, summary)
+    if unnamed := sorted({*owed} - {*summary.get("failed_ids", ())}):
+        output = f"{output.rstrip()}\n(failed before this retry and did not pass in it: {', '.join(unnamed)})\n"
+        if junit is not None:
+            junit.unlink(missing_ok=True)
+    return output, {**summary, "failed_ids": owed} if owed else summary
+
+
+def retry_failed(
+    run: Callable[[], tuple[Path, int, str, dict, float]],
+    failed: tuple[int, str, dict],
+    junit: Path | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in *failed*.
+
+    When an exit 0 does not clear it (``why_unproven``), *failed* stands, and *junit* (which the
+    second run overwrites) is put back as the first run left it: the slice verdict reads the
+    failure there. The summary's ``failed_ids`` are the tests a later retry must still pass.
+    """
+    evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
+    _file, exit_code, output, summary, wall = run()
+    rc, output, summary = refuse_recorded_failure(exit_code, output, summary)
+    if rc != exit_code:
+        output = f"{failed[1].rstrip()}\n--- retry output ---\n{output}"
+    if rc != 0:
+        return rc, *keep_owed(failed[2], output, summary, junit), wall
+    why = why_unproven(failed[2], summary)
+    if not why:
+        return rc, output, summary, wall
+    if junit is not None:
+        junit.unlink(missing_ok=True)
+        if evidence is not None:
+            junit.write_bytes(evidence)
+    owed = _owed(failed[2], summary)
+    rc, output, summary = failed
+    output = f"{output.rstrip()}\n(retried: exit 0 but {why}, so this failure stands)\n"
+    return rc, output, {**summary, "failed_ids": owed} if owed else summary, wall
+
+
+def retry_alone(
+    run_once: Callable[..., tuple[Path, int, str, dict, float]],
+    file: Path,
+    stop: dict,
+    repo_root: Path,
+    file_timeout: float,
+    idle_timeout: float | None,
+    junit: Path | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in the summary *stop*.
+
+    An exit 0 that does not clear the stop (``why_unproven``) comes back as the stop it was: rc 124
+    and *stop* itself.
+    """
+    _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
+    rc, output, summary = refuse_recorded_failure(rc, output, summary)
+    if rc != 0:
+        return rc, *keep_owed(stop, output, summary, junit), wall
+    why = why_unproven(stop, summary)
+    if why:
+        return 124, f"({why}, so the stop stands)\n{output}", stop, wall
+    return rc, output, summary, wall

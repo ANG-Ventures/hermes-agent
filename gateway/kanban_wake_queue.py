@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -35,6 +36,9 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from gateway.kanban_watchers_common import _run_in_fresh_context
+from hermes_cli.kanban_identity import actor_evaluation
+from hermes_cli.sqlite_util import is_busy_error
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -211,8 +215,11 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     state = ah.BoomerangWakeState()
     if not event_ids or not state.path.exists():
         return {}
-    with ah._LOCK:
-        claims = state._claims_of(state._read(shared=True))
+    if ah._row_mode(state):   # the closed ones are read by event
+        claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
+    else:
+        with ah._LOCK:
+            claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 
@@ -344,16 +351,50 @@ async def _close_ledger(entry: dict, reason: str) -> None:
         logger.debug("kanban boomerang-wake: ledger close failed: %s", exc)
 
 
+#: t_4759f1ab, read every tick: present = a card under an operator's ``merge-hold:`` comment gets the first-read child
+#: again; absent = its hand-off to a human reviewer wakes the home session at once.
+MERGE_HOLD_STOP_FILE = "boomerang-wake-merge-hold.disabled"
+# hermes-home scripts/lib/land_on_approve.py MERGE_HOLD_RX, copied verbatim: both must read the same lines.
+_MERGE_HOLD_RE = re.compile(r"^merge-hold:[ \t]*(\S[^\n]*?)[ \t]*$", re.M | re.I)
+
+
+def merge_hold_stop_file_path() -> Path:
+    return get_hermes_home() / "state" / MERGE_HOLD_STOP_FILE
+
+
+def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
+    """An operator's ``merge-hold: <reason>`` comment is active on the card, by the lander's own rule (hermes-home
+    ``land_on_approve.merge_hold_reason``): the newest line of an operator writing outside a worker run wins, and
+    ``merge-hold: release`` lifts it. Comments that cannot be read count as a hold. False while the row's stop file
+    is present."""
+    from hermes_cli.kanban_close_on_guard import comment_can_hold
+
+    if merge_hold_stop_file_path().exists():
+        return False
+    held = False
+    try:
+        for c in sorted(read_comments(), key=lambda c: (c.created_at, c.id)):
+            lines = _MERGE_HOLD_RE.findall(c.body or "")
+            if lines and c.run_id is None and comment_can_hold(c.author, c.body):
+                held = lines[-1].strip().lower() != "release"
+    except Exception as exc:  # health: allow BLE001 -- unread comments may hold a hold: the owner reads the PR
+        logger.warning("kanban boomerang-wake: comments of %s not read for a merge-hold (%s); surfacing", task_id, exc)
+        return True
+    return held
+
+
 def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict) -> Any:
     """The disposition of one card event against ``task`` as given (blocking: PR health)."""
     from gateway import kanban_boomerang_wake as ah
 
     payload = ev.payload
     if ev.kind == "review_requested":
-        payload = ah.review_payload(kb, conn, ah._field(task, "id"), ah._field(task, "result"), ev.payload, ev.run_id,
+        tid = str(ah._field(task, "id"))
+        payload = ah.review_payload(kb, conn, tid, ah._field(task, "result"), ev.payload, ev.run_id,
                                     pr_health, memo)
         payload["human_reviewer"] = ah.human_reviewer(ev.payload, task)
         payload["operator_read"] = ah.operator_read(task)
+        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid))
         payload["park_return"] = ah.park_return(ev.payload, task)
     return ah.classify_event(ev.kind, payload, task, retries)
 
@@ -426,6 +467,7 @@ class StartCheck:
     fields: dict = field(default_factory=dict)
 
 
+@actor_evaluation()
 def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     """The one place that decides what a wake that waited does, from what is true now (blocking): the emergency
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,
@@ -459,9 +501,9 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", "the review was answered", home)
     # A crash wake already counted its own retry when it was claimed.
     retries = 0 if claim.get("row") == "crash_first_occurrence" else state.retries(tid)
-    # The review's own run is the one thing the classifier reads from the board: it is on ``card``.
-    runs = SimpleNamespace(get_run=lambda _conn, _run_id: card.run)
-    disp = classify_now(runs, None, card.task, ev, retries, ah._health_fn(), {})
+    # The review's own run and the comments are all the classifier reads from the board: they are on ``card``.
+    read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
+    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
     if disp.verdict != AUTO or switched:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)
@@ -517,6 +559,54 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
 
 
+def done_parts(row: dict, delegation_id: str) -> Optional[set]:
+    """The parts of a pending handback the board has a receipt for (blocking). None: the board is busy, and they may
+    have been sent already, so the next drain asks again."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
+    except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
+        if is_busy_error(exc):
+            return None
+        logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
+        return set()
+
+
+def lost_lines(task_id: str, reason: str) -> dict:
+    """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
+    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
+    claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
+    why = reason.removeprefix("gateway restart, ")
+    cut = why != reason
+    delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
+                 f"({why}); the wake was delivered to ")
+    return {
+        "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
+        "delivered_line": delivered + "this session",
+        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+
+
+def _route_is_home(runner: Any, handback: dict) -> bool:
+    """The chat of ``handback``'s line is the chat of the session that got its turn (blocking). False when the home
+    cannot be read: a line must not claim this chat then."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway import kanban_home_route as hr
+
+    route = handback.get("route") or {}
+    try:
+        home = ah._entry_home(getattr(runner, "session_store", None), handback, handback.get("home_sid") or "")
+    except Exception as exc:  # health: allow BLE001 -- the line is still owed; only its wording depends on this
+        logger.warning("kanban boomerang-wake: home of %s not read for its line: %s", handback.get("task_id"), exc)
+        return False
+    origin = getattr(home, "origin", None)
+    if origin is None:
+        return False
+    target = hr.HomeTarget(str(route.get("platform") or "").lower(), str(route.get("chat_id") or ""),
+                           str(route.get("thread_id") or ""))
+    return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
+
+
 async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
                     turn_failed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
@@ -531,6 +621,9 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
         # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
         # that is still owed or was dead-lettered.
         line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+        away = handback.get("delivered_away_line") if arrived else None
+        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
+            line = away
         return await ah.post_line(runner, handback, str(line or ""))
     finally:
         ah._SEND_FAILURE.reset(token)

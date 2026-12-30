@@ -65,6 +65,27 @@ def test_mutations_check_real_text(board, monkeypatch, verb, cited, disabled):
         assert kb.list_comments(board, tid) == []
 
 
+@pytest.mark.parametrize("verb", ["create", "edit", "specify"])
+def test_the_checker_is_told_which_body_an_edit_replaces(board, verb):
+    """t_6f7520dd: a rule about a line can then judge only the write that adds it."""
+    from hermes_cli import kanban_ruling_citation as guard
+    tid = kb.create_task(board, title="scratch", body="old line", assignee="human", triage=verb == "specify",
+                         require_home=False)
+    guard._checker_path().write_text(
+        "TAKES_PREVIOUS_BODY = True\ndef check_fields(fields, comment_cites, previous_body=None):\n"
+        "    body = dict(fields).get('body') or ''\n"
+        "    return 'BLOCKED: line added' if 'the line' in body and 'the line' not in (previous_body or '') else None\n")
+    write = {"create": lambda body: kb.create_task(board, title="new", body=body, assignee="human", require_home=False),
+             "edit": lambda body: kb.edit_task(board, tid, body=body),
+             "specify": lambda body: kb.specify_triage_task(board, tid, body=body)}[verb]
+    with pytest.raises(ValueError, match="line added"):
+        write("the line")
+    if verb != "create":
+        board.execute("UPDATE tasks SET body = 'the line, as the card already had it' WHERE id = ?", (tid,))
+        board.commit()
+        assert write("the line, and new text")
+
+
 @pytest.mark.parametrize("verb", ["specify", "resolve", "decompose", "route", "batch", "foreign"])
 def test_composed_writes_refuse_before_journaling(board, monkeypatch, verb):
     tid = kb.create_task(board, title="composed scratch", assignee="human",

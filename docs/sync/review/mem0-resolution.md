@@ -1,5 +1,7 @@
 # mem0 resolution - 2026-07-10
 
+> Superseded 2026-12-24: fleet memory moved to Hindsight, see [the plugin README](../../../plugins/memory/mem0/README.md).
+
 Resolution shape: take-fork, per RESOLUTION-SPEC-2026-07-10.
 
 Kept the fork's self-contained `plugins/memory/mem0/__init__.py` implementation wholesale. Removed upstream's refactor shards:

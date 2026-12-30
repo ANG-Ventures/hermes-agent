@@ -83,6 +83,7 @@ from hermes_cli.gateway_bundled_env import systemd_env_line as _systemd_env_line
 from hermes_cli.gateway_ld_library_path import durable_ld_library_path
 from hermes_cli.gateway_systemd_unit_text import SystemIdentity, UnitText, account_identity, account_ids, render_systemd_unit, resolved_unit_account, unit_service_user, unknown_group
 from hermes_cli.gateway_restart_watcher import watcher_source
+from hermes_cli.gateway_service_file import exit_unless_removable, keeps_installed_definition, publish_or_exit, publish_service_definition, remove_service_file
 logger = logging.getLogger(__name__)
 
 # Shared ``subprocess.run`` kwargs for text-mode probes (stdout/stderr captured, decode-tolerant).
@@ -3143,7 +3144,7 @@ def _prepare_service_launcher(*, system: bool = False, run_as_user: str | None =
             gateway_service_writes.open_launcher_dirs(root, local, owner)
         paths = ensure_install_launchers(root, local)
         if len(paths) != len(ENTRY_POINTS):
-            raise RuntimeError("Could not publish the gateway installation launcher")
+            raise OSError(f"the launcher commands in {local} could not be written")
         if owner is not None and owner[0] == os.geteuid():  # windows-footgun: ok — another account's stays root's
             if (ids := account_ids(owner[1])) is None:  # the operation's entry the identity came from
                 raise RuntimeError(f"Not publishing the gateway launcher: {owner[1]} has no account on this host.")
@@ -3261,114 +3262,6 @@ def systemd_unit_is_current(system: bool = False) -> bool:
     return norm(installed) == norm(expected)
 
 
-_FOREIGN_SERVICE_OVERWRITE_ENV = "HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE"
-
-
-def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
-    import re
-    """True when ``installed`` has the shape this CLI's generator writes.
-
-    The generated launchd plist always runs ``/usr/bin/osascript`` as ``ProgramArguments[0]``
-    (``launchd_program_arguments``); the generated systemd unit's ``ExecStart=`` is
-    ``installation_command``: the ``.hermes/bin/hermes`` launcher that ``_prepare_service_launcher``
-    publishes, or, on Nix/developer installs with no store Python, ``runtime_command``'s
-    ``<python> -I -c "...import hermes_bootstrap..."``. A definition whose launcher is anything else
-    (``venv/bin/python -m hermes_cli.main``, a checkout venv, an operator-hardened form) was written by
-    someone other than this CLI.
-    """
-    text = installed.lstrip("\ufeff")
-    if kind == "launchd plist":
-        import plistlib
-
-        # Parse, never regex: a commented-out <ProgramArguments> must not count, and launchd runs
-        # `Program` (when present) instead of ProgramArguments[0]. Unparseable means not ours.
-        try:
-            data = plistlib.loads(text.encode("utf-8"))
-        except Exception:
-            return False
-        if not isinstance(data, dict):
-            return False
-        args = data.get("ProgramArguments")
-        program = data.get("Program", args[0] if isinstance(args, list) and args else None)
-        return program == "/usr/bin/osascript" and isinstance(args, list) and args[:1] == ["/usr/bin/osascript"]
-    # systemd allows leading whitespace and whitespace around `=`.
-    lines = re.findall(r"^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$", text, flags=re.MULTILINE)
-    if not lines:
-        return False
-    # Every ExecStart= must be ours: systemd runs them all (oneshot) or the last one wins (simple), and a
-    # foreign line in either position means someone other than this CLI shaped the unit.
-    for line in lines:
-        # A quoted executable may contain spaces (a checkout under "/home/ace/Hermes Project/").
-        argv = re.findall(r'"([^"]*)"|(\S+)', line)
-        args = [quoted or bare for quoted, bare in argv]
-        if not args:
-            return False
-        # systemd executable prefixes (`-`, `@`, `:`, `+`, `!`, `!!`) are not part of the path.
-        args[0] = args[0].lstrip("-@:+!")
-        if args[0].endswith(("/.hermes/bin/hermes", "/.hermes/bin/hermes.cmd")):
-            continue
-        if args[1:3] == ["-I", "-c"] and "import hermes_bootstrap" in " ".join(args[3:4]):
-            continue
-        return False
-    return True
-
-
-def _foreign_service_overwrite_allowed(force: bool = False) -> bool:
-    return force or os.environ.get(_FOREIGN_SERVICE_OVERWRITE_ENV, "").strip().lower() in ("1", "true", "yes")
-
-
-def _service_definition_is_protected(existing_path: Path, kind: str) -> bool:
-    """Silent twin of ``_refuse_foreign_service_overwrite``: True when a refresh of ``existing_path``
-    is skipped on purpose (foreign or unreadable definition, no override), so callers can tell a
-    deliberately preserved definition apart from a refresh that failed to reload."""
-    if _foreign_service_overwrite_allowed():
-        return False
-    try:
-        installed = existing_path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return not _service_definition_is_hermes_generated(installed, kind)
-
-
-def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: bool = False) -> bool:
-    """Refuse to regenerate a gateway service definition this CLI did not write.
-
-    Incident 2026-10-04 (two hosts, one morning): on a Linux box a kanban worker ran ``hermes gateway
-    install`` with a scratch ``HERMES_HOME`` and rewrote the real user's hand-managed
-    ``hermes-gateway.service``; on a Mac a backtick inside a double-quoted ``--handoff`` string made
-    zsh run ``hermes gateway install``, which replaced an operator-hardened LaunchAgent (``venv/bin/python
-    -m hermes_cli.main gateway run --replace``) with the generated ``osascript`` form. That form could
-    not boot on that install, launchd crash-looped it ~40 times and the gateway was dead for 28 minutes.
-
-    The generator cannot know it is overwriting a deliberately different definition, so the rule is:
-    a definition whose launcher is not the one this CLI publishes is FOREIGN and is left alone unless the
-    operator says otherwise (``--force`` or ``HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE=1``). Returns True
-    when the write must be skipped.
-    """
-    if _foreign_service_overwrite_allowed(force):
-        return False
-    try:
-        installed = existing_path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        # Ownership cannot be established, so the definition is not ours to replace.
-        print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: cannot read it ({exc}).")
-        print(f"  To replace it deliberately, re-run with --force or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
-        return True
-    if _service_definition_is_hermes_generated(installed, kind):
-        return False
-    print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: it was not generated by this CLI")
-    print(
-        "  (its launcher is not the one 'hermes gateway install' writes). A hand-managed or fleet-managed "
-        "service definition stays as it is. To replace it deliberately, re-run with --force or set "
-        f"{_FOREIGN_SERVICE_OVERWRITE_ENV}=1."
-    )
-    return True
-
-
 def _hermes_replace_dropin(system: bool = False) -> Path | None:
     """The legacy ``--replace`` drop-in written by Hermes, or None when there is none."""
     unit_path = get_systemd_unit_path(system=system)
@@ -3391,13 +3284,14 @@ def _retire_hermes_replace_dropin(system: bool = False) -> bool:
     from hermes_cli.gateway_service_owner import assert_may_mutate
     assert_may_mutate(get_systemd_unit_path(system=system), "retire the gateway unit's --replace drop-in",
                       _service_home_for_unit(get_systemd_unit_path(system=system), system))
-    dropin.unlink()
+    remove_service_file(dropin)
     return True
 
 
+@keeps_installed_definition
 @gateway_service_owner.service_operation()
-def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
-    """Rewrite the installed systemd unit when the generated definition has changed."""
+def refresh_systemd_unit_if_needed(system: bool = False) -> bool | None:
+    """Rewrite the installed systemd unit when the generated definition has changed. None: the write failed, was reported."""
     # Hosts that manage their own unit (ExecStart on a checkout venv) opt out: no unit write, no
     # launcher rewrite, no daemon-reload. Set it in the unit's Environment= so every caller sees it.
     if os.environ.get("HERMES_DISABLE_SERVICE_UNIT_REFRESH", "").strip().lower() in ("1", "true", "yes"):
@@ -3405,7 +3299,6 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     unit_path = get_systemd_unit_path(system=system)
     if not unit_path.exists():
         return False
-
     # Runs on every gateway boot: a scratch-home gateway whose name collided with the host's unit rewrote
     # it (t_8749a807). THE chokepoint runs first, on the caller's own home, before systemd_unit_is_current
     # adopts the unit's home into os.environ: a refusal leaves the environment exactly as it found it.
@@ -3417,14 +3310,18 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     if not gateway_service_owner.unit_belongs_to_caller(unit_path, system, "rewrite"):  # incl. an unknown User=
         return False
     current = systemd_unit_is_current(system=system)  # the HERMES_HOME-sync chokepoint; lasts for the regenerate below
-    if _retire_hermes_replace_dropin(system=system):
+    rewritten = not current and _regenerate_systemd_unit(unit_path, system)
+    if _retire_hermes_replace_dropin(system=system):  # after the write: where that fails, the old unit still needs it
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
         print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
-        if current:
-            return True
-    elif current:
-        return False
+        return current or rewritten
+    return rewritten
 
+
+def _regenerate_systemd_unit(unit_path: Path, system: bool) -> bool:
+    """Write the generated definition over an outdated *unit_path*. False: this caller may not, or must not."""
+    from hermes_cli.gateway_service_owner import assert_may_mutate
+    assert_may_mutate(unit_path, "rewrite the gateway unit", _service_home_for_unit(unit_path, system))
     expected_user = gateway_service_writes.account_to_regenerate(unit_path) if system else None  # any owner
     if system and expected_user is None:
         return False  # an unknown or unresolvable account is never regenerated as another (SUDO_USER)
@@ -3433,17 +3330,13 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     # pytest-tmp HERMES_HOME baked into the developer's real unit breaks their gateway on next reboot.
     if not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
         return False
-
     # Structural variant: refuse ANY temp-dir HERMES_HOME (manual E2E homes lack the pytest markers).
     # The shared writer gate also keeps the installed unit when the new launcher could not start.
-    if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=expected_user):
+    # A unit this CLI did not write (checkout-venv ExecStart, operator-hardened, another install's) is never "outdated".
+    if (gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=expected_user)
+            or _refuse_foreign_service_overwrite(unit_path, "systemd unit", system=system, run_as_user=expected_user)):
         return False
-    # A unit this CLI did not write (checkout-venv ExecStart, operator-hardened) is never "outdated".
-    if _refuse_foreign_service_overwrite(unit_path, "systemd unit"):
-        return False
-
-    _prepare_service_launcher(system=system, run_as_user=expected_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
+    publish_service_definition(unit_path, new_unit, lambda: _prepare_service_launcher(system=system, run_as_user=expected_user))
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
     print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
     return True
@@ -3658,10 +3551,13 @@ def systemd_install(
     if unit_path.exists() and not (force or force_unit_path):
         gateway_service_writes.require_known_unit_account(unit_path, system)
         if not systemd_unit_is_current(system=system):
-            if _refuse_foreign_service_overwrite(unit_path, "systemd unit"):
+            account = resolved_unit_account(unit_path) if system else None
+            if _refuse_foreign_service_overwrite(unit_path, "systemd unit", system=system,
+                                                 run_as_user=account[0] if account else None):
                 sys.exit(1)  # a normal return let callers START the protected unit / migrate past it
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            if refresh_systemd_unit_if_needed(system=system) is None:
+                sys.exit(1)  # the failed write is already reported
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
             print(f"✓ {scope_label.capitalize()} service definition updated")
@@ -3688,18 +3584,18 @@ def systemd_install(
             _ensure_linger_enabled()
         return
 
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
     if system and (run_as_user or "").strip() == "root":  # explicit: an implicit root is refused
         print_warning("Installing gateway service to run as root.")
         print_info("  This is fine for LXC/container environments but not recommended on bare-metal hosts.")
     new_unit = generate_systemd_unit(system=system, run_as_user=run_as_user)
     if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=run_as_user):
         sys.exit(1)
-    if unit_path.exists() and _refuse_foreign_service_overwrite(unit_path, "systemd unit", force=force):
+    if unit_path.exists() and _refuse_foreign_service_overwrite(
+            unit_path, "systemd unit", force=force, system=system, run_as_user=run_as_user,
+            force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing {scope_label} systemd service to: {unit_path}")
-    _prepare_service_launcher(system=system, run_as_user=run_as_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
+    publish_or_exit(unit_path, new_unit, lambda: _prepare_service_launcher(system=system, run_as_user=run_as_user))
 
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
     if enable_on_startup:
@@ -3775,10 +3671,10 @@ def systemd_uninstall(system: bool = False):
         _assert_may_remove_systemd_unit(system)
     except ServiceMutationRefused:
         return
+    unit_path = get_systemd_unit_path(system=system)
+    exit_unless_removable(unit_path)
     _run_systemctl(["stop", get_service_name()], system=system, check=False, timeout=90)
     _run_systemctl(["disable", get_service_name()], system=system, check=False, timeout=30)
-
-    unit_path = get_systemd_unit_path(system=system)
     if unit_path.exists():
         unit_path.unlink()
         print(f"✓ Removed {unit_path}")
@@ -4062,6 +3958,12 @@ from hermes_cli.gateway_launchd import (
     LAUNCHD_SUPERVISION_VERIFY_TIMEOUT,
     wait_for_launchd_gateway_supervision,
     launchd_status,
+)
+from hermes_cli.gateway_service_launcher import (
+    _FOREIGN_SERVICE_OVERWRITE_ENV,
+    _refuse_foreign_service_overwrite,
+    _service_definition_is_hermes_generated,
+    _service_definition_is_protected,
 )
 from datetime import UTC
 

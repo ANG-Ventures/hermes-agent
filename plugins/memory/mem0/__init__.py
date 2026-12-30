@@ -1,11 +1,12 @@
-"""Mem0 memory plugin — MemoryProvider interface.
+"""Fleet memory plugin — MemoryProvider interface. The name mem0 is historical.
 
-Server-side LLM fact extraction, semantic search with reranking, and
-automatic deduplication via the Mem0 Platform API.
+The store is picked by mem0.json ``backend`` (README "Backends"). The fleet's profiles are on
+``hindsight`` since 2026-12-24 (hindsight_backend.py); ``mem0``, the default, is the Mem0 Platform
+API or a self-hosted mem0 server.
 
 Original PR #2933 by kartik-mem0, adapted to MemoryProvider ABC.
 
-Config via environment variables:
+Config of the mem0 backend via environment variables:
   MEM0_API_KEY       — Mem0 Platform API key (required)
   MEM0_HOST          — Self-hosted OSS server URL (direct REST mode)
   MEM0_ADMIN_API_KEY — Self-hosted OSS server admin API key
@@ -467,24 +468,6 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
-def _write_failure_text(exc: Exception) -> str:
-    """Whether a failed write was applied, for the tool reply. Names no memory id."""
-    from .capture_drain import _classify_add_error, _status_from_msg
-    if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
-        return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
-    if getattr(exc, "not_applied", False):
-        return "The change was NOT applied. Re-issue it in a few minutes."
-    if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
-        return "The change may NOT have been applied. Re-issue it when the store is back."
-    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
-    why = f"HTTP {code}" if code else "no answer from the store"
-    kind = _classify_add_error(exc)
-    if kind == "deterministic_client_error":
-        return f"The change was NOT applied: the store rejected it ({why})."
-    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
-    return f"The change {was} ({why}). Re-issue it when the store is back."
-
-
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
     request is never re-sent to the redirect target."""
@@ -500,6 +483,10 @@ class _DirectRestMem0Client:
     # mem0.json read_only: only requests that read leave this client. The last lock, below the tools.
     read_only = False
     _READ_POSTS = ("/search", "/ext/fleet/recall")
+
+    def _reads(self, path: str, body: Optional[dict]) -> bool:
+        """Whether this body makes a read of a POST route that also writes."""
+        return False
 
     def _require_writable(self) -> None:
         if self.read_only:
@@ -587,7 +574,7 @@ class _DirectRestMem0Client:
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
                       deadline: Optional[float] = None, timeout: float = 30) -> Any:
-        if method != "GET" and not (method == "POST" and path in self._READ_POSTS):
+        if method != "GET" and not (method == "POST" and (path in self._READ_POSTS or self._reads(path, body))):
             self._require_writable()
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
@@ -843,6 +830,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # nothing in hindsight_backend is imported.
     _backend = "mem0"
     _recall_backend = "mem0"
+    exact_text_args = {"memory_update": ("text", "reason")}
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
     _replay_at = None       # hindsight_hold replays a held write: when the agent made it
@@ -1072,7 +1060,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _record_success(self):
         if self._consecutive_failures >= _BREAKER_THRESHOLD:
-            logger.warning("Mem0 circuit breaker closed: the store answered again.")
+            logger.warning("Memory store circuit breaker closed: the store answered again.")
         self._consecutive_failures = 0
 
     def _read_failure_text(self, what: str, exc: Exception) -> str:
@@ -1082,7 +1070,7 @@ class Mem0MemoryProvider(MemoryProvider):
         from .capture_drain import _classify_add_error
         if _classify_add_error(exc) == "deterministic_client_error":
             return f"{what}: {exc}"
-        return (f"{what}: mem0 memory store is DOWN or unreachable ({exc}). This is NOT an empty "
+        return (f"{what}: memory store is DOWN or unreachable ({exc}). This is NOT an empty "
                 f"result: tell the user memory is unavailable right now.")
 
     def _record_failure(self):
@@ -1092,7 +1080,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._breaker_open_until = time.monotonic() + _BREAKER_COOLDOWN_SECS
             if not was_open:
                 logger.warning(
-                    "Mem0 circuit breaker tripped after %d consecutive failures. "
+                    "Memory store circuit breaker tripped after %d consecutive failures. "
                     "Pausing API calls for %ds.",
                     self._consecutive_failures, _BREAKER_COOLDOWN_SECS,
                 )
@@ -1616,8 +1604,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
         # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
-        self._attribute_lane = (attribution.lane_of(kwargs)
-                                if self._truthy(self._config.get("attribute_turns", False)) else None)
+        self._attribute_lane = attribution.lane_of(kwargs) if self._truthy(self._config.get("attribute_turns", False)) else None
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -1804,10 +1791,10 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._read_only:
             return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
-            return {"error": "memory_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
+            return {"error": "memory_remember needs a configured user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
         if self._is_breaker_open() and not self._window_open():
-            return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
+            return {"error": "Memory store temporarily unavailable. The change was NOT applied. Re-issue it when the "
                              "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
         if (hits := _secret_scan(fact) + _secret_scan(supersedes or "")):
@@ -1885,7 +1872,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_success()
         except Exception as e:
             self._record_failure()
-            out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
+            out = {"error": f"Failed to remember: {e}. {save_text.write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
                           "matched": out.get("matched"), "score": out.get("score"),
                           **{k: out[k] for k in ("retired", "not_retired") if k in out}})
@@ -1911,7 +1898,7 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.warning("memory_conclude could not be queued (fact NOT stored): %s", e)
             return None
         logger.warning("memory_conclude queued for retry (store unreachable: %s)", reason[:200])
-        return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
+        return json.dumps({"result": "queued (store unreachable); will land when the store is back",
                            "queued": True})
 
     def _conclude_payload(self, conclusion: str) -> Dict[str, Any]:
@@ -2212,8 +2199,8 @@ class Mem0MemoryProvider(MemoryProvider):
             job.done.set()
 
     def _consume_turn_handle(self, handle: "_TurnSearch", query: str, session_id: Any = "") -> str:
-        """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline,
-        never past it; a ready result is used whenever it finished. Timeout, error or a search that
+        """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline
+        (and ``prefetch_grace_ms``); a ready result is used whenever it finished. Timeout, error or a search that
         never ran: no mem0 block. Only this wait moves the breaker. The document block is the one
         warmed for the handle's own non-empty session id, injected only when the consuming call's
         ``session_id`` is that same id (a rotated or emptied id gets none); a busy turn gets none."""
@@ -2229,7 +2216,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._log_turn_wait(handle, "mismatch")
             else:
                 t0 = time.monotonic()
-                finished = handle.done.wait(timeout=max(0.0, handle.deadline - t0))
+                finished = handle.wait((self._config or {}).get("prefetch_grace_ms"))
                 waited = time.monotonic() - t0
                 if not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
@@ -2242,7 +2229,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
+                    self._log_turn_wait(handle, "ok", waited, handle.marks())
         mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
@@ -2746,7 +2733,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
-                  turn_is_machinery: bool = False) -> None:
+                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
+                  turn_shared: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2766,8 +2754,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = user_content or ""
-        assistant_content = assistant_content or ""
+        user_content, assistant_content = user_content or "", assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
                          len(user_content))
@@ -2789,8 +2776,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
             attributed = {}
-            if self._attribute_lane:
-                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
+            if self._attribute_lane:   # after the size cap: names and "> " never cost a turn its place or its reply
+                user_content = attribution.user_side(user_content, turn_speakers, shared=turn_shared)
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
@@ -2820,12 +2808,15 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
+            if self._updates():
+                from .atomic_update import SCHEMA
+                schemas.append(SCHEMA)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
-        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+        if tool_name in ("memory_forget", "memory_delete", "memory_update") and (why := (self._config or {}).get("_destructive_problem")):
             return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
@@ -2836,13 +2827,13 @@ class Mem0MemoryProvider(MemoryProvider):
         side = self._recall_side() if tool_name == "memory_search" else self
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
-            if tool_name == "memory_conclude" and args.get("conclusion"):
-                queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
-                if queued is not None:
-                    return queued
+            if tool_name == "memory_conclude" and args.get("conclusion") and (
+                    queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
+                return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
+            store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."
@@ -2991,7 +2982,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     queued = self._queue_conclude(conclusion, str(e))
                     if queued is not None:
                         return queued
-                return tool_error(f"Failed to store: {e}. {_write_failure_text(e)}")
+                return tool_error(f"Failed to store: {e}. {save_text.write_failure_text(e)}")
 
         elif tool_name in ("memory_forget", "memory_delete"):
             # C1 fail-closed: if the gate is off these tools were never registered,
@@ -3011,9 +3002,16 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
+                return tool_error(f"{tool_name} failed: {e}. {save_text.write_failure_text(e)}", **getattr(e, "which_facts", {}))
+
+        elif tool_name == "memory_update":
+            from . import atomic_update
+            return json.dumps(atomic_update.change(self, client, args))
 
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _updates(self) -> bool:
+        return self._destructive_enabled and self._atomic_delete() and (self._config or {}).get("hindsight_update") is True
 
     def _atomic_delete(self) -> bool:
         return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
@@ -3296,7 +3294,7 @@ class Mem0MemoryProvider(MemoryProvider):
         n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
         if part := sum(1 for r in results if r["outcome"] == "partial"):
             return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
-        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
+        return {"error": f"{n} of {len(results)} ids failed. {save_text.write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
@@ -3404,9 +3402,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _restored(done: Any) -> dict:
-        """For the reply and the ledger: the facts that the restore of a whole document brought back (``hindsight_curate``)."""
-        ids = done.get("facts_restored") if isinstance(done, dict) else None
-        return {"facts_restored": ids} if ids else {}
+        """For the reply and the ledger: how many facts a restore brought back (Hindsight), and which, of a document (``hindsight_curate``)."""
+        return {k: done[k] for k in ("facts", "facts_restored") if k in done} if isinstance(done, dict) else {}
 
     def _restore(self, client, mid, **change) -> Any:
         """The change itself. One that stops halfway names its facts too: the same call again names only the rest."""
@@ -3436,9 +3433,9 @@ class Mem0MemoryProvider(MemoryProvider):
             if not done.get("facts"):
                 return json.dumps({"tool": "memory_forget", "result": "not forgotten — no-op", "id": mid})
             named = self._restored(done)
-            self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, "facts": done["facts"], **named, "outcome": "ok"})
+            self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, **named, "outcome": "ok"})
             self._record_success()
-            return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, "facts": done["facts"], **named})
+            return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, **named})
         original = meta.get("original_text")
         if not original:
             # fall back to history()
@@ -3457,10 +3454,11 @@ class Mem0MemoryProvider(MemoryProvider):
         meta.update({"forgotten": False, "restored_at": time.time(), "restored_by": self._agent_id})
         meta.pop("original_text", None)
         named = self._restored(self._restore(client, mid, text=original, metadata=meta))
-        self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, **named, "outcome": "ok"})
+        back = named.get("facts") != 0   # 0: the store keeps all of it hidden, as a scrubbed secret
+        self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": int(back), **named, "outcome": "ok" if back else "noop"})
         self._record_success()
-        return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, **named,
-                           **self._was(original, "text")})
+        return json.dumps({"tool": "memory_forget", "result": "restored" if back else "nothing eligible to restore", "id": mid, **named,
+                           **(self._was(original, "text") if back else {})})
 
     # --- delete handler ------------------------------------------------------
 

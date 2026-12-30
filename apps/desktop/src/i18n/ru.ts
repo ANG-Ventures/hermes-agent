@@ -1076,6 +1076,7 @@ export const ruOverrides = {
     about: {
       updates: 'Обновления',
       channel: ruUpdateChannel,
+      adminManaged: 'Обновления на этом компьютере устанавливает ваш администратор',
       prestageTitle: 'Подготавливать обновления в фоне',
       prestageDesc: 'Загружать и подготавливать обновления во время работы Hermes, чтобы перезапуск занимал секунды.',
       prestageFailed: 'Не удалось сохранить настройку фоновой подготовки'
