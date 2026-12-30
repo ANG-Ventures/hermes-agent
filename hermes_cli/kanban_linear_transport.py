@@ -715,7 +715,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
     def status_moves(self, cards: dict) -> dict:
         """t_4ddd96ba: ``{card: StatusMove}`` for ``{card: issue id}``, one read per :meth:`batch_size` cards: the live
         state, our record and the newest history entry that changed the state, all from one answer. A card whose issue or
-        record does not read is left out. The entry counts only when it leads to the live state: an older one says who
+        record does not read is left out, and one read from before our last write of it. The entry counts only when it leads to the live state: an older one says who
         made an earlier move, and Linear may show the newest late."""
         found: dict = {}
         order = sorted(cards)
@@ -733,14 +733,16 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     meta = self._card_record(self._scoped(node), card) if node and local else None
                 except TransportRefused:
                     continue   # moved out of the team
-                if meta is None:
+                if meta is None or node is None:
+                    continue
+                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                if self._behind(node, ack):
                     continue
                 state = node.get("state") or {}
                 entries = [h for h in (node.get("history") or {}).get("nodes") or []
                            if isinstance(h, dict) and h.get("toStateId")]
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
-                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
                 sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
                 kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(

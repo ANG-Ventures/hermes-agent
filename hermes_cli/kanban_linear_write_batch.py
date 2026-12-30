@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from datetime import datetime
 from typing import Any, Optional
 
-from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo
+from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_quota as lq
 
 _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
 
@@ -51,9 +52,13 @@ class WriteBatch:
 
     def _behind(self: Any, issue: dict, ack: Optional[tuple]) -> bool:
         """``issue`` was read from before our last accepted write of it, so it says nothing of what Linear holds now. Never
-        one that shows the write: whatever its date, a card is not kept waiting for that."""
+        one that shows the write: whatever its date, a card is not kept waiting for that. Nor one ``li.BEHIND_WITHIN``
+        after the write: the wait ends."""
         at = issue.get("updatedAt")
-        return bool(ack and at) and self._issue_tuple(issue) != ack[:4] and at < li.written_at(self.conn, issue["id"])
+        if not ack or not at or self._issue_tuple(issue) == ack[:4]:
+            return False
+        written = li.written_at(self.conn, issue["id"])
+        return at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
 
     def _receipt_facts(self: Any, issue: dict, ack: tuple) -> dict:
         """``ack_changes``: the guarded fields a person changed since our write. Never the status: one off the receipt is
@@ -82,8 +87,10 @@ class WriteBatch:
         ack = self._issue_ack(issue["id"]) if self.large else None
         if live == str(local).capitalize() or self._behind(issue, ack):
             return None
+        if ack and live != ack[2]:
+            return live   # moved since our write, also when it is back on what the older record has
         if ack and "stateId" in ack[4].split():
-            baseline = ack[2]   # our own later split write, before attachment publication
+            return None   # our own later split write, before attachment publication
         return None if live == baseline else live
 
     def _note_turned_away(self: Any, i: int, rev: lo.Revision, exc: Exception, start: int) -> None:

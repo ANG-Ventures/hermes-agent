@@ -68,6 +68,7 @@ CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read t
 WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
+BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
