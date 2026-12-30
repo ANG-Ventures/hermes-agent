@@ -1689,23 +1689,22 @@ def test_d_skew_kill_rechecks_first_pass_survivors_after_the_confirmed_pass(root
 
 
 @pytest.mark.parametrize("last_status,bounded", [("error", True), ("ok", False), (None, False)])
-def test_d_bounded_drain_does_not_wait_on_a_refire_spent_failing_job(root, monkeypatch,
-                                                                       last_status, bounded):
-    """t_af461294 (P1-A): a re-fire-spent job (restart_requeue_count at the cap) whose last run
-    failed no longer holds the bounded skew drain: past RUNNER_SKEW_DRAIN_MAX_S the runner takes the
-    bounded path and withholds that job's re-fire. A spent job whose last run was ok (or never ran)
-    still makes the drain wait (Prism 05343ab9e749)."""
+def test_d_bounded_drain_does_not_wait_on_an_unrefirable_failing_job(root, monkeypatch,
+                                                                     last_status, bounded):
+    """t_af461294 (P1-A): a job that cannot be re-fired (here: disabled) whose last run failed does
+    not hold the bounded skew drain: past RUNNER_SKEW_DRAIN_MAX_S the runner takes the bounded path
+    and withholds that job's re-fire. One whose last run was ok (or never ran) still makes the drain
+    wait (Prism 9b45f30f3479)."""
     import types
 
     import cron.scheduler as sched
     from cron import lanes, script_runner
-    from cron.jobs import RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_MAX, update_job
+    from cron.jobs import update_job
     from cron.scheduler_provider import _profile_cron_scope
 
     j = _job(root, "spent", "spent.sh", due_now=False)
     with _profile_cron_scope(root):
-        update_job(j["id"], {RESTART_REQUEUE_COUNT_KEY: RESTART_REQUEUE_MAX,
-                             "last_status": last_status})
+        update_job(j["id"], {"enabled": False, "last_status": last_status})
     key = sched._inflight_key(j["id"], root)
     clock = {"t": 1000.0}
     monkeypatch.setattr(script_runner, "time", types.SimpleNamespace(
@@ -1790,20 +1789,19 @@ def test_d_code_skew_drain_waits_on_a_jobs_final_repetition(root, tmp_path, proc
 
 
 @pytest.mark.slow_test(180, reason="real runner subprocess")
-def test_d_code_skew_drain_waits_when_refire_is_spent(root, tmp_path, procs):
-    """Prism 05343ab9e749: a run that is itself the re-fire (restart_requeue_count at
-    RESTART_REQUEUE_MAX) must not be cut by the bound, because request_restart_requeue would refuse
-    and the job would sit at last_status=error until its next schedule. The drain waits past the
-    bound (the old behaviour), sends no SIGTERM, and the run completes. This is the second skew of
-    Prism's repro: the first one killed the original run and spent the re-fire."""
-    from cron.jobs import RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_MAX, update_job
+def test_d_code_skew_drain_cuts_a_refire_and_requeues_it_again(root, tmp_path, procs):
+    """Prism 05343ab9e749, t_87765894: a run that is itself the re-fire (restart_requeue_count at
+    RESTART_REQUEUE_MAX) used to hold the drain, or be cut and lost. A cut by a deploy neither
+    checks nor spends that count: the bound cuts it and it is queued again."""
+    from cron.jobs import (
+        RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_KEY, RESTART_REQUEUE_MAX, update_job)
     from cron.runtime_state import merged_jobs
     from cron.scheduler_provider import _profile_cron_scope
 
     spid, done, termed = tmp_path / "s.pid", tmp_path / "done", tmp_path / "termed"
     skew = tmp_path / "skew"
     _script(root, "refire.sh", f"trap 'touch {termed}; exit 143' TERM\necho $$ > {spid}\n"
-                               f"sleep 8 & wait $!\ntouch {done}")
+                               f"sleep 60 & wait $!\ntouch {done}")
     job = _job(root, "refire", "refire.sh", due_now=False)
     # Fired the way _apply_restart_requeue fires a re-fire (manual_run_at == next_run_at): a plain
     # scheduled occurrence starts a fresh re-fire budget (t_2b319a64), so it would not be spent.
@@ -1824,11 +1822,11 @@ def test_d_code_skew_drain_waits_when_refire_is_spent(root, tmp_path, procs):
                              + log.read_text(encoding="utf-8")[-3000:])
     text = log.read_text(encoding="utf-8")
     assert rc == 0, text[-3000:]
-    assert done.exists() and not termed.exists(), text[-3000:]
-    assert "drain waiting: re-fire spent, " + job["id"] in text, text[-3000:]
-    assert "drain bounded" not in text, text
+    assert termed.exists() and not done.exists(), text[-3000:]
+    assert "drain bounded" in text, text
     rec = {r["id"]: r for r in merged_jobs(root / "cron" / "jobs.json")}[job["id"]]
-    assert rec.get("last_status") == "ok", rec
+    assert rec.get(RESTART_REQUEUE_KEY) and rec[RESTART_REQUEUE_COUNT_KEY] == RESTART_REQUEUE_MAX, rec
+    assert rec["last_outcome"]["refire"] is True, rec
 
 
 # --- S2 (g) / AC-4e: watchdog, tree-kill, one strike -------------------------------------------------

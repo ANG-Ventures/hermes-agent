@@ -43,6 +43,7 @@ class RunOutcome:
     """``exit_code``: negative = killed by that signal, None = no exit status of the script's own.
     ``refire``: the runner asked for one more run and cron accepts it. ``stdout``/``stderr``: already redacted,
     in memory only.
+    ``cut_s``: a code-skew cut's run time, with the attempts cut in a row before it (``cron/skew_cuts.py``).
     ``detail``: the whole text when ``exit_code`` is None, else what follows the exit clause on its line."""
 
     kind: str
@@ -52,6 +53,7 @@ class RunOutcome:
     stdout: str = ""
     stderr: str = ""
     detail: str = ""
+    cut_s: int = 0
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -100,8 +102,9 @@ def sentence(outcome: RunOutcome) -> str:
 
 def to_row(outcome: RunOutcome) -> dict[str, Any]:
     """The stored form. Never output text."""
-    return {"v": ROW_VERSION, "kind": outcome.kind, "rc": outcome.exit_code, "cut_by": outcome.cut_by,
-            "refire": outcome.refire}
+    row = {"v": ROW_VERSION, "kind": outcome.kind, "rc": outcome.exit_code, "cut_by": outcome.cut_by,
+           "refire": outcome.refire}
+    return {**row, "cut_s": outcome.cut_s} if outcome.cut_by == "code_skew" else row
 
 
 _EXIT_RE = re.compile(r"Script exited with code (-?\d+)\b ?")
