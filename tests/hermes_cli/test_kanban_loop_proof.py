@@ -79,6 +79,7 @@ def test_without_a_cgroup_a_run_is_dead_only_once_its_supervisor_has_no_child_le
     ("0a1b2c3d-7", "cwd", True),
     ("0a1b2c3d-8", "", True),           # another run's
     ("0a1b", "", True),                 # a worker shell from before the folder was a run's own
+    ("mine/0a1b2c3d-7", "", True),      # the right name, but not where the worker shell makes them
 ])
 def test_a_run_that_ended_removes_its_own_temp_folder_and_no_other(tmp_path, monkeypatch, name, job, kept):
     temp = tmp_path / name
@@ -90,7 +91,7 @@ def test_a_run_that_ended_removes_its_own_temp_folder_and_no_other(tmp_path, mon
     # The job's cgroup is its own, as systemd would give it; every other process here is in the connection's.
     env = {"PATH": os.environ["PATH"], **({"X": f"/a:{temp}/deep"} if job == "env" else {})}
     other = subprocess.Popen(["sleep", "600"], env=env, cwd=temp if job == "cwd" else "/")
-    apart = f"a._cgroup = lambda pid: 'job' if pid == '{other.pid}' else 'connection'"
+    apart = f"a.TEMP_ROOT = a.Path({str(tmp_path)!r}); a._cgroup = lambda pid: 'job' if pid == '{other.pid}' else 'connection'"
     try:
         first, reader = _attached(tmp_path, script, patch=apart, start={"env": {}})
         assert _request(reader)["op"] == "hello"

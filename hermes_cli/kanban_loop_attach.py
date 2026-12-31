@@ -88,6 +88,7 @@ GONE = 93                   # exit code: this host proved the run dead (97 is th
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
 WATCH_SECONDS = ORPHAN_SECONDS + 20     # and one that has not by then is killed, with all of its run, by its supervisor
 HOLD_SECONDS = 75           # and for this long: it starts no tool call until the stub proves it is there again
+TEMP_ROOT = Path("/wtmp")     # where hermes-home's worker shell makes a run's temp folder: nothing outside it is removed
 FENCE_ENV = "HERMES_KANBAN_LOOP_FENCE"      # in the environment of every process of a run: its directory. Internal, not a setting
 STAMP_SECONDS = 5           # how often this process sends the stub a stamp of this host's clock to send back
 STALE_SECONDS = 24 * 3600   # a directory nothing came back for is removed by a later start
@@ -554,12 +555,12 @@ def _used(directory: Path) -> bool:
 
 def _drop_temp(fence: str) -> None:
     """Remove the temp folder of a run that is proven dead. hermes-home's ``fleet-worker-shell`` makes one per run, as
-    TMPDIR of each of its connections, and names it ``<card's hex>-<run id>``; no other folder is touched. One that is
+    TMPDIR of each of its connections, at :data:`TEMP_ROOT` ``/<card's hex>-<run id>``; no other folder is touched. One that is
     still used stays for that repo's ``worker-wtmp-sweep``, and so does what ``rm`` cannot remove. ``rm`` is not waited
     for: a run can leave gigabytes, and the stub waits for this process."""
     _board, card, run = fence.split("-", 2)
     temp = Path(os.environ.get("TMPDIR", ""))
-    if temp.name != f"{card[2:]}-{run}" or temp.is_symlink() or not temp.is_dir() or _used(temp):
+    if temp != TEMP_ROOT / f"{card[2:]}-{run}" or temp.is_symlink() or not temp.is_dir() or _used(temp):
         return
     subprocess.Popen(["rm", "-rf", "--", str(temp)], cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)  # detached-spawn: ok — see above
