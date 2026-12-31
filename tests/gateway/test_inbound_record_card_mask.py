@@ -16,11 +16,13 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from agent.redact_cards import card_numbers
-from gateway import drain_notice, inbound_record
+from gateway import drain_notice, inbound_record, written
+from gateway.config import GatewayConfig
 from gateway.fork_ext import restart_followups
 from gateway.platforms.event import MessageEvent
 from gateway.run_busy import leftover_steer_display_metadata
-from gateway.session import SessionEntry, SessionSource
+from gateway.session import SessionEntry, SessionSource, SessionStore
+from session_rules.origin import parts_of
 from tests.agent.test_redact_cards import MC, VISA, _cfg
 from hermes_cli.config import FailedConfigRead
 from hermes_cli.config_backend import ConfigBackendUnavailable
@@ -195,7 +197,8 @@ async def test_a_restart_spools_the_record_as_the_owning_profile_says(routed, mo
     else:
         record, turn = await _spool(runner, None, MASKED, ev.source,
                                     writers={"metadata": dict(ev.metadata), "message_id": ev.message_id})
-    assert (VISA not in json.dumps(record["event"]["metadata"])) is owner
+    assert (VISA not in json.dumps(record)) is owner
+    assert record["text"] == (MASKED if owner or how == "bare leftover" else SAID)
     assert ev.metadata[inbound_record.KEY]["text"] == SAID   # the live event is not changed
     rec = turn.metadata[inbound_record.KEY]
     assert rec["edited"] is owner and rec.get("redacted", False) is owner
@@ -214,7 +217,7 @@ async def test_a_profile_scope_that_cannot_be_entered_masks_and_still_spools(mon
     monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
     with patch.object(runner, "_profile_scope_for_source", refused):
         record, _turn = await _spool(runner, _event(text=SAID)[1], None)
-    assert VISA not in json.dumps(record["event"]["metadata"])
+    assert VISA not in json.dumps(record)
 
 
 @pytest.mark.asyncio
@@ -230,7 +233,7 @@ async def test_a_config_that_cannot_be_read_masks_what_is_spooled_and_stored(mon
     with patch("hermes_cli.config.load_config_readonly", **read):
         record, _turn = await _spool(runner, ev, None)
         meta = inbound_record.display_metadata(ev, runner)
-    assert VISA not in json.dumps([record["event"]["metadata"], meta])
+    assert VISA not in json.dumps([record, meta])
 
 
 @pytest.mark.asyncio
@@ -266,6 +269,79 @@ async def test_a_message_kept_in_silence_is_masked_too(monkeypatch, tmp_path):
         assert await drain_notice._store(runner, "key", _event(text=SAID)[1], admitted=True)
     [record], _stale = restart_followups.take_followups()
     assert record["event"]["metadata"][inbound_record.KEY]["text"] == MASKED
+    assert VISA not in json.dumps(record)
+
+
+@pytest.mark.asyncio
+async def test_every_copy_of_the_words_in_a_spooled_event_is_masked_alike(monkeypatch, tmp_path):
+    """The next boot still knows who wrote which part, and what he said."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text="stop, CVC: 817")
+    _, more = _event(text=SAID)
+    inbound_record.mark_merged(ev, more)
+    ev.text = f"{ev.text}\n\n{more.text}"
+    ev.reply_to_text, ev.channel_context, ev._goal_prompt = f"is it {MC}?", f"[Kim] {MC}", "stop, CVC: 817"
+    ev._parts = ((("1", "Ace"),), "stop, CVC: 817"), ((("1", "Ace"),), SAID)
+    with _cfg(**{KNOB: True}):
+        record, turn = await _spool(runner, ev, None)
+    stored = json.dumps(record)
+    assert not [secret for secret in (VISA, MC, "817") if secret in stored]
+    assert turn.text == f"stop, CVC: XXX\n\n{MASKED}"
+    assert written.fitted(turn) == ("human", None)
+    assert inbound_record.sender_words(turn) == ("stop, CVC: XXX", MASKED)
+    assert turn.text.startswith(turn._goal_prompt)
+    assert ev.text.endswith(SAID) and VISA in json.dumps([ev._said, ev._written])   # the live event is not changed
+
+
+@pytest.mark.asyncio
+async def test_what_he_said_is_masked_also_when_the_queued_text_is_already(monkeypatch, tmp_path):
+    runner = _runner()
+    adapter = _busy(monkeypatch, runner)
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    with _cfg(**{KNOB: True}):
+        _, ev = _event(text=f"/queue {SAID}")
+        await runner._busy_queue_command(ev, "key", ev.source)
+        record, _turn = await _spool(runner, adapter._pending_messages["key"], None)
+    assert VISA not in json.dumps(record) and record["text"] == MASKED
+
+
+@pytest.mark.asyncio
+async def test_a_said_number_that_cannot_be_masked_counts_as_a_message_nobody_can_read(monkeypatch, tmp_path):
+    """Its number is glued to a letter in his own words, not in the turn text. Dropped words could be a refusal."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=f"{VISA}x")
+    ev.text = f"{VISA} (https://e.example/) x"
+    ev._written = ()
+    with _cfg(**{KNOB: True}):
+        record, turn = await _spool(runner, ev, None)
+    assert VISA not in json.dumps(record)
+    assert inbound_record.sender_words(turn) == (inbound_record.WITHDRAWN,)
+
+
+# -- the user row the gateway writes for a turn that failed ------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False, "unreadable"])
+async def test_the_row_of_a_failed_turn_holds_no_number(monkeypatch, tmp_path, masking):
+    """The turn raises, and the row is read back from state.db."""
+    runner = _runner()
+    runner.session_store = store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    monkeypatch.setattr(runner, "_hmwa_stop_typing_for_turn", AsyncMock())
+    _, ev = _event(text=SAID)
+    ev._written = (written.Part("wake", None, "[note]"), *ev._written)   # two writers: the row records the layout
+    ev.text = f"[note]\n\n{SAID}"
+    entry = store.get_or_create_session(ev.source)
+    prepared = runner._PreparedTurn([], "", ev.text, None, None, None, entry.session_id, "owner")
+    read = ({"side_effect": OSError("EMFILE")} if masking == "unreadable" else
+            {"return_value": {"security": {KNOB: masking}}})
+    with patch("hermes_cli.config.load_config_readonly", **read):
+        await runner._hmwa_agent_error_reply(RuntimeError("boom"), ev, ev.source, entry, entry.session_key, prepared)
+    [row] = [r for r in store.load_transcript_rows(entry.session_id) if r["role"] == "user"]
+    assert (VISA not in json.dumps(row, default=str)) is bool(masking)
+    assert row["content"] == f"[note]\n\n{MASKED if masking else SAID}"
+    assert [(p.origin, p.text) for p in parts_of(row)] == [("wake", "[note]"), ("human", MASKED if masking else SAID)]
 
 
 # -- a number the raw text hides (glued to a letter) that the turn text shows ------------------------------------
@@ -275,8 +351,10 @@ async def test_a_message_kept_in_silence_is_masked_too(monkeypatch, tmp_path):
     (f"{VISA}x and {VISA}", f"{VISA} (https://e.example/) x and {VISA}"),
     (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}",
      f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}"),
+    (f"pay {VISA[:4]}\\u2010@b2 {VISA[4:8]}\\u2010{VISA[8:12]}\\u2010{VISA[12:]}",
+     f"pay {VISA[:4]}\\u2010 {VISA[4:8]}\\u2010{VISA[8:12]}\\u2010{VISA[12:]}"),
     (f"{VISA} and {VISA[:8]}X{VISA[8:]}", f"{VISA} and {VISA[:8]}X{VISA[8:]}")],
-    ids=["hidden link", "same number twice", "stripped mention", "X between the digits"])
+    ids=["hidden link", "same number twice", "stripped mention", "escaped dashes and a mention", "X between the digits"])
 def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
     _, ev = _event(text=said)
     ev.text = turn
@@ -284,6 +362,25 @@ def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
         rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
     assert "text" not in rec and rec["redacted"] is True and rec["edited"] is True
     assert rec["from_id"] == ev.metadata[inbound_record.KEY]["from_id"]
+
+
+@pytest.mark.parametrize("said, turn, around, kept", [
+    ("stop, CVC: 817 (card)", f"stop, CVC: 817 (card (https://e.example/{VISA}))", {}, "stop, CVC: XXX (card)"),
+    ("stop, CVC: @b2 817", f"stop, CVC: 817 (https://e.example/{VISA})", {}, "stop, CVC: @b2 XXX"),
+    ("stop, exp 09/29", "stop, exp 09/29", {"reply_to_text": f"use {VISA}"}, "stop, exp XX/XX"),
+    ("stop, CVC: 817", "stop, CVC: 817", {"channel_context": f"[Kim] use {VISA}"}, "stop, CVC: XXX")],
+    ids=["hidden link", "stripped mention", "quoted message", "channel context"])
+def test_a_cvc_the_turn_text_masks_is_masked_in_the_record(said, turn, around, kept):
+    """The number that marks it is not in the record itself."""
+    _, ev = _event(text=said)
+    ev.text = turn
+    for name, value in around.items():
+        setattr(ev, name, value)
+    with _cfg(**{KNOB: True}):
+        rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
+    assert rec["text"] == kept and rec["redacted"] is True and rec["edited"] is True
+    with _cfg():
+        assert inbound_record.display_metadata(ev)[inbound_record.KEY]["text"] == said
 
 
 def test_a_number_the_record_never_held_does_not_drop_his_words():

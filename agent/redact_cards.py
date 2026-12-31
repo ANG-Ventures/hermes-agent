@@ -62,6 +62,7 @@ _RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SEP)
 _GROUP = re.compile(r"\\u201[0-5]|\d+")
 _TAIL_SEP = re.compile(f"(?:{_SEP})?")
 _MENTION = re.compile(r"@\w+")
+_ESCAPED_DASH = re.compile(r"\\u201[0-5]")
 
 TESSERACT = ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract")
 OCR_TIMEOUT_S = 5.0
@@ -158,8 +159,9 @@ def card_numbers(text: str) -> set[str]:
 
 def holds_only_masked(text: str, numbers: set[str]) -> bool:
     """Whether *text* shows none of *numbers* in full, whatever non-digits stand between the digits. A mention may stand
-    there too (``@bot2``: the turn text drops the bot's). A number *text* never held is not shown."""
-    shown = [_ascii_digits(t) for t in (text, _MENTION.sub("", text))]
+    there too (``@bot2``: the turn text drops the bot's), and a dash's JSON escape. A number *text* never held is not
+    shown."""
+    shown = [_ascii_digits(t) for said in (text, _MENTION.sub("", text)) for t in (said, _ESCAPED_DASH.sub("", said))]
     return not any(number in digits for number in numbers for digits in shown)
 
 
@@ -295,6 +297,18 @@ def _values(text: str, *, card_next: bool = False) -> List[Tuple[int, int]]:
     """The CVC/expiry spans the mask finds in *text*; ``card_next``: were a card number to follow it."""
     text += _NEXT_CARD if card_next else ""
     return _labelled_values(text, [(g[0][0], g[-1][1]) for g in _card_spans(text, strict=True)])
+
+
+def mask_alike(text: str, turn: str) -> str:
+    """*text* masked where it repeats words of *turn*: its own card numbers, and every CVC/expiry the mask hides in
+    *turn*, wherever it stands in *text*, since the number that marks it may be in *turn* only (a link's URL, a quoted
+    message). Same length out as in, so equal words stay equal in every copy."""
+    text = mask_card_numbers(text, json_quoting=False)
+    for value in {turn[start:end] for start, end in _values(turn)}:
+        # The turn text drops the bot's mention, so one may stand between the value's groups.
+        groups = r"(?:@\w+|\W){0,40}?".join(re.findall(r"[^\W_]+", value))
+        text = re.sub(rf"(?<!\d){groups}(?!\d)", lambda m: re.sub(r"[^\W_]", "X", m[0]), text)
+    return text
 
 
 def _cut_value_start(text: str, *, card_next: bool = False) -> int:

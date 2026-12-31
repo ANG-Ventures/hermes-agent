@@ -690,6 +690,8 @@ class GatewayTurnPersistenceMixin:
             stamp(_user_entry, origin)
         elif parts and (parts := fit_parts(_user_entry["content"], parts)):
             record_origin_parts(_user_entry, parts)
+        # Last: the parts are found by their words, and the mask keeps each one's length.
+        _user_entry["content"] = inbound_record.row_content(_user_entry["content"], runner, getattr(event, "source", None))
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
         if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):
