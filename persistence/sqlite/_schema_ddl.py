@@ -829,14 +829,23 @@ DELETED_ROWS_PREFIX = "delete.rows.v1:"
 #: The ids given to messages taken from a chat that lives on start with this; no session has such an id.
 SET_ASIDE_PREFIX = "delete.aside.v1:"
 #: ``state_meta`` key prefix: the rows under this mark are of a session that is being written (``stepped_create``), until
-#: the epoch second the value starts with.
+#: the epoch second the value starts with. After a space comes the id of the session it is a copy of.
 COPY_CLAIM_PREFIX = "create.rows.v1:"
-#: A condition on ``messages``: the row is not of a deleted session. One of a session that is being written is not either,
-#: also when its claim has run out: until a step takes the claim away, its writer can still finish. What it has yet to write
-#: is not asked about: the chat it copies is its parent, and when that one is deleted the copy fails.
+
+
+def copy_claims_sql(mark: str) -> str:
+    """The claims *c* on the rows under the ``state_meta`` key *mark*, a deleted session's: of a session that is being
+    written under that id, or that is a copy of it. The second one's messages still to be written may name the same files."""
+    return (f"SELECT 1 FROM state_meta c WHERE c.key >= '{COPY_CLAIM_PREFIX}' AND c.key < '{COPY_CLAIM_PREFIX[:-1]};' "
+            f"AND substr({mark}, {len(DELETED_ROWS_PREFIX) + 1}) IN "
+            f"(substr(c.key, {len(COPY_CLAIM_PREFIX) + 1}), substr(c.value, instr(c.value, ' ') + 1))")
+
+
+#: A condition on ``messages``: the row is not of a deleted session. One that a claim is on counts as living, also when the
+#: claim has run out: until a step takes it away, its writer can still finish.
 NOT_DELETED_ROW_SQL = (f"session_id NOT IN (SELECT substr(d.key, {len(DELETED_ROWS_PREFIX) + 1}) FROM state_meta d "
-                       f"WHERE d.key >= '{DELETED_ROWS_PREFIX}' AND d.key < '{DELETED_ROWS_PREFIX[:-1]};' AND NOT EXISTS "
-                       f"(SELECT 1 FROM state_meta c WHERE c.key = '{COPY_CLAIM_PREFIX}' || substr(d.key, {len(DELETED_ROWS_PREFIX) + 1})))")
+                       f"WHERE d.key >= '{DELETED_ROWS_PREFIX}' AND d.key < '{DELETED_ROWS_PREFIX[:-1]};' "
+                       f"AND NOT EXISTS ({copy_claims_sql('d.key')}))")
 #: The messages of deleted sessions that are still there, which no count of the store's messages is to include.
 DELETED_ROWS_COUNT_SQL = (f"SELECT COUNT(*) FROM messages WHERE session_id IN (SELECT substr(key, {len(DELETED_ROWS_PREFIX) + 1}) "
                           f"FROM state_meta WHERE key >= '{DELETED_ROWS_PREFIX}' AND key < '{DELETED_ROWS_PREFIX[:-1]};')")

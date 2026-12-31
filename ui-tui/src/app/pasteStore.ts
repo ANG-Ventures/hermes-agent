@@ -1,6 +1,6 @@
 import { atom } from 'nanostores'
 
-import { PASTE_SNIPPET_RE } from '../protocol/paste.js'
+import { chipLabelRe } from '../protocol/paste.js'
 import type { PasteSection } from '../types.js'
 
 import type { ComposerToken } from './interfaces.js'
@@ -42,7 +42,7 @@ export function stagePastes(display: string, text: string, tokens: readonly Comp
     }
   }
 
-  const pastes = (display.match(new RegExp(PASTE_SNIPPET_RE.source, 'g')) ?? []).flatMap(label => {
+  const pastes = (display.match(chipLabelRe(tokens)) ?? []).flatMap(label => {
     const body = byLabel.get(label)?.shift()
 
     return body === undefined ? [] : [{ label, text: body }]

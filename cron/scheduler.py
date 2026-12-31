@@ -344,7 +344,7 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
     """
     if not job.get("no_agent") or not error:
         return None
-    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
+    last_outcome = run_outcome.of_job(job)
     if job.get("last_status") == "error" and (
             failure_key(job.get("last_error"), last_outcome) == failure_key(error, running_outcome(job, error))):
         streak = int(job.get("error_repeat_streak") or 0) + 1

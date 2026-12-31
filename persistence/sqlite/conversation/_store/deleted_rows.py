@@ -33,7 +33,7 @@ from typing import Callable, Collection, Iterable, Optional, Sequence
 
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import OwedDelete
-from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, SET_ASIDE_PREFIX
+from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, SET_ASIDE_PREFIX, copy_claims_sql
 from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite._state.lockowners import wal_reader_lines
 from persistence.sqlite.housekeeping._index_scrub import CHECKPOINT_STEPS, WAL_BYTES_MAX, room_for_steps
@@ -185,7 +185,8 @@ def while_gone(holder, session_ids: Sequence[SessionId], remove: Callable[[list[
 def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
     """Note what the messages of these deleted chats point at as candidates for removal, all of it at once: reading a long
     chat takes seconds, so that is done off the write lock. Only a chat whose mark is still there is noted, and while it is
-    no session can take the id (nor is one being written under it) -> whether one of them has messages left."""
+    no session can take the id. One that a claim is on is left out: its rows note their files as they go, once the copy has
+    ended -> whether one of them has messages left."""
     ids, left = list(session_ids), False
     for at in range(0, len(ids), _GONE_BATCH):
         batch = json.dumps([DELETED_ROWS_PREFIX + sid for sid in ids[at:at + _GONE_BATCH]])
@@ -198,8 +199,7 @@ def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
         def _do(conn) -> None:
             for key, value, names in found:
                 if conn.execute("UPDATE state_meta SET value = value || ? WHERE key=? AND value=? AND NOT EXISTS "
-                                "(SELECT 1 FROM state_meta WHERE key=?)", (_FILES_SETTLED, key, value,
-                                COPY_CLAIM_PREFIX + key[len(DELETED_ROWS_PREFIX):])).rowcount:
+                                f"({copy_claims_sql('state_meta.key')})", (_FILES_SETTLED, key, value)).rowcount:
                     note_archives(conn, names)
         if found:
             holder._execute_write(_do)
@@ -208,12 +208,13 @@ def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
 
 def _next_due(conn, but: Collection[str] = (), *, claimed_too: bool = False) -> Optional[str]:
     """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one.
-    A session that is being written is none, unless *claimed_too*."""
+    A session that is being written is none, unless *claimed_too*; nor is the one it is a copy of, whose rows keep the
+    files (archives, images) that the messages still to be written name."""
     row = conn.execute("SELECT key FROM state_meta WHERE key >= ? AND key < ? AND key NOT IN (SELECT ? || value FROM json_each(?)) "
-                       "AND NOT EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(state_meta.key, ?) AND CAST(c.value AS REAL) > ?) "
+                       f"AND NOT EXISTS ({copy_claims_sql('state_meta.key')} AND CAST(c.value AS REAL) > ?) "
                        "ORDER BY CAST(value AS INTEGER), key LIMIT 1",
-                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)), COPY_CLAIM_PREFIX,
-                        len(DELETED_ROWS_PREFIX) + 1, float("inf") if claimed_too else time.time())).fetchone()
+                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)),
+                        float("inf") if claimed_too else time.time())).fetchone()
     return None if row is None else row[0][len(DELETED_ROWS_PREFIX):]
 
 

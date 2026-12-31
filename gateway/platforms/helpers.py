@@ -151,7 +151,7 @@ def display_width(text: str) -> int:
 
 
 def numbered_clarify_choices(choices, *, max_label_cols: int, escape=None,
-                             max_chars: Optional[int] = None, len_fn=len) -> Optional[str]:
+                             max_chars: Optional[int] = None, len_fn=len, mark=lambda i: i + 1) -> Optional[str]:
     """``"1. <choice>\n2. <choice>"`` when any choice is wider than ``max_label_cols`` display
     columns, else ``None``. Button-capable adapters put this in the message body and switch to
     positional (``1``, ``2``, …) button labels: a clipped label with no tooltip is unanswerable
@@ -160,14 +160,14 @@ def numbered_clarify_choices(choices, *, max_label_cols: int, escape=None,
     middle (start and end kept, so options sharing a long opening still differ) before escaping,
     so a cut never splits an escape. An option whose first difference from its nearest sibling
     falls in that cut middle keeps a window around it too, so options sharing both a long
-    opening and a long ending still read differently."""
+    opening and a long ending still read differently. ``mark(index)`` names an option other than by number."""
     texts = [str(c).strip() for c in choices]
     if all(display_width(t) <= max_label_cols for t in texts):
         return None
     esc = escape or (lambda s: s)
 
     def _render(items) -> str:
-        return "\n".join(f"{i}. {esc(t)}" for i, t in enumerate(items, start=1))
+        return "\n".join(f"{mark(i)}. {esc(t)}" for i, t in enumerate(items))
     out, each = _render(texts), max(map(len, texts))
     prefix = [[len(os.path.commonprefix([a, b])) for b in texts] for a in texts]
     while max_chars is not None and len_fn(out) > max_chars and each > 1:

@@ -478,13 +478,14 @@ def test_the_files_of_a_chat_that_took_the_id_again_stay(store, tmp_path):
 
 
 @pytest.mark.parametrize("until", [60, -60])
-def test_the_files_of_a_chat_that_is_being_written_under_the_id_stay(store, tmp_path, until):
-    """Its rows carry the mark of a deleted chat's until its last write, and a claim, which its writer can still renew."""
+@pytest.mark.parametrize("written, copy_of", [("gone", ""), ("fork", "gone")])
+def test_the_files_of_a_chat_that_is_being_written_or_copied_stay(store, tmp_path, written, copy_of, until):
+    """Its rows carry a deleted chat's mark, and a claim is on them, which the writer of the chat or its copy can still renew."""
     own = _archive(tmp_path, "own.txt")
     _chat(store, "gone", "heron", tail=_points_at(own))
     _delete(store, tmp_path)
     raw_holder(store)._execute_write(lambda conn: conn.execute(
-        "INSERT INTO state_meta(key, value) VALUES('create.rows.v1:gone', ?)", (str(time.time() + until),)))
+        "INSERT INTO state_meta(key, value) VALUES(?, ?)", (f"create.rows.v1:{written}", f"{time.time() + until} {copy_of}")))
     assert store.maintenance.retire_archives(["gone"])
     assert store.admissions.retired_candidates("spillover") == []
     assert len(list(store.messages.spillover_reference_rows())) == 12 and own.exists()

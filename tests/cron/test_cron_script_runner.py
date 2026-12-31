@@ -278,14 +278,14 @@ def _cli_rc(cli_main):
 
 
 def test_cli_cron_runner_and_rearm_dispatch(root, monkeypatch, capsys):
-    """``hermes cron runner`` runs ``script_runner.main``; ``hermes cron runner rearm`` deletes
-    the trip marker and prints it."""
+    """The parent's child runs ``script_runner.main``; ``rearm`` deletes the trip marker and prints it."""
     import hermes_cli.main as cli_main
     from cron import script_runner
 
     called = []
     monkeypatch.setattr(script_runner, "main", lambda argv=None: called.append(argv) or 0)
     monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner"])
+    monkeypatch.setitem(os.environ, "_HERMES_CRON_RUNNER_LINK", "1:9")
     assert _cli_rc(cli_main) in (0, None) and called == [[]]
     script_runner.trip_marker_path().write_text('{"pid": 7}', encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner", "rearm"])

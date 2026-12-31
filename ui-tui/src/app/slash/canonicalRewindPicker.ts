@@ -10,6 +10,7 @@ import type { SessionInfo } from '@hermes/shared/gateway-types'
 import { JsonRpcGatewayError } from '@hermes/shared/json-rpc-channel'
 
 import { introMsg, toTranscriptMessages } from '../../domain/messages.js'
+import { typedInput } from '../../hooks/useQueue.js'
 import { t } from '../../i18n/runtime.js'
 import { splitImageNotes } from '../../lib/imageNotes.js'
 import { asRpcResult, rpcErrorMessage } from '../../lib/rpc.js'
@@ -184,8 +185,8 @@ export async function rewindAndSend(
   // `unknown`: the request failed in transport, so the owner may have cut already (a lost reply).
   const keepEdit = (rearm = false, unknown = false) => {
     if (cut) {
-      if (attachments?.length) {
-        ctx.composer.enqueue(text, display, destination, attachments)
+      if (tokens) {
+        ctx.composer.enqueue(text, display, destination, attachments, typedInput(tokens))
       } else {
         ctx.composer.enqueue(text, display, destination)
       }
@@ -248,7 +249,7 @@ export async function rewindAndSend(
     if (text === display && !attachments?.length) {
       ctx.transcript.send(text)
     } else {
-      ctx.transcript.send(text, true, display, value => value, { attachments })
+      ctx.transcript.send(text, true, display, value => value, { attachments, ...(tokens && { typed: typedInput(tokens) }) })
     }
   } catch (error) {
     keepEdit(true, !(error instanceof JsonRpcGatewayError))
