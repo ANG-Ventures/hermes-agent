@@ -9,6 +9,7 @@ import contextvars
 import gc
 import re
 import weakref
+from unittest.mock import Mock
 
 import pytest
 
@@ -56,6 +57,7 @@ _AT_ONCE = 24  # a batch has to end within the 60 s one test may take
 
 
 _BATCH = contextvars.ContextVar("batch", default=None)  # its tasks; one inherits it from the task that started it
+_OURS = object()  # marks our factory; a mock answers any attribute with something truthy, but never with this
 
 
 def _note_what_a_batch_starts(loop):
@@ -63,7 +65,7 @@ def _note_what_a_batch_starts(loop):
     taking it off when one batch ends could blind another that is still running. Later batches share it, since a
     wrapper per batch ends in a RecursionError."""
     current = loop.get_task_factory()
-    if getattr(current, "notes_batches", False):
+    if getattr(current, "notes_batches", None) is _OURS:
         return
     make = current or (lambda loop, coro, **options: asyncio.Task(coro, loop=loop, **options))
 
@@ -75,7 +77,7 @@ def _note_what_a_batch_starts(loop):
             batch.add(task)
         return task
 
-    start.notes_batches = True
+    start.notes_batches = _OURS
     loop.set_task_factory(start)
 
 
@@ -232,32 +234,32 @@ async def test_cleanup_collects_what_its_tasks_raise(cancels):
 
 
 @pytest.mark.asyncio
-async def test_batches_on_one_loop_share_one_task_factory_and_each_ends_only_its_own_tasks():
-    loop, made, ended = asyncio.get_running_loop(), [], []
+@pytest.mark.parametrize("wrap", [lambda make: make, lambda make: Mock(side_effect=make)], ids=["function", "mock"])
+async def test_batches_on_one_loop_share_one_task_factory_and_each_ends_only_its_own_tasks(wrap):
+    loop, made = asyncio.get_running_loop(), []
 
     def custom(loop, coro, **options):
-        made.append(coro)
-        return asyncio.Task(coro, loop=loop, **options)
+        made.append(asyncio.Task(coro, loop=loop, **options))
+        return made[-1]
 
-    async def nested(name):
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.Event().wait()
-        ended.append(name)
-
-    async def row(name):
-        asyncio.create_task(nested(name))
+    async def row():
+        asyncio.create_task(asyncio.Event().wait())
         await asyncio.Event().wait()
 
-    loop.set_task_factory(custom)
-    longer = asyncio.create_task(_side_by_side([row("longer")], 45))
-    await async_wait_until(lambda: len(made) == 3, what="longer batch, its row and the row's task started")
+    loop.set_task_factory(wrap(custom))
+    other = asyncio.create_task(asyncio.Event().wait())
+    longer = asyncio.create_task(_side_by_side([row()], 45))
+    await async_wait_until(lambda: len(made) == 4, what="longer batch, its row and the row's task started")
     shared = loop.get_task_factory()
-    await _side_by_side([row("shorter")], 0.01)
-    assert loop.get_task_factory() is shared and len(made) == 5  # the loop's own factory still makes each task, once
-    assert ended == ["shorter"]
+    for shorter in (1, 2):
+        late, = await _side_by_side([row()], 0.01)
+        assert isinstance(late, TimeoutError) and loop.get_task_factory() is shared
+        # the loop's own factory still makes each task, once; only the shorter batches' rows and their tasks have ended
+        assert [task.done() for task in made] == [False] * 4 + [True] * 2 * shorter
     longer.cancel()
     await asyncio.wait([longer])
-    assert ended == ["shorter", "longer"]
+    assert [task for task in made if not task.done()] == [other]
+    other.cancel()
 
 
 async def _reset_edits_refused(consumer, task):
