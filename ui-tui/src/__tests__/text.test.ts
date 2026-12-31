@@ -5,7 +5,6 @@ import {
   boundedLiveRenderText,
   buildToolTrailLine,
   buildVerboseToolTrailLine,
-  edgePreview,
   estimateRows,
   isToolTrailResultLine,
   lastCotTrailIndex,
@@ -147,14 +146,6 @@ describe('boundedLiveRenderText', () => {
   })
 })
 
-describe('edgePreview', () => {
-  it('keeps both ends for long text', () => {
-    expect(edgePreview('Vampire Bondage ropes slipped from her neck, still stained with blood', 8, 18)).toBe(
-      'Vampire.. stained with blood'
-    )
-  })
-})
-
 describe('thinkingPreview over-bound tail', () => {
   it('retains the live tail when reasoning exceeds the clean bound', () => {
     const TAIL = '<<<LIVE_TAIL_MARKER>>>'
@@ -167,11 +158,12 @@ describe('thinkingPreview over-bound tail', () => {
   })
 })
 describe('pasteTokenLabel', () => {
-  it('builds readable long-paste labels with counts', () => {
-    const label = pasteTokenLabel('Vampire Bondage ropes slipped from her neck, still stained with blood', 250)
-    expect(label.startsWith('[[ ')).toBe(true)
-    expect(label).toContain(t('libText.text.pasteLinesChip', '250'))
-    expect(label.endsWith(' ]]')).toBe(true)
+  it('says how long the paste is and gives each paste its own label', () => {
+    const first = pasteTokenLabel(250)
+    expect(first).toBe(`[[ ${t('libText.text.pasteLinesChip', '250')} ]]`)
+    const second = pasteTokenLabel(250, [{ label: first }])
+    expect(second).not.toBe(first)
+    expect([first, second]).not.toContain(pasteTokenLabel(250, [{ label: first }, { label: second }]))
   })
 })
 

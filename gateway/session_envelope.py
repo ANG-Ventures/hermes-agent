@@ -203,7 +203,9 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
 def snapshot_native(runner, event):
     from gateway.session_ingress_context import capture_provenance
     provenance = capture_provenance(runner, event)
-    return _snapshot_native(runner, _adapter_event(event), provenance)
+    event = _adapter_event(event)
+    encoded_source = _validate_native(runner, event, provenance)
+    return _snapshot_native(runner, inbound_record.admitted(runner, event), provenance, encoded_source=encoded_source)
 
 
 def _prefetched_authorization_scopes(runner, source, provenance, *, fresh: bool = False):
@@ -244,6 +246,8 @@ async def prepare_native(runner, event):
     frozen = _adapter_event(event, source=copy(event.source))
     async with _role_checked_scopes(runner, frozen.source, provenance) as fresh_roles:
         encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
+    if inbound_record.may_hold_card(frozen):
+        frozen = await asyncio.to_thread(inbound_record.admitted, runner, frozen)
     # Copy + SHA-256 + fsyncs of up to max_inbound_media_bytes stay off the owner loop; the
     # copied context carries the admission's capture lease.
     media = None
@@ -251,7 +255,7 @@ async def prepare_native(runner, event):
         from gateway.session_ingress_media import _lease_scope, abandon_capture, release_abandoned_capture
         from gateway.session_runtime_workers import track_mutation
         scope = _lease_scope.get()
-        work = asyncio.to_thread(capture_native_media, frozen.media_urls)
+        work = asyncio.to_thread(capture_native_media, *_kept_media(frozen))
         capture = (track_mutation(scope.authority, work) if scope is not None and scope.authority is not None
                    else asyncio.create_task(work))
         try:
@@ -271,6 +275,12 @@ async def prepare_native(runner, event):
             await abandon_capture(scope)
             raise
     return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
+
+
+def _kept_media(event):
+    """``capture_native_media``'s arguments: the files, and the names of their copies where the mask changed one."""
+    names = inbound_record.kept_names(event)
+    return (event.media_urls,) if names is None else (event.media_urls, names)
 
 
 def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
@@ -312,7 +322,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
     if event.message_type not in (MessageType.TEXT, MessageType.COMMAND):
         envelope['message_type'] = event.message_type.value
     if event.media_urls:
-        envelope['media'] = media if media is not None else capture_native_media(event.media_urls)
+        envelope['media'] = media if media is not None else capture_native_media(*_kept_media(event))
         envelope['event'].update(media_types=list(event.media_types),
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint

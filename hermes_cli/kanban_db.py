@@ -5892,7 +5892,7 @@ def needs_input_page_candidates(
             f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
-    questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
+    questions = _kwaits.answer('questions', _kwaits.board_of(conn), legacy, typed_questions, hold={})
     rows = list(conn.execute(
         "SELECT id, title, body, priority, status, 'needs_input' AS block_kind, session_id FROM tasks "
         "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(list(questions)),)
@@ -6802,6 +6802,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
     from hermes_cli import kanban_studio_capability, kanban_host_capabilities
 
     title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
+    undo = remove and attrs.generated(conn, task_id, {(name, value) for name, value, _ in flags})
     for name, value, reason in flags:
         if remove:
             if not attrs.remove_attr(conn, task_id, name, value):
@@ -6815,18 +6816,17 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
         if name == 'host':
             for old in attrs.read_attrs(conn, task_id, name):
                 if old.source == 'flag':
-                    attrs.remove_attr(conn, task_id, name, old.value)
+                    attrs._close(conn, task_id, name, old.value)
         attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
     rows = attrs.read_attrs(conn, task_id)
     req = attrs.from_attrs(rows)
     view = '\n'.join([attrs.placement_lines(req), body or '', *(
         f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
         if a.name in ('work_kind', 'repo'))])
-    # Create validates the whole card. Edits check new words/slugs only, but
-    # a pin and its justification must be evaluated together across all rows.
+    # Create validates the whole card. Edits check new words/slugs only, but a pin with its justification.
     changed = {name for name, *_ in flags}
     added = '\n'.join(f'{name}: {value}' for name, value, _ in flags if not remove)
-    placement = creating or bool(changed & {'host', 'requires'})
+    placement = creating or not undo and bool(changed & {'host', 'requires'})
     for key, guard, text in (
         ('unknown', kanban_requires_words, view if creating else added),
         ('retired', kanban_retired_repo, view if creating else added),
@@ -9739,7 +9739,8 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
-        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id)
+        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id,
+                                unproven=unproven_author)
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
         _krc.commented(conn, task_id, gate, cur.lastrowid, now)
@@ -18358,7 +18359,7 @@ def requeue_host_transient_blocks(
         return found
 
     out: list[str] = []
-    candidates = _kwaits.answer('host_load', 'board', legacy, typed, hold={})
+    candidates = _kwaits.answer('host_load', _kwaits.board_of(conn), legacy, typed, hold={})
     for task_id, reason in candidates.items():
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
@@ -20123,10 +20124,9 @@ def set_schedule_wake(
         from hermes_cli.kanban_db_schedule import wait_input
         _, declared = wait_input(wait)
         if _kwaits.mode() == 'on':
-            for w in _kwaits.open_waits(conn, task_id, scope='park'):
-                if w.source == 'declared' and w.kind != 'time':
-                    declared.setdefault('waits', []).append((w.kind, w.target))
-                    declared.setdefault('carried_wait_ids', []).append(w.id)
+            for w in _kwaits.carried(conn, task_id):
+                declared.setdefault('waits', []).append((w.kind, w.target))
+                declared.setdefault('carried_wait_ids', []).append(w.id)
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},

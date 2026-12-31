@@ -31,6 +31,8 @@ from persistence.core.backend import PersistenceStore
 from persistence.core.context import _canonical_dir
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from persistence.sqlite._side_checkpoint import SideCheckpointer
 
 __all__ = [
@@ -46,6 +48,7 @@ __all__ = [
     "persistence_provider",
     "production_state_roots",
     "profile_scope",
+    "scrub_side_index",
     "session_file_settings",
     "side_checkpointer",
     "state_guard_bypass",
@@ -505,6 +508,19 @@ def side_checkpointer(db_path: str) -> Optional[SideCheckpointer]:
     from persistence.sqlite._side_checkpoint import acquire
 
     return acquire(db_path)
+
+
+def scrub_side_index(conn: sqlite3.Connection, db_path: Path, indexes: Mapping[str, str], meta: str, budget_s: float,
+                     go_on: Callable[[sqlite3.Connection], bool]) -> None:
+    """state.db's stepped pass that takes the words of deleted rows out of its search indexes, for a plugin's own SQLite
+    file (LCM's ``lcm.db``). *indexes* names its external-content FTS5 tables, each with its one column, and *meta* its
+    key/value table. The write that deletes rows puts a new random value there under ``fts.scrub.due.v1``;
+    ``fts.scrub.pass.v1`` is there while a pass is open. *go_on* is asked at the start of each step, inside its write
+    transaction; False ends the call. *conn* is in autocommit mode and used for nothing else. Works for about *budget_s*
+    seconds, half of them off the write lock."""
+    from persistence.sqlite.housekeeping._side_index_scrub import scrub_side_index as scrub
+
+    scrub(conn, db_path, indexes, meta, budget_s, go_on)
 
 
 def store_exists(scope: ProfileScope) -> bool:

@@ -4121,17 +4121,16 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             "--session, --priority, --no-worker, --worker-ok, --no-page, --page, "
             "--skill, --clear-skills, --started-by, --owner-notices, --boomerang-wake or "
             "--no-boomerang-wake)", 2)
-    from hermes_cli import kanban_requires_words as _krw
+    from hermes_cli import kanban_requires_words as _krw, kanban_studio_browser_pin as _ksbp
     from hermes_cli.kanban_slash_surface import operator_flag_refusal
     unknown_ok = (getattr(args, "requires_unknown_ok", None) or "").strip()
     if (why := operator_flag_refusal("edit", args)):
         return _err(why, 2)
-    unknown = _krw.refusal(body) if body is not None else None
+    unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    from hermes_cli import kanban_studio_browser_pin as _ksbp
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
-    from hermes_cli.kanban_records import placement_attrs_for_edit
+    from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     retired = _krr.refusal(body) if body is not None else None
@@ -4151,10 +4150,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         refusal, studio_pin = _ksbp.edit_preflight(
             body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
-            lambda: placement_attrs_for_edit(conn, args.task_id),
+            lambda: placement_edit_view(conn, args.task_id),
         )
-        if refusal:
-            return _err(f"kanban edit: {refusal}", 2)
+        why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
+        if refusal or why:
+            return _err(f"kanban edit: {refusal or why}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
@@ -4374,7 +4374,7 @@ def _parse_wake_at(value: str) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_db_schedule import resolve_deadline
+    from hermes_cli.kanban_db_schedule import NothingWakes, resolve_deadline
 
     reason = _joined_words(args.reason)
     author = _profile_author()
@@ -4412,11 +4412,6 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 current is not None and current.status == "scheduled"
                 and wake_at is not None
             )
-            from hermes_cli.kanban_lifecycle_guards import has_event_gate
-            if wake_at is None and not (current and has_event_gate(current.body, conn, tid)):
-                failed.append(tid)
-                print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
-                continue
             # Provenance before the transition: scheduling ends the run.
             _run_id, _sess_ref = safe_comment_provenance(tid) if reason else (None, None)
 
@@ -4430,15 +4425,20 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                         run_id=_run_id, session_ref=_sess_ref,
                     )
 
-            if not already and not kb.SqliteRecordStore(conn).schedule_task(
-                tid,
-                reason=reason,
-                wait=getattr(args, "wait", None),
-                expected_run_id=_worker_run_id_for(tid),
-                wake_at=wake_at,
-            ):
+            why = ""
+            try:
+                parked = already or kb.SqliteRecordStore(conn).schedule_task(
+                    tid,
+                    reason=reason,
+                    wait=getattr(args, "wait", None),
+                    expected_run_id=_worker_run_id_for(tid),
+                    wake_at=wake_at,
+                )
+            except NothingWakes:
+                parked, why = False, ": needs --at, --now, --until or unblock_when: event:<name>"
+            if not parked:
                 failed.append(tid)
-                print(f"cannot schedule {tid}", file=sys.stderr)
+                print(f"cannot schedule {tid}{why}", file=sys.stderr)
                 continue
             if not already:
                 _status_comment()

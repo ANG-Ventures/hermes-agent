@@ -353,9 +353,12 @@ def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]
         return "worker_run"
     if author.startswith(ident.UNVERIFIED_AUTHOR_PREFIX):
         return "unverified"
-    if not ident.is_operator_label(author):
-        return "machine"
-    return "operator" if ident.operator_label_proven(author) else "unverified"
+    if ident.is_operator_label(author):
+        return "operator" if ident.operator_label_proven(author) else "unverified"
+    # Another name of an operator (``apollo/operator``): as the actor stamp has it, only the token proves that one.
+    from hermes_cli import kanban_actors, kanban_db as kb
+
+    return "operator" if kanban_actors.resolve(author).operator and kb._operator_token_state() == "ok" else "machine"
 
 
 def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
@@ -406,6 +409,16 @@ def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
         return None
     from hermes_cli.kanban_db_attrs import read_attrs
     return read_attrs(conn, task_id, "requires", "host", "reach")
+
+
+def placement_edit_view(conn: sqlite3.Connection, task_id: str):
+    """``(rows, pairs taken out by hand)`` for a check that runs before a body edit, or None in legacy body mode."""
+    rows = placement_attrs_for_edit(conn, task_id)
+    if rows is None:
+        return None
+    from hermes_cli.kanban_db_attrs import removed_by_hand
+    with _reading("task_attrs"):
+        return rows, removed_by_hand(conn, task_id)
 
 
 def ready_requirements(conn: sqlite3.Connection) -> dict:

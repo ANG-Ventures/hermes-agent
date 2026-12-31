@@ -78,7 +78,7 @@ def card_body(question: str, choices: list[str], mark: Callable[[int], str] = cl
     # Button labels clip past ~40 columns on mobile with no tooltip (#78115). Capped at half the
     # content so the question keeps the rest; every option keeps its line so each button has one to match.
     numbered = numbered_clarify_choices(choices, max_label_cols=40, max_chars=_MESSAGE_LIMIT // 2,
-                                        len_fn=utf16_len, escape=literal, mark=mark) if choices else None
+                                        len_fn=utf16_len, escape=literal, option_name=mark) if choices else None
     tail = f"\n\n{numbered}" if numbered else ""
     room = _MESSAGE_LIMIT - _FOOTER_ROOM - utf16_len(tail) - len("\u2753 ****")
     text = str(question or "").strip()

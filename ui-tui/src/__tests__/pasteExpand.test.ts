@@ -8,7 +8,7 @@ import { pasteTokenLabel } from '../lib/text.js'
 
 const lines = (middle: string) => Array.from({ length: 60 }, (_, i) => (i === 30 ? middle : `line ${i + 1}`)).join('\n')
 const body = lines('line 31')
-const label = pasteTokenLabel(body, 60)
+const label = pasteTokenLabel(60)
 const token: ComposerToken = { kind: 'paste', label, text: body }
 
 describe('expanding a collapsed paste in the composer', () => {

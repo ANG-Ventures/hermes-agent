@@ -558,6 +558,8 @@ def _machine_errors(hid: str, h: Mapping, hosts: Mapping) -> List[str]:
     if src and box and box != hosts[src].get("box", src):              # as scripts/lints/fleet-roles-lint.py
         return [f"hosts.{hid}: box {box}, but its pressure_from host {src} is on box {hosts[src].get('box', src)}"]
     machine = machine_of(hid, h)
+    if machine and machine not in hosts:
+        return [f"hosts.{hid}: its machine {machine} is not a row of hosts"]
     if isinstance(hosts.get(machine), dict) and machine_of(machine, hosts[machine]):
         return [f"hosts.{hid}: its machine {machine} is itself a guest"]
     return []
