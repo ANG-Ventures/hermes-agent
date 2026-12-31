@@ -127,6 +127,27 @@ def test_boot(tmp_path, case):
         assert 'not be run again' not in events
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('mode,phase', [('shadow', 'cut'), ('shadow', 'reply'),
+                                        ('ledger_off', 'reply'), ('ledger_off', 'flush')])
+def test_boot_legacy_notice(tmp_path, mode, phase):
+    config = ('records: {turn_facts: "shadow"}\n' if mode == 'shadow' else
+              'records: {turn_facts: "on"}\ngateway: {delivery_ledger: false}\n')
+    (tmp_path / 'config.yaml').write_text(config)
+    _process(tmp_path, phase)
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text()
+    assert [line.split()[1] for line in events.splitlines() if line.startswith('run ')] == ['question', 'next']
+    assert events.count('not be run again') == 1
+    assert 'Recovered reply' not in events and 'stored answer' not in events
+    if mode == 'shadow':
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(tmp_path / 'state.db')) as db:
+            assert not db.execute("SELECT 1 FROM session_admissions WHERE principal_id='gateway:boot-resume'").fetchone()
+            assert not db.execute("SELECT 1 FROM admission_facts WHERE author_kind='resume'").fetchone()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['ordinary', 'missing', 'user_stop', 'other'])
 async def test_claim_parent_is_owner_only(tmp_path, monkeypatch, case):
