@@ -4289,9 +4289,9 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
 
 
 def _route_overrides(route: Any) -> dict[str, Any]:
-    """``_build_child_preserving_parent_tools`` kwargs for one task route (``agent.subagents.routes.TaskRoute``)."""
+    """``_build_child_agent`` kwargs for one task route (``agent.subagents.routes.TaskRoute``)."""
     return {
-        **_credential_overrides(route.creds, route.routing_cfg), "fallback_reason": route.creds.get("fallback_reason"),
+        **_credential_overrides(route.creds, route.routing_cfg),
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
         "route_instructions": getattr(route, "instructions", None), "route_toolsets": getattr(route, "toolsets", None),
     }
@@ -4330,7 +4330,7 @@ def _build_children(
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
                 delegation_id=live_deleg_id,
@@ -5030,7 +5030,7 @@ def _delegate_task_impl(
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=_route_parent,
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 role=effective_role,
                 inherit_context=bool(
                     t.get("inherit_context")
