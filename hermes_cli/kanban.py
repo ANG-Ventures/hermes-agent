@@ -3493,7 +3493,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
             return _err(f"cannot claim {args.task_id}: status={existing.status} lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
-    print(f"Claimed {task.id}\nWorkspace: {workspace}")
+    print(f"Claimed {task.id}\nWorkspace: {workspace}\nRun: {task.current_run_id}")
     return 0
 
 
