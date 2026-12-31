@@ -84,10 +84,13 @@ FILE_GONE = '[file deleted with the original chat]'
 _KEPT_FILE_RE = re.compile(  # not the tail of another folder's name (``backup-native-inputs``)
     r"(?<![\w.+@-])(?:spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
     r"|native-inputs(?:/|\\+)(?P<digest>[0-9a-f]{64})(?:/|\\+)(?P<input>[^\s/\\\"'\]|,]+))")
-# Where something says how far a name with spaces goes: a note of ours (``[... saved at: <path>. Its``), or quotes.
-_NOTE_BEFORE_PATH = re.compile(r"\[[^\n\[\]]*\b(?:at|file|audio|image|video): $")
-_NAME_IN_NOTE = re.compile(r"[^\n/\\\]]+?(?=\]| ~\]| \| |\.\s|\.?(?:\n|$))")
-_NAME_IN_QUOTES = re.compile(r"[^\n/\\\"'`]*\.\w+(?=\\*[\"'`])")
+# Where something says how far a name with spaces goes: a note of ours (``[The user sent ... saved at: <path>. Its``;
+# a full stop in the name does not end it, the note's next words do), or quotes, where a colon starts what is said of the file.
+_NOTE_BEFORE_PATH = re.compile(
+    r"\[(?:Shared attachment\] file|(?:The user|User|Replied-to|Image|Audio|Video|image|audio|video|document|voice message|"
+    r"If you need|Examine it)\b[^\n\[\]]*\b(?:at|file|audio|image|video|image_url)): $")
+_NAME_IN_NOTE = re.compile(r"[^\n/\\\]]+?(?=\]| ~\]| \| |\. (?:Its|Do not) | instead of asking |\.?(?:\n|$))")
+_NAME_IN_QUOTES = re.compile(r"[^\n/\\\"'`:]+(?=\\*[\"'`])")
 _KEPT_FILE_MARKERS = (*ARCHIVE_POINTER_MARKERS, 'native-inputs')
 _NOT_IN_A_PATH = frozenset(' \t\r\n"\'`<>()[]|')
 
@@ -109,7 +112,7 @@ def without_gone_files(content: Any, exists: Callable[[str], bool], inputs: Call
         while start > floor and content[start - 1] not in _NOT_IN_A_PATH:
             start -= 1
         if match['digest']:  # a name can have spaces, and a full stop after it
-            whole = (_NAME_IN_NOTE if _NOTE_BEFORE_PATH.search(content[max(0, start - 300):start]) else
+            whole = (_NAME_IN_NOTE if _NOTE_BEFORE_PATH.search(content[max(0, start - 600):start]) else
                      _NAME_IN_QUOTES if content[start - 1:start] in ('"', "'", '`') else None)
             whole = whole and whole.match(content, match.start('input'))
             length = len(whole[0]) if whole else 0

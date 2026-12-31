@@ -283,6 +283,9 @@ def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("x")
     kept, gone = spill / "kept.txt", spill / "gone.txt"
+    note = "[The user sent a document: 'x'. It is saved at: "
+    steer = ("[The user attached an image with this message. It is saved at: {0}. Its content is not inlined here: look at it "
+             "yourself with vision_analyze using image_url: {0} instead of asking the user to describe it.]")
     for text, left in ((f"see {kept},{gone}", f"see {kept},{FILE_GONE}"), (f"see {gone},{kept}", f"see {FILE_GONE},{kept}"),
                        (f"at: {inputs}/a.png]", f"at: {FILE_GONE}]"), (f"at: {inputs}/b.png.", f"at: {inputs}/b.png."),
                        (f"at: {inputs}/b.png,{gone}", f"at: {inputs}/b.png,{FILE_GONE}"),
@@ -291,10 +294,18 @@ def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
                        (f"see /tmp/backup-native-inputs/{'a' * 64}/x.pdf",) * 2, ("see /tmp/old_spillover/gone.txt",) * 2,
                        ("see /tmp/my-cache/pruned/gone.json",) * 2,
                        # 6f33252fffcb: a longer name that begins with a kept one
-                       (f"[It is saved at: {inputs}/report final.pdf. Its", f"[It is saved at: {FILE_GONE}. Its"),
-                       (f'open "{inputs}/report final.pdf" now', f'open "{FILE_GONE}" now'),
-                       (f"[It is saved at: {inputs}/report. Its content",) * 2, (f"[Image attached at: {inputs}/v1. final.pdf]",) * 2,
+                       (f"{note}{inputs}/report final.pdf. Its text", f"{note}{FILE_GONE}. Its text"),
+                       (f"{note}{inputs}/report. Its content",) * 2, (f"[Image attached at: {inputs}/v1. final.pdf]",) * 2,
                        (f"compare {inputs}/report and notes.txt",) * 2, (f'"{inputs}/b.png: PNG image data"',) * 2,
+                       # cc232aba3a64: the note's next words or the closing quote end the name, not a full stop or an extension
+                       (f"{note}{inputs}/report. final.pdf. Its text", f"{note}{FILE_GONE}. Its text"),
+                       (f"[Image attached at: {inputs}/v1. gone.pdf]", f"[Image attached at: {FILE_GONE}]"),
+                       (f"\n[Shared attachment] file: {inputs}/report final\n", f"\n[Shared attachment] file: {FILE_GONE}\n"),
+                       (steer.format(f"{inputs}/my photo.png"),) * 2,
+                       (steer.format(f"{inputs}/report. b.png"), steer.format(FILE_GONE)),
+                       (f'open "{inputs}/report final" now', f'open "{FILE_GONE}" now'),
+                       (f'open "{inputs}/report final.pdf" now', f'open "{FILE_GONE}" now'),
+                       (f'open "{inputs}/report" now',) * 2, (f"[see file: {inputs}/report. Then call Bob]",) * 2,
                        ("https://example.org/cache/spillover/report.txt",) * 2):
         message = {"content": text}
         drop_gone_files(message, home)
