@@ -156,9 +156,11 @@ class PendingWakes:
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
 
     def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
-        """``known`` False: the board's home has not said its mode, and what may end a recorded wake is its to say."""
-        return [(k, row) for k, row in self.rows.items()
-                if (not on or k not in self.unimported) and (known or not row.get("wake_refs"))]
+        """``known`` False: the board's home has not said its mode. It says what may end a recorded wake, and in *on*
+        every other wake is imported first."""
+        if on:
+            return [(k, row) for k, row in self.rows.items() if known and k not in self.unimported]
+        return [(k, row) for k, row in self.rows.items() if known or not row.get("wake_refs")]
 
     def write(self) -> None:
         """Blocking (fsync + rename): call via ``asyncio.to_thread`` from the loop.
@@ -489,10 +491,14 @@ def _wake_mode(runner: Any) -> tuple[str, bool]:
 
 
 def prepare(runner: Any) -> None:
-    """Import this profile's legacy mirror before either watcher can claim its events."""
+    """Import this profile's legacy mirror before either watcher can claim its events. An import cannot be taken back:
+    it waits until the board's home has said *on*."""
     from gateway.kanban_owner_wake import _active_profile
 
-    if _wake_mode(runner)[0] != "on":
+    mode, known = _wake_mode(runner)
+    if mode == "on" and not known:
+        return
+    if mode != "on":
         state = getattr(runner, "_kanban_pending_wakes", None)
         if state is not None:
             state.prepared = False
@@ -505,7 +511,7 @@ def prepare(runner: Any) -> None:
 
 def _import(state, profile):
     """A row that cannot be imported costs itself only: it stays, and the next call tries it again."""
-    from hermes_cli import kanban_wakes
+    from hermes_cli import conversations, kanban_wakes
     state.unimported = set()
     for key, row in list(state.rows.items()):
         if row.get("wake_refs") and not row.get("has_legacy_wake"):
@@ -523,6 +529,15 @@ def _import(state, profile):
         stored: dict[str, list[Any]] = {"rows": [], "unread": ["*"]}
     for row in stored["rows"]:
         key = row_key(row["board"], row["sub"])
+        try:
+            # The board tells gateways apart by profile only, and two computers can both serve one.
+            if conversations.get(row["sub"].get("conversation_id")) is None:
+                logger.info("kanban wake deferred: %s is for a chat this gateway does not have; left to its own", key)
+                continue
+        except conversations.ConversationStoreUnavailable as exc:
+            state.unimported.add(key)
+            logger.warning("kanban wake deferred: %s not taken from the board (%s); retrying", key, exc)
+            continue
         if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
             state.rows[key] = row
             state.unimported.discard(key)
@@ -734,16 +749,16 @@ def _ended_in_rows(state, key, row, on, drop) -> bool:
                     row["task_id"], row["platform"], row["chat_id"])
         state.rows.pop(key, None)
     elif not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
-        _report_lost(key, False, row, {})
+        _report_lost(key, row, {})
     return on
 
 
-def _report_lost(key, recorded, filed, held) -> None:
-    """Name the references of the file's row *filed* that *held*, what the rows still have of it, lacks. ``recorded``:
-    the wake was taken on the board, and :func:`_ended_in_rows` has judged it."""
-    refs = held.get("wake_refs") or ()
-    lost = [ref for ref in filed.get("wake_refs") or () if ref not in refs]
-    if lost and not recorded:
+def _report_lost(key, filed, held) -> None:
+    """Name the references of the file's row *filed* that *held*, what the rows still have of it, lacks. A claim moves
+    a reference's generation, not its id."""
+    ids = {wid for wid, _, _ in held.get("wake_refs") or ()}
+    lost = [ref for ref in filed.get("wake_refs") or () if ref[0] not in ids]
+    if lost:
         logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from "
                        "the file", key, lost)
 
@@ -826,7 +841,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.rows.pop(key, None)
             dirty = True
             continue
-        _report_lost(key, recorded, state.rows[key], row)
+        if not on and (held or not recorded):   # nothing taken: _ended_in_rows has said so
+            _report_lost(key, state.rows[key], row)
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"
