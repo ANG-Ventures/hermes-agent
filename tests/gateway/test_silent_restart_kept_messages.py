@@ -15,7 +15,7 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig
 from gateway.drain_notice import (
-    MAX_AGAIN, MISSED, SETTLE_POLL_S, carry_silently, chat_cleared, drop_unwanted_notices, kept, load_kept, mark_loaded,
+    _InWork, _model_got, MAX_AGAIN, MISSED, SETTLE_POLL_S, carry_silently, chat_cleared, drop_unwanted_notices, kept, load_kept, mark_loaded,
     question_stays_open, queues_in_drain, replay_busy_mode, replay_carried, restart_notices_off, tell_missed)
 from gateway.fork_ext import restart_followups as rf
 from gateway.inbound_record import mark_merged
@@ -533,6 +533,17 @@ async def test_an_answer_to_the_head_of_a_stored_record_is_none_to_the_message_j
     assert [e.text for e in third.turns] == (["head\ntail"] if again else [])
     await _emptied()
     await third.stop()
+
+
+@pytest.mark.asyncio
+async def test_work_without_an_event_counts_as_not_answered(home):
+    life = await _started(home)
+    answered = MessageEvent(text="hello", source=_source(), message_id="hello")
+    life.record(answered, "done")
+    routes = {life.runner._session_key_for_source(_source())}
+    assert _model_got(life.runner, "f.json", _InWork(answered, life.adapter, routes))
+    assert not _model_got(life.runner, "f.json", _InWork(None, life.adapter, routes))
+    await life.stop()
 
 
 @pytest.mark.asyncio
