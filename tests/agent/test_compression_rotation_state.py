@@ -526,6 +526,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "drifted neighbor",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -536,6 +537,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -617,6 +619,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -707,6 +710,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "Current todos:\n- [ ] leftover",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -727,6 +731,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         ]
@@ -798,6 +803,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": [{"type": "text", "text": "scaffolding"}],
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
@@ -881,6 +887,7 @@ class TestRotationChildFlushDedup:
             {
                 "role": "user",
                 "content": "handoff scaffolding",
+                "origin": "context_note",
                 "_todo_snapshot_synthetic": True,
             },
         )
