@@ -7,7 +7,10 @@ provider, so every review of a Fable session on such a seat failed.
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from typing import Any, Optional
+
+from agent.i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -16,27 +19,74 @@ class ReviewSeatReserved(RuntimeError):
     """The review's seat is reserved for Fable and the config names no other usable lane for its model."""
 
 
+def session_lane(agent: Any) -> str:
+    """The lane the session runs on. A ``providers:`` entry resolves to ``provider="custom"``; its name is then
+    only in ``requested_provider``."""
+    from hermes_cli.fallback_config import effective_runtime_provider
+
+    return effective_runtime_provider(None, {"provider": agent.provider,
+                                             "requested_provider": getattr(agent, "requested_provider", None)})
+
+
 def _alias_row(model: str) -> Any:
-    """The ``model.aliases`` row that names a lane for ``model`` (a slot, or the id one slot points at)."""
+    """The ``model.aliases`` row that names a lane for ``model``: its own key first, then the slot that points at it."""
     from gateway.kanban_wake_child_route import _slot_alias
     from hermes_cli.model_registry import slot_canonicalise
 
-    alias = _slot_alias(str(slot_canonicalise(model)[0]).lower())
-    # As for a wake: an alias with its own endpoint names no lane.
-    return None if alias is None or alias.base_url or alias.provider in ("", "auto", "custom") else alias
+    for key in dict.fromkeys((model.lower(), str(slot_canonicalise(model)[0]).lower())):
+        alias = _slot_alias(key)
+        # As for a wake: an alias with its own endpoint names no lane.
+        if alias is not None and not alias.base_url and alias.provider not in ("", "auto", "custom"):
+            return alias
+    return None
 
 
-def lane_off_reserved_seat(provider: Optional[str], model: str) -> Optional[tuple[str, str]]:
-    """None when ``provider`` may be asked for ``model``; else the ``(provider, model)`` that ``model.aliases``
-    names for it. Raises :class:`ReviewSeatReserved` when there is none, or its seat is reserved too."""
+def _off_the_lane(provider: str, model: str, base_url: Optional[str]) -> bool:
+    """Whether a route's own ``base_url`` is another endpoint than the lane's: the lane's name then pins no seat."""
+    if not base_url:
+        return False
+    from hermes_cli.route_identity import normalize_route_base_url
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    try:
+        own = resolve_runtime_provider(requested=provider, target_model=model).get("base_url")
+    except (RuntimeError, ValueError):  # no endpoint to compare with: take the name at its word
+        return False
+    urls = [normalize_route_base_url(str(url or "").rstrip("/")) for url in (base_url, own)]
+    return urls[0] != urls[1]
+
+
+def lane_off_reserved_seat(provider: Optional[str], model: str,
+                           base_url: Optional[str] = None) -> Optional[tuple[str, str, Optional[str]]]:
+    """None when ``provider`` (at the route's own ``base_url``, if it has one) may be asked for ``model``; else the
+    ``(provider, model, api_key)`` that ``model.aliases`` names for it, the key None unless the alias has its own.
+    Raises :class:`ReviewSeatReserved` when there is no such alias, or it cannot be used."""
     from hermes_cli.kanban_provider_health import seat_fable_reserved
+    from hermes_cli.model_switch import direct_alias_api_key
 
     # Every seat lane is a ``claude-`` name; asking about another one warns in a home without a lane table.
-    if not str(provider or "").lower().startswith("claude-") or not seat_fable_reserved(provider, model):
+    if (not provider or not provider.lower().startswith("claude-") or not seat_fable_reserved(provider, model)
+            or _off_the_lane(provider, model, base_url)):
         return None
     alias = _alias_row(model)
     if alias is None or seat_fable_reserved(alias.provider, alias.model):
         raise ReviewSeatReserved(f"{provider} is reserved for Fable and model.aliases names no other lane for {model}")
+    if alias.key_blank:  # no other key stands in for it, as on a start or a pick
+        raise ReviewSeatReserved(f"{provider} is reserved for Fable and the api_key of the {model} alias is empty")
     logger.info("Background review: %s is reserved for Fable; %s runs on %s/%s", provider, model,
                 alias.provider, alias.model)
-    return alias.provider, alias.model
+    return alias.provider, alias.model, direct_alias_api_key(alias) or None
+
+
+def report_skipped_review(agent: Any, error: ReviewSeatReserved, explicit: bool) -> None:
+    """Log the skip. A ``/refine`` (``explicit``) has already said it started, so its refusal goes where its summary
+    would: a side agent built for one ``/refine`` has that callback and no other way into the chat."""
+    logger.warning("Background review skipped: %s", error)
+    if not explicit:
+        return
+    label = t("display.review.aux_failure_label")
+    if agent.background_review_callback:
+        with suppress(Exception):
+            agent.background_review_callback(f"⚠ Auxiliary {label} failed: {error}")
+    else:
+        agent._emit_auxiliary_failure(label, error)

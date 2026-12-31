@@ -29,7 +29,7 @@ def relay(monkeypatch):
     """``/seat`` and ``/pool`` record the models asked; ``/health`` names the reserved seats."""
     from hermes_cli import kanban_provider_health as ph
 
-    state = SimpleNamespace(asked=[], reserved=["sub-vps-27"], url="")
+    state = SimpleNamespace(asked=[], keys=[], reserved=["sub-vps-27"], url="")
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, kind, body):
@@ -47,6 +47,7 @@ def relay(monkeypatch):
             lane = self.path.split("/")[1]
             if "messages" in req:
                 state.asked.append((lane, req["model"]))
+                state.keys.append(self.headers.get("Authorization"))
             if lane == "seat" and "sub-vps-27" in state.reserved and "fable" not in req["model"]:
                 return self._send(503, "application/json", json.dumps(
                     {"error": "pinned sub unavailable: fable_reserved; a pinned request is never re-routed"}))
@@ -69,8 +70,9 @@ def relay(monkeypatch):
     srv.server_close()
 
 
-def _review(relay, *, aliases=None, explicit=False, main=FABLE, **block):
-    """The real review of a session on the seat. Returns what the user was told."""
+def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, **block):
+    """A session's agent on the seat. ``resolved``: built from what the resolver returns for the ``providers:``
+    entry (``provider="custom"``, the lane only in ``requested_provider``); else as a plugin's lane, by name."""
     lane = {"api_key": "k", "api_mode": "chat_completions"}
     (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({
         "model": {"provider": "cpa", "aliases": aliases or {}},
@@ -80,10 +82,20 @@ def _review(relay, *, aliases=None, explicit=False, main=FABLE, **block):
     }))
     from run_agent import AIAgent
 
-    agent = AIAgent(api_key="k", base_url=f"{relay.url}/seat/v1", provider=SEAT, api_mode="chat_completions", model=main,
-                    max_iterations=3, enabled_toolsets=["skills"], quiet_mode=True, skip_context_files=True,
-                    skip_memory=True, save_trajectories=False, platform="cli", session_id="sess-seat")
-    told = []
+    route = {"provider": SEAT, "api_key": "k", "base_url": f"{relay.url}/seat/v1", "api_mode": "chat_completions"}
+    if resolved:
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        rt = resolve_runtime_provider(requested=SEAT, target_model=main)
+        assert (rt["provider"], rt["requested_provider"]) == ("custom", SEAT)
+        route = {key: rt[key] for key in (*route, "requested_provider")}
+    return AIAgent(**route, model=main, max_iterations=3, enabled_toolsets=["skills"], quiet_mode=True, skip_context_files=True,
+                   skip_memory=True, save_trajectories=False, platform="cli", session_id="sess-seat")
+
+
+def _review(relay, *, explicit=False, **config):
+    """The real review of a session on the seat. Returns what the user was told."""
+    agent, told = _seat_agent(relay, **config), []
     agent._emit_warning = told.append
     history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
     try:
@@ -97,8 +109,9 @@ def _review(relay, *, aliases=None, explicit=False, main=FABLE, **block):
     return told
 
 
-def test_the_review_runs_on_the_lane_the_config_names_for_its_model(relay):
-    assert _review(relay, aliases={"opus": f"{POOL}/opus"}) == []
+@pytest.mark.parametrize("resolved", [False, True])
+def test_the_review_runs_on_the_lane_the_config_names_for_its_model(relay, resolved):
+    assert _review(relay, aliases={"opus": f"{POOL}/opus"}, resolved=resolved) == []
     assert relay.asked == [("pool", "opus")]
 
 
@@ -116,10 +129,10 @@ def test_a_seat_that_is_not_reserved_keeps_its_review(relay):
 ])
 @pytest.mark.parametrize("explicit", [False, True])
 def test_with_no_other_lane_the_review_is_skipped_with_one_line(relay, caplog, aliases, explicit):
-    with caplog.at_level(logging.WARNING, logger="agent.background_review"):
+    with caplog.at_level(logging.WARNING, logger="agent.fable_seat_route"):
         told = _review(relay, aliases=aliases, explicit=explicit)
     assert relay.asked == []            # neither the seat nor Fable, the model the config moved reviews off
-    lines = [r.getMessage() for r in caplog.records if r.name == "agent.background_review"]
+    lines = [r.getMessage() for r in caplog.records if r.name == "agent.fable_seat_route"]
     assert len(lines) == 1 and lines[0].startswith("Background review skipped: ") and "reserved for Fable" in lines[0]
     assert len(told) == explicit        # only /refine, which was told the review started
 
@@ -127,6 +140,62 @@ def test_with_no_other_lane_the_review_is_skipped_with_one_line(relay, caplog, a
 def test_a_static_route_onto_a_reserved_seat_moves_too(relay):
     _review(relay, aliases={"opus": f"{POOL}/opus"}, provider=SEAT, model="opus")
     assert relay.asked == [("pool", "opus")]
+
+
+def test_a_static_route_with_its_own_endpoint_is_not_on_the_seat(relay):
+    _review(relay, provider=SEAT, model="opus", base_url=f"{relay.url}/pool/v1", api_key="own-key")
+    assert relay.asked == [("pool", "opus")] and relay.keys == ["Bearer own-key"]
+
+
+def test_a_static_route_that_spells_out_the_seats_endpoint_is_on_it(relay):
+    _review(relay, provider=SEAT, model="opus", base_url=f"{relay.url}/seat/v1/", api_key="own-key")
+    assert relay.asked == []
+
+
+def test_an_alias_under_the_exact_model_id_names_the_lane(relay, monkeypatch):
+    monkeypatch.setattr("hermes_cli.model_registry.slot_view", lambda: {"opus": "claude-opus-5-6"})
+    _review(relay, aliases={"claude-opus-5-6": f"{POOL}/claude-opus-5-6"}, model_by_main={"fable": "claude-opus-5-6"})
+    assert relay.asked == [("pool", "claude-opus-5-6")]
+
+
+def test_the_aliass_own_key_goes_with_it(relay, monkeypatch):
+    row = {"provider": POOL, "model": "opus"}
+    _review(relay, aliases={"opus": {**row, "api_key": "alias-key"}})
+    assert relay.asked == [("pool", "opus")] and relay.keys == ["Bearer alias-key"]
+    monkeypatch.delenv("REVIEW_ALIAS_KEY", raising=False)
+    _review(relay, aliases={"opus": {**row, "api_key": "${REVIEW_ALIAS_KEY}"}})
+    assert len(relay.asked) == 1        # an empty key: skipped, not sent with the lane's
+
+
+@pytest.mark.asyncio
+async def test_a_refused_refine_of_a_stored_transcript_reaches_the_chat(relay, monkeypatch):
+    """No cached agent: the side agent has the review callback and neither a status callback nor a printer."""
+    from contextlib import nullcontext
+
+    from gateway import session_local_recovery, session_policy, session_refine, session_tui_side
+    from gateway.session_authority import LiveSession
+
+    live = LiveSession(SimpleNamespace(chat_id="s"), "route")
+    frames, threads = [], []
+    live.event_stream = SimpleNamespace(publish=lambda _sid, payload, event_type: frames.append((event_type, payload["text"])))
+    row = SimpleNamespace(as_openai_message=lambda: {"role": "user", "content": "hello"})
+    authority = SimpleNamespace(profile_id="p", sessions={"s": live}, persistence=SimpleNamespace(
+        messages=SimpleNamespace(read_conversation=lambda *_a, **_k: [row])))
+    monkeypatch.setattr(session_refine, "_local_session", lambda *_a: (authority, live))
+    monkeypatch.setattr(session_policy, "policy_for_source", lambda *_a: object())
+    monkeypatch.setattr(session_local_recovery, "transcript_target", lambda *_a: "s")
+    monkeypatch.setattr(session_tui_side, "_side_scope", lambda *_a: nullcontext())
+    monkeypatch.setattr(session_tui_side, "_side_agent", lambda *_a, **_k: _seat_agent(relay, resolved=True))
+
+    def spawn(_authority, _ref, _task, _event, body, **_kw):
+        threads.append(threading.Thread(target=body, daemon=True))
+        threads[0].start()
+
+    monkeypatch.setattr(session_tui_side, "_spawn", spawn)
+    await session_refine.refine_local_session(object(), live.source, None)
+    threads[0].join(30)
+    assert relay.asked == []
+    assert len(frames) == 1 and frames[0][0] == "review.summary" and "reserved for Fable" in frames[0][1]
 
 
 def test_a_parent_that_cannot_call_tools_is_skipped_the_same_way(relay, monkeypatch, caplog):

@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat
+from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat, report_skipped_review, session_lane
 from agent.i18n import t
 from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
@@ -460,10 +460,12 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
         str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
     )
     by_main, moved = _review_model_by_main(agent, task), None
-    if by_main or (task_provider and task_model):
-        moved = lane_off_reserved_seat(*((agent.provider, by_main) if by_main else (task_provider, task_model)))
+    if by_main:
+        moved = lane_off_reserved_seat(session_lane(agent), by_main)
+    elif task_provider and task_model:
+        moved = lane_off_reserved_seat(task_provider, task_model, task_base_url)
     if moved:
-        (task_provider, task_model), task_base_url, task_api_key = moved, None, None
+        (task_provider, task_model, task_api_key), task_base_url = moved, None
     elif by_main:
         return parent if by_main == agent.model else _same_provider_runtime(agent, parent, by_main)
     if not (task_provider and task_provider != "auto" and task_model) or (
@@ -1905,9 +1907,7 @@ def _run_review_in_thread(
         if actions:
             _publish_review_summary(agent, actions)
     except ReviewSeatReserved as e:
-        logger.warning("Background review skipped: %s", e)
-        if explicit:  # /refine already told the user it started
-            agent._emit_auxiliary_failure(t("display.review.aux_failure_label"), e)
+        report_skipped_review(agent, e, explicit)
     except Exception as e:
         logger.warning("Background memory/skill review failed: %s", e)
         if st.review_usage:

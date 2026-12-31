@@ -442,7 +442,8 @@ different-model review, the fork replays the digest described above, not the ful
 
 One exception: a one-seat Claude lane whose seat is reserved for Fable refuses every other model. A review configured
 onto such a seat runs on the lane `model.aliases` names for its model (`opus: claude-alr/opus`). With no such lane it is
-skipped, with one `Background review skipped` line in the log.
+skipped, with one `Background review skipped` line in the log; a `/refine` also reports that in the chat. A route with
+its own `base_url`, other than the lane's, is not on the seat and is left alone.
 
 ### Same-model review reasoning
 
