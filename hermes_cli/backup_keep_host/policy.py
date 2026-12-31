@@ -39,7 +39,7 @@ included), under the same ``exclusive_maintenance`` reservation, so nothing here
   an undo: the undo point lists the profiles the agent had, and one the transfer brought is removed.
 * So nothing is written when the archive is marked incomplete (``refuse_incomplete``), or lacks the
   ``cron/jobs.json`` of a home that has jobs here (an incomplete one of an older release has no mark). An undo point is exempt from the
-  second: the agent it holds had no jobs.
+  second: the agent it holds had no jobs. Its name counts too: older releases backed its profile list up from a home.
 
 The undo point is a full ``hermes backup`` of the destination (memory-provider files outside the
 home included), taken under the reservation after the gateway drained, in
@@ -381,7 +381,8 @@ class KeepHostImport:
 
     def refuse_dropped_jobs(self) -> None:
         """The replace removes a job list the archive lacks, and every job with it."""
-        if _PROFILES_MANIFEST in self.rels:  # an undo point
+        listed = _PROFILES_MANIFEST in self.rels
+        if listed and self.source.name.startswith(_UNDO_PREFIX):  # an undo point
             return
         lists = {f"{home}cron/{store_pair.JOBS_NAME}": self.root / home
                  for home in ("", *(f"profiles/{name}/" for name in sorted(self.profiles)))}
@@ -389,7 +390,8 @@ class KeepHostImport:
             raise KeepHostRefused(
                 f"the backup has no {', '.join(lost)}, and this agent has scheduled jobs there, which the replace would "
                 "remove; nothing was restored. If the backup should bring jobs, make it again and check that it says "
-                "\"Backup complete\"; if these jobs should go, remove them first (hermes cron remove <job>)")
+                "\"Backup complete\"; if these jobs should go, remove them first (hermes cron remove <job>)"
+                + (f". An undo point needs its own name, {_UNDO_PREFIX}<time>.zip" if listed else ""))
 
     def _marker(self) -> Path:
         return self.root / "backups" / UNFINISHED_MARKER
@@ -780,6 +782,9 @@ def _has_jobs(home: Path) -> bool:
             with runtime_state.reading(home / store_pair.CRON_DIR) as conn:  # never brings an older schema up in place
                 if conn and jobs is not None:
                     jobs = runtime_state.effective_jobs(jobs, runtime_state.read_records(conn, isolate=True))[0]
+            # With records on, a load refuses while the database or the mirror still knows a job the list lost.
+            if jobs == [] and cron_jobs._record_mode() != "0":
+                return bool(cron_jobs._lost_job_ids({"jobs": jobs}, jobs))
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             return True
     return jobs is None or bool(jobs)

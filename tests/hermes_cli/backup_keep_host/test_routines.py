@@ -560,6 +560,49 @@ def test_a_backup_of_a_home_an_undo_point_was_restored_into_is_no_undo_point(hom
     assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
 
 
+def test_an_older_backup_that_holds_an_undo_points_profile_list_is_no_undo_point(homes, monkeypatch, capsys):
+    """An older release restored that list into a home and backed it up from there. The name tells the two apart."""
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+    (dst / "cron/jobs.json").unlink(missing_ok=True)
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
+    undo = _undo_point(dst)
+    older = tmp / "hermes-backup-older.zip"
+    older.write_bytes(undo.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.create_job("Check.", "every 1h", name="Mine")
+
+    out = _refused(monkeypatch, capsys, dst, older)
+
+    assert "has no cron/jobs.json" in out and "pre-transfer-" in out
+    _import(monkeypatch, dst, undo, keep_host=True)
+    assert not _jobs(dst)
+
+
+def test_a_job_only_the_runtime_mirror_still_names_counts_as_a_job(homes, monkeypatch, capsys):
+    """With records on a load refuses such a store, so that the job can be put back; the import removed the mirror."""
+    from cron import jobs as cron_jobs
+    from cron import runtime_state
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _records_on(monkeypatch, dst)
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    jid = cron_jobs.create_job("Check.", "every 1h", name="Mine")["id"]
+    cron_jobs.mark_job_run(jid, True)
+    cron_jobs.maybe_flush_runtime_mirror(force=True)
+    listed = (dst / "cron/jobs.json").read_text()
+    runtime_state.drop_database(dst / "cron")
+    _write(dst, "cron/jobs.json", '{"jobs": []}')
+
+    assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
+
+    assert jid in (dst / "cron/jobs.runtime.json").read_text()
+    _write(dst, "cron/jobs.json", listed)
+    cron_jobs.remove_job(jid)  # a job that was removed is not one the mirror still knows
+    _import(monkeypatch, dst, archive, keep_host=True)
+
+
 @pytest.mark.parametrize("keep_host", [False, True])
 def test_a_restore_keeps_the_run_history_only_the_runtime_mirror_has(homes, monkeypatch, keep_host):
     """The mirror itself stays out: it names jobs that are not in the job list, which a load here would refuse."""
