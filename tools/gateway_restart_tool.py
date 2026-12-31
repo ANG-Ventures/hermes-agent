@@ -28,7 +28,7 @@ from gateway.pairing import _configured_allowlist
 from gateway.session_context import bridge_session_env, get_session_env
 from gateway.session_identity import identity_of
 from gateway.slash_access import is_private_chat, policy_for_runner_source
-from hermes_constants import get_default_hermes_root, get_hermes_home, get_process_hermes_home, profile_name_for_home
+from hermes_constants import fleet_home_for, get_hermes_home, get_process_hermes_home, profile_layout_name
 from terminal_backends.local import served_profile_child_env
 from tools.registry import registry, tool_error
 
@@ -127,8 +127,9 @@ def _requester() -> str:
     return f"{name} ({who})" if name else who
 
 
-def _gate_scope() -> str | None:
-    return profile_name_for_home(get_process_hermes_home())
+def _gate_scope() -> str:
+    """The name the gate knows this gateway by, read from the same home and by the same rule as the gate's root."""
+    return profile_layout_name(get_process_hermes_home()) or "default"
 
 
 def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str, Any], str]:
@@ -137,9 +138,10 @@ def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str,
     The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it). It runs with
     this turn's session identity, the one the agent's own shell recorded the message under, on the records of the
     installation this gateway belongs to."""
-    root, scope = get_default_hermes_root(), _gate_scope()
+    # Not get_default_hermes_root: it gives an installation nested below ~/.hermes the outer one's records.
+    root = fleet_home_for(get_process_hermes_home())
     script = root / "fleet" / "restart-approval.py"
-    if not scope or not script.is_file():
+    if not script.is_file():
         return False, {}, "this host has no restart gate"
     env = bridge_session_env({name: value for name, value in
                               served_profile_child_env(target_home=get_hermes_home()).items()
@@ -147,7 +149,7 @@ def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str,
     env["HERMES_HOME_ROOT"] = str(root)  # the gate falls back to ~/.hermes, which can be another installation
     try:
         done = subprocess.run(
-            [sys.executable, str(script), "check", "--json", "--scope", scope, "--caller", caller,
+            [sys.executable, str(script), "check", "--json", "--scope", _gate_scope(), "--caller", caller,
              "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
             timeout=_GATE_TIMEOUT_S)

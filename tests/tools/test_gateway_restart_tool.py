@@ -15,7 +15,11 @@ import pytest
 import gateway.run as gateway_run
 from approval import gate
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.deferred_restart import DeferredRestartCoordinator, DeferredRestartRequest
+from gateway.deferred_restart import (
+    DeferredRestartCoordinator,
+    DeferredRestartRequest,
+    reconcile_deferred_restarts_at_boot,
+)
 from gateway.session import SessionSource, SessionStore
 from gateway.session_context import clear_session_vars, set_session_vars
 from tests.gateway.restart_test_helpers import make_restart_runner
@@ -219,6 +223,32 @@ def test_a_word_recorded_in_another_installation_is_not_spent(tmp_path, monkeypa
     assert gate_file.consumed() == [] and chat.requests() == []
 
 
+@pytest.mark.parametrize("own_gate", [True, False])
+def test_a_nested_installation_spends_only_its_own_word(tmp_path, monkeypatch, own_gate):
+    """A drill installation below the default root runs a gateway of the same name as the outer one."""
+    from hermes_constants import get_default_hermes_root
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
+    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+    outer = _Gate(chat, scope=["aegis"])
+    nested = get_default_hermes_root() / "drill"
+    home = nested / "profiles" / "aegis"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert get_default_hermes_root() != nested  # the premise: the default root swallows a home below it
+    if own_gate:
+        (nested / "fleet").mkdir()
+        (nested / "fleet" / "restart-approval.py").write_text(_GATE, encoding="utf-8")
+    assert "it was not approved" in chat.call()["error"]
+    assert outer.consumed() == [] and chat.requests() == [] and len(chat.prompts) == 1
+
+    if own_gate:
+        inner = outer.place(nested, scope=["aegis"])
+        assert chat.call()["status"] == "filed" and len(chat.prompts) == 1
+        assert json.loads(inner.read_text(encoding="utf-8"))["consumed"] == ["aegis"] and outer.consumed() == []
+
+
 @pytest.mark.parametrize("scope", ["aegis", "default"])
 def test_only_this_requests_own_spend_settles_a_gate_that_died(tmp_path, monkeypatch, scope):
     """An earlier spend by this very process, for another gateway or for an earlier request, is no receipt."""
@@ -288,7 +318,38 @@ def test_a_held_request_arms_only_once_it_is_approved(tmp_path, monkeypatch):
 
     held = coordinator.submit_held(session_key="k", reason="r", requester="Ace")
     coordinator.approve_held(held)
-    assert coordinator.pending_for_session("k") == held and arm() == "armed"
+    assert coordinator.pending_for_session("k").request_id == held.request_id and arm() == "armed"
+
+
+def _boot(home, marked):
+    return reconcile_deferred_restarts_at_boot(
+        home, current_boot_id="2:2", boot_started_at=time.time() + 1, has_durable_mark=lambda _request: False,
+        record_replay=marked.append, mark_in_memory=marked.append, flush_sessions=lambda: None,
+        signal_restart=lambda: None)
+
+
+def test_the_next_boot_drops_a_request_whose_approval_was_never_settled(tmp_path, caplog):
+    """The gateway went away between storing the request and spending his word: nobody approved that restart."""
+    coordinator, marked = DeferredRestartCoordinator(tmp_path, boot_id="1:2"), []
+    held = coordinator.submit_held(session_key="k", reason="r", requester="Ace")
+    assert _boot(tmp_path, marked) == 0
+    assert marked == [] and list(coordinator.requests_dir.iterdir()) == []
+    assert held.request_id in caplog.text
+
+
+@pytest.mark.parametrize("disk_fails", [False, True])
+def test_an_approved_request_needs_no_write_to_arm_and_survives_to_the_next_boot(tmp_path, monkeypatch, disk_fails):
+    """His word is already spent when the request is approved, so a disk that fails then must not lose the restart."""
+    coordinator, marked = DeferredRestartCoordinator(tmp_path, boot_id="1:2"), []
+    held = coordinator.submit_held(session_key="k", reason="r", requester="Ace")
+    with monkeypatch.context() as patch:
+        if disk_fails:
+            patch.setattr("os.replace", lambda *_a: (_ for _ in ()).throw(OSError("read-only")))
+        coordinator.approve_held(held)
+    assert coordinator.pending_for_session("k").request_id == held.request_id
+    if disk_fails:
+        assert coordinator.arm_for_session("k", consume_breadcrumb=lambda _key: False) == "armed"
+    assert _boot(tmp_path, marked) == 1 and {request.request_id for request in marked} == {held.request_id}
 
 
 @pytest.mark.parametrize("caller", ["_cron", "_worker", "_subagent"])
