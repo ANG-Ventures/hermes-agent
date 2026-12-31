@@ -956,8 +956,8 @@ class _GuardStuckNotifier:
         reason = str(item.get("reason") or "active_pr")
         # An active_pr hold is ONE episode per (card, PR): a requeue/respawn
         # that restarts the streak on the same open PR is not a new episode
-        # (r19, t_f1af5dcd). Other guards keep the streak-start episode.
-        episode = (f"pr={item['pr']}" if reason == "active_pr" and item.get("pr")
+        # (r19, t_f1af5dcd), nor is another spelling of it. Other guards keep the streak-start episode.
+        episode = (f"pr={str(item['pr']).lower()}" if reason == "active_pr" and item.get("pr")
                    else str(item.get("guarded_since") or ""))
         return "|".join((str(board), str(item["task_id"]), reason, episode))
 
@@ -995,9 +995,9 @@ class _GuardStuckNotifier:
             return {}
         try:
             import json
-
+            from hermes_cli.kanban_held_pr_wake import fold_pages
             data = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
-            return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            return fold_pages(data) if isinstance(data, dict) else {}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
