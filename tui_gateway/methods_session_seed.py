@@ -9,10 +9,13 @@ import contextlib
 from .method_ctx import bind_module
 
 
-def _typed_title(title):
-    """A title a person typed, as the store may keep it (``redact_cards.mask_title``)."""
+def _typed_title(title, profile_home=None):
+    """A title a person typed, as the store of the profile at *profile_home* may keep it (``redact_cards.mask_title``)."""
     from agent.redact_cards import mask_title
-    return mask_title(title)
+    if not title or not profile_home:
+        return mask_title(title)
+    with _session_profile_runtime_scope({"profile_home": str(profile_home)}, hydrate_secrets=False):  # ty: ignore[unresolved-reference]
+        return mask_title(title)
 
 
 def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list, *, source, cwd, profile_name,
@@ -57,7 +60,7 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
             for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
                 row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
             if title_source == "user":
-                persistence.sessions.set_title(new_key, _typed_title(title))
+                persistence.sessions.set_title(new_key, title)
             else:
                 persistence.sessions.set_auto_title(new_key, title, source=TitleSource(title_source))
             sync_flushed_message_markers(durable, rows)

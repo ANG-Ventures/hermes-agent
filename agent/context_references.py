@@ -648,20 +648,32 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None) -
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
     resolved = (cwd / Path(os.path.expanduser(target))).resolve()  # `/` keeps an absolute target as-is
     from agent.redact_cards import all_behind_card_mask, card_knob
+
+    def inside(path: Path) -> bool:
+        return (allowed_root is None or is_within(path, allowed_root)
+                or any(is_within(path, root) for root in _composer_paste_roots()) or _agent_staged_path(path))
+
     if (behind := all_behind_card_mask(resolved)) and card_knob("mask_card_numbers_user_messages"):
         # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
         if not resolved.exists():
             resolved = behind[0].resolve() if len(behind) == 1 else resolved
-        elif not all(one.is_file() and resolved.is_file() and filecmp.cmp(one, resolved, shallow=False) for one in behind):
+        elif inside(resolved) and not all(inside(one.resolve()) and _same_bytes(one.resolve(), resolved) for one in behind):
             raise ValueError("another file has the same name once the card number in it is hidden; rename one of them")
-    if (
-        allowed_root is not None
-        and not is_within(resolved, allowed_root)
-        and not any(is_within(resolved, root) for root in _composer_paste_roots())
-        and not _agent_staged_path(resolved)
-    ):
+    if not inside(resolved):
         raise ValueError("path is outside the allowed workspace")
     return resolved
+
+
+def _same_bytes(one: Path, other: Path) -> bool:
+    """Whether two files a reference may read hold the same. One it may not read is not opened, and is not the same."""
+    try:
+        for path in (one, other):
+            _ensure_reference_path_allowed(path)
+        with offline_file_access(one, what="compare context reference"), \
+                offline_file_access(other, what="compare context reference"):
+            return one.is_file() and other.is_file() and filecmp.cmp(one, other, shallow=False)
+    except (OSError, ValueError, LiveConnectionError):
+        return False
 
 
 def _ensure_reference_path_allowed(path: Path) -> None:

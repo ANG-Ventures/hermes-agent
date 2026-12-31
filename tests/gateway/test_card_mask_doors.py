@@ -340,6 +340,22 @@ def test_a_number_typed_again_and_again_on_lines_is_no_column_of_figures():
             assert _digits(inbound_record.row_content(text)) == LAST * 3
 
 
+def test_only_a_block_of_bare_figures_is_a_column():
+    """Prism 6d3958d02fc6."""
+    rows = "\n".join([*_FOUR, *"123456"])
+    with _setting(True):
+        assert VISA not in _digits(inbound_record.row_content(f"Card number: {rows}"))
+
+
+def test_two_copies_of_a_column_of_figures_are_no_repeated_number():
+    """Prism a40057dda512: the copies of a message are looked at together."""
+    from agent.redact_cards import mask_user_message_content
+    column = "\n".join(["1200"] * 5 + _FOUR + ["1200"] * 5)
+    with _setting(True):
+        assert mask_user_message_content(column, inbound_record.said_words(column, column, column)) == column
+        assert inbound_record.submitted({"text": column})["text"] == column
+
+
 @pytest.mark.parametrize("text", [
     "\n".join(["1200"] * 5 + _FOUR + ["1200"] * 5), f"commit {'a' * 12}{VISA}{'b' * 12}", f"12{VISA}", ", ".join(_FOUR)],
     ids=["a column of figures", "a hash", "a longer number", "a list"])
@@ -529,6 +545,97 @@ async def test_a_queued_file_reference_never_opens_another_file(tmp_path, maskin
         assert not masking or "rename one of them" in seen
         (tmp_path / f"{HIDDEN}.txt").write_text("the one he meant")   # a masked copy of it
         assert "the one he meant" in (await expand(queued, cwd=tmp_path, context_length=100_000)).message
+
+
+def test_a_failed_copy_is_found_among_two_files_of_one_masked_name(tmp_path):
+    """Prism ff41891ffc47."""
+    other = f"45023{VISA[5:]}"
+    (tmp_path / f"{VISA}.pdf").write_bytes(b"one")
+    (tmp_path / f"{other}.pdf").write_bytes(b"two")
+    with _setting(True), patch.object(inbound_record.shutil, "copy2", side_effect=OSError("no space")):
+        for name, data in ((VISA, b"one"), (other, b"two")):
+            kept = inbound_record._renamed(str(tmp_path / f"{name}.pdf"), inbound_record.row_content)
+            with open(inbound_record.spooled_file(kept), "rb") as fh:
+                assert name not in kept and fh.read() == data
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_a_file_outside_the_workspace_is_not_read_to_compare(tmp_path, monkeypatch, same):
+    """Prism 7822b35e2856, 24c944e2f352: nor does the answer tell whether it holds the same."""
+    from agent import context_references
+    room = tmp_path / "room"
+    room.mkdir()
+    (room / f"{HIDDEN}.txt").write_text("words")
+    (tmp_path / "outside.txt").write_text("words" if same else "other")
+    (room / f"{VISA}.txt").symlink_to(tmp_path / "outside.txt")
+    monkeypatch.setattr(context_references.filecmp, "cmp", lambda *_a, **_k: pytest.fail("read it"))
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(room, f"{HIDDEN}.txt", allowed_root=room)
+
+
+def test_a_tool_result_keeps_the_id_of_its_call():
+    """Prism 97813226331b."""
+    history = [{"role": "assistant", "content": "", "tool_calls": [{"id": f"call_{VISA}", "function": {"arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": f"call_{VISA}", "content": "done"}]
+    with _setting(True):
+        _, (call, result) = inbound_record.client_words("", history)
+    assert call["tool_calls"][0]["id"] == result["tool_call_id"] and VISA not in json.dumps([call, result])
+
+
+@pytest.mark.asyncio
+async def test_a_cvc_whose_number_only_the_stored_copy_shows_is_not_sent():
+    """Prism aa76001ac6fc."""
+    with _setting(True):
+        [row] = await inbound_record.sent_history([{"role": "user", "content": "CVC: 817"}], None, None, [f"CVC: 817\n{VISA}"])
+    assert row["content"] == "CVC: XXX"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_the_notes_of_a_proxied_turn_are_masked(monkeypatch, masking):
+    """Prism c1b02da8a95a: a thread is named by a person."""
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    runner = proxy._make_runner()
+    monkeypatch.setattr(runner, "_consume_pending_turn_sidecar_notes", lambda _key: [f"[Thread Invoice{VISA}]"])
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(masking):
+        result = await runner._run_agent_via_proxy(message="continue", context_prompt="", history=[],
+                                                   source=proxy._make_source(), session_id="s", session_key="k")
+    for kept in (session.captured_json, result["messages"]):
+        assert "Thread Invoice" in json.dumps(kept) and (VISA in json.dumps(kept)) is not masking
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("gap", ["\u200e", "\u202e", "\x07", "\n"], ids=ascii)
+async def test_a_renamed_session_is_masked_as_the_store_keeps_its_title(monkeypatch, masking, gap):
+    """Prism 7dfbde116b4a: the store drops characters nobody sees."""
+    from gateway import session_mutations
+    from persistence.conversation.sessions import sanitize_title
+    title, seen = f"Invoice {VISA[:8]}{gap}{VISA[8:]}", []
+
+    def stop(_authority, _actor, _ref, params, _owner):
+        seen.append(params["payload"]["title"])
+        raise RuntimeError("seen")
+    monkeypatch.setattr(session_mutations, "_authorize_control", stop)
+    params = dict.fromkeys(session_mutations._FIELDS) | {
+        "session_id": "s", "operation": "rename", "payload": {"title": title}, "expected_generation": 1}
+    with _setting(masking), pytest.raises(RuntimeError, match="seen"):
+        await session_mutations._mutate_session(None, None, SimpleNamespace(session_id="s"), params)
+    assert (VISA in _digits(sanitize_title(seen[0]))) is not masking and (masking or seen == [title])
+
+
+@pytest.mark.parametrize("launch, work", [(False, True), (True, False)])
+def test_a_desktop_title_is_masked_as_its_own_profile_says(tmp_path, monkeypatch, launch, work):
+    """Prism 24c3f47f23d3."""
+    from tui_gateway import server
+    home = tmp_path / "profiles" / "work"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for folder, masks in ((tmp_path, launch), (home, work)):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "config.yaml").write_text(f"security:\n  mask_card_numbers_user_messages: {str(masks).lower()}\n")
+    assert (VISA in server._typed_title(f"Invoice{VISA}", home)) is not work
+    assert (VISA in server._typed_title(f"Invoice{VISA}")) is not launch
 
 
 @pytest.mark.parametrize("then, now", [(True, False), (False, True), (True, True), (False, False)])

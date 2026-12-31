@@ -811,16 +811,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # note rides there) so the remote reads the same transcript the local path would.
         api_messages: list[dict[str, Any]] = [{"role": "system", "content": context_prompt}] if context_prompt else []
         _api_text = self._proxy_history_text
-        api_messages = await inbound_record.sent_history([*api_messages, *(
-            {"role": msg.get("role"), "content": _api_text(msg)}
-            for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)
-        )], self, source, [message, *(msg.get("content") for msg in history)])   # beside the text each was made from
+        sent = [msg for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)]
+        api_messages = await inbound_record.sent_history(   # beside the text each was made from
+            [*api_messages, *({"role": msg.get("role"), "content": _api_text(msg)} for msg in sent)], self, source,
+            [*("" for _ in api_messages), *(msg.get("content") for msg in sent), message])
         message = await inbound_record.off_loop_if_long(message, self, source, inbound_record.row_content, message, self, source)  # two stores: the remote's, and the row below; before the notes are taken, which a cancel here would lose
         # The gateway's one-shot must-deliver notes (the /branch thread correction, voice-channel
         # state, onboarding) are consumed by the local TurnRunner only; a proxied turn forwards them
         # on the user message the same way (Prism f813c37414ba), persisting the sent bytes as the
         # row's ``api_content`` sidecar so later replays keep the correction.
-        _turn_notes = "\n\n".join(self._consume_pending_turn_sidecar_notes(session_key)) if session_key else ""
+        _turn_notes = inbound_record.row_content("\n\n".join(self._consume_pending_turn_sidecar_notes(session_key)) if session_key else "", self, source)  # a thread's name is a person's too
         wire_message: Any = message
         if _turn_notes and isinstance(message, str):
             wire_message = f"{message}\n\n{_turn_notes}"
