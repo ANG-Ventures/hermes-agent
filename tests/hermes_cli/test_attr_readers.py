@@ -107,7 +107,7 @@ def test_shadow_names_a_card_once(board, monkeypatch, caplog):
             task = kb.get_task(board, tid)
             survivor._no_pr(board, task, None)
             base._task_scope(tid)
-            kb._legacy_handback_scope(task, [])
+            attrs.text_scope(task, [])
     for tid in (first, second):
         assert [r.getMessage() for r in caplog.records if tid in r.getMessage()] == [
             f'records.attrs shadow: no_pr differs for {tid}', f'records.attrs shadow: scope_path differs for {tid}']

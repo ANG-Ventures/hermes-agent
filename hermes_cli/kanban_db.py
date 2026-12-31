@@ -12892,13 +12892,6 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
-def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
-    legacy = card_declared_scope(task.body)[0]
-    if recorded is not None and recorded != legacy:
-        _attrs.differs("scope_path", task.id)
-    return legacy
-
-
 def _enforce_branch_base(
     conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
@@ -12922,12 +12915,12 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the guard's best-effort catch; a body the old parser cannot read must.
+    # A records failure must not enter the guard's best-effort catch. Nor may a body that cannot be read (no markdown-it
+    # in this Python): it would pass as unrestricted, so the guard refuses the checkouts it would have measured.
     mode = record_switch.mode("attrs")
     scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
+    scope, unread = (scope, None) if mode == "on" else _attrs.text_scope(task, scope)
     try:
-        if mode != "on":
-            scope = _legacy_handback_scope(task, scope)
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,
@@ -12935,6 +12928,7 @@ def _enforce_branch_base(
             scope=scope,
             created_at=task.created_at,
             metadata=metadata,
+            scope_unread=unread,
         )
     except _bb.StaleBaseError as err:
         failures = {r.repo: r.failures for r in err.reports}
@@ -23489,7 +23483,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
             entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
             continue
         if tokens[0].lower() == "any":
-            return [], "any"
+            if top or ln.lstrip()[0] in "-*+":
+                return [], "any"
+            continue   # text inside a bullet, often an example: too little to lift the limit
         entries.append(tokens[0])
     if not entries:
         # A declaration that names nothing must not widen the scope to

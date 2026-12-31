@@ -103,9 +103,11 @@ def is_repo(value: str) -> bool:
 
 
 def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool]]:
-    """``(line, top)`` for each line of a card that can declare something: not one in a fenced code block, an HTML
-    comment or a block quote. ``top``: it stands in no list item and is not indented like code. CommonMark says where a
-    block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``."""
+    """``(line, top)`` for each line of a card that can declare something: not one in a code block (fenced or indented),
+    an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item. ``top``: it
+    stands in no list item and is not indented like code. CommonMark says where a block ends, so nothing begun inside a
+    container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
+    fails: a caller must not take that for a card that declares nothing."""
     lines = (body or "").splitlines()
     if not any(rule.match(line) for line in lines for rule in declarations):
         return []
@@ -114,16 +116,22 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str
     indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
     markdown, tokens = MarkdownIt("commonmark"), []
     markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
-    hidden, nested = set(), set()
+    hidden, nested, items = set(), set(), []
     for token in tokens:
-        if token.type == "fence" or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
+        if token.type in ("fence", "code_block") or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
             hidden.update(range(*token.map))
         elif token.type == "blockquote_open":
             # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
             hidden.update(i for i in range(*token.map) if indent[i] > 1 or lines[i].lstrip().startswith(">"))
         elif token.type == "list_item_open":
             first, end = token.map
-            nested.update(i for i in range(first, end) if i == first or indent[i] > 1)   # so was this one
+            items.append([i for i in range(first, end) if i == first or indent[i] > 1])   # so was this one
+            nested.update(items[-1])
+        elif token.type == "list_item_close":
+            items.pop()
+        elif token.type == "heading_open" and items and token.markup.startswith("#"):
+            hidden.update(i for i in items[-1] if i >= token.map[0])
+            items[-1] = []   # hidden to its end: a second heading in it has nothing to add
     return [(line, i not in nested and indent[i] < 4) for i, line in enumerate(lines) if i not in hidden]
 
 
@@ -258,6 +266,20 @@ def handback_scope(conn: sqlite3.Connection, task_id: str) -> list[str]:
     """The paths a handback may touch; empty is unrestricted."""
     paths = {a.value for a in read_attrs(conn, task_id, "scope_path")}
     return [] if paths == {"any"} else sorted(paths)
+
+
+def text_scope(task, recorded: Optional[list[str]]) -> tuple[list[str], Optional[str]]:
+    """``(the paths the card's text allows, why it could not be read)``. ``recorded``: the rows' answer, in shadow."""
+    from hermes_cli import kanban_db as kb
+
+    try:
+        scope = kb.card_declared_scope(task.body)[0]
+    except Exception as exc:  # health: allow BLE001 -- whatever it is, the guard refuses the handback with it
+        _log.exception("the declared scope of %s cannot be read", task.id)
+        return [], f"{type(exc).__name__}: {exc}"
+    if recorded is not None and recorded != scope:
+        differs("scope_path", task.id)
+    return scope, None
 
 
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
