@@ -75,17 +75,20 @@ def _longest(text: str) -> str:
     return f"{text}\n\n{MARK}"
 
 
-def over_cap(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+def over_cap(conn: sqlite3.Connection, key: str, real_text: bool, masks: Optional[bool] = None) -> bool:
     """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only. A
-    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it."""
+    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it. ``masks``: whether
+    it does (:func:`_masks`), from a caller that knows. Else the config of the board file says so, which a dry run's
+    scratch copy has not (t_a92327a8)."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
     from hermes_cli import kanban_linear_transport as lt
     state = cap._state(conn, "comment", key) or {}
     body = km.outgoing(conn, "comment", key, "comment", state.get("body"))
     if not isinstance(body, str) or not lt.over_cap("comment", _longest(body), real_text):
         return False
-    found = lo.linear_settings(conn)   # only for a text near the cap: no other claim reads the config here
-    if found and _masks(conn, state["task_id"], found[1]):
+    if masks is None:   # only for a text near the cap: no other claim reads the config here
+        masks = bool((found := lo.linear_settings(conn)) and _masks(conn, state["task_id"], found[1]))
+    if masks:
         body = km.coming(conn, "comment", key, "comment", state["body"])
     return lt.over_cap("comment", body, real_text)
 
@@ -115,12 +118,12 @@ def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> boo
     return body_over_cap(conn, card, settings) is not None and claim_waits(conn, card)
 
 
-def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
-    """The send filter withholds comment ``key`` as it stands: it is over the size cap, or its exact text or author
-    label is a recorded secret refusal the operator has not released."""
+def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool, masks: Optional[bool] = None) -> bool:
+    """The send filter withholds comment ``key`` as it stands: it is over the size cap (``masks``: as in
+    :func:`over_cap`), or its exact text or author label is a recorded secret refusal the operator has not released."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
     state = cap._state(conn, "comment", key) or {}
-    return over_cap(conn, key, real_text) or any(
+    return over_cap(conn, key, real_text, masks) or any(
         text and not sr.released(conn, "comment", key, field, text) and (
             sr.known(conn, lo.text_hash(text)) or sr.remembered_secret(conn, "comment", key, field, lo.text_hash(text)))
         for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
@@ -303,7 +306,7 @@ def _comment_waits(conn: sqlite3.Connection, transport: Any, card: str) -> bool:
     from hermes_cli import kanban_linear_secret_release as sr
     masks = transport.masking and not sr.native_bound(conn, card)
     for kind, key, _ in lo.unconfirmed(conn, card):
-        if kind != "comment" or comment_withheld(conn, key, transport.real_text):
+        if kind != "comment" or comment_withheld(conn, key, transport.real_text, masks):
             continue
         state = cap._state(conn, kind, key) or {}
         if masks:
