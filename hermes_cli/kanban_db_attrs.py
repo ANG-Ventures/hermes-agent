@@ -117,7 +117,7 @@ def outside_fences(body: Optional[str]) -> list[str]:
     out: list[str] = []
     fence, items = "", [0]   # the columns where the text of the open list items starts
     paragraph = bare = False   # what the line above was: text that goes on, a list marker alone
-    comment = False   # an HTML comment is still open
+    comment = 0   # how many items were open where the HTML comment that is still open began
     for line in (body or "").splitlines():
         text = line.expandtabs(4).rstrip()
         indent = len(text) - len(text.lstrip())
@@ -130,8 +130,15 @@ def outside_fences(body: Optional[str]) -> list[str]:
                 out.append(line)   # the item's paragraph goes on: the item is still open
                 continue
             del items[depth:]
-            fence, paragraph, comment = "", False, False
-        in_comment, comment = comment, comment and "-->" not in text
+            fence, paragraph = "", False
+            if depth < comment:
+                comment = 0
+        if comment and "-->" in text:   # what began inside the comment ends with it
+            if not fence:
+                out.append(line)
+            del items[comment:]
+            fence, comment = "", 0
+            continue
         if fence:
             mark = text.strip()
             if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
@@ -146,9 +153,9 @@ def outside_fences(body: Optional[str]) -> list[str]:
         else:
             out.append(line)
             ends = _UNDERLINE.match(text, items[-1]) if paragraph else text.startswith("    ", items[-1])   # or is code
-            paragraph = len(text) > items[-1] and not (ends or in_comment or _BLOCK.match(text, items[-1]))
-            if _COMMENT.match(text, items[-1]):
-                comment = "-->" not in text
+            paragraph = len(text) > items[-1] and not (ends or comment or _BLOCK.match(text, items[-1]))
+            if not comment and _COMMENT.match(text, items[-1]) and "-->" not in text:
+                comment = len(items)
     return out
 
 

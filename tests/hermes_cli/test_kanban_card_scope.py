@@ -275,6 +275,10 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     # an HTML comment is no paragraph, so the marker under it opens an item (Prism 929dac68ccc5)
     "<!-- example -->\n-\n  ```\n  scope: any\n",
     "<!--\nexample\n-->\n-\n  ```\n  scope: any\n",
+    # what a comment opened ends with it: a list item (Prism 7c33e402af15), a fence
+    "<!--\n- note\n-->\n-\n  ```\n  scope: any\n",
+    "- a\n  <!--\n  - note\n  -->\n  -\n    ```\n    scope: any\n",
+    "<!--\n```\nscope: any\n-->\n",
 ])
 def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
     body = item + "## Declared file scope\n- hermes_cli/a.py\n"
