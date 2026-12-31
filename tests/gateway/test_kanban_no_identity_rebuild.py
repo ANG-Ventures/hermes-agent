@@ -37,7 +37,7 @@ def test_board_copy_does_not_carry_gateway_state(request, tmp_path):
     from tests.hermes_cli.kanban_records_board import switch
 
     board = request.getfixturevalue("rig")
-    claim = entry(board)
+    claim = dict(entry(board), home_sid="probe-private-payload")
     switch(board.home, owed_wakes="shadow")
     assert bw.BoomerangWakeState().claim(claim["key"], claim)
     assert board.sql("SELECT count(*) FROM boomerang_shadow") == [(1,)]
@@ -49,7 +49,86 @@ def test_board_copy_does_not_carry_gateway_state(request, tmp_path):
         member = next(m for m in bundle if m.name.endswith("/kanban.db"))
         snapshot = tmp_path / "snapshot.db"
         snapshot.write_bytes(bundle.extractfile(member).read())
+    assert b"probe-private-payload" not in snapshot.read_bytes()
     with closing(sqlite3.connect(snapshot)) as conn:
         counts = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                   for name in ("owed_wakes", "boomerang_shadow", "boomerang_imports")}
     assert not any(counts.values()), counts
+
+def test_control_uses_only_stored_chat(request, monkeypatch):
+    import asyncio
+
+    board = request.getfixturevalue("rig")
+    runner = board.runner()
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
+    monkeypatch.setattr(type(runner), "_live_chat_participants", lambda *a: 1 / 0)
+    assert asyncio.run(runner._deliver_control_wake(params))["delivered"]
+    assert board.adapter.handled[0].source.user_id == "member"
+    unknown = asyncio.run(runner._deliver_control_wake(dict(params, chat_id="missing")))
+    assert not unknown["delivered"] and "conversation" in unknown["error"]
+    assert len(board.adapter.handled) == 1
+
+
+def test_pending_import_counts_once(request, caplog):
+    import logging
+    from gateway import kanban_wake_defer as defer
+    from hermes_cli import kanban_wakes
+    from tests.gateway.test_kanban_wake_defer import _human_review_task
+
+    board = request.getfixturevalue("rig")
+    pending = board.runner()._kanban_pending_wakes
+    for tid in (board.tid, _human_review_task(), _human_review_task()):
+        sub = dict(task_id=tid, platform="telegram", chat_id="chat-1", chat_type="group")
+        pending.add(board="default", sub=sub, sub_profile=None, cursor=100, kinds=["review_requested"],
+                    text="review", reason="busy", owner="human:apollo", home_sid=None, session_key=board.entry.session_key,
+                    event_ts=80, now=100)
+    pending.write()
+    kanban_wakes.import_pending(next(iter(pending.rows.values())), "default")
+    assert board.states() == [("deferred",)]
+    caplog.set_level(logging.INFO)
+    defer.prepare(board.runner())
+    assert board.states() == [("deferred",)] * 3
+    assert "pending import: added=2 existing=1" in caplog.text
+    defer.prepare(board.runner())
+    assert board.states() == [("deferred",)] * 3
+    assert "pending import: added=0 existing=3" in caplog.text
+
+
+def test_retained_without_file(request):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    claim = entry(board)
+    assert state.claim(claim["key"], claim)
+    report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+    state.update_claim(claim["key"], state="terminal", handback=("report", report))
+    state.path.unlink(missing_ok=True)
+    with db.connect_closing() as conn:
+        assert kb.delete_task(conn, board.tid)
+    assert bw.BoomerangWakeState().dead_letters()["report"]["turn"] == "undelivered"
+
+
+def test_checkpoint_import(request, caplog):
+    import logging
+    from gateway import kanban_owner_wake as owner
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")
+    legacy = owner.runner_state(board.runner())
+    legacy.cursors["default"] = 42
+    legacy.pending[board.tid] = {"items": [{"event_id": 42}]}
+    legacy.write_owner_wake_state(10)
+    assert bw.BoomerangWakeState().bump_retry(board.tid) == 1
+    switch(board.home, owed_wakes="on")
+    caplog.set_level(logging.INFO)
+    for _ in range(2):
+        state = owner.runner_state(board.runner())
+        state.prepare_checkpoint("default")
+        assert state.cursors == {"default": 42} and state.pending == legacy.pending
+        assert bw.BoomerangWakeState().retries(board.tid) == 1
+        legacy.path.unlink(missing_ok=True)
+        bw.state_path().unlink(missing_ok=True)
+    assert caplog.text.count("owner checkpoint import: pending=1") == 1
+    assert caplog.text.count("budget import: cards=1") == 1

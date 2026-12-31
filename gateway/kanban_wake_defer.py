@@ -490,11 +490,18 @@ def _import(state, profile):
     """A row that cannot be imported costs itself only: it stays, and the next call tries it again."""
     from hermes_cli import kanban_wakes
     state.unimported = set()
+    added = existing = 0
     for key, row in list(state.rows.items()):
         if row.get("wake_refs") and not row.get("has_legacy_wake"):
+            existing += 1
             continue
         try:
-            state.rows[key] = kanban_wakes.import_pending(row, profile)
+            imported = kanban_wakes.import_pending(row, profile)
+            if imported.pop("_import_added", False):
+                added += 1
+            elif imported.get("wake_refs"):
+                existing += 1
+            state.rows[key] = imported
         except Exception as exc:  # health: allow BLE001 -- one bad row or board must not stop the others
             if not _ended_with_board(state, key, row):
                 state.unimported.add(key)
@@ -515,6 +522,7 @@ def _import(state, profile):
         except OSError:
             state.unsaved = True  # the board already owns the imported rows
     state.prepared = not state.unimported and not stored["unread"]
+    logger.info("pending import: added=%d existing=%d retry=%d", added, existing, len(state.unimported))
 
 
 def _ended_with_board(state, key, row) -> bool:

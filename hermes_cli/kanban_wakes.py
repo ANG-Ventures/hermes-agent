@@ -188,6 +188,8 @@ def gateway_op(action, board=None, **args):
             home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
             return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
+        if action == "owner_checkpoint":
+            return _checkpoint(conn, args["profile"], "owner", args["snapshot"], seed=args.get("seed", False))
         if action == "boom_write":
             return _boom_write(conn, **args)
         if action == "identity":
@@ -197,6 +199,8 @@ def gateway_op(action, board=None, **args):
         if action == "defer":
             return _save_pending(conn, **args)
         if action == "owner":
+            if checkpoint := args.pop("checkpoint", None):
+                _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
@@ -333,11 +337,11 @@ def _import_pending(conn, *, row, profile):
         if wake and wake["id"] in {ref[0] for ref in refs}:
             continue
         if wake is None or wake["state"] == "owed":
-            wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
+            wid, created = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
             gen, attempts = conn.execute("SELECT gen, attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
             row["wake_refs"] = refs + [[wid, gen + 1, attempts]]
             _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
-            return row
+            return {**row, "_import_added": created}
         if wake["state"] in ("deferred", "claimed") and (ref := _pending_ref(wake)):
             row["wake_refs"] = refs + [ref]
             return row
@@ -347,6 +351,21 @@ def _import_pending(conn, *, row, profile):
 
 
 _BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
+
+
+def _checkpoint(conn, profile, name, snapshot=None, *, seed=False):
+    if snapshot is not None:
+        conn.execute("CREATE TABLE IF NOT EXISTS wake_checkpoints (profile TEXT, name TEXT, snapshot TEXT, "
+                     "PRIMARY KEY(profile, name))")
+        conflict = "NOTHING" if seed else "UPDATE SET snapshot=excluded.snapshot"
+        saved = conn.execute(f"INSERT INTO wake_checkpoints VALUES (?,?,?) ON CONFLICT DO {conflict}",
+                             (profile, name, _json(snapshot)))
+        if saved.rowcount:
+            return None
+    elif not conn.execute("SELECT 1 FROM sqlite_master WHERE name='wake_checkpoints'").fetchone():
+        return None
+    row = conn.execute("SELECT snapshot FROM wake_checkpoints WHERE profile=? AND name=?", (profile, name)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _boom_read(conn, *, profile, event=None, events=None):
@@ -367,7 +386,14 @@ def _boom_read(conn, *, profile, event=None, events=None):
              _BOOM_HOT)
     rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE "
                         + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
-    return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+    result = [json.loads(marker[0] or '[]'), [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+    if not event:
+        retired = []
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='retired_reports'").fetchone():
+            retired = [json.loads(r[0]) for r in conn.execute(
+                "SELECT detail FROM retired_reports WHERE json_extract(detail,'$.gateway_profile')=?", (profile,))]
+        result.extend([_checkpoint(conn, profile, "budgets"), retired])
+    return result
 
 
 def _boom_hot(conn, profile):
@@ -388,7 +414,7 @@ def _boom_recipient(conn, task, entry):
     return sub and sub[0]
 
 
-def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False):
+def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False, budgets=None):
     if shadow:
         # A comparison must never acquire a lease or fence a notifier/owner claim.
         conn.execute('CREATE TABLE IF NOT EXISTS boomerang_shadow (profile TEXT, task TEXT, event INTEGER, '
@@ -401,6 +427,8 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
     if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
         return
+    if budgets is not None:
+        _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
     left = _boom_hot(conn, profile) if again else {}
     for task, event, ref, detail in changes:

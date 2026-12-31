@@ -848,6 +848,7 @@ class WakeState:
         # Where a scan on the board's home ran out of time: board -> the owed row it read last, "|card" -> the held
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
+        self.checkpoint_profile = None
         self._persisted: Optional[str] = None
         self._load()
 
@@ -856,6 +857,23 @@ class WakeState:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
+        self._restore(raw)
+
+    def prepare_checkpoint(self, profile):
+        """Import the owner's held scan before the first pass, off the event loop."""
+        from hermes_cli import kanban_wakes
+
+        if self.checkpoint_profile == profile:
+            return
+        snapshot = self._serialize()
+        previous = kanban_wakes.gateway_op("owner_checkpoint", "default", profile=profile, snapshot=snapshot, seed=True)
+        if previous is None:
+            logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
+        elif not self.path.exists():
+            self._restore(json.loads(previous))
+        self.checkpoint_profile = profile
+
+    def _restore(self, raw):
         if isinstance(raw, dict):
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
@@ -897,6 +915,9 @@ class WakeState:
         snapshot = self._serialize()
         if snapshot == self._persisted:
             return
+        if self.checkpoint_profile:
+            from hermes_cli import kanban_wakes
+            kanban_wakes.gateway_op("owner_checkpoint", "default", profile=self.checkpoint_profile, snapshot=snapshot)
         # A failed write (including a directory fsync after rename) cannot seed a cache hit.
         self._persisted = None
         tmp = None
@@ -1441,7 +1462,7 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, protected=()):
+def take_owner(runner, entry, board, task_id, events, protected=(), checkpoint=None):
     """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
     that are news to the owner even where the notifier dropped them as its own echo."""
     from gateway.kanban_watchers_notifier import claimant_id
@@ -1451,7 +1472,8 @@ def take_owner(runner, entry, board, task_id, events, protected=()):
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), protected=list(protected))
+                                   events=events, boot_id=claimant_id(), protected=list(protected),
+                                   **({"checkpoint": checkpoint} if checkpoint else {}))
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1760,6 +1782,9 @@ def _scan_inputs(mode, state, now, pr_health, default_health, runner):
     from gateway import kanban_wake_defer
     if mode == "on":    # a deferred wake is owned before the scan can claim its event
         kanban_wake_defer.prepare(runner)
+        state.prepare_checkpoint(_active_profile(runner))
+    else:
+        state.checkpoint_profile = None
     return _scan_boards(state, now, pr_health, default_health, runner)
 
 
@@ -1814,9 +1839,11 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     refs = []
     if mode != "off":
         try:
+            protected = [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS]
+            checkpoint = (state.checkpoint_profile, state._serialize()) if mode == "on" else None
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
-                                           [(i["event_id"], i["kind"]) for i in items],
-                                           [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS])
+                                           [(i["event_id"], i["kind"]) for i in items], protected,
+                                           **({"checkpoint": checkpoint} if checkpoint else {}))
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":

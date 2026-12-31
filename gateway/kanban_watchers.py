@@ -119,53 +119,6 @@ def resolve_wake_identity(
     return next(iter(candidates))
 
 
-def resolve_wake_participant(
-    sub_user_id: Optional[str],
-    live_participants: Iterable[str],
-) -> Optional[str]:
-    """Pick the participant a kanban wake should be delivered as.
-
-    This is the *prevention* half of the phantom-session fix. #555 made an
-    identity-less ``kanban_notify_subs`` row RECOVERABLE (``add_notify_sub``
-    backfills, ``notify-repair`` collapses existing rows); it did not stop the
-    wake itself from opening a user-less session key in the meantime. Every
-    identity-less row still mints the bare key on its FIRST wake, before any
-    repair can run.
-
-    So resolve at the point of harm instead: when the row names no participant
-    but the gateway's own live routing index shows exactly ONE per-user session
-    for that chat, wake as that participant — the key the human's own messages
-    already resolve to. One session for the channel, not two.
-
-    Rules, in order:
-
-    * ``sub_user_id`` set  -> always wins, untouched. The row's own identity is
-      authoritative; a second human subscribing in the same chat must never be
-      able to repoint the first one's lane.
-    * exactly one live participant -> adopt it. This is evidence, not a guess:
-      the gateway resolved that key from a real inbound message in this chat.
-    * zero participants -> ``None``. A cron / CLI / home-channel origin is
-      legitimately user-less and must keep delivering to the shared per-chat
-      session. Never fabricate an identity.
-    * two or more -> ``None``. A shared channel has no single right answer, and
-      picking one would route a system notification into some human's private
-      per-user session. Same refusal ``notify-repair`` already makes.
-
-    Pure and side-effect free so the decision is testable without a gateway;
-    the caller owns the evidence (``_live_chat_participants``) and the write.
-    """
-    identity = resolve_wake_identity(
-        sub_user_id,
-        None,
-        None,
-        (
-            _WakeRoutingIdentity(str(p or "").strip(), "", "")
-            for p in live_participants
-        ),
-    )
-    return identity.participant or None
-
-
 # Benign-decline buckets on a ``DispatchResult``: the dispatcher looked at the
 # board and chose NOT to spawn for a self-clearing reason (a concurrency cap is
 # saturated, a worker bounced off a provider rate-limit / quota wall, another
@@ -1943,7 +1896,7 @@ class GatewayKanbanWatchersMixin:
         # gateway's own live routing index, before the key is ever built.
         # Refuses (leaves user_id None, delivering to the shared per-chat
         # session) unless exactly one per-user participant is known for this
-        # chat — see resolve_wake_participant. The subscription's own scope
+        # chat — see resolve_wake_identity. The subscription's own scope
         # falls back to the adapter/metadata scope (upstream's
         # _wake_scope_id) so Slack wakes key the workspace either way.
         identity = resolve_wake_identity(
@@ -1971,13 +1924,37 @@ class GatewayKanbanWatchersMixin:
         )
         return share_as_stored(self, source), identity
 
+    def _control_source(self, plat, adapter, sub, profile):
+        from gateway.routing_identity import StoredRouteGone
+        from gateway.session import SessionSource
+        from hermes_cli import conversations, record_switch
+
+        if record_switch.mode("owed_wakes") != "on":
+            return self._build_wake_source(plat, adapter, sub, profile=profile)
+        profile = profile or self._wake_route_profile(plat, sub)
+        owner = profile or self._active_profile_name() or "default"
+        source = SessionSource(platform=plat, profile=profile, **{
+            **sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub),
+        })
+        key = self.session_store._generate_session_key(source)
+        cid = conversations.of_key(key, profile=owner)
+        if not cid:
+            # A merge removes the loser's address and key, but its session
+            # remains listed under the survivor. Never create a route here.
+            old = self.session_store.lookup_by_session_key(key)
+            if old:
+                cid = conversations.of_session(old.session_id, profile=owner)
+        chat = conversations.get(cid) if cid else None
+        if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
+            raise StoredRouteGone("no live conversation for control wake")
+        return self._build_wake_source(plat, adapter, {"_wake_key": chat.session_key}, profile=profile)
+
     async def _deliver_control_wake(self, params: dict) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
         user_id, user_id_alt, scope_id, profile (optional). Routing is the
-        notifier's (``_build_wake_source``: live-routing identity fill,
-        phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
+        notifier's (stored conversation in row mode), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
         from gateway.config import Platform as _Platform
@@ -2041,7 +2018,7 @@ class GatewayKanbanWatchersMixin:
             }
         try:
             source, identity = await off_loop(
-                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
+                self, self._control_source, plat, adapter, sub, profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake

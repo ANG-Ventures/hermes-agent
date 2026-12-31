@@ -478,6 +478,10 @@ class BoomerangWakeState:
                 if not entry["blocked_budget_exhausted"]:
                     blocked[str(entry["task_id"])] = spent + 1
                     data["blocked_spent"] = blocked
+            if _row_mode(self) and entry.get("row") == "crash_first_occurrence" and not entry.get("restart_redispatch"):
+                retries = self._retries_of(data)
+                retries[entry["task_id"]] = retries.get(entry["task_id"], 0) + 1
+                data["retries"] = retries
             claims[key] = dict(entry)
             data["claims"] = claims
             self._write(data)
@@ -4339,7 +4343,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
             "event": "dispatch", "delegation_id": entry["delegation_id"],
             "task_summary": f"boomerang-wake {task_id} {kind}"[:120], "dispatched_at": _now_iso(),
             "expected_artifacts": [], "max_minutes": MAX_MINUTES, "pgrep_pattern": None})
-        if disposition.row == "crash_first_occurrence" and not redispatch:
+        if disposition.row == "crash_first_occurrence" and not redispatch and not _row_mode(state):
             await asyncio.to_thread(state.bump_retry, task_id)   # D-13: one automatic retry
         _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, entry, state, run_entry))
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s delegation=%s",

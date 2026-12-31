@@ -13,6 +13,7 @@ logger = logging.getLogger("gateway.kanban_boomerang_wake")
 #: In the hot file while the rows own the claims. A write with the switch off or in shadow takes it out: switched on
 #: again, the rows take over what the files say by then.
 ROWS_MARK = 'rows'
+_BUDGETS = ('retries', 'blocked_spent', 'restart_spent')
 
 
 def _by_event(data):
@@ -75,7 +76,25 @@ class RowState(ah.BoomerangWakeState):
         from hermes_cli.kanban_wakes import gateway_op
         return gateway_op(action, board, profile=self.profile, **kwargs)
 
-    def _commit(self, events, *, importing=False, again=False):
+    @staticmethod
+    def _log_import(snapshot):
+        logger.info("budget import: cards=%d", len({task for counters in snapshot.values() for task in counters}))
+
+    def _budgets(self, data, events):
+        # A counter can outlive its last open claim. Keep its board even then.
+        owners = {task: board for board, snapshot in self.budgets.items()
+                  for counters in snapshot.values() for task in counters}
+        for key in events:
+            board, task, _ = key.split('|')
+            owners.setdefault(task, board)
+        grouped = {board: {} for board in self.budgets}
+        for name in _BUDGETS:
+            for task, n in (data.get(name) or {}).items():
+                board = owners.get(task, 'default')
+                grouped.setdefault(board, {}).setdefault(name, {})[task] = n
+        return grouped
+
+    def _commit(self, events, *, importing=False, again=False, data=None):
         from gateway.kanban_watchers_notifier import claimant_id
         batches = {}
         for key, detail in events.items():
@@ -95,6 +114,11 @@ class RowState(ah.BoomerangWakeState):
                     batches[slug] = batches.get(slug, []) + changes
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
+        budgets = self._budgets(data, events) if data is not None else {}
+        for board, snapshot in budgets.items():
+            if snapshot != self.budgets.get(board) and (not importing or board in batches or board == 'default'):
+                batches.setdefault(board, [])
+                self.boards.add(board)
         if importing or not self.boards.issuperset(batches):
             self.boards.update({'default'} if importing else batches)
             batches.setdefault('default', [])
@@ -102,7 +126,8 @@ class RowState(ah.BoomerangWakeState):
         # an empty board in the manifest, never a committed but invisible claim.
         for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
-                     shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
+                     shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None,
+                     budgets=budgets.get(board))
 
     def _open_events(self, data):
         """Shadow: what can still change, by event. The closed claims of the archive (15,000) are not folded."""
@@ -152,26 +177,40 @@ class RowState(ah.BoomerangWakeState):
         first = self._op('boom_read', 'default')
         hot, self._disk_sha = wake_queue.read_state(self.path)
         again = first is not None and bool(hot) and not hot.get(ROWS_MARK)
+        self.budgets = {'default': {}}
         if first is None or again:
             data = super()._read()
             self.refs = {}
             self.boards.update(first[0] if first else ())
-            self._commit(_by_event(data), importing=True, again=again)
+            self._commit(_by_event(data), importing=True, again=again, data=data)
+            self._log_import({name: data.get(name) or {} for name in _BUDGETS})
             self._archived = {}
             first = self._op('boom_read', 'default')
             hot, self._disk_sha = wake_queue.read_state(self.path)
         self.boards = set(first[0])
         rows = first[1]
+        retired = first[3]
+        self.budgets = {'default': first[2] or {}}
         for board in self.boards - {'default'}:
             result = self._op('boom_read', board)
             if result:
                 rows.extend(result[1])
+                self.budgets[board] = result[2] or {}
+                retired.extend(result[3])
         for key in keys:
             board, task, event = key.split('|')
             found = self._op('boom_read', board, event=[task, int(event)])
             if found:
                 rows.extend(found[1])
         data = hot
+        if first[2] is None:
+            # Upgrade an already imported board without replaying its claims.
+            seed = {name: data[name] for name in _BUDGETS if data.get(name)}
+            self._op('boom_write', 'default', changes=[], boot='', budgets=seed)
+            self._log_import(seed)
+            self.budgets['default'] = seed
+        for name in _BUDGETS:
+            data[name] = {task: n for snapshot in self.budgets.values() for task, n in snapshot.get(name, {}).items()}
         mirror = _by_event(data)
         data.update({'claims': {}, 'handbacks': {}, 'dead_letters': {}, ROWS_MARK: True})
         self.refs, self.before = {}, {}
@@ -194,6 +233,9 @@ class RowState(ah.BoomerangWakeState):
         # A crash after settlement can leave the old hot copy as the only
         # indication that a terminal archive append is still owed. Check only
         # missing mirror events, never scan the archive or replay a stale send.
+        for item in retired:
+            report = next(iter(item['handbacks'].values() or item['dead_letters'].values()))
+            self._retire(report['claim_key'], item, data)
         repair = []
         for k, item in mirror.items():
             if k in self.before:
@@ -241,7 +283,7 @@ class RowState(ah.BoomerangWakeState):
             self.closing = set()
             return
         changes = self._changes(_by_event(data))
-        self._commit(changes)
+        self._commit(changes, data=data)
         # Only append newly closed rows; a partial snapshot must never compact the archive.
         hot, cold = self._partition(data)
         self._append_archive([row for k, row in cold.items() if k in changes])
