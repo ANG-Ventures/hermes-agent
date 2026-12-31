@@ -23467,17 +23467,17 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    lines = _attrs.outside_fences(text)
-    if any(_SCOPE_ANY_RE.match(ln) for ln in lines):
+    lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
+    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
         return [], "any"
-    start = next((i for i, ln in enumerate(lines) if _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
-    level = len(lines[start].strip()) - len(lines[start].strip().lstrip("#"))
+    level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln in lines[start + 1:]:
+    for ln, top in lines[start + 1:]:
         if _ANY_HEADING_RE.match(ln):
-            if len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
+            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
             continue  # a nested sub-heading (``### repo``) stays inside the section
         tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
