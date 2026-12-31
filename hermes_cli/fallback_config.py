@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from typing import Any, Callable
 
 import hermes_time
@@ -176,14 +177,22 @@ def effective_runtime_provider(
 
 
 def pre_agent_fallback_notice(
-    primary_provider: Any, primary_model: Any, fallback_provider: Any, fallback_model: Any
+    primary_provider: Any, primary_model: Any, fallback_provider: Any, fallback_model: Any,
+    away: dict[str, Any] | None = None,
 ) -> str:
     """User-visible one-shot line for a provider switch made during credential resolution, before
     any AIAgent exists (#74349). Shared by the messaging gateway, the TUI/Desktop gateway and cron
-    so the three pre-agent fallback paths cannot drift in wording."""
+    so the three pre-agent fallback paths cannot drift in wording. ``away`` (``resolution_away``) rides on
+    the line; a rate or usage limit is also named in it, with the time of the next try."""
+    from agent.primary_auth_fallback import PreAgentFallbackNotice
     primary_desc = "/".join(str(p).strip() for p in (primary_provider, primary_model) if p) or "primary"
     fallback_desc = "/".join(str(p).strip() for p in (fallback_provider, fallback_model) if p) or "fallback"
-    return f"⚠️ Provider fallback: {primary_desc} unavailable; using {fallback_desc} for this response."
+    why = ""
+    if away and away["limited"]:
+        from agent.fallback_cause import away_reason_text
+        why = f" ({away_reason_text(away, time.time())})"
+    return PreAgentFallbackNotice(
+        f"⚠️ Provider fallback: {primary_desc} unavailable{why}; using {fallback_desc} for this response.", away)
 
 
 

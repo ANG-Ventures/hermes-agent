@@ -176,26 +176,21 @@ def test_stash_keeps_the_pool_headers():
 ])
 def test_refusal_evidence_names_the_same_cause_on_both_banners(
         _home, monkeypatch, body, headers, label, detail):
-    from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
     from tests.agent.test_fallback_rider_truth import _Err
 
     a = _agent(monkeypatch, [("claude-btpr", OPUS)])
     a.model = OPUS
-    pin = {"provider": a.provider, "model": a.model}
-    a._primary_runtime = dict(pin)
+    a._primary_runtime = {"provider": a.provider, "model": a.model}
     h = _busy_headers(None)
     h.update(headers)
     h = {k: v for k, v in h.items() if v is not None}
     _hop(a, _Err(body, 503, h))
     _settle(a)
     [line] = _lines(a)
-    own, compact_label = chat_pin_own_fallback(a, pin)
-    compact = format_chat_pin_notice(a.model, a.provider, pin,
-                                     own_fallback=own, fallback_label=compact_label)
-    assert compact is not None
+    compact = a._last_fallback_event["away"]["why"]
     assert f"Model fallback ({label}):" in line, line
     assert detail in line, line
-    assert f"(fallback: {label})" in compact, compact
+    assert label in compact and detail in compact, compact
     if label != "relay busy":
         assert "relay busy" not in line + compact
         assert "all subs at capacity" not in line

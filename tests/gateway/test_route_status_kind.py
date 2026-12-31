@@ -32,7 +32,7 @@ def _announced(**kwargs):
 def _lines(tmp_path, monkeypatch):
     """(event type, line, kind the client must get), each line from the code that writes it."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    pin = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"}, own_fallback=True)
+    pin = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"})
     return [
         (*_announced(reason=FailoverReason.overloaded), "route_change"),
         ("info", pin, "route_change"),
