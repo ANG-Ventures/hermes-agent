@@ -14,16 +14,21 @@ the hermes-home scripts the landing queue already trusts, never a second copy:
 least one grammar line, and every open key is answered by its 12-hex key. False when a
 key is unanswered or the text has no line. None when the round is unreadable (no home
 script, rc != 0, unknown state): the caller then surfaces.
+
+``finding_heads`` says at which heads of ONE PR Prism raised the findings the text answers
+(``scripts/prism-finding.py``), for a caller that must not count another PR's key (t_d9a2ed30).
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +38,8 @@ READABLE_STATES = frozenset({"ARM", "HOLD", "FR-TIMEOUT", "FR-EXHAUSTED", "FR-OV
 _KEY_LINE = re.compile(r"^(?:unanswered|pending-carry|open-at-head):\s+([0-9a-f]{12})\b", re.M)
 _ROUND_LINE = re.compile(r"^round=\d+ .*\bstate=(\S+)\s*$", re.M)
 ROUND_TIMEOUT_S = 90
+#: All finding lookups of one PR together (0.4 s for an indexed key, about 8 s for an unknown one).
+LOOKUP_BUDGET_S = 30
 
 _GRAMMAR: dict = {}
 
@@ -66,8 +73,8 @@ def _grammar() -> Optional[tuple]:
     return pair
 
 
-def answered_keys(texts: Iterable[Any]) -> Optional[set]:
-    """12-hex keys answered in ``texts`` by the gate's grammar; None when the grammar is unreadable."""
+def answered_idents(texts: Iterable[Any]) -> Optional[set]:
+    """The identifiers answered in ``texts`` by the gate's grammar, whole; None when the grammar is unreadable."""
     grammar = _grammar()
     if grammar is None:
         return None
@@ -76,8 +83,30 @@ def answered_keys(texts: Iterable[Any]) -> Optional[set]:
         if not isinstance(text, str) or not text:
             continue
         for rx in grammar:
-            out.update(m.group(1)[:12].lower() for m in rx.finditer(text))
+            out.update(m.group(1).lower() for m in rx.finditer(text))
     return out
+
+
+def finding_heads(repo: str, pr: int, idents: Iterable[str]) -> Iterator[set]:
+    """For each of ``idents`` that is a Prism finding of ``repo#pr``: the head shas it was raised at.
+    An unknown or unreadable one, and another PR's, yields nothing."""
+    script = _scripts() / "prism-finding.py"
+    if not script.is_file():
+        return
+    deadline = time.monotonic() + LOOKUP_BUDGET_S
+    for ident in sorted(idents):
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script), "--json", "--pr", f"{repo}#{int(pr)}", "--", ident],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                timeout=max(0.0, deadline - time.monotonic()), cwd=str(script.parent.parent))
+            entries = json.loads(proc.stdout) if proc.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.debug("kanban prism answers: finding %s unread (%s)", ident, exc)
+            continue
+        for e in entries:
+            if str(e.get("repo") or "").lower() == repo.lower() and e.get("pr") == int(pr):
+                yield {str(h.get("head") or "").lower() for h in e.get("heads") or []}
 
 
 def _default_open_keys(repo: str, pr: int, head: str, card: str) -> Optional[list]:
@@ -110,9 +139,12 @@ def all_answered(repo: str, pr: int, head: str, card: str, texts: Iterable[Any])
     False: a key is unanswered, or ``texts`` has no grammar line. None: unreadable."""
     if not (repo and pr and re.fullmatch(r"[0-9a-f]{40}", str(head or "")) and card):
         return None
-    answered = answered_keys(list(texts))
-    if answered is None:
+    idents = answered_idents(texts)
+    if idents is None:
         return None
+    if not idents:   # before the round read, which can take ROUND_TIMEOUT_S and cannot change this answer
+        return False
+    answered = {i[:12] for i in idents}
     try:
         keys = open_keys_fn(repo, int(pr), str(head), str(card))
     except Exception as exc:
@@ -120,6 +152,4 @@ def all_answered(repo: str, pr: int, head: str, card: str, texts: Iterable[Any])
         return None
     if keys is None:
         return None
-    if not answered:
-        return False
     return all(str(k)[:12].lower() in answered for k in keys)
