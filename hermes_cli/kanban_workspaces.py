@@ -41,6 +41,7 @@ from hermes_cli import record_switch
 
 NAME = "workspaces"
 CARRIED_EVENT = "workspace_carried"
+REMOVED_EVENT = "workspace_removed"   # its id orders a removal among the carries and runs of the same second
 STUDIO = "studio"
 
 
@@ -287,12 +288,13 @@ class Carry:
     path: str
     host: str     # "": the event does not say
     at: int
+    event_id: int
 
 
 def _carries(conn: sqlite3.Connection, where: str, args: tuple, path: Optional[str] = None) -> Iterator[Carry]:
     """The carry events, one for each path an event names, or only for ``path``. One that cannot be read counts."""
-    for task_id, payload, at in conn.execute(
-            f"SELECT task_id, payload, created_at FROM task_events WHERE kind = ? AND {where} ORDER BY id",
+    for task_id, payload, at, event_id in conn.execute(
+            f"SELECT task_id, payload, created_at, id FROM task_events WHERE kind = ? AND {where} ORDER BY id",
             (CARRIED_EVENT, *args)):
         try:
             doc = json.loads(payload or "{}")
@@ -300,7 +302,7 @@ def _carries(conn: sqlite3.Connection, where: str, args: tuple, path: Optional[s
         except (TypeError, ValueError, AttributeError):
             named, host = {path or "?"}, None
         for one in sorted(p for p in named if isinstance(p, str) and p and path in (None, p)):
-            yield Carry(task_id, one, host.lower() if isinstance(host, str) else "", at)
+            yield Carry(task_id, one, host.lower() if isinstance(host, str) else "", at, event_id)
 
 
 def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
@@ -310,17 +312,26 @@ def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
 
 def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     """A row that says the directory is gone, or was given away, tells of what was there before that. It does not tell
-    of a later carry, or of files that a later run of the card made there (both in ``off``)."""
-    there = _select(conn, "WHERE host = ? AND path = ?", (c.host, _key(c.path)))
+    of a later carry, or of files that a later run of the card made there (both in ``off``). Later than a removal is
+    by event id; by the clock only where the events that would say so were pruned."""
+    place = (c.host, _key(c.path))
+    there = _select(conn, "WHERE host = ? AND path = ?", place)
     here = any(w.state not in ("moved", "gone") for w in there)
+    removal = conn.execute(
+        "SELECT MAX(id) FROM task_events WHERE task_id IN (SELECT owner_task_id FROM workspaces WHERE host = ? AND "
+        "path = ? AND state = 'gone') AND kind = ? AND json_extract(payload, '$.host') = ? "
+        "AND json_extract(payload, '$.path') = ?", (*place, REMOVED_EVENT, *place)).fetchone()[0] if there else None
     row = _select(conn, f"WHERE owner_task_id = ? AND host = ? AND path = ? AND {_CARRIED} AND ({_HERE} OR "
-                        "updated_at >= ?) ORDER BY rowid DESC LIMIT 1", (c.task_id, c.host, _key(c.path), c.at))
+                        "COALESCE(CASE state WHEN 'gone' THEN ? > ? END, updated_at >= ?)) ORDER BY rowid DESC LIMIT 1",
+                  (c.task_id, *place, removal, c.event_id, c.at))
     if not row or here or row[0].state == "moved":
         return bool(row)
     known, last = last_run_at(conn, c.task_id, c.path)   # not known: any run on that host can have been there
-    return conn.execute("SELECT 1 FROM task_runs WHERE task_id = ? AND LOWER(host) = ? AND started_at > ? AND id <= ? "
-                        "LIMIT 1", (c.task_id, c.host, max(w.updated_at for w in there),
-                                    (last or 0) if known else 2**62)).fetchone() is None
+    return conn.execute("SELECT 1 FROM task_runs r WHERE task_id = ? AND LOWER(host) = ? AND id <= ? AND COALESCE("
+                        "(SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id AND e.task_id = r.task_id) > ?, "
+                        "started_at > ?) LIMIT 1",
+                        (c.task_id, c.host, (last or 0) if known else 2**62, removal,
+                         max(w.updated_at for w in there))).fetchone() is None
 
 
 def _own_no_row(conn: sqlite3.Connection, task_id: str) -> list[Carry]:
@@ -615,15 +626,18 @@ def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: st
     row. True always: the files are gone, also when the row cannot be written. It then stays, and holds the path."""
     if conn is None:
         return True
+    from hermes_cli import kanban_db
 
     def rows() -> None:
         with _txn(conn):
             seen = replay(conn, task_id) if task_id else None
-            if seen and "carried" in _lacks(conn, seen) and not _undecided(conn, seen):
+            if seen and "carried" in _lacks(conn, seen) and not any(   # an older carry elsewhere can stay undecided
+                    c.host == host.lower() and same_path(c.path, path) for c, _ in _undecided(conn, seen)):
                 _seed(conn, seen)
             there = _at(conn, host, path)
             if there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", there.host)):
                 set_state(conn, there.id, "gone")
+                kanban_db._append_event(conn, there.owner_task_id, REMOVED_EVENT, {"host": there.host, "path": there.path})
     try:
         rec.write(conn, NAME, rows)
     except (sqlite3.Error, rec.RecordsUnreadable) as exc:

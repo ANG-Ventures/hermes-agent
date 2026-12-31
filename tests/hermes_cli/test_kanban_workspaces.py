@@ -797,6 +797,14 @@ def test_a_backfill_leaves_another_card_s_studio_directory_at_the_same_path(home
     assert tid in kws.backfill(conn, apply=True)["kept"]
 
 
+def _one_second(conn):
+    """All of it in one second: only the order of the events tells what was first."""
+    with kb.write_txn(conn):
+        conn.execute("UPDATE workspaces SET updated_at = 1000")
+        conn.execute("UPDATE task_events SET created_at = 1000")
+        conn.execute("UPDATE task_runs SET started_at = 1000")
+
+
 @pytest.mark.parametrize("ran_since", [False, True])
 def test_a_removed_directory_s_row_does_not_tell_of_a_later_carry(home, conn, tmp_path, caplog, ran_since):
     rec.switch(home, workspaces="on")
@@ -804,14 +812,13 @@ def test_a_removed_directory_s_row_does_not_tell_of_a_later_carry(home, conn, tm
     asker, _ = _card(conn, tmp_path, "beta")
     kws.removed(conn, tid, POOL, path)
     assert not kws.carry_shared(conn, asker, path)
-    with kb.write_txn(conn):
-        conn.execute("UPDATE workspaces SET updated_at = updated_at - 60 WHERE owner_task_id = ?", (tid,))
     rec.switch(home, workspaces="off")
     _carry(conn, tid, path)
     rec.switch(home, workspaces="on")
     if ran_since:
         _run(conn, tid, POOL)   # a row at that place that no carry led to
     _close(conn, tid)
+    _one_second(conn)
     assert (f"carry_path_shared:{path}", True, kws.NOT_RECORDED) in kws.differences(conn, tid)
     assert kws.carry_shared(conn, asker, path) and bool(_fallbacks(caplog)) is not ran_since
     assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
@@ -828,14 +835,11 @@ def test_a_removed_directory_s_row_does_not_tell_of_a_later_run(home, conn, tmp_
     tid, path, _ = _carried_card(conn, tmp_path)
     asker, _ = _card(conn, tmp_path, "beta")
     kws.removed(conn, tid, POOL, path)
-    with kb.write_txn(conn):
-        conn.execute("UPDATE workspaces SET updated_at = updated_at - 60 WHERE owner_task_id = ?", (tid,))
-        conn.execute("UPDATE task_events SET created_at = created_at - 90 WHERE task_id = ?", (tid,))
-        conn.execute("UPDATE task_runs SET started_at = started_at - 90 WHERE task_id = ?", (tid,))
     assert not kws.differences(conn, tid)
     rec.switch(home, workspaces="off")
     _run(conn, tid, POOL)   # the files are there again, and no row says so
     _close(conn, tid)
+    _one_second(conn)
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (None if cleared else path, tid))
     rec.switch(home, workspaces="on")
@@ -867,6 +871,35 @@ def test_a_removal_before_the_backfill_is_recorded(home, conn, tmp_path, monkeyp
     assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "gone")] and _rows(conn, plain) == []
     assert tid in kws.backfill(conn, apply=True)["kept"]
     assert not kws.carried_by_another(conn, asker, path) and kws.differences(conn, tid) == []
+
+
+def test_a_removal_is_recorded_beside_an_older_carry_that_is_undecided(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    _carry(conn, tid, path, OTHER)
+    _run(conn, tid, OTHER)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, OTHER, path)
+    assert _rows(conn, tid) == [("studio", path, "moved"), (OTHER, path, "gone")]
+    assert [c.host for c in kws._own_no_row(conn, tid)] == [POOL]   # those files are still there
+    assert not kws.carried_by_another(conn, asker, path) and kws.carry_shared(conn, asker, path)
+    assert len(kws.backfill(conn, apply=True)["undecided"]) == 1
+
+
+@pytest.mark.parametrize("pruned", [False, True])
+def test_a_removal_in_the_second_of_the_carry_and_run_before_it_is_told(home, conn, tmp_path, caplog, pruned):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "beta")
+    kws.removed(conn, tid, POOL, path)
+    _close(conn, tid)
+    _one_second(conn)
+    if pruned:   # the clock is all there is
+        _forget(conn, kws.REMOVED_EVENT)
+    assert kws.differences(conn, tid) == [] and tid in kws.backfill(conn, apply=True)["kept"]
+    assert not kws.carry_shared(conn, asker, path) and not _fallbacks(caplog)
 
 
 def test_a_carry_the_events_do_not_settle_is_listed_and_not_written(home, conn, tmp_path, caplog):
