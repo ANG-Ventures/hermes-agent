@@ -820,7 +820,8 @@ _SPECS = [
         ], help="End a move that stopped half way (its process died, or a computer did not answer): asks the new "
                 "home whether it took the board and points the old home there, or back. `status` says when to run it"),
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
-                      _arg("--to-home", default=""), _arg("--token", default=""), _arg("--reach", default=""),
+                      _arg("--to-home", default=""), _arg("--to-root", default=""), _arg("--token", default=""),
+                      _arg("--reach", default=""),
                       _arg("--remote-cmd", default=""), _arg("--mover", default="")], help=argparse.SUPPRESS),
         _cmd("fit", [_arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("files-out", help=argparse.SUPPRESS),

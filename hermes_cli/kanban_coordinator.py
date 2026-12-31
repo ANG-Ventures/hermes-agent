@@ -237,7 +237,8 @@ def _read_json(path: Path) -> dict:
 
 
 def _record(root: Path) -> dict:
-    """The move this home gives (or gave) its board to: ``token``, ``to`` (the new home's host name), ``ssh`` and
+    """The move this home gives (or gave) its board to: ``token``, ``to`` (the new home's host name), ``to_root`` (its
+    kanban root there: one computer can hold several), ``ssh`` and
     ``remote_cmd`` (how this home reaches it), ``epoch`` (the board's there), ``back`` (this home's own), ``origin``,
     ``first`` (this is the board's first home), ``mover`` (the process the move was typed in), ``final`` (this home
     closed and its copies went out), ``asked`` (the new home is being asked to take them) and ``taken`` (it said that
@@ -1096,7 +1097,8 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
     from hermes_cli import kanban_home_files
     old, new = ends
     clock, pointed, packs = time.monotonic, "", False
-    route = ("--to-home", new["host"], "--mover", json.dumps(_me()), "--remote-cmd", plan.remote_cmd,
+    route = ("--to-home", new["host"], "--to-root", new["root"], "--mover", json.dumps(_me()),
+             "--remote-cmd", plan.remote_cmd,
              *(("--reach", reach) if reach else ()))
     back = ("--state", HERE, "--epoch", str(old["pointer"]["epoch"]), "--home", old["host"], "--token", token)
     t0, stopped = clock(), False
@@ -1292,8 +1294,12 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
                 raise MoveRefused(f"pass --ssh <how this computer reaches {record.get('to') or 'the new home'}>: the "
                                   "move planned no route; nothing was changed")
             dst = End(reach, remote_cmd or record.get("remote_cmd") or mover.get("new", {}).get("remote_cmd") or "hermes")
-            if ssh and record.get("to"):        # a typed route: another computer's no would open this home again
-                reaches(dst.ssh, dst.remote_cmd, record["to"])
+            if (ssh or remote_cmd) and record.get("to"):    # typed: another home's no would open this one again
+                root_there = reaches(dst.ssh, dst.remote_cmd, record["to"])["root"]
+                if record.get("to_root") and root_there != record["to_root"]:
+                    raise MoveRefused(
+                        f"`ssh {dst.ssh} {dst.remote_cmd}` answers for the kanban home {root_there} on {record['to']}, "
+                        f"and the move {token} gave the board to {record['to_root']} there; nothing was changed")
         answer = {"taken": True, "epoch": record["epoch"]} if record.get("taken") else dst.call("settle", "--token", token)
         taken = bool(record) and bool(answer["taken"])
         away_args = ("--state", AWAY, "--home", record.get("to", ""), "--epoch", str(answer.get("epoch", 0)),
@@ -1871,7 +1877,7 @@ def _answer(args: argparse.Namespace) -> dict:
         return reaches(args.ssh, args.remote_cmd, args.home)
     if action == "pack":
         route = {"ssh": getattr(args, "reach", "") or "", "remote_cmd": getattr(args, "remote_cmd", "") or "",
-                 "mover": json.loads(getattr(args, "mover", "") or "{}")}
+                 "to_root": getattr(args, "to_root", "") or "", "mover": json.loads(getattr(args, "mover", "") or "{}")}
         return pack(root, final=bool(getattr(args, "final", False)), token=token, route=route,
                     release_running=bool(getattr(args, "release_running", False)), to_home=getattr(args, "to_home", "") or "")
     if action == "unpack":

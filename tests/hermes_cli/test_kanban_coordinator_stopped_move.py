@@ -94,3 +94,30 @@ def test_recover_does_not_take_the_no_of_a_computer_that_is_not_the_new_home(hos
     with pytest.raises(kco.MoveRefused, match="does not reach the board's new home b-host"):
         kco.recover(a, ssh="c", remote_cmd=REMOTE_CMD)
     assert kco._pointer_file(a).state == kco.MOVING and not kco._refused(c).exists()
+
+
+def test_recover_does_not_take_the_no_of_another_kanban_home_on_the_new_homes_computer(hosts):
+    """Prism 8995e659a548, second round: the typed route reached the right computer and another kanban home on it
+    (another login, another --remote-cmd), which had never seen the move and said no."""
+    a = hosts("a")
+    _card_with_file()
+    b = hosts("b")
+    hosts("a")
+    kco.pack(a, final=True, token="tok", to_home=socket.gethostname(), route={"to_root": str(b)})
+    kco.asking(a, "tok")
+    c = hosts("c")
+    hosts("a")
+    with pytest.raises(kco.MoveRefused, match="gave the board to"):
+        kco.recover(a, ssh="c", remote_cmd=REMOTE_CMD)
+    assert kco._pointer_file(a).state == kco.MOVING and not kco._refused(c).exists()
+    assert kco.recover(a, ssh="b", remote_cmd=REMOTE_CMD) == {
+        "move": "tok", "taken": False, "home": socket.gethostname(), "repointed": []}
+
+
+@_moves.needs_rsync
+def test_a_move_records_which_kanban_home_on_the_new_computer_it_gave_the_board_to(hosts):
+    a = hosts("a")
+    _card_with_file()
+    kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
+    b = hosts("b")
+    assert kco.status(a)["gave"]["to_root"] == kco.status(b)["root"]
