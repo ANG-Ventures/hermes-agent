@@ -466,18 +466,27 @@ def _said(row):
     return session, until, _sha(head) if head else head
 
 
-def _replayed(c, fields, said, proof):
-    """The rows a replayed hold filled in (0 or 1), or None when no row is that hold. A value the row does not know is
-    no mismatch; only an operator's import may fill it in, since a session or an event decides who lifts the hold."""
+_LIFT = ('lifted_at', 'lifted_head', 'lifted_by', 'lift_reason')
+
+
+def _replayed(c, fields, said, lift, proof):
+    """The rows a replayed hold changed (0 or 1), or None when no row is that hold. A value the row does not know is
+    no mismatch; only an operator's import may fill it in, since a session or an event decides who lifts the hold. The
+    import also brings the row a lift it missed: a later one, or one for every head."""
     unknown = ' + '.join(f'({name} IS NULL)' for name in _SAID)
-    for row_id, *had in c.execute(f'''SELECT id, {', '.join(_SAID)} FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
-            AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY {unknown}, id''', fields).fetchall():
+    for row_id, at, head, *had in c.execute(f'''SELECT id, lifted_at, lifted_head, {', '.join(_SAID)} FROM pr_holds
+            WHERE repo=? AND number=? AND task_id IS NULL AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY {unknown}, id''', fields).fetchall():
         if any(None not in pair and pair[0] != pair[1] for pair in zip(had, said)):
             continue
         filled = [old if old is not None else new for old, new in zip(had, said)]
-        if proof != 'operator' or filled == had:
+        if filled != had and at is not None and lift[0] is None:
+            continue   # a lifted row that may be another hold: an open one is never taken for it
+        new = dict(zip(_SAID, filled)) if filled != had else {}
+        if lift[0] is not None and (at is None or lift[0] > at or (head and not lift[1])):
+            new.update(zip(_LIFT, lift))
+        if proof != 'operator' or not new:
             return 0
-        c.execute(f"UPDATE pr_holds SET {', '.join(name + '=?' for name in _SAID)} WHERE id=?", (*filled, row_id))
+        c.execute(f"UPDATE pr_holds SET {', '.join(name + '=?' for name in new)} WHERE id=?", (*new.values(), row_id))
         return 1
     return None
 
@@ -493,19 +502,21 @@ def _set(c, key, row, proof, *, importing=False):
         raise ValueError('expected integer set_at and optional lifted_at')
     head, by = row.get('lifted_head'), row.get('lifted_by')
     if lifted is not None:
-        head, by = _sha(head), _text(by)
+        head = None if 'lifted_head' in row and head is None else _sha(head)   # a given null: for every head
+        by = _text(by)
     elif head is not None or by is not None:
         raise ValueError('a batch lift needs lifted_at, lifted_head, lifted_by')
     fields = (*key, cause, _text(row.get('reason')), _text(row.get('set_by')), at,
               json.dumps(reads) if reads is not None else None)
     said = _said(row)
-    replayed = _replayed(c, fields, said, proof) if importing else None
+    lift = lifted, head, by, row.get('lift_reason')
+    replayed = _replayed(c, fields, said, lift, proof) if importing else None
     if replayed is not None:
         return replayed   # replay must not reopen a hold lifted since the import
     return c.execute("""INSERT INTO pr_holds(repo,number,cause,reason,set_by,set_at,reads,blocks,set_proof,
-                        lifted_at,lifted_by,lifted_head,lift_reason,session,until,set_head)
+                        lifted_at,lifted_head,lifted_by,lift_reason,session,until,set_head)
                         VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?,?,?,?)""",
-                     (*fields, proof, lifted, by, head, row.get('lift_reason'), *said)).rowcount
+                     (*fields, proof, *lift, *said)).rowcount
 
 
 def _set_many(c, args, who, proof):

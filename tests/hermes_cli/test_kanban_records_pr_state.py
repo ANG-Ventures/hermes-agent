@@ -620,6 +620,29 @@ def test_a_ledger_hold_keeps_its_session_event_and_head(home, monkeypatch):
         assert cli('hold', 'set', '--batch', str(path)) != 0
 
 
+def test_a_replay_brings_a_missed_lift_and_never_drops_an_open_hold(home):
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    old, new = dict(base, session='old'), dict(base, session='new')
+
+    def lift(at, head):
+        return dict(lifted_at=at, lifted_head=head, lifted_by='apollo')
+
+    def replay(*rows):
+        path.write_text(json.dumps(rows))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in held(head)] for head in (A, B)]
+    assert replay(dict(base, **lift(124, A))) == [[], [None]]
+    assert replay(new, dict(old, **lift(124, A))) == [['new'], ['old', 'new']]   # the lifted row was not the open one's
+    assert replay(dict(new, **lift(130, A))) == [[], ['old', 'new']]
+    assert replay(new) == [[], ['old', 'new']]   # nor is it reopened
+    assert replay(dict(new, **lift(129, B))) == [[], ['old', 'new']]   # an older lift changes nothing
+    assert replay(dict(new, **lift(131, B))) == [['new'], ['old']]
+    assert replay(dict(new, **lift(124, None)), dict(old, **lift(124, None))) == [[], []]
+    path.write_text(json.dumps([dict(base, number=12, lifted_at=124, lifted_by='apollo')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0   # every head has to be said
+
+
 @pytest.mark.parametrize('lifted_before', [False, True])
 def test_lift_for_every_head(home, lifted_before):
     assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0
