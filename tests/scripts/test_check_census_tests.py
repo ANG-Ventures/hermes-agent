@@ -106,6 +106,19 @@ def test_one_site_does_not_pay_for_another_that_ends_in_the_same_words(tmp_path)
     assert added(red(5, 4), red(5, 4)) == added(red(4, 4), red(5, 4)) == []
 
 
+def test_a_count_is_judged_by_how_far_it_is_from_its_baseline(tmp_path):
+    """Prism 8247226c9a42: test_no_sync_fs_walk_on_loop.py is red for a baseline that is too high as well."""
+    def red(n):
+        (tmp_path / "test_x.py").write_text(
+            f"def test_a():\n    assert False, 'read:\\n  a.py f -> read:.read_text (x{n}, baseline x3)'\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(2), red(1)) == added(red(4), red(5)) == []
+    assert added(red(1), red(2)) == added(red(0), red(1)) == added(red(5), red(4)) == ["census"]
+    assert added(red(4), red(2)) == ["census"]  # as far off, on the other side
+
+
 @pytest.mark.parametrize("stored, inherited, pushed, fixed", [
     ((3, 1), (2, 1), (2, 2), (3, 1)),  # a call fewer in one function does not pay for one more in another
     ((1, 0), (0, 0), (0, 1), (1, 0)),  # nor a row gone for a new row
