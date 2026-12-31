@@ -400,6 +400,15 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
     )
 
 
+def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
+    not inherit an older stamp."""
+    row = conn.execute("SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+                       "ON a.task_id = c.task_id AND a.cycle_id = c.id WHERE c.task_id = ? ORDER BY c.id DESC LIMIT 1",
+                       (task_id,)).fetchone()
+    return row[0] if row else None
+
+
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
                   status: str, run_id: Optional[int]) -> None:
     """The card was handed to ``reviewer``. ``status`` and ``run_id`` are the card's before the hand-off: from review,

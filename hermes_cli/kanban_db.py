@@ -17556,21 +17556,10 @@ def _missing_implementer(conn, task_id):
     return "review handoff has no valid implementer provenance"
 
 
-def _assignment_stamp(conn, task_id):
-    """Was the card given to its assignee in review: 1, 0, or None when the last cycle has no stamp.
-    A later cycle must not inherit an older stamp."""
-    row = conn.execute(
-        "SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
-        "ON a.task_id=c.task_id AND a.cycle_id=c.id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    return row[0] if row else None
-
-
 def _assignment_in_review(conn, task_id):
     # A legacy cycle without a stamp cannot authorize replacing an operator's choice.
     return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1],
-                          lambda: _assignment_stamp(conn, task_id) == 1)
+                          lambda: _krv.assignment_stamp(conn, task_id) == 1)
 
 
 @_home_session_guarded("request-changes")
@@ -17652,7 +17641,7 @@ def request_sendback(
             if (implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id)
                     and (not is_worker_assignee(row["assignee"])
                          or row["assignee"] in _review_cycle_reviewers(conn, task_id)
-                         and (_assignment_stamp(conn, task_id) == 1 or _assignment_stamp(conn, task_id) is None
+                         and (_krv.assignment_stamp(conn, task_id) or _krv.assignment_stamp(conn, task_id) is None
                               and _cycle_resume(conn, task_id) == "review"))):
                 return False, _missing_implementer(conn, task_id)
             extra: dict = {}
