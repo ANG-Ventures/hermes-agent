@@ -47,7 +47,31 @@ afterEach(() => {
 })
 
 describe('desktop fallback switch', () => {
-  it('shows a model fallback switch in the transcript', () => {
+  it.each([
+    ['route_change', '🔄 Model fallback (provider overloaded): lane-a/model-a → lane-b/model-b'],
+    ['route_change', '⚠️ replying on lane-b/model-b — on fallback from pinned lane-a/model-a'],
+    ['route_change', '🔄 Model recovery (restore): lane-b/model-b → lane-a/model-a'],
+    ['route_change', 'a wording nobody has written yet'],
+    ['fallback', '⚠️ Provider fallback: lane-a/model-a unavailable; using lane-b/model-b for this response.']
+  ])('shows a %s line in the transcript: %s', (kind, line) => {
+    const { ctx, updateSessionState } = statusContext(line, kind)
+
+    expect(handleStatusEvent(ctx)).toBe(true)
+    expect(systemText(updateSessionState)).toBe(line)
+  })
+
+  it.each([
+    ['lifecycle', '⏳ Retrying in 5.0s (attempt 1/3)...'],
+    ['lifecycle', '⚠️ Rate limited — switching to fallback provider...'],
+    ['warn', '⚠️ Model fallback is mentioned here']
+  ])('keeps a %s line out of the transcript: %s', (kind, line) => {
+    const { ctx, updateSessionState } = statusContext(line, kind)
+
+    expect(handleStatusEvent(ctx)).toBe(true)
+    expect(updateSessionState).not.toHaveBeenCalled()
+  })
+
+  it('still shows a finished switch from an older backend, which sends it as lifecycle', () => {
     const notice =
       '⚠️ Model fallback: wan2.7-image-pro via alibaba-token-plan unavailable (bad request); using qwen3.8-max via alibaba-token-plan.'
 
