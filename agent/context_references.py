@@ -649,23 +649,31 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None,
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
     named = cwd / Path(os.path.expanduser(target))  # `/` keeps an absolute target as-is
     resolved = named.resolve()
-    from agent.redact_cards import all_behind_card_mask, card_knob
+    from agent.redact_cards import all_behind_card_mask, behind_card_mask, card_knob
 
     def inside(path: Path) -> bool:
         return (allowed_root is None or is_within(path, allowed_root)
                 or any(is_within(path, root) for root in _composer_paste_roots()) or _agent_staged_path(path))
 
-    # By the name as written, and by the one a link leads to.
-    behind = list(dict.fromkeys(one.resolve() for name in (named, resolved) for one in all_behind_card_mask(name)))
-    if behind and card_knob("mask_card_numbers_user_messages"):
+    names = _link_names(named)
+    if any("XXXX" in one.name for one in names) and card_knob("mask_card_numbers_user_messages"):
         # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
         if not resolved.exists():
-            resolved = behind[0] if len(behind) == 1 else resolved
-        elif inside(resolved) and not all(inside(one) and _same_bytes(one, resolved, own_home) for one in behind):
+            resolved = behind_card_mask(named).resolve()   # only what was typed can be a masked name
+        elif inside(resolved) and not all(inside(one) and _same_bytes(one, resolved, own_home)
+                                          for name in names for one in map(Path.resolve, all_behind_card_mask(name))):
             raise ValueError("another file has the same name once the card number in it is hidden; rename one of them")
     if not inside(resolved):
         raise ValueError("path is outside the allowed workspace")
     return resolved
+
+
+def _link_names(path: Path) -> list[Path]:
+    """*path*, and each path the links it names lead through, to the file itself."""
+    names = [path]
+    while names[-1].is_symlink() and len(names) <= 40:   # limit-reason: Linux follows 40 links; a loop has no end
+        names.append(names[-1].parent / os.readlink(names[-1]))
+    return names
 
 
 def _same_bytes(one: Path, other: Path, own_home: str | Path | None) -> bool:

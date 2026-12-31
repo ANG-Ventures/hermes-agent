@@ -41,7 +41,6 @@ import re
 import subprocess
 import unicodedata
 from collections import Counter
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 
@@ -403,6 +402,11 @@ def _alnums(text: str) -> tuple:
     return tuple(re.findall(r"[^\W_]+", text))
 
 
+def _either(one: str, other: str) -> str:
+    """What two masked copies of one text both show."""
+    return "".join("X" if "X" in at else at[0] for at in zip(one, other, strict=True))
+
+
 def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values: bool = False,
                json_quoting: bool = False) -> str:
     """*text*, a person's words, masked where it repeats words of *turn*: its own card numbers, *numbers* also where the
@@ -410,13 +414,17 @@ def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values:
     since the number that marks it may be in *turn* only (a link's URL, a quoted message). ``all_values``: every labelled one. The same digits
     elsewhere (an order number) stay. Same length out as in, so equal words stay equal in every copy, unless
     ``json_quoting`` (``mask_card_numbers``)."""
-    own = mask_card_numbers(text, json_quoting=False, said=True)
-    beside = _mask_beside(own, turn, all_values)
+    beside = _mask_beside(mask_card_numbers(text, json_quoting=False, said=True), turn, all_values)
     # In both: a hidden CVC may have stood inside a number, or have been digits of it.
-    masked = "".join("X" if "X" in at else at[0] for at in zip(hide_numbers(beside, numbers), hide_numbers(text, numbers), strict=True))
-    if not json_quoting:
-        return masked
-    if masked == own:
+    masked = _either(hide_numbers(beside, numbers), hide_numbers(text, numbers))
+    return _said_quoted(text, masked) if json_quoting else masked
+
+
+def _said_quoted(text: str, masked: str) -> str:
+    """*masked*, a copy of *text* of the same length, with each bare JSON number it hides quoted (``mask_card_numbers``)."""
+    if masked == text:
+        return text
+    if masked == mask_card_numbers(text, json_quoting=False, said=True):
         return mask_card_numbers(text, said=True)
     at = {i for i, ch in enumerate(text) if masked[i] != ch}
     spans = [(groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True, said=True)] + _values(text, said=True)
@@ -859,9 +867,10 @@ def cut_like(joined: str, words: List[str]) -> List[str]:
     return out
 
 
-def hidden_across(words: List[str], numbers: Iterable[str]) -> List[str]:
-    """*words* without one of *numbers* that begins in one of them and ends in the next."""
-    return cut_like(hide_numbers("\n\n".join(words), numbers), words)
+def hidden_across(words: List[str], numbers: Iterable[str], typed: List[str]) -> List[str]:
+    """*words* without one of *numbers* that begins in one of them and ends in the next, there or as they were *typed*: a
+    CVC hidden since may have been digits of it."""
+    return cut_like(_either(*(hide_numbers("\n\n".join(copy), numbers) for copy in (words, typed))), words)
 
 
 def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = ()) -> Any:
@@ -871,13 +880,11 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     words = said_words(beside, content)
     numbers = card_numbers(words, said=True).union(numbers)
     every = marks_every_value(words, numbers)
-    masked = mask_card_numbers_in_content(content, partial(
-        mask_alike, turn=words, numbers=numbers, all_values=every, json_quoting=True))
-    if isinstance(masked, list):
-        texts: List[str] = []
-        mask_card_numbers_in_content(masked, lambda text: texts.append(text) or text)
-        pieces = iter(hidden_across(texts, numbers))
-        masked = mask_card_numbers_in_content(masked, lambda _text: next(pieces))
+    typed: List[str] = []
+    mask_card_numbers_in_content(content, lambda text: typed.append(text) or text)
+    hidden = hidden_across([mask_alike(t, words, numbers=numbers, all_values=every) for t in typed], numbers, typed)
+    pieces = map(_said_quoted, typed, hidden)
+    masked = mask_card_numbers_in_content(content, lambda _text: next(pieces))
     return masked if masked != content else content
 
 
