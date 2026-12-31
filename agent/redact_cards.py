@@ -78,7 +78,7 @@ _SAID_SEP = r"%s{0,3}%s%s{0,3}|%s{1,3}|(?:(?:%s|%s){0,6}(?:%s)){1,6}(?:%s|%s){0,
     _BLANK, _MARK, _BLANK, _BLANK, _BLANK, _MARK, _BREAK.pattern, _BLANK, _MARK)
 _SAID_RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SAID_SEP)
 # More lines of bare numbers than this in one block are a column of figures: a number is read down it only when it is
-# there twice, which figures are not by chance.
+# there twice, which figures are not by chance, or shares a line with other words.
 _COLUMN = 8
 _HASH = re.compile(r"[0-9a-fA-F]{32,}")
 
@@ -122,17 +122,17 @@ def _touches_word(text: str, start: int, end: int) -> bool:
     return end < len(text) and text[end].isalnum()
 
 
-def _said_ends(run: str, groups: list) -> Iterator[Tuple[int, int, bool]]:
-    """``(first, past the last, whether it is read down a column of figures)`` of *groups* that make one card shape in
+def _said_ends(run: str, groups: list) -> Iterator[Tuple[int, int, int]]:
+    """``(first, past the last, the column of figures it is read down or 0)`` of *groups* that make one card shape in
     *run*, where a line break may also cut a group of the shape in two. A blank line ends a column (``_COLUMN``)."""
     breaks = [len(_BREAK.findall(run, a.end(), b.start())) for a, b in zip(groups, groups[1:])]
-    column, block = [False] * len(breaks), []
+    column, block = [0] * len(breaks), []
     for at, count in enumerate([*breaks, 2]):
         if count == 1:
             block.append(at)
         elif count > 1:
             for one in block if len(block) > _COLUMN else ():
-                column[one] = True
+                column[one] = at + 1
             block = []
     sizes = [len(g[0]) for g in groups]
     for first in range(len(groups)):
@@ -145,7 +145,7 @@ def _said_ends(run: str, groups: list) -> Iterator[Tuple[int, int, bool]]:
                 if got != size:
                     break
             else:
-                down = any(breaks[i] and column[i] for i in range(first, at - 1))
+                down = max((column[i] for i in range(first, at - 1)), default=0)
                 yield first, at, down
                 if not down:
                     break
@@ -167,15 +167,19 @@ def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
         if run.end() - run.start() < 15:
             continue
         groups = [g for g in _GROUP.finditer(run[0]) if g[0][0] != "\\"]
-        found: List[Tuple[str, bool, List[Tuple[int, int]]]] = []
+        found: List[Tuple[str, int, List[Tuple[int, int]]]] = []
+        before = text[text.rfind("\n", 0, run.start()) + 1:run.start()].strip()
+        after = text[run.end():].split("\n", 1)[0].strip()
         for first, past, down in _said_ends(run[0], groups):
             part = [(run.start() + g.start(), run.start() + g.end()) for g in groups[first:past]]
             digits = _ascii_digits("".join(text[s:e] for s, e in part))
             if (luhn(digits) and digits not in PLACEHOLDERS and (has_network_prefix(digits) or not strict)
                     and not _in_hash(text, part[0][0], part[-1][1])):
-                found.append((digits, down, part))
-        times = Counter(digits for digits, _start in {(digits, part[0][0]) for digits, _down, part in found})
-        yield from (part for digits, down, part in found if not down or times[digits] > 1)
+                bare = not (first == 0 and before or past == len(groups) and after)
+                found.append((digits, down if bare else 0, part))
+        # Twice in ONE column: the copies of a message are looked at together, each a block of its own.
+        times = Counter((digits, down) for digits, down, _start in {(digits, down, part[0][0]) for digits, down, part in found})
+        yield from (part for digits, down, part in found if not down or times[digits, down] > 1)
 
 
 def _card_spans(text: str, *, strict: bool, said: bool = False) -> Iterator[List[Tuple[int, int]]]:

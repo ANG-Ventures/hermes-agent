@@ -34,6 +34,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from copy import copy
 from functools import partial
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, TypeVar
@@ -351,14 +352,13 @@ def _file_digest(path: Any) -> str:
 def spooled_file(path: Any) -> Any:
     """Where the replay opens a spooled *path*: there, or at the file it was to be a copy of when that copy failed. That
     one is known by its bytes: another file may have the same name once the number in it is hidden."""
-    from agent.redact_cards import behind_card_mask
+    from agent.redact_cards import all_behind_card_mask
     if not isinstance(path, str) or "://" in path or os.path.exists(path):
         return path
     digest, failed, name = os.path.basename(path).partition(_NOT_COPIED)
     if not failed:
         return path
-    first = behind_card_mask(Path(path).with_name(name))
-    return str(first) if _file_digest(first) == digest else path
+    return next((str(one) for one in all_behind_card_mask(Path(path).with_name(name)) if _file_digest(one) == digest), path)
 
 
 # Not an event field: the file names in ``media_urls``, which the admission's retained copies would keep.
@@ -444,26 +444,28 @@ def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
 
 #: What a message of a request holds words in, whoever wrote it: a client sends the whole conversation, its own
 #: instructions and earlier answers that repeat a number included.
-_MESSAGE_WORDS = ("content", "api_content", "tool_calls")
+_MESSAGE_WORDS = ("content", "api_content", "tool_calls", "tool_call_id")   # the id as in the call it answers
 
 
 def client_words(text: Any, history: Any, runner: Any = None, source: Any = None, beside: Iterable[Any] = ()) -> tuple:
     """``(text, history)`` of an API request as its admission may hold them, or a remote server may get them. A number any
-    message shows, or any of the words *beside* them, is hidden in all."""
+    message shows, or any of the words *beside* them, is hidden in all. *beside*: other copies of the rows' words, in the
+    order of the rows, and then whatever else was said."""
     from agent.redact_cards import card_numbers
     if not masking_on(runner, source):
         return text, history
+    beside = list(beside)
     rows = [row for row in history or () if isinstance(row, dict)]
     shown = [text, *beside, *(row.get(name) for row in rows for name in _MESSAGE_WORDS[:2])]
     numbers = set().union(*(card_numbers(said_words(one), said=True) for one in shown))
     hide = partial(row_content, runner=runner, source=source, numbers=numbers)
 
-    def masked(row: Any) -> Any:
+    def masked(row: Any, copy: Any) -> Any:
         if not isinstance(row, dict):
             return row
-        return {**row, **{name: hide(row[name]) if name != "tool_calls" else _each(row[name], hide)
+        return {**row, **{name: hide(row[name], turn=copy) if name != "tool_calls" else _each(row[name], hide)
                           for name in _MESSAGE_WORDS if row.get(name)}}
-    return hide(text), history and [masked(row) for row in history]
+    return hide(text), history and [masked(row, copy) for row, copy in zip(history, chain(beside, repeat("")))]
 
 
 def client_request(text: Any, history: Any, instructions: Any) -> tuple:
