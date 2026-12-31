@@ -1346,6 +1346,29 @@ goes to the chat with a line naming the routes tried. `fallback: []` means no ot
 route, and still none on a flagship. An operator stop ends the child with no fallback.
 The chain shares the wake's 45-minute limit.
 
+`delegation.boomerang.wake_child.placement` names, per event type, where the child runs.
+`studio` (every type unless said otherwise) is a thread of the gateway. `pool` starts one
+short program per event whose model loop runs on a pool host, with the host's worker login:
+
+```yaml
+delegation:
+  boomerang:
+    wake_child:
+      placement:
+        main_train: pool     # results of a main-branch train; the only type that can say pool
+```
+
+A pool child reads the card first, in code. It has the board's read tools only, and its answer
+is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
+The gateway applies the answer once, and only if nothing that matters has happened to the card
+since: a status change, a send-back, a new PR head, or a comment by a person or a worker. An
+answer that came too late goes to the chat as a reading, marked `card moved since`. The child
+is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
+survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
+`no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
+start and end, with the host and the seconds per model call and per tool call. To go back, set
+the type to `studio`: children already running finish, and no new one starts on the pool.
+
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
 read again. With the stop present, or when a child may no longer handle the card
