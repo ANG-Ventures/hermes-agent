@@ -234,6 +234,7 @@ class MessageEvent:
     _followup_files = ()
     # The files of the platform updates it is made of (``gateway.update_files``), in the same way.
     _update_files = ()
+    _spooled_updates = ()  # ids of those it was made of before the restart spool took it over
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).

@@ -309,6 +309,57 @@ async def test_a_message_the_spool_took_over_is_answered_once(home, killed):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [True, False])
+async def test_a_message_the_shutdown_stored_survives_a_kill_of_the_next_process(home, notices):
+    """With notices on the spool deletes a file as soon as the adapter has the message: not one that was on disk
+    before the shutdown stored it."""
+    first = await _life(home, notices)
+    await first.receive(1, "hello")
+    event = first.event(1, "hello")
+    event._maybe_answered = False
+    route = first.runner._session_key_for_source(event.source)
+    assert await first.runner._preserve_followup_across_restart(route, event, None)
+    assert _spooled() and not _on_disk(home)
+    second = _Kept(home, notices)
+    second.held.add("hello")
+    second.unanswered.add("hello")
+    second.record = lambda *a, **kw: None  # killed before its turn wrote anything
+    await second.start()
+    await async_wait_until(lambda: second.turns, what="the hand-over")
+    await _looked()
+    assert _spooled(), "in memory only"
+    third = await _life(home, notices)
+    await third.answered("hello")
+    await async_wait_until(lambda: not _spooled(), what="the deletion of the answered message")
+    await third.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_kill_between_the_second_store_and_the_deletion_of_the_first_answers_once(home, monkeypatch):
+    first = await _life(home, notices=False)
+    first.drain()
+    await first.receive(1, "hello")
+    await async_wait_until(_spooled, what="the first store")
+    second = await _life(home, notices=False)
+    await async_wait_until(lambda: second.turns, what="its turn")
+    monkeypatch.setattr(rf, "acknowledge_followup", lambda path: True)  # killed before it could
+    route = second.runner._session_key_for_source(_source())
+    again = second.turns[0]
+    if not again._followup_files:
+        pytest.fail("the message no longer names its file")
+    await second.runner._preserve_followup_across_restart(route, again, None)
+    monkeypatch.undo()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "u1")
+    assert len(_spooled()) == 2
+    third = await _life(home, notices=False)
+    await third.answered("hello")
+    await async_wait_until(lambda: not _spooled(), what="both files gone")
+    assert len(third.turns) == 1
+    await third.stop()
+
+
+@pytest.mark.asyncio
 async def test_the_shutdown_that_empties_the_queues_is_no_answer(home):
     life = await _life(home)
     await life.receive(1, "long")

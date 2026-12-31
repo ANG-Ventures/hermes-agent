@@ -212,6 +212,7 @@ class UpdateFiles:
         if event is None:
             await asyncio.to_thread(spool.set_aside, work.path, ".stale")
             return
+        event._spooled_updates = drain_notice.update_ids(event)
         event._followup_files, event._update_files = (work.path,), ()
         event._hermes_missed = event.internal = True
         self.state.parked[work.path] = work

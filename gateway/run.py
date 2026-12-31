@@ -5937,7 +5937,7 @@ class GatewayRunner(
     ) -> Optional[dict[str, Any]]:
         """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
         ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
-        from gateway.drain_notice import followup_id, spool_time
+        from gateway.drain_notice import spool_time, update_ids
         from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
@@ -6007,7 +6007,7 @@ class GatewayRunner(
             "now": spool_time(self, session_key, pending_event, kept),
             "kept": kept,
             "replaces": getattr(pending_event, "_followup_files", ()),
-            "updates": [followup_id(p) for p in getattr(pending_event, "_update_files", ())],
+            "updates": update_ids(pending_event),
         }
 
     def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
@@ -6274,8 +6274,8 @@ class GatewayRunner(
 
         seconds_since_boot = time.time() - getattr(self, "_startup_time", 0.0)
         # One ``drain_notice.load_kept`` offers again is no re-delivery: it found no answer to it.
-        from gateway.drain_notice import restart_notices_off
-        offered_again = getattr(event, "_maybe_answered", False) and restart_notices_off(self, event.source)
+        from gateway.drain_notice import stays_until_answered
+        offered_again = getattr(event, "_maybe_answered", False) and stays_until_answered(self, event)
         in_scope = not offered_again and _tgr.in_redelivery_scope(
             update_id, self._tg_redelivery_boot_hwm,
             seconds_since_boot=seconds_since_boot,

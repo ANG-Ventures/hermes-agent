@@ -134,7 +134,7 @@ def mark_merged(target: Any, *others: Any) -> None:
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged = True
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
-        for files in ("_followup_files", "_update_files"):
+        for files in ("_followup_files", "_update_files", "_spooled_updates"):
             setattr(target, files, tuple(dict.fromkeys(f for e in (target, *others) for f in getattr(e, files, ()))))
         parts = [getattr(e, "_said", None) for e in (target, *others)]
         if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none

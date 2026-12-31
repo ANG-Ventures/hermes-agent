@@ -393,6 +393,8 @@ def _prepare(
         record["event"] = event
     if updates:
         record["updates"] = list(updates)
+    if replaces:  # a process killed before it deletes those files must not leave the message twice
+        record["replaces"] = [Path(p).name.split(".")[0] for p in replaces]
     if isinstance(transport_profile, str) and transport_profile.strip():
         record["transport_profile"] = transport_profile.strip()
     if admission or "transport_profile" in record:
