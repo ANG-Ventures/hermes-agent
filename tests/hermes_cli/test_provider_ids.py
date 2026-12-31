@@ -190,6 +190,36 @@ def test_the_provider_model_switch_saves_lists_its_models(monkeypatch, name):
     assert models.detect_static_provider_for_model("kimi-for-coding", "anthropic") == ("kimi-coding", "kimi-for-coding")
 
 
+def test_a_saved_kimi_key_goes_only_where_inference_sends_it(monkeypatch):
+    """Inference ignores ``model.base_url`` under the saved ``kimi-for-coding``; the model list must too."""
+    from hermes_cli import models
+    from hermes_cli.config import atomic_config_write
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from hermes_constants import get_hermes_home
+    from providers import get_provider_profile
+    monkeypatch.delenv("KIMI_BASE_URL", raising=False)
+    monkeypatch.setenv("KIMI_API_KEY", "test-kimi-value")
+    atomic_config_write(get_hermes_home() / "config.yaml", {"model": {
+        "provider": "kimi-for-coding", "default": "kimi-k2.6", "base_url": "https://retired-relay.example/v1"}})
+    probed = []
+    monkeypatch.setattr(type(get_provider_profile("kimi-coding")), "fetch_models",
+                        lambda self, *, api_key=None, base_url=None, **_: probed.append((api_key, base_url)) or ["kimi-k2.6"])
+    assert "kimi-k2.6" in models.provider_model_ids("kimi-for-coding", force_refresh=True)
+    runtime = resolve_runtime_provider(requested="kimi-for-coding")
+    assert probed == [(runtime["api_key"], runtime["base_url"])]
+
+
+@pytest.mark.parametrize("typed", ["qwen/qwen3-coder-30b", "qwen:7b"])
+def test_a_local_qwen_model_id_does_not_select_alibaba(typed):
+    from hermes_cli.model_switch import _parse_inline_provider_model, switch_model
+    assert _parse_inline_provider_model(typed, "lmstudio") is None
+    assert _parse_inline_provider_model(typed, "lmstudio", {"qwen": {"base_url": "https://user.example/v1"}}) == (
+        "qwen", typed[5:])
+    if "/" in typed:
+        result = switch_model(typed, "lmstudio", "other", current_base_url="http://127.0.0.1:1/v1", probe_catalog=False)
+        assert (result.target_provider, result.new_model) == ("lmstudio", typed), result.error_message
+
+
 def test_openai_is_accepted_as_a_provider_but_not_as_a_model_prefix():
     from hermes_cli.model_switch import _parse_inline_provider_model
     from hermes_cli.providers import normalize_host_provider, normalize_provider
