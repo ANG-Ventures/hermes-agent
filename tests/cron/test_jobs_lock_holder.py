@@ -6,6 +6,7 @@ full collection of the gateway (28-44 s, every thread stopped) that had started 
 
 import contextlib
 import gc
+import json
 import os
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import pathlib, sys, time
 sys.path.insert(0, sys.argv.pop(1))
 from cron import jobs
 ready, release = map(pathlib.Path, sys.argv[1:3])
-sys.argv[1:] = ["cron", "create", "0 9 * * *", "tell nobody"]
+sys.argv[1:] = ["cron", "edit", "myjob", "--monitor-url", "https://example.test/hooks/demo-secret", "tellnobody"]
 
 def pause_everything():
     with jobs._jobs_lock():
@@ -72,12 +73,14 @@ def test_a_timeout_names_the_process_and_call_site_that_hold_the_lock(store, tmp
         while not ready.exists() and time.monotonic() < end:
             time.sleep(0.01)
         assert ready.exists()
+        record = jobs._jobs_lock_file().read_text(encoding="utf-8")
         line = _wait_out(caplog)
     finally:
         release.write_text("1")
         child.wait(60)
     assert f"pid {child.pid} " in line
-    assert "holder.py cron create)" in line and "tell nobody" not in line
+    assert "holder.py cron edit)" in line
+    assert not [private for private in ("myjob", "demo-secret", "tellnobody") if private in record + line]
     assert "MainThread" in line and " pause_everything" in line
 
 
@@ -89,22 +92,49 @@ def test_a_script_that_takes_the_file_itself_is_not_given_the_last_holders_name(
     assert "Holder: unnamed" in line and str(os.getpid()) not in line
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_a_file_linked_from_the_lock_path_keeps_its_content(store, link):
+    backup = store / "jobs-backup.json"
+    backup.write_text("precious", encoding="utf-8")
+    jobs._jobs_lock_file().unlink(missing_ok=True)
+    link(backup, jobs._jobs_lock_file())
+    with jobs._jobs_lock():
+        assert not jobs._jobs_lock_degraded()
+        assert backup.read_text(encoding="utf-8") == "precious"
+    assert backup.read_text(encoding="utf-8") == "precious"
+
+
+def test_the_record_of_a_killed_holder_does_not_name_the_next_one(store, caplog):
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait(60)
+    with _taken_by_a_script() as fd:
+        fd.write(json.dumps({"pid": gone.pid, "command": "x", "thread": "t", "site": "s", "at": 0.0}))
+        fd.flush()
+        line = _wait_out(caplog)
+    assert "Holder: unnamed" in line and f"pid {gone.pid}, which has exited" in line
+
+
 def test_the_long_holder_is_named_when_a_short_one_has_the_lock_at_the_deadline(store, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(jobs_lock_holder.time, "monotonic", lambda: clock[0])
     with _taken_by_a_script() as fd:
         def hold(thread, polls):
-            named = threading.Thread(target=jobs_lock_holder.write_record, args=(fd.fileno(), None), name=thread)
+            named = threading.Thread(target=jobs_lock_holder.write_record, args=(fd.fileno(), jobs._jobs_lock_file(), None),
+                                     name=thread)
             named.start()
             named.join()
             for clock[0] in polls:
                 jobs_lock_holder.note_busy(fd.fileno())
 
         jobs_lock_holder.begin_wait()
-        hold("long", (0.0, 27.0))
-        hold("short", (27.5, 30.0))
+        jobs_lock_holder.note_busy(fd.fileno())  # no record yet, as at the end of the wait
+        hold("long", (0.5, 27.0))
+        hold("short", (27.5, 29.5))
+        jobs_lock_holder.clear_record(fd.fileno())
+        clock[0] = 30.0
+        jobs_lock_holder.note_busy(fd.fileno())
     line = jobs_lock_holder.describe_wait()
-    assert "thread long" in line and "seen for 27.0s" in line and "1 other holder" in line
+    assert "thread long" in line and "seen for 26.5s" in line and "2 other holder" in line
 
 
 def test_a_collection_due_in_a_section_runs_after_the_release(store):

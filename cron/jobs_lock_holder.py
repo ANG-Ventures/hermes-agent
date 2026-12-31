@@ -4,6 +4,7 @@ A wait that ran out used to log only "another process is holding it" (t_0bc4cc90
 line in the lock file itself, wiped before the release, so a file without one means the lock was taken by a script
 that does not go through ``cron.jobs._jobs_lock``. The waiter reads it at every poll: the record at the deadline alone
 could name a short section that followed the long one. POSIX only: Windows locks the byte the record would start at.
+A lock path that is a symlink or hard link gets no record: writing one would destroy the linked file's content.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
+import stat
 import sys
 import threading
 import time
@@ -21,22 +22,20 @@ from typing import Optional
 
 _MAX_BYTES = 2048
 _SITE_FRAMES = 3
-_COMMAND_WORDS = 6
-_WORD = re.compile(r"[\w./:@+-]{1,60}")  # a subcommand, flag, id or path; anything else may be prompt text
+# The only arguments a record repeats: any other one may be a prompt, a URL with a token in it, or a name.
+_COMMANDS = frozenset({
+    "gateway", "run", "start", "restart", "cron", "runner", "tick", "status", "list", "create", "add", "edit", "pause",
+    "resume", "remove", "kanban", "chat", "dashboard", "update", "--external-worker-file"})
 
-_wait = threading.local()  # .seen: raw record -> [first poll, last poll] of this thread's current wait
+# This thread's current wait. .seen: raw record -> seconds it stayed from one poll to the next; .last: (record, time)
+_wait = threading.local()
 
 
 def _command() -> str:
-    """The process's leading command words, without prompt text or values given as ``--flag=value``."""
+    """The program and the known command words among its arguments."""
     if not sys.argv:
         return "?"
-    words = ["/".join(Path(sys.argv[0]).parts[-2:])]
-    for arg in sys.argv[1:_COMMAND_WORDS]:
-        if not _WORD.fullmatch(arg):
-            break
-        words.append(arg)
-    return " ".join(words)
+    return " ".join(["/".join(Path(sys.argv[0]).parts[-2:]), *(arg for arg in sys.argv[1:] if arg in _COMMANDS)])
 
 
 def _call_site(frame: Optional[FrameType]) -> str:
@@ -50,13 +49,26 @@ def _call_site(frame: Optional[FrameType]) -> str:
     return " < ".join(sites)
 
 
-def write_record(fd: int, frame: Optional[FrameType]) -> None:
-    """Name this thread as the holder. The caller has the lock and *fd* appends. Never raises ``OSError``."""
+def _is_only_the_lock(fd: int, path: Path) -> bool:
+    """*path* itself is the open file and no other name leads to it."""
+    try:
+        opened, named = os.fstat(fd), os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(named.st_mode) and named.st_nlink == 1 and os.path.samestat(opened, named)
+
+
+def write_record(fd: int, path: Path, frame: Optional[FrameType]) -> bool:
+    """Name this thread as the holder; True when ``clear_record`` is due. The caller has the lock on *path* and *fd*
+    appends. Never raises ``OSError``."""
+    if not _is_only_the_lock(fd, path):
+        return False
     record = json.dumps({"pid": os.getpid(), "command": _command(), "thread": threading.current_thread().name,
                          "site": _call_site(frame), "at": time.time()})
     with contextlib.suppress(OSError):
         os.ftruncate(fd, 0)
         os.write(fd, record.encode()[:_MAX_BYTES])
+    return True
 
 
 def clear_record(fd: int) -> None:
@@ -66,7 +78,7 @@ def clear_record(fd: int) -> None:
 
 
 def begin_wait() -> None:
-    _wait.seen = {}
+    _wait.seen, _wait.last = {}, None
 
 
 def note_busy(fd: int) -> None:
@@ -79,7 +91,14 @@ def note_busy(fd: int) -> None:
     except OSError:
         raw = b""
     now = time.monotonic()
-    seen.setdefault(raw, [now, now])[1] = now
+    before, _wait.last = _wait.last, (raw, now)
+    seen[raw] = seen.get(raw, 0.0) + (now - before[1] if before and before[0] == raw else 0.0)
+
+
+def _exited(pid: int) -> bool:
+    from gateway.status import _pid_exists
+
+    return not _pid_exists(pid)
 
 
 def describe_wait() -> str:
@@ -88,12 +107,15 @@ def describe_wait() -> str:
     _wait.seen = None
     if not seen:
         return "Holder: not seen."
-    raw, (first, last) = max(seen.items(), key=lambda item: item[1][1] - item[1][0])
+    raw, held = max(seen.items(), key=lambda item: item[1])
     others = f"; {len(seen) - 1} other holder record(s) seen in this wait" if len(seen) > 1 else ""
     try:
         record = json.loads(raw)
+        if _exited(record["pid"]):  # killed in its section: the record outlives the lock
+            return (f"Holder: unnamed for {held:.1f}s of the wait (the record in the lock file is of pid "
+                    f"{record['pid']}, which has exited; it was at {record['site']}){others}.")
         return (f"Holder: pid {record['pid']} ({record['command']}), thread {record['thread']}, at {record['site']}, "
-                f"seen for {last - first:.1f}s of the wait, took it {time.time() - record['at']:.1f}s ago{others}.")
+                f"seen for {held:.1f}s of the wait, took it {time.time() - record['at']:.1f}s ago{others}.")
     except (ValueError, KeyError, TypeError):
-        return (f"Holder: unnamed for {last - first:.1f}s of the wait (no record in the lock file: a script that takes "
+        return (f"Holder: unnamed for {held:.1f}s of the wait (no record in the lock file: a script that takes "
                 f"it without cron.jobs, or older code){others}.")
