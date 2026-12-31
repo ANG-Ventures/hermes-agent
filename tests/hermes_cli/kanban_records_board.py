@@ -67,6 +67,7 @@ def make_legacy(db: Path) -> None:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
     conn.execute("DROP TRIGGER IF EXISTS trg_tasks_kind_fixed")
     conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
+    conn.execute("DROP TRIGGER IF EXISTS tasks_review_handoff")   # reads task_runs.role; opening the board puts it back
     for group in (D2_COLUMNS, D3_COLUMNS):
         for table, names in group.items():
             for name in set(names.split()) & set(columns(conn, table)):

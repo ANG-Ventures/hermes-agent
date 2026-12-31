@@ -61,6 +61,7 @@ _SEP = r"%s{0,3}(?:[-\u2010-\u2015]|\\u201[0-5])%s{0,3}|%s{1,3}" % (_SP, _SP, _S
 _RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SEP)
 _GROUP = re.compile(r"\\u201[0-5]|\d+")
 _TAIL_SEP = re.compile(f"(?:{_SEP})?")
+_MENTION = re.compile(r"@\w+")
 
 TESSERACT = ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract")
 OCR_TIMEOUT_S = 5.0
@@ -148,6 +149,22 @@ def unfinished_card_start(text: str) -> int:
             if fits and len(digits) < sum(shape) and has_network_prefix(digits.ljust(sum(shape), "0")):
                 return len(text) - len(tail) + start
     return len(text)
+
+
+def card_numbers(text: str) -> set[str]:
+    """The numbers ``mask_card_numbers`` masks in *text*, as ASCII digits."""
+    return {_ascii_digits("".join(text[s:e] for s, e in groups)) for groups in _card_spans(text, strict=True)}
+
+
+def holds_only_masked(text: str, numbers: set[str]) -> bool:
+    """Whether *text* shows none of *numbers* in full, whatever non-digits stand between the digits. A mention may stand
+    there too (``@bot2``: the turn text drops the bot's). A number *text* never held is not shown."""
+    shown = [_ascii_digits(t) for t in (text, _MENTION.sub("", text))]
+    return not any(number in digits for number in numbers for digits in shown)
+
+
+def _ascii_digits(text: str) -> str:
+    return "".join(str(int(c)) for c in text if c.isdecimal())
 
 
 def count_card_numbers(text: str) -> int:
@@ -533,14 +550,18 @@ _KNOB_DEFAULTS = {
 }
 
 
-def card_knob(name: str) -> bool:
-    """``security.<name>`` from config.yaml, or its default when unset or unreadable."""
+def card_knob(name: str, *, unreadable: Optional[bool] = None) -> bool:
+    """``security.<name>`` from config.yaml, or its default when unset or unreadable. ``unreadable``: the answer for a
+    config that could not be read instead, also when the loader serves a fallback for it (``FailedConfigRead``)."""
     default = _KNOB_DEFAULTS[name]
     try:
-        from hermes_cli.config import load_config_readonly
-        value = (load_config_readonly().get("security") or {}).get(name)
+        from hermes_cli.config import FailedConfigRead, load_config_readonly
+        config = load_config_readonly()
+        if unreadable is not None and isinstance(config, FailedConfigRead):
+            return unreadable
+        value = (config.get("security") or {}).get(name)
     except (Exception, SystemExit):  # ConfigBackendUnavailable is a SystemExit: a refused read keeps the default
-        return default
+        return default if unreadable is None else unreadable
     if value is None:
         return default
     if isinstance(value, bool):

@@ -308,13 +308,74 @@ def test_only_a_row_of_the_same_vendor_lifts_a_kept_ban(home, old, new, lifted):
         assert (mp.flagship_model_match(old, {}) is None) is lifted, left
 
 
-def test_a_typo_or_a_deleted_row_beside_a_standing_standard_row_lifts_no_ban(home):
-    other = {"anthropic/claude-nova-9.1": {"tier": "standard"}}
-    for row in ({"tier": "flagship"}, {"tier": "flaghsip"}, {"tier": None}, None):  # None: the row is deleted
-        _rows(home, {**({"claude-nova-9-1": row} if row else {}), **other})
-        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", row
-    _rows(home, {"claude-nova-9-1": {"tier": "standard"}, **other})
+OLD_ROW, STANDARD_ALIAS = {"claude-nova-9-1": {"tier": "flagship"}}, {"anthropic/claude-nova-9.1": {"tier": "standard"}}
+
+
+@pytest.mark.parametrize("before", [
+    [OLD_ROW | STANDARD_ALIAS],                                    # the standard row stood there all along
+    [OLD_ROW | STANDARD_ALIAS, OLD_ROW],                           # it was gone for one read
+    [OLD_ROW | STANDARD_ALIAS, {}], [OLD_ROW | STANDARD_ALIAS, {"broken": 42}],
+])
+@pytest.mark.parametrize("left", [None, {"tier": "flaghsip"}, {"tier": None}])
+def test_a_standard_row_lifts_the_ban_once_no_row_says_flagship(home, before, left):
+    """Prism a29b66210996, with the operator's rule: whether the standard row is new in this read does not matter."""
+    for rows in before:
+        _rows(home, rows)
+        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", rows
+    _rows(home, STANDARD_ALIAS | ({"claude-nova-9-1": left} if left else {}))
     assert mp.flagship_model_match("claude-nova-9-1", {}) is None
+
+
+@pytest.mark.parametrize("keys", [("gpt-9-nova", " GPT-9-Nova"), ("GPT-9-Nova", "gpt-9-nova")])
+@pytest.mark.parametrize("second", ["standard", "flaghsip"])
+def test_flagship_wins_between_two_spellings_of_one_key(home, keys, second):
+    """Prism 4e52cfb7d0a1: whichever of the two rows stands last."""
+    for order in (keys, keys[::-1]):
+        tiers = {keys[0]: {"tier": "flagship"}, keys[1]: {"tier": second}}
+        _rows(home, {key: tiers[key] for key in order})
+        assert mp.flagship_model_match("gpt-9-nova", {}) == "tier: flagship", order
+
+
+def test_a_sent_ban_hides_no_facts_of_another_row(home):
+    """Prism 814c4ad53568: here ``cpa/gpt-9-nova`` reads the context of the bare row once its own row is gone."""
+    from hermes_cli import model_registry as mr
+
+    _rows(home, {"cpa/gpt-9-nova": {"tier": "flagship"}})
+    assert mp.flagship_model_match("cpa/gpt-9-nova", {}) == "tier: flagship"
+    _rows(home, {"gpt-9-nova": {"context": 123456}})
+    here = mr.registry_context_length("cpa/gpt-9-nova")
+    _rows(home, mr.model_meta_to_send())
+    assert mr.registry_context_length("cpa/gpt-9-nova") == here == 123456
+    assert mp.flagship_model_match("cpa/gpt-9-nova", {}) == "tier: flagship"
+
+
+@pytest.mark.parametrize("bare", ["llama-3.1-nemotron-70b-instruct", "nemotron-9-ultra"])
+def test_nvidias_own_models_keep_their_vendor(home, bare):
+    """Prism 08623d1f66d4: another route's bare id is not NVIDIA's row."""
+    _rows(home, {f"nvidia/{bare}": {"tier": "flagship"}})
+    assert mp.flagship_model_match(f"nvidia/{bare}", {}) == "tier: flagship"
+    assert mp.flagship_model_match(bare, {}, "custom") is None
+
+
+@pytest.mark.parametrize("tail", ["", ":free"])
+@pytest.mark.parametrize("lane", ["openai-codex", "claude-apr", "cpa", "openrouter", "nvidia", "copilot"])
+def test_a_lane_before_one_slash_of_a_row_key_is_not_a_vendor(home, monkeypatch, lane, tail):
+    """Prism a934c00c38e3. ``openai/`` stays a vendor: on the Codex lane the bare id is not that row's."""
+    from hermes_cli import models
+
+    monkeypatch.setattr(models, "_KNOWN_PROVIDER_NAMES", models._KNOWN_PROVIDER_NAMES | {"copilot"})  # a plugin's
+    _rows(home, {f"{lane}/{NEW}{tail}": {"tier": "flagship"}, "openai/gpt-9-sol": {"tier": "flagship"}})
+    for model, provider in ((NEW, "openai-codex"), (NEW, None), (f"{lane}/{NEW}", None)):
+        assert mp.flagship_model_match(model, {}, provider) == "tier: flagship", (model, provider)
+    assert mp.flagship_model_match("gpt-9-sol", {}, "openai-codex") is None
+
+
+@pytest.mark.parametrize("key", ["custom:spark", "openai-codex:auto", "openai-codex/auto", "openrouter/auto", "auto",
+                                 "openai-codex:", "openai-codex/"])
+def test_a_row_key_without_a_model_bans_nothing(home, key):
+    _rows(home, {key: {"tier": "flagship"}})
+    for model in ("spark", "auto", "openai-codex", "openrouter/auto", "gpt-9-sol", key):
+        assert mp.flagship_model_match(model, {}) is None, model
 
 
 @pytest.mark.parametrize("key", [f"custom:box:{NEW}", f"custom:box:{NEW}:free", f"custom:box:openai/{NEW}"])

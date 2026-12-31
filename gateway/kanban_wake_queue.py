@@ -35,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
-from gateway.kanban_watchers_common import _run_in_fresh_context
+from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -550,6 +550,25 @@ async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     return None
 
 
+async def owner_acted(entry: dict) -> bool:
+    """``deadman_owner_acted`` once the child has answered. A busy board is asked again; one that stays busy, or fails
+    in any other way, reads False: the child's finding is delivered without this check. The executor still refuses a
+    write on a card that moved since the claim."""
+    from gateway import kanban_boomerang_wake as ah
+
+    for left in range(_CHECK_TRIES - 1, -1, -1):
+        try:
+            return await asyncio.to_thread(ah.deadman_owner_acted, entry)
+        except Exception as exc:  # health: allow BLE001 -- an unread board must not cost the owner the finding
+            again = left > 0 and is_busy_error(exc)
+            logger.warning("kanban boomerang-wake: %s owner check unread (%s); %s", entry["task_id"], exc,
+                           "asked again" if again else "the finding goes out without it")
+            if not again:
+                break
+            await asyncio.sleep(_CHECK_RETRY_S)
+    return False
+
+
 async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -> None:
     from gateway import kanban_boomerang_wake as ah
 
@@ -824,7 +843,7 @@ async def reconcile_tick(runner: Any) -> None:
     try:
         await ah.reconcile(runner)
     except Exception as exc:  # health: allow BLE001 -- the next tick retries; a bad claim must not stop every wake
-        logger.warning("kanban boomerang-wake reconcile failed: %s", exc)
+        _tick_step_failed(logger, "kanban boomerang-wake reconcile failed: %s", exc)
     if QUEUE.restored or ah._gateway_stopping(runner):
         return
     # The tasks reconcile created take their place in their first step: let each of them run it.

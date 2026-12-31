@@ -142,6 +142,25 @@ def _kanban_dispatch_allowed() -> bool:
     return not dispatch_paused(logger)
 
 
+def _tick_step_failed(log, message: str, exc: Exception) -> None:
+    """One line for a step of a notifier tick that failed. A board's home that did not answer is the silence
+    ``kanban_home_link.HomeLink`` counts, says once and pages: each step that asked it says so at debug only
+    (three of them made about 12 warnings a minute, t_91a5a276)."""
+    from hermes_cli.kanban_coordinator import KanbanBoardAway
+    log.log(logging.DEBUG if isinstance(exc, KanbanBoardAway) else logging.WARNING, message, exc)
+
+
+def _board_arrived() -> bool:
+    from gateway.kanban_pointer_fault import arrived
+    return arrived()
+
+
+def _home_unfed() -> Optional[str]:
+    """Why this home places no card, for the tick line; None when it may (``kanban_home_files.fault``)."""
+    from gateway import kanban_pointer_fault
+    return f"no card is placed: {kanban_pointer_fault._unfed}" if kanban_pointer_fault._unfed else None
+
+
 def _acquire_singleton_lock(lock_path) -> tuple[Optional[object], str]:
     """Take the exclusive, non-blocking advisory lock for the sole dispatcher.
 

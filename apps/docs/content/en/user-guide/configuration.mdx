@@ -261,6 +261,10 @@ Before `records.owed_wakes` leaves `"off"`, update every gateway that uses the b
 
 `records.board_refs` controls the worker check against the board ID supplied by the dispatcher. In the board owner’s `config.yaml`, use `"shadow"` to log a mismatch or `"on"` to refuse the connection: the worker then ends before its first model call, and `kanban.failure_limit` such runs in a row block the card with the refusal as its error. The dispatcher records the refusal and releases the card once the card's own board file is back at that path; until then the card stays claimed in the file that was moved away. The default is `"off"`. If either ID is absent, the worker can still connect.
 
+`"on"` does not cover workers on pool hosts. The check runs only in a process that the dispatcher starts on its own host. The part of a worker that runs on a pool host gets no board ID and makes no check.
+
+To read a day of `"shadow"`, run `python3 scripts/kanban_board_pin_count.py` on the dispatcher's host. It prints `checked N mismatches M` for the last 24 hours: N should be near the number of workers that the dispatcher started, and M must be 0 before you set `"on"`. If N is 0, nothing was checked.
+
 `records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
 
 ```yaml

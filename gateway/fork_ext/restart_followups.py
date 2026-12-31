@@ -350,7 +350,7 @@ def _prepare(
     *,
     reason: str = "restart",
     now: Optional[float] = None,
-    event: Optional[Dict[str, Any]] = None,
+    event: Any = None,
     admission: Optional[Dict[str, bool]] = None,
     transport_profile: Optional[str] = None,
     kept: bool = False,
@@ -363,8 +363,8 @@ def _prepare(
     ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
     ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
 
-    ``event`` is the ``event_fields`` dict of the parked MessageEvent; without
-    it the record replays as a plain user text message (version 1 shape).
+    ``event`` is the ``event_fields`` dict of the parked MessageEvent, or a call that makes it (on the
+    writing thread); without it the record replays as a plain user text message (version 1 shape).
     ``admission`` is ``admission_fields(source)``; it is stored MAC-bound (see
     the trust model above) and only restored when the MAC verifies.
     ``transport_profile`` names the bot that RECEIVED the follow-up (multiplex
@@ -374,6 +374,8 @@ def _prepare(
     """
     if not session_key or not isinstance(text, str):
         return None
+    if callable(event):
+        event = event()
     has_media = bool(isinstance(event, dict) and event.get("media_urls"))
     if not text.strip() and not has_media:
         return None

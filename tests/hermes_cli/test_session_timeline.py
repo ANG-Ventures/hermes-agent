@@ -404,7 +404,7 @@ def test_lineage_jump_never_returns_a_page_with_a_hole(timeline_store, monkeypat
         if len(rewrites) < 3:  # one jump's tries; each rewrite deletes a listed row after the anchor
             rewrites.append(len(rewrites))
             _replace(db, "timeline-tip", [b, {"role": "assistant", "content": f"C{len(rewrites)}", "timestamp": 30,
-                                              "message_uid": f"c-{len(rewrites)}"}], "PRESERVE_EXISTING_ARCHIVE")
+                                              "message_uid": f"c-{len(rewrites)}"}], "DESTRUCTIVE")
         return shown
 
     monkeypatch.setattr(timeline, "_lineage_display_rows", rewrite_each_read)

@@ -153,6 +153,27 @@ def test_writable_copy_replaces_stale_digest_copy_from_prior_install(tmp_path, m
     assert reused[0].get("python")["digest"] == digests[shipped]
 
 
+@pytest.mark.parametrize("realize", [False, True])
+def test_a_copy_recorded_in_an_earlier_digest_form_is_used_where_none_may_be_made(tmp_path, monkeypatch, realize):
+    """An app update rewrites the sealed digests; the unchanged copy beside it must not be refused."""
+    import json
+
+    from pm.store import _tree_digest
+    from pm.user_facing import writable_copy
+
+    _package, _lock, _target, shipped, writable, entry_name, digests = _seed_sealed_and_writable_python(
+        tmp_path, monkeypatch, shipped_bytes=b"signed python", writable_bytes=b"signed python",
+    )
+    facts = json.loads((writable / "facts.json").read_text(encoding="utf-8"))
+    facts["packages"]["python"]["digest"] = _tree_digest(writable / entry_name, skip_metadata=True)
+    (writable / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: False)
+    assert writable_copy("python", realize=realize) is not None
+    monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
+    copied = writable_copy("python")
+    assert copied is not None and copied[0].get("python")["digest"] == digests[shipped]
+
+
 def test_install_copy_from_refreshes_stale_digest_and_skips_matching_digest(tmp_path, monkeypatch):
     """Under the store lock, _install(copy_from=...) replaces stale digests and skips matches."""
     from pm.install import _install

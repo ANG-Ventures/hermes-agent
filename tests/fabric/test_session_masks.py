@@ -90,3 +90,25 @@ def test_the_digest_count_is_logged_only_for_a_start_message_that_was_sent(tmp_p
     with caplog.at_level(logging.INFO, logger="fabric.session.stub"):
         asyncio.run(run())
     assert ("credential digests sent" in caplog.text) is starts
+
+
+def test_the_start_message_carries_a_ban_the_registry_file_has_lost(tmp_path, monkeypatch):
+    """Prism 5a925010484d: the gateway still refuses the model, so a session process it starts must too."""
+    from fabric.session.stub import _Process
+    from hermes_cli.model_registry import registry_tier
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(tmp_path / "no-registry.json"))
+    (tmp_path / "config").mkdir()
+    meta = tmp_path / "config" / "model-meta.json"
+    meta.write_text('{"models": {"gpt-9-nova": {"tier": "flagship"}}}', encoding="utf-8")
+    assert registry_tier("gpt-9-nova") == "flagship"
+    meta.write_text('{"models": {"other-model": {"tier": "standard", "context": 5}}}', encoding="utf-8")
+    sent = []
+    monkeypatch.setattr(_Process, "send", lambda _self, message: sent.append(message))
+
+    async def run():
+        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda *_: [sys.executable, "-c", "import sys; sys.stdin.read()"])
+        hosts._start(tmp_path, "alpha", "host-a", {"fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}, "").close()
+    asyncio.run(run())
+    assert sent[0]["meta"] == {"other-model": {"tier": "standard", "context": 5}, "gpt-9-nova": {"tier": "flagship"}}

@@ -1,6 +1,7 @@
 """Ways a stream stops, and what a reader sees after one, for the stream consumer tests.
 
-Not a test file: CI's test selection (scripts/ci/test_impact.py) follows imports of a helper, not of a test file.
+Not a test file: it holds no tests. CI's test selection (scripts/ci/test_impact.py) follows the imports at the top of
+helpers and of test files alike.
 """
 
 import asyncio

@@ -226,12 +226,14 @@ class TestCopyPathsKeepTheUid:
     def test_replace_messages_keeps_uids_on_the_kept_prefix_and_the_reissued_rows(self, db):
         stored = _seed(db, "s", n=4)
         restored = get_messages_as_conversation(db, "s")
-        # ACP non-owning persist / gateway rewrite: DELETE every active row and re-INSERT the history.
+        # ACP non-owning persist / gateway rewrite: the rows it repeats unchanged stay, one it changes is written anew.
+        restored[2] = {**restored[2], "api_content": "newer"}
         replace_messages(db, "s", restored + [{"role": "user", "content": "new"}], active_only=True)
         reissued = _rows(db, "s")
         assert [r["message_uid"] for r in reissued[:4]] == [r["message_uid"] for r in stored]
         assert reissued[4]["message_uid"] and reissued[4]["message_uid"] not in {r["message_uid"] for r in stored}
-        assert {r["id"] for r in reissued[:4]}.isdisjoint({r["id"] for r in stored})
+        assert [r["id"] for r in reissued[:2]] == [r["id"] for r in stored[:2]]
+        assert {r["id"] for r in reissued[2:4]}.isdisjoint({r["id"] for r in stored})
         # Rewind-style replace: the matched live prefix keeps its rows AND stamps their uids on the dicts.
         prefix = [{"role": m["role"], "content": m["content"]} for m in restored[:2]]
         replace_messages(db, "s", prefix + [{"role": "user", "content": "edited"}], archive_dropped=True)

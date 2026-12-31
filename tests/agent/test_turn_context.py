@@ -84,6 +84,7 @@ class _FakeAgent:
         self._compression_warning = None
         self._emit_warning = MagicMock()
         self._last_ctx_overflow_warn = None
+        self._pinned_route_refused, self._context_refusal_route = False, None
         self._interrupt_requested = False
         self._memory_write_origin = "assistant_tool"
         self._stream_context_scrubber = None

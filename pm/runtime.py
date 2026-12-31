@@ -202,14 +202,14 @@ def lease_current_runtime() -> None:
         lease_directory(Path(sys.prefix))
 
 
-def collect_runtime_generations(root: Path, *, dry_run: bool = False) -> list[Path]:
+def collect_runtime_generations(root: Path, *, dry_run: bool = False, only=None) -> list[Path]:
     """Remove PM runtime generations nothing can run from any more.
 
     Staging happens under ``.prepare.lock``, so with it held an unpublished generation
     (no ``pm-runtime.json``) is an aborted stage. A superseded published generation goes
     once every worker launched from it has exited; generations published before leases
     existed stay, as the application collector keeps its own. ``dry_run`` only returns
-    what would go.
+    what would go; ``only`` limits it to those paths.
     """
     from hermes_cli.runtime_state import collect_lease_dirs, leases_held
 
@@ -226,6 +226,8 @@ def collect_runtime_generations(root: Path, *, dry_run: bool = False) -> list[Pa
             selected = ""
         for generation in sorted(generations.iterdir()):
             if not generation.is_dir() or generation.is_symlink() or generation == root / selected:
+                continue
+            if only is not None and generation not in only:
                 continue
             published = (generation / "pm-runtime.json").is_file()
             if published and (not (generation / ".lease-managed").is_file()

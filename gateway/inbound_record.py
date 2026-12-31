@@ -16,7 +16,8 @@ Internal (self-injected) events never carry one. A message steered into a runnin
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
 ``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
 command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
-message as sent, command included (t_a93e8c07).
+message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
+record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import nullcontext
 from contextvars import copy_context
 from functools import partial
 from types import SimpleNamespace
@@ -39,6 +41,7 @@ from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
 from gateway.session_authorities import all_authorities
 from gateway.session_identity import counted_alone, refresh_shared, replace_source
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 _T = TypeVar("_T")
 
@@ -129,6 +132,46 @@ def seal_normalized(rec: Any, turn_text: Any) -> Any:
     out = {k: v for k, v in rec.items() if k not in _SAID}
     out["redacted"] = out["edited"] = True
     return out
+
+
+def _masked(rec: dict, turn_text: Any) -> dict:
+    """*rec* with no card number the turn text masks; *rec* itself when it holds none. A masked record keeps its other
+    words: a purchase gate still reads "stop" in them. Only a number the record's own text hides (glued to a letter)
+    drops them, also when another number in it was masked."""
+    from agent.redact_cards import card_numbers, holds_only_masked
+    masked = redact_record(rec)
+    said = "\n".join(v for k in _SAID if isinstance(v := masked.get(k), str))
+    numbers = card_numbers(turn_text) if isinstance(turn_text, str) else set()
+    return masked if holds_only_masked(said, numbers) else seal_normalized(masked, turn_text)
+
+
+def _masking_on(runner: Any = None, source: Any = None) -> bool:
+    """Whether the profile whose turn text this is masks card numbers in it: the one that owns *source* on *runner*,
+    else the one in scope. One that cannot be read counts as on: a masked record approves nothing."""
+    from agent.redact_cards import card_knob
+    try:
+        with runner._profile_scope_for_source(source) if runner is not None else nullcontext():
+            return card_knob("mask_card_numbers_user_messages", unreadable=True)
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the turn or the restart spool goes on, masked
+        logger.warning("card mask setting unreadable; the inbound record is masked", exc_info=True)
+        return True
+
+
+def _stored(rec: dict, turn_text: Any, runner: Any = None, source: Any = None) -> dict:
+    """A copy of *rec* as a row may hold it: a Matrix record always masked (t_d3f783da), any other one when its profile
+    masks the turn text (t_aeb0267c)."""
+    if rec.get("platform") == "matrix":
+        return dict(seal_normalized(rec, turn_text))
+    masked = _masked(rec, turn_text)
+    return dict(rec if masked is rec or not _masking_on(runner, source) else masked)
+
+
+def spooled_fields(runner: Any, fields: Any, text: str, source: Any) -> Any:
+    """The event *fields* a restart spools, their record as a row may hold it. Reads the config: off the loop."""
+    meta = fields.get("metadata") if isinstance(fields, dict) else None
+    if not isinstance(meta, dict) or not isinstance(rec := meta.get(KEY), dict):
+        return fields
+    return {**fields, "metadata": {**meta, KEY: _stored(rec, text, runner, source)}}
 
 
 def mark_merged(target: Any, *others: Any) -> None:
@@ -277,6 +320,26 @@ def drained_shared(attrs: dict, text: str) -> bool:
     """Whether a message in *text*, the agent's last steer drain, came from a ``shared_chat``."""
     drained, parts = attrs.get("_steer_last_drain") or (None, None)
     return drained == text and any(part.shared for part in parts or ())
+
+
+def drained_entries(attrs: dict, text: str, live: list, snapshots: list) -> tuple[list, list, tuple]:
+    """``(entries, still live, parts)`` of *text*, the agent's last steer drain; the caller holds the provenance lock.
+    A turn's last drain leaves ticketed transfers buffered, so their entries stay live. A part an earlier drain already
+    held was taken back unread (``take_back_undispatched_steers``): its entry comes out of that drain's snapshot."""
+    drained, parts = attrs.get("_steer_last_drain") or (None, None)
+    if drained != text or not parts:   # a stand-in agent
+        return live, [], ()
+    tickets = {part.ticket for part in parts}
+
+    def ours(entry: tuple) -> bool:
+        return entry[4] is None or entry[4] in tickets
+
+    taken_back: list = []
+    for i, (old_text, entries, words, shared, old_parts) in enumerate(snapshots):
+        if any(part is old for part in parts for old in old_parts):
+            taken_back += filter(ours, entries)
+            snapshots[i] = (old_text, [e for e in entries if not ours(e)], words, shared, old_parts)
+    return taken_back + [e for e in live if ours(e)], [e for e in live if not ours(e)], tuple(parts)
 
 
 def leftover_source(meta: Any, source: Any) -> Any:
@@ -511,6 +574,15 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
+def leftover_message_id(meta: Any) -> str | None:
+    """The platform message id a leftover steer's row carries (``platform_message_id``: restart dedup and the
+    chat-buy gate's ``telegram:<id>`` lookup), from its record; ``None`` when the row merged several messages."""
+    rec = meta.get(KEY) if isinstance(meta, dict) else None
+    if not isinstance(rec, dict) or rec.get("merged") or rec.get("message_id") is None:
+        return None
+    return str(rec["message_id"])
+
+
 def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, shared: bool = False) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
@@ -524,9 +596,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out
-    rec = dict(recs[0])
-    if rec.get("platform") == "matrix":
-        rec = dict(seal_normalized(rec, str(drained_text or "")))
+    rec = _stored(recs[0], str(drained_text or ""))
     whole = len(entries) == 1 and str(entries[0][0]).strip() == str(drained_text or "").strip()
     if not whole:
         rec["merged"] = True
@@ -539,24 +609,23 @@ def redirect_display_metadata(text: Any, parts: Any) -> dict:
     return steer_display_metadata(text, [(part.text, False, part.record) for part in parts])
 
 
-def display_metadata(event: Any) -> dict:
+def display_metadata(event: Any, runner: Any = None) -> dict:
     """``{"inbound_record": {...}}`` for a human turn whose adapter recorded one, else ``{}``. A record
-    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged.
+    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged. A caller
+    outside the turn's profile scope (the receiving bot's may be another profile's) names the *runner*.
     Any turn on a stored restart follow-up names it too (``drain_notice.followup_metadata``)."""
     from gateway.drain_notice import followup_metadata
-    return {**followup_metadata(event), **_record_metadata(event)}
+    return {**followup_metadata(event), **_record_metadata(event, runner)}
 
 
-def _record_metadata(event: Any) -> dict:
+def _record_metadata(event: Any, runner: Any) -> dict:
     if getattr(event, "internal", False):
         return {}
     meta = getattr(event, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if not isinstance(rec, dict):
         return {}
-    rec = dict(rec)
-    if rec.get("platform") == "matrix":   # t_d3f783da: the persisted record never holds what the turn text masks
-        rec = dict(seal_normalized(rec, getattr(event, "text", None)))
+    rec = _stored(rec, getattr(event, "text", None), runner, getattr(event, "source", None))
     event_id = getattr(event, "message_id", None)
     if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
         rec["merged"] = True

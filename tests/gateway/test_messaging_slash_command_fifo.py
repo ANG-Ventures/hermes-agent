@@ -240,7 +240,8 @@ async def test_queued_turn_keeps_the_relay_callback(monkeypatch, command):
     accepted, transport, home = [], object(), Path.cwd()
 
     class Runner(GatewayBusySessionMixin):
-        session_authority = SimpleNamespace(route_epoch=lambda route: 0)
+        session_authority = SimpleNamespace(route_epoch=lambda route: 0, profile_id='p', logical_owner=lambda session: None)
+        session_store = SimpleNamespace(peek_session_id=lambda key: None)  # no saved chat admissions
         _BUSY_QUEUE_MAX_PENDING = GatewayRunner._BUSY_QUEUE_MAX_PENDING
 
         def _peek_session_state(self, key):
@@ -308,7 +309,7 @@ async def test_stop_during_a_busy_skill_rewrite_drops_it(monkeypatch, caller, ki
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('command,agent,ack', [('/queue C', True, 'gateway.queue.queued'),
+@pytest.mark.parametrize('command,agent,ack', [('/queue C', True, 'gateway.queue.ack_next'),
                                                ('/steer C', True, 'gateway.steer.queued_no_agent'),
                                                ('/steer C', False, 'gateway.steer.queued_starting')])
 async def test_queued_ack_follows_the_commit(monkeypatch, command, agent, ack):
@@ -320,6 +321,10 @@ async def test_queued_ack_follows_the_commit(monkeypatch, command, agent, ack):
     from gateway.platforms.event import MessageEvent, MessageType
 
     real, held = ingress.admit_message, asyncio.Event()
+    text = t(ack, age='|').split('|')[0]  # the turn's age follows
+
+    def acks():
+        return sum(message.startswith(text) for message in rig.sent)
 
     async def released_early(authority, event):
         accepted = ingress.busy_acceptance.get()
@@ -331,10 +336,10 @@ async def test_queued_ack_follows_the_commit(monkeypatch, command, agent, ack):
     rig = await _start_a(monkeypatch, 'queue', agent=agent)
     await rig.adapter.handle_message(MessageEvent(text=command, message_type=MessageType.COMMAND,
                                                   source=rig.source, message_id='C'))
-    assert t(ack) not in rig.sent and 'C' not in _rows(rig), rig.sent
+    assert not acks() and 'C' not in _rows(rig), rig.sent
     held.set()
-    await async_wait_until(lambda: t(ack) in rig.sent, what='the ack after the commit')
-    assert 'C' in _rows(rig) and rig.sent.count(t(ack)) == 1, rig.sent
+    await async_wait_until(acks, what='the ack after the commit')
+    assert 'C' in _rows(rig) and acks() == 1, rig.sent
     rig.finish.set()
 
 
