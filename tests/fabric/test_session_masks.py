@@ -108,7 +108,7 @@ def test_the_start_message_carries_a_ban_the_registry_file_has_lost(tmp_path, mo
     monkeypatch.setattr(_Process, "send", lambda _self, message: sent.append(message))
 
     async def run():
-        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda *_: [sys.executable, "-c", "input()"])
+        hosts = SessionHosts(asyncio.get_running_loop(), ssh_argv=lambda *_: [sys.executable, "-c", "import sys; sys.stdin.read()"])
         hosts._start(tmp_path, "alpha", "host-a", {"fabric": {"coordinator": {"url": "http://127.0.0.1:9"}}}, "").close()
     asyncio.run(run())
     assert sent[0]["meta"] == {"other-model": {"tier": "standard", "context": 5}, "gpt-9-nova": {"tier": "flagship"}}

@@ -498,10 +498,9 @@ def slot_store_note(requested: Optional[str], stored: Optional[str],
 #: Every word a row's ``tier`` may be. Only ``flagship`` bans; ``standard`` is how a row says it is not one.
 MODEL_TIERS = frozenset({"flagship", "standard"})
 
-#: ``home root -> ({row key: tier}, the row keys of the last good read)``: the last tiers read well. Unlike
-#: ``_view_memo`` a missing or misshapen file leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
-_tier_memo: dict[str, tuple[dict[str, str], frozenset[str]]] = {}
-_NO_TIERS: tuple[dict[str, str], frozenset[str]] = ({}, frozenset())
+#: ``home root -> {row key: tier}``, the last tiers read well. Unlike ``_view_memo`` a missing or misshapen file
+#: leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
+_tier_memo: dict[str, dict[str, str]] = {}
 #: (row key, word) pairs already logged, so an unknown tier word logs one line per process, not one per read.
 _tier_logged: set[tuple[str, str]] = set()
 
@@ -521,21 +520,20 @@ def _known_tier(key: str, row: Any) -> Optional[str]:
 
 def _remember_tiers(table: Any) -> None:
     """Record the known tiers of ``table`` in ``_tier_memo``. A model keeps its last one until a row for it says
-    another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). Another spelling of the
-    key (:func:`_answers_for`) says it too, but only with a tier that is new in this read: a changed one, or a row
-    the read before did not have."""
+    another known tier: a typo, a missing tier or a dropped row alone lifts no ban (t_9fb77209). A ``standard`` row
+    under another spelling of the key (:func:`_answers_for`) lifts it too, also one that stood there before, once no
+    row says flagship (operator ruling on t_9db8c3b9). While both are in the file, flagship wins (:func:`_read_tier`)."""
     from hermes_constants import get_default_hermes_root
 
-    if not isinstance(table, dict) or not any(isinstance(row, dict) for row in table.values()):
-        return      # a bad read, also when it is empty or no row is an object: what stood before still stands
+    if not isinstance(table, dict):
+        return
     root = str(get_default_hermes_root())
     rows = {key.strip().lower(): row for key, row in table.items()}
     read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
-    last, before = _tier_memo.get(root, _NO_TIERS)
-    new = [key for key, tier in read.items() if last.get(key) != tier or key not in before]
-    kept = {key: tier for key, tier in last.items()
-            if key not in read and not any(_answers_for(other, key) for other in new)}
-    _tier_memo[root] = (kept | read, frozenset(rows))
+    lifting = [key for key, tier in read.items() if tier != "flagship"]
+    kept = {key: tier for key, tier in _tier_memo.get(root, {}).items()
+            if key not in read and not any(_answers_for(other, key) for other in lifting)}
+    _tier_memo[root] = kept | read
 
 
 def _parse_meta_view(data: Any) -> dict[str, dict]:
@@ -563,7 +561,7 @@ def model_meta_to_send() -> dict[str, dict]:
     from hermes_constants import get_default_hermes_root
 
     rows = model_meta_view()
-    tiers = _tier_memo.get(str(get_default_hermes_root()), _NO_TIERS)[0]
+    tiers = _tier_memo.get(str(get_default_hermes_root()), {})
     return rows | {key: {**rows.get(key, {}), "tier": tier} for key, tier in tiers.items()}
 
 
@@ -733,6 +731,16 @@ def _is_provider_name(name: str) -> bool:
     return name in _KNOWN_PROVIDER_NAMES or name in _VENDOR_PREFIXES.values()
 
 
+def _is_lane_prefix(name: str, base: str) -> bool:
+    """``name/`` before the bare id ``base`` is the provider that serves it, not its vendor. ``anthropic/`` and the like
+    are both, and stay the vendor. ``nvidia/`` serves other vendors' models too: it is the vendor of its own only."""
+    from hermes_cli.model_normalize import _CATALOGUE_PREFIX_REPAIR_PROVIDERS, _VENDOR_PREFIXES, detect_vendor
+
+    if name in _CATALOGUE_PREFIX_REPAIR_PROVIDERS:
+        return detect_vendor(base) != name
+    return _is_provider_name(name) and name not in _VENDOR_PREFIXES.values()
+
+
 def _undotted(name: str) -> str:
     from agent.model_identity import _CLAUDE_DOTTED_RE
 
@@ -754,26 +762,28 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
     """``(vendor/, the bare names of the model)`` of a row key: ``anthropic:claude-nova-9.1-20261227:free`` is
     ``claude-nova-9-1`` and its dated id. A ``:`` splits off a provider when a slash or a second ``:`` follows
     it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A provider
-    before a vendor is a lane too: ``openrouter/anthropic/x`` is ``anthropic/x``, but ``openrouter/auto`` keeps its
-    vendor. ``openai-codex/`` is always the lane, as in ``parse_model_input``. A ``-900k`` key names only that alias.
-    A provider's name is never a model."""
+    before a slash is a lane too (:func:`_is_lane_prefix`): ``openrouter/anthropic/x`` is ``anthropic/x`` and
+    ``cpa/x`` is ``x``. A ``-900k`` key names only that alias. A provider's name, ``auto`` and the endpoint of
+    ``custom:<name>`` are never a model: such a key names none."""
     from agent.model_identity import _spellings
     from agent.model_metadata import _codex_variant_base
     from hermes_cli.models import parse_model_input
 
     if key.startswith("custom:"):
+        if key.count(":") == 1 and "/" not in key:
+            return "", frozenset()
         key = parse_model_input(key, "")[1]
     vendor, slash, base = key.rpartition("/")
     vendor = vendor.rpartition(":")[2]
     while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
         vendor = vendor.partition("/")[2]
-    if vendor == "openai-codex":
-        vendor = slash = ""
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]
     base = base.partition(":")[0]
+    if _is_lane_prefix(vendor, base):
+        vendor = slash = ""
     names = [base] if _codex_variant_base(base) else _spellings(base)
-    return vendor + slash, frozenset(_undotted(n) for n in names if n and not _is_provider_name(n))
+    return vendor + slash, frozenset(_undotted(n) for n in names if n and n != "auto" and not _is_provider_name(n))
 
 
 #: ``bound home -> (state, {(model, provider): tier})``: :func:`registry_tier` runs for every candidate card of a
@@ -813,7 +823,7 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
 
     root = get_default_hermes_root()
     _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
-    rows = _tier_memo.get(str(root), _NO_TIERS)[0]
+    rows = _tier_memo.get(str(root), {})
     if not rows or not isinstance(model, str) or not model.strip():
         return None
     name = model.strip().lower()

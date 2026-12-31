@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 TRIPS_NAME = "script_runner_trips.jsonl"
 LOGS_CHAT = "1480525090331561984"  # fleet #logs
 PRODUCER = "cron-script-runner-watchdog"
+_KEEP_LINES = 200
 
 
 def trips_path() -> Path:
@@ -100,10 +101,9 @@ def _file_lock(path: Path, timeout: float = 5.0):
 
 def record_trip(entry: Dict[str, Any]) -> None:
     """Append one trip line with a single ``O_APPEND`` write: no lock, no read, so it is cheap
-    enough to finish before the watchdog's hard ``os._exit`` (t_db4c9214: after slower work 3 of 8
-    trips lost their line), and two writers cannot drop each other's line (Prism
-    2777c74d0091). Nothing trims the file: a rewrite would drop a line appended beside it (Prism
-    f58806da181e), and the re-arm backoff keeps it to a few lines a day. Never raises."""
+    enough for the watchdog thread to finish before its hard ``os._exit`` (t_db4c9214: on a daemon
+    thread 3 of 8 trips lost their line), and two writers cannot drop each other's line (Prism
+    2777c74d0091). ``trim_trips`` bounds the file off that path. Never raises."""
     try:
         path = trips_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +115,24 @@ def record_trip(entry: Dict[str, Any]) -> None:
             os.close(fd)
     except Exception:
         logger.error("script runner: trip history write failed", exc_info=True)
+
+
+def trim_trips(lock_timeout: float = 1.0) -> None:
+    """Keep the last ``_KEEP_LINES`` lines; a no-op below that. Never raises."""
+    try:
+        path = trips_path()
+        with _file_lock(path, timeout=lock_timeout):
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+            if len(lines) <= _KEEP_LINES:
+                return
+            from utils import atomic_write_text
+
+            atomic_write_text(path, "\n".join(lines[-_KEEP_LINES:]) + "\n",
+                              tmp_prefix=".script_runner_trips_", mode=0o600)
+    except FileNotFoundError:
+        return
+    except Exception:
+        logger.error("script runner: trip history trim failed", exc_info=True)
 
 
 def recent_trips(now: Optional[float] = None) -> List[Dict[str, Any]]:

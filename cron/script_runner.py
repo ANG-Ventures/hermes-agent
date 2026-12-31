@@ -41,9 +41,6 @@ _SHUTDOWN_WAIT_S = 20.0
 # Bounded skew drain: after SIGKILL, how long to wait for each group to be reaped before its
 # re-fire is withheld (t_c15baa4b).
 _SKEW_CONFIRM_S = 2.0
-# How long a trip's recovery waits for each of its four writes (three of state, one to the log). All
-# four stalled leave the tree kill its first signal well inside the hard deadline.
-_TRIP_WRITE_WAIT_S = 0.5
 _WARN_EVERY_S = 3600.0
 _REFUSED_ENV = ("HERMES_MACHINE_ID", "_HERMES_CRON_EXTERNAL_WORKER")
 # Land hold before the bounded skew drain kills (t_3c08d829): the fleet's home helper, relative to
@@ -906,15 +903,22 @@ class ScriptRunner:
         try:
             # The cheap marker lands before any stack walk, so a slow dump never costs the trip.
             self.tripped = True
-            writes = [self._beside(self._write_trip_marker, home, tick_started_at)]
+            self._write_trip_marker(home, tick_started_at)
             diag = self._stack_diagnosis()
-            # A log handler writes to the same disk (Prism 60da984600b9).
-            writes.append(self._beside(
-                logger.critical, "script runner tick exceeded %s s on %s (tick thread in %s); tripping "
-                "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
-                diag.get("phase"), EXIT_WATCHDOG))
+            logger.critical("script runner tick exceeded %s s on %s (tick thread in %s); tripping "
+                            "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
+                            diag.get("phase"), EXIT_WATCHDOG)
+            # The history line is one O_APPEND write on THIS thread: on the notify thread it lost
+            # the race with the exit on 3 of 8 live trips (t_db4c9214).
             entry = self._trip_entry(home, tick_started_at, diag)
-            writes.append(self._beside(self._record_trip, home, tick_started_at, diag, entry))
+            with contextlib.suppress(Exception):
+                from cron import script_runner_rearm as rearm_policy
+
+                rearm_policy.record_trip(entry)
+            self._write_trip_marker(home, tick_started_at, diag)
+            for _name, h in self._last_homes or [(None, home)]:
+                with contextlib.suppress(Exception):
+                    self._write(h, "standby", "watchdog_tripped")
             # The notice runs beside the recovery, never ahead of it: a stalled sender start must
             # not let the hard deadline fire before the requeue snapshot and the tree kill
             # (Prism eb08fba97ed9).
@@ -928,42 +932,19 @@ class ScriptRunner:
             with contextlib.suppress(Exception):
                 import cron.scheduler as sched
 
-                sched.signal_shutdown()  # no reason given: it would be logged on this thread
+                sched.signal_shutdown("cron script runner watchdog trip")
             # Before the kill: snapshot what was in flight while the pool still lists it.
-            writes.append(self._beside(self._requeue_inflight))
+            with contextlib.suppress(Exception):
+                self._requeue_inflight()
             self._tree_kill(grace)
             self._await_inflight(min(time.monotonic() + 1.5, hard_exit_at - 0.5))
-            for thread in (*writes, notify):
-                thread.join(max(0.0, hard_exit_at - 0.3 - time.monotonic()))
+            notify.join(max(0.0, hard_exit_at - 0.3 - time.monotonic()))
             note_exit("watchdog trip", EXIT_WATCHDOG)
             for handler in logging.getLogger().handlers:
                 with contextlib.suppress(Exception):
                     handler.flush()
         finally:
             self._exit_fn(EXIT_WATCHDOG)
-
-    @staticmethod
-    def _beside(write: Callable[..., None], *args) -> threading.Thread:
-        """Run one write of a trip and wait for it, but not for a stalled disk: the tree kill must
-        come before the hard deadline (Prism fd3f4dc0caf3)."""
-        def run():
-            with contextlib.suppress(Exception):
-                write(*args)
-
-        thread = threading.Thread(target=run, daemon=True, name="cron-runner-trip-write")
-        thread.start()
-        thread.join(_TRIP_WRITE_WAIT_S)
-        return thread
-
-    def _record_trip(self, home, tick_started_at, diag: dict, entry: dict) -> None:
-        """The history line first: when it came after slower work, 3 of 8 live trips lost it (t_db4c9214)."""
-        from cron import script_runner_rearm as rearm_policy
-
-        rearm_policy.record_trip(entry)
-        self._write_trip_marker(home, tick_started_at, diag)
-        for _name, h in self._last_homes or [(None, home)]:
-            with contextlib.suppress(Exception):
-                self._write(h, "standby", "watchdog_tripped")
 
     def _trip_entry(self, home, tick_started_at, diag: dict) -> dict:
         return {"epoch": time.time(), "at": _now_iso(), "home": str(home), "pid": self._pid,
@@ -978,6 +959,7 @@ class ScriptRunner:
         try:
             from cron import script_runner_rearm as rearm_policy
 
+            rearm_policy.trim_trips()
             trips = rearm_policy.recent_trips()
             if len(trips) >= 2:
                 rearm_policy.page_alerts(
