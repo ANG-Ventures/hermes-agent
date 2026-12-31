@@ -1505,8 +1505,9 @@ secondary agent's value is ignored.
 
 A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
 secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
-the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
-at the next use. Nothing is shared between agents.
+the managed `.env`, `secrets.inherit_env`, the platform plugins, a secret source or, for the agent the gateway was
+started as, the environment it was started with. An edited or removed key counts at the next use. Nothing is shared
+between agents.
 
 ```yaml
 gateway:
