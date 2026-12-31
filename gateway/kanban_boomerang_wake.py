@@ -35,7 +35,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from gateway import kanban_wake_queue as wake_queue
+from gateway import kanban_wake_queue as wake_queue, wake_digest
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -3247,7 +3247,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
                 "delegation_id": e.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
                 "handback_action": e.get("action"),   # Prism 914ed5501793: the release check's exemption
                 "fork_died": bool(e.get("fork_died")),   # t_525de3f0 exception, kept at release
-                "items": [{"kind": e.get("kind"), "trigger": "boomerang_wake_resurface",
+                "items": [{"kind": e.get("kind"), "trigger": wake_digest.RESURFACE_TRIGGER,
                            "event_ts": e.get("event_ts")}]})
         ok = await wake_queue.bounded(_ow.deliver_turn(
             runner, home, text if text is not None else str(entry.get("wake_text") or ""), cards))
