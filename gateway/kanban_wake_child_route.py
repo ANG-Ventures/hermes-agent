@@ -224,8 +224,8 @@ def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[An
     configured = wc_lane.lower() or _alias_lane(slot)
     if configured and configured != verdict.provider:
         other = resolve(configured, model_id, resolve_aliases=False)
-        if other.ok and not _reserved(other):
-            return other, True
+        if other.ok:   # held for Fable: still the verdict, so the refusal names the lane that is held
+            return other, not _reserved(other)
     return verdict, configured not in ("", "auto") and configured == verdict.provider and verdict.ok
 
 
@@ -405,8 +405,9 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
         return str(rt.get("requested_provider") or rt.get("provider") or "")
 
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
-    own = resolve(lane_of(runtime), model_id, resolve_aliases=False)
-    if not (same_vendor and own.ok) or _reserved(own):
+    # Another vendor's lane is never asked for its model list: that can be a network read.
+    own = resolve(lane_of(runtime), model_id, resolve_aliases=False) if same_vendor else None
+    if own is None or not own.ok or _reserved(own):
         try:
             _refuse_if_filtered(None, live_routing)
             runtime = _configured_slot_runtime(model_id)
