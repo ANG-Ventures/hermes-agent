@@ -490,9 +490,19 @@ every chat. `private_slug_prefixes` keeps the pages under a slug prefix out of b
 ```
 
 Each prefix maps to a list of chat or thread ids; an empty list hides the pages everywhere. A session with no chat id
-(CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
+(CLI, cron, subagent) is on no list. The match ignores case. A value of any
 other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
 Read when the provider is built, so a change needs a gateway restart.
+
+The direct tools `gbrain_search` and `gbrain_think` (from the gbrain MCP server or the fleet-knowledge plugin) follow the
+same setting, whether or not the document leg is enabled; they read it on every call (`gbrain_tools.py`):
+
+- `gbrain_search`: hidden rows are dropped and `private_pages_hidden` says how many. The limit counts before the drop.
+- `gbrain_think`: the answer is refused when it names a hidden page, in its sources or its text. gbrain 0.60 cannot leave
+  a slug prefix out of one `think` call, so an answer that used a hidden page without citing it is not caught.
+- A malformed setting, an unreadable `mem0.json` or a result in an unknown format is an error, never unfiltered rows.
+
+Only processes that load this provider are covered. `rail.sh` run from a terminal is not filtered.
 
 ## Note text in recall (`mem0_gbrain.text_chars`, default 0 = names only)
 
