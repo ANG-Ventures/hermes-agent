@@ -538,30 +538,38 @@ def test_rebuild_keeps_an_operator_release_beside_a_grant_release(board):
     assert held(A) and not held(B, carried=A)
 
 
-def test_rebuild_writes_no_link_for_a_review_run(board):
+@pytest.mark.parametrize('column', [True, False])
+def test_rebuild_keeps_a_release_the_comments_do_not_show(board, column):
+    """ae852edd3d62: the replayed heads replaced the saved ones. Without the column, only lifted_* has the release."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+
     c, tid = board
-    for number, status in ((21, 'ready'), (22, 'review')):
-        run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at) VALUES(?,'done',5,6)", (tid,)).lastrowid
-        c.execute("INSERT INTO task_events(task_id,run_id,kind,payload,created_at) VALUES(?,?,'claimed',?,5)",
-                  (tid, run, json.dumps({'source_status': status})))
-        c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)',
-                  (tid, f'lands-after: ANG-Ventures/hermes-agent#{number}', 'worker', run))
-    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'ang-ventures/hermes-agent',11,"
-              "'implements','opened',5)", (tid,))
+    (kb.kanban_home() / 'config.yaml').write_text("kanban: {sign_grants: 'on'}\n")
+    post(c, tid, stamp(hold=True))
+    gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+    grants._child_comment(tid, stamp(release=True), gid)
     assert rebuild('--apply') == 0
-    assert [r[0] for r in c.execute('SELECT to_number FROM pr_links')] == [21]
+    if column:
+        c.execute('UPDATE pr_holds SET operator_heads=?', (B,))
+    else:
+        c.execute("UPDATE pr_holds SET lifted_by='apollo',lifted_head=?,operator_heads=NULL", (B,))
+    assert rebuild('--apply') == 0
+    assert not held()
+    assert grants.ksg.revoke(c, gid) == 1
+    assert held(A) and not held(B, carried=A)
 
 
 @pytest.mark.parametrize('role, claim, linked', [
-    ('review', None, False), ('implement', None, True), (None, None, False), (None, 'ready', True), (None, 'review', False)])
+    ('review', None, False), ('implement', None, True), (None, None, False), (None, {'lock': 'x'}, True), (None, {'source_status': 'review'}, False)])
 def test_rebuild_links_need_proof_that_the_run_implemented(board, role, claim, linked):
-    """ae2886634d3f: event GC removes the claim of an old closed card and leaves its comments and runs."""
+    """ae2886634d3f: event GC removes the claim of an old closed card and leaves its comments and runs.
+    A builder's claim names no source_status (kanban_db._claim_and_open_run); every review claim does."""
     c, tid = board
     run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,?)",
                     (tid, role)).lastrowid
     if claim:
         c.execute("INSERT INTO task_events(task_id,run_id,kind,payload,created_at) VALUES(?,?,'claimed',?,5)",
-                  (tid, run, json.dumps({'source_status': claim})))
+                  (tid, run, json.dumps(claim)))
     c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)',
               (tid, 'lands-after: ANG-Ventures/hermes-agent#21', 'worker', run))
     c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'ang-ventures/hermes-agent',11,"

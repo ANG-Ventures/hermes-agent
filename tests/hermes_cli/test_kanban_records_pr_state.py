@@ -394,6 +394,22 @@ def test_operator_release_keeps_a_live_grant_release_of_another_head(home):
         assert held(other, carried=A) and not held(B, carried=A)
 
 
+def test_grant_repeat_of_an_operator_release_keeps_the_live_grant_release(home):
+    """a1c67690111b: the repeat replaced the grant's release of another head."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    other = 'c' * 40
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(other, release=True), gid)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        grants._child_comment(tid, stamp(B, release=True), gid)
+        assert not held(other, carried=A) and not held(B, carried=A) and held(A)
+
+
 @pytest.mark.parametrize('kind', ['machine', ' Machine ', 'MACHINE', 'machine '])
 def test_machine_is_read_as_the_review_writer_reads_it(home, kind):
     """fbb8c4d42fb2: another spelling of machine released an approval hold and a card hold."""

@@ -354,17 +354,19 @@ def _project_holds(c, tid, comments, copy):
     c.execute('RELEASE project_holds')
     seen = set()
     for row in rows:
-        matches = c.execute('SELECT id,set_proof,lifted_head,lifted_at,operator_heads FROM pr_holds WHERE task_id=? AND repo IS ? '
+        matches = c.execute('SELECT id,set_proof,lifted_head,lifted_at,operator_heads,lifted_by FROM pr_holds WHERE task_id=? AND repo IS ? '
                             'AND number IS ? AND held_head IS ? AND blocks=? AND cause=? AND reason=? AND set_by=? AND set_at=? '
                             'ORDER BY id', tuple(row[k] for k in ('task_id','repo','number','held_head','blocks',
                                                                'cause','reason','set_by','set_at')))
         old = next((x for x in matches if x[0] not in seen), None)
         if old:
             seen.add(old[0])
+            # The replay can miss a release (its comment is gone or has no proof), so it only adds to the saved heads.
+            heads = state._operator_heads(' '.join(filter(None, (old[4], row['operator_heads']))), (old[2], old[5]))
             if (old[1] == 'rebuilt' or copy) and row['lifted_at'] and (
-                    not old[3] or old[2] != row['lifted_head'] or old[4] != row['operator_heads']):
+                    not old[3] or old[2] != row['lifted_head'] or old[4] != heads):
                 c.execute('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=?,operator_heads=? WHERE id=?',
-                          (*(row[k] for k in ('lifted_at','lifted_by','lifted_head','lift_reason','operator_heads')), old[0]))
+                          (*(row[k] for k in ('lifted_at','lifted_by','lifted_head','lift_reason')), heads, old[0]))
         else:
             columns = row.keys()[1:]
             seen.add(c.execute(f"INSERT INTO pr_holds({','.join(columns)}) VALUES({','.join('?' * len(columns))})",

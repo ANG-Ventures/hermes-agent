@@ -166,6 +166,14 @@ def _missing_owner(tid):
         'No implementing PR for %s; enable records.prs and populate card_prs before resolving card holds or links', tid)
 
 
+def _operator_heads(saved, *releases):
+    """``saved`` plus the head of each ``(head, lifted_by)`` an operator released. A grant's can be revoked."""
+    from hermes_cli import kanban_sign_grants as grants
+
+    heads = (saved or '').split() + [h for h, by in releases if h and not grants.parse_granted_author(by)]
+    return ' '.join(dict.fromkeys(heads)) or None
+
+
 def _holds(c, tid, body, by, proof, grant_id):
     from hermes_cli import kanban_sign_grants as grants
     from hermes_cli.kanban_records_reviews import _machine, _pr, _verdict
@@ -208,9 +216,8 @@ def _holds(c, tid, body, by, proof, grant_id):
                 granted = grants.parse_granted_author(actor)
                 # lifted_* holds one release. An operator's must outlive a grant's, whichever came first, also one
                 # written before this column.
-                mine = [h for h, operators in ((prior, not granted), (head, not grant_id)) if h and operators]
-                c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?',
-                          (' '.join(dict.fromkeys((released or '').split() + mine)) or None, row_id))
+                enduring = _operator_heads(released, (prior, actor), (head, lifted_by))
+                c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?', (enduring, row_id))
                 live = granted and any(
                     r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid))
                 # A direct release covers every carry from this stamp. Don't
@@ -219,8 +226,8 @@ def _holds(c, tid, body, by, proof, grant_id):
                     continue
                 if live and not grant_id and not _matches(prior, head):
                     continue   # recorded above; the grant's release of another head stands while it lives
-                # A revocable repeat must not replace an enduring operator release.
-                if grant_id and _matches(prior, head) and not grants.parse_granted_author(actor):
+                # A revocable repeat of an operator's release adds nothing, and would drop another head's live grant.
+                if grant_id and any(_matches(h, head) for h in (enduring or '').split()):
                     continue
                 c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?,
                              lift_reason='approval release' WHERE id=?''', (now, lifted_by, head, row_id))
