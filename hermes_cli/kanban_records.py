@@ -335,7 +335,7 @@ def caller_proof() -> tuple[str, str]:
     worker = ident.worker_ancestor_profile()
     if worker:
         return worker, "worker_run"
-    if ident.is_operator_label(who):
+    if ident.needs_operator_proof(who):
         return who, "operator" if ident.operator_label_proven(who) else "unverified"
     return who, "machine"
 
