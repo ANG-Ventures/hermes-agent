@@ -82,10 +82,13 @@ def run_preflight_compression(
         _should_skip_model_call_for_reference_handoff, _sync_failover_system_message,
     )
     from agent.interrupt_control import take_back_undispatched_steers
+    from agent.turn_finalizer import _settle_leftover_steer
     from agent.turn_overflow import kept_unsent_result, leave_refusing_route, refusal_keeps_session
 
     def _done(action: str, result: Optional[dict[str, Any]] = None) -> PreflightGateVerdict:
         v.action, v.result = action, result
+        if result is not None:  # the turn ends here, past the finalizer: hand a leftover plain steer back
+            _settle_leftover_steer(agent, result)
         return v
 
     def _leave_or_keep() -> Optional[PreflightGateVerdict]:
