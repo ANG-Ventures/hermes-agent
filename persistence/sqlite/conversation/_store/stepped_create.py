@@ -6,7 +6,8 @@ finds them and the id is taken. The last step writes the ``sessions`` row and ta
 there whole or not at all.
 
 A claim beside the mark (``COPY_CLAIM_PREFIX``) says until when the rows are being written; each step renews it. Once it
-has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out.
+has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out. The claim
+also names the parent: when that is deleted meanwhile, its rows go after the copy has ended.
 """
 
 from __future__ import annotations
@@ -68,11 +69,14 @@ class _Copy:
                            and (row.get("model_config") or {}).get("_delegate_from") is None)
         self.written = 0
         self.claim: Optional[str] = None
+        self.parents_place: dict[str, Any] = {}  # as the last step that found the parent read it
 
     def step(self, conn) -> tuple[int, Optional[str]]:
         """Write messages for ``STEP_S`` seconds, and the session after the last one -> what the commit makes true."""
         deadline = time.monotonic() + STEP_S
         self._hold_id(conn)
+        if (place := conn.execute("SELECT cwd, git_repo_root FROM sessions WHERE id=?", (self.row.get("parent_session_id"),)).fetchone()) is not None:
+            self.parents_place = {"cwd": place[0], "git_repo_root": place[1]}
         by_hand = self.in_trigram and trigram_needs_session(conn, "insert")
         at = self.written
         end = min(len(self.messages), at + _STEP_ROWS)
@@ -89,7 +93,7 @@ class _Copy:
         if at == len(self.messages):
             self._publish(conn)
             return at, None
-        claim = str(time.time() + CLAIM_S)
+        claim = f"{time.time() + CLAIM_S} {self.row.get('parent_session_id') or ''}"
         conn.executemany("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                          [(DELETED_ROWS_PREFIX + self.session_id, len(self.messages)), (COPY_CLAIM_PREFIX + self.session_id, claim)])
         return at, claim
@@ -117,7 +121,8 @@ class _Copy:
         if (parent := row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
             if not retired_in(conn, parent):
                 raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
-            row = {**row, "parent_session_id": None}  # deleted meanwhile: what that delete does to a child that is there
+            # Deleted meanwhile: what that delete does to a child that is there, which has the parent's directory by then.
+            row = {**self.parents_place, **{key: value for key, value in row.items() if value is not None}, "parent_session_id": None}
         conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
         insert_session_row_in_transaction(self.holder, conn, **row)
         conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (len(self.messages), self.tool_calls, self.session_id))

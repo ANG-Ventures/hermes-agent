@@ -60,7 +60,7 @@ _GONE_BATCH = 100
 #: ``state_meta`` key prefix, one row per deleting write whose work outside the store nobody has reported done.
 OWED_HOOKS_PREFIX = "delete.hooks.v1:"
 #: ``state_meta`` key prefix: the rows under this mark are of a session that is being written (``stepped_create``), until
-#: the epoch second the value starts with.
+#: the epoch second the value starts with. After a space comes the id of the session it is a copy of.
 COPY_CLAIM_PREFIX = "create.rows.v1:"
 
 
@@ -178,12 +178,14 @@ def while_gone(holder, session_ids: Sequence[SessionId], remove: Callable[[list[
 
 def _next_due(conn, but: Collection[str] = (), *, claimed_too: bool = False) -> Optional[str]:
     """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one.
-    A session that is being written is none, unless *claimed_too*."""
+    A session that is being written is none, unless *claimed_too*; nor is the one it is a copy of, whose rows keep the
+    files (archives, images) that the messages still to be written name."""
     row = conn.execute("SELECT key FROM state_meta WHERE key >= ? AND key < ? AND key NOT IN (SELECT ? || value FROM json_each(?)) "
-                       "AND NOT EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(state_meta.key, ?) AND CAST(c.value AS REAL) > ?) "
+                       "AND NOT EXISTS (SELECT 1 FROM state_meta c WHERE c.key >= ? AND c.key < ? AND CAST(c.value AS REAL) > ? "
+                       "AND substr(state_meta.key, ?) IN (substr(c.key, ?), substr(c.value, instr(c.value, ' ') + 1))) "
                        "ORDER BY CAST(value AS INTEGER), key LIMIT 1",
-                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)), COPY_CLAIM_PREFIX,
-                        len(DELETED_ROWS_PREFIX) + 1, float("inf") if claimed_too else time.time())).fetchone()
+                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)), *prefix_range(COPY_CLAIM_PREFIX),
+                        float("inf") if claimed_too else time.time(), len(DELETED_ROWS_PREFIX) + 1, len(COPY_CLAIM_PREFIX) + 1)).fetchone()
     return None if row is None else row[0][len(DELETED_ROWS_PREFIX):]
 
 

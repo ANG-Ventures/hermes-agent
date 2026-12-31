@@ -15,11 +15,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import PlatformConfig
 from gateway.platforms import api_server_store
 from gateway.platforms.api_server import APIServerAdapter
+from gateway.session_ingress_media import native_inputs_root
 from hermes_constants import get_hermes_home
 from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.conversation.sessions import RuntimeLock
 from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
+from session_retention import collect_retired_media
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -320,7 +322,15 @@ async def test_a_fork_to_an_id_that_is_being_written_is_refused(adapter, session
 @pytest.mark.asyncio
 async def test_a_source_deleted_while_its_fork_is_written_leaves_the_fork_whole(adapter, session_db, monkeypatch):
     seed_session(session_db, "src", "api_server", cwd="/work/heron")
-    said = [f"line {n}" for n in range(6)]
+    # The files its last two messages name, which nothing else does. The delete collects such files.
+    digest = "a" * 64
+    archive = session_db.scope.profile_dir / "cache" / "spillover" / "heron.txt"
+    image = native_inputs_root() / digest / "heron.png"
+    for file in (archive, image):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("kept")
+    session_db.admissions.record_retired_media([{"path": str(image), "sha256": digest, "size": 4}])
+    said = [*(f"line {n}" for n in range(6)), f"output in {archive}", f"It is saved at: {image}"]
     session_db.messages.replace_transcript("src", [NewMessage(role="user", content=text) for text in said], ReplaceMode.DESTRUCTIVE)
     copying, deleted = threading.Event(), threading.Event()
 
@@ -342,6 +352,12 @@ async def test_a_source_deleted_while_its_fork_is_written_leaves_the_fork_whole(
         assert [row["id"] for row in (await (await cli.get("/api/sessions")).json())["data"]] == ["fk"]
     assert [row.content for row in session_db.messages.read_transcript("fk")] == said
     assert session_db.sessions.get("fk").cwd == "/work/heron"
+    while session_db.maintenance.drop_deleted_rows(budget_s=60) is False:
+        pass
+    collect_retired_media(session_db, session_db.scope.profile_dir)
+    assert (archive.exists(), image.exists()) == (True, True)
+    assert raw_holder(session_db)._execute_write(
+        lambda conn: conn.execute("SELECT DISTINCT session_id FROM messages").fetchall()[0][:]) == ("fk",)
 
 
 @pytest.mark.asyncio
