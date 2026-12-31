@@ -119,6 +119,33 @@ def test_root_relative_studio_path_is_bundled_and_custody_path_refused(board):
     assert items["state/github-app/private-key.pem"]["status"] == "refused"
 
 
+@pytest.mark.parametrize("spelling", ["state/{n}", "state/./{n}", "~/.hermes/state/{n}", "~/.hermes/./state/{n}",
+                                      "{vhome}/state/{n}", "{vhome}/var/../state/{n}", "{vhome}/var/link.json"])
+def test_sealed_blind_recall_set_named_in_a_body_is_refused_unread(board, monkeypatch, spelling):
+    """t_5caf7634: a body that said "never read it" attached the sealed set to the card."""
+    _set_policy(board, "on")
+    name = "recall-blind.json"
+    sealed = board["vhome"] / "state" / name
+    sealed.parent.mkdir(exist_ok=True)
+    sealed.write_text('{"q": "sealed question"}', encoding="utf-8")
+    (board["vhome"] / "var" / "link.json").symlink_to(sealed)
+    read = Path.read_bytes
+    reads: list[Path] = []
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self) or read(self))
+    written = spelling.format(n=name, vhome=board["vhome"])
+    tid, task = _card(board, f"Never read {written}. The spec is {board['spec']}.")
+    conn = board["kbc"].connect()
+    try:
+        eb.attach_bundle(conn, task, host="ace-ai", hermes_root=board["vhome"], message_lookup=lambda *a: None)
+    finally:
+        conn.close()
+    items = {i["path"]: i for i in _manifest(board, tid)["items"]}
+    assert items[written] == {"origin": "body", "path": written, "status": "refused", "reason": "sealed"}
+    assert items[str(board["spec"])]["status"] == "bundled"
+    assert sorted(_attachments(board, tid)) == ["evidence-01-M1-result.md", eb.MANIFEST_NAME]
+    assert sealed not in reads
+
+
 def test_secret_like_file_is_refused_with_a_manifest_line(board):
     _set_policy(board, "on")
     env = board["vhome"] / ".env"
@@ -530,3 +557,17 @@ def test_case_variant_state_db_entry_is_discovered(tmp_path, monkeypatch):
     assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
     assert items[str(db / "ok.md")]["status"] == "bundled" and len(blobs) == 1
     assert _PRIVATE_MARK not in json.dumps(manifest)
+
+
+def test_the_message_of_a_deleted_chat_is_not_read(tmp_path, monkeypatch):
+    """A delete removes the chat at once and its message rows after it."""
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    monkeypatch.setattr(eb, "_hermes_root", lambda: tmp_path)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession(session_id="s", source="cli"))
+        store.messages.append("s", NewMessage(role="user", content="the text", platform_message_id="m"))
+        assert eb.state_db_lookup("s", "m") == "the text"
+        store.sessions.delete("s", media_root=str(tmp_path / "media"))
+        assert store.maintenance.owed_deletes() and eb.state_db_lookup("s", "m") is None

@@ -274,14 +274,14 @@ class TestDispatcherBackedMutations:
         original, token = reply["dispatch"]["message"], reply["goal_resume"]
         manager.refresh()
         manager.edit("edited", expected_title="before")
-        assert server._resolved_resume_text(entry, original, token) == manager.next_continuation_prompt()
-        assert server._resolved_resume_text(entry, original + " mine", token) == original + " mine"
+        assert server._resolved_resume_text(entry, original, token).text == manager.next_continuation_prompt()
+        assert server._resolved_resume_text(entry, original + " mine", token).text == original + " mine"
         other = GoalManager("other")
         other.set("unrelated")
-        assert server._resolved_resume_text({"session_key": "other"}, original, token) is None
-        assert server._resolved_resume_text({"session_key": "other"}, original, None) == original
+        assert server._resolved_resume_text({"session_key": "other"}, original, token).text is None
+        assert server._resolved_resume_text({"session_key": "other"}, original, None).text == original
         manager.resume()
-        assert server._resolved_resume_text(entry, original, token) is None
+        assert server._resolved_resume_text(entry, original, token).text is None
 
     @pytest.mark.parametrize("action", ["pause", "clear", "done", "resume"])
     def test_stale_local_resume_settles_without_a_turn(self, server, session, action):
@@ -298,10 +298,10 @@ class TestDispatcherBackedMutations:
             manager.mark_done("finished")
         else:
             getattr(manager, action)()
-        assert server._resolved_resume_text(entry, original + " mine", token) == original + " mine"
-        assert server._resolved_resume_text(entry, "mine " + original, token) == "mine " + original
-        assert server._resolved_resume_text(entry, "@file:notes\n\n" + original, token) == "@file:notes"
-        assert server._resolved_resume_text(entry, original, token, media=True) == "What's in this attachment?"
+        assert server._resolved_resume_text(entry, original + " mine", token).text == original + " mine"
+        assert server._resolved_resume_text(entry, "mine " + original, token).text == "mine " + original
+        assert server._resolved_resume_text(entry, "@file:notes\n\n" + original, token).text == "@file:notes"
+        assert server._resolved_resume_text(entry, original, token, media=True) == ("What's in this attachment?", (None,))
         reply = _call(server, "prompt.submit", session_id=sid, text=original, goal_resume=token)
         assert reply["result"] == {"status": "cancelled"}
         assert not entry.get("running")

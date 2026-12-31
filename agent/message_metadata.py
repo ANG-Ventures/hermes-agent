@@ -9,12 +9,12 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, span_list, wire_parts
+from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, reader, span_list, wire_parts
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
-    _display_metadata_str, index_tool_call_uids, record_absorbed_message, resolve_tool_call_uid, stamp_message_uid,
-    withheld_prompt_text,
+    _display_metadata_str, _legacy_summary, index_tool_call_uids, record_absorbed_message, resolve_tool_call_uid,
+    stamp_message_uid, withheld_prompt_text,
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
@@ -183,9 +183,10 @@ _AUTHOR_FIELDS = (ORIGIN, "display_metadata", ABSORBED_MESSAGE_UIDS, MERGED_TURN
 
 
 def attach_author(copied: dict[str, Any], message: Mapping[str, Any]) -> None:
-    """Record on the request copy who wrote the stored user row *message*, when the row says."""
+    """Record on the request copy who wrote the stored user row *message*, when the row says. A summary nobody stamped
+    is recorded too: only its stored text tells a request behind it from context the host sends there."""
     metadata = message.get("display_metadata")
-    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata):
+    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata) or _legacy_summary(message):
         copied[REQUEST_AUTHOR] = {"role": "user", "content": message.get("content"),
                                   **{key: message[key] for key in _AUTHOR_FIELDS if key in message}}
 
@@ -198,10 +199,23 @@ def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The request copy's ``REQUEST_AUTHOR``, its layout moved onto the text the copy sends: a part cut out by the stored
     text would lose the context sent with it. ``None`` when the copy has no record or its parts cannot be placed."""
     record = copy.get(REQUEST_AUTHOR)
-    if not record or copy.get("content") == record["content"] or ORIGIN_SPANS not in (record.get("display_metadata") or {}):
+    if not record and ORIGIN not in copy and "display_metadata" not in copy:  # a fold whose parts could not be told
+        parts = wire_parts(copy, copy.get("content"))
+        return _author_record(parts) if parts and len(parts) > 1 else None
+    if not record:
+        return None
+    layout, as_stored = ORIGIN_SPANS in (record.get("display_metadata") or {}), copy.get("content") == record["content"]
+    if layout and as_stored:
         return record
     parts = wire_parts(record, copy.get("content"))
-    return _author_record(parts) if parts else None
+    if layout or (parts and len(parts) > 1):
+        return _author_record(parts) if parts else None
+    if as_stored:
+        return record
+    # Without a layout its wording splits it (a merged continuation marker), so split the text that is sent.
+    facts = reader(record)
+    split = facts is not None and facts.content != record["content"]
+    return {**record, "content": copy.get("content")} if split else record  # sidecar-exempt: a record never has api_content
 
 
 def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:

@@ -336,3 +336,74 @@ def test_protected_foreign_plist_skips_the_raw_bootstrap(monkeypatch, launchd_se
 
     assert not [c for c in launchd_seam if c[:2] == ["launchctl", "bootstrap"]]
     assert [c for c in launchd_seam if c[:2] == ["launchctl", "kickstart"] and "-k" in c]
+
+
+def _live_gateway(monkeypatch, order, *, left_pending=False, exits=True, in_tree=False):
+    """A live gateway whose installed definition is stale; *order* records what is done to it."""
+    from hermes_cli import gateway_launchd, update_cmd_drain_report, update_cmd_posix_pause
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda *a, **k: 4242)
+    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 11)
+    monkeypatch.setattr(update_cmd_posix_pause, "_LEFT_PENDING", {4242: 11} if left_pending else {})
+    monkeypatch.setattr(update_cmd_drain_report, "restart_left_pending", lambda *a, **k: not exits)
+    monkeypatch.setattr(gateway_cli, "launchd_plist_is_current", lambda: False)
+    monkeypatch.setattr(gateway_launchd, "_launchd_ok", lambda message: None)
+    monkeypatch.setattr(gateway_cli, "_is_pid_ancestor_of_current_process", lambda pid: in_tree)
+    monkeypatch.setattr(gateway_cli, "_request_gateway_self_restart", lambda pid: in_tree and not order.append("asked"))
+    monkeypatch.setattr(gateway_cli, "probe_gateway_loop_liveness", lambda *a, **k: "responsive")
+    monkeypatch.setattr(gateway_cli, "_get_restart_exit_wait_budget", lambda: 1875.0)
+    monkeypatch.setattr(gateway_cli, "_graceful_restart_via_sigusr1",
+                        lambda pid, budget, **k: order.append("drained" if exits else "still busy") or exits)
+    monkeypatch.setattr(gateway_cli, "_wait_for_launchd_service_pid", lambda *a, **k: True)
+    monkeypatch.setattr(gateway_cli, "refresh_launchd_plist_if_needed",
+                        lambda **k: order.append(f"rewritten {k}" if k else "rewritten") or True)
+
+
+@pytest.mark.parametrize("left_pending, order", [(True, []), (False, ["still busy"])])
+def test_a_busy_gateway_keeps_its_stale_definition(monkeypatch, launchd_seam, left_pending, order):
+    """The rewrite schedules a bootout, and launchd kills a booted-out gateway after 60s, mid-turn."""
+    done = []
+    _live_gateway(monkeypatch, done, left_pending=left_pending, exits=False)
+    assert gateway_cli.launchd_restart() == 4242
+    assert done == order and launchd_seam == []
+
+
+def test_an_idle_gateway_is_drained_before_its_stale_definition_is_rewritten(monkeypatch, launchd_seam):
+    done = []
+    _live_gateway(monkeypatch, done)
+    assert gateway_cli.launchd_restart() is None
+    assert done == ["drained", "rewritten"]
+
+
+def test_the_reload_of_a_gateway_this_update_runs_inside_waits_for_its_exit(monkeypatch, launchd_seam):
+    done = []
+    _live_gateway(monkeypatch, done, in_tree=True)
+    assert gateway_cli.launchd_restart() is None
+    assert done == ["rewritten {'exit_wait': 1875.0}", "asked"]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("exits", [True, False])
+def test_the_reload_helper_boots_nothing_out_while_the_gateway_lives(monkeypatch, tmp_path, exits):
+    """The helper's real script in a real shell, with a recorder for launchctl."""
+    import os
+    import subprocess
+
+    from hermes_cli import gateway_launchd
+    calls = tmp_path / "calls"
+    launchctl = tmp_path / "launchctl"
+    launchctl.write_text(f"#!/bin/sh\necho \"$1\" >> {calls}\n[ \"$1\" = list ] && echo '\"PID\" = 5;'\nexit 0\n")
+    launchctl.chmod(0o755)
+    scripts = []
+    monkeypatch.setattr(gateway_launchd.subprocess, "Popen", lambda cmd, **k: scripts.append(cmd[-1]))
+    monkeypatch.setattr(gateway_cli, "_append_launchd_reload_log", lambda message: None)
+    monkeypatch.setattr(gateway_launchd, "_launchd_reload_log_path", lambda: tmp_path / "reload.log")
+    monkeypatch.setattr(gateway_launchd, "_launchd_reload_pending_path", lambda: tmp_path / "pending")
+    gateway_pid = 2 ** 22 + 1 if exits else os.getpid()  # above every Linux and macOS pid
+    assert gateway_launchd._spawn_deferred_launchd_reload(
+        domain="gui/501", label="l", target="gui/501/l", plist_path=tmp_path / "p", gateway_pid=gateway_pid, exit_wait=1)
+    monkeypatch.undo()
+    subprocess.run(["/bin/bash", "-c", scripts[0]], check=False, timeout=60, stdin=subprocess.DEVNULL,
+                   env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    ran = calls.read_text().split()
+    assert ran == (["bootout", "bootstrap", "list", "list", "remove"] if exits else ["remove"])
+    assert (tmp_path / "pending").exists() is not exits, "a reload that did not happen stays owed"

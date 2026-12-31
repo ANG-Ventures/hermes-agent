@@ -108,6 +108,29 @@ store that refuses the terminal write prints `⚠ Update receipt not written` an
 child answers its parent with the correlated terminal record it finalized in memory, so the exit
 status stays 0; only a user action (local changes left in the stash) still exits 1.
 
+### launchd hosts: a gateway that is down fails the run
+
+When a launchd gateway ran before the update, the run exits 0 only if the code and its dependencies are in
+place and every gateway that ran before runs on them or has its restart pending (`update_launchd_verdict`).
+A gateway that is down, or on the old code with nothing to restart it, fails the run: the receipt is
+`partial` with a `user_action`, the exit is 1, and a line `✗ Update not finished: ...` names the gateway and
+the one command that repairs it. The follow-ups and obligations above stay armed as well. A gateway that is
+still busy restarts itself once idle: the run prints one line, records a `gateway_restart` follow-up and exits 0.
+If the loaded job has `KeepAlive` off, nothing would start it again, so that run exits 1.
+A launchd gateway that an earlier update left down stays on the host obligation when a newer commit is pulled, so
+every later update names it until it runs the checkout, is stopped with `hermes gateway stop` or uninstalled, or its
+profile is deleted. Another gateway that serves the same profile does not vouch for a gateway of its own.
+
+Before the update boots a gateway job out it loads a guard job (`update_launchd_guard`) that launchd runs:
+when the updater is gone and the gateway job is not loaded, the guard bootstraps it, within 2 minutes, and
+removes itself. If launchd does not take the guard, the job is not booted out and the update runs unpaused.
+
+One window still ends with the gateway down: a kill while git writes the checkout. The dead updater's git can
+still be writing then, and a gateway started on that tree could import old and new modules. The guard sees the
+interrupted-pull marker (or its own mark, for a stash restore), writes one line to `logs/launchd-reload.log` and
+loads nothing; the next `hermes` command restores the checkout and loads the gateway. The window is as long as the
+git step: 0.2 to 0.8 s for up to 20 commits and about 3 s for 1,000 commits, measured on a busy Linux host.
+
 ## Parent lifecycle and failures
 
 The parent waits and propagates the child's exact nonzero result (a signal is

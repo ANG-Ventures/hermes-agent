@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, fields
 from datetime import timedelta
-from typing import Any, Collection, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Collection, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..conversation.messages import TranscriptRow
 from ..core.identity import JsonValue, SessionId
@@ -453,6 +453,10 @@ class SessionMaintenance(Protocol):
 
     def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
         """The post-commit work for ``session_ids`` is done: drop every ``owed_deletes`` entry that names none but these."""
+        ...
+
+    def while_gone(self, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+        """Call ``remove`` with those of ``session_ids`` that name no session, a batch at a time, while no session can take one of them: it deletes files that carry the id, and an id can be used again. ``remove`` must not use the store, and may be called again with the same ids."""
         ...
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:

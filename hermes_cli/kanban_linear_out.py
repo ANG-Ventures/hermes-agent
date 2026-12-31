@@ -713,6 +713,24 @@ def _incomplete_record(remote: dict, sent: dict) -> bool:
         remote["record_priority"] != sent["state"]["priority"]))
 
 
+def _own_write_unseen(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: dict, loose: Any) -> bool:
+    """t_e67f0ca8: the read-back ``remote`` of the accepted send ``rev`` differs from it only by lagging it: it is from before
+    the write, or the issue shows all of it and only our record, which no person writes, does not yet. From then on the card
+    waits (``WriteBatch.awaited``). Not on a large board, whose receipt says so, nor on a ``person_edits`` one."""
+    from hermes_cli import kanban_linear_in as li
+    seen, sent = getattr(remote, "record_seen", None), rev.payload["state"]
+    if not seen or transport.large or transport.person_edits:
+        return False
+    live = {**{k: v for k, v in remote.items() if k not in ("record_stale", "record_priority", "status_request", "record_lost")},
+            "state": {**remote["state"], "status": sent["status"]}}
+    if not transport.read_late(rev, remote) and (remote["state"]["status"] not in (sent["status"], f"linear:{str(sent['status']).capitalize()}")
+                                                 or not _matches(live, rev.payload, loose)):
+        return False
+    with _txn(conn):
+        li.await_record(conn, seen[0], transport.record_sent[seen[0]])
+    return True
+
+
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
     """``{field: (hash, sent_hash)}`` of ``card``'s guarded fields."""
     return {f: (h, s) for f, h, s in conn.execute(
@@ -794,6 +812,9 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
                        if rev.kind == "card" else {"comment": state.get("body")})
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
             _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
+            if seen := getattr(remote, "record_seen", None):
+                from hermes_cli import kanban_linear_in as li
+                li.end_wait(conn, seen[0])
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
             spend_write_back(conn, rev.key)
         enr = cap.enrollment(conn)
@@ -1005,6 +1026,10 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown).
     A card of a ``person_edits`` board is judged by ``kanban_linear_person.after_send``."""
     reason = "send_uncertain" if raised else "readback_absent"
+    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
+    if rev.kind == "card" and remote and not raised and not _matches(remote, rev.payload, _loose(conn, rev)) and (
+            _own_write_unseen(conn, transport, rev, remote, _loose(conn, rev))):
+        return PENDING, person.BEHIND
     if rev.kind == "card" and remote and remote.get("status_request"):
         if not raised:   # the one write over the person's state went out: a state still off is a new request
             with _txn(conn):
@@ -1016,7 +1041,6 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
-    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     if rev.kind == "card" and remote and getattr(transport, "person_edits", False) and (
             judged := person.after_send(conn, transport, rev, before, remote, raised)):
         return judged
@@ -1258,7 +1282,7 @@ def _begin_cards(conn: sqlite3.Connection, transport: Any, cards: list, todo: di
     """:func:`flush_cards`, first batch: the keys and the tally of each card; the outcome of one already in conflict."""
     pace = NEW_COMMENTS_PER_RUN if getattr(transport, "paced", True) else sys.maxsize
     pending_ack = getattr(transport, "pending_issue_ack", None)
-    if pending_ack and getattr(transport, "large", False):
+    if pending_ack:
         cards.sort(key=lambda key: not pending_ack(key))
     out = {}
     for card in cards:

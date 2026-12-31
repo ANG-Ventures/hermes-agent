@@ -2070,7 +2070,7 @@ def _create_quick_snapshot_locked(
                 for name in store_pair.capture(home, staging_dir / store_pair.CRON_DIR):
                     pair_rel = f"{store_pair.CRON_DIR}/{name}"
                     manifest[pair_rel] = (staging_dir / pair_rel).stat().st_size
-                failed_dbs += unrestorable_copies(home, staging_dir, [_CRON_RUNTIME_REL])  # counted like any copy
+                failed_dbs.extend(unrestorable_copies(home, staging_dir, [_CRON_RUNTIME_REL]))  # counted like any copy
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 # Prism 5aa2d785f5af: keep jobs.json (restore_cron_jobs_if_emptied depends on
                 # it) and name the db as failed, so a restore keeps the live rows instead of

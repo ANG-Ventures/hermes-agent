@@ -17614,9 +17614,9 @@ def request_sendback(
       receives it in flight (the producer steers the session). Second item
       ``"in_flight"``.
     * ``ready`` / ``todo`` -> the event is the requeue intent. ``"requeued"``.
-    * ``review`` -> the implementer recorded by the latest ``review_requested``
-      is restored and the card re-gated to ``ready``/``todo``, as a
-      ``changes_requested`` send-back does. ``"requeued"``.
+    * ``review`` -> the card goes to :func:`kanban_records_reviews.sendback_target`
+      and is re-gated to ``ready``/``todo``, as a ``changes_requested``
+      send-back does. ``"requeued"``.
 
     ``sendback`` is a lifecycle kind for :func:`_resume_status_from_events`:
     its ``resume_status`` (the implementer phase it set) supersedes an older
@@ -17699,7 +17699,7 @@ def request_sendback(
             _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo")
             return True, "requeued"
         if status == "review":
-            implementer = _review_handoff_implementer(conn, task_id)
+            implementer = _krv.sendback_target(conn, task_id, row["assignee"])
             if implementer is None:
                 if record_switch.mode("reviews") == "on":
                     return False, _missing_implementer(conn, task_id)

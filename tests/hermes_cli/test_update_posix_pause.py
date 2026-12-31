@@ -19,6 +19,7 @@ import time
 import pytest
 
 from tests.hermes_cli.test_update_pause_record import _child, _reap_children
+from tests.waiting import wait_until
 
 _UNIT = {"kind": "systemd", "scope": "user", "unit": "hermes-gateway-p2probe.service", "pid": 4242}
 
@@ -262,10 +263,46 @@ def test_a_launchd_job_is_paused_through_launchd_and_restarted_through_it(tmp_pa
         subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, check=False)
 
 
+_KILLED_AFTER_BOOTOUT = """
+    import json, os, signal, sys
+    from hermes_cli import update_cmd_posix_pause as pause
+    pause._stop_job(json.loads(sys.argv[1]))
+    os.kill(os.getpid(), signal.SIGKILL)  # windows-footgun: ok — macOS-only test
+"""
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.live_system_guard_bypass
+def test_real_launchd_loads_the_job_of_a_killed_update_again(tmp_path):
+    """The rest of the guard is tested on a stand-in for launchctl (test_update_launchd_guard)."""
+    from hermes_cli.gateway import _launchd_print_service_pid
+    label = f"ai.hermes.p2probe-kill-{os.getpid()}"
+    plist = tmp_path / f"{label}.plist"
+    plist.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": ["/bin/sleep", "600"],
+                                      "RunAtLoad": True, "KeepAlive": True}))
+    domain = f"gui/{os.getuid()}"  # windows-footgun: ok — macOS-only test
+    if subprocess.run(["launchctl", "print", domain], capture_output=True, check=False).returncode:
+        domain = f"user/{os.getuid()}"  # windows-footgun: ok — macOS-only test
+    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True, timeout=30)
+    guards = tmp_path / "update-guard"
+    try:
+        first = wait_until(lambda: _launchd_print_service_pid(domain, label)[1], timeout=15)
+        job = {"kind": "launchd", "label": label, "domain": domain, "plist": str(plist), "pid": first}
+        updater = _child(_KILLED_AFTER_BOOTOUT, json.dumps(job), env={"HERMES_HOME": str(tmp_path)})
+        assert updater.wait(timeout=120) == -signal.SIGKILL  # windows-footgun: ok — macOS-only test
+        assert wait_until(lambda: _launchd_print_service_pid(domain, label)[1], timeout=120) != first
+        wait_until(lambda: not list(guards.iterdir()), timeout=60, what="the guard removed itself")
+    finally:
+        for guard in guards.glob("*.plist"):
+            subprocess.run(["launchctl", "bootout", f"{domain}/com.nousresearch.hermes.update-guard.{guard.stem}"],
+                           capture_output=True, check=False)
+        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, check=False)
+
+
 @pytest.fixture
 def launchd_pause(tmp_path, monkeypatch):
     """The invoking profile's loaded launchd job with an out-of-date plist; launchctl is a recorder."""
-    from hermes_cli import gateway as gw, gateway_service_owner, update_cmd_posix_pause as pause
+    from hermes_cli import gateway as gw, gateway_service_owner, update_cmd_posix_pause as pause, update_launchd_guard
     plist = tmp_path / "Launch Agents" / "ai.hermes.gateway.plist"
     plist.parent.mkdir()
     plist.write_text("<old/>", encoding="utf-8")
@@ -287,6 +324,7 @@ def launchd_pause(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "_wait_for_launchd_service_pid", lambda *_a, **_k: "launchctl bootstrap" in calls)
     monkeypatch.setattr(gateway_service_owner, "assert_may_mutate", lambda *_a, **_k: None)
     monkeypatch.setattr(gateway_service_owner, "refuse_service_write", lambda *_a: False)
+    monkeypatch.setattr(update_launchd_guard, "arm", lambda *_a: calls.append("guard"))
     monkeypatch.setattr(pause, "_discover_systemd", list)
     monkeypatch.setattr(pause, "_discover_launchd", lambda: [dict(job)])
     monkeypatch.setattr(pause, "_discover_bare", lambda _pids: ([], []))
@@ -360,7 +398,7 @@ def test_only_a_plist_the_restart_must_rewrite_can_refuse_the_update(launchd_pau
     if why == "another profile's":
         monkeypatch.setattr(gw, "get_launchd_label", lambda: "ai.hermes.gateway-work")
     assert pause.pause_at_commit_point() is None
-    assert "launchctl bootout" in calls and pause.gateways_paused()
+    assert "guard" in calls[:calls.index("launchctl bootout")] and pause.gateways_paused()
 
 
 @pytest.mark.platforms("posix")

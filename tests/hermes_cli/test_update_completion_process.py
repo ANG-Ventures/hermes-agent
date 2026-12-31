@@ -103,6 +103,8 @@ def transition(tmp_path):
         "    after_dependencies()\n"
         "    event('build', desktop=desktop)\n"
     )
+    (package / "update_launchd_verdict.py").write_text("def report(): return False\ndef settle_paused(token): pass\n",
+                                                       encoding="utf-8")
     (package / "update_launch_files.py").write_text(
         "from hermes_cli.probe import event\n"
         "def refresh_launch_files(): event('launch_files')\n"

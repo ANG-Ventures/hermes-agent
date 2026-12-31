@@ -350,19 +350,21 @@ def _prepare(
     *,
     reason: str = "restart",
     now: Optional[float] = None,
-    event: Optional[Dict[str, Any]] = None,
+    event: Any = None,
     admission: Optional[Dict[str, bool]] = None,
     transport_profile: Optional[str] = None,
     kept: bool = False,
     replaces: Collection[str] = (),
+    updates: Collection[str] = (),
 ) -> Optional[Tuple[Path, Dict[str, Any]]]:
     """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
-    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from.
+    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
+    ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
 
-    ``event`` is the ``event_fields`` dict of the parked MessageEvent; without
-    it the record replays as a plain user text message (version 1 shape).
+    ``event`` is the ``event_fields`` dict of the parked MessageEvent, or a call that makes it (on the
+    writing thread); without it the record replays as a plain user text message (version 1 shape).
     ``admission`` is ``admission_fields(source)``; it is stored MAC-bound (see
     the trust model above) and only restored when the MAC verifies.
     ``transport_profile`` names the bot that RECEIVED the follow-up (multiplex
@@ -372,6 +374,8 @@ def _prepare(
     """
     if not session_key or not isinstance(text, str):
         return None
+    if callable(event):
+        event = event()
     has_media = bool(isinstance(event, dict) and event.get("media_urls"))
     if not text.strip() and not has_media:
         return None
@@ -389,6 +393,10 @@ def _prepare(
     }
     if event is not None:
         record["event"] = event
+    if updates:
+        record["updates"] = list(updates)
+    if replaces:  # a process killed before it deletes those files must not leave the message twice
+        record["replaces"] = [Path(p).name.split(".")[0] for p in replaces]
     if isinstance(transport_profile, str) and transport_profile.strip():
         record["transport_profile"] = transport_profile.strip()
     if admission or "transport_profile" in record:
@@ -427,6 +435,8 @@ def _write(final: Path, content: Any) -> Optional[Path]:
         return final
     except Exception:
         logger.debug("restart follow-up spool write failed", exc_info=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
         return None
 
 

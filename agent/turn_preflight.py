@@ -82,10 +82,13 @@ def run_preflight_compression(
         _should_skip_model_call_for_reference_handoff, _sync_failover_system_message,
     )
     from agent.interrupt_control import take_back_undispatched_steers
+    from agent.turn_finalizer import _settle_leftover_steer
     from agent.turn_overflow import kept_unsent_result, leave_refusing_route, refusal_keeps_session
 
     def _done(action: str, result: Optional[dict[str, Any]] = None) -> PreflightGateVerdict:
         v.action, v.result = action, result
+        if result is not None:  # the turn ends here, past the finalizer: hand a leftover plain steer back
+            _settle_leftover_steer(agent, result)
         return v
 
     def _leave_or_keep() -> Optional[PreflightGateVerdict]:
@@ -117,7 +120,11 @@ def run_preflight_compression(
         return _done("break")
 
     def _exhausted() -> PreflightGateVerdict:
-        return _leave_or_keep() or _done("return", _provider_overflow_exhausted_result(
+        kept = _leave_or_keep()
+        if kept is not None:
+            return kept
+        take_back_undispatched_steers(agent, v.messages)  # before the result persists: no finalizer here either
+        return _done("return", _provider_overflow_exhausted_result(
             agent, v.messages, v.conversation_history, v.api_call_count, request_pressure_tokens,
             max_compression_attempts,
         ))
@@ -284,6 +291,7 @@ def run_preflight_compression(
     elif provider_overflow_preflight and _compression_cooldown:
         # Provider proved the request cannot fit and the compressor is unavailable:
         # don't resend; let the next user turn retry after cooldown.
+        take_back_undispatched_steers(agent, v.messages)  # this exit skips the finalizer, which does it
         agent._persist_session(v.messages, v.conversation_history)
         return _done("return", _compression_deferred_result(
             agent, v.messages, v.api_call_count, reason="transient_block"

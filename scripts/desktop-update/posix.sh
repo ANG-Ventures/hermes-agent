@@ -278,8 +278,9 @@ on_signal() {
 }
 
 # ── the commit point (contract C3) ──────────────────────────────────────────
-# `hermes update` exits 0 once committed, except an interrupt (130) or a parked
-# autostash (1) after the commit point, and a crash of a committed run. Its
+# `hermes update` exits 0 once committed, except an interrupt (130), a parked
+# autostash (1) or a launchd gateway that is down (1) after the commit
+# point, and a crash of a committed run. Its
 # receipt says which: the run's own receipt -- matched by the correlation id we
 # hand it, finalized (finished_at set) -- with outcome success | partial (the
 # user still has to act) | interrupted (Ctrl-C after the code moved). A
@@ -1338,7 +1339,10 @@ elif [ "$CODE" -ne 2 ] && update_committed_after_exit; then
   # Past the commit point: installed, with an owed follow-up (contract C3).
   FINAL_CODE=0 FINAL_MSG="Update complete." UPDATE_COMMITTED=1
   case "$RECEIPT_OUTCOME" in
-    partial) DONE_NOTE="Hermes was updated, but one step is left for you: your local source changes may still be parked in git stash. Run hermes update in a terminal for the exact commands." ;;
+    partial) UNFINISHED="$(printf '%s\n' "$OUT" | sed -n 's/^✗ Update not finished: //p' | tr -d '`' | head -n 1)"
+      # Printed by hermes_cli/update_launchd_verdict: names the gateway that is down and its command.
+      if [ -n "$UNFINISHED" ]; then DONE_NOTE="Hermes was updated, but one step is left for you: $UNFINISHED"
+      else DONE_NOTE="Hermes was updated, but one step is left for you: your local source changes may still be parked in git stash. Run hermes update in a terminal for the exact commands."; fi ;;
     interrupted) DONE_NOTE="Hermes was updated, but its post-update steps were interrupted. The next launch or hermes update finishes them." ;;
     *) DONE_NOTE="Hermes was updated, but hermes update exited with code $CODE afterwards. Run hermes update in a terminal to finish any remaining steps." ;;
   esac
