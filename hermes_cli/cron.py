@@ -4,6 +4,7 @@ import contextlib
 import importlib
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -1563,6 +1564,10 @@ def cron_runner(args) -> int:
         if action == "install":
             return cron_runner_plist.install(dry_run=bool(getattr(args, "runner_dry_run", False)))
         return getattr(cron_runner_plist, action)()
+    from hermes_cli import cron_runner_parent
+
+    if action is None and cron_runner_parent.LINK_ENV not in os.environ:
+        return cron_runner_parent.main()
     from cron import script_runner
 
     if action == "rearm":
