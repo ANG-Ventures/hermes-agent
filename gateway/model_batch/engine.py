@@ -293,6 +293,7 @@ class ModelBatches:
     async def _compress(self, row: Row, source: Any) -> None:
         """The chat's normal ``/compress``. One that fails does not stop the switch; the row says so."""
         from agent.conversation_compression_manual import MIN_MESSAGES, parse_compress_args
+        from agent.manual_compression_feedback import MANUAL_TRIGGER_CLAUSE
 
         entry = self._runner.session_store.entry_for(row.session_key)
         try:
@@ -306,7 +307,8 @@ class ModelBatches:
             row.compressed = f"no: {type(exc).__name__}: {exc}"
             return
         row.tokens_before, row.tokens_after = outcome.before_tokens, outcome.after_tokens
-        row.compressed = "yes" if outcome.status == "compressed" else f"no: {_first_line([outcome.text])}"
+        why = _first_line([outcome.text]).removeprefix("🗜️ ").replace(MANUAL_TRIGGER_CLAUSE, "")  # nobody typed it
+        row.compressed = "yes" if outcome.status == "compressed" else f"no: {why}"
         if (entry := self._runner.session_store.entry_for(row.session_key)) is not None:
             row.session_id = entry.session_id  # a compaction can continue the chat under a new id
 

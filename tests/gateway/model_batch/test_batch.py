@@ -211,6 +211,14 @@ async def test_compress_runs_before_the_switch_and_reports_both_sizes(rig, monke
     assert seen == [(a, None)] and rig.pinned(a) == "gpt-5.5"
     assert "compressed yes 90,000 -> 12,000 tokens" in table(view(batch))
 
+    async def refuse(*_a):
+        return SimpleNamespace(status="noop", text="🗜️ No changes (manual — you ran /compress)", before_tokens=None, after_tokens=None)
+
+    await rig.revert()
+    monkeypatch.setattr(rig.runner, "_run_manual_compression_outcome", refuse)
+    batch = await rig.run(a, *TO, "--compress")
+    assert batch.rows[0].compressed == "no: No changes" and rig.pinned(a) == "gpt-5.5"
+
 
 @pytest.mark.asyncio
 async def test_the_slash_command_lists_first_and_moves_only_after_the_answer(rig, monkeypatch):
