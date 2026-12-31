@@ -412,11 +412,13 @@ def _had(rows, at):
     return had
 
 
-def _child(rows, at, sources, parks):
+def _child(every, repo, at, sources, parks):
     """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the one that
     replaced it: the successor its last park names, or without a park (events are pruned) the only one the card had
-    when it was superseded. Once the PR has merged, no later one takes up its wait."""
-    every, prs = rows, {row.pr for row in _had(rows, at)}
+    when it was superseded. Once the PR has merged, no later one takes up its wait. ``repo``: the line is about a PR
+    of that one, but a park can name a successor in another."""
+    rows = [row for row in every if repo in (None, row.pr[0])]
+    prs = {row.pr for row in _had(rows, at)}
     while len(prs) == 1:
         pr, = prs
         if pr in sources:
@@ -459,7 +461,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             late = ()
             if then and all(row.ended is not None and not row.replaced for row in then):
                 last = max(row.ended for row in then)
-                late = set(sources) - {row.pr for row in history if row.since <= last}
+                late = set(sources) - {row.pr for row in history if row.since <= last and (row.ended is None or row.ended >= said_at)}
             made += _stack(c, target, sources, by, _written_as(proof), head=parent[3].lower(), late=late,
                            local=local, replay=replay, changed=changed)
             continue
@@ -475,8 +477,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target and repo in (None, row.pr[0])],
-                                    said_at, sources, _parks(c, tid))
+                    source = _child([row for row in history if row.pr != target], repo, said_at, sources, _parks(c, tid))
                 if source is None:
                     continue
             else:

@@ -1745,3 +1745,35 @@ def test_the_answers_about_recorded_prs_are_asked_only_for_cards_with_a_line(boa
     post(c, tid, 'lands-after: #7')
     assert rebuild('--rate', '6000') == 0
     assert github.asked == [11]
+
+
+def test_the_wait_follows_a_named_successor_through_another_repo(board, monkeypatch):
+    """Prism 1a7e4819f548: the search went on in the repo of the line only, so the second park was not seen."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    home = 'ANG-Ventures/hermes-home#13'
+    linked(c, tid, 11, at=5)
+    c.execute("UPDATE card_prs SET ended_at=20,end_reason='superseded'")
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+              "VALUES(?,'ang-ventures/hermes-home',13,'implements','handback',20,25,'superseded')", (tid,))
+    linked(c, tid, 12, at=25)
+    linked(c, tid, 14, at=25)   # without the event it would be #12 or #14
+    for at, closed, successor in (20, PR, home), (25, home, PR[:-2] + '12'):
+        event(c, tid, 'routed_pr_superseded', at, targets=[dict(closed=closed, successor=successor)])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+@pytest.mark.parametrize('ended, waits', [(5, []), (12, [(20, 7)])])
+def test_a_pr_given_back_late_gets_the_stack_wait_only_if_the_card_had_it_since_the_line(board, monkeypatch, ended, waits):
+    """Prism 4b30fb0da47a: a row that had ended before the line counted as well."""
+    c, tid = board
+    merged(monkeypatch, 11, 15)
+    linked(c, tid, 20)
+    c.execute("UPDATE card_prs SET ended_at=?,end_reason='reassigned'", (ended,))
+    linked(c, tid, 11, at=6)
+    linked(c, tid, 20, at=30, source='verb')
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
