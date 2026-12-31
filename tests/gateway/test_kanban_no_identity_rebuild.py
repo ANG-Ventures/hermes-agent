@@ -27,3 +27,29 @@ def test_budgets_survive_without_mirror(request):
     assert restarted.claim(second["key"], second)
     assert (restarted.retries(board.tid), second["blocked_budget_exhausted"]) == (1, True)
 
+
+def test_board_copy_does_not_carry_gateway_state(request, tmp_path):
+    import sqlite3
+    import tarfile
+    from contextlib import closing
+
+    from hermes_cli import kanban_transfer
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    claim = entry(board)
+    switch(board.home, owed_wakes="shadow")
+    assert bw.BoomerangWakeState().claim(claim["key"], claim)
+    assert board.sql("SELECT count(*) FROM boomerang_shadow") == [(1,)]
+    switch(board.home, owed_wakes="on")
+    state = bw.BoomerangWakeState()
+    assert state.bump_retry(board.tid) == 1
+    archive = kanban_transfer.export_board("default", str(tmp_path / "out"))["archive"]
+    with tarfile.open(archive) as bundle:
+        member = next(m for m in bundle if m.name.endswith("/kanban.db"))
+        snapshot = tmp_path / "snapshot.db"
+        snapshot.write_bytes(bundle.extractfile(member).read())
+    with closing(sqlite3.connect(snapshot)) as conn:
+        counts = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                  for name in ("owed_wakes", "boomerang_shadow", "boomerang_imports")}
+    assert not any(counts.values()), counts
