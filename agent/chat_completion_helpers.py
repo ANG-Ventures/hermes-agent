@@ -33,6 +33,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.served_model import forget_duet_served_model, note_duet_served_model
 from agent.errors import EmptyStreamError, ProviderStreamParseError
 from agent.notice_text import NoticeKind, NoticeText
 from agent.confab_notice import (
@@ -730,6 +731,7 @@ def _record_successful_api_call(
     # drop or mis-gate this call's ledger row.
     _route = _serving_route(agent, dispatch)
     provider = _route["provider"].strip().lower()
+    note_duet_served_model(agent, response, provider)
     if "seat_attribution" in pool_capabilities(provider) and not hasattr(response, "pool_headers"):
         _note_api_call_recording_failure(agent)
         logger.warning(
@@ -2230,6 +2232,7 @@ def interruptible_api_call(agent, api_kwargs: dict, *, dispatch: Optional[dict] 
     per-request client (interrupts close only that one); a stale-call detector
     kills the connection and raises so the main retry loop can back off / rotate
     credentials / fall back."""
+    forget_duet_served_model(agent)
     # Nested-pool contexts (cron, delegated children) wedge on a worker thread
     # (#62151): run inline. See should_use_direct_api_call.
     # One fresh correlation id per HTTP attempt (bridge lanes only); the ledger
@@ -5511,6 +5514,7 @@ class _StreamingCall(StreamingWaitMonitor):
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
+            duet_receipt.note_chunk(chunk, self._attempt_duet_headers)
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
                 usage_obj = usage if usage and (usage_obj is None or has_chat_usage_counts(usage)) else usage_obj  # {} never replaces counts
@@ -6486,6 +6490,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     streaming codex runner; cron turns and delegated children run inline."""
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+    forget_duet_served_model(agent)
     if agent.api_mode == "codex_responses":
         return _stream_codex_passthrough(agent, api_kwargs, on_first_delta)
     if agent.api_mode == "bedrock_converse":
