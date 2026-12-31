@@ -260,7 +260,7 @@ async def test_a_queued_message_still_opens_the_file_it_names(tmp_path, files, o
 def test_an_api_request_keeps_no_number_in_its_text_or_history(masking):
     with _setting(masking):
         text, history = inbound_record.client_words([{"type": "text", "text": CARD}], [
-            {"role": "user", "content": CARD}, {"role": "assistant", "content": "ok"}])
+            {"role": "user", "content": CARD, "api_content": CARD}, {"role": "assistant", "content": "ok"}])
     assert (VISA in json.dumps([text, history])) is not masking
     assert history[1] == {"role": "assistant", "content": "ok"}
 
