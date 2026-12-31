@@ -262,7 +262,7 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
-# (board, card, delegation) of each boomerang wake an agent run started on in this process (t_b43bcc62).
+# (board, card, delegation) of each boomerang wake an agent run of this process asked the model about (t_b43bcc62).
 _IN_TURN: dict = {}
 _MEMO_MAX = 4096
 
@@ -353,16 +353,21 @@ def _remember(memo: dict, key: Any, value: Any) -> None:
     memo[key] = value
 
 
-def note_in_turn(event: Any) -> None:
-    """An agent run starts on *event*: each boomerang wake it carries has its turn. Acceptance and release prove less:
-    a queue, a stop or a drain can still lose the wake after them."""
-    for card in (getattr(event, "metadata", None) or {}).get(META_KEY) or ():
-        if card.get("delegation_id"):
+def note_in_turn(event: Any, result: Any) -> None:
+    """The agent run on *event* ended with *result*: each boomerang wake it carries had its turn if the run made a
+    model call. Less is no proof: a queue, a stop, a model route or a session lease can still refuse the wake after
+    the session accepted it, the last ones inside the run (it then reports no call)."""
+    if not (isinstance(result, dict) and result.get("api_calls")):
+        return
+    cards = (getattr(event, "metadata", None) or {}).get(META_KEY)
+    for card in cards if isinstance(cards, list) else ():
+        if isinstance(card, dict) and card.get("delegation_id"):
             _remember(_IN_TURN, (card.get("board") or "", card.get("task_id"), card["delegation_id"]), True)
 
 
 def was_in_turn(board: Optional[str], task_id: str, delegation_id: str) -> bool:
-    """False also means not known: a restart empties the memo, and a wake folded into another one leaves no mark."""
+    """False also means not known: the run has not ended or ran on another computer, a restart emptied the memo, or
+    the wake was folded into another one."""
     return (board or "", task_id, delegation_id) in _IN_TURN
 
 

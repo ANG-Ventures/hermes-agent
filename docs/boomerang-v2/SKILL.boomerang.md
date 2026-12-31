@@ -176,7 +176,7 @@ unless the wake needs human judgment.
   wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
   …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
   yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
-  delivered to this session` → nothing was lost; a turn started on the wake here (`…delivered to the card's owner session,
+  delivered to this session` → nothing was lost; a turn ran on the wake here (`…delivered to the card's owner session,
   not to this chat`: in the owner's chat, this one is only subscribed). `…; the wake was handed over to this session;
   whether a turn ran on it is not known` → the session accepted the wake, which can still be lost in its queue (a stop, a
   crash): if no turn on the card follows, read the card. This is the usual form, because the line is posted right after

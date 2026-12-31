@@ -1520,7 +1520,7 @@ def _s4_redispatch_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_pat
 
 
 S4_CUT_DELIVERED = "helper cut by a gateway restart (retry spent); the wake was delivered to this session"
-#: The same, posted before a turn had started on the wake (the usual case: the line follows the acceptance at once).
+#: The same, posted before a turn had run on the wake (the usual case: the line follows the acceptance at once).
 S4_CUT_HANDED_OVER = S4_CUT_DELIVERED.replace("delivered", "handed over")
 
 

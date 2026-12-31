@@ -595,7 +595,7 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 
 LOST_PREFIX = "⚠️ boomerang-wake lost "
 DELIVERED = "the wake was delivered"   # of a ``delivered_line``: ``_handed_over`` takes it back without proof of a turn
-NOT_HERE = ", not to this chat"
+TO_HERE = " to this session"
 # limit-reason: two local reads take ms; the same reads of a board on another computer may take 600 s each (CALL_S)
 WORDING_WAIT_S = 10.0
 
@@ -607,11 +607,11 @@ def lost_lines(task_id: str, reason: str) -> dict:
     why = reason.removeprefix("gateway restart, ")
     cut = why != reason
     delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                 f"({why}); {DELIVERED} to ")
+                 f"({why}); {DELIVERED}")
     return {
         "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-        "delivered_line": delivered + "this session",
-        "delivered_away_line": delivered + "the card's owner session" + NOT_HERE}
+        "delivered_line": delivered + TO_HERE,
+        "delivered_away_line": delivered + " to the card's owner session, not to this chat"}
 
 
 def _route_is_home(runner: Any, handback: dict) -> bool:
@@ -683,7 +683,7 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
         delivered = handback.get("delivered_line") if arrived else None
         away = handback.get("delivered_away_line") if arrived else None
         if away and not (here := await _for_wording(_route_is_home, runner, handback, unread=None)):
-            delivered = away if here is False else away.removesuffix(NOT_HERE)
+            delivered = away if here is False else delivered.removesuffix(TO_HERE)   # unread: names no session
         later = ""
         if str(handback.get("line") or "").startswith(LOST_PREFIX):
             later = await _for_wording(_later_wake, state, handback, unread="")
