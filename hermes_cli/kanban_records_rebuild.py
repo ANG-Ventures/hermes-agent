@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_cli import kanban_actors, kanban_event_status, kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_db_waits, kanban_event_status, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -247,15 +247,21 @@ def _note_cycle(c, tid, had):
     c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)", (now['id'], was, json.dumps(dict(now))))
 
 
-def _handed(c, tid):
+def _handed(c, tid, recorded=None):
     """``(reviewer, in_review)`` of the card's newest hand-over. An assignment says which status it was made in. That
     counts more than the order of the events: the one that took the card out of review may be pruned, and then the order
-    shows the builder an operator named while the review waited as its next reviewer."""
+    shows the builder an operator named while the review waited as its next reviewer. ``recorded``: the reviewer the
+    records name, who stands when nothing older than such an assignment is left: it may have replaced another builder."""
     from hermes_cli import kanban_db as kb
 
     outside, back = None, False
-    for event, kind, payload in c.execute(f"SELECT id,kind,payload {reviews._EVENTS} ('assigned','review_requested') "
+    for event, kind, payload in c.execute(f"SELECT id,kind,payload {reviews._EVENTS} ('assigned','review_requested','reopened') "
                                           'ORDER BY id DESC', (tid,)):
+        if kind == 'reopened':
+            said = kb._json_dict(payload)
+            if said.get('to_status') == 'review' and said.get('assignee'):   # it named the reviewer itself
+                break
+            continue
         if kind == 'review_requested':
             if outside is None and reviews.brought_back(c, tid, event):   # the wake of a review assigns nobody
                 back = True
@@ -264,6 +270,9 @@ def _handed(c, tid):
         if kanban_event_status.status_after(payload) not in _WAITS:
             break
         outside = kb._json_dict(payload)
+    else:
+        if outside is not None and not back and recorded:
+            return recorded, False
     if outside is None:
         return kb._event_reviewer(c, tid), kb._review_cycle_scan(c, tid)[1]
     return (not back and outside.get('from')) or kb._event_reviewer(c, tid), False
@@ -328,18 +337,18 @@ def _cycle_at(c, tid, cid, at):
 
 def _review_block(c, tid):
     """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
-    the card's last status move, tells whether it stopped a review: 'seed', 'gone' (too little is left to seed from) or None."""
+    the card's last status move, tells whether it stopped a review: 'seed', 'lost' (an unblock brings it back),
+    'gone' (too little is left to seed from) or None."""
     from hermes_cli import kanban_db as kb
 
     event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
                             'sendback', 'completed', 'reopened')
     row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
     if row is None:   # its event was pruned
-        # The claim's event is older, so gone too: the run says itself what it was for.
-        role = c.execute("SELECT r.role FROM task_status_audit a LEFT JOIN task_runs r ON r.id=a.old_run_id WHERE a.task_id=? AND "
-                         "a.new_status='blocked' AND a.old_status!='blocked' ORDER BY a.id DESC LIMIT 1", (tid,)).fetchone()
-        return 'gone' if (reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize)
-                          or role and role[0] == 'review') else None
+        if not reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize):
+            return None
+        # With records.waits on, a wait row that is left brings the review back by itself.
+        return 'lost' if kanban_db_waits.pruned_resume(c, tid) == 'review' else 'gone'
     if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return None
     was = (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
@@ -356,7 +365,7 @@ def _review(c, tid, status, assignee, created):
             or parked and kb._event_resume(c, tid) == 'review'):
         block = _review_block(c, tid) if status == 'blocked' else None
         # The records know the review, and go on with it once the switch is on. Only its stamp can be out of date.
-        recorded = block == 'gone' and kb._cycle_resume(c, tid) == 'review'
+        recorded = block in ('gone', 'lost') and kb._cycle_resume(c, tid) == 'review'
         if block != 'seed' and not recorded:
             return block
     had = kb._last_cycle(c, tid)
@@ -377,13 +386,14 @@ def _review(c, tid, status, assignee, created):
     given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
     if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
-        was, (reviewer, in_review) = _stamp(c, tid), _handed(c, tid)
+        same = had and had[0] == kb._last_cycle(c, tid)[0]
+        was, (reviewer, in_review) = _stamp(c, tid), _handed(c, tid, had['reviewer'] if same else None)
         reviews._assignment(c, tid, reviews._Seen(given, 0, status), in_review)
         c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
                   'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was THEN was ELSE excluded.was END,wrote=excluded.wrote',
                   (was, _stamp(c, tid), tid))
         # A new row has its reviewer. An older one follows the hand-over the stamp is about.
-        if had and had[0] == kb._last_cycle(c, tid)[0] and reviewer:
+        if same and reviewer:
             c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))
     return None if kb._row_get(kb._last_cycle(c, tid), 'implementer') else 'unnamed'
 
