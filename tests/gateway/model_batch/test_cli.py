@@ -8,7 +8,7 @@ import pytest
 
 from gateway.control_socket import GatewayControlServer
 from gateway.model_batch.surfaces import VERB, control_verb
-from tests.gateway.model_batch.test_batch import A, OWNER, TO, _Batch, _src
+from tests.gateway.model_batch.test_batch import A, B, OWNER, TO, _Batch, _src
 from hermes_cli.main import _build_cli_parser
 from hermes_cli.sessions_set_model import cmd_set_model
 
@@ -56,6 +56,12 @@ async def test_the_cli_moves_a_chat_through_the_gateway_and_puts_it_back(rig, mo
     assert "1 not put back" in (out := capsys.readouterr().out) and "the lane is down" in out
     monkeypatch.setattr(rig.runner, "_handle_model_command", real)
     assert await asyncio.to_thread(cmd_set_model, _args("--revert")) == 0 and rig.pinned(a) is None
+
+    # Another chat of the batch that failed is not a failure of this revert.
+    b = await rig.chat(_src(B))
+    batch = await rig.run(a, b, *TO)
+    next(row for row in batch.rows if row.session_key == b).state = "failed"
+    assert await asyncio.to_thread(cmd_set_model, _args("--revert")) == 0
 
     assert await asyncio.to_thread(cmd_set_model, _args("20990101_nope", *TO)) == 2
     assert "no live session 20990101_nope" in capsys.readouterr().err

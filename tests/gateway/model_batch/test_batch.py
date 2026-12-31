@@ -148,7 +148,7 @@ async def test_a_revert_cancels_a_chat_that_was_still_waiting(rig):
 
 
 @pytest.mark.asyncio
-async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig):
+async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig, monkeypatch):
     a, _ = await rig.two_chats()
     batch = await rig.run(a, *TO)
     await rig.runner._handle_model_command(_event("/model later-pick", _src(A)))
@@ -161,6 +161,16 @@ async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig):
     store.set_model_override(a, {**store.get_model_override(a), "alias": "spare"})
     await rig.revert()
     assert _states(batch) == {a: "kept"} and store.get_model_override(a)["alias"] == "spare"
+
+    # ... and one that the batch itself landed on goes back.
+    from hermes_cli import model_switch
+    await rig.runner._handle_model_command(_event("/model reset", _src(A)))
+    real = model_switch.switch_model
+    monkeypatch.setattr(model_switch, "switch_model", lambda **kw: _aliased(real(**kw), "spare"))
+    batch = await rig.run(a, *TO)
+    assert batch.rows[0].to_alias == "spare"
+    await rig.revert()
+    assert _states(batch) == {a: "reverted"} and rig.pinned(a) is None
 
 
 @pytest.mark.asyncio
@@ -331,6 +341,17 @@ async def test_a_list_posted_where_others_read_names_no_direct_chat(rig, monkeyp
     line = "/model-batch --all-active --model gpt-5.5 --provider openrouter --dry-run"
     in_group = await rig.runner._handle_model_batch_command(_event(line, _src(A)))
     assert "Lab results" not in in_group and "Looper" in in_group and "2 to move" in in_group
+    asked = {}
+
+    async def confirm(**kw):
+        asked.update(kw)
+
+    monkeypatch.setattr(rig.runner, "_request_slash_confirm", confirm)
+    await rig.runner._handle_model_batch_command(_event(line.replace("--dry-run", "--reason x"), _src(A)))
+    await asked["handler"]("once")
+    await _wait_for(lambda: rig.sent_with("2 switched"), "the result")
+    assert rig.sent_with("Looper") and not rig.sent_with("Lab results")
+    await rig.revert()
     in_direct = await rig.runner._handle_model_batch_command(_event(line, _src()))
     assert "Lab results" in in_direct and "Looper" in in_direct
 
@@ -420,6 +441,11 @@ async def test_a_lane_move_checks_the_model_each_chat_keeps(rig, monkeypatch):
 
 def _named(result, model):
     result.new_model = model
+    return result
+
+
+def _aliased(result, alias):
+    result.resolved_via_alias, result.alias_endpoint_applied = alias, True
     return result
 
 
