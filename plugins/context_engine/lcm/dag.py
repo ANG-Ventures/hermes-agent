@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from . import homes
 from .moved_rows import MovedRows, delete_in_steps
 from .sqlite_util import guard_connection
 from .db_bootstrap import (
@@ -238,9 +239,10 @@ class SummaryDAG:
             CREATE TABLE IF NOT EXISTS lcm_deleted_messages (store_id INTEGER PRIMARY KEY);
             -- The deleted chats that still have a node here, because it also covers a living chat.
             CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
-            -- The homes whose engines opened this file, and under which path.
+            -- The homes that use this file, and under which path (``homes.py``).
             CREATE TABLE IF NOT EXISTS lcm_homes (
-                home TEXT NOT NULL, store_path TEXT NOT NULL, PRIMARY KEY (home, store_path)) WITHOUT ROWID;
+                home TEXT NOT NULL, store_path TEXT NOT NULL, home_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (home, store_path)) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -250,6 +252,8 @@ class SummaryDAG:
         repair = ensure_external_content_fts(conn, index)
         migrate_once(conn)
         self._ensure_source_window_columns()
+        add_column_if_missing(conn, {row[1] for row in conn.execute("PRAGMA table_info(lcm_homes)")}, "home_id",
+                              "ALTER TABLE lcm_homes ADD COLUMN home_id TEXT NOT NULL DEFAULT ''")
         conn.commit()
         opening.finish(index, repair)
         ensure_lcm_file_permissions(self.db_path)
@@ -281,28 +285,15 @@ class SummaryDAG:
     # -- Whose file this is ---------------------------------------------------
 
     def note_home(self, hermes_home: str) -> None:
-        """Every engine names its home before it writes a message, so ``other_homes`` misses none. "" notes nothing: a
-        script's engine has no home, and one that only deletes is no user of the file."""
-        home, path = os.path.realpath(hermes_home), os.path.realpath(self.db_path)
-        if not hermes_home or not os.path.exists(path):  # an in-memory database has no second home
-            return
+        """Every engine names its home before it writes a message, so ``other_homes`` misses none. "" names only the
+        profiles set to this file: a script's engine has no home, and one that only deletes is no user of the file."""
         with self._db_lock:
-            conn = self._conn
-            assert conn is not None
-            if not conn.execute("SELECT 1 FROM lcm_homes WHERE home = ? AND store_path = ?", (home, path)).fetchone():
-                conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES(?, ?)", (home, path))
-                conn.commit()
+            assert self._conn is not None
+            homes.note(self._conn, self.db_path, hermes_home)
 
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
-        """The other homes that use the file. One that two homes used is still theirs where it was moved or copied to; one
-        that a single home used is not."""
-        path = os.path.realpath(db_path)
-        homes_at: dict[str, set[str]] = {}
-        for noted, at in conn.execute("SELECT home, store_path FROM lcm_homes"):
-            homes_at.setdefault(at, set()).add(noted)
-        others = {home for at, homes in homes_at.items() if at == path or len(homes) > 1 for home in homes}
-        return sorted(others - {os.path.realpath(hermes_home)})
+        return homes.others(conn, db_path, hermes_home)
 
     # -- Write --------------------------------------------------------------
 

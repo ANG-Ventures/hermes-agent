@@ -173,15 +173,12 @@ def ask_before_a_copy(command_line: str, engine: Any) -> tuple[list[str], str]:
 
 def _live_databases(home: Path) -> list[Path]:
     """This profile's lcm.db first, then every other profile's, also where its ``.env`` sets LCM_DATABASE_PATH."""
-    from agent.secret_scope import build_profile_secret_scope
-    from hermes_constants import get_default_hermes_root
-
     from .config import LCMConfig
+    from .homes import named_store, profile_homes
 
-    root = get_default_hermes_root()
     own = Path(LCMConfig.from_env().database_path_for(str(home)) or home / "lcm.db")
-    homes = [home, root, *(one for one in root.glob("profiles/*") if one.is_dir())]
-    moved = [path for one in homes if (path := build_profile_secret_scope(one).get("LCM_DATABASE_PATH"))]
+    homes = [home, *profile_homes()]
+    moved = [path for one in homes if (path := named_store(one))]
     return [own, *(one / "lcm.db" for one in homes), *map(Path, moved)]
 
 

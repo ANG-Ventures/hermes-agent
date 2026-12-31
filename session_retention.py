@@ -137,8 +137,12 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
 
 
 def _chats_of(home: str, session_ids: Collection[str]) -> set[str]:
-    """Which of *session_ids* another home has a chat of. None when it is not there any more, or never had a chat."""
+    """Which of *session_ids* another home has a chat of. None when it never had a chat, or was deleted as a profile."""
+    from hermes_constants import named_profile_is_deleted
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    if session_ids and not os.path.isdir(home) and not named_profile_is_deleted(home):
+        raise RuntimeError(f"{home}, which uses the same file, cannot be found, so its chats are not known (if its disk is "
+                           "not mounted, mount it; if it is gone for good, make an empty folder there)")
     path = store_location(profile_scope(home=Path(home)))
     if not session_ids or path is None or not path.exists():
         return set()
