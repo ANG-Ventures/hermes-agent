@@ -4,7 +4,8 @@ the claims, handbacks and dead letters are rows of ``owed_wakes`` on their card'
 Both modes ask the boards while they hold ``ah._LOCK``, several calls to a hold; for a board on another computer each is
 an ssh call. All calls of one hold share one deadline, ``CALL_S`` from its read: what is left of it is the limit of the
 next call, and past it none is sent. In *on* the read or write then fails as when the home does not answer; in
-shadow it is a ``record_mismatch`` line and the files go on."""
+shadow it is a ``record_mismatch`` line, the files go on, and the next read records again what was not (``_CUT``).
+A retry starts from the beginning, so the number of calls of a hold may grow with the boards, never with the claims."""
 from __future__ import annotations
 
 import copy
@@ -58,6 +59,8 @@ def _is_open(change):
 
 #: Shadow: the events this process compared once, so a claim older than the switch is recorded, not reported.
 _COMPARED: set = set()
+#: Shadow: the events whose last record failed or was cut. Their rows are old, which is no mismatch.
+_CUT: set = set()
 
 
 class RowState(ah.BoomerangWakeState):
@@ -126,21 +129,44 @@ class RowState(ah.BoomerangWakeState):
             if item.get('claim'):
                 board, task, event = key.split('|')
                 boards.setdefault(board, []).append([task, int(event)])
-        older, unmirrored = {}, self.path in wake_queue.UNMIRRORED
+        older, seen, unmirrored = {}, set(), self.path in wake_queue.UNMIRRORED
         for board, events in boards.items():
             rows = self._op('boom_read', board, events=events)
             for (task, event), row in zip(events, rows, strict=True):
                 key = ah.claim_key(board, task, event)
                 differs = (row or {}).get('claim') != self.before[key]['claim']
-                if differs and (unmirrored or row is None and (self.path, key) not in _COMPARED):
+                if not differs:
+                    _CUT.discard((self.path, key))   # the cut call did write it
+                if differs and (unmirrored or (self.path, key) in _CUT
+                                or row is None and (self.path, key) not in _COMPARED):
                     older[key] = copy.deepcopy(self.before[key])
                 elif differs and (self.path, key, 'told') not in _COMPARED:
                     _COMPARED.add((self.path, key, 'told'))
                     logger.warning('record_mismatch name=owed_wakes key=%s boomerang', key)
-                _COMPARED.add((self.path, key))
+                seen.add((self.path, key))
         if older:
-            self._commit(older)
+            self._record(older)
+        _COMPARED.update(seen)   # not before: a cut above leaves a claim without a row as new as it was
         wake_queue.UNMIRRORED.discard(self.path)
+
+    def _record(self, events):
+        """Shadow: the rows of these events. Until all are written, each is one that a cut may have left old."""
+        marks = {(self.path, key) for key in events}
+        _CUT.update(marks)
+        self._commit(events)
+        _CUT.difference_update(marks)
+
+    def _by_event_rows(self, keys):
+        """*On*: key -> its rows, the closed ones too; no entry without one. One call to each board."""
+        boards, found = {}, {}
+        for key in keys:
+            boards.setdefault(key.split('|')[0], []).append(key)
+        for board, asked in boards.items():
+            closed = [[task, int(event)] for _, task, event in (key.split('|') for key in asked)]
+            rows = self._op('boom_read', board, closed=closed)
+            if rows:   # None: the board is gone
+                found.update((key, of) for key, of in zip(asked, rows, strict=True) if of)
+        return found
 
     def _append_archive(self, records):
         super()._append_archive(records)
@@ -179,11 +205,8 @@ class RowState(ah.BoomerangWakeState):
             result = self._op('boom_read', board)
             if result:
                 rows.extend(result[1])
-        for key in keys:
-            board, task, event = key.split('|')
-            found = self._op('boom_read', board, event=[task, int(event)])
-            if found:
-                rows.extend(found[1])
+        for of in self._by_event_rows(keys).values():
+            rows.extend(of)
         data = hot
         mirror = _by_event(data)
         data.update({'claims': {}, 'handbacks': {}, 'dead_letters': {}, ROWS_MARK: True})
@@ -208,17 +231,15 @@ class RowState(ah.BoomerangWakeState):
         # indication that a terminal archive append is still owed. Check only
         # missing mirror events, never scan the archive or replay a stale send.
         repair = []
-        for k, item in mirror.items():
-            if k in self.before:
-                continue
-            board, task, event = k.split('|')
-            found = self._op('boom_read', board, event=[task, int(event)])
+        left = {k: item for k, item in mirror.items() if k not in self.before}
+        found = self._by_event_rows(left)
+        for k, item in left.items():
             # A settled notifier can own the row, leaving only the legacy
             # mirror as evidence of the helper's terminal outcome.
-            closed = found[1][0][3].get('claim') if found and found[1] else item.get('claim')
+            closed = found[k][0][3].get('claim') if k in found else item.get('claim')
             if closed and closed.get('state') == ah.STATE_TERMINAL:
                 repair.append({f: v for f, v in closed.items() if f in ah.TERMINAL_FIELDS})
-            if not (found and found[1]) and (item['handbacks'] or item['dead_letters']):
+            if k not in found and (item['handbacks'] or item['dead_letters']):
                 # Hard deletion cascades to owed_wakes. Preserve the payload
                 # without attempting delivery to a former owner.
                 self._retire(k, item, data)
@@ -248,7 +269,7 @@ class RowState(ah.BoomerangWakeState):
             self.closing = set()
             super()._write(data)
             try:
-                self._commit(self._changes(self._open_events(data)))
+                self._record(self._changes(self._open_events(data)))
             except Exception as exc:
                 logger.warning('record_mismatch name=owed_wakes key=%s boomerang: %s', self.profile, exc, exc_info=True)
             self.closing = set()
