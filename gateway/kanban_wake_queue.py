@@ -261,7 +261,7 @@ async def back_in_line(runner: Any, state: Any, claims: dict, run: Callable[[Any
     await refresh_cap()
     entries = [e for e in await asyncio.to_thread(_free_slots, state, keys) if not ah._alive(e["key"])]
     for entry in sorted(entries, key=lambda e: float(e["queued_at"])):
-        ah._INFLIGHT[entry["key"]] = asyncio.ensure_future(run_queued(runner, entry, state, run))
+        ah.track(entry["key"], run_queued(runner, entry, state, run))
     logger.info("kanban boomerang-wake: %d waiting wakes back in line", len(entries))
     return {e["key"] for e in entries}
 
