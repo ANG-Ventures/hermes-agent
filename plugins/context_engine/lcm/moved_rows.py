@@ -24,7 +24,7 @@ ARCHIVE_NAME = "lcm-archive.db"
 #: How long a delete waits for another writer of either file.
 LOCK_WAIT_S = 1.0
 #: The write lock is held for about this long at a time: one delete of a 100,000-message chat held it for 4.4 s.
-STEP_S = 0.04
+STEP_S = 0.02
 _STEP_ROWS = 5
 
 

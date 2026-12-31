@@ -11,7 +11,6 @@ from gateway.run_housekeeping_disk import housekeeping_settled_results
 from plugins.context_engine.lcm import index_pass
 from plugins.context_engine.lcm.dag import build_nodes_fts_spec
 from plugins.context_engine.lcm.store import build_message_fts_spec
-from tests.context_engine.test_lcm_delete_owed import chats  # noqa: F401 -- the fixture
 from tests.fixtures.storage_holder import raw_holder
 from hermes_cli import sessions_cmd
 
