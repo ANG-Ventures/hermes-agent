@@ -155,7 +155,8 @@ def test_an_address_keeps_its_query_and_an_address_under_a_secret_name_stays():
     text = ("token_url: https://auth.example.com/oauth2/token\n"
             "callback: https://app.example.com/cb?access_token=Abc123Def456Ghi789&state=x1\n"
             "open_token=https://app.example.com/start?session_key=Abc123Def456Ghi789\n")
-    assert redact_terminal_output(text, "cat ~/.hermes/config.yaml", force=True) == text
+    shown = text.replace("?access_token=Abc123Def456Ghi789", "?access_token=***")  # agent/redaction/url_params.py
+    assert redact_terminal_output(text, "cat ~/.hermes/config.yaml", force=True) == shown
 
 
 def test_ordinary_output_with_a_web_address_is_unchanged():
