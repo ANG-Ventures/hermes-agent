@@ -1,4 +1,5 @@
 """D2 Z1: the wait and requirement rows are the only record; card text places, holds and releases nothing."""
+import argparse
 import ast
 import json
 import re
@@ -8,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_headroom, kanban_host_capabilities as khc
+from hermes_cli import kanban_continuation as cont, kanban_db_attrs as attrs, kanban_db_dispatch as dispatch
+from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import kanban_overlap as overlap, kanban_pr_gate as gate, record_switch
 from hermes_cli.kanban_db_dispatch import check_respawn_guard as guard
 from tests.hermes_cli import kanban_records_board as rec
@@ -96,6 +99,59 @@ def test_ssh_sudo_without_its_row_is_refused(board, fields):
 def test_ssh_sudo_with_its_row_is_stored(board, body, fields):
     tid = kb.create_task(board, title="t", body=body, typed_attrs=kb.card_flags(fields))
     assert not kb.ssh_root_problem(board, tid, body + "\nmore") and kb.edit_task(board, tid, body=body + "\nmore")
+
+
+@pytest.mark.parametrize("verb,reply", [
+    ("specify", {"title": "t", "body": SSH}), ("decompose", {"fanout": False, "title": "t", "body": SSH})])
+def test_a_refused_text_does_not_end_the_sweep(board, monkeypatch, capsys, verb, reply):
+    from hermes_cli import kanban, kanban_decompose, kanban_specify
+
+    bad, good = (kb.create_task(board, title=name, triage=True, assignee="alpha") for name in ("bad", "good"))
+    for mod in (kanban_specify, kanban_decompose):
+        monkeypatch.setattr(mod, "_call_aux", lambda verb, tid, **_: (
+            json.dumps(reply if tid == bad else {**reply, "body": "work"}), ""))
+    parser = argparse.ArgumentParser()
+    kanban.build_parser(parser.add_subparsers())
+    args = parser.parse_args(["kanban", verb, "--all", "--json"])
+    assert getattr(kanban, f"_cmd_{verb}")(args) == 0
+    said = {row["task_id"]: row for row in map(json.loads, capsys.readouterr().out.splitlines())}
+    assert not said[bad]["ok"] and "--requires nas-admin" in said[bad]["reason"] and said[good]["ok"]
+    assert kb.get_task(board, bad).status == "triage" and kb.get_task(board, good).body == "work"
+
+
+def _verdict(board, tid, mode, pin):
+    """What dispatch decides for the card: only ci-box has the access, ``pin`` is the host the card names."""
+    cmap = khc.CapabilityMap(capabilities=("nas-admin",), hosts={"ci-box": frozenset({"nas-admin"}), "ace-ai": frozenset()},
+                             ssh_root={"nas-truenas": "nas-admin"}, soft={"nas-admin": False})
+    caps = khc.CapabilityTick(cmap=cmap, mode=mode, enforce=(), pool_hosts=("ci-box", "ace-ai"))
+    hosts = [kwp.PoolHost(name=name, ssh_host=name, ssh_user=kwp.SSH_USER, slots=2, capacity_pct=0.8, absence="required",
+                          profiles=("alpha",), state="active", enabled=True, priority=0) for name in caps.pool_hosts]
+    cfg = kwp.PoolConfig(hosts=caps.pool_hosts, profiles=("alpha",), pool_hosts=tuple(hosts), ssh_skills=frozenset(),
+                         reach_aliases=("nas-truenas",))
+    plan = kwp.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
+    row = dict(board.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+    view, out = dispatch._PlacementRow(row, attrs.requirements(board, tid)), {}
+    route = dispatch._route_row(board, view, plan, None, {}, {}, caps=caps, caps_out=out, studio_on=False)
+    return route, out.get("only", {}).get(tid), cont.origin_hard_refusal(board, row, cfg, pin, caps)
+
+
+@pytest.mark.parametrize("mode", [khc.WARN, khc.ENFORCE])
+@pytest.mark.parametrize("requires,host,route,only,origin", [
+    ("none", "ace-ai", ("pin", "ace-ai"), None, None),           # quoted: it runs anywhere
+    ("none", None, ("portable", None), None, None),
+    ("nas-admin", None, ("portable", None), ("ci-box",), "needs nas-admin"),
+    ("nas-admin", "ci-box", ("pin", "ci-box"), None, None),
+    ("nas-admin", "ace-ai", ("wait", "not_portable:requires:nas-admin"), None, "needs nas-admin"),
+])
+def test_the_ssh_row_places_the_card(board, mode, requires, host, route, only, origin):
+    tid = kb.create_task(board, title="t", body="work", assignee="alpha")
+    for name, value in (("requires", requires), ("host", host)):
+        if value:
+            attrs.set_attr(board, tid, name, value, source="flag")
+    assert kb.edit_task(board, tid, body=SSH)
+    got, hosts, refusal = _verdict(board, tid, mode, host or "ace-ai")
+    assert (got, hosts) == (route, only)
+    assert (origin in refusal) if origin else refusal is None
 
 
 def test_a_pull_request_in_the_reason_releases_nobody(board):

@@ -71,6 +71,7 @@ REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
 REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear_parent_conflict"
 REFUSE_HARD_DELETE = "linear_no_hard_delete"
 REFUSE_ORIGIN_LINE = "linear_origin_line"   # H1: release --stands person over a Linear text led by ``origin:``
+REFUSE_SSH_ROOT = "linear_ssh_root"   # release --stands person over a Linear text that needs root over ssh, undeclared
 REFUSE_MARK = "linear_mask_mark"   # t_1e895c38: release --stands person over a Linear text with a changed mark
 ORIGIN_LINE = "origin_line_in_linear"        # H1: the hold reason of a Linear description led by ``origin:``
 LOST = " record=lost"   # ends a status hold's reason: our record names no status, so there a release may decide
@@ -1620,6 +1621,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person" and origin:
                 raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                        "'origin:' line; change that first line in Linear, then release again")
+            if stands == "person" and found["body"] != local and (problem := kb.ssh_root_problem(conn, card, found["body"])):
+                raise LinearOutRefused(REFUSE_SSH_ROOT, f"refused: {card}'s Linear description cannot be taken: {problem} "
+                                       "Correct it in Linear or add the requirement to the card, then release again")
             if first.get("ack_issue") and not first.get("ack_observed"):
                 raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
             baseline = _text_values(live, local, remote=True)

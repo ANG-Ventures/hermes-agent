@@ -113,11 +113,13 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
         from hermes_cli import kanban_worker_pool as kwp
         from hermes_cli import kanban_host_capabilities as khc
         # A served ssh-root (t_79c2259b) was checked above as a hard capability on ``host``.
-        access = kwp.access_bound_for(body, pool, served=khc.served_ssh_root(caps))
+        # With rows that check does not ask for the mode, so every alias of the map is served.
+        served = khc.served_ssh_root(caps) if req is None or caps is None else frozenset(caps.cmap.ssh_root)
+        access = kwp.access_bound_for(body, pool, served=served)
         if req is not None:
             from hermes_cli.kanban_placement_reasons import ACCESS_CONTROL_PLANE_READ
-            # Preserve SSH hits; only the control-plane declaration moves to rows.
-            if access in (None, ACCESS_CONTROL_PLANE_READ):
+            # Preserve SSH hits, unless a ``none`` row says they are quoted; the control-plane declaration moves to rows.
+            if req.none_declared or access in (None, ACCESS_CONTROL_PLANE_READ):
                 access = ACCESS_CONTROL_PLANE_READ if ACCESS_CONTROL_PLANE_READ in req.hard else None
         if access is not None:
             reason = f"access {access} is Studio-only; state is on {host}"

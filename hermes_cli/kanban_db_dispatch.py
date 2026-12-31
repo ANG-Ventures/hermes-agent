@@ -5358,7 +5358,7 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         if reach is not None:
             limits.append(_khl.Limit(tuple(reach), _khl._no_route(row["body"], _targets, plan.config)))
         if cap_only:
-            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(row["body"], _skills, caps)))
+            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(_attrs.own_body(row), _skills, caps, req)))
         if wt_port is not None:
             limits.append(_khl.Limit(tuple(wt_port[2]), lambda host: "no mirror of the card's worktree repo"))
         return limits, _skills, _targets

@@ -938,6 +938,16 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
+def _keep_deploys(specs, waits, eid):
+    """``specs`` with the deploy waits this park has on record. The card's body told them from a merge when the park was
+    made; an edit that takes the deploy tree out must not release the card before the deployment."""
+    deploys = {target for _, name, origin, _, _, target, _, writer, closer, _, opener, _ in waits
+               if name == 'pr_deployed' and origin == eid and writer in ('event', 'backfill') and opener == _PR_WRITER
+               and closer != 'wait_reconcile'}
+    return list(dict.fromkeys(('pr_deployed', target, due) if name == 'pr_merged' and target in deploys
+                              else (name, target, due) for name, target, due in specs))
+
+
 def _repair(conn, task_id, status, body, waits, *, apply):
     # A parked card moved to triage keeps its question: there the episode starts where the card was first parked.
     since = json.dumps([*PARKED, 'triage'] if status == 'triage' else [status])
@@ -957,7 +967,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     if status == 'triage':
         specs = _triage_specs(kind, data, at) if eid else []
     else:
-        specs = _specs(kind, data, body, at) if eid else _UNKNOWN
+        specs = _keep_deploys(_specs(kind, data, body, at), waits, eid) if eid else _UNKNOWN
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)

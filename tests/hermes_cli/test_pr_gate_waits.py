@@ -207,6 +207,20 @@ def test_first_tick_before_w1_repair(board, suffix):
     assert kb.get_task(c, tid).status == 'blocked'
 
 
+def test_a_body_edit_keeps_the_deploy_wait(board):
+    c, _ = board
+    tid = kb.create_task(c, title='deploy', body='Tree: ~/.hermes/runtime/hermes-agent')
+    assert kb.block_task(c, tid, kind='capability', reason='unblock_when: pr_merged:ANG-Ventures/hermes-agent#1')
+    before = waits.open_waits(c, tid)
+    assert [w.kind for w in before] == ['pr_deployed']
+    assert kb.edit_task(c, tid, body='Updated notes')
+    assert waits.repair_tick(c) and waits.open_waits(c, tid) == before
+    tick(c, live=False)
+    assert kb.get_task(c, tid).status == 'blocked'
+    gate.clear_cache()
+    assert tick(c, live=True)[0].action == 'unblocked'
+
+
 def test_deploy_in_repo_name(board):
     c, _ = board
     tid = block(c, 'unblock_when: pr_merged:actions/deploy-pages#1')

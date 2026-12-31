@@ -241,14 +241,17 @@ def specify_task(
     if new_body is None and new_title is None:
         return SpecifyOutcome(task_id, False, "LLM response missing title and body")
 
-    with kbc.connect_closing() as conn:
-        ok = kb.specify_triage_task(
-            conn,
-            task_id,
-            title=new_title,
-            body=new_body,
-            author=author or _profile_author(),
-        )
+    try:
+        with kbc.connect_closing() as conn:
+            ok = kb.specify_triage_task(
+                conn,
+                task_id,
+                title=new_title,
+                body=new_body,
+                author=author or _profile_author(),
+            )
+    except ValueError as exc:   # the board refuses this text; the sweep goes on with the next card
+        return SpecifyOutcome(task_id, False, str(exc))
     if not ok:
         # Race: promoted/archived between our read and the write.
         return SpecifyOutcome(task_id, False, "task moved out of triage before promotion")
