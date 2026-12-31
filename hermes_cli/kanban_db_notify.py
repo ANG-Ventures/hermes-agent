@@ -554,7 +554,7 @@ def add_notify_sub(
     insert_chat_type = chat_type or "dm"
     now = int(time.time())
     outcome = "added"
-    with _kbc.write_txn(conn):
+    with _kbc.write_txn(conn, allow_nested=True):
         if not also:
             decision, others = _notify_sub_admission(
                 conn, task_id=task_id, platform=platform, chat_id=chat_id,
@@ -756,6 +756,32 @@ def add_notify_sub(
             )
     record_home(conn, task_id)
     return outcome
+
+
+def resubscribe_home(conn: sqlite3.Connection, task_id: str, *, seen: Optional[int] = None) -> None:
+    """In the transaction that takes a card out of ``done``/``archived``: subscribe its home chat again, as a create
+    from that chat does. The gateway removed the row after it delivered the close (``NOTIFY_SUB_FINAL_STATUSES``).
+    Resolved from the card's home and not from a copy of the old row, so a card closed under any version gets it.
+    ``seen``: the newest event the chat is not owed; None: the card's newest. A home that is no chat gets no row, and
+    a failure costs the reopen nothing but the row."""
+    try:
+        # A row still here may be one the gateway is about to remove: it names the row by the ``made`` it read.
+        if conn.execute("UPDATE kanban_notify_subs SET made = lower(hex(randomblob(8))) WHERE task_id = ?",
+                        (task_id,)).rowcount:
+            return
+        from tools.kanban_tools import _redirect_excluded_chat, routable_home_target
+
+        session_id, boomerang = conn.execute("SELECT session_id, boomerang_wake FROM tasks WHERE id = ?",
+                                             (task_id,)).fetchone()
+        target = routable_home_target(session_id, wake=True if boomerang else None)
+        target = _redirect_excluded_chat(task_id, target) if target else None
+        if target is None:
+            return
+        add_notify_sub(conn, task_id=task_id, **target)
+        if seen is not None:
+            conn.execute("UPDATE kanban_notify_subs SET last_event_id = ? WHERE task_id = ?", (seen, task_id))
+    except Exception as exc:  # health: allow BLE001 -- a subscription never fails the reopen; logged
+        _kb._log.warning("kanban: %s reopened, its home chat not subscribed (%s: %s)", task_id, type(exc).__name__, exc)
 
 
 def subscribe_chat(task_id: str, board: Optional[str], fields: Mapping[str, Any]) -> bool:

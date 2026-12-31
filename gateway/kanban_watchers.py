@@ -3397,9 +3397,9 @@ class GatewayKanbanWatchersMixin:
                             sub_fail_counts.pop(sub_key, None)
                         # Unsubscribe once the task is done/archived, AFTER
                         # delivery (every failure path above ``continue``s
-                        # before reaching here). A reopened ``done`` card is
-                        # re-subscribed explicitly by its controller; leaving
-                        # the row would keep waking the origin session.
+                        # before reaching here). The write that reopens the
+                        # card subscribes its home chat again
+                        # (kanban_db_notify.resubscribe_home).
                         if task_terminal and not (d.get("waiting") or plan.get("waiting")):
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,
