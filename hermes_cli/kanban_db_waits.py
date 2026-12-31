@@ -617,14 +617,10 @@ def _declared_turn(current, spec, reroute):
 
 
 def _was_reviewed(conn, task_id, since):
-    """Whether the review a wait was declared for has ended: the card left review, or a reviewer's claim of it, for work
-    or for good. A park keeps it."""
-    return conn.execute(
-        "SELECT 1 FROM task_status_audit a WHERE task_id=? AND changed_at>=? "
-        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
-        "AND (old_status='review' OR old_status='running' AND (SELECT old_status FROM task_status_audit "
-        "WHERE task_id=a.task_id AND id<a.id AND new_status='running' AND old_status IS NOT 'running' "
-        "ORDER BY id DESC LIMIT 1)='review') LIMIT 1", (task_id, since)).fetchone() is not None
+    """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
+    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=? AND old_status='review' AND changed_at>=? "
+                        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') LIMIT 1",
+                        (task_id, since)).fetchone() is not None
 
 
 def supersede_projected(conn, task_id, declared_id):
