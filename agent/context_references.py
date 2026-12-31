@@ -655,11 +655,13 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None,
         return (allowed_root is None or is_within(path, allowed_root)
                 or any(is_within(path, root) for root in _composer_paste_roots()) or _agent_staged_path(path))
 
-    if (behind := all_behind_card_mask(named)) and card_knob("mask_card_numbers_user_messages"):
+    # By the name as written, and by the one a link leads to.
+    behind = list(dict.fromkeys(one.resolve() for name in (named, resolved) for one in all_behind_card_mask(name)))
+    if behind and card_knob("mask_card_numbers_user_messages"):
         # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
         if not resolved.exists():
-            resolved = behind[0].resolve() if len(behind) == 1 else resolved
-        elif inside(resolved) and not all(inside(one.resolve()) and _same_bytes(one.resolve(), resolved, own_home) for one in behind):
+            resolved = behind[0] if len(behind) == 1 else resolved
+        elif inside(resolved) and not all(inside(one) and _same_bytes(one, resolved, own_home) for one in behind):
             raise ValueError("another file has the same name once the card number in it is hidden; rename one of them")
     if not inside(resolved):
         raise ValueError("path is outside the allowed workspace")

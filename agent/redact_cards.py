@@ -411,7 +411,9 @@ def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values:
     elsewhere (an order number) stay. Same length out as in, so equal words stay equal in every copy, unless
     ``json_quoting`` (``mask_card_numbers``)."""
     own = mask_card_numbers(text, json_quoting=False, said=True)
-    masked = hide_numbers(_mask_beside(own, turn, all_values), numbers)   # last: a hidden CVC can stand inside a number
+    beside = _mask_beside(own, turn, all_values)
+    # In both: a hidden CVC may have stood inside a number, or have been digits of it.
+    masked = "".join("X" if "X" in at else at[0] for at in zip(hide_numbers(beside, numbers), hide_numbers(text, numbers), strict=True))
     if not json_quoting:
         return masked
     if masked == own:
@@ -454,7 +456,8 @@ def marks_every_value(text: str, numbers: Iterable[str]) -> bool:
     if holds_masked_card(text):
         return True
     numbers = set(numbers)
-    return bool(numbers) and not holds_only_masked(mask_card_numbers(text, json_quoting=False, said=True), numbers)
+    seen = {i for groups in _card_spans(text, strict=True, said=True) for i in [i for s, e in groups for i in range(s, e)][:-4]}
+    return bool(numbers) and not holds_only_masked(_render(text, seen, {}), numbers)   # a hidden CVC may be digits of one
 
 
 _QUOTING = re.compile(r'[\\"]')
