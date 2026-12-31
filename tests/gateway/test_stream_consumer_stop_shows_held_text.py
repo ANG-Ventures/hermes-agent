@@ -60,8 +60,12 @@ _BATCH = contextvars.ContextVar("batch", default=None)  # its tasks; one inherit
 
 def _note_what_a_batch_starts(loop):
     """Python 3.11 has no ``Task.get_context``, so each task is noted as it starts. This stays on the test's own loop:
-    taking it off when one batch ends could blind another that is still running."""
-    make = loop.get_task_factory() or (lambda loop, coro, **options: asyncio.Task(coro, loop=loop, **options))
+    taking it off when one batch ends could blind another that is still running. Later batches share it, since a
+    wrapper per batch ends in a RecursionError."""
+    current = loop.get_task_factory()
+    if getattr(current, "notes_batches", False):
+        return
+    make = current or (lambda loop, coro, **options: asyncio.Task(coro, loop=loop, **options))
 
     def start(loop, coro, **options):
         task = make(loop, coro, **options)
@@ -71,6 +75,7 @@ def _note_what_a_batch_starts(loop):
             batch.add(task)
         return task
 
+    start.notes_batches = True
     loop.set_task_factory(start)
 
 
@@ -224,6 +229,35 @@ async def test_cleanup_collects_what_its_tasks_raise(cancels):
     await async_wait_until(lambda: asyncio.all_tasks() == before, what="batch ended")
     gc.collect()
     assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_batches_on_one_loop_share_one_task_factory_and_each_ends_only_its_own_tasks():
+    loop, made, ended = asyncio.get_running_loop(), [], []
+
+    def custom(loop, coro, **options):
+        made.append(coro)
+        return asyncio.Task(coro, loop=loop, **options)
+
+    async def nested(name):
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        ended.append(name)
+
+    async def row(name):
+        asyncio.create_task(nested(name))
+        await asyncio.Event().wait()
+
+    loop.set_task_factory(custom)
+    longer = asyncio.create_task(_side_by_side([row("longer")], 45))
+    await async_wait_until(lambda: len(made) == 3, what="longer batch, its row and the row's task started")
+    shared = loop.get_task_factory()
+    await _side_by_side([row("shorter")], 0.01)
+    assert loop.get_task_factory() is shared and len(made) == 5  # the loop's own factory still makes each task, once
+    assert ended == ["shorter"]
+    longer.cancel()
+    await asyncio.wait([longer])
+    assert ended == ["shorter", "longer"]
 
 
 async def _reset_edits_refused(consumer, task):
