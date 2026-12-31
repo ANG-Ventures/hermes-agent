@@ -157,8 +157,19 @@ def test_no_interpreter_with_pytest_is_red_and_says_so(monkeypatch, capsys):
     assert "did not run" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS"])
-def test_the_tests_do_not_inherit_the_callers_git_or_pytest_settings(tmp_path, monkeypatch, name):
+@pytest.mark.platforms("posix")
+def test_an_interpreter_without_what_the_conftest_imports_is_passed_over(tmp_path, monkeypatch):
+    """A pool host's /usr/bin/python3 had pytest and PyYAML but no ruamel.yaml: every group was red (t_1b2bfb06)."""
+    bare = tmp_path / "python"
+    bare.write_text(f"#!{sys.executable}\nimport sys\nsys.modules['ruamel'] = None\nexec(sys.argv[2])\n", encoding="utf-8")
+    bare.chmod(0o755)
+    monkeypatch.delenv("__HERMES_TEST_PYTHON", raising=False)
+    monkeypatch.setenv("HERMES_PYTHON", str(bare))
+    assert census.test_python() == sys.executable
+
+
+@pytest.mark.parametrize("name", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS", "HERMES_HOME"])
+def test_the_tests_do_not_inherit_the_callers_git_pytest_or_home_settings(tmp_path, monkeypatch, name):
     monkeypatch.setenv(name, "--no-such-option")
     (tmp_path / "test_x.py").write_text(f"import os\n\n\ndef test_a():\n    assert {name!r} not in os.environ\n", encoding="utf-8")
     assert census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path) == []
