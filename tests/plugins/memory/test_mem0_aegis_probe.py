@@ -285,6 +285,84 @@ def test_a_correction_that_lands_later_under_another_id_is_erased_or_named(chain
     assert lands or queued[0]["document_id"] in out.split("MAY STILL LAND")[1]
 
 
+@pytest.mark.parametrize("n", range(6))
+def test_a_chain_stops_before_the_first_save_when_one_of_its_ids_is_in_use(chained, monkeypatch, capsys, n):
+    hs, _ = chained
+    init, used = aegis_probe._Chain.__init__, []
+
+    def seeded(chain, provider):
+        init(chain, provider)
+        used.append((*chain.ids, chain.other, *chain.unlinked)[n])
+        hs.retain({"document_id": used[0], "content": "not the probe's", "tags": ["agent_id:aegis"]})
+    monkeypatch.setattr(aegis_probe._Chain, "__init__", seeded)
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["FAIL"] and f"nothing was sent: {used[0]}\n" in out and set(hs.docs) == {"real", used[0]}
+    assert all(path == ROUTE and body["action"] == "inspect" for method, path, body, *_ in hs.calls if method != "GET")
+
+
+@pytest.mark.parametrize("fault,kept", [(None, (4, 5)), ("first_save", (1, 2, 3, 4, 5)), ("correction_1", (2, 5))])
+def test_the_cleanup_never_erases_an_id_that_the_run_did_not_reach(chained, monkeypatch, capsys, fault, kept):
+    """Something else is saved under those ids after the check that they are unused."""
+    hs, _ = chained
+    start, foreign, saves = aegis_probe._start_chain, set(), []
+
+    def started():
+        chain = start()
+        foreign.update((*chain.ids, chain.other, *chain.unlinked)[n] for n in kept)
+        for mid in foreign:
+            hs.retain({"document_id": mid, "content": "not the probe's", "tags": ["agent_id:aegis"]})
+        return chain
+
+    def answer(method, path, body):
+        if path.endswith("/memories") and method == "POST":
+            saves.append(1)
+            if (fault, len(saves)) in (("first_save", 1), ("correction_1", 3)):
+                return 500, {"detail": "quoted"}
+        return None
+    hs.fault = answer
+    monkeypatch.setattr(aegis_probe, "_start_chain", started)
+    rc, steps, _ = _probe_chain(hs, capsys)
+    assert rc == (1 if fault else 0) and steps[-1] == "PASS" and set(hs.docs) == {"real"} | foreign
+
+
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_correction_that_landed_without_an_answer_is_erased_under_either_id(chained, monkeypatch, capsys, n, linked):
+    hs, _ = chained
+    saves, find = [], HindsightClient.find_superseded
+
+    def answer(method, path, body):
+        if path.endswith("/memories") and method == "POST":
+            saves.append(body["items"][0])
+            if len(saves) == n + 2:
+                hs.retain(saves[-1])
+                return 500, {"detail": "quoted"}
+        return None
+    hs.fault = answer
+    monkeypatch.setattr(HindsightClient, "find_superseded",
+                        lambda self, text: find(self, text) if linked or len(saves) < n + 1 else ([], NOT_FOUND))
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and f"FAIL correction {n}" in out and steps[-1] == "PASS" and set(hs.docs) == {"real"}
+    assert ("Supersedes:" in saves[-1]["content"]) is not linked
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_correction_that_is_interrupted_after_it_was_sent_is_erased(chained, monkeypatch, capsys, linked):
+    hs, _ = chained
+    remember = aegis_probe._ProbeProvider.remember
+
+    def interrupted(self, *args, **kwargs):
+        remember(self, *args, **kwargs)
+        assert len(hs.docs) == 4
+        raise KeyboardInterrupt
+    monkeypatch.setattr(aegis_probe._ProbeProvider, "remember", interrupted)
+    if not linked:
+        monkeypatch.setattr(HindsightClient, "find_superseded", lambda self, text: ([], NOT_FOUND))
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and "FAIL correction 1 replaces the text before it: KeyboardInterrupt" in out
+    assert steps[-1] == "PASS" and set(hs.docs) == {"real"}
+
+
 def test_a_document_that_only_quotes_the_label_is_named_and_kept(chained, capsys):
     hs, _ = chained
 

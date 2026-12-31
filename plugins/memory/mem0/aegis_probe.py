@@ -248,6 +248,7 @@ class _Chain:
         self.other = self._id(self.beside)
         # What remember() saves, without waiting, when it does not find the text that wording 1 or 2 replaces.
         self.unlinked = [self._id(f'{new} (Supersedes: "{old}")') for old, new in zip(self.texts, self.texts[1:])]
+        self.tried = []       # the ids this run may have written; no other id is ever erased
         self.sent = ()        # a save that was not seen to land has one of these ids
         self.taken = False    # the store, or the queue of a maintenance window, said it has that save
 
@@ -255,8 +256,14 @@ class _Chain:
         scope = self.p._write_filters("deliberate")
         return capture_queue.conclude_idem_key(scope["user_id"], scope["agent_id"], text, self.client._target)
 
+    def unused(self):
+        """Before the first save: a memory that is already at one of the ids is not the probe's."""
+        used = [i for i in (*self.ids, self.other, *self.unlinked) if not _is_gone(self.client, i)]
+        _check(not used, f"already in the store, nothing was sent: {' '.join(used)}")
+
     def save(self, text):
         self.sent = mid, = (self._id(text),)
+        self.tried.append(mid)
         self.client.add([{"role": "user", "content": text}], **self.p._write_filters("deliberate"), infer=False, wait=True)
         snap = _settled(self.client, mid)
         self.sent = ()
@@ -265,10 +272,12 @@ class _Chain:
     def correct(self, n):
         """Wording ``n`` replaces the one before it."""
         old, self.sent = self.ids[n - 1], (self.ids[n], self.unlinked[n - 1])
+        self.tried += self.sent
         said = self.p.remember(self.texts[n], supersedes=self.texts[n - 1])
         self.taken = "error" not in said
         _check((said.get("retired") or {}).get("id") == old, f"the correction did not replace the old text (verdict {said['verdict']})")
         self.sent = ()
+        self.tried.remove(self.unlinked[n - 1])   # it was saved under its own id
         new, was = _settled(self.client, self.ids[n]), _settled(self.client, old)
         _check(new["live"] >= 1 and was["stored"] and not was["live"], "not the new text alone is live")
 
@@ -319,13 +328,12 @@ class _Chain:
         until = time.monotonic() + _LATE_S
         while self.sent and not (landed := self._landed()) and time.monotonic() < until:
             time.sleep(1)
-        known = (*self.ids, self.other, *self.unlinked)
-        left = [mid for mid in known if not self._erase(mid)]
+        left = [mid for mid in self.tried if not self._erase(mid)]
         why = [f"LEFT BEHIND {' '.join(left)}"] if left else []
         if self.sent and self.taken and not landed:
             why.append(f"A SAVE MAY STILL LAND as one of {' '.join(self.sent)}")
         try:
-            if others := self._others(known):
+            if others := self._others(self.tried):
                 why.append(f"NOT ERASED, the label is in it but it may not be the probe's: {' '.join(others)}")
         except Exception as exc:  # health: allow BLE001 -- what is known to be left must be named all the same
             why.append(f"the search for the label failed ({type(exc).__name__})")
@@ -341,6 +349,7 @@ def _start_chain():
         _check(p._velocity_count(op, strict=True) + needed <= p._destructive_cfg[f"max_{op}_per_hour"], "hourly budget")
     chain = _Chain(p)
     print(f"probe_label={chain.label} probe_documents={','.join(chain.ids)} unrelated={chain.other}", flush=True)
+    chain.unused()
     return chain
 
 
