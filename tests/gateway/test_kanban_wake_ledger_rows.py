@@ -165,14 +165,32 @@ def test_a_route_that_never_started_is_among_the_ones_tried(wakes, first, second
     assert (row["child_ran"], row["child_route"]) == (ran, route)
 
 
-def test_a_rerun_on_the_planned_route_keeps_the_one_the_first_helper_ended_on():
+def test_a_blocked_wake_with_its_budget_spent_never_stood_in_line(wakes):
+    """It goes straight to the owner past the queue, also when a slot was free as it was claimed."""
+    tid, state = _card(wakes), ah.BoomerangWakeState()
+    state.claim("spent", {"key": "spent", "task_id": tid, "event_id": 1, "row": "blocked_assess", "claimed_at": time.time(),
+                          "state": ah.STATE_TERMINAL, "outcome": "retry", "reason": "resolved"})
+    row = _run(wakes, tid, _raw_event(tid, "blocked", {}), row="blocked_assess", kind="blocked")
+    assert row["blocked_budget_exhausted"] and row["reason"].startswith("blocked assessment budget exhausted")
+    assert (row["queued_at"], row["slot_at"], row["child_ran"]) == (None, None, False)
+
+
+def test_a_rerun_on_the_planned_route_is_listed_after_the_one_the_first_helper_ended_on():
     run = wq.ChildRun()
     run.trying("claude-alr/opus", "fork")
     run.ended({"status": "failed", "api_calls": 1, "route": {"provider": "cpa", "model": "gpt-6", "fallback_activated": True}})
     run.trying("claude-alr/opus", "fork")
     run.ended({"status": "completed", "api_calls": 1, "model": "claude-opus-5-5"})
-    assert run.fields["fallback"] == ["claude-alr/claude-opus-5-5", "cpa/gpt-6"]
+    assert run.fields["fallback"] == ["claude-alr/claude-opus-5-5", "cpa/gpt-6", "claude-alr/claude-opus-5-5"]
     assert run.fields["child_route"] == "claude-alr/claude-opus-5-5"
+
+
+def test_a_rerun_on_the_same_route_is_no_fallback():
+    run = wq.ChildRun()
+    for status in ("interrupted", "completed"):
+        run.trying("claude-alr/opus", "fork")
+        run.ended({"status": status, "api_calls": 1, "model": "claude-opus-5-5"})
+    assert "fallback" not in run.fields
 
 
 def test_a_refused_fork_ran_no_helper(wakes):

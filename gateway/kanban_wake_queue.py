@@ -24,6 +24,7 @@ import asyncio
 import bisect
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -174,6 +175,8 @@ def ledger_row(claim: dict, was: Optional[str] = None) -> dict:
         return claim
     row = {**dict.fromkeys(_ROW_FIELDS), **claim, "child_ran": bool(claim.get("child_started_at"))}
     row["finished_at"] = claim.get("finished_at") or time.time()
+    if claim.get("blocked_budget_exhausted"):   # past the queue (``run_queued``); open, it keeps them for a restart
+        row["queued_at"] = row["slot_at"] = None
     if not str(claim.get("reason") or "").strip():
         logger.warning("kanban boomerang-wake: %s closed without a reason (outcome %s)", claim.get("key"), claim.get("outcome"))
         row["reason"] = NO_REASON
@@ -195,7 +198,7 @@ class ChildRun:
         self._note_tried()
 
     def _note_tried(self) -> None:
-        tried = list(dict.fromkeys(self._ids.get(r, r) for r in self._routes))
+        tried = [route for route, _again in itertools.groupby(self._ids.get(r, r) for r in self._routes)]
         if len(tried) > 1:   # also when the last one never started
             self.fields = {**self.fields, "fallback": tried}   # a new dict: the watcher may be reading the old one
 

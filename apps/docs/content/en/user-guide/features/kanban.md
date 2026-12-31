@@ -1378,14 +1378,14 @@ for seven days. Times are Unix seconds. A field is null when that stage did not 
 | `reason` | why, never empty; `no reason recorded` is a bug and is also logged as a warning |
 | `event_ts` | when the board event was written |
 | `claimed_at` | when the gateway took the event |
-| `queued_at` | its place in line; a wake that took over an older one has the older one's place |
+| `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner |
 | `slot_at` | when its turn came; null if it never came, or with `max_concurrent: 0` |
 | `child_started_at` | when the first child started |
 | `finished_at` | when the claim closed |
 | `child_ran` | `true` when a child ran, else `false` |
 | `child_mode` | `fork` or `fresh`, for the last child that ran |
 | `child_route` | the `provider/model` that child ended on |
-| `fallback` | every route tried, in order, when there was more than one; also one whose child never started |
+| `fallback` | every route tried, in order, when there was more than one; also one whose child never started, and one tried again after another |
 
 To count tokens, join `delegation_id` to the turn ledger. Rows written before these
 fields existed do not have them.
