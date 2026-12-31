@@ -6,7 +6,8 @@ finds them and the id is taken. The last step writes the ``sessions`` row and ta
 there whole or not at all.
 
 A claim beside the mark (``COPY_CLAIM_PREFIX``) says until when the rows are being written; each step renews it. Once it
-has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out.
+has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out. The claim
+also names the parent: when that is deleted or loses messages meanwhile, those rows go after the copy has ended.
 """
 
 from __future__ import annotations
@@ -14,23 +15,24 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from persistence.core.errors import AuthorityRefusal, Conflict, StoreContention
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._schema import _index_healed_rows_for_trigram
-from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
+from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import stamp_message_uid
 
-from .deleted_rows import COPY_CLAIM_PREFIX, STEP_S, drop_rows_set_aside, trigram_needs_session
+from .deleted_rows import STEP_S, drop_rows_set_aside, trigram_needs_session
 from .messages import _execute_transcript_write, _insert_message_rows, _stamp_tool_call_uids
 from .messages_sql import _SET_COUNTERS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
-from .retirement import create_conflict
+from .retirement import create_conflict, retired_in
 from .uid_carry import _new_occurrence_slot
 from .worker_lifecycle import insert_session_row_in_transaction
 
-__all__ = ["create_session_with_messages"]
+__all__ = ["create_session_with_messages", "parent_rows_kept"]
 
 logger = logging.getLogger("hermes_state")
 
@@ -68,11 +70,15 @@ class _Copy:
                            and (row.get("model_config") or {}).get("_delegate_from") is None)
         self.written = 0
         self.claim: Optional[str] = None
+        # The caller's, until a step finds the parent and reads its own.
+        self.parents_place = {key: row.pop(key, None) for key in ("cwd", "git_repo_root")} if row.get("parent_session_id") else {}
 
     def step(self, conn) -> tuple[int, Optional[str]]:
         """Write messages for ``STEP_S`` seconds, and the session after the last one -> what the commit makes true."""
         deadline = time.monotonic() + STEP_S
         self._hold_id(conn)
+        if (place := conn.execute("SELECT cwd, git_repo_root FROM sessions WHERE id=?", (self.row.get("parent_session_id"),)).fetchone()) is not None:
+            self.parents_place = {"cwd": place[0], "git_repo_root": place[1]}
         by_hand = self.in_trigram and trigram_needs_session(conn, "insert")
         at = self.written
         end = min(len(self.messages), at + _STEP_ROWS)
@@ -89,7 +95,7 @@ class _Copy:
         if at == len(self.messages):
             self._publish(conn)
             return at, None
-        claim = str(time.time() + CLAIM_S)
+        claim = f"{time.time() + CLAIM_S} {self.row.get('parent_session_id') or ''}"
         conn.executemany("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                          [(DELETED_ROWS_PREFIX + self.session_id, len(self.messages)), (COPY_CLAIM_PREFIX + self.session_id, claim)])
         return at, claim
@@ -112,11 +118,15 @@ class _Copy:
             raise StoreContention(f"the messages of the new session {self.session_id} were taken out while they were written")
 
     def _publish(self, conn) -> None:
+        row = self.row
         # The write runs without SQLite's own check of references.
-        if (parent := self.row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
-            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+        if (parent := row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
+            if not retired_in(conn, parent):
+                raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+            # Deleted meanwhile: what that delete does to a child that is there, which has the parent's directory by then.
+            row = {**self.parents_place, **{key: value for key, value in row.items() if value is not None}, "parent_session_id": None}
         conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
-        insert_session_row_in_transaction(self.holder, conn, **self.row)
+        insert_session_row_in_transaction(self.holder, conn, **row)
         conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (len(self.messages), self.tool_calls, self.session_id))
         _recompute_effective_last_active_for_session(conn, self.session_id)
         if self.claim is not None:  # an index rebuilt between two steps has left the rows out: they had no session
@@ -131,6 +141,23 @@ class _Copy:
             logger.debug("the claim on the rows of %s stays until it runs out: %s", self.session_id, exc)
             return
         drop_rows_set_aside(self.holder)
+
+
+@contextmanager
+def parent_rows_kept(holder, session_id: str) -> Iterator[None]:
+    """While a branch that has its ``sessions`` row already is given its parent's messages in several writes: a claim that
+    names the parent, so that its files stay when it is deleted before the messages that name them are copied."""
+    key = COPY_CLAIM_PREFIX + session_id
+    holder._execute_write(lambda conn: conn.execute(
+        "INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, ? || parent_session_id FROM sessions WHERE id=? AND parent_session_id IS NOT NULL",
+        (key, f"{time.time() + CLAIM_S} ", session_id)))
+    try:
+        yield
+    finally:
+        try:
+            holder._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key=?", (key,)))
+        except Exception as exc:  # health: allow BLE001 -- the messages are written, or their own error is the one to raise
+            logger.debug("the claim of %s on its parent's rows stays until it runs out: %s", session_id, exc)
 
 
 def create_session_with_messages(holder, messages: list[dict[str, Any]], **row: Any) -> None:

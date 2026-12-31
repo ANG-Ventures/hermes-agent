@@ -798,22 +798,22 @@ When the agent calls the `clarify` tool — to ask which approach you prefer, ge
 
 > Which framework should I use for the dashboard?
 >
-> [1. Next.js] [2. Remix] [3. Astro] [Other (type answer)] [Skip]
+> [A. Next.js] [B. Remix] [C. Astro] [Other (type answer)] [Skip]
 
-Click a numbered button to answer, or click **Other** to type a free-form response (the next message you send in that channel becomes the answer; **Skip** still works until you do). Open-ended `clarify` calls (no preset choices) have only a **Skip** button and capture your next message.
+Click a lettered button to answer (or type its letter), or click **Other** to type a free-form response (the next message you send in that channel becomes the answer; **Skip** still works until you do). Open-ended `clarify` calls (no preset choices) have only a **Skip** button and capture your next message.
 
 The buttons disable themselves once a choice is made so duplicate clicks don't double-resolve the prompt. Configure the response timeout via `agent.clarify_timeout` in `~/.hermes/config.yaml` (default `3600` seconds; `0` or less = unlimited). If you don't respond within the timeout, the agent unblocks with `"outcome": "timed_out"` and adapts rather than hanging. Click **Skip** or reply `skip` to skip a question.
 
 ### Questions nobody waits for
 
-With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question is its own message with its 2 to 4 buttons directly under it. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type. You can also just type an answer.
+With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question is its own message: the problem, the options lettered A to D, the recommendation, and one button per option directly under it. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type. You can also just type an answer.
 
 - The buttons never expire and keep working after a gateway restart (one small file per open question message in `~/.hermes/gateway/asks/`).
 - Each question takes one tap. The message then shows the pick and its buttons are disabled. While Hermes is paused, restarting or at its session limit, or the chat is muted, a tap that would start a turn is refused and the question stays open.
-- Who tapped is kept for at least two days (older entries go at the next tap) in `~/.hermes/gateway/ask-answers/` (your user ID, the time, the question and the pick), also for the numbered buttons above, so that a later check can prove the answer was yours.
+- Who tapped is kept for at least two days (older entries go at the next tap) in `~/.hermes/gateway/ask-answers/` (your user ID, the time, the question and the pick), also for the lettered buttons above, so that a later check can prove the answer was yours.
 - Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Anyone else gets a private refusal.
 - When you answer in words, typed or by voice, the question's buttons are disabled so a late tap cannot answer it twice. Replying to the question's message does this as soon as a turn takes your reply (while Hermes is paused or the chat is muted, the buttons stay); after an answer in any other message, the agent closes the question itself.
-- A question marked `irreversible` (it spends money or starts something that cannot be undone) never has buttons. You type the answer.
+- A question marked `irreversible` (it spends money or starts something that cannot be undone) takes two taps: the first shows **Confirm A: …** and **Cancel** to you alone, and only the confirm records the answer. You can also type it.
 
 ```yaml
 discord:

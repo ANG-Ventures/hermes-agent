@@ -113,14 +113,14 @@ def test_closed_approval_cannot_permit(board):
 
 @pytest.mark.parametrize('mode', ['off', 'shadow'])
 def test_writer_proof_survives_restore(board, tmp_path, monkeypatch, mode):
-    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_identity as ident
 
     c, tid = board
     boards.switch(tmp_path / '.hermes', actors=mode)
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
-    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
-    monkeypatch.setattr(actors, '_under_gateway', lambda name: True)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
     snapshot = tmp_path / 'before'
     with closing(sqlite3.connect(snapshot)) as dest:
@@ -136,13 +136,13 @@ def test_writer_proof_survives_restore(board, tmp_path, monkeypatch, mode):
 
 
 def test_sendback_journals_operator_proof(board, tmp_path, monkeypatch):
-    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_identity as ident
     from tests.hermes_cli import test_kanban_records_reviews as reviews
 
     c, _ = board
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
-    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
     tid = reviews._in_review(c)
     ok, why = kb.request_changes(c, tid, reason='fix', claimer='default',
@@ -1232,3 +1232,112 @@ def test_undo_leaves_a_review_that_live_work_resumed(board, tmp_path):
     assert c.execute('SELECT 1 FROM review_assignments WHERE task_id=?', (tid,)).fetchone()
     assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
     assert kb.get_task(c, tid).assignee == 'worker'
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+@pytest.mark.parametrize('tripped', [False, True])
+def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, capsys, claimed, tripped):
+    """Prism 04919142f65a: only the status audit still shows that the block stopped a review."""
+    from tests.hermes_cli.test_kanban_records_reviews import _review
+
+    c, working = board
+    tid = kb.create_task(c, title='x', assignee='worker')
+    assert kb.assign_task(c, working, 'worker') and kb.claim_task(c, working)   # blocked from work, not from review
+    if tripped:   # an older breaker block of the work says 'ready' (Prism 2df30385980e)
+        assert kb.claim_task(c, tid)
+        assert kb._record_task_failure(c, tid, 'boom', outcome='crashed', failure_limit=1, release_claim=True, end_run=True)
+        assert kb.unblock_task(c, tid)
+        c.execute("DELETE FROM task_events WHERE kind='unblocked'")
+    assert kb.claim_task(c, tid)
+    _review(c, tid, reviewer='reviewer-a')
+    if claimed:
+        assert kb.claim_review_task(c, tid)
+    for card in (tid, working):
+        assert kb.block_task(c, card, kind='needs_input', reason='x')
+    c.execute("DELETE FROM task_events WHERE kind IN ('blocked','claimed')")   # by age: the claim is older
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert f'unblock them first: 1 {tid}\n' in capsys.readouterr().out
+        assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+
+
+def test_a_recorded_review_with_a_pruned_block_event_is_not_listed(board, tmp_path, capsys):
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    tid = _park(c, 'needs_input')
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert rebuild('--open-cards', '--apply') == 0
+    assert 'unblock them first: 0' in capsys.readouterr().out
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+
+
+def test_a_sent_back_card_blocked_since_is_no_review(board):
+    c, _ = board
+    tid = _park(c, 'demoted')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (tid,))
+    c.execute("DELETE FROM task_events WHERE task_id=? AND kind!='review_requested'", (tid,))
+    assert rebuild('--open-cards', '--apply') == 0
+    assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+
+
+@pytest.mark.parametrize('line', ['stacked', 'explicit'])
+def test_undo_gives_back_a_link_the_rebuild_changed(board, line):
+    """A rebuild can end a live link, or make an inferred one explicit. It had no note of the row before."""
+    c, tid = board
+    run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,'implement')",
+                    (tid,)).lastrowid
+    parent, sha = PR[:-2] + '12', 'a' * 40
+    body = f'stacked-on: {parent}@{sha}' + (f'\nlands-after: {PR} {parent}' if line == 'explicit' else '')
+    c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)', (tid, body, 'worker', run))
+    linked(c, tid, 11)
+    if line == 'stacked':
+        linked(c, tid, 12)   # given while the switch was off
+    c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at) "
+              "VALUES('ang-ventures/hermes-agent',11,'lands_after','ang-ventures/hermes-agent',12,?,'worker','worker_run',10)", (sha,))
+
+    def row():
+        return [tuple(r) for r in c.execute('SELECT * FROM pr_links ORDER BY id')]
+    before = row()
+    for _ in range(2):   # the second run finds the first one's work done
+        assert rebuild('--apply') == 0
+        assert len(row()) == 1 and row() != before
+    assert rebuild('--undo', '--apply') == 0
+    assert row() == before
+
+
+def _explicit(c, tid):
+    run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,'implement')",
+                    (tid,)).lastrowid
+    parent, sha = PR[:-2] + '12', 'a' * 40
+    for at, body in (10, f'stacked-on: {parent}@{sha}'), (20, f'lands-after: {PR} {parent}'):
+        c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,?,?)', (tid, body, 'worker', at, run))
+    linked(c, tid, 11)
+    c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at) "
+              "VALUES('ang-ventures/hermes-agent',11,'lands_after','ang-ventures/hermes-agent',12,?,'worker','worker_run',10)", (sha,))
+
+
+def test_rebuild_keeps_an_explicit_line_after_it_ended_the_inferred_link(board):
+    c, tid = board
+    _explicit(c, tid)
+    linked(c, tid, 12)   # given while the switch was off
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT to_number,to_head FROM pr_links WHERE ended_at IS NULL')] == [(12, None)]
+
+
+def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
+    c, tid = board
+    boards.switch(tmp_path / '.hermes', links='on', prs='on')
+    _explicit(c, tid)
+    before = [tuple(r) for r in c.execute('SELECT * FROM pr_links')]
+    assert rebuild('--apply') == 0
+    with kb.write_txn(c):   # a repeated delivery reads the old lines again: no new declaration
+        state.link_declared(c, tid)
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT * FROM pr_links')] == before
+    assert rebuild('--apply') == 0
+    with kb.write_txn(c):
+        state._link(c, ('ang-ventures/hermes-agent', 11), ('ang-ventures/hermes-agent', 12), 'apollo', 'operator')
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof,ended_at FROM pr_links')] == [(None, 'apollo', 'operator', None)]

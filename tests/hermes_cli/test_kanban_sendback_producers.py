@@ -259,7 +259,7 @@ def test_reviewer_swap_after_a_review_resume_counts(kanban_home: SimpleNamespace
         assert kb.get_task(conn, tid).status == "review"
         assert kb.assign_task(conn, tid, "argus", request_changes_reason=None,
                               pr_query=lambda repo, n: "MERGED")
-        assert "argus" in kb._review_cycle_reviewers(conn, tid)
+        assert kb._reviews_the_cycle(conn, tid, "argus")
         assert kb._latest_review_provenance(conn, tid) == "argus"
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent,))
@@ -369,7 +369,7 @@ def test_reopen_to_review_implicit_reviewer_counts(kanban_home: SimpleNamespace,
         ok, why = kb.reopen_task(conn, tid, actor="operator", reason="retry", to_status="review")
         assert ok, why
         assert (kb.get_task(conn, tid).status, kb.get_task(conn, tid).assignee) == ("review", "apollo-review")
-        assert "apollo-review" in kb._review_cycle_reviewers(conn, tid)
+        assert kb._reviews_the_cycle(conn, tid, "apollo-review")
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent,))
         assert kb.claim_review_task(conn, tid) is None

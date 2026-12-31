@@ -25,7 +25,7 @@ HOST_TRANSIENT_REASON_RE = re.compile(
 _log = logging.getLogger(__name__)
 
 
-_told: dict[tuple, object] = {}   # what this process last logged per card and question
+_told: dict[tuple, object] = {}   # what this process last logged per question and card (with its board, for a whole board)
 
 
 def _differs(key, old, new):
@@ -39,8 +39,21 @@ def _differs(key, old, new):
     return True
 
 
+def board_of(conn):
+    """The board file: the readers of one process walk many boards."""
+    return conn.execute('PRAGMA database_list').fetchone()[2]
+
+
+def _new_differences(question, board, old, new):
+    """The cards whose answers differ in a new way. A card that agrees again, or is no longer asked, starts afresh."""
+    told = {key[2] for key in list(_told) if key[:2] == (question, board)}
+    return [card for card in sorted(told | old.keys() | new.keys())
+            if _differs((question, board, card), old.get(card), new.get(card))]
+
+
 def answer(question, task_id, legacy, typed, *, hold):
-    """Never consult the event fallback on a failed authoritative read."""
+    """Never consult the event fallback on a failed authoritative read. A question about a whole board answers with a
+    dict by card and gives ``board_of`` for ``task_id``."""
     switch = mode()
     if switch == 'off':
         return legacy()
@@ -52,10 +65,12 @@ def answer(question, task_id, legacy, typed, *, hold):
     if switch == 'on':
         return result
     old = legacy()
-    cards = ' '.join(sorted(k for k in old.keys() | result.keys() if old.get(k) != result.get(k))) if isinstance(
-        old, dict) else task_id
-    if _differs((question, cards), old, result):
-        _log.warning('waits shadow difference: %s %s', question, cards)
+    if isinstance(old, dict):
+        cards = _new_differences(question, task_id, old, result)
+    else:
+        cards = [task_id] if _differs((question, task_id), old, result) else []
+    if cards:
+        _log.warning('waits shadow difference: %s %s', question, ' '.join(cards))
     return old
 
 
@@ -93,6 +108,12 @@ def question_event(conn, task_id):
     """The event that asked the card's open question: an answer counts only after it."""
     return conn.execute("SELECT MAX(w.opened_event_id) FROM task_waits w WHERE w.task_id=? AND w.scope='park' "
                         f"AND w.state='open' AND {QUESTION_SQL}", (task_id,)).fetchone()[0]
+
+
+def carried(conn, task_id):
+    """The declared waits that a new wake date keeps. Repaired first: after an undo only the park's own event names them."""
+    reconcile(conn, [task_id])
+    return [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
 
 
 def pruned_resume(conn, task_id):
@@ -369,25 +390,62 @@ def _specs(kind, data, body, at):
     return specs or _UNKNOWN
 
 
+# ``unblock_when: <kind>:<arg>`` in a block reason (grammar owner:
+# hermes-home scripts/lib/unblock_when.py; the last one wins). A marker that
+# starts its line is a declaration even when its predicate is empty or not
+# ``kind:arg``: it overrides an earlier predicate and reads as invalid, so the
+# card stays blocked (Prism ed7411c110b4 / b19e1766fad2 r2). A marker inside a
+# sentence counts only with a ``kind:arg`` predicate, so a prose mention ("an
+# unblock_when: field") never overrides a real one (Prism b19e1766fad2 r1). An
+# unquoted empty marker that ends its line ("Correction: unblock_when:") is no
+# mention: it takes the earlier predicate back (Prism 8ace31ed78dc).
+MARKER_RE = re.compile(
+    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([^\s`]*)",
+    re.IGNORECASE,
+)
+_PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
+_LINE_LEAD = " \t`*>-"
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")   # closed by a run of the same length
+
+
+def declares(m: re.Match) -> bool:
+    """Whether this ``MARKER_RE`` match is a declaration, not a mention in a sentence."""
+    head = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
+    tail = m.string[m.end():].partition("\n")[0]
+    if _PREDICATE_RE.fullmatch(m[1]) or not head.strip(_LINE_LEAD):
+        return True
+    if m[1] or tail.strip(" \t\r*_"):
+        return False
+    return not any(span.start() < len(head) < span.end() for span in _CODE_SPAN.finditer(head + m[0]))
+
+
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
 # find it. Those two act on the last marker of a block reason, wherever it stands on its line.
 _FENCE = re.compile(r'\s*(`{3,}(?=[^`]*$)|~{3,})')   # a backtick after the opening run makes it inline code
-_ITEM = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])\s+')
+_RULE = r'(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}'
+_ITEM = re.compile(rf'(?!\s*(?:{_RULE})$)\s*(?:[-*+]|\d{{1,9}}[.)])\s+')   # "* * *" is a rule, not a list
+# A heading, an underline or a rule is a block of its own: an indented line right after it is code.
+_OWN_BLOCK = re.compile(rf'\s*(?:#{{1,6}}(?:\s.*)?|=+|--\s*|{_RULE})')
 # Kinds whose trailing punctuation may belong to the target: the sweep refuses such a token, so nobody acts on it.
 _FREEFORM = ('episode_closed', 'router_health')
+
+
+def _unwrap(text, before):
+    """``text`` without the ``*`` or ``**`` that closes an emphasis opened in ``before``."""
+    mark = '**' if before.count('**') % 2 else '*' if before.count('*') % 2 else ''
+    closed = mark and re.fullmatch(r'(.*?)' + re.escape(mark) + r'([^\w*]*)', text)
+    return closed[1] + closed[2] if closed else text
 
 
 def _markers(text):
     """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks, and None for a
     line of other words, which ends a list."""
-    from hermes_cli.kanban_pr_gate import _LINE_LEAD, _PREDICATE_RE, _UNBLOCK_WHEN_RE
-
     fence, item, opens = None, 0, True   # item: where the text of the open list item starts; opens: code may start here
     for line in textwrap.dedent((text or '').expandtabs(4)).splitlines():
         mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
-                fence = None
+                fence, opens = None, True
             continue
         if not line.strip():
             opens = True
@@ -397,11 +455,11 @@ def _markers(text):
             item = 0
         if opens and indent >= item + 4:
             continue
-        opens = False
         bullet = _ITEM.match(line)
         if bullet:
             item = bullet.end()
         inner = line[bullet.end():] if bullet else line
+        opens = bool(_OWN_BLOCK.fullmatch(inner))
         mark = _FENCE.match(inner)
         if mark:
             fence = mark[1]
@@ -409,11 +467,12 @@ def _markers(text):
         if inner.lstrip().startswith('>'):
             continue
         found = False
-        for m in _UNBLOCK_WHEN_RE.finditer(line):
-            starts = not line[:m.start()].strip(_LINE_LEAD)
-            if starts or _PREDICATE_RE.fullmatch(m[1]):
+        for m in MARKER_RE.finditer(line):
+            if declares(m):
                 found = True
-                yield m[1], line[m.start(1):].strip(), starts
+                before = line[bullet.end() if bullet else 0:m.start(1)]
+                yield (_unwrap(m[1], before), _unwrap(line[m.start(1):].strip(), before),
+                       not line[:m.start()].strip(_LINE_LEAD))
         if not found:
             yield None
 
@@ -618,8 +677,14 @@ def _declared_turn(current, spec, reroute):
 
 def _was_reviewed(conn, task_id, since):
     """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
-    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=? AND old_status='review' AND changed_at>=? "
-                        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') LIMIT 1",
+    # A changes request leaves from the reviewer's run: only its event says that the review ended. A send-back also
+    # reaches a card that no review has let go: one in flight, or one still waiting for its first review.
+    return conn.execute("WITH said AS (SELECT kind,json_extract(payload,'$.delivery') AS delivery FROM task_events "
+                        "WHERE task_id=?1 AND kind IN ('changes_requested','sendback') AND created_at>?2) "
+                        "SELECT 1 FROM said WHERE kind='changes_requested' UNION ALL "
+                        "SELECT 1 FROM task_status_audit WHERE task_id=?1 AND old_status='review' AND changed_at>=?2 "
+                        "AND (new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
+                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued')) LIMIT 1",
                         (task_id, since)).fetchone() is not None
 
 
@@ -661,12 +726,13 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     if not reroute and _holds_turn(current, spec):
         return False
     kind, target, actor = spec
-    if target is None and len(current) == 1 and (current[0].kind, current[0].on_actor) == (kind, actor):
+    ended = [w for w in current if w.source == 'declared' and _was_reviewed(conn, task_id, w.opened_at)]
+    if not ended and target is None and len(current) == 1 and (current[0].kind, current[0].on_actor) == (kind, actor):
         # No PR record names the PR (records.prs off, or not linked yet). What the wait already says stands.
         return False
-    kept = _declared_turn(current, spec, reroute)
+    kept = [w for w in _declared_turn(current, spec, reroute) if w not in ended]
     drop = [w for w in current if w not in kept]
-    if kept and not drop or not kept and [(w.kind, w.target, w.on_actor) for w in current] == [spec]:
+    if kept and not drop or not (kept or ended) and [(w.kind, w.target, w.on_actor) for w in current] == [spec]:
         return False
     if apply:
         replaced = [w.id for w in drop if w.source == 'declared' and kind == 'verdict'] if not kept else [w.id for w in drop]
@@ -1090,6 +1156,20 @@ def pr_cards(conn, contexts=None):
         return {}
 
 
+def _met_beside_timer(conn, tid, rows, satisfied):
+    """The satisfied waits of a scheduled card that can close now. A deployment can roll back before the card wakes: it
+    counts once the timer and every other declared wait are through. What the board read from text is an early exit and
+    holds nothing back."""
+    from hermes_cli import kanban_db as kb
+
+    task = kb.get_task(conn, tid)
+    if task is None or task.status != 'scheduled':
+        return []
+    last = (task.next_eligible_at or float('inf')) <= time.time() and all(
+        w.id in satisfied or w.source != 'declared' or w.kind == 'time' for w in open_waits(conn, tid, scope='park'))
+    return [row.id for row in rows if row.id in satisfied and (row.kind == 'pr_merged' or last)]
+
+
 def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
     from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
 
@@ -1111,15 +1191,11 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
                 continue
         satisfied.append(row.id)
 
-    task = kb.get_task(conn, tid)
-    if task is not None and task.status == 'scheduled':
-        # A deployment can roll back before the card wakes: it counts once the timer and every other declared wait are
-        # through. What the board read from text is an early exit and holds nothing back.
-        last = (task.next_eligible_at or float('inf')) <= time.time() and all(
-            w.id in satisfied or w.source != 'declared' or w.kind == 'time' for w in open_waits(conn, tid, scope='park'))
-        done = [row.id for row in rows if row.id in satisfied and (row.kind == 'pr_merged' or last)]
+    if kb._task_status(conn, tid) == 'scheduled':
+        done = _met_beside_timer(conn, tid, rows, satisfied)
         if done and apply:
             with kb.write_txn(conn):
+                done = _met_beside_timer(conn, tid, rows, satisfied)   # a new date can have come before the lock
                 close_waits(conn, tid, ids=done, state='satisfied', closed_by='pr_gate')
         if len(done) == len(rows):
             return gate.GateOutcome(tid, 'held', names, 'every declared PR wait is satisfied; the timer wakes the card')
@@ -1172,7 +1248,6 @@ def compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn):
     old = {o.task_id: o.action for o in outcomes}
     new = {tid: pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, False, set()).action
            for tid, (rows, refs) in cards.items()}
-    for tid in sorted(old.keys() | new.keys()):
-        was, now = (('unblocked' if o.get(tid) == 'unblocked' else 'held') for o in (old, new))
-        if _differs(('pr_gate', tid), was, now):
-            gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))
+    was, now = ({tid: action for tid, action in o.items() if action == 'unblocked'} for o in (old, new))
+    for tid in _new_differences('pr_gate', board_of(conn), was, now):
+        gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))

@@ -169,8 +169,7 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     retire_local_receipts(conn, session_ids)
     if not swept and (deleted := set(session_ids).difference(expiring)):
         mark_wal_scrub_due(conn)
-        for sid in deleted:
-            _mark_due(conn, CONTEXT_FORGET_PREFIX + sid)
+        mark_context_forget_due(conn, deleted)
         # Not for an empty chat: a pass over the indexes rewrites them whole.
         if conn.execute('SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) LIMIT 1',
                         (json.dumps(list(session_ids)),)).fetchone():
@@ -183,6 +182,11 @@ def mark_wal_scrub_due(conn):
 
 def mark_index_scrub_due(conn):
     _mark_due(conn, INDEX_SCRUB_DUE)
+
+
+def mark_context_forget_due(conn, session_ids):
+    for sid in session_ids:
+        _mark_due(conn, CONTEXT_FORGET_PREFIX + sid)
 
 
 def _mark_due(conn, key):
@@ -353,19 +357,24 @@ def entry_session_id(raw):
 def _mark_retired(conn, key, *, expires, **fields):
     # Replace: the marker is a fact, not a receipt; re-retiring an id that was recreated
     # beside its tombstone must not abort the delete that removes it again (and restarts its horizon).
-    # An ``expires`` (sweep) marker ages out at the horizon and never shortens a permanent one.
+    # An ``expires`` (sweep) marker ages out at the horizon and never shortens a permanent one. Any sweep notes on a
+    # user's delete that the chat had come back and was pruned: what the context engine stored since is not of a deleted chat.
     # A permanent marker without ``own`` (an earlier release's, maybe another profile's shared
     # fence) stays unscoped: it is the only fence of that profile's route. An earlier release's
     # sweep marker came only from this store's own sweep, so it is replaced as written.
     value = {'retired_at': time.time(), **fields}
     if expires:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE '
-                     "SET value=excluded.value WHERE json_valid(state_meta.value) "
-                     "AND json_extract(state_meta.value, '$.expires')",
+                     "SET value=CASE WHEN json_extract(state_meta.value, '$.expires') THEN excluded.value "
+                     "ELSE json_set(state_meta.value, '$.pruned_since', json('true')) END "
+                     "WHERE json_valid(state_meta.value) AND (json_extract(state_meta.value, '$.expires') "
+                     "OR json_extract(state_meta.value, '$.deleted'))",
                      (key, json.dumps({**value, 'expires': True})))
     else:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=CASE '
                      "WHEN NOT json_valid(state_meta.value) THEN json_remove(excluded.value, '$.own') "
+                     "WHEN json_extract(state_meta.value, '$.deleted') AND json_extract(excluded.value, '$.deleted') IS NULL "
+                     "THEN json_set(state_meta.value, '$.pruned_since', json('true')) "
                      "WHEN json_extract(state_meta.value, '$.own') IS NOT NULL "
                      "OR json_extract(state_meta.value, '$.expires') THEN excluded.value "
                      "ELSE json_remove(excluded.value, '$.own') END", (key, json.dumps(value)))

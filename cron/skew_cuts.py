@@ -16,14 +16,16 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
+from cron import run_outcome
+
 logger = logging.getLogger("cron.jobs")
 
 
 def open_cut(job: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """The job's ``last_outcome`` when its last recorded run was cut by the drain and not yet filed as lost.
     A row without ``cut_s`` was written before the debt was kept and carries none."""
-    row = (job or {}).get("last_outcome")
-    if isinstance(row, dict) and row.get("cut_by") == "code_skew" and "cut_s" in row and not row.get("filed"):
+    row = run_outcome.job_row(job or {})
+    if row is not None and row.get("cut_by") == "code_skew" and "cut_s" in row and not row.get("filed"):
         return row
     return None
 

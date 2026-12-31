@@ -137,6 +137,12 @@ def _conflict(conn, task_id: str, pr: str, holder: str, source: str, run_id: Opt
     kb._append_event(conn, task_id, "card_pr_conflict", {"pr": pr, "held_by": holder, "source": source}, run_id=run_id)
 
 
+def _link_declared(conn: sqlite3.Connection, task_id: str) -> None:
+    from hermes_cli.kanban_records_pr_state import link_declared   # it imports this module
+
+    link_declared(conn, task_id)
+
+
 def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], *, run_id: Optional[int],
                     survivor_pr=None, superseded: Iterable[str] = ()) -> None:
     """The hand-back's own PRs, by the one rule that fills ``own_prs``. ``superseded``: PRs the hand-back replaced."""
@@ -153,6 +159,7 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
         for ref in extract_pr_refs(*own_pr_slugs(metadata, survivor_pr=survivor_pr)):
             _link(conn, task_id, ref, role=IMPLEMENTS, source="handback", run_id=run_id)
     rec.write(conn, "prs", rows)
+    _link_declared(conn, task_id)
 
 
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
@@ -230,6 +237,7 @@ def _cmd_pr_opened(args: argparse.Namespace) -> int:
             print(f"{args.task_id}: {ref.repo}#{ref.number} already ended ({ended}), nothing written")
             return 0
         got = _link(conn, args.task_id, ref, role=IMPLEMENTS, source="opened")
+        _link_declared(conn, args.task_id)
     return _say(args.task_id, ref, *got)
 
 
@@ -242,6 +250,7 @@ def _cmd_pr_link(args: argparse.Namespace) -> int:
         kb._require_task(conn, args.task_id)
         run_id = rec.own_run(conn, args.task_id)
         got = _correct(conn, args.task_id, ref, args.role, base, who, proof, run_id)
+        _link_declared(conn, args.task_id)
     return _say(args.task_id, ref, *got)
 
 

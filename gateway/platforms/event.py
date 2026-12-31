@@ -281,6 +281,9 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # ``inbound_merged``, yet ``_said`` still holds each message's own words in order (``join_message``), so consent
+    # reads them one by one (``inbound_record.words_mixed``).
+    _said_apart: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Who wrote which part of ``text`` (``gateway/written.py``). An init field for the same reason.
     _written: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
@@ -383,6 +386,15 @@ class MessageEvent:
             self._written = written.recorded(self.text, None if forwarded else typed, self.source)
         except Exception as exc:  # health: allow BLE001 -- any recording failure must let the message through; no traceback, it can quote the text
             logger.warning("sender's words not recorded for message %s: %s", self.message_id, type(exc).__name__)
+
+    def join_message(self, other: "MessageEvent", *, leads: bool) -> None:
+        """``inbound_record.mark_merged`` for a join that keeps what each sender said and wrote in the order of the
+        joined text: *other*'s first when it *leads*. Call it before the texts are joined."""
+        first, second = (other, self) if leads else (self, other)
+        said = (*(first._said or ()), *(second._said or ()))   # each message's own words; a forward has none
+        parts = written.merged(first, (second,))
+        inbound_record.mark_merged(self, other)
+        self._said, self._written, self._said_apart = said, parts, True
 
     def accept_interrupt(self) -> None:
         """The runner's stop/reset handler ran (past admission and slash access): the receiving adapter

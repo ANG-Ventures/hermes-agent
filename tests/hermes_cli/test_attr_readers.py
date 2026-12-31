@@ -62,6 +62,14 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
     '```yaml\n    ```\nno_pr: example\n```',
     'Example:\n\n    no_pr: example\n',
     'Example:\n\n\tno_pr: example\n',
+    # no list item, so the fence does not end with one (Prism a436930c55b7): a heading underline, a bare marker that
+    # cannot interrupt a paragraph, an empty item that a blank line ended
+    'Example\n-\n  ```\nno_pr: example\n  ```',
+    'Example\n*\n  ```\nno_pr: example\n  ```',
+    '-\n\n  ```\nno_pr: example\n  ```',
+    '<!-- a\nb -->\nExample\n-\n  ```\nno_pr: example\n  ```',   # text under a comment is a paragraph again
+    '<!--\n- a\n-->\nExample\n-\n  ```\nno_pr: example\n  ```',
+    '<!--\n```\nno_pr: example -->\n',
 ])
 def test_example_is_not_a_no_pr_declaration(board, monkeypatch, body):
     from hermes_cli import kanban_card_state

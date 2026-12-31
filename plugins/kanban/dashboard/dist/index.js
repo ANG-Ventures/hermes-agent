@@ -1734,13 +1734,14 @@
         row.blocks ? h("div", { className: "hermes-kanban-needs-blocks" },
           tx(t, "needsYou.blocks", "Waiting on this: "), row.blocks) : null,
         row.irreversible ? h("div", { className: "hermes-kanban-needs-typed" },
-          tx(t, "needsYou.typed", "Spends money or cannot be undone. Type your answer in the chat.")) : null,
+          tx(t, "needsYou.typed", "Spends money or cannot be undone. Answer it in the chat.")) : null,
         h("ul", { className: "hermes-kanban-needs-options" }, row.options.map(function (o, i) {
           return h("li", {
             key: i,
             className: cn("hermes-kanban-needs-option", o.recommended && "hermes-kanban-needs-option--recommended"),
           },
-            h("span", null, o.text),
+            // A question's card in the chat letters its options; a board card has none there.
+            h("span", null, row.card ? o.text : `${String.fromCharCode(65 + i)}. ${o.text}`),
             o.recommended ? h("strong", null, ` (${tx(t, "needsYou.recommended", "recommended")})`) : null,
             o.say === o.text ? null : h("span", { className: "hermes-kanban-needs-say" },
               tx(t, "needsYou.say", "say “{say}”", { say: o.say })));
