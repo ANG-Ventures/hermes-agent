@@ -43,15 +43,20 @@ def plan(conn: sqlite3.Connection) -> list[dict]:
 
 
 def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
-    from hermes_cli import kanban_db_connect as dbc, kanban_records_reviews as reviews
+    from hermes_cli import kanban_db as kb, kanban_records_reviews as reviews
 
     prior_factory, conn.row_factory = conn.row_factory, sqlite3.Row
-    # Re-plan under the same reserved lock that protects the writes.
-    conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
-    dbc._post_commit_open(conn)   # with the switch at shadow the records are written after the commit
     try:
-        changes = plan(conn)
-        if apply:
+        if not apply:
+            conn.execute("BEGIN")
+            try:
+                changes = plan(conn)
+            finally:
+                conn.rollback()
+            return {"applied": False, "changes": changes, "before": len(changes), "after": len(changes)}
+        # Re-plan under the same reserved lock that protects the writes.
+        with kb.write_txn(conn):
+            changes = plan(conn)
             now = int(time.time())
             for change in changes:
                 tid, cls = change["id"], change["class"]
@@ -69,7 +74,6 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                                          (line := "\nunblock_when: event:" + change["event"], tid)).fetchone()
                     sync_body(conn, tid, body, body.removesuffix(line))
                 else:
-                    from hermes_cli import kanban_db as kb
                     # Classification must not change the phase an unblock resumes.
                     source_status = reviews.parked_phase(conn, tid)
                     block_source = kb._latest_block_source(conn, tid)
@@ -84,17 +88,8 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                 conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                              (tid, "lifecycle_repaired", json.dumps(change), now))
             remaining = plan(conn)
-            conn.commit()
-            dbc._post_commit_run(conn)
-        else:
-            remaining = changes
-            conn.rollback()
-        return {"applied": apply, "changes": changes, "before": len(changes), "after": len(remaining)}
-    except BaseException:
-        conn.rollback()
-        raise
+        return {"applied": True, "changes": changes, "before": len(changes), "after": len(remaining)}
     finally:
-        dbc._post_commit_drop(conn)
         conn.row_factory = prior_factory
 
 
