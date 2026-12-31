@@ -3258,20 +3258,20 @@ class RuntimeRecordsUnshown(RuntimeRetireRefused):
 
 
 def _export_snapshot(conn) -> tuple:
-    """``(records, records as stored, rows, ids of unreadable rows, row texts)``, one snapshot: what is parsed AND
+    """``(records, records as stored, occurrences that are over, rows, ids of unreadable rows, row texts)``, one snapshot: what is parsed AND
     what retire compares. The unreadable rows are counted (Prism 61ba1c33f294): a row that is not a JSON
     object has no record to fold into, and dropping the database would delete it unread."""
     conn.execute("BEGIN")
-    out = (_rs.read_records(conn, isolate=True), _rs.record_rows(conn), *_rs._rows_and_unreadable(conn),
-           _rs.row_texts(conn))
+    out = (_rs.read_records(conn, isolate=True), _rs.record_rows(conn), occurrence_store.closed_count(conn),
+           *_rs._rows_and_unreadable(conn), _rs.row_texts(conn))
     conn.execute("COMMIT")
     return out
 
 
-def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: dict[str, list[tuple]], *, retire: bool,
-                                drop_orphans: bool, keep_orphans: bool) -> Collection[str]:
+def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: dict[str, list[tuple]], over: int, *,
+                                retire: bool, drop_orphans: bool, keep_orphans: bool) -> Collection[str]:
     """Raise, before the export writes anything, when jobs.json (*jobs*) does not show the *records* or *retire*
-    would lose one. Returns the finished one-shots jobs.json must no longer list once the database that hides
+    would lose one, or one of the *over* occurrences. Returns the finished one-shots jobs.json must no longer list once the database that hides
     them is gone; they never stop an export."""
     finished = set() if keep_orphans else records.standing - records.removed  # the kill switch's load takes them out
     listed = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in finished)]
@@ -3291,6 +3291,10 @@ def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: d
             f"{_rs.DB_NAME} holds {len(removals)} retirement(s) of removed jobs, cleared ones included "
             f"({', '.join(sorted({row[0] for row in removals}))}); refusing to retire it (nothing written). Pass "
             "--drop-orphans to discard them")
+    if over and retire and not (drop_orphans or keep_orphans):
+        raise RuntimeRetireRefused(
+            f"{_rs.DB_NAME} holds {over} cron occurrence(s) that are over (done, missed or cancelled), and jobs.json has "
+            "no place for them; refusing to retire it (nothing written). Pass --drop-orphans to discard them")
     return finished if retire else ()
 
 
@@ -3314,6 +3318,16 @@ def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
     return _rs.delete_rows_if_unchanged(conn, folded)
 
 
+def _unfolded(conn, drop_orphans: bool) -> list[str]:
+    """What removing the database would lose."""
+    left = [r[0] for r in conn.execute(
+        "SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override"
+        " UNION SELECT job_id FROM job_local UNION SELECT job_id FROM job_retired").fetchall()]
+    if not drop_orphans and occurrence_store.closed_count(conn):
+        left.append("occurrences that are over")
+    return left
+
+
 def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retire: bool = True,
                            drop_orphans: bool = False, keep_orphans: bool = False) -> int:
     """Reverse of the migration (kill switch ``HERMES_CRON_RUNTIME_STATE=json`` and
@@ -3335,7 +3349,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
 
     Definition records (``_refuse_export_over_records``): refuses while jobs.json does not show them. *retire*
     drops those it shows, and refuses over a removed job's retirement unless *drop_orphans* discards it
-    or *keep_orphans* keeps it."""
+    or *keep_orphans* keeps it. The same goes for the occurrence rows of runs that are over: a job's newest one is
+    the proof that its slot must not fire again."""
     with _jobs_lock():
         jobs_file = _current_cron_store().jobs_file
         cron_dir = _current_cron_store().cron_dir
@@ -3367,8 +3382,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         with _rs.connect(cron_dir) as conn:
             if retire and _rs.has_authoritative_open_occurrences(conn, cron_dir.parent):
                 raise OpenOccurrencesRefused(_rs.OPEN_OCCURRENCES_HINT)
-            records, stored, rows, unreadable, texts = _export_snapshot(conn)
-        gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
+            records, stored, over, rows, unreadable, texts = _export_snapshot(conn)
+        gone = _refuse_export_over_records(jobs, records, stored, over, retire=retire, drop_orphans=drop_orphans,
                                            keep_orphans=keep_orphans)
         jobs = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in gone)]
         rows = {jid: row for jid, row in rows.items() if jid not in records.standing}
@@ -3387,7 +3402,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                            else "kept in the database")
         # keep_orphans (kill switch, must not raise): unreadable rows are kept like orphans.
         kept = ([] if drop_orphans else orphans) + unreadable + (sorted(records.standing) if keep_orphans else [])
-        stays = bool(kept or (keep_orphans and stored["job_retired"]))
+        no_place = len(stored["job_retired"]) + over
+        stays = bool(kept or (keep_orphans and no_place))
         if unreadable:
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
@@ -3422,9 +3438,14 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                 return applied
             raise RuntimeRetireRefused(msg)
         if retire and stays:
-            logger.warning("cron runtime-state: exported runtime fields of %d job(s) back into "
-                           "jobs.json; %s kept for %d row(s)", applied, _rs.DB_NAME,
-                           len(kept))
+            with _runtime_txn() as conn:
+                occurrence_store.hand_back(conn)
+            _occ_brought_up.discard(str(_runtime_db_path()))
+            # The kill switch comes by after every save: nothing to say when there was nothing to fold.
+            logger.log(logging.WARNING if applied + len(kept) else logging.DEBUG,
+                       "cron runtime-state: exported runtime fields of %d job(s) back into jobs.json; %s kept for %d "
+                       "row(s) and %d retirement(s) or occurrence(s) that are over",
+                       applied, _rs.DB_NAME, len(kept), no_place)
             return applied
         if retire and _destructive_ok():
             # Prism 40994c5a66e9: compare-and-delete covers only the rows in OUR snapshot. A sibling
@@ -3441,9 +3462,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
-                left = [r[0] for r in conn.execute(
-                    "SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override"
-                    " UNION SELECT job_id FROM job_local UNION SELECT job_id FROM job_retired").fetchall()]
+                left = _unfolded(conn, drop_orphans)
             if left:
                 msg = (f"{len(left)} runtime row(s) or record(s) appeared while exporting "
                        f"({', '.join(left)}); {_rs.DB_NAME} kept (not folded into jobs.json). "
@@ -3672,7 +3691,7 @@ _MISSING_FAST = object()
 
 _OCC_WAITING = ("due", "held")
 _OCC_IN_FLIGHT = ("claimed", "running")
-_OCC_BUSY_TIMEOUT_MS = 250  # a shadow row never waits longer than this for the database
+_OCC_BUSY_S = 0.25  # how long the write of a shadow row waits for the database, its open included
 _OCC_SCAN_BUSY_S = 2.0  # in on, how long a due scan waits for it before it goes by the job fields
 _OCC_PRUNE_INTERVAL_S = 3600.0
 _OCC_KEEP_CLOSED = 10  # per job. The store's 50 makes one prune hold the database for 1.2 s with 900 jobs.
@@ -3757,9 +3776,8 @@ def _occurrence_txn():
     base = _runtime_db_path()
     fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
     try:
-        with _rs.connect(_current_cron_store().cron_dir) as conn:
+        with _rs.connect(_current_cron_store().cron_dir, busy_timeout_s=_OCC_BUSY_S) as conn:
             assert conn is not None  # create=True
-            conn.execute(f"PRAGMA busy_timeout={_OCC_BUSY_TIMEOUT_MS}")
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
@@ -3863,8 +3881,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             continue
         if slots.refire_owed:
             to: occurrence_store.State = "interrupted"
-        elif (finished and "unclaimed" not in said) or (not slots.owner and slots.cause == "retry"):
-            # Crash after committing the failed outcome, before mirroring its retry.
+        elif "unclaimed" not in said if finished else _occ_ran(row, job):
             to, over = "done", row.id
         else:  # released before it started, or its owner died
             to = "due" if row.due_at in slots.waiting([]) else "cancelled"
@@ -3926,6 +3943,13 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         if taken and at == slots.next_at and cause != "schedule":
             conn.execute("UPDATE occurrences SET prompt=? WHERE id=? AND prompt IS NOT ?",
                          (slots.prompt, taken, slots.prompt))
+
+
+def _occ_ran(row: occurrence_store.Occurrence, job: dict[str, Any]) -> bool:
+    """The job's fields hold the end of the run that claimed *row*: its scheduler died before the row said so. Only
+    the end of a run sets ``last_run_at``. A claim is as old as its lease, by the clock ``last_run_at`` is from."""
+    ran, lease = _parse_aware(job.get("last_run_at") or ""), _parse_aware(row.lease_until or "")
+    return bool(ran and lease and ran >= lease - timedelta(seconds=FIRE_CLAIM_TTL_SECONDS))
 
 
 def _occ_interrupted(conn, jid: str, slots: _Slots, rows: list[occurrence_store.Occurrence],
@@ -4097,7 +4121,7 @@ def _bring_up_occurrences(jobs: list[dict[str, Any]], named_rows_only: bool) -> 
         _occ_brought_up.add(store)  # before the write: a store that refuses rows must not cost every scan a try
         records: dict[str, Optional[dict[str, Any]]] = {
             str(j["id"]): j for j in jobs if j.get("id")}  # the scan gives the others an id, and its save their rows
-        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+        with _rs.connect(_current_cron_store().cron_dir, create=False, busy_timeout_s=_OCC_BUSY_S) as conn:
             for (jid,) in conn.execute("SELECT DISTINCT job_id FROM occurrences WHERE state IN"
                                        " ('due','claimed','running','held','interrupted')").fetchall() if conn else ():
                 records.setdefault(jid, None)
@@ -5112,17 +5136,15 @@ _JSON_MODE_DB_WARNED: set[str] = set()
 
 
 def _warn_json_mode_with_runtime_db() -> None:
-    """Kill-switch (json mode) save while runtime_state.db still exists: the rows are newer than
-    anything this save writes and nothing folds them in. The json mode is an operator rollback
-    entered via ``hermes cron runtime-export --to-json --retire`` (folds and retires the db); say so,
-    once per store per process (Prism 7ffd35b7bd2a, accepted as by-design)."""
+    """Kill switch (json mode) while runtime_state.db still exists: it holds what jobs.json has no place for (rows
+    without a definition, retirements, runs that are over). Say so, once per store per process."""
     path = _runtime_db_path()
     if str(path) in _JSON_MODE_DB_WARNED or not path.exists():
         return
     _JSON_MODE_DB_WARNED.add(str(path))
-    logger.error("cron runtime-state: %s=json but %s still exists; its runtime rows are not "
-                 "in jobs.json. Run `hermes cron runtime-export --to-json --retire` to fold them back "
-                 "and retire the database", _rs.ENV_MODE, path)
+    logger.error("cron runtime-state: %s=json but %s still exists, with rows that have "
+                 "no place in jobs.json. `hermes cron runtime-export --to-json --retire` says which, and how to "
+                 "discard them", _rs.ENV_MODE, path)
 
 
 _MISSING = object()

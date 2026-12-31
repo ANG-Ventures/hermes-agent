@@ -15,7 +15,8 @@ owner columns are derived from ``fields`` on every write and exist so the claim 
 single compare-and-refresh ``UPDATE ... WHERE job_id=? AND <claim>_owner=?`` (rowcount 0 = lost).
 
 Kill switch: ``HERMES_CRON_RUNTIME_STATE=json`` restores the pre-split behaviour; the first load in
-json mode folds any rows back into ``jobs.json`` and removes the database (see ``cron.jobs``).
+json mode folds any rows back into ``jobs.json`` and removes the database, unless it holds what jobs.json has no
+place for, such as the occurrences that are over (see ``cron.jobs.export_runtime_to_json``).
 
 ``jobs.json`` stays a COALESCED, READ-ONLY MIRROR of the merged view (definitions + the current
 row of every job). The database is the source of truth: no reader inside hermes-agent takes a

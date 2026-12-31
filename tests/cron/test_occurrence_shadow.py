@@ -1,4 +1,5 @@
 """``records.cron_occurrences``: the scheduler writes occurrence rows beside the job's slot fields (ontology A1, C2)."""
+import contextlib
 import json
 import os
 import random
@@ -157,27 +158,61 @@ import os, sys, signal
 from datetime import datetime, timedelta
 from cron import jobs as cj
 mode, jid = sys.argv[1:]
-if mode == "between":   # the fields are committed, their rows are not
-    cj._write_occurrences = lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)
+def die(*a, **k):   # the fields are committed, their rows are not
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "between":
+    cj._write_occurrences = die
     cj.trigger_job(jid)
 due = [j["id"] for j in cj.get_due_jobs()]
 cj.advance_next_runs(due)
 if mode == "dispatched":
     os.kill(os.getpid(), signal.SIGKILL)
-assert cj.claim_job_for_fire(jid)
+claimed = cj.claim_job_for_fire(jid, return_job=True)
+if mode.startswith("ended"):
+    cj._write_occurrences = die
+    cj.mark_job_run(jid, mode == "ended", expected_fire_owner=claimed["fire_claim"]["by"])
 os.kill(os.getpid(), signal.SIGKILL)
 """
+
+
+def _killed(home, mode, jid):
+    cj.update_job(jid, {"next_run_at": (cj._hermes_now() - timedelta(seconds=30)).isoformat()})
+    child = subprocess.run([sys.executable, "-c", CHILD, mode, jid], env={**os.environ, "PYTHONPATH": os.getcwd()},
+                           capture_output=True, text=True, timeout=120)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("ended", ["ended", "ended badly"])
+@pytest.mark.parametrize("schedule", ["every 5m", DAILY])
+def test_a_run_that_ended_before_its_scheduler_was_killed_is_done(home, caplog, schedule, ended):
+    jid = _job(schedule=schedule)
+    _killed(home, ended, jid)
+    (row,), = _sql(home, "SELECT id FROM occurrences WHERE state='claimed'")
+    assert shutdown_replay.release_orphaned_claims() == []
+    assert cj.get_due_jobs() == []
+    assert _sql(home, "SELECT state FROM occurrences WHERE id=?", row) == [("done",)]
+    _quiet(caplog)
+
+
+def test_a_claim_that_never_ran_is_not_done_because_the_run_before_it_was(home, clock, caplog):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    clock["now"] += timedelta(hours=12)
+    claimed = cj.claim_job_for_fire(jid, manual=True, return_job=True)
+    assert cj.extra_fire.release_unstarted_manual_claim(claimed)
+    assert _rows(home) == [("schedule", "done", "28 09:00"), ("schedule", "due", "29 09:00"),
+                           ("manual", "cancelled", "28 21:00")]
+    _quiet(caplog)
 
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("died", ["dispatched", "running", "between"])
 def test_a_killed_scheduler_leaves_rows_the_next_one_agrees_with(home, died, caplog):
     jid = _job(schedule="every 5m")
-    slot = (cj._hermes_now() - timedelta(seconds=30)).isoformat()
-    cj.update_job(jid, {"next_run_at": slot})
-    child = subprocess.run([sys.executable, "-c", CHILD, died, jid], env={**os.environ, "PYTHONPATH": os.getcwd()},
-                           capture_output=True, text=True, timeout=120)
-    assert child.returncode == -signal.SIGKILL, child.stderr
+    _killed(home, died, jid)
     states = Counter(state for _, state, _ in _rows(home))
     assert states["claimed"] == (died == "running") and states["due"] == {"dispatched": 2, "running": 1, "between": 1}[died]
     # The boot order of the gateway, then its first scan.
@@ -451,25 +486,71 @@ def test_the_same_fires_in_off_and_shadow_and_on_a_store_that_refuses_rows(tmp_p
         assert causes == {"schedule", "manual", "requeue", "retry"}
 
 
-def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog, monkeypatch):
+@pytest.mark.parametrize("journal, lock", [("wal", "IMMEDIATE"), ("delete", "IMMEDIATE"), ("delete", "EXCLUSIVE")])
+@pytest.mark.parametrize("opened", [False, True], ids=["opens", "kept"])
+def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog, monkeypatch, journal, lock, opened):
+    """Also while the row's write has to open the database first. In a rollback journal a writer that commits shuts
+    readers out too, so there the open itself meets the lock."""
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write(f"database: {{journal_mode: {journal}}}\n")
     jid = _job()
     clock["now"] += timedelta(hours=1)
     _dispatch()
-    real, other = cj._write_occurrences, sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 3.0)  # what the job's own writes wait, 30 s outside this test
+    real, held = cj._write_occurrences, []
+    with contextlib.closing(sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)) as other:
+        def while_locked(*args, **kw):
+            if not opened:
+                rs.release_anchor(home / "cron")
+            other.execute(f"BEGIN {lock}")
+            began = time.monotonic()
+            real(*args, **kw)
+            held.append(time.monotonic() - began)
+            other.execute("ROLLBACK")
 
-    def while_locked(*args, **kw):
-        other.execute("BEGIN IMMEDIATE")
-        began = time.monotonic()
-        real(*args, **kw)
-        held.append(time.monotonic() - began)
-        other.execute("ROLLBACK")
-
-    held = []
-    monkeypatch.setattr(cj, "_write_occurrences", while_locked)
-    owner = _claim(jid)
-    other.close()
-    assert owner and held[0] < 5  # the job's own writes wait up to 30 s
+        monkeypatch.setattr(cj, "_write_occurrences", while_locked)
+        assert _claim(jid)
+    assert held[0] < 0.5
     assert "database is locked" in caplog.text
+
+
+def _json_mode(monkeypatch, on=True):
+    monkeypatch.setenv(rs.ENV_MODE, "json") if on else monkeypatch.delenv(rs.ENV_MODE)
+    return cj.load_jobs()
+
+
+def test_the_json_kill_switch_keeps_the_rows_of_runs_that_are_over(home, clock, caplog, monkeypatch):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = cj.get_job(jid)
+    assert _json_mode(monkeypatch) == [before]
+    assert not cj._split_store()  # the switch is in effect
+    assert json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"] == [before]
+    assert _rows(home) == [("schedule", "done", "28 09:00")] and _sql(home, "SELECT * FROM job_runtime") == []
+    clock["now"] += timedelta(days=1)  # a run in json mode has no row
+    assert _dispatch() == [jid]
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert _json_mode(monkeypatch)[0]["last_run_at"] == clock["now"].isoformat()
+    assert _rows(home) == [("schedule", "done", "28 09:00")]
+    _json_mode(monkeypatch, on=False)
+    assert _dispatch() == []
+    assert _rows(home) == [("schedule", "done", "28 09:00"), ("schedule", "due", "30 09:00")]
+    _quiet(caplog)
+
+
+def test_a_retiring_export_names_the_runs_it_would_lose_and_the_way_to_drop_them(home, clock):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = (home / "cron" / "jobs.json").read_bytes()
+    with pytest.raises(cj.RuntimeRetireRefused, match=r"1 cron occurrence\(s\) that are over.*--drop-orphans"):
+        cj.export_runtime_to_json(retire=True)
+    assert (home / "cron" / "jobs.json").read_bytes() == before and len(_rows(home)) == 2
+    assert cj.export_runtime_to_json(retire=True, drop_orphans=True) == 1
+    assert not (home / "cron" / rs.DB_NAME).exists()
 
 
 def test_old_closed_rows_are_pruned_by_the_tick(home, clock, monkeypatch):

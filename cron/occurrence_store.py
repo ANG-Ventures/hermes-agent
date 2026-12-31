@@ -200,6 +200,16 @@ def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
             " SELECT id FROM kept)", (keep_per_job,)).rowcount
 
 
+def closed_count(conn: sqlite3.Connection) -> int:
+    return conn.execute(f"SELECT count(*) FROM occurrences WHERE NOT ({_IS_OPEN})").fetchone()[0]
+
+
+def hand_back(conn: sqlite3.Connection) -> None:
+    """jobs.json holds the slots from here on: only the closed rows stay. A scan makes the open ones again."""
+    conn.execute(f"DELETE FROM occurrences WHERE {_IS_OPEN}")
+    conn.execute("DELETE FROM mirror_state WHERE k GLOB 'occ:*'")
+
+
 def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
     """Count every committed comparison, not just the first warning per process."""
     conn.execute("INSERT INTO occurrence_stats VALUES(1, 1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
