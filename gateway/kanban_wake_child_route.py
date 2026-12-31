@@ -339,9 +339,12 @@ def planned(line: str) -> str:
     return re.sub(r", ran (on|at) ", r", to run \1 ", line)
 
 
-def no_helper_note(note: str, tried: bool) -> str:
+def no_helper_note(note: str, tried: bool, interrupted: bool = False) -> str:
     """The home's note once the parent's fork was refused: the ``ran on parent`` / ``ran at the parent's
-    effort`` it was written with did not happen. ``tried``: another route's helper did run, so the line says where none did."""
+    effort`` it was written with did not happen. ``tried``: another route's helper did run, so the line says where none did.
+    ``interrupted``: the parent's helper did run, and it was its one rerun that was refused (Prism ee7004fc3c16)."""
+    if interrupted:
+        return f"{note}; that helper was interrupted and not run again, the home chat took the wake"
     parent = re.search(r", ran on parent ([^\s;]+)", note)
     where = f" on parent {parent[1]}" if parent and tried else ""
     said = re.sub(r", ran (?:on parent [^\s;]+|at the parent's effort)", "", note)
@@ -423,7 +426,7 @@ def _configured_slot_runtime(model_id: str) -> dict:
     from hermes_cli.kanban_provider_health import seat_fable_reserved
 
     alias = _slot_alias(COLD_WAKE_SLOT)
-    if alias is None or not alias.provider:
+    if alias is None or str(alias.provider or "").strip().lower() in ("", "auto"):
         raise Unusable(f"model.aliases names no lane for {COLD_WAKE_SLOT}")
     if seat_fable_reserved(alias.provider, model_id):
         raise Unusable(f"fable_reserved: {shown(model_id)} on {shown(alias.provider)}")

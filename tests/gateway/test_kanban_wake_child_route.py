@@ -280,7 +280,8 @@ def test_alias_with_no_provider_names_no_lane(monkeypatch, alias, default_list):
     assert wcr.resolve_route("opus", "claude-duet", source="global")["provider"] == "claude-alr"
 
 
-@pytest.mark.parametrize("alias, lane", [("opus", None), ({"model": "opus"}, None), ("claude-alr/opus", "claude-alr")])
+@pytest.mark.parametrize("alias, lane", [("opus", None), ({"model": "opus"}, None), ("auto/opus", None),
+                                         ("claude-alr/opus", "claude-alr")])
 def test_cold_wake_does_not_inherit_the_default_provider_either(monkeypatch, alias, lane):
     """The cold swap reads the same alias row (``_configured_slot_runtime``)."""
     _write_model_config(provider="cpa", aliases={"opus": alias})
@@ -896,6 +897,24 @@ def test_refused_fork_line_says_no_helper_ran(env, caplog, body, tried, note):
     for line in (turns[0], *logged):
         assert "ran on parent" not in line.replace("no helper ran on parent", "") and "ran at the" not in line, line
         assert line.count("no helper ran") <= 1, line
+
+
+def test_refused_rerun_does_not_hide_the_interrupted_helper(env):
+    """Prism ee7004fc3c16: the parent's helper ran and was interrupted; only its one rerun was refused."""
+    calls = []
+    refuse = _refuses_the_fork([])
+
+    def fake(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return json.dumps({"results": [{"status": "interrupted", "interrupt_message": "watchdog"}]})
+        return refuse(**kw)
+
+    _, turns = _run_entry_with(env, "wake-model: opsu", fake)
+    assert len(calls) == 2
+    _surfaced(turns, "ran on parent claude-elr/claude-fable-5-2; that helper was interrupted and not run again, "
+                     "the home chat took the wake")
+    assert "no helper ran" not in turns[0]
 
 
 def test_unreadable_routing_config_makes_the_model_override_unusable(env):
