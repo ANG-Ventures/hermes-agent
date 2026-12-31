@@ -285,19 +285,19 @@ def _cycle_at(c, tid, cid, at):
 
 def _review_block(c, tid):
     """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
-    the card's last status move, tells whether it stopped a review. A block whose event was pruned left only the
-    status move."""
+    the card's last status move, tells whether it stopped a review: 'seed', 'lost' (only to be listed) or None."""
     from hermes_cli import kanban_db as kb
 
     event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
                             'sendback', 'completed', 'reopened')
-    kind, payload, run = c.execute('SELECT kind,payload,run_id FROM task_events WHERE id=?', (event,)).fetchone() or (None,) * 3
-    if kind in ('blocked', 'gave_up') and not kb._json_dict(payload).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
-        return False
-    if kind != 'blocked':
-        return reviews._was_review(c, tid, "new_status='blocked' AND id<=?", sys.maxsize)
-    return (run is not None and kb._retry_status_for_run(c, tid, run) == 'review'
+    row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
+    if row is None:   # its event was pruned: too little is left to seed from
+        return 'lost' if reviews._was_review(c, tid, "new_status='blocked' AND id<=?", sys.maxsize) else None
+    if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
+        return None
+    was = (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
             or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
+    return 'seed' if was else None
 
 
 def _review(c, tid, status, assignee, created):
@@ -306,8 +306,10 @@ def _review(c, tid, status, assignee, created):
 
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
     if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
-            or parked and kb._event_resume(c, tid) == 'review' or status == 'blocked' and _review_block(c, tid)):
-        return None
+            or parked and kb._event_resume(c, tid) == 'review'):
+        block = _review_block(c, tid) if status == 'blocked' else None
+        if block != 'seed':
+            return block if kb._cycle_resume(c, tid) != 'review' else None
     had = kb._last_cycle(c, tid)
     if not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid))):
         _cycle(c, tid, assignee, created)

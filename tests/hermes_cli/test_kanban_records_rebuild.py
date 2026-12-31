@@ -1235,13 +1235,21 @@ def test_undo_leaves_a_review_that_live_work_resumed(board, tmp_path):
 
 
 @pytest.mark.parametrize('claimed', [False, True])
-def test_a_blocked_review_with_a_pruned_block_event_is_seeded(board, tmp_path, capsys, claimed):
+@pytest.mark.parametrize('tripped', [False, True])
+def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, capsys, claimed, tripped):
     """Prism 04919142f65a: only the status audit still shows that the block stopped a review."""
-    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+    from tests.hermes_cli.test_kanban_records_reviews import _review
 
     c, working = board
-    tid = _in_review(c, reviewer='reviewer-a')
+    tid = kb.create_task(c, title='x', assignee='worker')
     assert kb.assign_task(c, working, 'worker') and kb.claim_task(c, working)   # blocked from work, not from review
+    if tripped:   # an older breaker block of the work says 'ready' (Prism 2df30385980e)
+        assert kb.claim_task(c, tid)
+        assert kb._record_task_failure(c, tid, 'boom', outcome='crashed', failure_limit=1, release_claim=True, end_run=True)
+        assert kb.unblock_task(c, tid)
+        c.execute("DELETE FROM task_events WHERE kind='unblocked'")
+    assert kb.claim_task(c, tid)
+    _review(c, tid, reviewer='reviewer-a')
     if claimed:
         assert kb.claim_review_task(c, tid)
     for card in (tid, working):
@@ -1249,12 +1257,18 @@ def test_a_blocked_review_with_a_pruned_block_event_is_seeded(board, tmp_path, c
     c.execute("DELETE FROM task_events WHERE kind='blocked'")
     for _ in range(2):
         assert rebuild('--open-cards', '--apply') == 0
-        assert 'unblock them first: 0' in capsys.readouterr().out
-        assert [tuple(r) for r in c.execute('SELECT task_id,implementer,reviewer FROM review_cycles')] == [
-            (tid, 'worker', 'reviewer-a')]
+        assert f'unblock them first: 1 {tid}\n' in capsys.readouterr().out
+        assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+
+
+def test_a_recorded_review_with_a_pruned_block_event_is_not_listed(board, tmp_path, capsys):
+    c, _ = board
     boards.switch(tmp_path / '.hermes', reviews='on')
+    tid = _park(c, 'needs_input')
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert rebuild('--open-cards', '--apply') == 0
+    assert 'unblock them first: 0' in capsys.readouterr().out
     assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
-    assert kb.unblock_task(c, working) and kb.get_task(c, working).status == 'ready'
 
 
 def test_a_sent_back_card_blocked_since_is_no_review(board):
