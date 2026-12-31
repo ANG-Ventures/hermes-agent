@@ -499,3 +499,135 @@ def test_holds_are_read_on_a_board_without_the_new_column(home):
         assert not held(A)
         c.execute('UPDATE pr_holds SET lifted_at=NULL, lifted_by=NULL, lifted_head=NULL')
         assert [h.operator_heads for h in held(A)] == [None]
+
+
+SHA = '4b31563782ef3345e7524f235e22662094d1c528'
+
+
+def _builder(home, monkeypatch, c, *numbers):
+    """A claimed card whose current run is this process, implementing PRs ``numbers``."""
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run'))
+    tid = kb.create_task(c, title='stacked', assignee='builder')
+    for n in numbers:
+        prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
+    assert kb.claim_task(c, tid)
+    return tid, _run_here(c, tid)
+
+
+def _links(c):
+    return [tuple(r) for r in c.execute('SELECT number, to_repo, to_number, proof FROM pr_links ORDER BY id')]
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('note', ['', ' (which stacks on #1074@56f4a8bd)', ' x/y#3'])
+def test_parent_line_as_workers_write_it(home, monkeypatch, mode, note):
+    boards.switch(home, links=mode, prs=mode)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}{note}\n\ntext', run_id=run)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: #8@{SHA[:7]}', run_id=run)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: other/repo#9@{SHA}', run_id=run)   # no branch of ours is cut there
+        assert _links(c) == [(11, REPO.lower(), 7, 'worker_run'), (11, REPO.lower(), 8, 'worker_run')]
+
+
+def test_parent_line_of_a_card_with_several_prs(home, monkeypatch):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11, 12, 13)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        assert [link[:3:2] for link in _links(c)] == [(11, 7), (12, 7), (13, 7)]
+        c.execute('DELETE FROM pr_links')
+        for n in (11, 12):   # a chain inside the card: nobody waits for a later PR
+            kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#{n}@{SHA}', run_id=run)
+        assert [link[:3:2] for link in _links(c)] == [(12, 11), (13, 11), (13, 12)]
+
+
+@pytest.mark.parametrize('prs_mode', ['shadow', 'on'])
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('how', ['opened', 'handback'])
+@pytest.mark.parametrize('board', ['default', 'other'])
+def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, how, board):
+    boards.switch(home, links=mode, prs=prs_mode)
+    if board != 'default':
+        kb.create_board(board)
+    with kb.connect_closing(board=board) as c, kb.connect_closing() as default:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        kb.add_comment(c, tid, 'stranger', f'stacked-on: {REPO}#8@{SHA}')
+        assert not _links(default)
+
+        def give():
+            if how == 'opened':
+                flag = () if board == 'default' else ('--board', board)
+                assert prs._cli(*flag, 'records', 'pr-opened', REPO, '11', '--head-ref', f'builder/{tid}-x') == 0
+            else:
+                with kb.write_txn(c):
+                    prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        give()
+        assert _links(default) == [(11, REPO.lower(), 7, 'worker_run')]
+        default.execute('UPDATE pr_links SET ended_at=1')
+        give()
+        assert len(_links(default)) == 1   # an ended link stays ended
+        assert 'records_default' not in [r[1] for r in c.execute('PRAGMA database_list')]
+
+
+def test_review_run_line_makes_no_link_when_the_pr_comes_later(home, monkeypatch):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'critic', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        c.execute("UPDATE task_runs SET role='review' WHERE id=?", (run,))
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert not _links(c)
+
+
+def test_script_mirrors_a_ledger_hold_but_no_lift(home, monkeypatch):
+    """A cron job that writes hermes-home's ledger is 'unverified'. Its hold was refused, so the table read as free."""
+    path = home / 'batch.json'
+    row = dict(repo=REPO, number=11, cause='worker_draft', reason='why', set_at=123, set_by='tick run 1 (t_1)', reads=None)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    path.write_text(json.dumps([row]))
+    assert cli('hold', 'set', '--batch', str(path)) == 0
+    assert [(h.set_by, h.set_proof, h.set_at) for h in held()] == [('tick run 1 (t_1)', 'unverified', 123)]
+    path.write_text(json.dumps([dict(row, number=12), dict(row, number=13, lifted_head=A, lifted_at=234, lifted_by='x')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0
+    assert cli('hold', 'lift', PR, '--every-head') != 0
+    with kb.connect_closing() as c:
+        assert [tuple(r) for r in c.execute('SELECT number, lifted_at FROM pr_holds')] == [(11, None)]
+
+
+@pytest.mark.parametrize('lifted_before', [False, True])
+def test_lift_for_every_head(home, lifted_before):
+    assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0
+    assert cli('hold', 'set', PR, '--reason', 'by hand', '--cause', 'label') == 0
+    if lifted_before:
+        assert cli('hold', 'lift', PR, '--head', A, '--cause', 'operator') == 0
+        assert len(held(A)) == 1
+    assert cli('hold', 'lift', PR, '--every-head', '--cause', 'operator', '--reason', 'event happened') == 0
+    for head in (A, B):
+        assert [h.reason for h in held(head)] == ['by hand']
+    with pytest.raises(SystemExit):
+        cli('hold', 'lift', PR)
+
+
+@pytest.mark.parametrize('before', [(), (11,)])
+def test_prs_given_one_by_one_never_wait_for_each_other(home, monkeypatch, before):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, *before)
+        for n in (11, 12):
+            kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#{n}@{SHA}', run_id=run)
+        c.commit()
+        for n in (11, 12, 13):
+            assert cli('pr-opened', REPO, str(n), '--head-ref', f'builder/{tid}-x') == 0
+        live = 'SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number'
+        assert [tuple(r) for r in c.execute(live)] == [(12, 11), (13, 11), (13, 12)]
+
+
+def test_an_explicit_link_to_a_later_pr_stays(home):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        assert cli('lands-after', PR, f'{REPO}#12') == 0
+        tid = kb.create_task(c, title='explicit')
+        for n in (11, 12):
+            prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#12@{SHA}')
+        assert [link.to_number for link in state.links(REPO, 11)] == [12]

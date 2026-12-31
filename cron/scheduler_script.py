@@ -550,13 +550,19 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
 
 def _refire_allowed(job_id: Optional[str], *, skew_cut: bool = False) -> bool:
     """Whether cron will accept a re-fire of this run. ``mark_job_run`` has yet to count the run,
-    and never counts a manual one (``cron/extra_fire.py``)."""
+    and never counts a manual one (``cron/extra_fire.py``). False when that cannot be read: the runner asks
+    while it reports a kill, and an error here would replace the exit it reports."""
     from cron import extra_fire
     from cron.jobs import restart_refire_refusal
 
     job = _job_for_text(job_id)
-    return job is not None and restart_refire_refusal(
-        job, run_counted=extra_fire.is_extra(job), skew_cut=skew_cut) is None
+    try:
+        return job is not None and restart_refire_refusal(
+            job, run_counted=extra_fire.is_extra(job), skew_cut=skew_cut) is None
+    except Exception:  # health: allow BLE001 -- a job row nobody can read is not re-fired; the traceback is logged
+        logger.warning("Job '%s': could not tell whether its killed run may re-fire; recorded as no", job_id,
+                       exc_info=True)
+        return False
 
 
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:

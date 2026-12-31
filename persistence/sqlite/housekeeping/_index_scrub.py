@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 
@@ -63,9 +64,13 @@ _trim_failure_logged = False
 _FILLER = "xxx " * 10_000
 
 
-def _present(conn) -> list[str]:
+#: The indexes of ``state.db``, each with the column its words come from.
+_STATE_INDEXES = dict.fromkeys(_FTS_TABLES, "content")
+
+
+def _present(conn, indexes: Mapping[str, str]) -> list[str]:
     names = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    return [table for table in _FTS_TABLES if table in names]
+    return [table for table in indexes if table in names]
 
 
 def _varint(block: bytes, at: int) -> tuple[int, int]:
@@ -74,6 +79,25 @@ def _varint(block: bytes, at: int) -> tuple[int, int]:
     while block[at] & 128:
         value, at = value << 7 | block[at] & 127, at + 1
     return value << 7 | block[at], at + 1
+
+
+def segments(conn, table: str) -> list[tuple[int, int, int]]:
+    """``(segment id, first page, last page)`` of the segments of *table*. A merge that is open has moved the first page
+    of each segment it reads up to where it is. The layout is that in ``_drop_empty_levels``."""
+    block, = conn.execute(f"SELECT block FROM {table}_data WHERE id=10").fetchone()
+    count, at = _varint(block, 4)
+    _total, at = _varint(block, at)
+    _written, at = _varint(block, at)
+    found = []
+    for _level in range(count):
+        _merging, at = _varint(block, at)
+        held, at = _varint(block, at)
+        for _segment in range(held):
+            segment, at = _varint(block, at)
+            first, at = _varint(block, at)
+            last, at = _varint(block, at)
+            found.append((segment, first, last))
+    return found
 
 
 def _drop_empty_levels(conn, table: str) -> None:
@@ -129,7 +153,7 @@ def _trim_levels(conn, table: str) -> None:
                            "process", table, type(exc).__name__, exc)
 
 
-def spread_segments(conn, table: str) -> None:
+def spread_segments(conn, table: str, column: str = "content") -> None:
     """Leave the segments of *table* on two levels at least, whatever levels they were on, inside the caller's write
     transaction: the next ``'optimize'`` or negative ``'merge'`` then puts all of them into a merge to a new last level.
 
@@ -139,13 +163,13 @@ def spread_segments(conn, table: str) -> None:
 
     The levels are trimmed before the filler is deleted: in the inline layout that delete has the connection read the
     structure record and keep it, and the next merge would write the old one back."""
-    conn.execute(f"INSERT INTO {table}(rowid, content) VALUES(0, ?)", (_FILLER,))
+    conn.execute(f"INSERT INTO {table}(rowid, {column}) VALUES(0, ?)", (_FILLER,))
     conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', -1)")
     _trim_levels(conn, table)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (f"{table}_content",)).fetchone():  # the inline layout
         conn.execute(f"DELETE FROM {table} WHERE rowid=0")
     else:
-        conn.execute(f"INSERT INTO {table}({table}, rowid, content) VALUES('delete', 0, ?)", (_FILLER,))
+        conn.execute(f"INSERT INTO {table}({table}, rowid, {column}) VALUES('delete', 0, ?)", (_FILLER,))
 
 
 def optimize_index(conn, table: str) -> None:
@@ -179,15 +203,16 @@ def room_for_steps(holder) -> bool:
     return bool(emptied) or not wal.exists() or wal.stat().st_size <= WAL_BYTES_MAX
 
 
-def scrub_index_step(conn) -> bool:
+def scrub_index_step(conn, indexes: Mapping[str, str] = _STATE_INDEXES, meta: str = "state_meta") -> bool:
     """One step, inside the caller's write transaction -> whether no delete is waiting for the indexes any more.
 
-    A delete during a pass is newer than what that pass merges, so its mark outlives the pass and gets the next one."""
-    read = "SELECT value FROM state_meta WHERE key=?"
+    A delete during a pass is newer than what that pass merges, so its mark outlives the pass and gets the next one.
+    *indexes* and *meta*, the key/value table that holds the marks, are those of the file *conn* is of."""
+    read = f"SELECT value FROM {meta} WHERE key=?"
     if (due := conn.execute(read, (INDEX_SCRUB_DUE,)).fetchone()) is None:
         return True
     saved = conn.execute(read, (PASS_KEY,)).fetchone()
-    present = _present(conn)
+    present = _present(conn, indexes)
     state = json.loads(saved[0]) if saved else {}
     if state.get("version") != PASS_VERSION:
         state = {}
@@ -199,15 +224,16 @@ def scrub_index_step(conn) -> bool:
         if table in present:  # else a rebuild dropped it, and its words with it
             if not begun:
                 conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('usermerge', 2)")
-                spread_segments(conn, table)
+                spread_segments(conn, table, indexes[table])
             before = conn.total_changes
             conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
             if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
-                conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                conn.execute(f"INSERT INTO {meta}(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                              (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True, "version": PASS_VERSION})))
                 return False
         left, begun = left[1:], False
-    conn.execute("DELETE FROM state_meta WHERE key=?", (PASS_KEY,))
-    conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (INDEX_SCRUB_DUE, mark))
-    mark_wal_scrub_due(conn)  # the log still holds the pages the merge replaced
+    conn.execute(f"DELETE FROM {meta} WHERE key=?", (PASS_KEY,))
+    conn.execute(f"DELETE FROM {meta} WHERE key=? AND value=?", (INDEX_SCRUB_DUE, mark))
+    if meta == "state_meta":
+        mark_wal_scrub_due(conn)  # the log still holds the pages the merge replaced
     return due[0] == mark

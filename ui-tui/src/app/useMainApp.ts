@@ -75,7 +75,7 @@ import { useBatteryPoll } from './useBatteryPoll.js'
 import { useComposerState } from './useComposerState.js'
 import { useConfigSync } from './useConfigSync.js'
 import { useDrainQueueOnSettle } from './useDrainQueueOnSettle.js'
-import { shouldDetachEditedHistoryInput, useInputHandlers } from './useInputHandlers.js'
+import { useInputHandlers } from './useInputHandlers.js'
 import { useLongRunToolCharms } from './useLongRunToolCharms.js'
 import { usePromptSuggestion } from './usePromptSuggestion.js'
 import {
@@ -1526,15 +1526,10 @@ export function useMainApp(gw: GatewayClient) {
 
         composerActions.syncTokens(value)
 
-        if (shouldDetachEditedHistoryInput(composerState.historyIdx, composerRefs.historyRef.current, value)) {
-          composerRefs.historyDraftRef.current = value
-          composerActions.setHistoryIdx(null)
-        }
-
         return value
       })
     },
-    [composerActions, composerRefs, composerState.historyIdx]
+    [composerActions]
   )
 
   const appComposer = useMemo(

@@ -5892,7 +5892,7 @@ def needs_input_page_candidates(
             f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
-    questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
+    questions = _kwaits.answer('questions', _kwaits.board_of(conn), legacy, typed_questions, hold={})
     rows = list(conn.execute(
         "SELECT id, title, body, priority, status, 'needs_input' AS block_kind, session_id FROM tasks "
         "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(list(questions)),)
@@ -6802,6 +6802,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
     from hermes_cli import kanban_studio_capability, kanban_host_capabilities
 
     title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
+    undo = remove and attrs.generated(conn, task_id, {(name, value) for name, value, _ in flags})
     for name, value, reason in flags:
         if remove:
             if not attrs.remove_attr(conn, task_id, name, value):
@@ -6815,18 +6816,17 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
         if name == 'host':
             for old in attrs.read_attrs(conn, task_id, name):
                 if old.source == 'flag':
-                    attrs.remove_attr(conn, task_id, name, old.value)
+                    attrs._close(conn, task_id, name, old.value)
         attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
     rows = attrs.read_attrs(conn, task_id)
     req = attrs.from_attrs(rows)
     view = '\n'.join([attrs.placement_lines(req), body or '', *(
         f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
         if a.name in ('work_kind', 'repo'))])
-    # Create validates the whole card. Edits check new words/slugs only, but
-    # a pin and its justification must be evaluated together across all rows.
+    # Create validates the whole card. Edits check new words/slugs only, but a pin with its justification.
     changed = {name for name, *_ in flags}
     added = '\n'.join(f'{name}: {value}' for name, value, _ in flags if not remove)
-    placement = creating or bool(changed & {'host', 'requires'})
+    placement = creating or not undo and bool(changed & {'host', 'requires'})
     for key, guard, text in (
         ('unknown', kanban_requires_words, view if creating else added),
         ('retired', kanban_retired_repo, view if creating else added),
@@ -12636,18 +12636,6 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     return swaps, last_in_review
 
 
-def _review_swaps(conn: sqlite3.Connection, task_id: str) -> list:
-    """Legacy swap history, or the one reviewer still recorded by the cycle."""
-    return _review_answer(task_id, "swaps", lambda: _review_cycle_scan(conn, task_id)[0] or [],
-                          lambda: _cycle_reviewers(conn, task_id))
-
-
-def _cycle_reviewers(conn, task_id):
-    # Handovers replace the reviewer in place. Only the current name is actionable.
-    reviewer = _nonblank_str(_row_get(_last_cycle(conn, task_id), "reviewer"))
-    return [reviewer] if reviewer else []
-
-
 def landing_policy_knob(name: str) -> Optional[str]:
     """One knob of hermes-home ``config/landing-policy.json`` (Forge L0 kill switches), or None. Missing file /
     key / unreadable = None (off). ``KANBAN_LANDING_POLICY`` overrides the path (tests); inside pytest with no
@@ -16846,7 +16834,7 @@ def _event_reviewer(conn, task_id):
     reviewer is missing/blank/malformed.
 
     An operator reassignment made while that review cycle was still open (see
-    :func:`_review_swaps`) is the reviewer of record instead (SB-K key
+    :func:`_review_cycle_scan`) is the reviewer of record instead (SB-K key
     766baef3760b): the live assignee and the recorded reviewer must not diverge."""
     event = _latest_event(conn, task_id, "review_requested")
     if event is None:
@@ -17534,13 +17522,19 @@ def _sendback_payload_error(payload: Any) -> Optional[str]:
     return None
 
 
-def _review_cycle_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
+def _reviews_the_cycle(conn: sqlite3.Connection, task_id: str, name: Optional[str]) -> bool:
+    """Is ``name`` a reviewer of the latest review cycle? The record keeps only the current one: a handover replaces it
+    in place. Shadow compares this answer, which routes the card, not the two lists of names (t_5a2157db)."""
+    return _review_answer(
+        task_id, "is_reviewer", lambda: name in _event_reviewers(conn, task_id),
+        lambda: name is not None and name == _nonblank_str(_row_get(_last_cycle(conn, task_id), "reviewer")))
+
+
+def _event_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
     """Every reviewer of the latest review cycle: the newest ``review_requested`` reviewer plus each reviewer swap
-    made while that cycle was open (:func:`_review_swaps`). A reassignment after the card left review is an
+    made while that cycle was open (:func:`_review_cycle_scan`). A reassignment after the card left review is an
     operator's explicit choice and is not in the set (d3eaed71c036)."""
-    out = set(_review_swaps(conn, task_id))
-    if record_switch.mode("reviews") == "on":
-        return out
+    out = set(_review_cycle_scan(conn, task_id)[0] or ())
     rr = _latest_event(conn, task_id, "review_requested")
     if rr is None:
         return set()
@@ -17671,7 +17665,7 @@ def request_sendback(
             # Any other worker's name stands, as it does with a known implementer.
             if (implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id)
                     and (not is_worker_assignee(row["assignee"])
-                         or row["assignee"] in _review_cycle_reviewers(conn, task_id)
+                         or _reviews_the_cycle(conn, task_id, row["assignee"])
                          and (_krv.assignment_stamp(conn, task_id) or _krv.assignment_stamp(conn, task_id) is None
                               and _cycle_resume(conn, task_id) == "review"))):
                 return False, _missing_implementer(conn, task_id)
@@ -17679,7 +17673,7 @@ def request_sendback(
             if implementer is not None:
                 extra["implementer"] = implementer
                 if (row["assignee"] != implementer and _assignment_in_review(conn, task_id)
-                        and row["assignee"] in _review_cycle_reviewers(conn, task_id)):
+                        and _reviews_the_cycle(conn, task_id, row["assignee"])):
                     cur = conn.execute(
                         "UPDATE tasks SET assignee = ? WHERE id = ? AND status = ?",
                         (implementer, task_id, status),
@@ -18364,7 +18358,7 @@ def requeue_host_transient_blocks(
         return found
 
     out: list[str] = []
-    candidates = _kwaits.answer('host_load', 'board', legacy, typed, hold={})
+    candidates = _kwaits.answer('host_load', _kwaits.board_of(conn), legacy, typed, hold={})
     for task_id, reason in candidates.items():
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
@@ -20129,10 +20123,9 @@ def set_schedule_wake(
         from hermes_cli.kanban_db_schedule import wait_input
         _, declared = wait_input(wait)
         if _kwaits.mode() == 'on':
-            for w in _kwaits.open_waits(conn, task_id, scope='park'):
-                if w.source == 'declared' and w.kind != 'time':
-                    declared.setdefault('waits', []).append((w.kind, w.target))
-                    declared.setdefault('carried_wait_ids', []).append(w.id)
+            for w in _kwaits.carried(conn, task_id):
+                declared.setdefault('waits', []).append((w.kind, w.target))
+                declared.setdefault('carried_wait_ids', []).append(w.id)
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
@@ -23473,17 +23466,17 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    lines = _attrs.outside_fences(text)
-    if any(_SCOPE_ANY_RE.match(ln) for ln in lines):
+    lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
+    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
         return [], "any"
-    start = next((i for i, ln in enumerate(lines) if _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
-    level = len(lines[start].strip()) - len(lines[start].strip().lstrip("#"))
+    level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln in lines[start + 1:]:
+    for ln, top in lines[start + 1:]:
         if _ANY_HEADING_RE.match(ln):
-            if len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
+            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
             continue  # a nested sub-heading (``### repo``) stays inside the section
         tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()

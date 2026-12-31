@@ -812,6 +812,8 @@ NOT_A_CARD_REFUSAL = {
     "route: _unplanned_routes": "its own sites are read from its source (_decision_sites)",
     "route: _kha.unplanned_pin": "its own sites are read from its source (_decision_sites)",
     "rows: zip": "the shadow comparison (records.placement: shadow): it logs a difference and routes nothing",
+    "rows: kanban_placement_shadow.tell": "the shadow comparison past the pause gate: its dry gate writes only the "
+                                          "rows' own routes, and it logs a difference",
     "rows: _kha.log_unplanned_pins": "logs how many cards wait; it reads the routes and changes none",
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",

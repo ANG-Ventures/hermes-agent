@@ -47,6 +47,15 @@ async def test_owner_reads_and_appends_the_cli_history_file(connect):
 
 
 @pytest.mark.asyncio
+async def test_the_tuis_typed_mark_is_no_part_of_the_prompt(connect):
+    connect, path = connect
+    path.write_text('\n# 2026-12-31 01:00:00.000\n# typed [[5,8]]\n+look a\n+b\n', encoding='utf-8')
+    call = connect({'user_id': 'web', 'provider': 'session-token'})
+
+    assert (await call('prompt.history.list', {}))['result'] == {'entries': ['look a\nb']}
+
+
+@pytest.mark.asyncio
 async def test_a_principal_other_than_the_owner_is_refused(connect):
     connect, path = connect
     FileHistory(str(path)).store_string('private prompt')

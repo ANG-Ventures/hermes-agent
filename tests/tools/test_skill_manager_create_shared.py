@@ -431,6 +431,22 @@ def test_t0fc_shared_write_attaches_the_lane_refusal(tmp_path):
                    for c in calls), calls
 
 
+def test_batch_row_keeps_the_lane_refusal(tmp_path):
+    """The operations shape is the one advertised call; its compact row dropped lane_warning (2026-12-30: a
+    reference with an uncited owner ruling sat unpublished with no warning to its author)."""
+    with _fleet_home(tmp_path) as (home, _local, _shared):
+        (home / "scripts" / "skills-prose-lane.py").write_text(_LANE_STUB)
+        assert _create_skill("probe-skill", VALID_CONTENT, category="general")["success"]
+        out = json.loads(skill_manage("patch", "", operations=[
+            {"action": "write_file", "name": "probe-skill", "file_path": "references/x.md", "file_content": "BAD\n"},
+            {"action": "write_file", "name": "probe-skill", "file_path": "references/y.md", "file_content": "fine\n"}]))
+        assert out["success"], out
+        bad, good = out["results"]
+        assert bad["lane_warning"].startswith("the lane will REFUSE this: x.md"), bad
+        assert "stays on this disk only" in bad["lane_hint"]
+        assert "lane_warning" not in good and "lane_hint" not in good, good
+
+
 def test_t0fc_no_lane_script_or_local_write_runs_no_check(tmp_path):
     with _fleet_home(tmp_path) as (home, local, _shared):
         r = _create_skill("probe-skill", VALID_CONTENT, category="general")    # no script planted
