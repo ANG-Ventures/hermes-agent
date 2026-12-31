@@ -560,14 +560,15 @@ def test_a_backup_of_a_home_an_undo_point_was_restored_into_is_no_undo_point(hom
     assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
 
 
-def test_an_older_backup_that_holds_an_undo_points_profile_list_is_no_undo_point(homes, monkeypatch, capsys):
+@pytest.mark.parametrize("name", ["hermes-backup-older.zip", "pre-transfer-2026-12-30-123456-a1b2c3.incomplete.zip"])
+def test_an_older_backup_that_holds_an_undo_points_profile_list_is_no_undo_point(homes, monkeypatch, capsys, name):
     """An older release restored that list into a home and backed it up from there. The name tells the two apart."""
     from cron import jobs as cron_jobs
     src, dst, tmp = homes
     (dst / "cron/jobs.json").unlink(missing_ok=True)
     _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
     undo = _undo_point(dst)
-    older = tmp / "hermes-backup-older.zip"
+    older = tmp / name
     older.write_bytes(undo.read_bytes())
     monkeypatch.setenv("HERMES_HOME", str(dst))
     cron_jobs.create_job("Check.", "every 1h", name="Mine")
@@ -612,6 +613,19 @@ def test_an_agent_without_a_cron_store_has_no_jobs_whatever_its_settings(homes, 
     monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
     assert not (dst / "cron/runtime_state.db").exists()
     _import(monkeypatch, dst, archive, keep_host=True)
+
+
+def test_only_an_undo_point_removes_the_agents_its_profile_list_names(homes, monkeypatch):
+    """The same leaked list named an agent the transfer had brought; an ordinary backup must not delete it here."""
+    src, dst, tmp = homes
+    _write(dst, "profiles/writer/SOUL.md", "independent")
+    archive = _backup(monkeypatch, src, tmp / "older.zip")
+    with zipfile.ZipFile(archive, "a") as zf:
+        zf.writestr(".keep-host-profiles.json", json.dumps({"before": [], "published": ["writer"]}))
+    _import(monkeypatch, dst, archive, keep_host=True)
+    assert (dst / "profiles/writer/SOUL.md").read_text() == "independent"
+    _import(monkeypatch, dst, archive.rename(tmp / "pre-transfer-x.zip"), keep_host=True)
+    assert not (dst / "profiles/writer").exists()
 
 
 @pytest.mark.parametrize("keep_host", [False, True])

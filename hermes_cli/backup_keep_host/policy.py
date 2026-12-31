@@ -104,6 +104,7 @@ from hermes_cli.backup import (
     _iter_backup_files,
     _prune_prefixed_zips,
 )
+from hermes_cli.backup_atomic import INCOMPLETE_ZIP_SUFFIX
 from hermes_cli.backup_restore import (
     _auth_restore_target,
     _before_member_publish,
@@ -332,7 +333,10 @@ class KeepHostImport:
                 self.legacy_members.add(member)
                 self.legacy_flags[label] = _legacy_flags(zf.read(member))
         self.new_dirs = {root / "profiles" / n for n in self.profiles if not (root / "profiles" / n).exists()}
-        before, introduced, pending = _undo_profiles(zf, prefix)
+        # Older releases also backed the profile list up from a home, and kept an undo point they could not finish.
+        self.from_undo = (_PROFILES_MANIFEST in self.rels and self.source.name.startswith(_UNDO_PREFIX)
+                          and not self.source.name.endswith(INCOMPLETE_ZIP_SUFFIX))
+        before, introduced, pending = _undo_profiles(zf, prefix) if self.from_undo else (set(), set(), {})
         # Absence from the snapshot alone says nothing about who added a profile later.
         self.created = (_profile_names(root) & introduced) - before - self.profiles if introduced else set()
         self.created.update(_partial_profiles(root, pending) - before - self.profiles)
@@ -381,8 +385,7 @@ class KeepHostImport:
 
     def refuse_dropped_jobs(self) -> None:
         """The replace removes a job list the archive lacks, and every job with it."""
-        listed = _PROFILES_MANIFEST in self.rels
-        if listed and self.source.name.startswith(_UNDO_PREFIX):  # an undo point
+        if self.from_undo:
             return
         lists = {f"{home}cron/{store_pair.JOBS_NAME}": self.root / home
                  for home in ("", *(f"profiles/{name}/" for name in sorted(self.profiles)))}
@@ -391,7 +394,7 @@ class KeepHostImport:
                 f"the backup has no {', '.join(lost)}, and this agent has scheduled jobs there, which the replace would "
                 "remove; nothing was restored. If the backup should bring jobs, make it again and check that it says "
                 "\"Backup complete\"; if these jobs should go, remove them first (hermes cron remove <job>)"
-                + (f". An undo point needs its own name, {_UNDO_PREFIX}<time>.zip" if listed else ""))
+                + (f". An undo point needs its own name, {_UNDO_PREFIX}<time>.zip" if _PROFILES_MANIFEST in self.rels else ""))
 
     def _marker(self) -> Path:
         return self.root / "backups" / UNFINISHED_MARKER
