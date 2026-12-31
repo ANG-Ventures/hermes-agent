@@ -351,15 +351,18 @@ def _emptied(conn: sqlite3.Connection, host: str, path: str, run_id: Optional[in
 
 def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     """A row that says the directory is gone, or was given away, tells of what was there before that. So does the event
-    of a removal by the card, or by one that it gave the directory to (:func:`removed` writes no row where the board
-    does not settle the carry). Neither tells of a later carry, or of files that a later run of those cards made there.
+    of a removal by the card, by one that it gave the directory to, or by the owner of a row there that is gone and
+    those it gave the directory to (:func:`removed` writes no row where the board does not settle the carry).
+    Neither tells of a later carry, or of files that a later run of those cards made there.
     The event alone does not tell while any card has a row there: no row of the carry leads to those files.
     Later than a removal is by event id; by the clock only where the events that would say so were pruned."""
     place = (c.host, _key(c.path))
     there = _select(conn, "WHERE host = ? AND path = ?", place)
     here = any(w.state not in ("moved", "gone") for w in there)
     stays = _stays(conn, c.task_id, c.path)
-    cards = {card for card, _ in stays} | {w.owner_task_id for w in there if w.state == "gone"}
+    for owner in {w.owner_task_id for w in there if w.state == "gone"} - {card for card, _ in stays}:
+        stays += _stays(conn, owner, c.path)
+    cards = {card for card, _ in stays}
     removal, removed_at = conn.execute(
         f"SELECT id, created_at FROM task_events WHERE task_id IN ({', '.join('?' * len(cards))}) AND kind = ? "
         "AND json_extract(payload, '$.host') = ? AND json_extract(payload, '$.path') = ? ORDER BY id DESC LIMIT 1",
@@ -536,6 +539,12 @@ def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
         ("fresh", bool(seen.left) and not (rows or seen.studio_run or seen.carried or seen.pool))) if lacking]
 
 
+def _carry_is_over(conn: sqlite3.Connection, seen: Replay) -> bool:
+    """The directory that the card carried was removed, by the card it was given to, and nothing is there since."""
+    return bool(seen.carried and seen.path) and _at(conn, seen.carried or "", seen.path or "") is None and not any(
+        c.host == seen.carried and same_path(c.path, seen.path) for c in _own_no_row(conn, seen.task_id))
+
+
 def _past(conn: sqlite3.Connection, seen: Replay, host: str, path: str, run_id: Optional[int]) -> str:
     """The card's time at a place where another card's row is now: a finished row of its own. The other one stays."""
     return _insert(conn, owner_task_id=seen.task_id, host=host.lower(), path=_key(path), kind=seen.kind, state="moved",
@@ -562,7 +571,10 @@ def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
     if "owner" in lacks:
         for w in _left_behind(conn, seen.task_id, seen.path):
             move(conn, w.id, host=w.host, path=w.path, owner=seen.task_id)
-    if seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
+    if seen.carried and "carried" in lacks and _carry_is_over(conn, seen):   # the row must not hold the place again
+        _ended(conn, seen, seen.carried, seen.path, seen.pool_run if seen.pool == seen.carried else None)
+        lacks = [name for name in lacks if name != "studio" and (name != "pool" or seen.pool != seen.carried)]
+    elif seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
         if taken or _theirs(conn, seen.task_id, STUDIO, seen.path):
             source = _past(conn, seen, STUDIO, seen.path, seen.studio_run)
             if "carried" in lacks:

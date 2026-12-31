@@ -1963,13 +1963,22 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
         from hermes_cli import kanban_records_schema as _krs
         _krs.end_finished_runs(conn)
         # A restored board may have lost a run without losing its worker. Preserve
-        # ownership until the normal process checks prove it safe to reclaim.
-        conn.execute("""INSERT INTO task_runs (task_id, profile, status, started_at, max_runtime_seconds,
+        # ownership until the normal process checks prove it safe to reclaim. The worker
+        # goes on under the id it was started with: the run gets that id back, unless
+        # anything of another card has it. Those go in first, so that no new id takes one.
+        conn.execute("""INSERT INTO task_runs (id, task_id, profile, status, started_at, max_runtime_seconds,
                                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
-                        SELECT id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
+                        SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
+                                    AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id
+                                                    AND o.id <> tasks.id)
+                                    AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id
+                                                    AND task_id <> tasks.id)
+                                    THEN current_run_id END AS lost_id,
+                               id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
                                claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
                         FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)""",
+                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)
+                        ORDER BY lost_id IS NULL""",
                      (int(time.time()),))
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "

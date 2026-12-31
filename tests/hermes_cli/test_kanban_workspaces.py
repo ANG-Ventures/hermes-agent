@@ -1192,6 +1192,80 @@ def test_a_backfill_knows_a_removal_that_only_its_event_tells(home, conn, tmp_pa
         assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
 
 
+@pytest.mark.parametrize("pruned", [False, True])
+@pytest.mark.parametrize("carried_in", ["on", "off"])
+def test_a_backfill_does_not_bring_back_what_the_taker_removed_when_the_giver_is_back(
+        home, conn, tmp_path, carried_in, pruned):
+    rec.switch(home, workspaces=carried_in)
+    parent, path, _ = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, child, POOL, path)
+    _at_its_path_again(conn, parent, path)
+    if pruned:
+        if carried_in == "off":
+            kws.backfill(conn, apply=True)   # the rows must tell of it from here on
+        _forget(conn, kws.REMOVED_EVENT)
+    for _ in range(2):
+        assert not kws.carry_shared(conn, asker, path) and kws._at(conn, POOL, path) is None
+        kws.backfill(conn, apply=True)
+    assert parent in kws.backfill(conn, apply=True)["kept"] and not [
+        d for d in kws.differences(conn, parent) if d[0] != "ran_on_studio"]   # it did, before it gave the path away
+    assert kwh.carried_host(conn, parent, path) == POOL   # as after its own removal: not the Studio's stale copy
+    rec.switch(home, workspaces="off")
+    ran = _run(conn, parent, POOL)   # there are files again
+    if pruned:   # the clock is all there is
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET started_at = started_at + 5 WHERE id = ?", (ran,))
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("gives_again", [False, True])
+def test_a_giver_s_run_before_it_gave_the_path_away_counts_when_it_is_back(home, conn, tmp_path, gives_again):
+    rec.switch(home, workspaces="off")
+    parent, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    with kb.write_txn(conn):
+        kb._append_event(conn, parent, kws.REMOVED_EVENT, {"host": POOL, "path": path})
+    rec.switch(home, workspaces="on")
+    assert not kws.carry_shared(conn, asker, path)
+    rec.switch(home, workspaces="off")
+    _run(conn, parent, POOL)   # the only run after the removal
+    kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    _at_its_path_again(conn, parent, path)
+    if gives_again:
+        kb.create_task(conn, title="second", assignee="worker", continues=parent)
+    rec.switch(home, workspaces="on")
+    assert kws._select(conn, "", ()) == []
+    assert [c.host for c in kws._own_no_row(conn, parent)] == [POOL] and kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("runs", ["the owner", "its successor"])
+def test_files_made_after_the_removal_by_the_card_that_removed_them_are_not_hidden(home, conn, tmp_path, runs):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, POOL, path)
+    other = _works_at(conn, tmp_path, path, POOL)   # no carry led it there
+    kws.removed(conn, other, POOL, path)
+    assert _rows(conn, other) == [(POOL, path, "gone")] and not kws.carry_shared(conn, asker, path)
+    rec.switch(home, workspaces="off")
+    if runs == "its successor":
+        other = kb.create_task(conn, title="child", assignee="worker", continues=other)
+    _run(conn, other, POOL)
+    assert kcont.drop_origin(conn, other, actor="op", files=[])
+    rec.switch(home, workspaces="on")
+    assert kwh.carry_path_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kwh.carry_path_shared(conn, asker, path)
+
+
 STEPS = ("carry", "transfer", "removal", "run")
 
 
