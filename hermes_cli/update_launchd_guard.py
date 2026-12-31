@@ -38,7 +38,7 @@ SETTLE_S = 65
 # $1 domain, $2 gateway label, $3 gateway plist, $4 owners file, $5 own label, $6 own plist, $7 log,
 # $8 the interrupted-pull marker, $9 the mark of :func:`tree_moving`.
 # The owners file has one ``pid|start time`` line per process: the updater first, then its completion child.
-_SCRIPT = """
+_SCRIPT = r"""
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S %z')] update guard for $2: $1" >> "$3"; }
 alive() { set -- "$2" $(LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null); want=$1; shift; [ -n "$want" ] && [ "$*" = "$want" ]; }
 waited=0
