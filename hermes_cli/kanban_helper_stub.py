@@ -242,7 +242,9 @@ def _run(req: dict, commit: str, at: Path) -> dict:
     routes, hosts = lanes(req, commit)
     host, rid = lease(req, hosts)
     began, timer = time.monotonic(), None
-    out: dict[str, Any] = {"host": host.name}
+
+    def ended(**more: Any) -> dict:
+        return {"host": host.name, "ran_s": round(time.monotonic() - began, 1), **more}
     try:
         at.write_text(json.dumps({"host": host.name, "commit": commit, "rid": rid}), encoding="utf-8")
         apply_placement(os.environ, host, str(home))       # type: ignore[arg-type]
@@ -259,17 +261,16 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             loop.serve(lambda: connection(commit, req["task_id"], rid), _start(req, stub, routes, home), stub)
         except (_Over, NoHelper) as exc:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
-                return {**out, "ok": False, "why": str(exc)}
+                return ended(ok=False, why=str(exc))
         said, card = stub.said or {}, stub.card or {}
-        out.update({k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s")})
+        times = {k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s")}
         final = str(said.get("final") or "")
         if not final.strip():
-            return {**out, "ok": False, "why": str(said.get("error") or "its final message was empty")}
-        return {**out, "ok": True, "final": final, **{k: card.get(k) for k in ("as_of", "status", "pr", "head")}}
+            return ended(ok=False, why=str(said.get("error") or "its final message was empty"), **times)
+        return ended(ok=True, final=final, **times, **{k: card.get(k) for k in ("as_of", "status", "pr", "head")})
     finally:
         if timer is not None:
             timer.cancel()
-        out["ran_s"] = round(time.monotonic() - began, 1)
         _release(rid)
         at.unlink(missing_ok=True)
 
