@@ -47,6 +47,7 @@ def live_alerts_home(store: Any, home_sid: Optional[str],
                      read_row: Callable[[str], Optional[dict]], *, board=None, task_id=None) -> Optional[Any]:
     """The card home's live session-store entry when its chat is #alerts, else None.
 
+    ``task_id`` only with ``records.owed_wakes`` *on* where the board is: then the card's recorded home counts.
     Blocking (may read state.db); worker thread only. An unreadable state.db is None: the
     event keeps today's route rather than being held."""
     if not enabled() or not (home_sid or task_id):
@@ -59,7 +60,7 @@ def live_alerts_home(store: Any, home_sid: Optional[str],
             from hermes_cli import kanban_wakes
             card = kanban_wakes.gateway_op("card", board, task_id=task_id)
             entry = _ow.resolve_owner(store, str(home_sid or ""), read_row,
-                                      conversation_id=(card or {}).get("home_conversation_id"))
+                                      conversation_id=(card or {}).get("home_conversation_id"), recorded=True)
         else:
             assert home_sid
             entry = _ow.resolve_owner(store, home_sid, read_row)
@@ -109,13 +110,17 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     ``carried_ids`` (red handback / ready children / block events) are marked carried for the
     home's own chat, so the owner-wake does not wake the same session again for them."""
     from gateway import kanban_owner_wake as _ow
+    from gateway.kanban_home_link import wake_mode
     from gateway.wake import WakeRefused
 
     import asyncio
-    from hermes_cli import kanban_wakes, record_switch
+    from hermes_cli import kanban_wakes
 
     kinds = sorted(kinds)
-    recorded = record_switch.mode("owed_wakes") == "on"
+    mode, known = await asyncio.to_thread(wake_mode, runner)
+    if not known:       # the board moved since this batch was claimed
+        raise HomeLeased("the board's home has not said its switch yet")
+    recorded = mode == "on"
     held = {}
     if recorded and claimed_key != entry.session_key:
         events = events or [(i, kinds[0]) for i in carried_ids]

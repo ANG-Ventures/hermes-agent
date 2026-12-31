@@ -170,6 +170,8 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
         home_link(runner).scanned(pointer, {"": "board left out: home older than gateway"})
         return None
     home_link(runner).scanned(pointer, got.get("left_out") or {})
+    if got.get("owed_wakes"):       # a home on older code says it to the notifier only
+        home_link(runner).said_mode(pointer, got["owed_wakes"])
     state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
     state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
     state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
@@ -195,7 +197,7 @@ def home_scan(state: dict, now: float) -> dict:
     """On the board's home: :func:`scan` for a gateway on another computer. ``state`` is that gateway's
     ``WakeState`` as far as the scan reads and writes it; the answer is the same after the scan, and ``cards``: what
     :func:`read_card` says now for each card held in it (a card that is gone: None; one that cannot be read: no
-    entry). The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
+    entry), and ``owed_wakes``: this home's switch. The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
     is read there. A block that only a boomerang-wake child would assess is not queued: with the board away no such
     child is started, as with its stop file.
 
@@ -213,7 +215,7 @@ def home_scan(state: dict, now: float) -> dict:
 
     from gateway.kanban_owner_wake import WakeState, default_pr_health, read_card, scan
     from gateway.kanban_watchers_notifier import BoardsLeftOut
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db as kb, record_switch
 
     if state.get("record") != RECORD:
         return {**state, "cards": {}, "left_out": {"": "board left out: gateway older than home"}}
@@ -240,4 +242,4 @@ def home_scan(state: dict, now: float) -> dict:
             json.dumps(now_card)
             cards[key] = now_card
     return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out,
-            "record": RECORD}
+            "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
