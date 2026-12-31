@@ -762,7 +762,8 @@ async def test_a_used_id_is_a_conflict_whatever_the_title(api, owner, masking):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message", ["{} CVC: 817", [{"type": "text", "text": "{}"}, {"type": "text", "text": "CVC: 817"}]], ids=["text", "parts"])
+@pytest.mark.parametrize("message", ["{} CVC: 817", "{} CVC: 817\n1\n2\n3\n4\nand " + VISA, [{"type": "text", "text": "{}"}, {"type": "text", "text": "CVC: 817"}]],
+                         ids=["text", "whole further on", "parts"])
 async def test_a_proxied_message_hides_the_cvc_beside_a_number_only_its_history_shows(monkeypatch, message):
     """Prism dd3b13af6e55."""
     split = f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])},"

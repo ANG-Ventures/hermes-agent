@@ -448,12 +448,13 @@ def holds_masked_card(text: str) -> bool:
 
 
 def marks_every_value(text: str, numbers: Iterable[str]) -> bool:
-    """Whether *text* holds a card number the matcher does not see in it, so no CVC is known by standing near it: one
-    masked before, or one of *numbers*, known from other words, in a shape the mask leaves (split by a mention)."""
+    """Whether *text* holds a card number the matcher does not see there, so no CVC is known by standing near it: one
+    masked before, or one of *numbers* in a shape the mask leaves (split by a mention), also when *text* shows it whole
+    further on."""
     if holds_masked_card(text):
         return True
     numbers = set(numbers)
-    return bool(numbers) and not holds_only_masked(text, numbers - card_numbers(text, said=True))
+    return bool(numbers) and not holds_only_masked(mask_card_numbers(text, json_quoting=False, said=True), numbers)
 
 
 _QUOTING = re.compile(r'[\\"]')
@@ -865,8 +866,8 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     number is hidden wherever *content* or the words *beside* it show one, also split over two parts, and marks a CVC or
     expiry; so does one that was masked before. *numbers*: those known from elsewhere."""
     words = said_words(beside, content)
-    every = marks_every_value(words, numbers)
     numbers = card_numbers(words, said=True).union(numbers)
+    every = marks_every_value(words, numbers)
     masked = mask_card_numbers_in_content(content, partial(
         mask_alike, turn=words, numbers=numbers, all_values=every, json_quoting=True))
     if isinstance(masked, list):
