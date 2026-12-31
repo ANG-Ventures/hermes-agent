@@ -1962,12 +1962,26 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "task_runs"):   # not on a partial board
         from hermes_cli import kanban_records_schema as _krs
         _krs.end_finished_runs(conn)
-        # A rebuild may renumber an existing run. Repair its pointer, never invent a run from a card.
+        # A restored board may have lost a run without losing its worker. Preserve
+        # ownership until the normal process checks prove it safe to reclaim.
+        conn.execute("""INSERT INTO task_runs (task_id, profile, status, started_at, max_runtime_seconds,
+                                              claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
+                        SELECT id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
+                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
+                        FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)""",
+                     (int(time.time()),))
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "
-                     "WHERE status IN ('running') AND current_run_id IS NULL "
+                     "WHERE status IN ('running') AND NOT EXISTS "
+                     "(SELECT 1 FROM task_runs WHERE id = tasks.current_run_id AND task_id = tasks.id AND ended_at IS NULL) "
                      "AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL)")
         _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
+        # No end-run trigger fires for an orphan. Reclaim can also write ready -> ready.
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_tasks_orphan_claim AFTER UPDATE OF status ON tasks
+                         WHEN NEW.status <> 'running' AND NEW.claim_lock IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = NEW.id AND ended_at IS NULL)
+                         BEGIN {_krs._CLEAR_CLAIM} WHERE id = NEW.id; END""")
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
@@ -2071,6 +2085,9 @@ def _rebuild_drifted_tables(conn: sqlite3.Connection) -> None:
     # savepoint also remains atomic when this helper is called standalone.
     conn.execute("SAVEPOINT rebuild_drifted_tables")
     try:
+        if "task_runs" in drifted:
+            # Otherwise SQLite retargets the card trigger to task_runs_legacy on rename.
+            conn.execute("DROP TRIGGER IF EXISTS trg_tasks_orphan_claim")
         for table in drifted:
             create_sql, index_sqls = _REBUILD_SPECS[table]
             old_cols = [c["name"] for c in conn.execute(f"PRAGMA table_info({table})")]
