@@ -65,6 +65,7 @@ function open(search) {
     if (path === "/config") return Promise.resolve(server.config);
     if (path === "/boards") return server.lists();
     if (path === "/board") return server.board(u.searchParams);
+    if (path.startsWith("/tasks/") && server.task) return Promise.resolve({ task: server.task });
     if (path.startsWith("/tasks/")) {
       return u.searchParams.get("board") === "ops" ? Promise.resolve({ task: { id: "t_9" } })
         : Promise.reject(Object.assign(new Error("404"), { status: 404 }));
@@ -112,6 +113,27 @@ function open(search) {
     first(n) { cells = []; return page.again(n); },
     again(n) { at = 0; return n.type(n.props); },
     named(name, from) { return page.node((x) => x.type && x.type.name === name, from); },
+    // The open card's panel, as a page of its own. ``press`` is one of its buttons.
+    async panel(id) {
+      page.columns().onOpen(id);
+      await page.render();
+      const { type, props } = page.named("TaskDrawer"), pageCells = cells, own = [];
+      const draw = async () => {
+        cells = own;
+        for (let i = 0; i < 4; i++) { at = 0; effects = []; panel.tree = type(props); effects.forEach((run) => run()); await tick(); }
+        cells = pageCells;
+      };
+      const panel = { async press(label) {
+        await draw();
+        const detail = page.named("TaskDetail", panel.tree), actions = page.named("StatusActions", detail.type(detail.props));
+        cells = [];
+        const row = page.again(actions);
+        cells = pageCells;
+        page.node((x) => x.type === "Button" && page.text(x) === label, row).props.onClick();
+        await page.render();
+      } };
+      return panel;
+    },
     writes: () => calls.filter((c) => c.method !== "GET"),
     // Answers the open question with yes.
     async yes() { page.named("KanbanDialogs").props.dialogProps.onConfirm(); await page.render(); },
@@ -372,6 +394,54 @@ const cases = {
     server.board = () => Promise.resolve(board([card("t_1", "ready")]));
     await p.yes();
     assert.deepStrictEqual(p.writes(), []);
+  },
+
+  async open_card_is_checked_again_after_its_questions() {
+    for (const [label, status] of [["Archive", "archived"], ["Complete", "done"], ["Block", "blocked"]]) {
+      for (const behind of ["dialog", "prompt", null]) {
+        if (behind === "prompt" && status !== "done") continue;
+        server.task = card("t_2", "ready");
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened(), panel = await p.panel("t_2");
+        const move = () => { server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "running")])); };  // no event told the page
+        window.prompt = () => { if (behind === "prompt") move(); return "shipped"; };
+        await panel.press(label);
+        assert.ok(p.named("KanbanDialogs").props.dialogState, "it asks");
+        if (behind === "dialog") move();
+        const before = p.named("TaskDrawer").props.eventTick;
+        await p.yes();
+        assert.deepStrictEqual(p.writes().map((c) => [c.path, JSON.parse(c.body).status]), behind ? [] : [["/tasks/t_2", status]]);
+        const drawer = p.named("TaskDrawer").props;
+        if (behind) {
+          assert.match(p.notDone(), /t_2/);
+          assert.match(p.text(drawer.notDoneNote), /t_2/, "the panel says so too");
+          assert.ok(drawer.eventTick > before, "and loads the card again");
+        } else if (status === "done") assert.strictEqual(JSON.parse(p.writes()[0].body).summary, "shipped");
+      }
+    }
+    // A button that asks nothing sends at once.
+    server.board = () => Promise.resolve(board([card("t_2", "ready")]));
+    const p = await opened(), panel = await p.panel("t_2");
+    server.board = () => Promise.reject(new Error("502"));
+    await panel.press("→ triage");
+    assert.strictEqual(p.writes().length, 1);
+  },
+
+  // The panel can show a card the board does not: what counts is the status the panel showed.
+  async open_card_that_a_filter_hides_is_checked_too() {
+    for (const now of ["ready", "running"]) {
+      server.task = card("t_9", "ready");
+      server.board = (q) => Promise.resolve(board(q.get("assignee") ? [] : [card("t_9", now)]));
+      server.config = {};
+      const p = await open().render();
+      p.named("BoardToolbar").props.setAssigneeFilter("bob");
+      await p.render();
+      const panel = await p.panel("t_9");
+      await panel.press("Archive");
+      await p.yes();
+      assert.strictEqual(p.writes().length, now === "ready" ? 1 : 0);
+      if (now !== "ready") assert.match(p.notDone(), /t_9/);
+    }
   },
 
   async only_the_newest_request_answers() {
