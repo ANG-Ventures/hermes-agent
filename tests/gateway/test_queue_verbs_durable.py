@@ -1,5 +1,6 @@
 """Replay busy chat commands against the native Discord callback and SQLite."""
 import asyncio
+import re
 from contextlib import asynccontextmanager
 
 import pytest
@@ -642,6 +643,26 @@ async def test_a_read_saved_before_the_list_shape_stays_whole(monkeypatch, diges
         await wake(send, 'last', 't_00000009')
         text = saved_wakes(authority, owner)[-1].payload['text']
         assert text.endswith(f"--- t_00000009, the child's read:\n{READ}\n\nsecond read"), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_saved_card_keeps_its_newest_eight_reads_and_says_what_went(monkeypatch, digest):
+    """Prism 6497b094383b: the in-process queue's bound (test_wake_digest_keeps_child_read), in a saved row."""
+    child = {'wake_sub': 'boomerang', 'wake_child_read': True}
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for n in range(1, 10):
+            await wake(send, f'report {n}.', 't_00000009', **child)
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert sorted(set(re.findall(r'report (\d)\.', text))) == list('23456789')
+        assert text.count('1 earlier report of this card was dropped') == 1
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert re.findall(r'report (\d)\.', text) == list('23456789')
+        assert text.count('1 earlier report of this card was dropped') == 1
 
 
 @pytest.mark.asyncio

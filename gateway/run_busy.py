@@ -1562,9 +1562,9 @@ class GatewayBusySessionMixin:
                 if old_meta.get("deadman_suppressed"):
                     event.metadata["deadman_suppressed"] = old_meta["deadman_suppressed"]
                 self._record_deadman_episode(session_key, card, event.metadata, event, "review deadman")
-            event._wake_base_text = event.text
-            reads = wake_digest.keep_reads(event.metadata, old, event.text)
-            event.text = wake_digest.with_reads(_with_folded_note(event.text, kinds), card, reads)
+            event._wake_base_text = base = wake_digest.base_text(event)
+            reads = wake_digest.keep_reads(event.metadata, old, base)
+            event.text = wake_digest.with_reads(_with_folded_note(base, kinds), card, reads)
             store[idx] = event
             event._gateway_accepted = True
             logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
@@ -1584,9 +1584,7 @@ class GatewayBusySessionMixin:
         qmeta["wake_folded"] = len(kinds)
         self._record_deadman_episode(session_key, card, qmeta, page, _wake_notice_kind(queued))
         queued.metadata = qmeta
-        base = getattr(queued, "_wake_base_text", None)
-        if base is None:
-            base = queued._wake_base_text = queued.text
+        base = queued._wake_base_text = wake_digest.base_text(queued)
         queued.text = wake_digest.with_reads(
             _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True

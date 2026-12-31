@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 
 import pytest
 
@@ -165,3 +166,50 @@ def test_a_read_spooled_before_the_marker_is_kept(env, ahead):  # health: allow 
     text = read.text
     del read.metadata["wake_child_read"]
     assert text in _queue_and_release(read, [*ahead, "READ", tid])[-1]
+
+
+# --- the newest eight (Prism 6497b094383b) ---------------------------------------------------------------------------
+
+def _shown(text):
+    """The numbers of the ``report N.`` texts in *text*, in order."""
+    return [int(n) for n in re.findall(r"report (\d+)\.", text)]
+
+
+def _nth(read, n):
+    return dataclasses.replace(read, text=f"report {n}.", metadata=dict(read.metadata))
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_card_keeps_its_newest_eight_reads_and_says_what_went(env, ahead):  # health: allow F811 -- a pytest fixture
+    tid, read = _read(env)
+    reads = [_nth(read, n) for n in range(1, 12)]
+    eight = _queue_and_release(read, [*ahead, *reads[:8], tid])[-1]
+    assert _shown(eight) == list(range(1, 9)) and "dropped" not in eight
+    unread = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10))])[-1]   # no notice over the ninth
+    assert sorted(set(_shown(unread))) == list(range(2, 10)) and unread.count("1 earlier report of this card was dropped") == 1
+    nine = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10)), tid])[-1]
+    assert _shown(nine) == list(range(2, 10)) and nine.count("1 earlier report of this card was dropped") == 1
+    more = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10)), tid, _nth(read, 10), tid,
+                                     _nth(read, 11), tid])[-1]
+    assert _shown(more) == list(range(4, 12)) and more.count("dropped") == 1
+    assert "3 earlier reports of this card were dropped" in more
+
+
+def test_merged_digests_keep_the_newest_eight_and_add_up_what_went(env):  # health: allow F811 -- a pytest fixture
+    _tid, read = _read(env)
+    first, second = ([_nth(read, n) for n in span] for span in (range(1, 10), range(10, 20)))
+    (digest,) = _queue_and_release(read, [FILLER, *first, "STOP", OTHER, *second, "RUN"])
+    assert _shown(digest.split("the child's read:")[1]) == list(range(12, 20)) and digest.count("dropped") == 1
+    assert "11 earlier reports of this card were dropped" in digest
+
+
+def test_a_full_slot_queued_again_after_a_restart_stays_at_eight(env):  # health: allow F811 -- a pytest fixture
+    """The text a restart brings back holds its reads already: they are shown once, inside the same eight."""
+    tid, read = _read(env)
+    folded = _notice(tid)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 10)), folded])
+    spooled = MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    (slot,) = _queue_and_release(read, [_nth(read, 10), spooled, page])
+    assert _shown(slot) == list(range(3, 11)) and slot.count("dropped") == 1
+    assert "2 earlier reports of this card were dropped" in slot

@@ -20,6 +20,10 @@ CHILD_READ_KEY = "wake_child_read"
 RESURFACE_TRIGGER = "boomerang_wake_resurface"
 #: Event metadata: the reads of earlier wakes that a card's slot carries under its newest notice, oldest first.
 KEPT_READS_KEY = "wake_kept_reads"
+#: A card keeps its newest reads, this many, in a slot, a digest line and a saved row (Prism 6497b094383b). The longest
+#: read of a measured day was 3,064 characters, so about 24,500 in all. A list of reads that lost some starts with their
+#: number.
+MAX_READS = 8
 #: What binds a wake to its conversation, and has its drop paged (``run_turn_prepare._hmwa_resolve_session``).
 _PIN_KEYS = ("gateway_session_key", "gateway_session_id", "gateway_session_strict", "gateway_proven_session_id",
              "kanban_owner_wake")
@@ -91,9 +95,21 @@ def as_reads(stored: Any) -> list:
     return [stored] if stored and isinstance(stored, str) else list(stored or [])
 
 
-def join_reads(kept: Any, more: Any) -> list:
-    """The children's reads a waiting wake carries, with *more*: each whole and once, none dropped."""
-    return list(dict.fromkeys([*as_reads(kept), *as_reads(more)]))
+def join_reads(kept: Any, more: Any, *, head: str = "", head_is_read: bool = False) -> list:
+    """The children's reads a waiting wake carries, with *more*: each whole and once, the newest ``MAX_READS``, after
+    the number of those dropped, if any. *head*: the text shown above them, one of the eight if it is a read."""
+    both = [*as_reads(kept), *as_reads(more)]
+    reads = list(dict.fromkeys(read for read in both if isinstance(read, str) and read != head))
+    over = max(0, len(reads) - (MAX_READS - head_is_read))
+    dropped = over + sum(n for n in both if isinstance(n, int))
+    return [dropped, *reads[over:]] if dropped else reads
+
+
+def _dropped_note(n: int) -> str:
+    """A read's comment holds its summary, and a comment lint can refuse it: the note says where to look, no more."""
+    return (f"[{n} earlier report{'s' if n != 1 else ''} of this card {'were' if n != 1 else 'was'} dropped here, the "
+            f"newest {MAX_READS} are kept: look for the summaries in the card's '[boomerang-wake] surfaced:' comments "
+            "('complete:' for a completed card)]")
 
 
 def child_read_meta(items: Iterable[dict]) -> dict:
@@ -107,16 +123,28 @@ def is_child_read(meta: dict) -> bool:
     return bool(meta.get(CHILD_READ_KEY, unmarked))
 
 
+def base_text(event: Any) -> str:
+    """The text of *event* without the reads its slot kept. A folded wake that a restart queued again has only the
+    whole text, which ends with them."""
+    base = getattr(event, "_wake_base_text", None)
+    if base is not None:
+        return base
+    meta = getattr(event, "metadata", None) or {}
+    block = reads_block(meta.get("card_id"), meta.get(KEPT_READS_KEY))
+    return (event.text or "").removesuffix(f"\n\n{block}") if block else event.text or ""
+
+
 def child_reads(event: Any) -> list:
     """Every child's read *event* carries: those its slot kept, then its own text if it is one."""
     meta = getattr(event, "metadata", None) or {}
-    own = [getattr(event, "_wake_base_text", None) or event.text or ""] if is_child_read(meta) else []
+    own = [base_text(event)] if is_child_read(meta) else []
     return join_reads(meta.get(KEPT_READS_KEY), own)
 
 
 def reads_block(card: Any, reads: Any) -> str:
     """The reads as a turn shows them, below its notice or its card lines; "" for none."""
-    return f"--- {card}, the child's read:\n" + "\n\n".join(as_reads(reads)) if reads else ""
+    shown = [_dropped_note(read) if isinstance(read, int) else read for read in as_reads(reads)]
+    return f"--- {card}, the child's read:\n" + "\n\n".join(shown) if shown else ""
 
 
 def with_reads(text: str, card: Any, reads: list) -> str:
@@ -125,22 +153,24 @@ def with_reads(text: str, card: Any, reads: list) -> str:
 
 
 def keep_reads(meta: dict, old: Any, text: str) -> list:
-    """*meta*, of the wake with *text* that takes the slot of *old*, takes over the reads waiting there; returns them.
-    The turn then reports a result, so a chat that hides warnings must not mute it (Prism c698d7787586), and it stays
+    """*meta*, of the wake with *text* that takes the slot of *old*, takes over the reads waiting there; returns all
+    it carries. The turn then reports a result, so a chat that hides warnings must not mute it (Prism c698d7787586), and it stays
     with the conversation the read is for: a /new ends it with the dropped-wake page, as in the saved queue."""
-    own = meta.get(KEPT_READS_KEY) or []   # already in *text*: a folded wake that a restart queued again
-    reads = [read for read in child_reads(old) if read != text and read not in own]
-    if reads:
-        meta[KEPT_READS_KEY] = join_reads(own, reads)
+    own = as_reads(meta.get(KEPT_READS_KEY))   # a folded wake that a restart queued again
+    waiting = child_reads(old)
+    if any(isinstance(read, str) and read != text and read not in own for read in waiting):
         meta.pop("notification_category", None)
         if not meta.get("gateway_session_id"):
             meta.update({k: v for k, v in old.metadata.items() if k in _PIN_KEYS})
+    reads = join_reads(own, waiting, head=text, head_is_read=is_child_read(meta))
+    if reads:
+        meta[KEPT_READS_KEY] = reads
     return reads
 
 
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
     """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
-    copies: the merge never drops or replaces one (Prism 4fbb1ac36284)."""
+    copies: the merge never replaces one (Prism 4fbb1ac36284)."""
     mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
     mine["kinds"].extend(line["kinds"])
     if line.get("full"):
