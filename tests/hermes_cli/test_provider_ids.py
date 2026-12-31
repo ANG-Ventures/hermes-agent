@@ -38,10 +38,8 @@ _SELECTS = [
     ("go opencode-go-sub", "opencode-go", "opencode-go", "opencode-go", "https://opencode.ai/zen/go/v1"),
     ("kilocode kilo kilo-code kilo-gateway", "kilocode", "kilo", "kilo", "https://api.kilo.ai/api/gateway"),
     ("deep-seek", "deepseek", "deepseek", "deepseek", "https://api.deepseek.com/v1"),
-    ("dashscope aliyun alibaba-cloud", "alibaba", "alibaba", "alibaba",
+    ("dashscope aliyun alibaba-cloud qwen", "alibaba", "alibaba", "alibaba",
      "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
-    # ``hermes auth`` has no table entry for ``qwen``; the Qwen OAuth plugin claims it there.
-    ("qwen", "qwen-oauth", "alibaba", "alibaba", "https://portal.qwen.ai/v1"),
     ("alibaba_coding alibaba-coding alibaba_coding_plan", "alibaba-coding-plan", "alibaba-coding-plan",
      "alibaba-coding-plan", "https://coding-intl.dashscope.aliyuncs.com/v1"),
     ("qwen-oauth qwen-portal qwen-cli", "qwen-oauth", None, "qwen-oauth", "https://portal.qwen.ai/v1"),
@@ -155,6 +153,41 @@ def test_model_switch_saves_the_same_id_and_reaches_the_same_endpoint(monkeypatc
     monkeypatch.setenv(key_env, key)
     result = switch_model("some-model", "anthropic", "claude", explicit_provider=name, probe_catalog=False)
     assert (result.target_provider, result.base_url, result.api_key) == (saved_id, endpoint, key), result.error_message
+
+
+def test_qwen_is_the_tables_provider_for_every_caller(monkeypatch):
+    from agent.auxiliary_client import _normalize_aux_provider
+    from hermes_cli import auth, auth_commands, models, providers
+    from hermes_cli.kanban_worker_preflight import _turn_provider
+    from hermes_cli.provider_ids import provider_id
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from providers import get_provider_profile
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test-qwen-0123456789")
+    answers = {
+        "auth.resolve_provider": auth.resolve_provider("qwen"), "hermes auth": auth_commands._normalize_provider("qwen"),
+        "auxiliary": _normalize_aux_provider("qwen"), "plugin profile": get_provider_profile("qwen").name,
+        "kanban preflight": _turn_provider({"provider": "qwen"}, "qwen"),
+        "turn runtime": resolve_runtime_provider(requested="qwen")["provider"],
+        "model catalogue": models.normalize_provider("qwen"),
+        "providers.normalize_provider": providers.normalize_provider("qwen"),
+        "/model": providers.resolve_provider_full("qwen").id}
+    assert {caller: got for caller, got in answers.items() if got != "alibaba"} == {}
+    assert provider_id("qwen") == "alibaba"
+
+
+@pytest.mark.parametrize("name", ["kimi", "moonshot"])
+def test_the_provider_model_switch_saves_lists_its_models(monkeypatch, name):
+    """``/model --provider kimi`` saves the catalogue key ``kimi-for-coding``, whose model list was empty."""
+    from hermes_cli import models
+    from hermes_cli.model_switch import switch_model
+    monkeypatch.setattr(models, "_catalog_fetcher", lambda _provider: None)
+    monkeypatch.setattr(models, "_profile_live_catalog", lambda _provider: None)
+    saved = switch_model("some-model", "anthropic", "claude", explicit_provider=name, probe_catalog=False).target_provider
+    listed = models.provider_model_ids(saved)
+    assert listed and listed == models.provider_model_ids("kimi-coding")
+    assert models.provider_label(saved) == models.provider_label("kimi-coding")
+    # It is a model name too: typed as one, it must not select the provider's default model.
+    assert models.detect_static_provider_for_model("kimi-for-coding", "anthropic") == ("kimi-coding", "kimi-for-coding")
 
 
 def test_openai_is_accepted_as_a_provider_but_not_as_a_model_prefix():

@@ -1503,9 +1503,9 @@ def _refuse_env_adoption_if_config_corrupt() -> None:
 # Provider aliases accepted by resolve_provider(). Plugin-declared aliases
 # (plugins/model-providers/<name>/) are layered on at call time; this view of
 # ``provider_ids`` remains authoritative for existing names.
-# The providers left out take their aliases from their plugin profile (``qwen`` is ``qwen-oauth`` here).
+# The providers left out take their aliases from their plugin profile.
 _PROVIDER_ALIASES: dict[str, str] = alias_view(without=(
-    "alibaba", "deepseek", "fireworks", "nebius-token-factory", "novita", "nvidia", "openrouter", "upstage", "vertex"))
+    "deepseek", "fireworks", "nebius-token-factory", "novita", "nvidia", "openrouter", "upstage", "vertex"))
 
 
 def _plugin_aliases() -> dict[str, str]:

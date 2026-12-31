@@ -9479,5 +9479,30 @@
       "cli"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_openai_door_voice_key.py"
+  },
+  {
+    "feature": "one table of provider ids (hermes_cli/provider_ids.py): the four alias tables are views of it, `qwen` is `alibaba` for every caller, and a saved catalogue key (`kimi-for-coding`) lists its provider's models",
+    "tests": [
+      "tests/hermes_cli/test_provider_ids.py"
+    ],
+    "paths": [
+      "hermes_cli/provider_ids.py",
+      "hermes_cli/providers.py",
+      "hermes_cli/auth.py",
+      "hermes_cli/auth_*.py",
+      "hermes_cli/models.py",
+      "hermes_cli/models_*.py",
+      "plugins/model-providers/alibaba/__init__.py",
+      "plugins/model-providers/qwen-oauth/__init__.py"
+    ],
+    "why": "Upstream keeps four hand-written alias tables that disagree, and its qwen-oauth plugin claims `qwen`. In a merge, move an alias upstream adds into PROVIDER_IDS instead of taking its table back. Cards t_e7fee763 (#1619), t_43403f44.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
   }
 ]

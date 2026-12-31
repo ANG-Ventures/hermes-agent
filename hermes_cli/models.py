@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
+from hermes_cli.provider_ids import id_of_catalog_key
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
@@ -1480,7 +1481,8 @@ def normalize_provider(provider: Optional[str]) -> str:
     """Normalize provider aliases to canonical ids. ``"auto"`` passes through — use
     ``hermes_cli.auth.resolve_provider()`` to resolve it from credentials."""
     normalized = (provider or "openrouter").strip().lower()
-    return _PROVIDER_ALIASES.get(normalized, normalized)
+    # A saved id may be a catalogue key the alias view leaves out because it is also a model name.
+    return _PROVIDER_ALIASES.get(normalized) or id_of_catalog_key(normalized)
 
 
 def provider_label(provider: Optional[str]) -> str:
