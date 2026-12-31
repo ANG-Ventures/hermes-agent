@@ -225,12 +225,11 @@ class Replay:
         ``since``, goes by it alone."""
         return since is None and self._anchored and record.get("pos", -1) > self._end
 
-    def known_by_line(self, record: dict) -> bool:
+    def had_event(self, record: dict, same_second: sqlite3.Cursor) -> bool:
         """Two closes of a card in one second are two events, so ``line_id`` tells them apart where there is one."""
-        return self._keeps_lines and record.get("kind") == EVENT_KIND and isinstance(record.get("line_id"), str)
-
-    def had_event(self, record: dict) -> bool:
-        return record["line_id"] in self._had_events
+        if self._keeps_lines and record.get("kind") == EVENT_KIND and isinstance(record.get("line_id"), str):
+            return record["line_id"] in self._had_events
+        return same_second.fetchone() is not None
 
     def keep_line(self, record: dict, event_id: int | None) -> None:
         """Give a restored event its ``line_id``, so the recovered board can be a snapshot too."""
@@ -252,11 +251,11 @@ class Replay:
         cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
-    def has_comment(self, tid: str | None, payload: dict, equal: list[int]) -> bool:
-        """Is the comment on the board? ``equal``: the ids of the comments with its card, author, text and second. One
+    def has_comment(self, tid: str | None, payload: dict, rows: Iterable) -> bool:
+        """Is the comment on the board? ``rows``: the ids of the comments with its card, author, text and second. One
         under another id is this comment when the snapshot has the event of this post: an earlier recovery renumbered
         it. Without that event it is another post, unless this line's id is not free."""
-        cid = _id(payload.get("comment_id"))
+        cid, equal = _id(payload.get("comment_id")), [r[0] for r in rows]
         return bool(equal) and (cid in equal or (tid, cid) in self._posted or self.comment_id(payload) is None)
 
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:

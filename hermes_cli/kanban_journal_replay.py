@@ -225,7 +225,7 @@ def replay_into(
                     dupe_args.append(grant_id)
                 # An equal comment under another id is a second post, as long as this id is free.
                 comment_id = closes.comment_id(payload)
-                if closes.has_comment(task_id, payload, [r[0] for r in conn.execute(dupe_sql, dupe_args)]):
+                if closes.has_comment(task_id, payload, conn.execute(dupe_sql, dupe_args)):
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -339,14 +339,11 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-            elif closes.known_by_line(record):
-                if closes.had_event(record):
-                    continue
-            elif conn.execute(
+            elif closes.had_event(record, conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone():
+            )):
                 continue
             cur = conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
