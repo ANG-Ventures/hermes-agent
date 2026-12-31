@@ -1138,6 +1138,20 @@ def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, 
     assert request(kanban_loop_remote.make_home(sent[0], tmp_path / "runs")) == own
 
 
+def test_the_per_run_home_knows_a_flagship_by_its_tier(card, home, tmp_path, monkeypatch):
+    """Without the model facts a worker's delegate_task had only the word test there (t_9db8c3b9)."""
+    from hermes_cli.model_policy import flagship_model_match
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "model-meta.json").write_text('{"models": {"gpt-9-nova": {"tier": "flagship"}}}', encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
+    sent = []
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
+    monkeypatch.setattr(stub_mod, "serve", lambda connect, start, stub, tied: sent.append(start) or 0)
+    assert stub_mod.main() == 0
+    monkeypatch.setenv("HERMES_HOME", str(loop_remote.make_home(json.loads(json.dumps(sent[0])), tmp_path / "runs")))
+    assert flagship_model_match("gpt-9-nova", {}) == "tier: flagship"
+
+
 # The fleet's lane plugins are not in this repo. As theirs does, this one offers ``claude-alr`` only where a readable
 # registry has a row that serves it, and refuses the name by that rule everywhere else.
 _LANE_PLUGIN = """

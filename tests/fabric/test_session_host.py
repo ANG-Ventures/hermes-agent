@@ -297,14 +297,34 @@ def test_the_gate_of_the_home_is_registered_and_a_home_without_one_runs_no_turn(
     assert get_plugin_manager()._hooks.get("pre_tool_call")
 
 
-def test_the_model_slots_are_written_where_the_resolver_of_this_home_reads(tmp_path, monkeypatch):
+def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_path, monkeypatch):
     """072078d7a42a."""
-    from hermes_cli.model_registry import slot_resolve
+    from hermes_cli.model_registry import registry_tier, slot_resolve
     home = tmp_path / "fabric" / "homes" / "p1"
     home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    session_host.install_views({"slots": {"sol": "actual-model-id"}, "registry": ""})
+    session_host.install_views({"slots": {"sol": "actual-model-id"}, "registry": "",
+                                "meta": {"actual-model-id": {"tier": "flagship"}}})
     assert slot_resolve("sol") == ("actual-model-id", "sol")
+    assert registry_tier("actual-model-id") == "flagship"
+    # The root outlives a start: an empty table ends the ban of the one before it (Prism 9d1d2f2b5e86).
+    session_host.install_views({"slots": {}, "registry": "", "meta": {}})
+    assert json.loads(next(tmp_path.rglob("model-meta.json")).read_text(encoding="utf-8")) == {"models": {}}
+
+
+def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files(tmp_path, monkeypatch):
+    """Prism e72793d64ea1."""
+    own = tmp_path / ".hermes"
+    home = own / "fabric" / "homes" / "p1"
+    home.mkdir(parents=True)
+    (own / "config").mkdir()
+    (own / "config" / "model-meta.json").write_text("mine", encoding="utf-8")
+    monkeypatch.setattr("hermes_constants._get_platform_default_hermes_home", lambda: own)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with pytest.raises(SystemExit, match="fabric.session_host.root"):
+        session_host.install_views({"slots": {}, "registry": "", "meta": {"m": {"tier": "flagship"}}})
+    assert [p.name for p in (own / "config").iterdir()] == ["model-meta.json"]
+    assert (own / "config" / "model-meta.json").read_text(encoding="utf-8") == "mine"
 
 
 # ---- the gateway's side
