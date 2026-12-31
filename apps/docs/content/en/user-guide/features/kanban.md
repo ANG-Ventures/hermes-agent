@@ -1356,6 +1356,7 @@ delegation:
     wake_child:
       placement:
         main_train: pool     # results of a main-branch train; the only type that can say pool
+      pool_profile: helper   # required for pool: the worker profile whose settings and logins the host is sent
 ```
 
 A pool child reads the card first, in code. It has the board's read tools only, and its answer
