@@ -33,10 +33,9 @@ def _claimed_running(conn, *, pid: int, started_at, max_runtime=None) -> str:
     kbd._set_worker_pid(conn, tid, pid)
     old = int(time.time()) - 3600
     with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET worker_started_at = ?, started_at = ?, claim_expires = ? WHERE id = ?",
-                     (started_at, old, old, tid))
-        conn.execute("UPDATE task_runs SET started_at = ? WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
-                     (old, tid))
+        conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (old, tid))
+        conn.execute("UPDATE task_runs SET worker_started_at = ?, started_at = ?, claim_expires = ? "
+                     "WHERE task_id = ? AND ended_at IS NULL", (started_at, old, old, tid))
     return tid
 
 
