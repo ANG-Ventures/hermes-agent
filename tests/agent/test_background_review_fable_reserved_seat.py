@@ -158,6 +158,27 @@ def test_the_seats_url_without_its_v1_is_still_the_seat(relay):
     assert relay.asked == [("pool", "opus")]
 
 
+def test_the_seats_url_spelled_localhost_is_still_the_seat(relay):
+    _review(relay, resolved=True, aliases={"opus": f"{POOL}/opus"},
+            base_url=relay.url.replace("127.0.0.1", "localhost") + "/seat/v1")
+    assert relay.asked == [("pool", "opus")]
+
+
+@pytest.mark.parametrize("path,asked", [("own", "own"), ("seat", "pool")])
+def test_a_lane_without_a_key_of_its_own_still_has_an_endpoint(relay, monkeypatch, path, asked):
+    """The session brought its own key; in a routed profile the resolver refuses the lane for its unset ``key_env``."""
+    from hermes_cli.auth import AuthError
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    monkeypatch.delenv("SEAT_LANE_KEY", raising=False)
+    monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: True)
+    seat = {"key_env": "SEAT_LANE_KEY", "api_mode": "chat_completions", "base_url": f"{relay.url}/seat/v1"}
+    _review(relay, aliases={"opus": f"{POOL}/opus"}, providers={SEAT: seat}, base_url=f"{relay.url}/{path}/v1")
+    with pytest.raises(AuthError):
+        resolve_runtime_provider(requested=SEAT, target_model=FABLE)
+    assert relay.asked == [(asked, "opus")]
+
+
 def test_an_alias_under_the_exact_model_id_names_the_lane(relay, monkeypatch):
     monkeypatch.setattr("hermes_cli.model_registry.slot_view", lambda: {"opus": "claude-opus-5-6"})
     _review(relay, aliases={"claude-opus-5-6": f"{POOL}/claude-opus-5-6"}, model_by_main={"fable": "claude-opus-5-6"})

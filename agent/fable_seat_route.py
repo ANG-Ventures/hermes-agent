@@ -41,16 +41,25 @@ def _alias_row(model: str) -> Any:
     return None
 
 
-def _elsewhere(agent: Any, lane: str) -> bool:
-    """Whether the session runs on another endpoint than its lane's own: the lane's name then pins no seat."""
-    from agent.model_metadata_auth import _same_endpoint  # takes an Anthropic URL without its /v1 as the same
+def _lane_url(lane: str, model: str) -> str:
+    """The lane's own endpoint; "" when it has none."""
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
-    try:
-        own = str(resolve_runtime_provider(requested=lane, target_model=agent.model).get("base_url") or "")
-    except (RuntimeError, ValueError):  # no endpoint to compare with: take the name at its word
-        return False
-    return bool(own and agent.base_url) and not _same_endpoint(str(agent.base_url), own)
+    # A lane with no usable key is refused, but still has an address: any key gets it, and this one is never sent.
+    for key in (None, "address-only"):
+        with suppress(RuntimeError, ValueError):
+            return str(resolve_runtime_provider(requested=lane, explicit_api_key=key, target_model=model).get("base_url") or "")
+    return ""
+
+
+def _elsewhere(agent: Any, lane: str) -> bool:
+    """Whether the session runs on another endpoint than its lane's own: the lane's name then pins no seat."""
+    from agent.model_metadata import _localhost_to_ipv4
+    from agent.model_metadata_auth import _same_endpoint  # takes an Anthropic URL without its /v1 as the same
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    live, own = (_localhost_to_ipv4(normalize_route_base_url(url)) for url in (agent.base_url, _lane_url(lane, agent.model)))
+    return bool(live and own) and not _same_endpoint(live, own)  # no endpoint to compare with: take the name at its word
 
 
 def _seat_reserved(provider: str, model: str) -> bool:
