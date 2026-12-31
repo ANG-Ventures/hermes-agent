@@ -179,9 +179,9 @@ unless the wake needs human judgment.
   handed over to this session; whether a turn ran on it is not known` → the session accepted the wake, which can still be
   lost in its queue (a stop, a crash): if no turn on the card follows, read the card (`…handed over to the card's owner
   session, not to this chat`: in the owner's chat, this one is only subscribed). `boomerang-wake <card>: no helper ran
-  (this session was busy for 300 s); the wake was handed over here instead; …` → the same, and no helper failed. `; a later wake for this card is queued` (or `has started`) at the end of
-  a `lost` or `helper cut` line: another wake of the card was open when the line was posted. Its helper can die too, so
-  this does not say that the card is handled.
+  (this session was busy for 300 s); the wake was handed over here instead; …` → the same, and no helper failed. `; a
+  later wake for this card is queued` (or `has started`) at the end of a `lost` or `helper cut` line: another wake of the
+  card was open when the line was posted. Its helper can die too, so this does not say that the card is handled.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,
   its D-13 retry is unspent and the claim is inside `max_minutes`. That spends the retry: a failure
