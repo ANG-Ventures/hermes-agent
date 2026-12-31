@@ -625,8 +625,11 @@ class SimplexAdapter(BasePlatformAdapter):
             timestamp = datetime.fromisoformat(ts_str) if ts_str else datetime.now(tz=UTC)
         except (ValueError, AttributeError):
             timestamp = datetime.now(tz=UTC)
+        # The sender's id of the message, else the daemon's row of it.
+        item_id = meta.get("itemSharedMsgId") or meta.get("itemId")
         msg_event = MessageEvent(
             source=source, text=text or "", message_type=msg_type, media_urls=media_urls,
+            delivery_id=str(item_id) if item_id else None,
             media_types=media_types, media_filenames=media_filenames, timestamp=timestamp, raw_message=chat_item)
         logger.debug("SimpleX: message from %s in %s: %s", _redact_id(sender_id), chat_id[:20], (text or "")[:50])
         if msg_type == MessageType.TEXT and text:  # batch rapid-fire text into one combined message

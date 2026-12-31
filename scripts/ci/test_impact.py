@@ -50,6 +50,16 @@ merge groups (runs 37094706789, 37096549914), ejecting #1655/#1656 behind it.
 A test that drives a ``scripts/`` or ``.github/`` file holding the walk (imported,
 or named by file name) counts too: ``tests/scripts/test_boundary_lint.py`` leaves the walk to
 ``scripts/boundary_lint.py``, so hermes-agent#1419 merged with it red.
+So does a test that imports a helper under ``tests/`` that parses the checkout's source
+(``ast.parse`` in a file that uses ``__file__``): ``tests/gateway/_loop_atomic_write_reachability.py``
+follows the gateway's imports without a tree walk, so hermes-agent#1939 merged with
+``test_no_atomic_write_reachable_from_loop.py`` red and never run.
+
+TESTS THAT IMPORT TESTS. A test that imports another test file also depends on what that file
+imports at module scope, over any number of such links, and on the file itself. hermes-agent#1648
+turned ``test_kanban_linear_checkpoint_as_of.py`` red that way and did not run it. These tests and
+the scanners are added after every run-the-full-suite check, so they never turn a full run into a
+narrowed one.
 
 Stdlib only: runs in the ``generate`` job before any venv exists.
 """
@@ -102,6 +112,8 @@ _DOTTED_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
 _TREE_WALK_RE = re.compile(
     r"\.rglob\(|\bos\.walk\(|\.glob\(\s*[rf]?[\"'][^\"'\n]*\*\*|[\"']ls-files[\"']"
 )
+# A helper under tests/ that parses source code (see REPO-WIDE SCANNERS above). Same bias.
+_SOURCE_PARSE_RE = re.compile(r"\bast\.parse\(")
 
 
 def _max_share(pct: str) -> float:
@@ -210,6 +222,8 @@ class _Index:
         self.source_refs: dict[str, set[str]] = {}
         # every reference of a test file (imports anywhere + dotted strings)
         self.test_refs: dict[str, set[str]] = {}
+        # module-scope import edges of test files: importer -> refs
+        self.test_module_refs: dict[str, set[str]] = {}
         self.test_text: dict[str, str] = {}
         self.repo_scanners: list[str] = []
         self.parse_failures: list[str] = []
@@ -227,6 +241,8 @@ class _Index:
         files = sorted(self._walk())
         # tool scripts that walk the repo: module name -> file name
         walkers: dict[str, str] = {}
+        # helpers under tests/ that parse the checkout's source
+        source_parsers: set[str] = set()
         self.modules = {_module_name(rel) for rel in files}
         for rel in files:
             try:
@@ -240,6 +256,10 @@ class _Index:
                 continue
             mod = _module_name(rel)
             package = mod if rel.endswith("__init__.py") else mod.rpartition(".")[0]
+            module_refs: set[str] = set()
+            for node in _module_scope_nodes(tree.body):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    module_refs |= _refs_from_import(node, package)
             if _is_test_file(rel):
                 refs: set[str] = set()
                 for node in ast.walk(tree):
@@ -254,15 +274,12 @@ class _Index:
                             p for p in _prefixes(node.value) if p in self.modules
                         )
                 self.test_refs[rel] = refs
+                self.test_module_refs[mod] = module_refs
                 self.test_text[rel] = text
                 if not any(part in _TEST_SKIP_PARTS for part in rel.split("/")[:-1]):
                     self.test_files.append(rel)
             else:
-                refs = set()
-                for node in _module_scope_nodes(tree.body):
-                    if isinstance(node, (ast.Import, ast.ImportFrom)):
-                        refs |= _refs_from_import(node, package)
-                self.source_refs[mod] = refs
+                self.source_refs[mod] = module_refs
                 # The test runner walks tests/ to discover them; it is no ratchet.
                 # No ``__file__`` needed here: the test may pass the root in.
                 if (
@@ -271,18 +288,30 @@ class _Index:
                     and _TREE_WALK_RE.search(text)
                 ):
                     walkers[mod] = rel.rsplit("/", 1)[-1]
+                # tests/gateway/conftest.py parses the tests beside it, which select themselves.
+                if (
+                    rel.startswith("tests/")
+                    and not rel.endswith("/conftest.py")
+                    and "__file__" in text
+                    and _SOURCE_PARSE_RE.search(text)
+                ):
+                    source_parsers.add(mod)
+        source_parsers = self.affected_modules(source_parsers)
         self.repo_scanners = [
             t
             for t in self.test_files
             if _scans_repo(self.test_text[t])
             or not walkers.keys().isdisjoint(self.test_refs[t])
             or _names_file(self.test_text[t], walkers.values())
+            or not source_parsers.isdisjoint(self.test_refs[t])
         ]
 
-    def affected_modules(self, changed_modules: set[str]) -> set[str]:
-        """Changed modules plus every module that imports one at module scope."""
+    def affected_modules(self, changed_modules: set[str], through_tests: bool = False) -> set[str]:
+        """Changed modules plus every module that imports one at module scope.
+        ``through_tests`` also follows the imports of test files."""
         reverse: dict[str, set[str]] = {}
-        for importer, refs in self.source_refs.items():
+        edges = self.source_refs | self.test_module_refs if through_tests else self.source_refs
+        for importer, refs in edges.items():
             for ref in refs:
                 reverse.setdefault(ref, set()).add(importer)
         affected = set(changed_modules)
@@ -294,6 +323,15 @@ class _Index:
                     affected.add(importer)
                     stack.append(importer)
         return affected
+
+    def dependents(self, affected: set[str]) -> set[str]:
+        """Test files that reference one of ``affected``, themselves or in a conftest.py above."""
+        return {
+            t
+            for t in self.test_files
+            if not affected.isdisjoint(self.test_refs.get(t, ()))
+            or any(not affected.isdisjoint(self.source_refs.get(c, ())) for c in _conftest_modules(t))
+        }
 
 
 def _conftest_modules(test_rel: str) -> list[str]:
@@ -348,13 +386,7 @@ def select(
             if p in text or name in text:
                 selected.add(t)
     if changed_modules:
-        affected = idx.affected_modules(changed_modules)
-        for t in idx.test_files:
-            refs = set(idx.test_refs.get(t, ()))
-            for conf in _conftest_modules(t):
-                refs |= idx.source_refs.get(conf, set())
-            if refs & affected:
-                selected.add(t)
+        selected |= idx.dependents(idx.affected_modules(changed_modules))
     # Belt and braces: a changed non-test module that no selected test reaches
     # is a linkage the static graph cannot see (plugin loader, subprocess, CLI).
     for p in paths:
@@ -370,6 +402,9 @@ def select(
         return None, "no test file selected"
     # Repo-wide scanners see every diff (module docstring, REPO-WIDE SCANNERS).
     selected.update(idx.repo_scanners)
+    # Added last: nothing above may count these as proof that a change is covered.
+    changed_tests = {_module_name(p) for p in paths if _is_test_file(p)}
+    selected |= idx.dependents(idx.affected_modules(changed_modules | changed_tests, through_tests=True))
     durations = durations or {}
     total = sum(durations.get(t, _DEFAULT_DURATION) for t in idx.test_files) or 1.0
     chosen = sum(durations.get(t, _DEFAULT_DURATION) for t in selected)

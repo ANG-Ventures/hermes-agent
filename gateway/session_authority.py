@@ -893,9 +893,18 @@ class SessionAuthority:
         # A /retry re-send carries its transcript rewrite: it commits in this admission's own write.
         from gateway import session_retry_admission
         rewrite = session_retry_admission.take(event, authority_persistence(self))
+        from gateway.config import Platform
+        from gateway.run_busy import chat_queue_in_process
+        resume = (not chat_queue_in_process(self.runner, source) and not source.is_bot
+                  and source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK))
+        stops = self.sessions[ref.session_id].hold_stops
 
         def admitted(row):
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
+            # A redelivery never lifts a hold, nor does a commit fenced by an unknown turn.
+            live = self.sessions.get(committed[0].session_id)
+            if row.pop('_resumed_hold', False) and live is not None and live.hold_stops == stops:
+                session_queue_hold.lift(live)
             if rewrite is not None and rewrite.applied:
                 rewrite.on_commit()
             return self._admitted(committed[0], event, row)
@@ -913,19 +922,22 @@ class SessionAuthority:
         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
-            request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
+            request_id=request_id, payload=payload, fence=fence, rewrite=rewrite, resume=resume,
             raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
             refused=refused)
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
-                            raw=None, owner_raw=None, relay_arrival=None):
+                            raw=None, owner_raw=None, relay_arrival=None, resume=False):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
         from gateway.session_results import admission_facts
         fresh = payload.get('native_text_v1', {}).get('media', [])
-        session_id = self._current_owner(session_id)
+        decision = AdmissionHold()
+        owner = self._current_owner(session_id)
+        resume = resume and owner == session_id  # the captured Stop count belongs to this owner only
+        session_id = owner
         store = authority_persistence(self)
         publishing = owner_raw is not None or relay_arrival is not None
         if publishing:
@@ -938,6 +950,7 @@ class SessionAuthority:
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
                                                   facts=admission_facts(store, payload, principal_id=principal_id, request_id=request_id),
+                                                  resumes_hold=resume, hold_result=decision,
                                                   rewrite=rewrite.rewrite if rewrite is not None else None)
             if rewrite is not None:
                 rewrite.applied = created
@@ -950,7 +963,10 @@ class SessionAuthority:
                             self.admission_raw[row.admission_id] = owner_raw
                         if relay_arrival is not None:
                             self._queued_relay_arrivals[row.admission_id] = relay_arrival
-            return admission_row(row)
+            result = admission_row(row)
+            if resume and created and not decision.kept:
+                result['_resumed_hold'] = True
+            return result
         except Exception:
             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
             drop_capture_lease()

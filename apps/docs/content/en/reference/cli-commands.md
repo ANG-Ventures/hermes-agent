@@ -1232,6 +1232,7 @@ The backup uses SQLite's `backup()` API for safe copying, so it works correctly 
 - `models/`, `runtimes/`, `node/` at the root of `~/.hermes` (and of each `profiles/<name>/`) — regenerable runtime downloads, often tens of GB. Deeper directories with the same names (a skill's `models/`) are kept.
 - Browser profiles: `browser-profile/` (the real-profile snapshot — copied Cookies / Login Data), `browser-profiles/` (live CDP profiles) at any depth, and `browser_profiles/` (the Browser Use CLI backend's Chromium user-data dir, with its own Login Data / Cookies) at the root of `~/.hermes` and of each `profiles/<name>/`. Credential stores that must never enter an archive; all are regenerated on the next launch.
 - Regenerable entries of `cache/` at those same roots — model/plugin catalogs, stamps, browser profiles, tool-output spill. Durable artifacts stay in: `cache/images`, `cache/audio`, `cache/videos`, `cache/documents`, `cache/screenshots` (media delivered to or received from you) and `cache/citations` (the grounded-citations ledger). A deeper `cache/` (inside a skill) is kept whole.
+- A file named `.<database>.<8 random characters>.dbimport` (and its `-wal`, `-shm`, `-journal`) at any depth — where `hermes import` stages a database before it puts it in. An import that was killed leaves one behind, a full copy of the database; the next `hermes import` into that folder removes it, and so does `hermes doctor --fix` when no gateway or import is using the home. Quick snapshots, `hermes profile export` and `--clone-all` leave such a file out too. Only a plain file of exactly that name is treated so: a folder or link of that name is kept, backed up, and named by `hermes doctor`.
 - Unix sockets, devices, and symlinks — a zip cannot hold them; before they were excluded, a stray `gateway.sock` made every full backup report `Backup incomplete`.
   One link is not passed over in silence: when the home's own `state.db` or `shared-state.db` is a symlink, the link is still not followed, so the archive holds no copy of that store. The backup then reports `Backup incomplete`, names the link and exits `1`. Back up the file the link leads to, or put the file itself in the link's place.
 - `portal-recovery/` and `lost+found/` at the root of `~/.hermes` — the host's own state (Hermes Cloud's recovery snapshots, often unreadable by the agent, and the volume's `lost+found/`). `hermes import` skips them in older archives that still carry them. Same-named folders in a skill or a named agent are kept.
@@ -2370,6 +2371,8 @@ hermes profile install github.com/user/my-distro --alias
 hermes profile update work
 hermes -p work chat -q "Hello from work profile"
 ```
+
+`hermes profile export` is safe to run while the agent is working: every SQLite database in the profile is copied with SQLite's backup API, never as raw files, and each copy passes an integrity check before the archive is written. A database that cannot be copied that way (locked for the whole wait, or damaged) is named and the export exits `1` without writing an archive.
 
 ## `hermes completion`
 
