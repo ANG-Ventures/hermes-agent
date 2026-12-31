@@ -1340,7 +1340,9 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         waiter = self._auto_thread_waiters.get(str(chat_id))
         if waiter is not None:
             waiter.set()
-        return _send_result(result)
+        # A holder's "some parts are posted, the rest is not" must reach the sender: without it the reply was
+        # sent again as one plain-text message cut at 3,500 characters, and counted as delivered.
+        return _send_result(result, raw_response=result) if result.get("partial_overflow") else _send_result(result)
 
     def auto_thread_info_for_chat(self, chat_id: str) -> Optional[tuple[str, str]]:
         """(thread_id, initial_name) of the connector-created auto-thread for the most

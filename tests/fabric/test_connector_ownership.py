@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
+from fabric.connector import ownership
 from fabric.connector.buffer import KEEP_S, Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
@@ -1293,3 +1294,39 @@ async def test_the_homes_own_session_whose_grant_no_longer_verifies_does_not_spe
     assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
     await home.close()
     await rig.server.stop()
+
+
+# ---- the reader's finding H4: a file that refuses the write (card t_d639a3d8) --------------------------------------
+
+@pytest_asyncio.fixture
+async def locked(tmp_path):
+    """A holder on a file that another process has locked, as a backup or an open ``sqlite3`` shell does."""
+    made = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"))
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    yield made, other
+    other.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_waits_for_a_locked_file_and_is_kept_in_the_order_it_came(locked):
+    rig, other = locked
+    first, second = asyncio.ensure_future(rig.message(1)), asyncio.ensure_future(rig.message(2))
+    done, _ = await asyncio.wait({first, second}, timeout=1.5)
+    assert not done, "dropped, or the loop was held, while the file was locked"
+    other.execute("ROLLBACK")
+    await asyncio.gather(first, second)
+    assert [entry.event["message_id"] for entry in rig.own.buffer.unacked(rig.own.buffer.chats())] == ["1", "2"]
+    assert rig.said == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_locked_past_the_stated_time_costs_the_message_and_its_sender_is_told(locked):
+    rig, _other = locked
+    taking = asyncio.ensure_future(rig.message(1))
+    done, _ = await asyncio.wait({taking}, timeout=1.5)
+    assert not done
+    rig.clock += ownership.KEEP_WAIT_S
+    with pytest.raises(sqlite3.OperationalError):
+        await taking
+    assert rig.said == [("13", ownership.NOT_KEPT_LINE)]

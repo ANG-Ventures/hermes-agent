@@ -30,6 +30,8 @@ Chat = tuple[str, str, str]
 MAX_ENTRIES = 10_000
 #: How long the id of a taken message, and the place of its files, are remembered. A file longer, while its event waits.
 KEEP_S = 7 * 24 * 3600.0
+#: sqlite's own wait for a locked file, which every write but a bounded ``add`` has.
+_BUSY_MS = 5000
 
 
 @dataclass(eq=False)
@@ -69,6 +71,9 @@ class Buffer:
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
+            # The chats (and threads) a message was taken from: the only ones, beside what the config names, the
+            # holder sends to. Kept for good: a chat that was quiet for a month is still one of the bot's.
+            self._db.execute("CREATE TABLE IF NOT EXISTS chat (chat_id TEXT PRIMARY KEY, at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS born (one INTEGER PRIMARY KEY CHECK (one = 1), at REAL NOT NULL)")
             # host NULL: the session was released at that epoch. A file from before this table has no row.
             self._db.execute("CREATE TABLE IF NOT EXISTS held (session_id TEXT PRIMARY KEY, host TEXT, "
@@ -84,14 +89,26 @@ class Buffer:
             self._entries[str(number)] = Entry(str(number), (platform, scope_id, chat_id), json.loads(event),
                                                tries=tuple(json.loads(tries or "[]")))
 
-    def add(self, chat: Chat, event: Mapping[str, Any], message_ids: Iterable[str] = ()) -> Entry:
-        """Keep *event*. *message_ids* are the platform messages in it: several when the adapter joined them."""
-        with self._db:
-            number = self._db.execute("INSERT INTO entry (chat, event) VALUES (?, ?)",
-                                      (json.dumps(chat), json.dumps(event))).lastrowid
-            self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
-                                 [(message_id, time.time()) for message_id in message_ids])
-            self._forget_old()
+    def add(self, chat: Chat, event: Mapping[str, Any], message_ids: Iterable[str] = (),
+            busy_s: Optional[float] = None) -> Entry:
+        """Keep *event*. *message_ids* are the platform messages in it: several when the adapter joined them.
+        With *busy_s*, a file another process has locked is waited for that long and no longer (sqlite's own
+        5 s otherwise); it then raises ``sqlite3.OperationalError`` and nothing is kept."""
+        if busy_s is not None:
+            self._db.execute(f"PRAGMA busy_timeout = {int(busy_s * 1000)}")
+        try:
+            with self._db:
+                number = self._db.execute("INSERT INTO entry (chat, event) VALUES (?, ?)",
+                                          (json.dumps(chat), json.dumps(event))).lastrowid
+                self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
+                                     [(message_id, time.time()) for message_id in message_ids])
+                source = event.get("source") or {}
+                self._db.executemany("INSERT OR REPLACE INTO chat VALUES (?, ?)", [
+                    (str(source[name]), time.time()) for name in ("chat_id", "thread_id") if source.get(name)])
+                self._forget_old()
+        finally:
+            if busy_s is not None:
+                self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         entry = self._entries[str(number)] = Entry(str(number), chat, event)
         if len(self._entries) > self._max:
             dropped = next(iter(self._entries.values()))
@@ -145,6 +162,10 @@ class Buffer:
     def unacked(self, chats: Collection[Chat]) -> list[Entry]:
         """What is still owed to *chats*, oldest first."""
         return [entry for entry in self._entries.values() if entry.chat in chats]
+
+    def knows_chat(self, chat_id: str) -> bool:
+        """Whether a message was ever taken from the chat or thread *chat_id*."""
+        return self._db.execute("SELECT 1 FROM chat WHERE chat_id = ?", (str(chat_id),)).fetchone() is not None
 
     def has_taken(self, message_id: str) -> bool:
         return self._db.execute("SELECT 1 FROM taken WHERE message_id = ?", (message_id,)).fetchone() is not None

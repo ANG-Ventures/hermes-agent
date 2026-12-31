@@ -251,12 +251,27 @@ def _outcome_unknown(result: Any) -> bool:
     return not result.success and ((isinstance(raw, Mapping) and bool(raw.get("ambiguous"))) or _no_answer(result.error))
 
 
+_edits_made = [0]
+
+
+def _edit_seq() -> int:
+    """A number for the next edit this gateway makes: higher than every one before it, of this process and of
+    the one before (it starts at the clock, in microseconds)."""
+    _edits_made[0] = max(_edits_made[0] + 1, time.time_ns() // 1000)
+    return _edits_made[0]
+
+
 def framed(adapter: Any, action: dict) -> dict:
     """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one, ``finalize``
-    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), and with the frame header
-    when the adapter has a holder link."""
+    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), ``edit_seq`` on every edit
+    behind a holder (the holder carries out no edit older than the newest it has for that message: an edit
+    written into a link that went dark arrives when the link is back, after the edit that finished the reply),
+    and with the frame header when the adapter has a holder link."""
     key, op = _send_key.get(), action.get("op")
-    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and discord_holder() is not None
+    behind_holder = discord_holder() is not None
+    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and behind_holder
+    if op == "edit" and behind_holder:
+        action = {**action, "edit_seq": _edit_seq()}
     if key is not None and (op == "send" or finishing):
         action = {**action, "send_key": key}
     if finishing:

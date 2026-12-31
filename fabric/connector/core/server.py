@@ -38,6 +38,15 @@ class Link:
     gateway_id: str
     ws: web.WebSocketResponse
     fronts: dict[str, str] = field(default_factory=dict)
+    #: Counts the links this connector accepted: a link a newer one replaced has the lower number.
+    generation: int = 0
+    #: The address it dialled from, for the log.
+    remote: str = ""
+
+    @property
+    def name(self) -> str:
+        """Who this link is, for a log line about what it asked."""
+        return f"{self.gateway_id}#{self.generation}@{self.remote or '?'}"
 
     async def send(self, frame: Mapping[str, Any]) -> bool:
         """Write one frame. True means written to the socket, not received: only an ack proves that."""
@@ -75,6 +84,7 @@ class ConnectorServer:
         self.handlers: dict[str, FrameHandler] = {"hello": self._on_hello, "outbound": self._on_outbound}
         self._fronted: dict[str, tuple[str, CapabilityDescriptor]] = {}
         self._links: dict[str, Link] = {}
+        self._accepted = 0
         self._tasks: set[asyncio.Task[Any]] = set()
         self._runner: Optional[web.AppRunner] = None
         #: Further HTTP routes may be added before :meth:`start`.
@@ -111,6 +121,10 @@ class ConnectorServer:
     # -- delivery -----------------------------------------------------------------------------------------------------
     def link_for(self, gateway_id: str) -> Optional[Link]:
         return self._links.get(gateway_id)
+
+    def is_current(self, link: Link) -> bool:
+        """False for a link that a newer one of its gateway replaced, or that closed."""
+        return self._links.get(link.gateway_id) is link
 
     async def deliver(self, gateway_id: str, event: Mapping[str, Any], buffer_id: Optional[str] = None) -> bool:
         """Push one inbound event to a session host. False: no ready link for the event's platform, or it closed."""
@@ -153,7 +167,9 @@ class ConnectorServer:
             logger.warning("connector: link from %s refused: %s", request.remote, refused)
             await ws.close(code=UNAUTHORIZED_CLOSE, message=str(refused).encode())
             return ws
-        link, older = Link(gateway_id, ws), self._links.get(gateway_id)
+        self._accepted += 1
+        link = Link(gateway_id, ws, generation=self._accepted, remote=str(request.remote or ""))
+        older = self._links.get(gateway_id)
         self._links[gateway_id] = link
         if older is not None:  # the host dialled again; its old socket is dead or about to be
             self.spawn(older.ws.close(message=b"replaced by a newer link"))
