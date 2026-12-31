@@ -338,14 +338,17 @@ _STAGING_FILE_GLOBS = ("*.partial", "export-*.tgz", "export-*.tar", "export-*.zi
 # scripts/lints/backup-exclude-classes-lint.py reports regrowth.
 
 
+def _live_db_of_rollback_copy(rel_path: Path) -> Optional[Path]:
+    """The live DB a class-1 rollback copy was made from, by its name alone; None for any other name."""
+    m = _DB_ROLLBACK_RE.match(rel_path.name)
+    return rel_path.with_name(m.group("db") or m.group("sq")) if m else None
+
+
 def _is_db_rollback_copy(hermes_root: Path, rel_path: Path) -> bool:
     """True when *rel_path* is a class-1 rollback copy whose live sibling DB exists in the same dir."""
-    m = _DB_ROLLBACK_RE.match(rel_path.name)
-    if not m:
-        return False
-    live = m.group("db") or m.group("sq")
+    live = _live_db_of_rollback_copy(rel_path)
     try:
-        return (hermes_root / rel_path.parent / live).is_file()
+        return live is not None and (hermes_root / live).is_file()
     except OSError:
         return False
 
@@ -2081,7 +2084,7 @@ def _create_quick_snapshot_locked(
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
-            for sub, sub_rel in quick_walk(src, home, _is_db_rollback_copy, failed_dbs):
+            for sub, sub_rel in quick_walk(src, home, _live_db_of_rollback_copy, manifest, failed_dbs):
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
                         oversized_skipped.append(sub_rel)
