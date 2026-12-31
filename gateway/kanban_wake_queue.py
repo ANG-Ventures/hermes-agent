@@ -155,6 +155,99 @@ class WakeQueue:
 QUEUE = WakeQueue()
 
 
+# --- the ledger row of a closed claim (t_54a213a4) ----------------------------------------
+
+#: What every row has, null when that stage did not happen (each field: the kanban docs page, "The wake ledger").
+_ROW_FIELDS = ("event_ts", "queued_at", "slot_at", "child_started_at", "child_mode", "child_route", "fallback")
+LEDGER_FIELDS = frozenset({*_ROW_FIELDS, "child_ran"})
+NO_REASON = "no reason recorded"
+EPISODE_ANSWERED = "the review's first helper already answered it"
+ON_BOARD = "its verdict was already on the board"
+RESTART_CUT = "a gateway restart cut it; the wake runs again"
+
+
+def ledger_row(claim: dict, was: Optional[str] = None) -> dict:
+    """``claim``, completed as its ledger row when this write closes it; ``was``: its state before. Every close goes
+    through here. A missing reason is a bug that must not cost the wake: the row says so and the log warns. A session
+    ask (no board event) is not a card event and stays as it is."""
+    if claim.get("state") != "terminal" or was == "terminal" or claim.get("event_id") is None:
+        return claim
+    row = {**dict.fromkeys(_ROW_FIELDS), **claim, "child_ran": bool(claim.get("child_started_at"))}
+    row["finished_at"] = claim.get("finished_at") or time.time()
+    if not str(claim.get("reason") or "").strip():
+        logger.warning("kanban boomerang-wake: %s closed without a reason (outcome %s)", claim.get("key"), claim.get("outcome"))
+        row["reason"] = NO_REASON
+    return row
+
+
+class ChildRun:
+    """The helpers of one wake, as its ledger row names them. Filled from the child's thread and its watcher."""
+
+    def __init__(self) -> None:
+        self.fields: dict = {}   # of the claim; empty while no helper has run
+        self._routes: list[str] = []
+        self._planned, self._mode, self._at = "", "", 0.0
+
+    def trying(self, route: str, mode: str) -> None:
+        if route != self._planned:
+            self._routes.append(route)
+        self._planned, self._mode, self._at = route, mode, time.time()
+
+    def ran(self, started_at: float) -> None:
+        tried = list(dict.fromkeys(self._routes))
+        self.fields = {"child_started_at": started_at, **self.fields, "child_mode": self._mode,
+                       "child_route": self._routes[-1], "fallback": tried if len(tried) > 1 else None}
+
+    def ended(self, result: dict) -> dict:
+        """``result``, the child's entry of ``delegate_task``. One that made no call and did not complete never ran."""
+        if not (result.get("api_calls") or result.get("status") == "completed"):
+            return result
+        on = result.get("route") or {}
+        if on.get("fallback_activated"):   # its own chain took over: the route it ended on
+            self._routes.append(f"{on.get('provider') or '?'}/{on.get('model') or '?'}")
+        elif result.get("model"):          # a slot name in the plan, the model id here
+            self._routes[-1] = f"{self._planned.partition('/')[0]}/{result['model']}"
+        self.ran(self._at)
+        return result
+
+
+#: The run of the wake whose task this is; None in a session ask.
+CHILD_RUN: contextvars.ContextVar[Optional[ChildRun]] = contextvars.ContextVar("wake_child_run", default=None)
+
+
+def child_run(route: str, mode: str) -> ChildRun:
+    """A helper is about to be asked for on ``route``: the wake's record (a throwaway one in a session ask)."""
+    run = CHILD_RUN.get() or ChildRun()
+    run.trying(route, mode)
+    return run
+
+
+def child_seen(record: dict) -> dict:
+    """The claim's fields once the child is in the live registry: a restart may leave nothing else that says it ran."""
+    run = CHILD_RUN.get()
+    if run is None or record.get("status") == "queued":
+        return {}
+    run.ran(float(record.get("started_at") or time.time()))
+    return run.fields
+
+
+async def recorded(entry: dict, state: Any, child: Awaitable[tuple]) -> tuple:
+    """``child``'s result, with what ran put on the claim before anything closes it."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return await child
+    finally:
+        run = CHILD_RUN.get()
+        if run is not None and run.fields:
+            try:
+                live = await asyncio.to_thread(state.get_claim, entry["key"]) or {}
+                if any(live.get(k) != v for k, v in run.fields.items()):   # else the watcher wrote all of it
+                    await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_TERMINAL,), **run.fields)
+            except Exception as exc:  # health: allow BLE001 -- the row is a record: the verdict goes on without it
+                logger.warning("kanban boomerang-wake: what ran for %s not recorded: %s", entry["key"], exc)
+
+
 def _merged_text(new: dict, old: dict) -> str:
     text, earlier = str(new.get("wake_text") or ""), str(old.get("wake_text") or "")
     head = f"[merged: an earlier wake on this card, row {old.get('row')}, event {old.get('event_id')}, waited behind this one]"
@@ -286,6 +379,7 @@ async def run_queued(runner: Any, entry: dict, state: Any,
         return
     key, was_waiting = entry["key"], never_started(entry) and not entry.get("slot_at")
     _SLOT.set(key)
+    CHILD_RUN.set(ChildRun())
     ticket, absorbed = QUEUE.enter(entry)
     waited = not ticket.turn.done()
     if QUEUE.restored:   # else the boot's reconcile_tick publishes once for all of them
@@ -337,8 +431,9 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> 
             return []
         done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") not in closed]
         for old in done:
-            claims[old["key"]] = {**claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged",
-                                  "merged_into": entry["key"], "finished_at": time.time()}
+            claims[old["key"]] = ledger_row({
+                **claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged", "merged_into": entry["key"],
+                "reason": "a newer wake of this card took it over while it waited"})
         data["claims"] = claims
         state._write(data)
     return done
@@ -551,6 +646,7 @@ async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
     if live.get("state") in closed:
         return None
+    live = {**live, "slot_at": time.time()}   # its turn came, and ends here
     logger.info("kanban boomerang-wake: %s starts no child after its wait: %s (%s) delegation=%s", entry["task_id"],
                 check.reason, check.verdict, entry.get("delegation_id"))
     await _close_ledger(entry, "owner_review" if check.verdict == "surface" else "dropped")
@@ -586,7 +682,7 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
     if comment:
         await asyncio.to_thread(_drop_comment, entry, reason)
     await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
-                            state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, finished_at=time.time())
+                            state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, slot_at=entry.get("slot_at"))
 
 
 def done_parts(row: dict, delegation_id: str) -> Optional[set]:
@@ -730,7 +826,8 @@ async def _surface(runner: Any, entry: dict, state: Any, reason: str) -> None:
         text = ah.finding_text(entry, {"summary": why}, "owner assessment required")
     handback = ah.handback_row(entry, {"summary": why, "action": "resurface"}, turn_text=text)
     await asyncio.to_thread(state.update_claim, entry["key"], state=ah.STATE_TERMINAL, outcome="owner_review",
-                            reason=why, resurfaced=True, resurface_delivered=False, handback=handback)
+                            reason=why, slot_at=entry.get("slot_at"), resurfaced=True, resurface_delivered=False,
+                            handback=handback)
     if blocked:
         try:
             await asyncio.to_thread(ah.record_surface, entry, why)
