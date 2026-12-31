@@ -929,6 +929,13 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     print(f"  tail -f {_dhh()}/logs/gateway.log  # View logs")
 
 
+def _forget_owed_restart() -> None:
+    """Stopped on purpose: no later update owes this gateway a restart, or fails because it is down."""
+    from hermes_cli.profiles import get_active_profile_name
+    from hermes_cli.update_host_obligation import forget_gateway
+    forget_gateway(get_active_profile_name())
+
+
 def launchd_uninstall():
     gateway_service_owner.refuse_foreign_launchd_plist("uninstall")
     plist_path = _gw().get_launchd_plist_path()
@@ -948,6 +955,7 @@ def launchd_uninstall():
     if plist_path.exists():
         plist_path.unlink()
         print(f"✓ Removed {plist_path}")
+    _forget_owed_restart()
     print("✓ Service uninstalled")
 
 
@@ -1027,6 +1035,7 @@ def launchd_stop():
         if not (_launchd_error_indicates_unloaded(e) or _launchctl_domain_unsupported(e.returncode)):
             raise
     _gw()._wait_for_gateway_exit(timeout=10.0, force_after=5.0)
+    _forget_owed_restart()
     print("✓ Service stopped")
 
 

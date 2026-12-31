@@ -242,8 +242,9 @@ def _write_locked(path: Path, *, expected_sha: str, runtimes: Optional[list], pr
     if owner:
         payload["owners"] = [owner]
         payload["found"] = found
-    if runtimes is not None:
-        payload["inventory"] = {"version": 1, "runtimes": runtimes}
+    carried = _unsettled_launchd_gateways(existing)
+    if carried or runtimes is not None:
+        payload["inventory"] = {"version": 1, "runtimes": carried + (runtimes or [])}
     try:
         make_user_dir(path.parent, parents=True, exist_ok=True)
         _write_record(path, payload)
@@ -251,6 +252,45 @@ def _write_locked(path: Path, *, expected_sha: str, runtimes: Optional[list], pr
         logger.debug("Could not write host update-restart obligation: %s", exc)
         return False
     return True
+
+
+def _unsettled_launchd_gateways(record: Optional[dict]) -> list[dict]:
+    """The launchd gateways a standing record names, one row per profile: a pull to a newer commit still owes them.
+
+    One that is down has no process, so the new run's plan cannot name it again. Not carried: a deleted
+    profile and a gateway stopped with no known profile, which nothing could ever settle, and other
+    supervisors' gateways, whose owed restart never fails an update (contract C3).
+    """
+    inventory = (record or {}).get("inventory")
+    rows = inventory.get("runtimes") if isinstance(inventory, dict) and inventory.get("version") == 1 else None
+    return list({row["profile"]: row for row in (rows if isinstance(rows, list) else ())
+                 if isinstance(row, dict) and row.get("kind") == "gateway" and row.get("supervisor") == "launchd"
+                 and isinstance(row.get("profile"), str) and not _profile_gone(row["profile"])}.values())
+
+
+def _profile_gone(name: str) -> bool:
+    """Proven gone; a profile that cannot be read, or a historical interpreter without the check, keeps the debt."""
+    try:
+        from hermes_constants import get_default_hermes_root, named_profile_is_live
+        return name != "default" and not named_profile_is_live(get_default_hermes_root() / "profiles" / name)
+    except (ImportError, OSError):
+        return False
+
+
+def forget_gateway(profile: str) -> None:
+    """*profile*'s gateway was stopped on purpose: its restart is not owed any more. Never raises."""
+    def drop(record: dict) -> None:
+        inventory = record.get("inventory")
+        rows = inventory.get("runtimes") if isinstance(inventory, dict) else None
+        if not isinstance(rows, list):
+            return
+        kept = [row for row in rows if not (
+            isinstance(row, dict) and row.get("kind") == "gateway" and row.get("profile") == profile)]
+        if kept:
+            record["inventory"] = {**inventory, "runtimes": kept}
+        else:  # names nobody now: the rules of a record without an inventory, not "nothing is owed"
+            del record["inventory"]
+    _update_record(drop, "drop a stopped gateway from")
 
 
 @contextlib.contextmanager
