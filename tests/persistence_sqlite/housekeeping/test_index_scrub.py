@@ -225,9 +225,13 @@ def test_the_levels_of_the_indexes_do_not_grow_with_the_chats_deleted(store, tmp
     for n in range(8):
         _chat(store, f"gone {n}", f"heron{n}")
         _delete(store, tmp_path, f"gone {n}")
-        while not store.maintenance.scrub_index(budget_s=0):
-            assert all(len(_levels(store, index)) <= most for index in INDEXES)
-        assert all(len(_levels(store, index)) <= most for index in INDEXES), n
+        for _step in range(100):  # a pass that never ends must fail here, not hang the suite
+            done = store.maintenance.scrub_index(budget_s=0)
+            assert all(len(_levels(store, index)) <= most for index in INDEXES), n
+            if done:
+                break
+        else:
+            pytest.fail(f"the pass after delete {n} is not over after 100 steps")
     for index in INDEXES:
         _healthy(store, index)
         assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept") | _rows_of(store, "gone")
