@@ -156,11 +156,9 @@ class PendingWakes:
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
 
     def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
-        """``known`` False: the board's home has not said its mode. It says what may end a recorded wake, and in *on*
-        every other wake is imported first."""
-        if on:
-            return [(k, row) for k, row in self.rows.items() if known and k not in self.unimported]
-        return [(k, row) for k, row in self.rows.items() if known or not row.get("wake_refs")]
+        """``known`` False: the board's home has not said its mode, and every wake waits. The mode says what may end a
+        recorded wake, and whether another one is imported before it is sent."""
+        return [(k, row) for k, row in self.rows.items() if known and not (on and k in self.unimported)]
 
     def write(self) -> None:
         """Blocking (fsync + rename): call via ``asyncio.to_thread`` from the loop.
@@ -476,17 +474,19 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
 
 def _wake_mode(runner: Any) -> tuple[str, bool]:
     """``(mode, known)`` of ``records.owed_wakes`` where the board is. Not known: the board is away and its home has
-    not answered since this gateway started, or the pointer to it cannot be read."""
+    not answered since the board came to it or this gateway started, or the pointer to it cannot be read."""
     from gateway.kanban_home_link import home_link
     from hermes_cli import kanban_coordinator, record_switch
 
     here = record_switch.mode("owed_wakes")
-    mode = home_link(runner).wake_mode
+    link = home_link(runner)
     try:
-        if kanban_coordinator.away() is None:
-            return here, True
+        pointer = kanban_coordinator.away()
     except (OSError, ValueError):
-        return mode or here, False
+        return link.wake_mode or here, False
+    if pointer is None:
+        return here, True
+    mode = link.mode_at(pointer)
     return mode or here, mode is not None
 
 

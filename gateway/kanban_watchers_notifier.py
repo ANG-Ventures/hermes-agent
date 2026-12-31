@@ -1155,7 +1155,7 @@ class _Collector:
                              include_unowned=self.include_unowned, gc_days=self.gc_retention_days if self.gc_due else 0)
             pending = _home_answer(listed, "items", left_out)
             # A home on older code does not say: this gateway's own config is what is left.
-            link.wake_mode = listed.get("owed_wakes") or record_switch.mode("owed_wakes")
+            link.said_mode(pointer, listed.get("owed_wakes") or record_switch.mode("owed_wakes"))
             kanban_wake_defer.prepare(self.runner)      # the first answer is the first time it may import
             from hermes_cli.conversations import ConversationStoreUnavailable
             requests, wanted = [], []

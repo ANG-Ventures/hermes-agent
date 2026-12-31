@@ -66,8 +66,17 @@ class HomeLink:
         self.boards: dict[str, _Silence] = {}       # the boards the home leaves out of its answers
         self.scans: dict[str, _Silence] = {}        # the boards its owner-wake scan leaves out; "": all of them
         self.move: Optional[_Silence] = None
-        self.wake_mode: Optional[str] = None        # ``records.owed_wakes`` of the home, as it last answered
+        self.wake_mode: Optional[str] = None        # ``records.owed_wakes``, as a home last answered
+        self._mode_from: Optional[tuple] = None     # the home and epoch that answered it
         self.held = ""      # the owner wakes this gateway holds for the board, as its last owner-wake tick counted
+
+    def said_mode(self, pointer: Any, mode: str) -> None:
+        self.wake_mode, self._mode_from = mode, (pointer.home, pointer.epoch)
+
+    def mode_at(self, pointer: Any) -> Optional[str]:
+        """``records.owed_wakes`` of the home *pointer* names. None: that home has not answered since the board
+        came to it, and what another home said does not count."""
+        return self.wake_mode if self._mode_from == (pointer.home, pointer.epoch) else None
 
     def missed(self, pointer: Any, exc: Exception) -> None:
         """A tick the home did not answer."""

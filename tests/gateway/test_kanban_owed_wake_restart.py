@@ -48,7 +48,8 @@ def block(rig):
 def home_said_on(runner):
     """The board is away, and its home has answered this gateway's notifier."""
     from gateway.kanban_home_link import home_link
-    home_link(runner).wake_mode = "on"
+    from hermes_cli import kanban_coordinator
+    home_link(runner).said_mode(kanban_coordinator.away(), "on")
     return runner
 
 
@@ -337,7 +338,8 @@ def test_away_import_uses_gateway_store(rig, monkeypatch):
             m.setattr(conversations, "get", unavailable)
             return kanban_wakes.gateway_op(**json.loads(json.dumps(kwargs)))
 
-    monkeypatch.setattr(coordinator, "away", object)
+    pointer = coordinator.Pointer(state=coordinator.AWAY, home="b-host", ssh="b")
+    monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     defer.prepare(home_said_on(rig.runner()))
     assert rig.states() == [("deferred",)]

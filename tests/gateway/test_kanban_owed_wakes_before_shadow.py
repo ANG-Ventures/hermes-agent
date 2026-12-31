@@ -8,6 +8,7 @@ import pytest
 
 from gateway import kanban_wake_defer as defer, kanban_watchers_notifier as notifier
 from gateway.config import GatewayConfig
+from gateway.kanban_home_link import home_link
 from gateway.session import SessionStore
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, chat, gateway, mismatches, tick, turns
@@ -411,14 +412,27 @@ def test_wake_on_the_board_waits_for_the_conversation_store(rig, monkeypatch, aw
     assert turns(rig) == ["chat-1"] and rig.states() == [("delivered",)]
 
 
-@pytest.mark.parametrize("home", ["off", "on"])
-def test_away_gateway_imports_when_the_home_says_on(rig, monkeypatch, home):
+@pytest.mark.parametrize("moved", [{"home": "c-host"}, {"epoch": 1}])
+def test_away_gateway_forgets_the_switch_of_an_earlier_home(rig, monkeypatch, away_on, moved):
+    runner = gateway(rig)
+    defer._state(runner)
+    home_link(runner).said_mode(away_on.pointer, "on")
+    away_on.pointer = replace(away_on.pointer, **moved)
+    monkeypatch.setattr(record_switch, "mode", lambda name, **kw: "off")
+    rig.sql("DELETE FROM owed_wakes")       # the new home has *off* and not the row: the file is all there is
+    assert asyncio.run(defer.tick(runner)) == 0 and defer._state(runner).rows and not turns(rig)
+    tick(rig, monkeypatch, runner)          # the new home answers
+    assert turns(rig) == ["chat-1"]
+
+
+@pytest.mark.parametrize("home, own", [("off", "on"), ("on", "on"), ("on", "off")])
+def test_away_gateway_imports_when_the_home_says_on(rig, monkeypatch, home, own):
     rec.switch(rig.home, owed_wakes="off")
     rig.tick(paused=True)
     _entry, other = chat(rig, "chat-2")
     rig.sql(f"UPDATE kanban_notify_subs SET conversation_id='{other}'")
     away = Away(monkeypatch)
-    monkeypatch.setattr(record_switch, "mode", lambda name, **kw: home if away.co.away() is None else "on")
+    monkeypatch.setattr(record_switch, "mode", lambda name, **kw: home if away.co.away() is None else own)
     runner = gateway(rig)
     away.silent = True
     tick(rig, monkeypatch, runner)      # not known yet: neither imported nor sent
