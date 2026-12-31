@@ -508,3 +508,29 @@ def test_a_raw_entry_after_an_outside_assignment_is_a_new_review(conn, tmp_path)
     assert kb.assign_task(conn, tid, "reviewer-b")
     board._raw(conn, tid, "review")
     assert kb._review_cycle_scan(conn, tid) == ([], True)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("handed_over", [False, True])
+def test_a_sendback_of_a_review_waiting_in_todo_is_no_mismatch(conn, tmp_path, caplog, mode, handed_over):
+    """t_5a2157db: the events list every reviewer, the record the current one; both send the card to its builder."""
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    if handed_over:
+        assert kb.assign_task(conn, tid, "reviewer-b")
+    kb.link_tasks(conn, kb.create_task(conn, title="parent", assignee="worker"), tid)
+    assert not kb.claim_review_task(conn, tid) and kb.get_task(conn, tid).status == "todo"
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+    assert "record_mismatch" not in caplog.text
+
+
+def test_shadow_reports_another_reviewer(conn, tmp_path, caplog):
+    rec.switch(tmp_path / ".hermes", reviews="shadow")
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    kb.link_tasks(conn, kb.create_task(conn, title="parent", assignee="worker"), tid)
+    assert not kb.claim_review_task(conn, tid)
+    conn.execute("UPDATE review_cycles SET reviewer='reviewer-b'")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+    assert f"record_mismatch name=reviews key={tid} field=is_reviewer old=True new=False" in caplog.text
