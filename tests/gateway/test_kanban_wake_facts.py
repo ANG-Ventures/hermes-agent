@@ -137,7 +137,7 @@ def test_a_diff_over_the_line_limit_is_a_file_list_and_a_command(env, github, li
     brief = _brief(env, _handed_back(env))
     assert "gateway/reader.py" in brief
     assert ("READER_LINE" in brief) is inside
-    assert ("Diff left out: 2 changed lines in 2 files are over the size limit. Read it with: gh api" in brief) is not inside
+    assert ("Diff left out: 2 changed lines in 2 files" in brief and "(1 lines, 100 files, 20000 characters). Read it with: gh api" in brief) is not inside
 
 
 def test_a_diff_of_another_head_is_left_out(env, github):

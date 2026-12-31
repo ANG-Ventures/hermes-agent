@@ -291,7 +291,8 @@ def _files_text(pr: tuple, pull: dict, rows: list, head_after: str, diff_lines: 
     if head_after != head:
         why = "the PR's head moved while it was read"
     elif changed > diff_lines or total > len(rows) or len(diff) > DIFF_MAX_CHARS:
-        why = f"{changed} changed lines in {total} files are over the size limit"
+        why = (f"{changed} changed lines in {total} files, {len(diff)} characters read, are over the size limit "
+               f"({diff_lines} lines, {FILES_PAGE} files, {DIFF_MAX_CHARS} characters)")
     else:
         return "\n".join(listed) + f"\n\nDiff at {head[:12]}:{diff}"
     return "\n".join(listed) + f"\n\nDiff left out: {why}. Read it with: {_diff_command(pr)}"
