@@ -221,24 +221,33 @@ def same_path(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a and b) and (a == b or os.path.normpath(_key(a or "")) == os.path.normpath(_key(b or "")))
 
 
+def _stays(conn: sqlite3.Connection, task_id: str, path: str) -> list[tuple[str, Optional[tuple[int, int]]]]:
+    """The card, then each card that ``path`` was given to, with the event ids between which it held ``path``. None:
+    the events do not say that it ever held it."""
+    until, taker, held = 2**62, None, _where(conn, task_id)[0]
+    for leave in (*_leaves(conn, task_id), None):
+        if same_path(held, path):
+            stay = (leave.event_id if leave else 0, until)
+            return [(task_id, stay), *(_stays(conn, taker, path) if taker else ())]
+        if leave:
+            until, taker, held = leave.event_id, leave.taker, leave.path
+    return [(task_id, None)]
+
+
 def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Optional[int]]:
     """``(known, run)``: the last run of the card while it held ``path``, or of the card it gave ``path`` to. Not
     known: the events do not say that it ever held it. A run is placed by its first event."""
-    until, taker, held = 2**62, None, _where(conn, task_id)[0]
-    leaves = list(_leaves(conn, task_id))
-    if not leaves and same_path(held, path):
-        return True, conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()[0]
-    for leave in (*leaves, None):
-        if same_path(held, path):
-            later = last_run_at(conn, taker, path)[1] if taker else None
-            row = conn.execute(
+    stays = _stays(conn, task_id, path)
+    for card, stay in reversed(stays):
+        if stay == (0, 2**62):
+            last = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card,)).fetchone()
+        else:
+            last = stay and conn.execute(
                 "SELECT run_id FROM task_events WHERE task_id = ? AND run_id IS NOT NULL GROUP BY run_id "
-                "HAVING MIN(id) > ? AND MIN(id) < ? ORDER BY run_id DESC LIMIT 1",
-                (task_id, leave.event_id if leave else 0, until)).fetchone()
-            return True, later or (row[0] if row else None)
-        if leave:
-            until, taker, held = leave.event_id, leave.taker, leave.path
-    return False, None
+                "HAVING MIN(id) > ? AND MIN(id) < ? ORDER BY run_id DESC LIMIT 1", (card, *stay)).fetchone()
+        if last and last[0]:
+            return True, last[0]
+    return stays[0][1] is not None, None
 
 
 @dataclass(frozen=True)
@@ -312,8 +321,9 @@ def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
 
 def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     """A row that says the directory is gone, or was given away, tells of what was there before that. It does not tell
-    of a later carry, or of files that a later run of the card made there (both in ``off``). Later than a removal is
-    by event id; by the clock only where the events that would say so were pruned."""
+    of a later carry, or of files that a later run made there (both in ``off``), of the card or of one that it gave the
+    directory to. Later than a removal is by event id; by the clock only where the events that would say so were
+    pruned."""
     place = (c.host, _key(c.path))
     there = _select(conn, "WHERE host = ? AND path = ?", place)
     here = any(w.state not in ("moved", "gone") for w in there)
@@ -324,14 +334,15 @@ def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     row = _select(conn, f"WHERE owner_task_id = ? AND host = ? AND path = ? AND {_CARRIED} AND ({_HERE} OR "
                         "COALESCE(CASE state WHEN 'gone' THEN ? > ? END, updated_at >= ?)) ORDER BY rowid DESC LIMIT 1",
                   (c.task_id, *place, removal, c.event_id, c.at))
-    if not row or here or row[0].state == "moved":
+    if not row or here or all(w.state == "moved" for w in there):
         return bool(row)
-    known, last = last_run_at(conn, c.task_id, c.path)   # not known: any run on that host can have been there
-    return conn.execute("SELECT 1 FROM task_runs r WHERE task_id = ? AND LOWER(host) = ? AND id <= ? AND COALESCE("
-                        "(SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id AND e.task_id = r.task_id) > ?, "
-                        "started_at > ?) LIMIT 1",
-                        (c.task_id, c.host, (last or 0) if known else 2**62, removal,
-                         max(w.updated_at for w in there))).fetchone() is None
+    for card, stay in _stays(conn, c.task_id, c.path):   # not known when: any run on that host can have been there
+        if conn.execute("SELECT 1 FROM (SELECT started_at, (SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id "
+                        "AND e.task_id = r.task_id) AS first FROM task_runs r WHERE task_id = ? AND LOWER(host) = ?) "
+                        "WHERE COALESCE(first > ? AND first < ?, 1) AND COALESCE(first > ?, started_at > ?) LIMIT 1",
+                        (card, c.host, *(stay or (0, 2**62)), removal, max(w.updated_at for w in there))).fetchone():
+            return False
+    return True
 
 
 def _own_no_row(conn: sqlite3.Connection, task_id: str) -> list[Carry]:
@@ -441,6 +452,12 @@ def _givers(conn: sqlite3.Connection, task_id: str, path: str) -> list[str]:
         out.append(card)
 
 
+def _theirs(conn: sqlite3.Connection, task_id: str, host: str, path: str) -> Optional[Workspace]:
+    """The present row at ``host:path`` when it is of a card that did not give the directory to this one."""
+    there = _at(conn, host, path)
+    return there if there and there.owner_task_id not in (task_id, *_givers(conn, task_id, path)) else None
+
+
 def _left_behind(conn: sqlite3.Connection, task_id: str, path: str) -> list[Workspace]:
     """The rows at ``path`` of a card that gave the directory to this one, when no row recorded that. An owner that
     only works elsewhere now (a drop) keeps its row: its files are still there."""
@@ -475,44 +492,61 @@ def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
     return [name for name, lacking in (
         ("owner", bool(_left_behind(conn, seen.task_id, seen.path))),
         ("studio", bool(seen.studio_run) and not known(STUDIO, seen.studio_run)),
-        ("carried", bool(seen.carried) and (_carried_to(conn, seen.task_id, seen.path) != seen.carried or any(
-            c.host == seen.carried and same_path(c.path, seen.path) for c in _own_no_row(conn, seen.task_id)))),
+        ("carried", bool(seen.carried) and (any(
+            c.host == seen.carried and same_path(c.path, seen.path) for c in _own_no_row(conn, seen.task_id)) or (
+                _carried_to(conn, seen.task_id, seen.path) != seen.carried
+                and not _theirs(conn, seen.task_id, seen.carried or "", seen.path)))),   # theirs: it was carried over
         ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run)),
         ("dropped", _drop_unknown(conn, seen) or bool(_not_held(conn, seen))),
         ("fresh", bool(seen.left) and not (rows or seen.studio_run or seen.carried or seen.pool))) if lacking]
 
 
-def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
-    """Add what the rows of the card's directory lack; no row is deleted. False: the card cannot be placed."""
+def _past(conn: sqlite3.Connection, seen: Replay, host: str, path: str, run_id: Optional[int]) -> str:
+    """The card's time at a place where another card's row is now: a finished row of its own. The other one stays."""
+    return _insert(conn, owner_task_id=seen.task_id, host=host.lower(), path=_key(path), kind=seen.kind, state="moved",
+                   holder_run_id=run_id)
+
+
+def _put(conn: sqlite3.Connection, seen: Replay, host: str, path: str, run_id: Optional[int]) -> None:
+    """:func:`place` for what the events say of the past."""
+    if _theirs(conn, seen.task_id, host, path):
+        _past(conn, seen, host, path, run_id)
+    else:
+        place(conn, task_id=seen.task_id, host=host, path=path, kind=seen.kind, run_id=run_id)
+
+
+def _seed(conn: sqlite3.Connection, seen: Replay, only: Optional[tuple[str, ...]] = None) -> bool:
+    """Add what the rows of the card's directory lack (``only``: of these). No row is deleted, and no row of another
+    card is written but of one that gave this card the directory. False: the card cannot be placed."""
     if seen.unplaced or not seen.path:
         return False
-    lacks = _lacks(conn, seen)
-    at = {"task_id": seen.task_id, "path": seen.path, "kind": seen.kind}
+    lacks = [name for name in _lacks(conn, seen) if only is None or name in only]
+    taken = seen.carried and _theirs(conn, seen.task_id, seen.carried, seen.path)
+    if taken and "carried" in lacks:
+        return False
     if "owner" in lacks:
         for w in _left_behind(conn, seen.task_id, seen.path):
             move(conn, w.id, host=w.host, path=w.path, owner=seen.task_id)
-    here = _at(conn, STUDIO, seen.path)
-    if seen.carried and here and here.owner_task_id not in (seen.task_id, *_givers(conn, seen.task_id, seen.path)):
-        if "carried" in lacks or "studio" in lacks:   # another card is at that path on the Studio: its row stays
-            source = _insert(conn, owner_task_id=seen.task_id, host=STUDIO, path=_key(seen.path), kind=seen.kind,
-                             state="moved", holder_run_id=seen.studio_run)
+    if seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
+        if taken or _theirs(conn, seen.task_id, STUDIO, seen.path):
+            source = _past(conn, seen, STUDIO, seen.path, seen.studio_run)
             if "carried" in lacks:
                 _arrive(conn, source, seen.task_id, seen.carried, None)
-    else:
-        if "studio" in lacks:
-            place(conn, host=STUDIO, run_id=seen.studio_run, **at)
-        if seen.carried and ("carried" in lacks or "studio" in lacks):   # the Studio run was before the carry
+        else:
+            if "studio" in lacks:
+                _put(conn, seen, STUDIO, seen.path, seen.studio_run)
             _carry(conn, seen.task_id, seen.carried, seen.path, seen.kind, None)
+    elif "studio" in lacks:
+        _put(conn, seen, STUDIO, seen.path, seen.studio_run)
     if seen.pool and "pool" in lacks:
-        place(conn, host=seen.pool, run_id=seen.pool_run, **at)
+        _put(conn, seen, seen.pool, seen.path, seen.pool_run)
     if seen.left and "dropped" in lacks:
         if _drop_unknown(conn, seen):
-            place(conn, task_id=seen.task_id, host=seen.left.host, path=seen.left.path, kind=seen.kind,
-                  run_id=seen.left_run)
+            _put(conn, seen, seen.left.host, seen.left.path, seen.left_run)
         for w in _not_held(conn, seen):
             set_state(conn, w.id, "held")
     if "fresh" in lacks:
-        place(conn, host=STUDIO, run_id=None, **at)
+        place(conn, task_id=seen.task_id, host=STUDIO, path=seen.path, kind=seen.kind)
     return True
 
 
@@ -622,8 +656,9 @@ def transferred(conn: sqlite3.Connection, parent_id: str, child_id: str, fresh: 
 
 def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: str, path: str) -> bool:
     """The directory at ``host:path`` was removed. That ends the custody of a carry, also of one that only an event of
-    the card told of until now: a later backfill must not bring it back. No reader asks it of another
-    row. True always: the files are gone, also when the row cannot be written. It then stays, and holds the path."""
+    the card told of until now: a later backfill must not bring it back. It says nothing of another host, or of the
+    row of a card that did not give this one the directory. No reader asks it of another row. True always: the files
+    are gone, also when the row cannot be written. It then stays, and holds the path."""
     if conn is None:
         return True
     from hermes_cli import kanban_db
@@ -631,12 +666,14 @@ def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: st
     def rows() -> None:
         with _txn(conn):
             seen = replay(conn, task_id) if task_id else None
-            if seen and "carried" in _lacks(conn, seen) and not any(   # an older carry elsewhere can stay undecided
-                    c.host == host.lower() and same_path(c.path, path) for c, _ in _undecided(conn, seen)):
-                _seed(conn, seen)
-            there = _at(conn, host, path)
+            here = seen if seen and same_path(seen.path, path) else None
+            if here and here.carried == host.lower() and "carried" in _lacks(conn, here) and not any(
+                    c.host == here.carried and same_path(c.path, path) for c, _ in _undecided(conn, here)):
+                _seed(conn, here, ("owner", "studio", "carried"))
+            there = None if task_id and _theirs(conn, task_id, host, path) else _at(conn, host, path)
             if there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", there.host)):
-                set_state(conn, there.id, "gone")
+                ran = here.pool_run if here and here.pool == there.host else None   # also one in ``off``: it is over
+                set_state(conn, there.id, "gone", holder_run_id=max(ran or 0, there.holder_run_id or 0) or None)
                 kanban_db._append_event(conn, there.owner_task_id, REMOVED_EVENT, {"host": there.host, "path": there.path})
     try:
         rec.write(conn, NAME, rows)
@@ -853,14 +890,14 @@ def _undecided(conn: sqlite3.Connection, seen: Replay) -> list[tuple[Carry, str]
     """The card's carries without a row that :func:`_seed` cannot write, each with the reason."""
     out = []
     for c in _own_no_row(conn, seen.task_id):
-        there = _at(conn, c.host, c.path)
+        there = _theirs(conn, c.task_id, c.host, c.path)
         if seen.unplaced:
             why = seen.unplaced
         elif not same_path(c.path, seen.path):
             why = f"the card works in {seen.path} now"
         elif c.host != seen.carried:
             why = f"its newest carry is to {seen.carried}"
-        elif there and there.owner_task_id not in (c.task_id, *_givers(conn, c.task_id, c.path)):
+        elif there:
             why = f"that directory has a row of {there.owner_task_id}"
         else:
             continue
