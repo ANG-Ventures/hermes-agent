@@ -223,7 +223,7 @@ One hole remains: a task variable with no owner stamp counts as authority. See d
 
 **A reader follows its path.** A card made with `--workspace-of` is bound to the host that holds the path it copied. When the owner drops that directory or gives it to a `--continues` child, and then runs elsewhere, the reader stays. The rule is the same in `off`, `shadow` and `on`.
 
-**Custody of a carried directory** lasts as long as the directory, also when its card is closed. It ends when Kanban removes the directory on its host, and goes to the other card when a `--continues` card takes the directory over. A `record_fallback name=workspaces` line in the gateway log means that only an event told of a carry: run the backfill.
+**Custody of a carried directory** lasts as long as the directory, also when its card is closed. It ends when Kanban removes the directory on its host (a later carry or run there starts it again), and goes to the other card when a `--continues` card takes the directory over. A `record_fallback name=workspaces` line in the gateway log means that only an event told of a carry: run the backfill.
 
 **Turning `workspaces` on:**
 
