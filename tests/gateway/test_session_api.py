@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import json
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,10 +15,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import PlatformConfig
 from gateway.platforms import api_server_store
 from gateway.platforms.api_server import APIServerAdapter
+from gateway.session_ingress_media import native_inputs_root
 from hermes_constants import get_hermes_home
 from persistence.conversation.messages import NewMessage, ReplaceMode
-from persistence.conversation.sessions import RuntimeLock
+from persistence.conversation.sessions import NewSession, RuntimeLock
+from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
+from session_retention import collect_retired_media
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -312,6 +317,72 @@ async def test_a_fork_to_an_id_that_is_being_written_is_refused(adapter, session
         resp = await cli.post("/api/sessions/first/fork", json={"id": "child"})
         assert (resp.status, (await resp.json())["error"]["code"]) == (409, "session_exists")
     assert session_row(session_db, "first")["end_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_source_deleted_while_its_fork_is_written_leaves_the_fork_whole(adapter, session_db, monkeypatch):
+    seed_session(session_db, "src", "api_server", cwd="/work/heron")
+    # The files its last two messages name, which nothing else does. The delete collects such files.
+    digest = "a" * 64
+    archive = session_db.scope.profile_dir / "cache" / "spillover" / "heron.txt"
+    image = native_inputs_root() / digest / "heron.png"
+    for file in (archive, image):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("kept")
+    session_db.admissions.record_retired_media([{"path": str(image), "sha256": digest, "size": 4}])
+    said = [*(f"line {n}" for n in range(6)), f"output in {archive}", f"It is saved at: {image}"]
+    session_db.messages.replace_transcript("src", [NewMessage(role="user", content=text) for text in said], ReplaceMode.DESTRUCTIVE)
+    copying, deleted = threading.Event(), threading.Event()
+
+    def between_two_steps(_seconds):
+        copying.set()
+        assert deleted.wait(30)
+    monkeypatch.setattr(stepped_create, "STEP_S", 0)
+    monkeypatch.setattr(stepped_create, "time", SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=between_two_steps))
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        fork = asyncio.create_task(cli.post("/api/sessions/src/fork", json={"id": "fk"}))
+        try:
+            assert await asyncio.to_thread(copying.wait, 30)
+            assert (await cli.delete("/api/sessions/src")).status == 200
+        finally:
+            deleted.set()
+        resp = await fork
+        assert resp.status == 201
+        assert (await resp.json())["session"]["parent_session_id"] is None
+        assert [row["id"] for row in (await (await cli.get("/api/sessions")).json())["data"]] == ["fk"]
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == said
+    assert session_db.sessions.get("fk").cwd == "/work/heron"
+    while session_db.maintenance.drop_deleted_rows(budget_s=60) is False:
+        pass
+    collect_retired_media(session_db, session_db.scope.profile_dir)
+    assert (archive.exists(), image.exists()) == (True, True)
+    assert raw_holder(session_db)._execute_write(
+        lambda conn: conn.execute("SELECT DISTINCT session_id FROM messages").fetchall()[0][:]) == ("fk",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_the_read", [True, False])
+async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session_db, monkeypatch, before_the_read):
+    session_db.sessions.create(NewSession(session_id="src", source="api_server", cwd="/work/heron/sub", git_repo_root="/work/heron"))
+    session_db.messages.append("src", NewMessage(role="user", content="hello"))
+    messages = api_server_store.adapter_persistence(adapter).messages
+    read = messages.read_transcript
+
+    def read_and_deleted(session_id, *args):
+        rows = None if before_the_read else read(session_id, *args)
+        session_db.sessions.delete(session_id, media_root=str(get_hermes_home() / "media"))
+        return read(session_id, *args) if rows is None else rows
+    with monkeypatch.context() as patched:
+        patched.setattr(messages, "read_transcript", read_and_deleted)
+        async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+            resp = await cli.post("/api/sessions/src/fork", json={"id": "fk"})
+            answer = await resp.json()
+    fork = session_db.sessions.get("fk")
+    if before_the_read:
+        assert (resp.status, answer["error"]["code"], fork) == (404, "session_not_found", None)
+        return
+    assert (resp.status, fork.parent_session_id, fork.cwd, fork.git_repo_root) == (201, None, "/work/heron/sub", "/work/heron")
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == ["hello"]
 
 
 @pytest.mark.asyncio
