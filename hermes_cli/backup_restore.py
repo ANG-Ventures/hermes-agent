@@ -537,6 +537,30 @@ def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     return True
 
 
+def quick_walk(folder: Path, home: Path, live_db_of: Callable[[Path], Path | None],
+               manifest, failed_dbs: list[str]) -> Iterator[tuple[Path, str]]:
+    """The files a quick snapshot takes of a ``folder`` it copies, each with its name under ``home``. Rollback copies
+    (``live_db_of`` names their database) come last, when the caller has copied the rest: beside a database that is in
+    ``manifest`` and not in ``failed_dbs`` they are not taken and not opened, and their number is printed. Any other
+    one may be the only good copy the snapshot can have. What ``quick_walk_leaves_out`` names is never taken."""
+    rollback_copies, left_out = [], 0
+    for path in folder.rglob("*"):
+        rel = path.relative_to(home)
+        live = live_db_of(rel)
+        if live is not None:
+            rollback_copies.append((path, rel.as_posix(), live.as_posix()))
+        elif not quick_walk_leaves_out(path, rel.as_posix(), failed_dbs):
+            yield path, rel.as_posix()
+    for path, name, live_name in rollback_copies:
+        if live_name in manifest and live_name not in failed_dbs:
+            left_out += path.is_file() and not name.endswith(("-wal", "-shm", "-journal"))
+        elif not quick_walk_leaves_out(path, name, failed_dbs):
+            yield path, name
+    if left_out:
+        print(f"  Snapshot: rollback copies of a database left out of {folder.relative_to(home).as_posix()}: "
+              f"{left_out} (*.db.bak-* and the like); the files themselves stay where they are")
+
+
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
     """The ``files`` of a snapshot's manifest without the ``-wal`` and ``-shm`` an older version copied from the live
     boards. Each is renamed ``*.not-restored`` first: beside the snapshot's copy, SQLite would replay it over that."""
