@@ -14,6 +14,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from agent.redact_cards import mask_title
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.cli_output import print_truncated
 from hermes_cli.sessions_cmd_browse import _relative_time, _session_browse_picker
@@ -1063,7 +1064,7 @@ def _cmd_rename(args, *, persistence=None):
         print("Error: title cannot contain newlines.")
         return 1
     try:
-        if not persistence.sessions.set_title(resolved_session_id, title):
+        if not persistence.sessions.set_title(resolved_session_id, mask_title(title)):
             return _not_found(args.session_id)
     except ValueError as e:
         print(f"Error: {e}")

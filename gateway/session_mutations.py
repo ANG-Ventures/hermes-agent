@@ -254,6 +254,11 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
     from gateway.session_local_mcp import private_mutation_payload
     # Editor MCP transport specs (credentials) stay in owner memory; the store sees a fingerprint.
     payload, editor_servers = private_mutation_payload(operation, params['payload'])
+    if isinstance(payload, dict) and isinstance(payload.get('title'), str):
+        from gateway.inbound_record import masking_on, row_content
+        if masking_on():
+            title = row_content(payload['title'])
+            payload = {**payload, 'title': row_content(' '.join(title.split()))}   # the store puts it on one line
     params = {**params, 'payload': payload}
     cold_history = False
     imported_ids = None
