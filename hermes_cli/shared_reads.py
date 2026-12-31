@@ -8,22 +8,22 @@ threads a listing of ~320 rows took more than five minutes (t_84b088a6).
 import contextvars
 import threading
 from contextlib import contextmanager
-from typing import Callable, Hashable, Optional, TypeVar
+from typing import Any, Callable, Hashable, Optional, TypeVar
 
 T = TypeVar("T")
 
 
 class _Reads:
     def __init__(self) -> None:
-        self.owner = threading.get_ident()
-        self.values: dict[Hashable, object] = {}
+        self.owner: Optional[int] = threading.get_ident()
+        self.values: dict[Hashable, Any] = {}
 
 
 _reads: contextvars.ContextVar[Optional[_Reads]] = contextvars.ContextVar("shared_reads", default=None)
 
 
-def _active() -> Optional[dict[Hashable, object]]:
-    # A thread started with a copied context outlives the listing: it reads the live files.
+def _active() -> Optional[dict[Hashable, Any]]:
+    # A thread started with a copied context can outlive the listing: it reads the live files.
     reads = _reads.get()
     return reads.values if reads is not None and reads.owner == threading.get_ident() else None
 
@@ -34,7 +34,25 @@ def shared_reads():
     if _active() is not None:
         yield
         return
-    token = _reads.set(_Reads())
+    reads = _Reads()
+    token = _reads.set(reads)
+    try:
+        yield
+    finally:
+        reads.owner = None  # a context copied inside the block still holds *reads*
+        reads.values.clear()
+        _reads.reset(token)
+
+
+def reads_are_shared() -> bool:
+    """Whether :func:`shared_read` may answer from an earlier read here."""
+    return _active() is not None
+
+
+@contextmanager
+def live_reads():
+    """Read the files as they are inside a :func:`shared_reads` block, for code that writes what it read to disk."""
+    token = _reads.set(None)
     try:
         yield
     finally:

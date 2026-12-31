@@ -5,7 +5,9 @@ tests count the reads through the real builder; none of them reads a clock.
 """
 
 import contextvars
+import json
 import threading
+import time
 
 import pytest
 
@@ -95,3 +97,44 @@ def test_a_listing_never_answers_one_profile_from_another(home, tmp_path):
             assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "other-key-0123456789"
         finally:
             reset_hermes_home_override(token)
+
+
+def test_a_pool_loaded_in_a_listing_keeps_the_cooldown_of_a_key_rotated_meanwhile(home):
+    from agent.credential_pool import load_pool
+
+    def stored():
+        return json.loads((home / "auth.json").read_text(encoding="utf-8"))["credential_pool"]["deepseek"][0]
+
+    with shared_reads():
+        assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "first-key-0123456789"
+        # Another request rotates the key, and the new one is rate limited.
+        (home / ".env").write_text("DEEPSEEK_API_KEY=second-key-0123456789\n", encoding="utf-8")
+        contextvars.Context().run(load_pool, "deepseek")
+        store = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+        store["credential_pool"]["deepseek"][0].update(
+            last_status="exhausted", last_status_at=time.time(), last_error_code=429,
+            last_error_reset_at=time.time() + 3600)
+        (home / "auth.json").write_text(json.dumps(store), encoding="utf-8")
+        before = stored()
+
+        load_pool("deepseek")
+
+    assert stored() == before
+
+
+def test_a_context_copied_in_a_listing_reads_live_once_it_ends(home):
+    with shared_reads():
+        assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "first-key-0123456789"
+        context = contextvars.copy_context()
+    (home / ".env").write_text("DEEPSEEK_API_KEY=second-key-0123456789\n", encoding="utf-8")
+    assert context.run(get_env_value_prefer_dotenv, "DEEPSEEK_API_KEY") == "second-key-0123456789"
+
+
+def test_a_reference_removed_during_a_listing_does_not_revoke_its_replacement(home, monkeypatch):
+    (home / ".env").write_text("DEEPSEEK_API_KEY=op://Vault/Item/field\n", encoding="utf-8")
+    with shared_reads():
+        get_env_value_prefer_dotenv("OPENAI_API_KEY")  # the listing's read of the file
+        (home / ".env").write_text("", encoding="utf-8")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "replacement-key-0123456789")
+        assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "replacement-key-0123456789"
+    assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "replacement-key-0123456789"
