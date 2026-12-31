@@ -20,7 +20,7 @@ from approval import preapproved
 from agent.prepared_compaction import hand_over
 from agent.session_activity import compaction_persists_session_activity
 from agent.turn_context import extract_api_content_sidecar
-from gateway import written
+from gateway import inbound_record, written
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
@@ -425,7 +425,7 @@ class GatewaySessionCommandsMixin:
         from persistence.conversation.sessions import sanitize_title
         note = ""
         try:
-            sanitized = sanitize_title(title_arg)
+            sanitized = sanitize_title(inbound_record.row_content(title_arg))
         except ValueError as e:
             sanitized = None
             note = t("gateway.reset.title_rejected", error=str(e))
@@ -1242,7 +1242,7 @@ class GatewaySessionCommandsMixin:
                     source=source.platform.value if source.platform else "unknown",
                     user_id=source.user_id, chat_id=source.chat_id, chat_type=source.chat_type,
                     thread_id=source.thread_id))
-        title_arg = event.get_command_args().strip()
+        title_arg = inbound_record.row_content(event.get_command_args().strip(), self, source)
         if not title_arg:
             title = await store.aio.sessions.get_title(session_id)
             if title:
@@ -1487,6 +1487,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.branch.no_conversation")
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         stay_here, fresh, branch_title = parse_branch_flags(event.get_command_args())
+        branch_title = inbound_record.row_content(branch_title, self, source)
         if not branch_title:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")
@@ -1507,6 +1508,13 @@ class GatewaySessionCommandsMixin:
             _branch_origin = _json.loads(_json.dumps(_origin.to_dict()))
         from session_rules.recovery import without_projected_orphans
         copied = without_projected_orphans(history)
+        # Branch notice the MODEL reads (t_424dcfb5): without it the child's context simply ends where
+        # the parent's did and the child resumes the parent's in-flight work. It comes AFTER the copied
+        # rows and OUTSIDE ``_branch_point_len`` (== len(copied)), so /merge's delta starts at the notice;
+        # ``merge_delta_rows`` drops it again because a bookkeeping row is not exploration.
+        parent_ref = source.thread_id or source.chat_id
+        notice = branch_notice_content(parent_session_id=parent_session_id, row_count=len(copied),
+                                       platform=source.platform, parent_ref=str(parent_ref) if parent_ref else None)
         # ``_branched_from`` keeps the branch visible in /resume after the parent is
         # reopened and re-ended. ALL routing columns go in at CREATE time: a crash before
         # switch_session() records the peer would otherwise leave the branch unroutable.
@@ -1515,7 +1523,9 @@ class GatewaySessionCommandsMixin:
         # transcript buys.
         try:
             parent = await store.aio.sessions.get(parent_session_id)
-            await store.aio.sessions.create(NewSession(
+            # Row and transcript at once, in short writes: other chats write in between, and a branch killed on the way
+            # is no session.
+            await store.aio.sessions.create_with_transcript(NewSession(
                 session_id=new_session_id,
                 source=source.platform.value if source.platform else "gateway",
                 model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
@@ -1525,27 +1535,12 @@ class GatewaySessionCommandsMixin:
                 model_config={"_branch_point_len": len(copied)},
                 user_id=dest_source.user_id, session_key=dest_key, chat_id=dest_source.chat_id,
                 chat_type=dest_source.chat_type, thread_id=dest_source.thread_id, origin=_branch_origin,
-                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None))
+                display_name=current_entry.display_name, system_prompt=(parent.system_prompt if parent else None) or None),
+                [_branch_message(msg) for msg in (*copied, branch_notice_row(notice))])
         except Exception as e:
             logger.error("Failed to create branch session: %s", e)
             return t("gateway.branch.create_failed", error=e)
 
-        # Chunked transactions; best-effort — a failed copy still yields a usable (partial) branch.
-        with contextlib.suppress(Exception):
-            # Copy conversation history to the new session in bounded-chunk transactions (see #23254): one
-            # txn per row was the removed write-amplification pattern, and a history can be hundreds of
-            # rows.
-            await store.aio.messages.append_batch(
-                new_session_id, [_branch_message(msg) for msg in copied], chunk_rows=500)
-        # Branch notice the MODEL reads (t_424dcfb5): without it the child's context simply ends where
-        # the parent's did and the child resumes the parent's in-flight work. Appended AFTER the copied
-        # rows and OUTSIDE ``_branch_point_len`` (== len(copied)), so /merge's delta starts at the notice;
-        # ``merge_delta_rows`` drops it again because a bookkeeping row is not exploration.
-        parent_ref = source.thread_id or source.chat_id
-        notice = branch_notice_content(parent_session_id=parent_session_id, row_count=len(copied),
-                                       platform=source.platform, parent_ref=str(parent_ref) if parent_ref else None)
-        with contextlib.suppress(Exception):
-            await store.aio.messages.append_batch(new_session_id, [_branch_message(branch_notice_row(notice))])
         with contextlib.suppress(Exception):
             await store.aio.sessions.set_title(new_session_id, branch_title)
         if not in_place:

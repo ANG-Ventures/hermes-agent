@@ -504,7 +504,7 @@ def _floor(measure_local_fn, measure_remote_fn, payload: dict):
     """The measured-danger floor the dispatcher calls INSIDE its tick lock, right
     before take/claim: ``(host, plan) -> (refusal, measured payload, boards)``.
     The measurement also lands in ``payload`` (the operator's return line)."""
-    def floor(host: str, plan):
+    def measured_floor(host: str, plan):
         pool_host = (plan.hosts.get(host) if plan is not None else None)
         if host != LOCAL and pool_host is None:
             return f"{host}: not a pool host of this plan; nothing measured", {}, None
@@ -522,7 +522,7 @@ def _floor(measure_local_fn, measure_remote_fn, payload: dict):
         }
         payload.update(measured)
         return refusal, measured, m.boards
-    return floor
+    return measured_floor
 
 
 def _tick_knobs(kanban_cfg: Optional[dict]) -> dict:

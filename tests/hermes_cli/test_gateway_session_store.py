@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, GatewayClientError, GatewayRPCError
 from hermes_cli.gateway_connection import GatewayConnection
 from hermes_cli.gateway_session_store import GatewaySessionStore
 
@@ -546,6 +546,7 @@ def test_branch_session_id_is_the_gateway_branch_child(store):
 
     async def rpc(method, *, _timeout=None, **params):
         if method == "session.mutate" and params["operation"] == "branch":
+            assert _timeout == BRANCH_RPC_TIMEOUT  # the copy of a long chat outlives the default budget
             client.calls.append((method, params))
             client.known.add("local-child")
             return {"branched_session_id": "local-child", "copied_messages": 2}

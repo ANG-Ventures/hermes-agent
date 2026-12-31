@@ -182,13 +182,16 @@ def _admissible_mime(mime):
     return mime in _ATTACHMENT_MIMES or (isinstance(mime, str) and mime.startswith(('audio/', 'video/')))
 
 
-def admit_attachments(attachments, *, admitted=None):
+def admit_attachments(attachments, *, admitted=None, kept_name=None):
     """Wire ``attachments: [{path, mime}]`` -> committed payload fields (``{}`` when absent).
 
     ``admitted()`` returns the durable admission already holding this request's identity (or
-    ``None``): a lost-ACK retry whose disposable staging file is gone reconciles against it."""
+    ``None``): a lost-ACK retry whose disposable staging file is gone reconciles against it.
+    ``kept_name(name)`` is what the retained copy of a file is called (default: masked by the profile in scope)."""
     if attachments is None:
         return {}
+    from gateway.inbound_record import row_content
+    kept_name = kept_name or row_content
     if (not isinstance(attachments, list) or not attachments or len(attachments) > _ATTACHMENT_LIMIT
             or any(not isinstance(item, dict) or set(item) != {'path', 'mime'}
                    or not isinstance(item['path'], str) or not _admissible_mime(item['mime'])
@@ -207,7 +210,7 @@ def admit_attachments(attachments, *, admitted=None):
     except (OSError, ValueError) as exc:
         raise AuthorityRefusal('invalid_params') from exc
     if None in hashes:
-        if (committed is None or [Path(r['path']).name for r in committed['media']] != [p.name for p in paths]
+        if (committed is None or [Path(r['path']).name for r in committed['media']] != [kept_name(p.name) for p in paths]
                 or committed['media_types'] != mimes):
             raise AuthorityRefusal('invalid_params')
         if any(digest is not None and digest != reference['sha256']
@@ -224,7 +227,7 @@ def admit_attachments(attachments, *, admitted=None):
         if row['status'] != 'terminal':
             restore_native_media(committed['media'])
         return {'attachments_v1': committed}
-    return {'attachments_v1': {'media': capture_native_media(paths), 'media_types': mimes}}
+    return {'attachments_v1': {'media': capture_native_media(paths, [kept_name(p.name) for p in paths]), 'media_types': mimes}}
 
 
 def ingress_fingerprint(payload, raw=None):

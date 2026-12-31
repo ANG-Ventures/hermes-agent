@@ -1,16 +1,18 @@
 """The mutation commands that publish a new physical target or route inside the receipt write: compress commits a
 prepared summary, branch an independent local route with its copied transcript and frozen policy, reset a fresh
-target for a local conversation."""
+target for a local conversation. A branch copies its transcript in several writes before the one with the receipt."""
 
 import json
 import time
 import uuid
+from functools import partial
 
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 from session_rules.route_entries import Platform, SessionEntry, SessionSource, _now, build_session_key
 
 from .._schema import TITLE_SOURCE_DERIVED, TITLE_SOURCE_USER
+from ..conversation._store.stepped_create import RowCopy
 from ._runtime import _json
 from ._runtime_guards import (active_turn_transcript_mark, has_active_branch_turn, require_branchable,
                               require_target_advanceable)
@@ -156,9 +158,22 @@ def _child_policy(policy, child, prepared):
             'config_secret_ref': prepared['config_secret_ref']}
 
 
-def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
+class BranchCopy(RowCopy):
+    """The transcript of one branch command on its way into the child, whose id hangs on *request_id*."""
+
+    def __init__(self, holder, prepared=None):
+        super().__init__(holder)
+        self.request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex
+
+
+def branch_in_transaction(holder, conn, session_id, payload, prepared=None, *, copy):
+    """One write of a branch (``copy.run``) -> None while the transcript is not all in, else what the mutation publishes.
+
+    The first write is the moment the branch shows: its fences and the rows it chose hold for the later ones, so a turn
+    that starts or ends on the parent meanwhile neither refuses the branch nor gets into it."""
     from ..conversation._store.local import POLICY_PREFIX
     from ..conversation._store.local_lineage import validate_local_lineage
+    from ..conversation._store.messages import _tail_rows_after_watermark
     row = conn.execute('SELECT value FROM state_meta WHERE key=?',
                        (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
@@ -166,12 +181,30 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     saved = json.loads(row[0])
     target = validate_local_lineage(conn, saved)
     session_ids = list({session_id, target})
-    require_branchable(holder, conn, session_ids)
-    rollback_active_turn = has_active_branch_turn(holder, conn, session_ids)
-    watermark = active_turn_transcript_mark(conn, session_ids) if rollback_active_turn else None
-    request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex
-    child = local_session_id(saved['profile_id'], saved['principal_id'], request_id)
+    if copy.claim is None:
+        require_branchable(holder, conn, session_ids)
+    child = local_session_id(saved['profile_id'], saved['principal_id'], copy.request_id)
     policy = _child_policy(saved['policy'], child, prepared)
+    if copy.claim is None:
+        rollback_active_turn = has_active_branch_turn(holder, conn, session_ids)
+        watermark = active_turn_transcript_mark(conn, session_ids) if rollback_active_turn else None
+        ids, tools = _tail_rows_after_watermark(holder, conn,
+            'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 AND id<=? ORDER BY id',
+            [target, _branch_boundary(conn, target, payload.get('through_message_id'),
+                                      rollback_active_turn=rollback_active_turn, watermark=watermark)])
+        copy.take(conn, child, target, ids, tools)
+        copy.index_by_source(policy['source'], None)
+    if not copy.step(conn, partial(_publish_branch, holder, session_id, payload, saved, policy, copy)):
+        return None
+    return {session_id}, {'branched_session_id': child, 'copied_messages': copy.total}
+
+
+def _publish_branch(holder, session_id, payload, saved, policy, copy, conn):
+    """The child of a branch whose messages are in: its row, title, route and frozen policy."""
+    from ..conversation._store.compression import _publish_child_session_row
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.titles import _set_session_title_in_transaction
+    child, target = copy.session_id, copy.source_id
     # The child keeps the parent's owning profile: a served secondary's origin names it
     # (``local_source``), and restore compares the stored origin against that exactly.
     source = SessionSource(Platform.LOCAL, child, user_id=saved['principal_id'], chat_type='dm',
@@ -180,24 +213,17 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     now = _now()
     entry = SessionEntry(route, child, now, now, origin=source, platform=Platform.LOCAL)
     parent = conn.execute('SELECT * FROM sessions WHERE id=?', (target,)).fetchone()
-    from ..conversation._store.compression import _publish_child_session_row
+    if parent is None:  # deleted since the first write; this one runs without SQLite's check of references
+        raise AuthorityRefusal('not_found')
+    max_copied = conn.execute('SELECT MAX(id) FROM messages WHERE session_id=?', (child,)).fetchone()
+    fork_after_row_id = int(max_copied[0]) if max_copied[0] is not None else 0
     _publish_child_session_row(holder, conn, parent, parent_session_id=target,
         child_session_id=child, source=policy['source'], model=policy['model'],
-        model_config={'_branched_from': target}, system_prompt=None,
+        model_config={'_branched_from': target, '_fork_after_row_id': fork_after_row_id}, system_prompt=None,
         cwd=policy['cwd'], profile_name=parent['profile_name'])
-    conn.execute('UPDATE sessions SET session_key=?,chat_id=?,origin_json=?,system_prompt_hash=? WHERE id=?',
-                 (route, child, _json(source.to_dict()), parent['system_prompt_hash'], child))
-    from ..conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
-    ids, tools = _tail_rows_after_watermark(holder, conn,
-        'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 AND id<=? ORDER BY id',
-        [target, _branch_boundary(conn, target, payload.get('through_message_id'),
-                                  rollback_active_turn=rollback_active_turn, watermark=watermark)])
-    _clone_message_rows(holder, conn, ids, session_id=child)
-    max_copied = conn.execute('SELECT MAX(id) FROM messages WHERE session_id=?', (child,)).fetchone()
-    fork_after_row_id = int(max_copied[0]) if (max_copied and max_copied[0] is not None) else 0
-    conn.execute('UPDATE sessions SET message_count=?,tool_call_count=?,model_config=? WHERE id=?',
-                 (len(ids), tools, _json({'_branched_from': target, '_fork_after_row_id': fork_after_row_id}), child))
-    from ..conversation._store.titles import _set_session_title_in_transaction
+    conn.execute('UPDATE sessions SET session_key=?,chat_id=?,origin_json=?,system_prompt_hash=?,message_count=?,'
+                 'tool_call_count=? WHERE id=?',
+                 (route, child, _json(source.to_dict()), parent['system_prompt_hash'], copy.total, copy.tool_calls, child))
     if payload.get('title'):
         _set_session_title_in_transaction(holder, conn, child, payload['title'], source=TITLE_SOURCE_USER)
     else:
@@ -207,7 +233,7 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
         _set_session_title_in_transaction(holder, conn, child, next_title_in_lineage(conn, parent['title'] or 'branch'),
                                           source=TITLE_SOURCE_DERIVED)
     receipt = dict(profile_id=saved['profile_id'], principal_id=saved['principal_id'],
-                   request_id=request_id, session_id=child, route=route, entry=entry.to_dict(), policy=policy)
+                   request_id=copy.request_id, session_id=child, route=route, entry=entry.to_dict(), policy=policy)
     # The copied policy holds the parent's picks; the child's refresh must keep them as picks, not defaults.
     # Always written: a receipt without it predates the field, and picks_on reads that one's lineage.
     from ._runtime_picks import picks_on
@@ -215,7 +241,6 @@ def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
     conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                  (route, _json(entry.to_dict()), now.timestamp()))
     conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + child, _json(receipt)))
-    return {session_id}, {'branched_session_id': child, 'copied_messages': len(ids)}
 
 
 def reset_in_transaction(holder, conn, session_id, payload):

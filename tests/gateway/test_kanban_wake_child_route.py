@@ -194,6 +194,71 @@ def test_alias_lane_only_applies_to_a_slot_and_keeps_the_filter_rule(monkeypatch
         wcr.resolve_route("opus", "claude-duet", source="global", live_routing={"data_collection": "deny"})
 
 
+# --- t_a88e2722: a seat reserved for Fable lists Opus and refuses it ------------------------------
+
+_SEAT = "claude-alx-27"
+
+
+@pytest.fixture
+def reserved_seat(monkeypatch, claude_lane_table):
+    """The 12-31 relay table: seat 27 in ``fable_enforced_keys``. Yields the relay reads made."""
+    from hermes_cli import kanban_provider_health as ph
+
+    reads = []
+
+    def fetch(url, _cache, _provider):
+        reads.append(url)
+        return {"fable_enforced_keys": ["sub-vps-27"]}
+
+    monkeypatch.setattr(ph, "_fetch", fetch)
+    monkeypatch.setattr(ph, "_SEAT_TABLES", {})
+    monkeypatch.setattr(ph, "configured_pool_health_urls", lambda: dict(ph.DEFAULT_POOL_HEALTH_URLS))
+    both = ("claude-opus-5-5", "claude-fable-5-2")
+    _lists(monkeypatch, claude_alx_27=both, claude_alx_26=both, claude_alr=both)
+    return reads
+
+
+def test_slot_leaves_a_seat_reserved_for_fable_for_its_alias_lane(reserved_seat):
+    _write_aliases(opus="claude-alr/opus")
+    for _wake in range(3):
+        assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == "claude-alr"
+    assert len(reserved_seat) == 1   # one relay read, not one per wake
+    assert wcr.resolve_route("fable", _SEAT, source="global")["provider"] == _SEAT   # the seat serves Fable
+    assert wcr.resolve_route("opus", "claude-alx-26", source="global")["provider"] == "claude-alx-26"
+
+
+@pytest.mark.parametrize("value, parent_lane, wc, alias", [
+    ("opus", _SEAT, {}, {}),                                          # no other lane named
+    ("opus", "claude-duet", {}, {"opus": f"{_SEAT}/opus"}),           # the alias names the reserved seat
+    ("opus", "claude-alr", {"provider": _SEAT}, {"opus": "claude-alr/opus"}),   # so does wake_child.provider
+    (f"{_SEAT}/claude-opus-5-5", "claude-alr", {}, {}),
+    ("claude-opus-5-5", _SEAT, {}, {}),
+])
+def test_no_override_form_starts_on_a_reserved_seat(reserved_seat, value, parent_lane, wc, alias):
+    _write_aliases(**alias)
+    with pytest.raises(wcr.Unusable):
+        wcr.resolve_route(value, parent_lane, source="global", delegation_cfg=_cfg(**wc))
+
+
+def test_reserved_seat_is_named_as_the_reason(reserved_seat):
+    with pytest.raises(wcr.Unusable, match=f"fable_reserved: claude-opus-5-5 on {_SEAT}"):
+        wcr.resolve_route("opus", _SEAT, source="global")
+
+
+def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, reserved_seat):
+    from hermes_cli import kanban_provider_health as ph
+
+    now = [1000.0]
+    monkeypatch.setattr(ph.time, "monotonic", lambda: now[0])
+    assert ph.seat_fable_reserved(_SEAT, "claude-opus-5-5")
+    monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": []})
+    now[0] += ph._SEAT_TABLE_TTL_S
+    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+    monkeypatch.setattr(ph, "_fetch", lambda *_a: None)
+    now[0] += ph._SEAT_TABLE_TTL_S
+    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+
+
 def test_provider_slash_model():
     route = wcr.resolve_route("claude-dtlr/claude-opus-5-5", "claude-elr")
     assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-dtlr")

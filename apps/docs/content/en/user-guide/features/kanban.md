@@ -1322,7 +1322,8 @@ slot, and its 45-minute limit starts when its child starts.
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
-`model.aliases` names for the slot. If it fails, the event is run once more on the chat's model. Set
+`model.aliases` names for the slot. A one-seat provider whose seat is
+reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
 
 ```yaml
@@ -1682,6 +1683,24 @@ either lane, the dispatcher probes its configured URL with a one-second timeout
 leaves the card in its lane and emits `deferred` with `reason: provider_capped`
 and the probe's `reset_at`, if supplied. The next tick checks again. Missing,
 malformed, or unreachable probes do not prevent dispatch.
+
+Claude Duet promo credit lapses every week. With the switch on, the dispatcher starts
+new worker cards on the Duet model of the same slot (`opus-t`, `fable-t`, `sonnet-t`)
+while the duet lane reports enough credit about to lapse:
+
+```yaml
+kanban:
+  duet_credit:
+    enabled: false        # true turns it on; read on every start, no restart
+    min_lapse_usd: 100    # act while at least this much lapses within 24 h
+```
+
+One card at a time runs on Duet for each $100 of lapsing credit (at least one), and never
+more than half the usable seats. Only a card's first run moves. A card stays on its own model when it
+names a model or provider, has an image attached, says `no-duet` in its body, or is
+assigned to a foreign-lane profile. The move is recorded as a `dispatch_provider_fallback`
+event with `reason: duet_credit`. The rule stops by itself when the lane refuses work or
+the promotion has ended.
 
 To repair older quota failures that were counted as crashes:
 

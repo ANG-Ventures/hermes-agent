@@ -772,6 +772,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_authority import admission_row
     from gateway.session_results import admission_facts
+    from gateway.inbound_record import submitted
     admitted, replaced, refused = partial(authority._admitted, ref, event), [], partial(authority._wake_full_fifo, ref)
     coalesced = []  # the queued rows this write cancelled because the new one took their key and place
     if replaces is not None:
@@ -815,10 +816,11 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
         decision, principal = AdmissionHold(), 'automation:' + entry.session_key
+        kept = submitted(payload, authority.runner, event.source)   # a loop's or a goal's prompt is what he typed
         row, created = store.admissions.admit(
             epoch=authority.epoch, principal_id=principal, session_id=ref.session_id,
-            request_id=identity, payload=payload, gate=gate,
-            facts=admission_facts(store, payload, principal_id=principal, request_id=identity, wake_kind=event.wake_kind),
+            request_id=identity, payload=kept, gate=gate,
+            facts=admission_facts(store, kept, principal_id=principal, request_id=identity, wake_kind=event.wake_kind),
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision)
         # The replaced row, and whether this write inherited its stored hold (decided in that write).

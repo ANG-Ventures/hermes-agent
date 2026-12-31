@@ -18,7 +18,8 @@ Precedence, first set wins:
 Session and global values take a slot, a bare model id or ``provider/model``. ``inherit`` = the parent.
 A slot's target id stays whole. Its lane is ``wake_child.provider`` when set; else the parent's when that
 lane lists the id; else the one ``model.aliases`` names for the slot (:func:`_slot_verdict`, t_e9167996:
-a claude-duet home lists no Opus, so ``opus`` runs on the alias's claude-alr).
+a claude-duet home lists no Opus, so ``opus`` runs on the alias's claude-alr). A one-seat lane whose seat
+is reserved for Fable lists Opus but answers it 503 ``fable_reserved``: it is passed over (t_a88e2722).
 
 An override that cannot be used (unknown slot or model, a lane that does not list it, an unreadable
 value; any MODEL override while a provider routing filter is configured or unreadable) is NOT
@@ -185,6 +186,13 @@ def _alias_lane(slot: str) -> str:
     return "" if lane in ("custom", "auto") else lane
 
 
+def _reserved(verdict: Any) -> bool:
+    """The lane lists the model, but its one seat is held for Fable and refuses it (t_a88e2722)."""
+    from hermes_cli.kanban_provider_health import seat_fable_reserved
+
+    return verdict.ok and seat_fable_reserved(verdict.provider, verdict.model)
+
+
 def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[Any, bool]:
     """``(verdict, usable)`` of a slot on ``lane`` (``wake_child.provider``, else the parent's), else on
     the lane ``model.aliases`` names for it (never when ``wake_child.provider`` names one).
@@ -195,12 +203,12 @@ def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[An
     from hermes_cli.model_registry import resolve
 
     verdict = resolve(lane or None, model_id, resolve_aliases=False)
-    if verdict.verified:
+    if verdict.verified and not _reserved(verdict):
         return verdict, True
     configured = wc_lane or _alias_lane(slot)
     if configured and configured != verdict.provider:
         other = resolve(configured, model_id, resolve_aliases=False)
-        if other.ok:
+        if other.ok and not _reserved(other):
             return other, True
     return verdict, bool(configured) and configured.lower() == verdict.provider and verdict.ok
 
@@ -239,8 +247,9 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
             usable = verdict.verified   # only a model its lane lists
     except Exception as exc:
         raise Unusable(f"not resolvable: {exc}") from exc
-    if not usable:
-        raise Unusable(f"{verdict.reason}: {shown(verdict.model)} on {shown(verdict.provider) if verdict.provider else 'no lane'}")
+    reserved = _reserved(verdict)
+    if reserved or not usable:
+        raise Unusable(f"{'fable_reserved' if reserved else verdict.reason}: {shown(verdict.model)} on {shown(verdict.provider) if verdict.provider else 'no lane'}")
     # Prism 3d5c62bd0009 / card comment 443064: never drop the parent's routing or privacy filters.
     _refuse_if_filtered(parent, live_routing)
     return {"model": verdict.model, "provider": verdict.provider, "label": spec, "source": source}
@@ -345,7 +354,7 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
 
     Only a flagship session (Fable, Mythos, Astra) is re-routed; any other model is returned unchanged.
     The re-routed model is the ``opus`` slot, on the session's own lane when that lane runs the same
-    vendor and does not refuse the id, else on the lane ``model.aliases`` names for ``opus`` (not while
+    vendor and does not refuse the id (nor holds its one seat for Fable), else on the lane ``model.aliases`` names for ``opus`` (not while
     provider routing filters are configured: the other lane would drop them). The chain is the gateway's,
     re-aimed at the slot like any pinned child's, minus every flagship rung. With no usable Opus lane this
     raises :class:`NoColdLane`. A home with no ``opus`` slot is unchanged.
@@ -363,7 +372,8 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
         return str(rt.get("requested_provider") or rt.get("provider") or "")
 
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
-    if not (same_vendor and resolve(lane_of(runtime), model_id, resolve_aliases=False).ok):
+    own = resolve(lane_of(runtime), model_id, resolve_aliases=False)
+    if not (same_vendor and own.ok) or _reserved(own):
         try:
             _refuse_if_filtered(None, live_routing)
             runtime = _configured_slot_runtime(model_id)
@@ -380,11 +390,14 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
 def _configured_slot_runtime(model_id: str) -> dict:
     """Runtime kwargs of the lane ``model.aliases`` names for :data:`COLD_WAKE_SLOT`."""
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
+    from hermes_cli.kanban_provider_health import seat_fable_reserved
     from hermes_cli.model_switch import _load_direct_aliases
 
     alias = _load_direct_aliases()[0].get(COLD_WAKE_SLOT)
     if alias is None or not alias.provider:
         raise Unusable(f"model.aliases names no lane for {COLD_WAKE_SLOT}")
+    if seat_fable_reserved(alias.provider, model_id):
+        raise Unusable(f"fable_reserved: {shown(model_id)} on {shown(alias.provider)}")
     return _resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id)
 
 
