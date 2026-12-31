@@ -46,7 +46,7 @@ import re
 from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 
-from agent.fable_seat_route import lane_for_child, on_another_endpoint
+from agent.fable_seat_route import lane_for_child, on_another_endpoint, wake_lane
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES, describe_subagent_failure
 
 logger = logging.getLogger(__name__)
@@ -389,6 +389,11 @@ class NoColdLane(RuntimeError):
     """A flagship session's cold wake has no usable Opus lane; it is never run on the flagship."""
 
 
+def session_of(model: Any, runtime: dict) -> SimpleNamespace:
+    """A home session with no live agent, as the lane rules of ``agent.fable_seat_route`` read one."""
+    return SimpleNamespace(**{"provider": None, "base_url": None, "api_mode": None, **runtime, "model": model})
+
+
 def cold_route(model: Any, runtime: dict, chain: Optional[list],
                live_routing: Any = None) -> tuple[Any, dict, Optional[list]]:
     """``(model, runtime, chain)`` of a cold wake, from the home session's (t_fdefac57).
@@ -418,8 +423,7 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
     home_lane = lane_of(runtime)
     lane = lane_for_child(home_lane, model, model_id)
     # A chat on its own endpoint is on no seat, whatever its lane is called: it stays there.
-    elsewhere = lane != home_lane and on_another_endpoint(
-        SimpleNamespace(base_url=runtime.get("base_url"), api_mode=runtime.get("api_mode"), model=model), home_lane)
+    elsewhere = lane != home_lane and on_another_endpoint(session_of(model, runtime), home_lane)
     if elsewhere:
         lane = home_lane
     # Another vendor's lane is never asked for its model list: that can be a network read.

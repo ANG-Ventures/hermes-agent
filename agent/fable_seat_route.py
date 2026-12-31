@@ -92,7 +92,8 @@ def on_another_endpoint(agent: Any, lane: str) -> bool:
 def wake_lane(session: Any) -> str:
     """The lane a wake override is read against: :func:`session_lane`, but the bare ``custom`` of a chat whose
     ``providers:`` name is only a label on another endpoint."""
-    provider, lane = str(session.provider or ""), session_lane(session)
+    provider = str(getattr(session, "provider", None) or "")
+    lane = session_lane(session) if provider else ""
     return provider if lane != provider and on_another_endpoint(session, lane) else lane
 
 

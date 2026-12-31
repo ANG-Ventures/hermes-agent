@@ -4564,9 +4564,7 @@ def _delegate_task_impl(
                     if not str(_dcfg.get("base_url") or "").strip():
                         from hermes_cli.model_registry import unpinned_lane_refusal
 
-                        _lane = (str(_dcfg.get("provider") or "").strip()
-                                 or delegate_tool_config._lane_off_parent_pin(parent_agent, model)
-                                 or getattr(parent_agent, "provider", None))
+                        _lane = delegate_tool_config._unpinned_child_lane(_dcfg, parent_agent, model)
                         _refusal = unpinned_lane_refusal(model, _lane)
                 except Exception as exc:
                     logger.warning("delegate_task: unpinned-lane check failed, proceeding: %s", exc)

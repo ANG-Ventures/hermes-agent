@@ -659,6 +659,11 @@ def _lane_off_parent_pin(parent_agent, model: str) -> Optional[str]:
     child_lane = seat.lane_for_child(lane, getattr(parent_agent, "model", None), model)
     return None if child_lane == lane or seat.on_another_endpoint(parent_agent, lane) else child_lane
 
+def _unpinned_child_lane(cfg: dict, parent_agent, model: Optional[str]) -> Optional[str]:
+    """The lane a child given ``model`` but no provider will run on, as ``_resolve_delegation_credentials`` picks it."""
+    return (str(cfg.get("provider") or "").strip() or (_lane_off_parent_pin(parent_agent, model) if model else None)
+            or getattr(parent_agent, "provider", None))
+
 def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     """Child credential bundle from the ``delegation`` config section. Three branches: ``base_url`` set → direct
     endpoint (``api_key`` None means inherit the parent's key, so providers keyed outside OPENAI_API_KEY work; a
