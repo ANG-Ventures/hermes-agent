@@ -220,14 +220,17 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
       // projection and goes through unchanged. No client-side fallback here:
       // the TUI spawns its gateway from this same checkout, so the two can't
       // version-skew (unlike the desktop, which can meet an older backend).
-      const sendDispatch = (display: string | undefined, message: string) => {
+      const sendDispatch = (display: string | undefined, message: string, goalResume?: string) => {
         const shown = display?.trim()
 
-        if (submission) {
+        if (submission || goalResume) {
           try {
-            send(message, true, shown || undefined, submission.expand, { attachments: submission.attachments })
+            send(message, true, shown || undefined, submission?.expand, {
+              attachments: submission?.attachments,
+              ...(goalResume && { goalResume })
+            })
           } catch (error) {
-            if (!submission.unsaved) { throw error }
+            if (!submission?.unsaved) { throw error }
 
             submission.unsaved(error as Error)
           }
@@ -249,7 +252,9 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
           sys(d.notice)
         }
 
-        return d.message?.trim() ? sendDispatch(d.display, d.message) : sys(`/${parsed.name}: empty message`)
+        return d.message?.trim()
+          ? sendDispatch(d.display, d.message, d.goalResume)
+          : sys(`/${parsed.name}: empty message`)
       }
 
       if (d.type === 'prefill') {

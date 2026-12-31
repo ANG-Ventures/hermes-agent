@@ -243,6 +243,19 @@ def test_an_edit_beside_a_skill_for_another_environment_keeps_it_hidden(shared, 
     assert "local-notes: Use when taking notes." in kept and "boxed" not in kept
 
 
+def test_a_kanban_skill_follows_the_profiles_opt_in(shared):
+    """Prism bdf96c9da2f9: no skill file changes with the opt-in, so the first index built was served after it too."""
+    config = pb.get_hermes_home() / "config.yaml"
+    off = config.read_text(encoding="utf-8")
+    _manage("create", "board", content="---\nname: board\ndescription: Use on a board.\nenvironments: [kanban]\n---\n\nSteps.\n")
+    assert "Use on a board." not in _from_scratch()
+    for text, offered in ((off + "toolsets: [kanban]\n", True), (off, False)):
+        config.write_text(text, encoding="utf-8")
+        assert ("Use on a board." in pb.build_skills_system_prompt()) is offered
+        skills_refresh.refresh()
+        assert ("Use on a board." in _index()) is offered  # the kept index, after its next pass
+
+
 def test_a_header_no_row_can_be_made_of_costs_only_that_skill(shared):
     _index()
     _manage("edit", "ops-1", content="---\nname: ops-1\ndescription: Operate.\nplatforms: true\n---\n\nSteps.\n")

@@ -237,6 +237,22 @@ def test_export_refuses_a_store_in_a_write_that_leaves_no_journal_in_a_folder_th
     assert check == "ok" and texts == {"one#0"}
 
 
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes into a folder of mode 0555")
+def test_export_of_a_store_in_a_folder_that_takes_no_file_keeps_the_stores_mode(profile, tmp_path):
+    """Prism cc856f66f2ea: the raw copy kept for a WAL store in a folder that takes no ``-shm`` was made with the
+    process's umask, so a ``state.db`` of mode 0600 was archived, and then imported, as 0644."""
+    (profile / "state.db").chmod(0o600)
+    profile.chmod(0o555)
+    before = os.umask(0o022)
+    try:
+        archive = export_profile("coder", str(tmp_path / "export.tar.gz"))
+    finally:
+        os.umask(before)
+        profile.chmod(0o755)
+    with tarfile.open(archive) as tar:
+        assert tar.getmember("coder/state.db").mode & 0o777 == 0o600
+
+
 def test_export_keeps_a_folder_that_only_has_the_name_of_a_sidecar(profile, tmp_path):
     """Prism 3b1360c9bd89: a folder named as a database's ``-shm`` is the user's folder; it was left out whole."""
     notes = profile / "workspace" / "notes.sqlite"

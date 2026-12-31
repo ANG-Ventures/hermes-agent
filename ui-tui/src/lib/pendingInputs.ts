@@ -572,7 +572,7 @@ export function pendingInputRecord(item: QueueItem): string | undefined {
   }
 
   const ownerDestination = pendingInputOwner(item.ownerDestination ?? item.destination)
-  const { submissionId, display, text, typed, chips, preparedText, attachments, controlMethod, executionGeneration, inFlight, failed, createdAt, queued, legacyAttempted } = item
+  const { submissionId, display, text, typed, chips, preparedText, goalResume, attachments, controlMethod, executionGeneration, inFlight, failed, createdAt, queued, legacyAttempted } = item
   const destination = inFlight || failed ? item.destination : ownerDestination
 
   return JSON.stringify({
@@ -584,6 +584,7 @@ export function pendingInputRecord(item: QueueItem): string | undefined {
     typed,
     chips,
     preparedText,
+    goalResume,
     attachments,
     controlMethod,
     executionGeneration,

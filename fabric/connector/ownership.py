@@ -105,6 +105,8 @@ TOO_LARGE_LINE = "That message is too large to hand on (over 1 MiB with its cont
                  "Please send it in parts, or as a file."
 DROPPED_LINE = "Too many messages were waiting here, and an earlier one of this chat was dropped unread. " \
                "Please send it again."
+NOT_KEPT_LINE = "That message could not be written down here (the file was busy for a minute), so it was not " \
+                "read. Please send it again."
 SET_DOWN_LINE = "A message of yours here could not be run, and will not be tried again. Please send it again."
 #: Actions that change nothing on the platform and so need no frame header.
 READ_ONLY_OPS = frozenset({"get_chat_info"})
@@ -112,6 +114,9 @@ READ_ONLY_OPS = frozenset({"get_chat_info"})
 KEYED_OPS = frozenset({"send", "send_media", "prompt"})
 #: Keys remembered for the repeat check, oldest dropped first.
 MAX_KEYS = 4096
+#: How long ``take`` goes on trying to write a message its file refuses (locked by a backup or an open shell, busy,
+#: a full disk): each try waits ``KEEP_TRY_S`` for the file, ``KEEP_AGAIN_S`` apart. Then the sender is told.
+KEEP_WAIT_S, KEEP_TRY_S, KEEP_AGAIN_S = 60.0, 0.2, 0.5
 #: Failed offers of one message before it can be set down and offered no more.
 MAX_OFFERS = 5
 #: The least time from the first of them to the last: five failures inside it are one outage's.
@@ -141,10 +146,11 @@ class _Held:
 
 class ChatOwnership:
     """Plugs into *server*. *send* carries out an allowed outbound frame on the platform; *say* posts one line
-    in the chat an inbound event came from; *coordinator_up* answers whether the coordinator can be reached."""
+    in the chat an inbound event came from, and answers whether it is posted; *coordinator_up* answers whether the
+    coordinator can be reached."""
 
     def __init__(self, server: ConnectorServer, keys: Mapping[str, bytes], send: OutboundHandler, *,
-                 say: Callable[[Mapping[str, Any], str], Awaitable[None]],
+                 say: Callable[[Mapping[str, Any], str], Awaitable[Optional[bool]]],
                  coordinator_up: Callable[[], Awaitable[bool]], home: str = "", buffer: Optional[Buffer] = None,
                  dead_letter: Optional[Callable[[Entry], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
@@ -164,6 +170,7 @@ class ChatOwnership:
         self._took: dict[str, float] = {}  # host -> when (wall clock, s) it last acknowledged a message
         self._idle: set[str] = set()
         self._draining: dict[str, asyncio.Lock] = {}
+        self._keeping = asyncio.Lock()  # one message is written at a time, in the order they came
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
         self._offer_again_s = tuple(offer_again_s)
         self._again: dict[str, tuple[Link, asyncio.Future[Any]]] = {}  # buffer id -> the wait, on its link, before its next offer
@@ -386,7 +393,7 @@ class ChatOwnership:
             self.buffer.note_taken(message_ids)
             await self._say(event, TOO_LARGE_LINE)
             return
-        self.buffer.add(chat, event, message_ids)
+        await self._keep(chat, event, message_ids)
         while self.buffer.dropped:  # the bound dropped the oldest: its chat is told, whoever its host is
             await self._say(self.buffer.dropped.pop(0).event, DROPPED_LINE)
         host = self.owner(chat)
@@ -398,6 +405,28 @@ class ChatOwnership:
         elif not self.coordinator_reachable and chat not in self._told:
             await self._say(event, COORDINATOR_DOWN_LINE)
             self._told.add(chat)
+
+    async def _keep(self, chat: Chat, event: Mapping[str, Any], message_ids: Any) -> None:
+        """Write *event* to the buffer. A file that refuses the write is tried again for ``KEEP_WAIT_S`` (off the
+        event loop between tries, and at least once more); then the sender is told, and the error is raised:
+        the message was not taken. Once told to send it again, its sender must not see it run as well: it is
+        settled, and the next start does not read it from the chat's history. When the line is not posted, that
+        start does."""
+        until = self._clock() + KEEP_WAIT_S
+        async with self._keeping:  # a later message of the chat is not written before this one
+            while True:
+                try:
+                    self.buffer.add(chat, event, message_ids, busy_s=KEEP_TRY_S)
+                    return
+                except sqlite3.OperationalError as refused:
+                    if self._clock() < until:
+                        await asyncio.sleep(KEEP_AGAIN_S)
+                        continue
+                    logger.error("connector: a message in chat %s was not written in %.0f s (%s): not taken, and "
+                                 "its sender is told", chat, KEEP_WAIT_S, refused)
+                    if await self._say(event, NOT_KEPT_LINE):
+                        self.buffer.note_taken(message_ids)
+                    raise
 
     async def _drain(self, host: str) -> None:
         """Write to *host*'s link, in order, what its chats are owed and this link has not carried."""

@@ -20,7 +20,7 @@ so: a check that did not run is not a pass. pytest is started here and not throu
 provision an environment for each snapshot the push hook makes.
 
 One line per red test, its message as ``note:`` lines, then one line per name in that message, and when the message counts
-a site's calls, one line with the site for each call after the first. ``scripts/prepush-lints.py``
+a site's calls, one line with the site for each call after the first, or for each call off its baseline. ``scripts/prepush-lints.py``
 compares the lines that are not notes with the merge-base's: a second offender in a test main already has red is a new
 line, and fixing one of two is only a line less.
 """
@@ -85,21 +85,26 @@ GROUPS: tuple[tuple[str, ...], ...] = (
 _TIMEOUT_S = 600  # limit-reason: 20 times the slowest group on a loaded pool host; a hang ends as a red, not a stuck push
 _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the whole map after the line that says what to do
 # A quoted word, or one with a separator in it: code, a path. Or how many calls the name before it has:
-# ``(('a.py', 'f'), 3)``, ``a.py f (x3, baseline x1)``, ``'count': 3``.
-_NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
+# ``(('a.py', 'f'), 3)``, ``a.py f (x3)``, ``'count': 3``. With ``, baseline x1`` the finding is how far off that it is.
+_NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b(?:, baseline x(?P<baseline>\d+))?|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
 _OPENS_LIST = re.compile(r"'([^'\s]+)': \[$")  # in pytest's diff of a map: the function whose calls the next lines give
 _WORD = re.compile(r"[^\s'\"()\[\]{},]+")
 _MAX_CALLS = 100  # limit-reason: the call-site map's highest count is 8; a time or a size read as a count prints no more
-# The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
-_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+# The check hands its snapshot's git settings to every guard; a test that runs git in a directory of its own must not
+# inherit them. With the caller's HERMES_HOME, importing the gateway swaps the test packages for those of the runtime
+# installed there, which have no PyYAML; without one tests/conftest.py makes a home.
+_CALLERS_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS", "HERMES_HOME")
 
 
 def test_python() -> str | None:
-    """The first interpreter that has the test dependencies."""
+    """The first interpreter that has the test dependencies.
+
+    ruamel.yaml is asked for by name, tests/conftest.py needs it: a pool host's own python3 can have the other two alone.
+    """
     worker = Path.home() / ".hermes-worker" / "test-venv" / "bin" / "python"
     for path in (os.environ.get("__HERMES_TEST_PYTHON"), os.environ.get("HERMES_PYTHON"), sys.executable, str(worker)):
         if path and os.access(path, os.X_OK) and subprocess.run(
-                [path, "-c", "import pytest, yaml"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                [path, "-c", "import pytest, yaml, ruamel.yaml"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
                 check=False).returncode == 0:
             return path
     return None
@@ -135,7 +140,11 @@ def _mentions(lines: list[str]) -> Counter:
                 found[name] += 1
                 continue
             site = " ".join(_WORD.findall(line[start:match.start()].rpartition(": ")[2])) or name
-            found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
+            if match["baseline"] is None:
+                found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
+            elif off := int(match["count"]) - int(match["baseline"]):
+                # A baseline too high is a finding too, and there one more call is a step nearer to it.
+                found[f"{site} {'over' if off > 0 else 'under'} baseline"] += min(abs(off), _MAX_CALLS)
             start = match.end()
         if opens := _OPENS_LIST.search(line):
             key = f"{opens[1]} "
@@ -160,7 +169,7 @@ def _names(text: str) -> list[str]:
 
 def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[str]:
     """The report lines of one pytest process; none when every test passed."""
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV and k != "PYTEST_ADDOPTS"}
+    env = {k: v for k, v in os.environ.items() if k not in _CALLERS_ENV}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0", TZ="UTC")
     with tempfile.TemporaryDirectory(prefix="hermes-census-") as tmp:
         report = Path(tmp) / "report.xml"
@@ -189,7 +198,7 @@ def main() -> int:
     start = time.monotonic()
     python = test_python()
     if python is None:
-        print("census tests did not run: no Python with pytest and PyYAML here. `source ./activate`, or name one in"
+        print("census tests did not run: no Python with pytest, PyYAML and ruamel.yaml here. `source ./activate`, or name one in"
               " HERMES_PYTHON, then: python scripts/check --only census")
         return 1
     with ThreadPoolExecutor(max_workers=len(GROUPS)) as pool:

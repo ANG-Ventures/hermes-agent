@@ -138,11 +138,11 @@ class _Clone:
         assert done.returncode == 0, (args, done.stderr)
         return done.stdout if raw else done.stdout.decode().strip()
 
-    def commit(self, tree, files):
+    def commit(self, tree, files, *parents):
         self.git("read-tree", tree)
         rows = [f"100644 {self.git('hash-object', '-w', '--stdin', stdin=data)}\t{rel}\n" for rel, data in files.items()]
         self.git("update-index", "--index-info", stdin="".join(rows).encode())  # one rewrite of the index, not one a file
-        return self.git("commit-tree", self.git("write-tree"), "-m", "x")
+        return self.git("commit-tree", self.git("write-tree"), "-m", "x", *(arg for sha in parents for arg in ("-p", sha)))
 
     def text(self, rel):
         shown = subprocess.run(["git", "show", f"{self.tree}:{rel}"], cwd=self.path, env=self.env, capture_output=True,
@@ -191,17 +191,18 @@ class Walk:
         clone = _Clone(tmp / "clone")
         plain = clone.commit(clone.tree, {})
         main = clone.commit(clone.tree, clone.planted("planta", "plantb"))
-        readme = clone.commit(main + "^{tree}", {"README.md": clone.text("README.md") + b"\none more line\n"})
+        same = clone.commit(main + "^{tree}", {}, main)
+        readme = clone.commit(main + "^{tree}", {"README.md": clone.text("README.md") + b"\none more line\n"}, main)
         # planta moves down a line in every file, plantb is fixed, and a file goes under its allowance in two guards:
         # an inherited red that the push makes smaller, with the advisory that prints
         under = {next(rel for rel, hits in _TMP_BASELINE.items() if hits > 1 and clone.text(rel)): b"/" + b"tmp/x\n",
                  next(rel for rel in _LIVENESS_BASELINE if clone.text(rel)): b"\n"}
-        fixed = clone.commit(clone.tree, {**clone.planted("planta", moved=True), **under})
+        fixed = clone.commit(clone.tree, {**clone.planted("planta", moved=True), **under}, main)
         where = self.hook.checker(str(clone.path), main, str(tmp))
 
         def red(sha, scope):
-            """{red check: its lines} of one push. Main's own sliced checks read the files it adds to the plain tree."""
-            sliced = [name for name in self.names if name in self.hook._SLICED and sha == main]
+            """{red check: its lines} of one push. On main's tree the sliced checks read the files it adds to the plain one."""
+            sliced = [name for name in self.names if name in self.hook._SLICED and scope == "--full"]
             found, deadline = {}, time.monotonic() + 380
             for names, args in (([name for name in self.names if name not in sliced], (scope, "--base", main)),
                                 (sliced, ("--changed", "--base", plain))):
@@ -211,7 +212,7 @@ class Walk:
                     found.update(self.hook.failures(report))
             return found
 
-        runs = ((main, "--full"), (main, "--full"), (readme, "--changed"), (fixed, "--changed"))
+        runs = ((main, "--full"), (same, "--full"), (readme, "--changed"), (fixed, "--changed"))
         self._red = {push: pool.submit(red, *run) for push, run in zip(PUSHES, runs, strict=True)}
 
     def judge(self, push):

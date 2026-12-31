@@ -1796,33 +1796,33 @@ def contains_launchctl_submit_command(command: str) -> bool:
     semantics; ``bootstrap`` loads an arbitrary plist), which is never safe to
     do from inside the gateway process.
     """
+    return next(refused_launchctl_arguments(command), None) is not None
+
+
+LAUNCHCTL_CALL_HIT = " as an executed launchctl call"  # follows the quoted call in a scan's hit
+
+
+def refused_launchctl_arguments(command: str) -> Iterator[list[str]]:
+    """The arguments (verb first) of each launchctl call ``contains_launchctl_submit_command`` refuses."""
     for segment in _iter_command_segments(command):
-        index = _command_token_index(segment)
-        if index is None:
+        index = _executed_command_index(segment)
+        if index is None or _executable_name(segment[index]) != "launchctl":
             continue
-        index = _peel_transparent_prefixes(segment, index)
-        if index >= len(segment):
+        arguments = segment[index + 1 :]
+        if not arguments or arguments[0].lower() not in {"submit", "bootstrap"}:
             continue
-        if _executable_name(segment[index]) == "launchctl":
-            arguments = segment[index + 1 :]
-            if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
-                if arguments[0].lower() == "bootstrap" and (
-                    _bootstrap_targets_sibling_plist(arguments[1:])
-                    or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
-                ):
-                    # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a
-                    # DIFFERENT gateway's job. It cannot restart-loop this
-                    # process, and it is exactly how a break-glass profile
-                    # brings a wedged sibling back up. The second predicate
-                    # covers the much more common case: bootstrapping a plist
-                    # that is ALREADY on disk and is not a gateway job at all
-                    # (reloading a fleet daemon after editing it). `submit`
-                    # stays blocked unconditionally (its label is
-                    # attacker-chosen, so the text proves nothing about the
-                    # job it creates).
-                    continue
-                return True
-    return False
+        if arguments[0].lower() == "bootstrap" and (
+            _bootstrap_targets_sibling_plist(arguments[1:])
+            or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
+        ):
+            # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a DIFFERENT gateway's job. It
+            # cannot restart-loop this process, and it is exactly how a break-glass profile brings a
+            # wedged sibling back up. The second predicate covers the much more common case:
+            # bootstrapping a plist that is ALREADY on disk and is not a gateway job at all
+            # (reloading a fleet daemon after editing it). `submit` stays blocked unconditionally
+            # (its label is attacker-chosen, so the text proves nothing about the job it creates).
+            continue
+        yield arguments
 
 
 def _bootstrap_targets_sibling_plist(arguments: list[str]) -> bool:
@@ -3181,14 +3181,19 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
-def _describe_direct_lifecycle_scan(command: str) -> Optional[str]:
-    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit."""
+def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
+    """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
+
+    ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
+    model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)
     if hit is not None:
         return hit
-    if contains_launchctl_submit_command(command):
-        return "`launchctl submit|bootstrap` at command position"
-    return None
+    arguments = next(refused_launchctl_arguments(command), None)
+    if arguments is None:
+        return None
+    call = shlex.join(["launchctl", *arguments]) if quote_call else ""
+    return f"`{call if 0 < len(call) <= 1000 else 'launchctl submit|bootstrap'}`{LAUNCHCTL_CALL_HIT}"
 
 
 def _direct_lifecycle_scan(command: str) -> bool:
@@ -4379,7 +4384,9 @@ def _contains_unsafe_gateway_action(
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
         )
 
-    hit = _describe_direct_lifecycle_scan(command)
+    # Scripts are read from this host first, also for a remote backend whose model cannot see them.
+    quote_call = depth == 0 or budget.local_reads
+    hit = _describe_direct_lifecycle_scan(command, quote_call)
     if hit is not None:
         budget.hit = budget.hit or hit + ("" if depth == 0 else f" (in a referenced script, depth {depth})")
         return True
@@ -4403,7 +4410,7 @@ def _contains_unsafe_gateway_action(
         # strings going into it are not data (write-then-run class, R6)
         if masked_body != body and _python_write_may_run(body, shell_only):
             masked_body = body
-        hit = _describe_direct_lifecycle_scan(masked_body)
+        hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
         if hit is not None:
             budget.hit = budget.hit or hit + " (inside a python heredoc body)"
             return True
@@ -4572,7 +4579,7 @@ def _scan_gateway_lifecycle(
             # stays total.
             hit = describe_gateway_lifecycle_command(command)
             if hit is None and contains_launchctl_submit_command(command):
-                hit = "`launchctl submit|bootstrap` at command position"
+                hit = f"`launchctl submit|bootstrap`{LAUNCHCTL_CALL_HIT}"
             return hit is not None, None, hit
 
 

@@ -226,9 +226,12 @@ def _copy_media(profile_dir: Path, staged: Path) -> None:
 
 def stage_profile(name: str, staged: Path) -> Path:
     """A copy of profile *name* at *staged*, ready to archive (see the module docstring)."""
+    from hermes_cli.backup_links import linked_session_files
     from hermes_cli.backup_restore import copy_out_run, folded_into_copy, is_session_file
     from hermes_cli.profiles import _default_export_ignore, _existing_profile_dir
     canon, profile_dir = _existing_profile_dir(name)
+    if refusal := linked_session_files(profile_dir):
+        raise ValueError(refusal)
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
     found: list[Path] = []
     shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, found))
@@ -250,6 +253,8 @@ def stage_profile(name: str, staged: Path) -> Path:
             target.parent.mkdir(parents=True, exist_ok=True)
             backup_database(source, target)
     clone_profile_projects(profile_dir, staged, keep_ids=True)
+    if refusal := linked_session_files(profile_dir):  # put there while the profile was copied
+        raise ValueError(refusal)
     return profile_dir
 
 

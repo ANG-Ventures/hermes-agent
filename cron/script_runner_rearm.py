@@ -103,7 +103,7 @@ def record_trip(entry: Dict[str, Any]) -> None:
     """Append one trip line with a single ``O_APPEND`` write: no lock, no read, so it is cheap
     enough for the watchdog thread to finish before its hard ``os._exit`` (t_db4c9214: on a daemon
     thread 3 of 8 trips lost their line), and two writers cannot drop each other's line (Prism
-    2777c74d0091). ``trim_trips`` bounds the file off that path. Never raises."""
+    2777c74d0091). The runner's start bounds the file (``trim_trips``). Never raises."""
     try:
         path = trips_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +118,8 @@ def record_trip(entry: Dict[str, Any]) -> None:
 
 
 def trim_trips(lock_timeout: float = 1.0) -> None:
-    """Keep the last ``_KEEP_LINES`` lines; a no-op below that. Never raises."""
+    """Keep the last ``_KEEP_LINES`` lines; a no-op below that. Not while a trip may be recorded:
+    ``record_trip`` takes no lock. Never raises."""
     try:
         path = trips_path()
         with _file_lock(path, timeout=lock_timeout):
@@ -208,10 +209,17 @@ def _append_spill(rows: List[list]) -> None:
                       tmp_prefix=".script_runner_requeue_spill_", mode=0o600)
 
 
+def _set_aside(path: Path) -> None:
+    bad = path.with_name(path.name + ".bad")
+    path.replace(bad)
+    logger.error("script runner: pending re-queue file is not JSON; moved to %s", bad)
+
+
 def _fold_spill(path: Path) -> None:
     """Merge spilled rows into ``path``. Caller holds ``_file_lock(path)``. Only the spill files
     read here are removed, and only after the merged file is written, so a failed write leaves them
-    for the next start and a spill that appears mid-fold waits for the next one."""
+    for the next start and a spill that appears mid-fold waits for the next one. A corrupt ``path``
+    is set aside first, so it does not hold the spilled rows back (Prism c311b77d744f)."""
     drains = sorted(path.parent.glob(SPILL_NAME + ".*"))
     if not drains:
         return
@@ -220,7 +228,11 @@ def _fold_spill(path: Path) -> None:
         for line in drain.read_text(encoding="utf-8-sig").splitlines():
             with contextlib.suppress(ValueError):
                 rows.append(json.loads(line))
-    pending = _read_pending(path)
+    try:
+        pending = _read_pending(path)
+    except ValueError:
+        _set_aside(path)
+        pending = {}
     for key, epoch in _pending_items(rows).items():
         pending[key] = max(pending.get(key, 0.0), epoch)
     if pending:
@@ -230,16 +242,14 @@ def _fold_spill(path: Path) -> None:
             drain.unlink()
 
 
-def record_pending_requeues(items: List[tuple], trip_epoch: Optional[float] = None,
-                            lock_timeout: float = 5.0) -> None:
+def record_pending_requeues(items: List[tuple], trip_epoch: Optional[float] = None) -> None:
     """``[(home, job_id[, run_start])]`` in flight at a trip, for the restarted runner. Each row is
     stamped with that run's START (``_running_since``), else ``trip_epoch``, so the replay can skip
     a job whose clean completion was recorded after the run began: a worker that already marked
     ``ok`` stays listed as running until its ``finally`` releases it, so a stamp taken at the trip
-    would re-fire a finished job (Prism dbe5fc2fa076). Merged with any still pending (newest
-    stamp wins), under ``_file_lock``. On a lock timeout the rows go to the append-only spill
-    file instead: an unlocked read-modify-write of the shared file could be overwritten by a
-    replay commit holding the lock (Prism e7289429e4e2). Never raises."""
+    would re-fire a finished job (Prism dbe5fc2fa076). The rows go to a spill file of their own,
+    which the replay folds in (newest stamp wins): no lock, read or log line comes before the
+    write, so none can cost it on the watchdog's way to exit (Prism a7665f031441). Never raises."""
     if not items:
         return
     trip_epoch = time.time() if trip_epoch is None else float(trip_epoch)
@@ -248,19 +258,7 @@ def record_pending_requeues(items: List[tuple], trip_epoch: Optional[float] = No
         stamp = float(rest[0]) if rest and rest[0] is not None else trip_epoch
         rows.append([str(h), str(j), stamp])
     try:
-        path = _requeue_path()
-        with _file_lock(path, timeout=lock_timeout) as locked:
-            if not locked:
-                _append_spill(rows)
-                logger.error("script runner: pending re-queue lock timed out; %d row(s) spilled "
-                             "to %s for the next start", len(rows), SPILL_NAME)
-                return
-            pending = _read_pending(path)
-            for key, stamp in _pending_items(rows).items():
-                # Keep the NEWER stamp: an older snapshot recorded late must not lower the
-                # reconciliation threshold (Prism d37c5059edb2).
-                pending[key] = max(pending.get(key, 0.0), stamp)
-            _write_pending(path, [[h, j, e] for (h, j), e in pending.items()])
+        _append_spill(rows)
     except Exception:
         logger.error("script runner: pending re-queue write failed", exc_info=True)
 
@@ -286,8 +284,8 @@ def apply_pending_requeues() -> int:
     ``RESTART_REQUEUE_MAX``). A job that completed cleanly after the snapshot, or already carries a
     re-fire marker, is skipped. Entries whose re-queue RAISED stay in the file for the next start;
     a refusal (cap, unknown or one-shot job) is final. An unreadable file is left in place.
-    Rows spilled by a record that timed out on the lock are folded in first, under the lock
-    (Prism e7289429e4e2); without the lock they stay spilled for the next start.
+    Spilled rows (every record writes a spill) are folded in first, under the lock (Prism
+    e7289429e4e2); without the lock they stay spilled for the next start.
     Returns re-queued."""
     path = _requeue_path()
     try:
@@ -308,10 +306,8 @@ def apply_pending_requeues() -> int:
     try:
         pending = _pending_items(json.loads(text))
     except ValueError:
-        bad = path.with_name(path.name + ".bad")
-        logger.error("script runner: pending re-queue file is not JSON; moved to %s", bad)
         with contextlib.suppress(OSError):
-            path.replace(bad)
+            _set_aside(path)
         return 0
     from cron.jobs import request_restart_requeue
     from cron.scheduler_provider import _profile_cron_scope

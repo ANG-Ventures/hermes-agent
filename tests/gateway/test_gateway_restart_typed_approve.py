@@ -15,6 +15,7 @@ import pytest
 
 from approval import gate
 from approval.gateway_wait import _ApprovalEntry
+from fabric.connector.buffer import Buffer
 from fabric.connector.core import ConnectorServer
 from fabric.connector.discord.inbound import DiscordInbound
 from fabric.connector.discord.outbound import DiscordOutbound
@@ -198,10 +199,12 @@ async def test_an_unreadable_record_of_uses_refuses_a_restart_but_not_a_command(
 async def _slash_through_the_holder(adapter, expired):
     """``/approve`` as Discord's slash command in the DM, as the holder's connector writes it on the link."""
     held, frames = adapter(), []
-    out = DiscordOutbound(held, ConnectorServer(lambda _gateway: []))
+    chats = Buffer()
+    out = DiscordOutbound(held, ConnectorServer(lambda _gateway: []), chats=chats)
 
     async def sink(inbound):
         frames.append(json.dumps(inbound.wire))
+        chats.add(("discord", inbound.session_key, "123"), inbound.wire)  # as the holder keeps what it takes
         if not expired:
             await out.handle(None, {"action": {"op": "send", "chat_id": "123", "content": "ok", "reply_to": "5555"}})
     DiscordInbound(held, str, out.answering(sink))

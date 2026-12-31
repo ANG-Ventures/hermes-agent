@@ -44,6 +44,7 @@ export interface QueueItem extends Partial<TypedInput> {
   controlMethod?: 'session.steer' | 'session.redirect'
   executionGeneration?: number
   preparedText?: string
+  goalResume?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
 }
@@ -101,7 +102,17 @@ export function takeQueueItem(
 
   // New text is a new submission (fresh id, no prior attempt), but the edit keeps what the
   // user queued it with: attachments, destination and the busy-control intent.
-  const { attachments: _a, failed: _f, inFlight: _i, legacyAttempted: _l, preparedText: _p, settle: _s, submissionId: _id, ...kept } = item
+  const {
+    attachments: _a,
+    failed: _f,
+    goalResume: _g,
+    inFlight: _i,
+    legacyAttempted: _l,
+    preparedText: _p,
+    settle: _s,
+    submissionId: _id,
+    ...kept
+  } = item
 
   return {
     ...kept,

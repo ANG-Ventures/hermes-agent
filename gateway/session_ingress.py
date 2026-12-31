@@ -526,6 +526,7 @@ async def _execute_claimed(authority, ref, row):
         source = await inbound_record.client_source(authority.runner, live)
         writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(source, text)
         event = MessageEvent(text=text, source=source, message_id=row['admission_id'],
+                             wake_kind='goal' if row['payload'].get('cli_turn_v1', {}).get('goal_turn') else None,
                              **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
