@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -505,3 +506,151 @@ async def test_the_watch_writes_what_a_full_disk_kept_from_the_file(rig, monkeyp
     assert "window" in json.loads(defer.state_path().read_text())
     full[0] = False
     await async_wait_until(lambda: "window" not in json.loads(defer.state_path().read_text()), timeout=5, what="the write")
+
+
+@pytest.mark.asyncio
+async def test_the_give_up_and_retry_clocks_start_when_the_chat_refuses(rig, monkeypatch):
+    """Prism 6f7fc633b225, 4639a302b787: they started before the attempt, so a slow refusal cut both short."""
+    paged = []
+    monkeypatch.setattr(turn_error_pager, "page_dropped_wake", lambda event, *_a: paged.append(event.text))
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    slow = [60]
+
+    async def refuse_slowly(event):
+        rig.now[0] += slow[0]
+    take, rig.adapter.handle_message = rig.adapter.handle_message, refuse_slowly
+    await rig.at(120)                                                 # refused at 180
+    store = defer._state(rig.runner)
+    assert store.window[0][window.REFUSED_AT] == 1_000_180.0
+    assert store.window_retry[store.window[0]["key"]] == 1_000_190.0
+    slow[0] = 0
+    await rig.at(180 + window.GIVE_UP_S)                              # not over: 24 h from 120 are
+    assert paged == []
+    rig.adapter.handle_message = take
+    assert await rig.at(200 + window.GIVE_UP_S) == ["t_aaaaaaa1 news"]
+
+
+SUB = {"task_id": "t_ddddddd1", "platform": "discord", "chat_id": CHAT}
+
+
+async def _defer(runner, task):
+    await defer.record(runner, board=None, sub={**SUB, "task_id": task}, sub_profile=None, cursor=1, kinds=["blocked"],
+                       text="asks", reason="load", owner="human:apollo", home_sid=None, session_key="", event_ts=0)
+
+
+def _on_disk():
+    data = json.loads(defer.state_path().read_text())
+    return sorted(r["task_id"] for r in data["pending"].values()), [r["text"] for r in data.get("window", ())]
+
+
+@pytest.fixture
+def unreadable(rig, monkeypatch):
+    """A window wake and a deferred wake on disk, and a new gateway process that cannot read them for ``left`` tries."""
+    left = [1]
+    read = defer.Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == defer.state_path() and left[0]:
+            left[0] -= 1
+            raise OSError(5, "Input/output error")
+        return read(path, *args, **kwargs)
+
+    async def boot(tries):
+        _window(min_wait=120, max_wait=600)
+        await rig.wake("t_aaaaaaa1")
+        await _defer(rig.runner, "t_ddddddd1")
+        rig.runner._draining = True                                   # the old process's watch ends
+        rig.restart()
+        monkeypatch.setattr(defer.Path, "read_text", read_text)
+        left[0] = tries
+        window.resume(rig.runner)                                     # as the gateway's start does
+        return left
+    return boot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["window", "deferred"])
+async def test_one_failed_read_at_the_start_loses_no_wake(rig, unreadable, first):
+    """Prism c0abbb1fb456: the store went on empty, and its next write erased every wake on disk."""
+    await unreadable(1)
+    if first == "window":
+        await rig.wake("t_aaaaaaa2")
+        assert _on_disk() == (["t_ddddddd1"], ["t_aaaaaaa1 news", "t_aaaaaaa2 news"])
+    await _defer(rig.runner, "t_ddddddd2")
+    assert _on_disk() == (["t_ddddddd1", "t_ddddddd2"],
+                          ["t_aaaaaaa1 news"] + ["t_aaaaaaa2 news"] * (first == "window"))
+
+
+@pytest.mark.asyncio
+async def test_the_file_is_never_written_while_it_cannot_be_read(rig, unreadable, monkeypatch):
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    left = await unreadable(10**9)
+    before = defer.state_path().read_bytes()
+    await rig.wake("t_aaaaaaa2")
+    assert rig.adapter.texts == ["t_aaaaaaa2 news"]                   # it cannot be stored, so it does not wait
+    with pytest.raises(OSError):                                      # the notifier keeps the event
+        await _defer(rig.runner, "t_ddddddd2")
+    with pytest.raises(OSError):
+        defer._state(rig.runner).write()
+    assert defer.state_path().read_bytes() == before
+    left[0] = 0                                                       # the watch reads it, with no notifier and no wake
+    rig.now[0] += 120
+    await async_wait_until(lambda: len(rig.adapter.texts) == 2, timeout=5, what="the held wake")
+    assert rig.adapter.texts[1] == "t_aaaaaaa1 news"
+    assert list(defer._state(rig.runner).rows.values())[0]["task_id"] == "t_ddddddd1"
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_file_is_kept_beside_the_new_one(rig):
+    path = defer.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"pending": {"a"')
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    assert _on_disk() == ([], ["t_aaaaaaa1 news"])
+    (kept,) = path.parent.glob("*.damaged-*")
+    assert kept.read_text() == '{"pending": {"a"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_once", [False, True])
+async def test_the_watch_stays_until_the_last_write_is_done(rig, monkeypatch, at_once):
+    """Prism 7316d10a06fc: the wake leaves memory before the file, and a watch that looked in between ended."""
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    _window(min_wait=120, max_wait=600)
+    replace, writing, fail = defer.os.replace, threading.Event(), threading.Event()
+
+    def slow_then_full(*args):
+        if not rig.adapter.texts or fail.is_set():
+            return replace(*args)
+        writing.set()
+        fail.wait(5)
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(defer.os, "replace", slow_then_full)
+    if at_once:
+        sent = asyncio.ensure_future(rig.blocked("t_aaaaaaa1"))
+    else:
+        await rig.wake("t_aaaaaaa1")
+        rig.now[0] += 120
+    await async_wait_until(writing.is_set, timeout=5, what="the last write")
+    await asyncio.sleep(0.1)                                          # the watch looks many times
+    fail.set()
+    if at_once:
+        await sent
+    await async_wait_until(lambda: not _on_disk()[1], timeout=5, what="the write again")
+    assert len(rig.adapter.texts) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_the_guidance_paragraph_goes_not_a_quote_of_it(rig):
+    """Prism acf325d1617c."""
+    guidance = t("gateway.kanban.wake.guidance")
+    quoted = _notifier_text("t_aaaaaaa1", "completed", f"Result: the wake says '{guidance}' twice")
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", quoted)
+    await rig.wake("t_aaaaaaa2", _notifier_text("t_aaaaaaa2", "blocked") + "\n(deferred 3m under load)")
+    (text,) = await rig.at(120)
+    one, two = [ln for ln in text.splitlines() if ln.startswith("- ")]
+    assert one.endswith(f"Result: the wake says '{guidance}' twice")
+    assert guidance not in two and two.endswith("(deferred 3m under load)")

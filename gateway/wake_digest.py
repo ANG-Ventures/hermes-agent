@@ -100,7 +100,11 @@ def whole_line(event: Any) -> dict:
     producer built (PR first) leads. A child's read stands whole below the card lines: its first line is enough."""
     if is_child_read(event.metadata):
         return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
-    text = (event.text or "").replace(t("gateway.kanban.wake.guidance"), "")   # the same for every card
+    text = event.text or ""
+    # The paragraph the notifier ends every wake with; a deferred wake has a line below it. A quote of it stays.
+    before, guidance, after = text.rpartition("\n\n" + t("gateway.kanban.wake.guidance"))
+    if guidance and after[:1] in ("", "\n"):
+        text = before + after
     said = " · ".join(ln.strip() for ln in text.splitlines() if ln.strip())
     built = event.metadata.get(DIGEST_LINE_KEY)
     return {DIGEST_LINE_KEY: f"{built} · {said}" if built else said}

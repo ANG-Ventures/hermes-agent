@@ -151,6 +151,8 @@ async def take(adapter: Any, event: Any) -> bool:
     if not cfg.min_wait:
         return False
     store, now = _store(runner), time.time()
+    if store.unread:    # as below: it cannot be on disk, so it may not wait
+        return False
     rows = [_row(key, one, now) for one in _per_card(event)]
     if None in rows:
         return False
@@ -175,16 +177,21 @@ def note_direct(adapter: Any, event: Any) -> None:
         _store(adapter.gateway_runner).window_sent[key] = time.time()
 
 
+def _open(store: Any) -> bool:
+    """Wakes wait, are on their way, or left and are still in the file; or the file is not read yet."""
+    return bool(store.window or store.window_sends or store.unsaved or store.unread)
+
+
 def resume(runner: Any) -> None:
     """Watch the window until it is empty (no-op when it is, or is watched). At a boot: go on with what waited."""
     store = _store(runner)
-    if store.window and (store.window_watch is None or store.window_watch.done()):
+    if _open(store) and (store.window_watch is None or store.window_watch.done()):
         # An empty context: this outlives the wake, whose profile scope must not leak into later ones.
         store.window_watch = asyncio.get_running_loop().create_task(_watch(runner, store), context=contextvars.Context())
 
 
 async def _watch(runner: Any, store: Any) -> None:
-    while (store.window or store.unsaved) and not getattr(runner, "_draining", False):
+    while _open(store) and not getattr(runner, "_draining", False):
         await asyncio.sleep(POLL_S)
         try:
             await release_due(runner)
@@ -251,7 +258,7 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
                 raise RuntimeError("no live adapter")
             await admit_internal_event(adapter, event)
         except Exception as exc:  # health: allow BLE001 -- whatever refused it, the wakes stay and are tried again
-            await _refused(store, key, rows, events, exc, now)
+            await _refused(store, key, rows, events, exc)
             continue
         store.window_sent[key] = now
         logger.info("kanban_wake_window release chat=%s events=%d cards=%d oldest_s=%.0f rule=%s "
@@ -261,10 +268,11 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
         await _forget(store, rows)
 
 
-async def _refused(store: Any, key: str, rows: list, events: list, exc: Exception, now: float) -> None:
+async def _refused(store: Any, key: str, rows: list, events: list, exc: Exception) -> None:
     """The producers count these wakes as delivered, so one given up is paged like any admitted wake that is lost."""
     from gateway import turn_error_pager
 
+    now = time.time()   # of the refusal: the chat may have taken long to give it
     store.window_retry[key] = now + RETRY_S
     logger.warning("kanban wake window: %d wake(s) for %s not taken (%s); kept for retry", len(rows), key, exc)
     first = [r for r in rows if REFUSED_AT not in r]
