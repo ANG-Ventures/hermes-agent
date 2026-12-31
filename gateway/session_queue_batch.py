@@ -254,8 +254,11 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
     followers = (prepared or {}).get('batch_ids', ())
 
     def claim():
-        cause = turn_cause(store, batch or ([prepared] if prepared else []))
+        from gateway.session_unattended_unknown import recovery_parent
+        parent = recovery_parent(store, prepared)
+        cause = 'resume' if parent else turn_cause(store, batch or ([prepared] if prepared else []))
         return store.admissions.claim(
             epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
+            **({'resume_of': parent} if parent else {}),
             **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
     return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
