@@ -1603,7 +1603,7 @@ def _moved(entry: dict, kb: Any, conn: Any, action: Optional[str] = None) -> Opt
     change, or a moved own-PR head."""
     if entry.get("as_of") is not None:      # a pool helper's answer: from the event it read the card at, by one list
         from hermes_cli.kanban_helper_record import newest
-        if newest(conn, entry["task_id"], int(entry["as_of"])) > int(entry["as_of"]):
+        if newest(kb.list_events(conn, entry["task_id"])) > int(entry["as_of"]):
             return "state moved"
         return _state_moved(entry, kb, conn)
     child = str(entry.get("child_session") or "")

@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger("gateway.kanban_boomerang_wake")
 
 POOL = "pool"
@@ -141,8 +143,7 @@ def _commit() -> str:
 
 def argv(request: Path) -> list[str]:
     python = Path(sys.executable)
-    return [str(python.parent.resolve() / python.name), "-P", "-c", _BOOT, str(Path(__file__).resolve().parents[1]),
-            _commit(), str(request)]
+    return [str(python.parent.resolve() / python.name), "-P", "-c", _BOOT, project_root_str(), _commit(), str(request)]
 
 
 def _env(profile: str, home: str) -> dict[str, str]:
@@ -152,7 +153,7 @@ def _env(profile: str, home: str) -> dict[str, str]:
                                       "HERMES_KANBAN_HOME": str(kb.kanban_home())})
     for name in ("KANBAN_OPERATOR_TOKEN", "HERMES_SESSION_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         env.pop(name, None)     # no operator right, and no other run's name
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])    # set last: the factory takes the checkout out
+    env["PYTHONPATH"] = project_root_str()      # set last: the factory takes the checkout out
     return env
 
 
@@ -198,9 +199,10 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with open(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
             json.dump(content, out)
-        # detached-spawn: ok — a helper outlives a gateway restart on purpose; it ends itself at its time limit
-        child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 pass_fds=(lock,), start_new_session=True)
+        child = subprocess.Popen(
+            command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(lock,),
+            # detached-spawn: ok — a helper outlives a gateway restart on purpose; it ends itself at its time limit
+            start_new_session=True)
         os.pwrite(lock, str(child.pid).encode(), 0)
         _CHILDREN[entry["delegation_id"]] = child
     finally:
@@ -254,7 +256,7 @@ def _lost(entry: dict) -> str:
     from hermes_cli import kanban_db as kb
     try:        # its log goes with its files, and this is the only trace of what ended it
         logger.warning("kanban boomerang-wake: helper %s ended without a word; its last output: %s", entry["delegation_id"],
-                       _files(entry).with_suffix(".log").read_text(encoding="utf-8", errors="replace")[-1500:])
+                       _files(entry).with_suffix(".log").read_text(encoding="utf-8-sig", errors="replace")[-1500:])
     except OSError:
         pass
     home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": host})
@@ -363,19 +365,10 @@ async def _moved_since(runner: Any, live: dict, state: Any, result: dict) -> Non
                    action=MOVED, reason="card moved since", outcome=MOVED)
 
 
-def _moved_on(live: dict) -> bool:
-    from gateway import kanban_boomerang_wake as ah
-    from hermes_cli import kanban_db as kb
-    conn = ah._readonly(kb, live.get("board"))
-    try:
-        return ah._moved(live, kb, conn) is not None
-    finally:
-        conn.close()
-
-
 async def run(runner: Any, entry: dict, state: Any) -> None:
     """One pool helper's event, from wherever its claim stands to its one outcome."""
     from gateway import kanban_boomerang_wake as ah
+    from hermes_cli.kanban_helper_record import moved
     closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
     try:
         record = await _answer(runner, entry, state)
@@ -394,7 +387,8 @@ async def run(runner: Any, entry: dict, state: Any) -> None:
             verdict = None              # the executor names what is wrong with it
         applied = live.get("state") == ah.STATE_EXECUTING and await asyncio.to_thread(
             ah.board_has_receipt, live.get("board"), live["task_id"], live["delegation_id"])
-        if verdict is not None and not applied and await asyncio.to_thread(_moved_on, live):
+        if verdict is not None and not applied and await asyncio.to_thread(
+                moved, seen, live.get("board"), live["task_id"]):
             await _moved_since(runner, live, state, {**verdict, **ah._finding(verdict)})
         else:
             await _apply(runner, live, state, final)

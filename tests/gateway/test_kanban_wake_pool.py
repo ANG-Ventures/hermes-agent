@@ -3,7 +3,6 @@ helper, the gateway or the card's state in between. The helper's process is a re
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import signal
 import sys
@@ -29,7 +28,7 @@ from pathlib import Path
 from hermes_cli.kanban_helper_record import ask
 path = Path(sys.argv[1]); req = json.loads(path.read_text())
 at = dict(task_id=req["task_id"])
-card = ask("card", req["board"], **at)
+card = ask("state", req["board"], **at)
 nonce = req["goal"].split("verdict_nonce: ")[1].split()[0]
 def verdict(action="surface", summary="read it"):
     return ("Delegation ID " + req["delegation_id"] + "\\n<<<BOOMERANG-VERDICT nonce=" + nonce + ">>>\\n"
@@ -282,15 +281,15 @@ def test_one_record_per_event_and_what_matters(rig):
     assert rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": True, "final": "a" * (rec.FINAL_MAX + 9)})
     assert not rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": False})
     assert len(rec.ask("read", None, task_id=tid, event_id=eid)["final"]) == rec.FINAL_MAX
-    with kb.connect_closing() as conn:
-        at = rec.newest(conn, tid)
-        for kind in ("heartbeat", "allocation_wait", "placement_reroute", rec.KIND):
-            with kb.write_txn(conn):
-                kb._append_event(conn, tid, kind, {})
-        assert rec.newest(conn, tid, at) == at
-        for kind in ("changes_requested", "blocked", "completed"):
-            with kb.write_txn(conn):
-                kb._append_event(conn, tid, kind, {})
-            assert rec.newest(conn, tid, at) > at
-            at = rec.newest(conn, tid, at)
-    assert json.dumps(rec.ask("card", None, task_id=tid))
+
+    def newest(*kinds):
+        with kb.connect_closing() as conn:
+            for kind in kinds:
+                with kb.write_txn(conn):
+                    kb._append_event(conn, tid, kind, {})
+        return rec.ask("state", None, task_id=tid)["as_of"]
+    at = newest()
+    assert newest("heartbeat", "allocation_wait", "placement_reroute", rec.KIND) == at
+    for kind in ("changes_requested", "blocked", "completed"):
+        assert newest(kind) > at
+        at = newest()

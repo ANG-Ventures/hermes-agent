@@ -101,8 +101,11 @@ class HelperStub(loop.Stub):
                  s_to_start=round(self.hello_at - self.req["event_at"], 1))
 
     def on_card(self, _msg: dict) -> dict:
-        self.card = ask("card", self.req["board"], task_id=self.task)
-        return self.card
+        """The card's state, then its text as a worker sees it: in that order (``kanban_helper_record``)."""
+        self.card = ask("state", self.req["board"], task_id=self.task)
+        shown = self.on_tool({"name": "kanban_show", "args": {}})
+        text = json.loads(shown).get("worker_context") or shown
+        return {**self.card, "text": text if self.card["status"] else ""}
 
     def on_tool(self, msg: dict) -> str:
         """The four reads, behind the gate of this side. Every other board tool is refused HERE, whatever the helper's
@@ -225,11 +228,11 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
                        "effort": req.get("effort"), "seconds": LIMIT_SECONDS}}
 
 
-def connection(commit: str, task_id: str) -> Any:
-    """One connection to the placed host, whose far end is the worker loop's attach."""
-    pipe = subprocess.PIPE
+def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
+    """One connection to the placed host, under its lease; its far end is the worker loop's attach."""
+    env = {**os.environ, "ALLOC_RESERVATION": reservation}
     # detached-spawn: ok — as the worker loop's: ssh must live long enough past a SIGTERM to carry the stop to the host
-    return lambda: subprocess.Popen(loop.ssh_argv(commit, task_id), stdin=pipe, stdout=pipe, start_new_session=True)
+    return subprocess.Popen(loop.ssh_argv(commit, task_id), stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True)
 
 
 def _run(req: dict, commit: str, at: Path) -> dict:
@@ -253,7 +256,7 @@ def _run(req: dict, commit: str, at: Path) -> dict:
         timer.daemon = True
         timer.start()
         try:
-            loop.serve(connection(commit, req["task_id"]), _start(req, stub, routes, home), stub)
+            loop.serve(lambda: connection(commit, req["task_id"], rid), _start(req, stub, routes, home), stub)
         except (_Over, NoHelper) as exc:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
                 return {**out, "ok": False, "why": str(exc)}
