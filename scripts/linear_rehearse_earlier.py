@@ -145,6 +145,7 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
     """Fill ``fake`` with what the copied ``board`` in ``home`` has in Linear; the counts, and what could not be made."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
     from hermes_cli import kanban_comment_archive as ca, kanban_linear_transport as lt
+    from hermes_cli.kanban_archive_read import link_beside
     was = work / f"earlier-{board}"
     was.mkdir()
     shutil.copyfile(home / "config.yaml", was / "config.yaml")
@@ -157,9 +158,7 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
             dest = kb.kanban_db_path(board)
         dest.parent.mkdir(parents=True, exist_ok=True)
         conn.execute("VACUUM INTO ?", (str(dest),))
-        archive = kb.kanban_db_path(board).with_name(ca.ARCHIVE_NAME)
-    if archive.exists():   # read only: Linear holds the comments that were moved there too
-        dest.with_name(ca.ARCHIVE_NAME).symlink_to(archive)
+        link_beside(str(kb.kanban_db_path(board)), dest)   # Linear holds the comments that were moved there too
     with at_home(was), _unlimited(fake):
         with kbc.connect_closing(board=board) as conn:
             if not ca.enrol_refusal(conn, board):   # else what is lost is named below

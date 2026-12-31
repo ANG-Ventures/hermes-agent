@@ -198,7 +198,7 @@ def _write_back(conn: sqlite3.Connection, rows: list[dict]) -> None:
     if used := sorted({r["task_id"] for r in rows if here.get(r["id"], r["task_id"]) != r["task_id"]}):
         raise CommentsNotMoved(f"a moved comment of {_names(used)} has the id of another card's comment on this board")
     rows = [r for r in rows if r["id"] not in here]   # one that is on the board already is the newer
-    settled = cp.proven_comments(conn, rows) if cp._present(conn) else set()
+    settled = cp.proven_comments(conn, rows)   # a dry run's copy has the receipts too
     if settled:   # what was queued before this, by a send or a check of its own, stays queued
         settled -= {int(key) for key, in conn.execute("SELECT key FROM kanban_capture_dirty WHERE kind = 'comment' AND key IN "
                                                       "(SELECT CAST(value AS TEXT) FROM json_each(?))", (json.dumps(sorted(settled)),))}
@@ -311,7 +311,7 @@ def eligible(conn: sqlite3.Connection, before: int, cards: Optional[list[str]] =
 
 def _in_linear(conn: sqlite3.Connection, before: int, cards: Optional[list[str]]) -> list[str]:
     """Those of which Linear holds every comment on the board, by a read-back that equals its text now. A whole card or
-    nothing of it: none with anything unsent or in conflict, with a comment in a further part of its issue
+    nothing of it: none with anything unsent or in conflict, the deletion of a comment too, with a comment in a further part of its issue
     (:mod:`hermes_cli.kanban_linear_parts`), one that a person wrote in Linear, or one sent masked."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
     from hermes_cli.kanban_linear_parts import PLACED
@@ -331,7 +331,10 @@ def _in_linear(conn: sqlite3.Connection, before: int, cards: Optional[list[str]]
              f"AND f.key = CAST(c.id AS TEXT) LEFT JOIN {cp.PROOF} p ON p.kind = 'comment' AND p.key = f.key "
              "AND p.generation = f.generation WHERE c.task_id = t.id AND (p.key IS NULL "
              "OR EXISTS (SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'comment' AND d.key = p.key) "
-             "OR EXISTS (SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'comment' AND x.key = p.key))"]
+             "OR EXISTS (SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'comment' AND x.key = p.key))",
+             "SELECT 1 FROM kanban_capture_retained r WHERE r.task_id = t.id AND ("
+             "EXISTS (SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'comment' AND d.key = CAST(r.comment_id AS TEXT)) "
+             "OR EXISTS (SELECT 1 FROM kanban_linear_out_conflict x WHERE x.kind = 'comment' AND x.key = CAST(r.comment_id AS TEXT)))"]
     never += [f"SELECT 1 FROM {table} o WHERE o.{column} = t.id{more}" for table, column, more in (
         (PLACED, "card", ""), ("linear_in_comments", "task_id", ""), ("kanban_linear_out_drift", "card", " AND o.stops"))
         if _has(conn, table)]
@@ -486,9 +489,11 @@ def _enrol_plan(conn: sqlite3.Connection, board: Optional[str]) -> tuple[list[st
     except (CommentsNotMoved, sqlite3.Error) as exc:
         bad, held, why = set(marks), {}, f"{ARCHIVE_NAME} cannot be read ({exc})"
     mark_of = {cid: card for card, (ids, _) in marks.items() for cid in ids}
+    # The retention job's own move names no card, and the archive may be another board's: only a receipt here says whose it is.
     others = [held[cid] for cid in sorted(gone - mark_of.keys()) if cid in held and held[cid]["task_id"] in here
-              and card_of.get(cid, held[cid]["task_id"]) == held[cid]["task_id"]   # else it is the archive of another board
-              and not any(isinstance(v, bytes) for v in held[cid].values())]   # the retention job's own move names no card
+              and not any(isinstance(v, bytes) for v in held[cid].values())]
+    proven = cp.proven_before(conn, others)
+    others = [r for r in others if r["id"] in proven]
     lost = gone - {cid for cid, card in mark_of.items() if card not in bad} - {r["id"] for r in others}
     return sorted(marks.keys() - bad), others, {cid: mark_of.get(cid) or card_of.get(cid) or (
         str(held[cid]["task_id"]) if cid in held else "unknown") for cid in sorted(lost)}, why
@@ -533,6 +538,27 @@ def enrol_restore(conn: sqlite3.Connection, board: Optional[str]) -> None:
     _write_back(conn, others)
 
 
+def attribution_refusal(conn: sqlite3.Connection) -> str:
+    """Why ``linear-sync --attribution-upgrade`` may not run: it reads comments off the board, and Linear holds moved ones
+    without author and time. '' when it may."""
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
+
+    sent = {int(key) for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment'")}
+    marks = {card: mark for card, mark in moved(conn).items() if not sent.isdisjoint(mark[0]) and lo.included(conn, card)}
+    if not marks:
+        return ""
+    try:
+        with _archive(_path(conn).with_name(ARCHIVE_NAME)) as arch:
+            held = _held(arch, marks)
+        rows = [r for mine in held.values() for r in mine]
+        proven = cp.proven_comments(conn, rows, attributed=True)
+        cards, why = {*_lost(held, marks), *(r["task_id"] for r in rows if r["id"] not in proven)}, ""
+    except (CommentsNotMoved, sqlite3.Error) as exc:
+        cards, why = set(marks), f" ({exc})"
+    return "" if not cards else (f"the comments of {_names(cards)} are in {ARCHIVE_NAME}, and Linear may hold them without "
+                                 f"author and time{why}: run `hermes kanban comment-archive restore --all`, then again")
+
+
 # --- the verb ----------------------------------------------------------------------------------------------------------
 def setup_parser(p) -> None:
     sub = p.add_subparsers(dest="ca_action", required=True)
@@ -570,7 +596,9 @@ def verb(args) -> int:
         path = kb.kanban_db_path().resolve()   # asked before anything opens it: that can create or migrate it
         if args.db and Path(args.db).resolve() != path:
             raise CommentsNotMoved(f"the board here is {path}, not {args.db}")
-        before = getattr(args, "closed_before", None) or int(time.time()) - MIN_DAYS * 86400
+        before = getattr(args, "closed_before", None)
+        if before is None:
+            before = int(time.time()) - MIN_DAYS * 86400
         with kbc.connect_closing(readonly=getattr(args, "dry_run", False)) as conn:
             if args.ca_action == "restore":
                 if bool(args.task_ids) == args.all:

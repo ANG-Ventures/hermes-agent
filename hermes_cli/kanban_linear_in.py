@@ -51,6 +51,7 @@ from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_mask as km
 from hermes_cli import kanban_linear_quota as lq
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
+from hermes_cli.kanban_comment_archive import CommentsNotMoved
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -757,8 +758,8 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
         for it in page.issues:
             try:
                 held = _apply_issue(conn, enrollment, it, report, transport) or held
-            except sqlite3.Error:
-                raise          # the board itself failed: stop, the page replays
+            except (sqlite3.Error, CommentsNotMoved):
+                raise          # the board itself failed, or the archive of its moved comments: stop, the page replays
             except ValueError as exc:   # a local rule refused this card: report it, keep going
                 report.rejected.append((it.task_id or it.issue_id, f"refused:{type(exc).__name__}"))
             except Exception as exc:    # unexpected: nothing consumed for this card, hold the cursor, retry later

@@ -12,8 +12,10 @@ from hermes_cli import kanban_comment_archive as ca, kanban_db as kb, kanban_db_
 from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_drift as drift, kanban_linear_out as lo
 from tests.hermes_cli import test_kanban_linear_drift as dr
 from tests.hermes_cli.test_kanban_comment_archive import AS_OF, _archive, _comments, _moved, _open, _run, _spoil, _undated
-from tests.hermes_cli.test_kanban_linear_reenrol import CONTINUES, _rows, _unenrol
-from tests.hermes_cli.test_kanban_linear_split_index import _board, _cold
+from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_person_edits import KEY as PERSON_TEXTS, lift
+from tests.hermes_cli.test_kanban_linear_reenrol import CONTINUES, _rows, _take_out, _unenrol
+from tests.hermes_cli.test_kanban_linear_split_index import ATTR, _board, _cold
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
@@ -32,10 +34,10 @@ def _synced():
     return step
 
 
-def _make(tmp_path, monkeypatch, extra=AS_OF + CONTINUES, profile="split"):
+def _make(tmp_path, monkeypatch, extra=AS_OF + CONTINUES, profile="split", without="\0"):
     fake = _board(tmp_path, monkeypatch, [1, 3, 2], extra=extra)
     config = kb.kanban_home() / "config.yaml"
-    config.write_text(config.read_text().replace("enrollment_profile: split", f"enrollment_profile: {profile}"))
+    config.write_text(config.read_text().replace("enrollment_profile: split", f"enrollment_profile: {profile}").replace(without, ""))
     _synced()
     _close(HELD, ALSO)
     _synced()
@@ -128,8 +130,20 @@ def _open_child(conn, cid):
     conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, 'derived-from')", (HELD, OPEN))
 
 
+def _deletion_unsent(conn, cid):
+    """Edited, then deleted: capture keeps the row, and its queue entry waits."""
+    _edited(conn, cid)
+    conn.execute("DELETE FROM task_comments WHERE id = ?", (cid,))
+
+
+def _deletion_in_conflict(conn, cid):
+    _deletion_unsent(conn, cid)
+    conn.execute("DELETE FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (str(cid),))
+    conn.execute("INSERT INTO kanban_linear_out_conflict (kind, key, generation, reason) VALUES ('comment', ?, 1, 'x')", (str(cid),))
+
+
 @pytest.mark.parametrize("change", [_edited, _no_receipt, _unconfirmed, _other_text_same_receipt, _queued_again, _new_comment, _in_conflict,
-                                    _card_edited, _from_a_person, _second_issue, _open_child])
+                                    _card_edited, _from_a_person, _second_issue, _open_child, _deletion_unsent, _deletion_in_conflict])
 def test_a_card_with_anything_linear_may_not_hold_stays_whole(fake, change):
     with _open(write=False) as conn:
         cid = conn.execute("SELECT MIN(id) FROM task_comments WHERE task_id = ?", (HELD,)).fetchone()[0]
@@ -161,6 +175,10 @@ def test_the_age_is_one_setting(fake, monkeypatch):
     assert _run("run")["cards"] == 2 and _moved() == [HELD, ALSO]
 
 
+def test_a_cutoff_of_zero_is_a_cutoff(fake):
+    assert _run("run", "--closed-before", "0")["eligible"] == 0 and _moved() == []
+
+
 # --- a card that is needed again -------------------------------------------------------------------------------------------
 def test_a_reopened_card_queues_no_comment_linear_holds(fake):
     before = _comments()
@@ -172,6 +190,19 @@ def test_a_reopened_card_queues_no_comment_linear_holds(fake):
     assert {int(key) for key, in _queued()} == {row[0] for row in now[HELD][3:]}   # what the reopen wrote itself
     _synced()
     assert len(fake.comments) == 6 + len(now[HELD][3:])
+
+
+def test_older_code_that_queues_every_restored_comment_sends_none(fake, monkeypatch):
+    """Mixed versions: a process from before this change writes them back and settles none. The next sync reads and confirms."""
+    before = _comments()
+    _run()
+    with monkeypatch.context() as m:
+        m.setattr(cp, "proven_comments", lambda *args, **kwargs: set())
+        _run("restore", HELD)
+    assert len(_queued()) == 3
+    since = len(fake.http)
+    _synced()
+    assert not _sent(fake, since) and _queued() == [] and len(fake.comments) == 6 and _comments()[HELD] == before[HELD]
 
 
 def test_a_reopen_is_refused_by_name_when_the_archive_lost_them(fake):
@@ -242,6 +273,101 @@ def test_a_moved_comment_deleted_in_linear_is_sent_again(tmp_path, monkeypatch, 
     assert step["exit"] == 0 and "staged=4 comments=4 active_links=1" in step["stdout"], step
 
 
+def test_the_dry_run_sends_a_deleted_moved_comment_as_the_sync_does(tmp_path, monkeypatch, all_assignees_spawnable):
+    board = dr.Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n")
+    board.status(board.parent, "done")
+    _close(board.card)
+    assert board.sync()["exit"] == 0 and _run()["cards"] == 1
+    dr._delete_comment(board)
+    dry = board.sync("--dry-run")
+    assert "would send cards=0 comments=1 " in dry["stdout"] and "append_only" not in dry["stdout"], dry
+    assert _moved() == [board.card] and "would send" not in board.sync()["stdout"] and len(board.fake.comments) == 4
+
+
+def test_the_attribution_upgrade_is_refused_while_moved_comments_need_it(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = _make(tmp_path, monkeypatch, without=ATTR)
+    _run()
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text() + ATTR)
+    since, step = len(fake.http), cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 3 and f"{HELD}, {ALSO} are in kanban-archive.db" in step["stdout"], step
+    assert "`hermes kanban comment-archive restore --all`" in step["stdout"] and "confirmed" not in step["stdout"], step
+    assert not _sent(fake, since) and "AttachmentCreate" not in fake.http[since:]
+    _run("restore", "--all")
+    step = cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 0 and "upgraded=6 already=0 " in step["stdout"], step
+    assert _run()["cards"] == 2   # with author and time now: nothing left to upgrade
+    step = cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    _archive().unlink()
+    assert "cannot" not in (step := cli("linear-sync", "--attribution-upgrade"))["stdout"] and step["exit"] == 3, step
+
+
+# --- the archive is away for a while ------------------------------------------------------------------------------------------
+def _issue(card):
+    with _open() as conn:
+        return dr._rid(conn, "card", card)
+
+
+def _their_text(fake):
+    cid = next(c["id"] for c in fake.comments.values() if c["issue"] == _issue(HELD))
+    was = fake.comments[cid]["body"]
+    fake.person_comment_edit(cid, "their text")
+    return lambda: fake.comments[cid]["body"] == was
+
+
+def _their_move(fake):
+    fake.person_edit(_issue(HELD), state="state-todo")
+    return lambda: _rows(f"SELECT status FROM tasks WHERE id = '{HELD}'") == [("todo",)]
+
+
+def _their_relation(fake):
+    fake.person_blocks(_issue(OPEN), _issue(HELD))
+    return lambda: _rows("SELECT parent_id, child_id FROM task_links") == [(HELD, OPEN)]
+
+
+@pytest.mark.parametrize("change, says", [(_their_text, "poll: failed: "), (_their_move, "poll: failed: "),
+                                          (_their_relation, "relations: failed: ")])
+def test_what_a_person_did_waits_for_the_archive(tmp_path, monkeypatch, all_assignees_spawnable, change, says):
+    """No rule of the card refused it: nothing is answered, and it is taken in once the archive is back."""
+    lift(monkeypatch)
+    more = PERSON_TEXTS + f"        person_moves: [{PERSON}]\n        person_relations: [{PERSON}]\n"
+    fake = _make(tmp_path, monkeypatch, AS_OF + CONTINUES + more)
+    _run()
+    _synced()
+    cursor, keep, count = _rows("SELECT cursor FROM linear_in_state"), _archive().read_bytes(), len(fake.comments)
+    done = change(fake)
+    _archive().unlink()
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and f"{says}CommentsNotMoved: the comments of {HELD} " in step["stdout"], step
+        assert not done() and len(fake.comments) == count
+        if change is _their_text:
+            assert "checkpoint: confirmed" not in step["stdout"], step
+            assert _rows("SELECT cursor FROM linear_in_state") == cursor
+    if change is _their_text:
+        step = cli("linear-unenrol")
+        assert step["exit"] == 3 and "nothing unenrolled" in step["stdout"], step
+    _archive().write_bytes(keep)
+    assert cli("linear-sync")["exit"] == 0 and done()
+    _synced()
+
+
+def test_a_deleted_moved_comment_waits_for_the_archive(tmp_path, monkeypatch, all_assignees_spawnable):
+    board = dr.Board(tmp_path, monkeypatch, extra="        checkpoint_as_of: true\n")
+    board.status(board.parent, "done")
+    _close(board.card)
+    assert board.sync()["exit"] == 0 and _run()["cards"] == 1
+    dr._delete_comment(board)
+    keep = _archive().read_bytes()
+    _archive().unlink()
+    step = board.sync()
+    assert step["exit"] == 3 and "poll: failed: CommentsNotMoved: " in step["stdout"], step
+    assert "checkpoint: confirmed" not in step["stdout"] and len(board.fake.comments) == 3
+    _archive().write_bytes(keep)
+    assert board.sync()["exit"] == 3 and len(board.fake.comments) == 4 and board.sync()["exit"] == 0
+
+
 # --- a roll back and a second enrolment --------------------------------------------------------------------------------------
 def test_a_roll_back_and_a_second_enrolment_lose_and_repeat_nothing(fake, tmp_path, monkeypatch):
     before = _comments()
@@ -299,3 +425,21 @@ def test_an_archive_row_of_another_card_is_not_written_back(fake):
     step = cli("linear-sync")
     assert step["exit"] == 2 and f"{ca.ENROL_MISSING}:{HELD}/{cid}" in step["stderr"], step
     assert not _rows(f"SELECT 1 FROM task_comments WHERE id = {cid}")
+
+
+@pytest.mark.parametrize("cells", [{"task_id": OPEN}, {"body": "of another board"}])
+def test_an_archive_row_no_receipt_here_is_of_is_not_written_back(fake, cells):
+    """The board has no row, no mark and nothing kept of the comment: only its receipt says whose it was, and which text."""
+    _unenrol()
+    rows = _take_out(HELD, archive=False)
+    with ca._archive(_archive(), write=True) as arch:
+        ca._store(arch, list(rows[0]), [{**rows[0], **cells}, *rows[1:]], 1)
+    before, since = _comments(), len(fake.http)
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 1 comment(s) " in step["stderr"], step
+    assert _comments() == before and not _sent(fake, since)
+    _archive().unlink()
+    with ca._archive(_archive(), write=True) as arch:
+        ca._store(arch, list(rows[0]), rows, 1)
+    _synced()
+    assert len(_comments()[HELD]) == 3 and len(fake.comments) == 6
