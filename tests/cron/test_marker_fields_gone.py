@@ -176,7 +176,9 @@ def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch,
     job = jobs.get_job(jid)
     assert not job.get('fire_claim')
     assert job['next_run_at'] == (SLOT if case == 'none' else ahead)
-    if case != 'restart_requeue':  # that one is run again by its own request
+    monkeypatch.setattr(executions, '_PROCESS_ID', 'the next boot')
+    executions.recover_interrupted_executions()
+    if case not in ('restart_requeue', 'one-shot'):  # run again by its own request; still on the slot it never used
         assert _dispatch() == ([jid] if case == 'none' else [])
 
 
