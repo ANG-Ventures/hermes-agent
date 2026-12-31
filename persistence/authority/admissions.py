@@ -149,7 +149,7 @@ class AdmissionRecord:
 class ClaimedAdmission(AdmissionRecord):
     """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores. ``batch`` is the claimed siblings (``claim(batch=...)``) in FIFO order, each a ``ClaimedAdmission`` with its own ``queued_owner_epoch`` and an empty ``batch``.
 
-    ``turn_id`` names the turn record the claim began (``claim(turn_cause=...)``), on the head only; ``None`` when none was asked for.
+    ``turn_id`` names the turn record the claim began (``claim(turn_cause=...)``), on the head only; ``None`` when none was asked for or it could not be written.
 
     A grouped claim is one execution: every member is started under the same ``(owner_epoch, generation)`` on the same target, and that shared generation is the durable group key. ``return_claim``, ``settle``, ``mark_unknown``, ``recover`` and ``resolve_unknown`` addressed to ANY member move every member of its execution (the started or unknown rows on its target at its generation) together in one transaction.
     """
@@ -533,10 +533,12 @@ class AdmissionRepository(Protocol):
 
     # Writes
 
-    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, resumes_hold: bool = False, inherits_hold_from: str | None = None, hold_result: AdmissionHold | None = None, facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
+    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, resumes_hold: bool = False, moves: str | None = None, hold_result: AdmissionHold | None = None, facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         """Admit one input; the bool is ``created``.
 
-        The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``inherits_hold_from`` (a session whose queue hold names this request id: a route wake moved here), and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
+        The session's queue hold (:meth:`hold_queue`) changes only in the write that creates the row: a ``replaces``, ``supersedes`` or ``fold`` of a held request holds this request too, as does ``moves`` when the hold of the session that row leaves names this request id, and ``resumes_hold`` (a person's new input) releases the hold unless an ``unknown`` admission is pending on the session or an ``unknown`` worker on its runtime lineage. An exact replay changes neither. ``hold_result`` (:class:`AdmissionHold`) receives that write's hold outcome.
+
+        ``moves`` is the queued row of another session that this input moves here (a route wake after a reset): it is cancelled in this write, also when the input is an exact replay, so a refusal leaves it queued where it was. A row of another principal or request, or already on this session, is ``admission_conflict``; one no longer queued is ``stale_generation``. The queue limit does not refuse a moved row.
 
         ``facts`` are stored in the same write. A queued row of this session with the same ``coalesce_key`` is cancelled, as ``supersedes`` cancels one, and the new row takes its place and its hold. So each sender keeps its own receipt and its exact retry: the second's shows a new queued row (``created`` True), the first's a cancelled one. A claim returned, or an unread steer, whose key was admitted again meanwhile goes back beside that row until the next admission with the key. A new row that sorts ahead of a held row is held too, and where any row has facts, a held row's place stays stopped whatever replaces the row in it: a row that waited behind it and would now run first is held (:func:`overtakes_hold`).
 
@@ -546,13 +548,17 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
         """Start the first queued row in :func:`claim_order` with its ``batch`` siblings (:func:`batch_after`): a redirect starts alone, but in a queue without any facts takes the rows admitted after it.
 
         ``batch`` is the exact ordered ids of the queued admissions right after ``head`` that this execution takes too; a non-empty ``batch`` needs ``head`` to name an admission, distinct ids and no ``head`` among them, else ``invalid_params`` (checked before the epoch).
         Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; the queued rows after it must begin with exactly ``batch`` in order (a cancelled, steered, moved or missing sibling, or one :func:`batch_after` does not let start with the head) else ``False``, claiming nothing; an empty queue is ``None``; a head or sibling whose request id the session's queue hold names refuses ``queue_held``, claiming nothing. The claim bumps ``runtime_generation`` once and starts the head and every sibling under ``epoch`` at that generation.
 
-        ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``); a store error there claims nothing. ``None`` begins none.
+        ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``). A record that cannot be written is logged and never refuses the claim: ``turn_id`` is then ``None``. ``None`` begins none.
+
+        ``resume_of`` requires a resume claim and a prior epoch's interrupted execution on this session,
+        resolved without a reply, result or personal stop. Otherwise refuse ``invalid_params``. The store
+        derives the attempt from that turn, never from the caller.
         """
         ...
 

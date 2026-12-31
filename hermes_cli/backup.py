@@ -13,11 +13,10 @@ import sys
 import tempfile
 import time
 import zipfile
-import zlib
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from hermes_constants import (
     LOCAL_RUNTIME_ROOT_DIRS, _get_platform_default_hermes_home, get_default_hermes_root, get_hermes_home,
@@ -29,18 +28,21 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
-from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
+from hermes_cli.backup_atomic import (
+    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, kept_incomplete,
+    KEPT_INCOMPLETE_NAME, manual_backup_destination, publish_private_tree, salvage_path)
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_snapshot_prune import beyond_slots, contained, prune_automatic_snapshots
+from hermes_cli.backup_leave_out import manifest_record, names_to_leave_out, say_left_alone
+from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
-    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_import_staging, is_proxy_token_path, profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
@@ -496,17 +498,6 @@ _EXCLUDED_PREFIXES = (
 # backup-side exclusions.
 _IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
 
-try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
-    import lzma
-    _LZMA_ERRORS: tuple[type[BaseException], ...] = (lzma.LZMAError,)
-except ImportError:  # pragma: no cover
-    _LZMA_ERRORS = ()
-
-# What reading a member's data raises when the archive itself is bad (a bzip2 bad stream and a
-# media read error are OSError, caught alongside): bad deflate stream, bad CRC, truncated stream.
-_ZIP_MEMBER_READ_ERRORS: tuple[type[BaseException], ...] = (
-    zipfile.BadZipFile, zlib.error, EOFError, *_LZMA_ERRORS)
-
 # zipfile.open() drops Unix mode bits on extract; restore tightens these to 0600.
 # vault.key / vault.json.enc: the local credential vault (agent/vault_store.py)
 # IS included in backups (user-entered secrets, not regenerable — unlike the
@@ -668,7 +659,7 @@ def _is_link_path(path: Path) -> bool:
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
     parts = rel_path.parts
-    if _in_excluded_root_dir(rel_path):
+    if _in_excluded_root_dir(rel_path) or is_import_staging(rel_path.name):  # a file: a killed import's copy
         return True
     # Prefix-excluded dirs are matched on ANCESTOR components only: a regular file whose own
     # name starts with ``chrome-`` is preserved.
@@ -701,6 +692,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
     shared by ``hermes backup`` and the pre-update path so they can never drift.
     """
     sweep_backup_folders(hermes_root, out_path.parent, _PRE_UPDATE_BACKUPS_DIR)
+    own_archives = {path.resolve() for path in (out_path, *kept_incomplete(out_path))}
     # Innermost enclosing git checkout of the current dir: (its rel parts, clean tracked paths or None).
     checkouts: list[tuple] = []
     for dirpath, dirnames, filenames in os.walk(hermes_root, followlinks=False):
@@ -739,7 +731,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             if _is_non_regular_path(fpath):
                 continue
             with suppress(OSError, ValueError):
-                if fpath.resolve() == out_path.resolve():
+                if fpath.resolve() in own_archives:
                     continue
             yield fpath, rel
 
@@ -1163,8 +1155,13 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
+    def _publish_path() -> Path:
+        nonlocal out_path
+        out_path = manual_backup_destination(archive_path, out_path, errors)
+        return out_path
+
     files_to_add, cron_homes = _split_cron_pairs(files_to_add)
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
+    with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.comment = left_out = left_out_record(hermes_root)
         # ``--routines-paused``: the names of the jobs paused in the archive's copies (None: archive them as they are).
@@ -1283,28 +1280,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 
 
 # --- Import ---
-
-def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
-    """Return ``"<member>: <error>"`` for every member whose data does not decompress or
-    fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
-    held in memory.
-
-    ``is_zipfile()``/``namelist()`` only read the central directory, so an archive with a
-    rotten member passes them and the damage surfaces as ``zlib.error``/``BadZipFile`` in
-    the middle of the restore, after earlier members already replaced the user's files
-    (#121258). Not ``zf.testzip()``: it lets ``zlib.error`` escape and names at most the
-    first bad member.
-    """
-    bad: list[str] = []
-    for member in members:
-        try:
-            with zf.open(member) as src:
-                while src.read(1 << 20):  # CRC is checked when the stream hits EOF
-                    pass
-        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-            bad.append(f"{member}: {exc}")
-    return bad
-
 
 def _import_skipped(rel: str, root: Path = Path()) -> bool:
     """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
@@ -1835,7 +1810,7 @@ def _zip_cron_pairs(zf: zipfile.ZipFile, hermes_root: Path, homes: list[tuple[st
                 names = store_pair.capture(hermes_root.joinpath(*home), staged, identity=read_from)
                 if paused_names is not None and names:
                     from hermes_cli.backup_keep_host.policy import pause_staged_pair
-                    names = pause_staged_pair(Path(tmp), paused_names)
+                    names = pause_staged_pair(Path(tmp), paused_names, hermes_root.joinpath(*home))
             except (OSError, ValueError, RuntimeError) as exc:
                 on_error(rel_cron / store_pair.JOBS_NAME, exc)  # neither half archived
                 continue
@@ -1890,7 +1865,6 @@ _PRE_UPDATE_PREFIX = "pre-update-"
 _PRE_UPDATE_DEFAULT_KEEP = 5
 _PRE_MIGRATION_PREFIX = "pre-migration-"
 _PRE_MIGRATION_DEFAULT_KEEP = 5
-_INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
 
 
 def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) -> int:
@@ -1900,7 +1874,8 @@ def _prune_prefixed_zips(backup_dir: Path, prefix: str, keep: int, what: str) ->
     """
     backups = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
                             and p.suffix.lower() == ".zip"
-                            and not p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
+                            and not p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX)
+                            and not KEPT_INCOMPLETE_NAME.fullmatch(p.name))
     return _prune_oldest(backups, keep, Path.unlink, what)
 
 
@@ -1911,7 +1886,7 @@ def _prune_incomplete_zips(backup_dir: Path, prefix: str, what: str) -> int:
     otherwise pile up without bound.
     """
     salvage = _newest_first(backup_dir, lambda p: p.is_file() and p.name.startswith(prefix)
-                            and p.name.lower().endswith(_INCOMPLETE_ZIP_SUFFIX))
+                            and p.name.lower().endswith(INCOMPLETE_ZIP_SUFFIX))
     return _prune_oldest(salvage, 1, Path.unlink, f"incomplete {what}")
 
 
@@ -1969,17 +1944,30 @@ def create_quick_snapshot(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    failed_dbs: Optional[list[str]] = None,
+    leave_out: Iterable[str] = (),
 ) -> Optional[str]:
-    """Create one atomic quick snapshot while holding the shared backup slot."""
+    """Create one atomic quick snapshot while holding the shared backup slot. *failed_dbs* takes the name of each
+    database it holds no good copy of, also when it kept nothing. *leave_out*: entries of ``_QUICK_STATE_FILES`` not
+    to open or copy; ``ValueError``, before any work, for any other name."""
+    skipped = names_to_leave_out(leave_out, _QUICK_STATE_FILES)
     home = hermes_home or get_hermes_home()
     with _backup_operation_lock(home):
-        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
+        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size,
+                                             failed_dbs=[] if failed_dbs is None else failed_dbs, skipped=skipped)
 
 
-def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
-    """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
+def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str], left_out: list[str]) -> bool:
+    """:func:`_snapshot_db`, a failure named in *failed_dbs*: the snapshot is then incomplete. True when there is a copy to
+    keep. A database not named ``*.db`` is no live store but an old copy beside one (``kanban.db.corrupt.<hash>.bak``): it
+    is named in *left_out* and not kept, since a restore refuses a whole snapshot that lists one damaged database."""
     if _snapshot_db(src, dst) and restorable_store_copy(src, dst):
         return True
+    if src.suffix != ".db":
+        dst.unlink(missing_ok=True)
+        left_out.append(rel)
+        print(f"  ⚠ Snapshot: {rel} cannot be read as a database and is left out; the file itself stays where it is")
+        return False
     failed_dbs.append(rel)
     if dst.exists():
         return True
@@ -1994,6 +1982,8 @@ def _create_quick_snapshot_locked(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    *, failed_dbs: list[str],  # filled: present *.db that could not be snapshotted
+    skipped: list[str],  # left out because the caller asked
 ) -> Optional[str]:
     """Create a quick state snapshot of critical files.
 
@@ -2057,14 +2047,17 @@ def _create_quick_snapshot_locked(
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
-    failed_dbs: list[str] = []  # present *.db that could not be snapshotted
+    left_out: list[str] = []  # unreadable old copies beside a database: named, and no fault of the snapshot
     # #68805: track protected DB files skipped for size — they are snapshot
     # incompleteness just like a failed copy, so pruning must be suppressed
     # to preserve the older complete snapshot that may contain the only
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # then what sessions/ holds beside it
+    if skipped:
+        print(f"  Snapshot: left out on request: {', '.join(skipped)}")
+    wanted = [rel for rel in _QUICK_STATE_FILES if rel not in skipped]
+    for rel in quick_snapshot_entries(wanted, home, manifest, failed_dbs):  # then what sessions/ holds
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2092,17 +2085,14 @@ def _create_quick_snapshot_locked(
         src = home / rel
         if not src.exists():
             continue
-
         if src.is_dir():
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
             for sub in src.rglob("*"):
-                if not sub.is_file():
-                    continue
                 sub_rel = sub.relative_to(home).as_posix()
                 # Only the board databases + their metadata are needed to restore a board.
-                if quick_walk_leaves_out(sub, sub_rel):
+                if quick_walk_leaves_out(sub, sub_rel, failed_dbs):
                     continue
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
@@ -2113,7 +2103,7 @@ def _create_quick_snapshot_locked(
                 try:
                     # Through backup(): the gateway may hold the board open, with a WAL.
                     if is_database_file(sub):
-                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs):
+                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs, left_out):
                             continue
                     else:
                         shutil.copy2(sub, dst)
@@ -2135,7 +2125,7 @@ def _create_quick_snapshot_locked(
 
         try:
             if src.suffix == ".db":
-                if not _snapshot_named(src, dst, rel, failed_dbs):
+                if not _snapshot_named(src, dst, rel, failed_dbs, left_out):
                     continue
             else:
                 shutil.copy2(src, dst)
@@ -2147,17 +2137,9 @@ def _create_quick_snapshot_locked(
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
         # (#68474). Surface this on stdout where operators actually look.
-        print(
-            "  ⚠ CRITICAL: could not snapshot DB file(s): "
-            + ", ".join(failed_dbs)
-        )
-        print(
-            f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}"
-        )
-        logger.error(
-            "Quick snapshot failed to capture DB file(s): %s",
-            ", ".join(failed_dbs),
-        )
+        print("  ⚠ CRITICAL: could not snapshot DB file(s): " + ", ".join(failed_dbs))
+        print(f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}")
+        logger.error("Quick snapshot failed to capture DB file(s): %s", ", ".join(failed_dbs))
 
     if not manifest:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2178,8 +2160,9 @@ def _create_quick_snapshot_locked(
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
         "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
+        "databases": [rel for rel in manifest if is_database_file(staging_dir / rel)],  # a damaged header says it no more
         "failed_dbs": failed_dbs, "unrestorable": named_snapshot_faults(staging_dir, manifest),
-        "oversized_skipped": oversized_skipped,
+        "oversized_skipped": oversized_skipped, "left_out": left_out, **manifest_record(skipped),
     }
     with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -2330,7 +2313,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home, snap_dir)):
+        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home, snap_dir,
+                                                       meta.get("databases", ()))):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2365,6 +2349,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 incomplete = True  # whatever the file is: a restore that left one out is not a restore of the snapshot
                 print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
         sessions_failed = state.set_aside() if state_restored else state.files_without_state(files)
+    say_left_alone(meta)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not incomplete and not sessions_failed
@@ -2710,22 +2695,6 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _newest_mtime(path: Path) -> Optional[float]:
-    """Newest lstat mtime over path and everything under it; None when any entry is unreadable."""
-    try:
-        newest = path.lstat().st_mtime
-        for dirpath, dirnames, filenames in os.walk(path, onerror=_raise_walk_error):
-            for name in dirnames + filenames:
-                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
-    except OSError:
-        return None
-    return newest
-
-
-def _raise_walk_error(exc: OSError) -> None:
-    raise exc
-
-
 def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_S, now: Optional[float] = None) -> int:
     """Remove ``.<id>.<pid>.partial`` staging dirs left by a killed quick snapshot. Returns count deleted.
 
@@ -2762,10 +2731,13 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
     return deleted
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[str]:
-    """Remove the oldest quick snapshots beyond ``keep`` sound ones (``beyond_slots``), whoever took them; return their ids."""
+def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, new_id: Optional[str] = None) -> list[str]:
+    """Remove the oldest quick snapshots beyond ``keep`` sound ones (``beyond_slots``), whoever took them; return their ids.
+    A folder without a manifest is no snapshot: it takes no slot and stays. ``new_id``, just saved, has the first slot."""
     _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
-    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial"))
+    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
+                         and (d / "manifest.json").exists())
+    dirs.sort(key=lambda d: d.name != new_id)  # stable; by name alone a renamed snapshot sorts before every date
     deleted = []
     for d in beyond_slots(dirs, keep):
         try:
@@ -2786,7 +2758,7 @@ def _rotate_quick_snapshots(root: Path, new_id: str, label: Optional[str], keep:
         logger.warning("Snapshot is incomplete: DB(s) failed to capture: %s; oversized: %s — preserving older "
                        "complete snapshots as recovery source", failed_dbs, oversized)
     if keep is None:
-        _prune_quick_snapshots(root)
+        _prune_quick_snapshots(root, new_id=new_id)
     else:
         prune_automatic_snapshots(root, new_id, label, keep)
 
@@ -2800,21 +2772,28 @@ def cmd_backup(args) -> None:
     """``hermes backup``: a full backup, or ``--quick`` a state snapshot."""
     if getattr(args, "quick", False):
         run_quick_backup(args)
+    elif getattr(args, "leave_out", None):
+        print("hermes backup: --leave-out needs --quick; nothing was backed up", file=sys.stderr)
+        raise SystemExit(2)
     elif not run_backup(args):
         raise SystemExit(1)  # archive written but incomplete: never shell-success for a timer
 
 
 def run_quick_backup(args) -> None:
-    """CLI entry point for hermes backup --quick."""
-    label = getattr(args, "label", None)
-    snap_id = create_quick_snapshot(label=label)
+    """CLI entry point for hermes backup --quick. Exits 1 when a database was left out; the rest is kept."""
+    failed_dbs: list[str] = []
+    snap_id = create_quick_snapshot(label=getattr(args, "label", None), failed_dbs=failed_dbs,
+                                    leave_out=getattr(args, "leave_out", None) or ())
     if snap_id:
         print(f"State snapshot created: {snap_id}")
         snaps = list_quick_snapshots()
         print(f"  {len(snaps)} snapshot(s) stored in {display_hermes_home()}/state-snapshots/")
         print(f"  Restore with: /backup snapshot restore {snap_id}")
-    else:
+    elif not failed_dbs:
         print("No state files found to snapshot.")
+    if failed_dbs:
+        print(f"Quick backup incomplete, no good copy of database(s): {', '.join(failed_dbs)}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -2859,8 +2838,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
     # complete run would prune the last complete backups by count) and, because the partial is
     # published straight there, never clobbers a previous good backup at ``out_path``. A run where
     # every entry failed salvages nothing, so its empty archive is discarded rather than kept.
-    salvage_path = out_path.with_name(out_path.stem + _INCOMPLETE_ZIP_SUFFIX)
-
     published: Optional[Path] = None
 
     def _publish_path() -> Optional[Path]:
@@ -2869,7 +2846,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         if not errors:
             published = out_path
         elif len(errors) - len(linked) < len(files_to_add):
-            published = salvage_path
+            published = salvage_path(out_path)
         return published
 
     archive_started = time.monotonic()
@@ -2899,7 +2876,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
             "automatic backup phase=archive status=incomplete duration_ms=%.1f files=%d errors=%d "
             "bytes=%d salvage=%s skipped=%s",
             (time.monotonic() - archive_started) * 1000, len(files_to_add), len(errors), zip_size,
-            salvage_path, _capped_errors())
+            published, _capped_errors())
         return None
 
     logger.info("automatic backup phase=archive status=complete duration_ms=%.1f files=%d bytes=%d",

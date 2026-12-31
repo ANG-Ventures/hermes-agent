@@ -52,12 +52,15 @@ class CLIBacktrackMixin:
         prompt gives what the user typed: the vision note or attach hint the model got is dropped,
         and the image is not re-attached (an armed edit sends text only)."""
         from session_rules.turns import user_originated_turn_view, typed_prompt_content
+        from session_rules.origin import reader_batch
         from agent.image_routing import split_image_notes
         from hermes_cli.cli_session_mixin import _user_turn_indices
         history = self.conversation_history or []
         prompts = []
-        for index in _user_turn_indices(history):
-            view = user_originated_turn_view(history[index]) or {}
+        indices = _user_turn_indices(history)
+        with reader_batch():
+            views = [user_originated_turn_view(history[index]) or {} for index in indices]
+        for index, view in zip(indices, views):
             text = self._undo_content_to_text(typed_prompt_content(view.get("content"), history[index]))
             prompts.append(split_image_notes(text)[0])
         return prompts

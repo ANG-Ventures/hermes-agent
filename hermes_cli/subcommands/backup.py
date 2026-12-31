@@ -13,6 +13,16 @@ def _non_negative_keep(value: str) -> int:
     return int(value)
 
 
+def _quick_state_file(value: str) -> str:
+    from hermes_cli.backup import _QUICK_STATE_FILES
+    from hermes_cli.backup_leave_out import names_to_leave_out
+    try:
+        names_to_leave_out([value], _QUICK_STATE_FILES)
+    except ValueError as exc:
+        raise ArgumentTypeError(str(exc)) from exc
+    return value
+
+
 def build_backup_parser(subparsers, *, cmd_backup: Callable) -> None:
     """Attach the ``backup`` subcommand to ``subparsers``."""
     backup_parser = subparsers.add_parser(
@@ -28,6 +38,10 @@ def build_backup_parser(subparsers, *, cmd_backup: Callable) -> None:
         help="Quick snapshot: only critical state files (config, state.db, .env, auth, cron)")
     backup_parser.add_argument(
         "-l", "--label", help="Label for the snapshot (only used with --quick)")
+    backup_parser.add_argument(
+        "--leave-out", action="append", type=_quick_state_file, metavar="NAME",
+        help="With --quick: do not copy this state file (such as state.db), because you already hold a good copy of "
+             "it. Repeatable. The snapshot's manifest names it, and a restore leaves the home's own file alone")
     backup_parser.add_argument(
         "-k", "--keep", type=_non_negative_keep, default=3, metavar="N",
         help="After a full backup, delete older hermes-backup-*.zip files in the output "

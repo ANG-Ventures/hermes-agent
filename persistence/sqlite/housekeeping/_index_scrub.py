@@ -11,6 +11,10 @@ A merge drops delete markers only when it writes to the last level of the index.
 segments that share a level are merged into the next one, which need not be the last: ``spread_segments`` first gives
 the index a layout that FTS5 merges into a new last level.
 
+That new level is there to stay: FTS5 adds one or two per merge of a whole index and takes none away before the index is
+rebuilt, up to 65. Its automatic merge may write 64 pages for each of them inside one message's commit, so
+``_drop_empty_levels`` takes the empty ones out of the index's structure record.
+
 FTS5's own ``secure-delete`` option is not used: it held the write lock 8 to 10 s for a 40-message chat, and an SQLite
 before 3.42 cannot read an index it touched.
 """
@@ -50,6 +54,11 @@ WAL_BYTES_MAX = 64 << 20
 FREE_BYTES_MIN = 256 << 20
 #: How long emptying the ``-wal`` may hold other writers up while it waits for a reader.
 _CHECKPOINT_WAIT_MS = 20
+#: Levels of an index when a pass begins its merge, which adds two. 13 is what FTS5 builds by itself in a store of 2.5 GB:
+#: on a lower level the merged segment, nearly the whole index, would meet newer ones and be rewritten more often.
+LEVELS_KEPT = 11
+#: Whether this process has said that it could not take the empty levels out of an index (``_trim_levels``).
+_trim_failure_logged = False
 #: A filler row's text: a few leaf pages in the index of either tokenizer, while its delete marker takes one.
 _FILLER = "xxx " * 10_000
 
@@ -59,15 +68,80 @@ def _present(conn) -> list[str]:
     return [table for table in _FTS_TABLES if table in names]
 
 
+def _varint(block: bytes, at: int) -> tuple[int, int]:
+    """The SQLite varint at *at* -> (its value, where the next one starts). None in a structure record is 9 bytes long."""
+    value = 0
+    while block[at] & 128:
+        value, at = value << 7 | block[at] & 127, at + 1
+    return value << 7 | block[at], at + 1
+
+
+def _drop_empty_levels(conn, table: str) -> None:
+    """Take empty levels out of the structure record of *table*, the highest first, down to ``LEVELS_KEPT`` levels. FTS5
+    has no command for it. The order of the levels, which is the age of their segments, stays, and so does a merge that
+    is open: neither its level nor the next one is empty. FTS5 reads the record again after a ``'merge'`` command, so
+    this comes right after one; a connection that still had the old record would only bring the empty levels back.
+
+    The record: a 4-byte cookie, then varints: levels, segments, a write counter, and for each level its merging and
+    all its segments and three numbers for each of these. The layout of an index of another kind is left alone, and a
+    record that does not read as this one to its last byte raises ``ValueError`` or ``IndexError``, unwritten."""
+    block, = conn.execute(f"SELECT block FROM {table}_data WHERE id=10").fetchone()
+    if block[4:8] == b"\xff\0\0\1":  # a contentless index that takes deletes
+        return
+    count, start = _varint(block, 4)
+    total, at = _varint(block, start)
+    _written, at = _varint(block, at)
+    head, levels, found = block[start:at], [], 0
+    for _level in range(count):
+        begin = at
+        _merging, at = _varint(block, at)
+        segments, at = _varint(block, at)
+        found += segments
+        for _number in range(3 * segments):
+            _value, at = _varint(block, at)
+        levels.append(block[begin:at])
+    if at != len(block) or found != total:
+        raise ValueError(f"{len(block) - at} bytes after the last level, {found} segments for {total}")
+    for n in reversed(range(count)):
+        if len(levels) > LEVELS_KEPT and levels[n] == b"\0\0":
+            del levels[n]
+    if len(levels) > 127:  # the count is written as one byte; FTS5 itself stops at 65
+        raise ValueError(f"{len(levels)} levels")
+    if len(levels) < count:
+        conn.execute(f"UPDATE {table}_data SET block=? WHERE id=10",
+                     (block[:4] + bytes([len(levels)]) + head + b"".join(levels),))
+
+
+def _trim_levels(conn, table: str) -> None:
+    """``_drop_empty_levels``, but a failure leaves the index as it is and the caller goes on: more levels make later
+    writes slow, while a pass that stops here keeps the words of a deleted chat. An SQLite in defensive mode, for one,
+    refuses every write to an index's own tables."""
+    global _trim_failure_logged
+    try:
+        _drop_empty_levels(conn, table)
+    except Exception as exc:
+        if not conn.in_transaction:  # a full disk or an I/O error ended it: what follows would commit by itself
+            raise
+        if not _trim_failure_logged:
+            _trim_failure_logged = True
+            logger.warning("Could not take the empty levels out of the search index %s (%s: %s). The words of deleted "
+                           "sessions are cleared all the same; messages written meanwhile can be slow. Said once per "
+                           "process", table, type(exc).__name__, exc)
+
+
 def spread_segments(conn, table: str) -> None:
     """Leave the segments of *table* on two levels at least, whatever levels they were on, inside the caller's write
     transaction: the next ``'optimize'`` or negative ``'merge'`` then puts all of them into a merge to a new last level.
 
     A filler row is written, merged for a page and deleted. Its marker is a new segment on the first level. What the
     merge finished is on a higher one, and longer than the marker, else FTS5 would move it down beside it; what it did
-    not finish spans two levels. Message ids start at 1, so row 0 is free."""
+    not finish spans two levels. Message ids start at 1, so row 0 is free.
+
+    The levels are trimmed before the filler is deleted: in the inline layout that delete has the connection read the
+    structure record and keep it, and the next merge would write the old one back."""
     conn.execute(f"INSERT INTO {table}(rowid, content) VALUES(0, ?)", (_FILLER,))
     conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', -1)")
+    _trim_levels(conn, table)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (f"{table}_content",)).fetchone():  # the inline layout
         conn.execute(f"DELETE FROM {table} WHERE rowid=0")
     else:

@@ -39,7 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # stalled model for the first lane on another model (t_452c6ead). 600 s sits above every
     # lane's healthy p99, so it ends dead air, not slow turns (Apollo ruling 2026-10-11). 0 = off.
     # still_waiting_notice_seconds: post "still waiting, N lanes tried; ahead: ..." to the chat
-    # this often during that wait. 0 = off.
+    # this often during that wait. 0 = off. context_rejection_fallback: see FallbackSection.
     "fallback": FallbackSection.defaults(),
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
@@ -2229,7 +2229,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # process home's config, the gateway hands each home's plain-script (no_agent) lane to the
         # runner while the runner progresses, and ticks it itself otherwise. Only a YAML boolean
         # true enables it. Off = the gateway ticks every lane, as before.
-        "script_runner": {"enabled": False},
+        # skew_drain_max_s: after an update the runner starts no new script and restarts once the
+        # running ones have ended; past this many seconds it terminates them and re-runs each once.
+        # 0 = the old 120 s bound.
+        "script_runner": {"enabled": False, "skew_drain_max_s": 7200},
         "script_timeout_seconds": 3600,
         # Timeout (seconds) for SessionDB() init inside cron jobs: state.db open/migrate has no
         # timeout of its own against a wedged sqlite3.connect, and an unbounded hang wedges the
@@ -2309,6 +2312,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "message_origin": "off",
         "owed_wakes": "off",
         "placement": "off",
         "prs": "off",

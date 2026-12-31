@@ -6074,7 +6074,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift, kanban_linear_holds as holds
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
     from hermes_cli import kanban_linear_panel as panel, kanban_linear_person as person, kanban_linear_quota as lq
     from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say, kanban_linear_switch as lsw
@@ -6180,14 +6180,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
     tr.send_pointers()   # before the read that lets the checkpoint go on; history links and the live panel write later
     polled = polled if drift.settle(conn, tr) else None
-    lines, failed, unsent = say.flush_report(outs, todo)
+    lines, failed, unsent = say.flush_report(outs, todo, holds.let_go(conn, tr, outs))
     held += failed
     gone, failed = relations.remove(conn, tr, enr, polled, dry_run=dry_run)   # the answered ones: their comment is there
     held += failed
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
                                            any(o.sent for o in outs.values()))
     held += failed or (dry_run and bool(tr.quota_paced or paced))
-    sys.stdout.write(lines + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
+    sys.stdout.write(lines + say.over_cap_bodies(conn, enr, outs) + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6308,7 +6308,8 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
         except lo.LinearOutRefused as exc:
             return _err(f"kanban: linear-release: {exc.code}: {exc}", 2)
         if args.stands == "agent":
-            print(f"released {card}: the agent's {'status' if 'status' in found else 'text'} stands; the next flush sends it over Linear's")
+            print(f"released {card}: the agent's {'status' if 'status' in found else 'text'} stands; the next flush sends it over Linear's"
+                  + (f": {found['over']}" if found.get("over") else ""))
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
         out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, yields=True)[card]

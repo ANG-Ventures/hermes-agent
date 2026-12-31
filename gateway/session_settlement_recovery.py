@@ -200,9 +200,11 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     ``(settled, response)`` before publication, so a publish failure is not a lost commit.
     The caller publishes idle ``session.info`` on the loop afterwards (bot receipt wakeups are tasks).
     """
+    from gateway.run_runtime import await_stop_write
     from gateway.session_results import finish_result, prepare_result
     from gateway.session_viewer_close import record_client_gone
     record_client_gone(authority, row, captured)
+    await_stop_write(live)
     # Compaction, redaction and outcome flags are CPU-only; a retried write reuses them.
     prepared = settlement.get('prepared') or prepare_result(row, response, outcome, captured)
     settlement['prepared'] = prepared

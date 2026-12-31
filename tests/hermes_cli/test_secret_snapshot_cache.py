@@ -174,3 +174,51 @@ def test_the_counts_are_logged_without_a_secret(root, monkeypatch, caplog):
     _read(home)
     assert "(built/kept): work 2/1" in caplog.text and "own_env changed" in caplog.text
     assert "own-" not in caplog.text and "root-" not in caplog.text
+
+
+def _launch(root, env):
+    return dict(build_profile_secret_snapshot(root, process_home=True, launch_env=env).values)
+
+
+def _launch_fresh(root, env):
+    layers = secret_snapshot._layers(root, process_home=True, launch_env=env)
+    return dict(secret_snapshot._walk(root, layers, process_home=True, template_env=None).values)
+
+
+def test_the_launch_profile_is_built_once_over_an_unchanged_launch_env(root, builds):
+    first = _launch(root, {"UNIT_KEY": "unit"})
+    assert first["UNIT_KEY"] == "unit" and first["CLAUDE_POOL_KEY"] == "root-pool"
+    assert [_launch(root, {"UNIT_KEY": "unit"}) for _ in range(5)] == [first] * 5
+    assert builds == ["hermes"]
+    for _ in range(2):  # the same home without its launch env is another answer, kept beside it
+        assert "UNIT_KEY" not in build_profile_secret_snapshot(root, process_home=True).values
+        assert _launch(root, {"UNIT_KEY": "unit"}) == first
+    assert builds == ["hermes", "hermes"]
+
+
+@pytest.mark.parametrize("change, name, value", [
+    (lambda r, e, _m: e.update(UNIT_KEY="rotated"), "UNIT_KEY", "rotated"),
+    (lambda r, e, _m: e.pop("UNIT_KEY"), "UNIT_KEY", None),
+    (lambda r, e, _m: _rewrite_same_size_and_time(r / ".env", "root-pool", "root-lake"), "CLAUDE_POOL_KEY", "root-lake"),
+    (lambda r, e, _m: (r / ".env").write_text("UNIT_KEY=file\n"), "UNIT_KEY", "file"),
+    (lambda r, e, _m: (r.parent / "managed" / ".env").write_text("UNIT_KEY=policy\n"), "UNIT_KEY", "policy"),
+    (lambda r, e, _m: _record_source(r), "VAULT_KEY", "v"),
+    (lambda r, e, m: m.setattr("gateway.config_loader.bridged_allow_all_users", lambda: "true"),
+     "GATEWAY_ALLOW_ALL_USERS", "true"),
+    (lambda r, e, m: m.setitem(env_loader._INHERITED_SEEN, "UNIT_KEY", ({"unit"}, None)), "UNIT_KEY", None),
+], ids=["launch env edited", "launch env name gone", ".env edited", ".env takes the name", "managed .env",
+        "secret source", "allow-all bridged", "taken back as inherited"])
+def test_each_changed_input_of_the_launch_profile_is_seen_at_the_next_bind(root, builds, monkeypatch, change, name, value):
+    env = {"UNIT_KEY": "unit"}
+    before = _launch(root, env)
+    change(root, env, monkeypatch)
+    after = _launch(root, env)
+    assert after.get(name) == value != before.get(name)
+    assert after == _launch_fresh(root, env) and _launch(root, env) == after
+    assert len(builds) == 2
+
+
+def test_the_switch_covers_the_launch_profile(root, builds):
+    (root / "config.yaml").write_text("gateway:\n  profile_secret_cache: false\n")
+    _launch(root, {"UNIT_KEY": "unit"}), _launch(root, {"UNIT_KEY": "unit"})
+    assert len(builds) == 2

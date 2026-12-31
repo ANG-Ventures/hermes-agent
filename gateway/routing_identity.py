@@ -60,6 +60,10 @@ def routing_owner_identity(session_key: str, source: Any):
     return ("source", parts[1], platform, scope, chat, thread, user)
 
 
+class StoredRouteGone(RuntimeError):
+    """The session key a wake was recorded for no longer names a chat of this gateway."""
+
+
 class SessionKeyConflict(ValueError):
     """A rejected alias; carries only routing metadata for the chat notice."""
 

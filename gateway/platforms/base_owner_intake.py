@@ -27,10 +27,12 @@ class OwnerIntakeMixin:
         """Run ``read(*args)``, the adapter's own look at raw input. Never raises: a failure counts as a gap."""
         owner_reach.read_input(read, *args)
 
-    def read_receipts(self, reader: Callable[..., Iterable[dict]], raw: Any) -> None:
+    def read_receipts(self, reader: Callable[..., Iterable[dict]], raw: Any,
+                      read_back: Optional[owner_receipts.ReadBack] = None) -> None:
         """Sign a receipt of each message of the owner in ``raw``, the platform's own event. Call it only where the
-        transport hands the event over, never with text or an event built here. Never raises."""
-        owner_receipts.read(self, reader, raw)
+        transport hands the event over, never with text or an event built here. ``read_back``: ask the platform's API for a
+        message by chat and message id; a message it does not confirm gets no receipt. Never raises."""
+        owner_receipts.read(self, reader, raw, read_back)
 
     def note_inbound(self, user_id: Any, kind: str, idle: float = 0.0) -> None:
         """Call where all input of the platform passes, before any filter, merge or queue. ``idle``: how many seconds

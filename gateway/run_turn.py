@@ -1853,7 +1853,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return False   # nothing to park, or the drain's own spool / discard owns it
             internal = bool(result.get("_pending_steer_internal"))
             if not internal and not self._adapter_drains_after_turn(session_key):
-                self._return_steer_on_receipt(session_key, leftover)
+                self._return_steer_on_receipt(session_key, leftover, result.get(_LEFTOVER_STEER_META))
                 return True
             parked = self._leftover_steer_event(leftover, result.get(_LEFTOVER_STEER_META), source, channel_prompt)
             if internal:
@@ -1863,8 +1863,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if not queue_mgmt.claim_inflight(self, session_key, pending_event):
             pass   # reclaimed, in held already
         elif getattr(pending_event, "_leftover_steer", False) and not self._adapter_drains_after_turn(session_key):
-            # Nothing drains a slot after this authority-run row: the steer goes back on the turn's receipt.
-            self._return_steer_on_receipt(session_key, leftover)
+            # Nothing drains a slot after this authority-run row: the steer goes back on the turn's receipt. Its own
+            # words: it may be an earlier turn's, still queued when this one failed.
+            shared = inbound_record.shared_chat(pending_event.source)
+            self._return_steer_on_receipt(session_key, pending_event.text.strip(),
+                                          inbound_record.steer_display_metadata(pending_event.text, (), shared=shared))
         else:
             promoted = adapter._pending_messages.get(session_key)
             if promoted is not None and promoted is not pending_event:
@@ -1990,7 +1993,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), source)
                 await self._preserve_followup_across_restart(
                     session_key, pending_event, pending, source,
-                    writers=inbound_record.leftover_writers(_leftover_steer_meta(result, pending), source)
+                    writers={**inbound_record.leftover_writers(_meta := _leftover_steer_meta(result, pending), source), **({"metadata": dict(_meta), "message_id": _leftover_steer_message_id(_meta)} if _meta else {})}
                     if result and pending == result.get("pending_steer") else None,
                 )
                 pending_event = None
@@ -2602,9 +2605,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
 
         result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
-            self, message=message, context_prompt=context_prompt, history=history, source=source,
-            session_id=session_id, session_key=session_key, run_generation=run_generation,
-            event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt)
+            self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id, session_key=session_key,
+            run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id,
+            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata})
         if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.

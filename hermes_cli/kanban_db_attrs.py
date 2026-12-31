@@ -1,17 +1,29 @@
 """D2 card declarations. Only the eleven names below belong to this projection.
 
 In particular, started_by may also have source=body. Never retire it here.
+
+Before a reader decides on rows: code without this module leaves a card it creates with no rows and one it edits with
+stale rows, and no reader can tell. Code with an older :func:`outside_fences` reads examples as declarations. So every
+gateway and CLI that writes the board must run this version of the module, and
+``python -m hermes_cli.kanban_attr_backfill --check`` must say ``different=0`` on each board, again at the cutover.
+
+A ``repo`` row from a body may be a word that is not ``owner/name`` (``none``, a bare name): :func:`is_repo` is False.
+It means "names something we cannot resolve". It counts when a reader asks whether every repo of the card is in some
+set, so the answer is no. It never matches a repo, and nothing clones it or shows it as one.
 """
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import textwrap
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
 from hermes_cli import kanban_records as records, record_switch
+
+_log = logging.getLogger(__name__)
 
 NAMES = ("repo", "work_kind", "scope_path", "no_pr", "keep_alive", "publish_ok", "factory_fallback",
          "capability_gap", "requires", "host", "reach")
@@ -85,6 +97,65 @@ def _check(name: str, value: str) -> str:
     return value
 
 
+def is_repo(value: str) -> bool:
+    return bool(_VALIDATORS["repo"](value))
+
+
+_LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
+_FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
+
+
+def outside_fences(body: Optional[str]) -> list[str]:
+    """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
+    closes on its own marker, at least as long and with no info string, or where the list item it stands in ends.
+    Both markers may be indented at most 3 columns from the text of that item (CommonMark)."""
+    out: list[str] = []
+    fence, items = "", [0]   # the columns where the text of the open list items starts
+    for line in (body or "").splitlines():
+        text = line.expandtabs(4).rstrip()
+        indent = len(text) - len(text.lstrip())
+        while text and indent < items[-1]:
+            items.pop()
+            fence = ""
+        if fence:
+            mark = text.strip()
+            if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
+                fence = ""
+            continue
+        while m := _LIST_MARKER.match(text, items[-1]):
+            spaces = len(text[m.end():]) - len(text[m.end():].lstrip())
+            items.append(m.end() + (spaces if 1 <= spaces <= 4 else 1))   # from 5 spaces on, the item starts with code
+        if m := _FENCE_OPEN.match(text, items[-1]):
+            fence = m[1]
+        else:
+            out.append(line)
+    return out
+
+
+def declared_no_pr(body: Optional[str]) -> Optional[str]:
+    """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
+    for line in outside_fences(body):
+        if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
+            return (m[1] or "").strip() or "no-pr"
+    return None
+
+
+def says_no_pr(rows: Iterable[Attr], body: Optional[str]) -> bool:
+    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`outside_fences`
+    writes one for an example too. A row somebody set needs nothing."""
+    return any(row.source != "body" or declared_no_pr(body) for row in rows)
+
+
+_DIFFERED: set[tuple[str, str]] = set()
+
+
+def differs(name: str, task_id: str) -> None:
+    """Shadow found another answer in the rows: one line per card and name in a process, not one per call."""
+    if (name, task_id) not in _DIFFERED:
+        _DIFFERED.add((name, task_id))
+        _log.warning("records.attrs shadow: %s differs for %s", name, task_id)
+
+
 def _declarations(text, aliases, pin):
     from hermes_cli import kanban_db as kb, kanban_worker_pool as pool, kanban_host_capabilities as caps
     from hermes_cli import kanban_publish_line as publish, kanban_resources, kanban_studio_gap
@@ -109,8 +180,8 @@ def _declarations(text, aliases, pin):
             yield "factory_fallback", m[1].strip()
     if m := publish._PUBLISH_OK.search(text):
         yield "publish_ok", text[m.end():].partition("\n")[0].strip() or "publish-ok"
-    if m := _NO_PR.search(text):
-        yield "no_pr", (m[1] or "").strip() or "no-pr"
+    if reason := declared_no_pr(text):
+        yield "no_pr", reason
     if m := kanban_studio_gap._GAP_LINE.search(text):
         yield "capability_gap", m[1].strip()
     if reason := kanban_resources.keep_alive_reason(text):
@@ -150,6 +221,8 @@ def pin_registry():
     # No-plan placement still knows registry pins when pool validation fails.
     hosts = cfg.hosts or pool.known_host_ids(fleet)
     aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
+    if not cfg.reach_aliases:   # nor may it drop the reach words: a rewrite would retire their rows
+        cfg = replace(cfg, reach_aliases=(*pool.read_reach(fleet)[1], *hosts))
     return cfg, hosts, aliases
 
 
@@ -271,7 +344,11 @@ def remove_attr(conn: sqlite3.Connection, task_id: str, name: str, value: Option
 
 
 def projection(conn, task_id, body):
-    rows = read_attrs(conn, task_id)
+    return project(read_attrs(conn, task_id), body)
+
+
+def project(rows, body):
+    """``(body rows there are, body rows the text asks for)``."""
     owned = {(r.name, r.value) for r in rows if r.source != "body"}
     actual = [(r.name, r.value, r.strength) for r in rows if r.source == "body"]
     wanted = [(r.name, r.value, r.strength) for r in board_attrs(body) if (r.name, r.value) not in owned]

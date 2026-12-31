@@ -13,6 +13,8 @@ local fake model. It costs nothing and needs no keys.
 
 The checkout must be outside `/Volumes/fleet-scratch` and `~/.hermes/kanban/workspaces`: the gateway refuses to start
 from either, and four of the eight entrypoints then fail with `Refusing to start the gateway`.
+On a fleet pool host put the checkout in `/srv/ci/scratch/<card id>/`. Never put it in `~/.hermes-worker` or `~/.hermes`:
+those hold live state, and a watch pages on every file a run writes there.
 
 ```bash
 D=$(mktemp -d "$(dirname "$PWD")/hermes-verify.XXXXXX"); mkdir "$D/home" "$D/tmp"

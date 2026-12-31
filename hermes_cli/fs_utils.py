@@ -15,9 +15,13 @@ def rmtree_force(path: Path) -> None:
     """
     def _onerror(func, p, _exc_info):
         try:
-            os.chmod(p, stat.S_IWRITE)
+            os.chmod(p, stat.S_IRWXU if func is os.open else stat.S_IWRITE)
         except OSError:
             pass
-        func(p)
+        if func is os.open:  # an unreadable directory: rmtree skips it after this hook, so delete it here
+            os.close(os.open(p, os.O_RDONLY))  # still unreadable: raise, do not recurse
+            shutil.rmtree(p, onerror=_onerror)
+        else:
+            func(p)
 
     shutil.rmtree(path, onerror=_onerror)

@@ -3,6 +3,8 @@ one storage interface handle per profile home and closes it. An authority's hand
 :func:`authority_store`."""
 import contextlib
 
+from session_rules.origin import reader_batch
+
 
 def selected_session_db(adapter, home):
     from gateway.session_authorities import authority_for_home
@@ -161,9 +163,11 @@ async def read_session_messages_response(adapter, request, *, coerce_bool, error
     if latest_page:
         pagination["has_more"] = page.has_more
         pagination["next_cursor"] = page.next_cursor.encode() if page.next_cursor is not None else None
+    with reader_batch():
+        data = [adapter._message_response(m.as_wire_row()) for m in page.rows]
     return json_response({
         "object": "list", "session_id": resolved_id,
-        "data": [adapter._message_response(m.as_wire_row()) for m in page.rows],
+        "data": data,
         "pagination": pagination,
     })
 

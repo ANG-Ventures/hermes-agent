@@ -1194,7 +1194,7 @@ def my_callback(session_id: str, reason: str, profile: str | None, **kwargs):
 
 **Fires:** Post-commit only, and only when something changed: unknown ids, repeat archives and un-archives stay silent. `reason="archive"` means the user hid the session (the transcript is kept and it can be un-archived); the idle auto-archive sweep and agent adoption do not fire. A failing callback is logged and skipped like every other observer and never fails the delete. The payload carries no message content.
 
-**Delivery scope:** Process-local — the callback runs only in the process that committed the delete. It is not a durable cross-process delivery channel, and it carries no exactly-once guarantee: external side effects driven from the callback should tolerate a missed or duplicated invocation.
+**Delivery scope:** Process-local — the callback runs in the process that committed the delete. When that process died before it ran, the next gateway tick, or the next `hermes sessions` command that deletes, prunes or optimizes, runs it instead. It is not a durable cross-process delivery channel, and it carries no exactly-once guarantee: external side effects driven from the callback should tolerate a missed or duplicated invocation.
 
 **Return value:** Ignored.
 

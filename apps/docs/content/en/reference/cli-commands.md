@@ -816,8 +816,8 @@ hermes cron <list|view|create|edit|pause|resume|run|cancel|remove|status|runs|in
 |------------|-------------|
 | `list` | Show scheduled jobs. |
 | `view --json` | Print every job with its run state and open occurrences as JSON, for scripts. Read-only. `--job ID` prints only that job; an unknown ID gives an empty list. Exit 3 with nothing on stdout means the store could not be read. |
-| `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. |
-| `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin). |
+| `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. A `--provider` that names one Claude seat (`claude-alx-7`) needs `--pin-sub "<reason>"`. |
+| `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin) and `--pin-sub "<reason>"`. |
 | `pause` | Pause a job without deleting it. |
 | `resume` | Resume a paused job. A recurring slot that came due while paused stays due (one catch-up run or a logged skip on the next tick); otherwise the next future run is computed. To re-arm a one-shot job that already fired, pass exactly one of `--at <ISO-8601 time>` or `--run-now`. |
 | `run` | Run a job now and print the outcome (`Ran now: succeeded` / `failed`), so its side effects (messages, scripts, deliveries) happen immediately. The job's regular schedule is unchanged. Jobs dispatched to a background worker report `Running in background` instead of a verdict. |
@@ -873,7 +873,7 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `linear-status` | Per board: on or off, cards pending and held, the last confirmed checkpoint, and whether the kill file is there. Read-only, `--json`. |
 | `create "<title>"` | Create a new task on the `--board` board (or the `--parent` card's board). Flags: `--body` or `--body-file <path>` (read the opening post from a file, `-` for stdin; mutually exclusive with `--body`), `--assignee`, `--parent` (repeatable), `--workspace scratch\|worktree\|dir:<path>`, `--project <id-or-slug>` (link to a project; defaults to a worktree + branch under its primary folder, when it has one), `--tenant`, `--priority`, `--triage`, `--idempotency-key`, `--max-runtime`, `--max-retries`, `--skill` (repeatable). |
 | `list` / `ls` | List tasks on the `--board` board. Filter with `--mine`, `--assignee`, `--status`, `--tenant`, `--archived`, `--json`. On a board enrolled in Linear a held card ends with `[HELD <code>: <why>]` (`linear_hold` in the JSON). |
-| `show <id>` | Show a task with comments and events. `--json` for machine output. On a board enrolled in Linear, `held:` (`linear_hold` in the JSON) says why the card cannot be claimed or sent. `linear_comment_over_cap` stops neither: it names a comment too long for Linear, which stays on the board only. |
+| `show <id>` | Show a task with comments and events. `--json` for machine output. On a board enrolled in Linear, `held:` (`linear_hold` in the JSON) says why the card cannot be claimed or sent. `linear_comment_over_cap` stops neither: it names a comment too long for Linear, which stays on the board only. `linear_body_over_cap` gives the length of a card's text that is too long for Linear and the limit: the card is not sent and cannot be claimed until the text is shorter. |
 | `locate <id>` | Print `<slug><TAB><db path>` for the board that holds the card. Exit 2 when the card is on no board, on several, or a board is unreadable. |
 | `assign <id> <profile>` | Assign or reassign. Use `none` to unassign. Refused while task is running. |
 | `link <parent> <child>` | Add a dependency. Cycle-detected. Both tasks must be on the same board. |
@@ -1215,12 +1215,15 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 | `-o`, `--output <path>` | Output path for the zip file (default: `~/hermes-backup-<timestamp>.zip`). |
 | `-q`, `--quick` | Quick snapshot: only critical state files (config.yaml, state.db, .env, auth, cron jobs). Much faster than a full backup. |
 | `-l`, `--label <name>` | Label for the snapshot (only used with `--quick`). |
+| `--leave-out <name>` | With `--quick`: do not open or copy this state file, because you already hold a good copy of it (for example `state.db`). Repeatable. The name must be one the quick snapshot takes; any other is refused before anything is written. The manifest lists it under `left_out_on_request`, and a restore of that snapshot leaves the home's own file as it is and says so. `cron/jobs.json` and `cron/runtime_state.db` are one store: naming one leaves both out. |
 | `-k`, `--keep <N>` | After a full backup, delete older `hermes-backup-*.zip` files in the output directory beyond the newest N (default 3; `0` keeps everything). Custom-named zips are never touched. |
 | `--routines-paused` | Every scheduled job in the archive is paused the way `hermes cron pause` pauses it (its first resume starts at its next run); this machine's own jobs keep running. Ends with `Routines paused: <count>`. The Hermes Cloud transfer (Desktop and `hermes cloud transfer`) passes it, so a cloud agent never runs a routine this machine also runs, whatever version it is on. |
 
 The backup uses SQLite's `backup()` API for safe copying, so it works correctly even when Hermes is running (WAL-mode safe).
 
-**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
+**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running. `hermes backup --quick` also exits `1` when it has no good copy of one of the databases: it names them on stderr and keeps the snapshot of everything else.
+
+**An archive already at the output path** (`-o latest.zip`) is replaced only by a new one that is complete and reads back whole. Otherwise it stays as it was and the new one is kept beside it under a new name with the UTC time and the process number, such as `latest.incomplete-20261230T201500Z-4711.zip`. An incomplete archive never replaces a file. Hermes does not remove these archives; when more than three are there, `hermes backup` lists them with their total size.
 
 **What's excluded from the zip:**
 
@@ -1229,6 +1232,7 @@ The backup uses SQLite's `backup()` API for safe copying, so it works correctly 
 - `models/`, `runtimes/`, `node/` at the root of `~/.hermes` (and of each `profiles/<name>/`) — regenerable runtime downloads, often tens of GB. Deeper directories with the same names (a skill's `models/`) are kept.
 - Browser profiles: `browser-profile/` (the real-profile snapshot — copied Cookies / Login Data), `browser-profiles/` (live CDP profiles) at any depth, and `browser_profiles/` (the Browser Use CLI backend's Chromium user-data dir, with its own Login Data / Cookies) at the root of `~/.hermes` and of each `profiles/<name>/`. Credential stores that must never enter an archive; all are regenerated on the next launch.
 - Regenerable entries of `cache/` at those same roots — model/plugin catalogs, stamps, browser profiles, tool-output spill. Durable artifacts stay in: `cache/images`, `cache/audio`, `cache/videos`, `cache/documents`, `cache/screenshots` (media delivered to or received from you) and `cache/citations` (the grounded-citations ledger). A deeper `cache/` (inside a skill) is kept whole.
+- A file named `.<database>.<8 random characters>.dbimport` (and its `-wal`, `-shm`, `-journal`) at any depth — where `hermes import` stages a database before it puts it in. An import that was killed leaves one behind, a full copy of the database; the next `hermes import` into that folder removes it, and so does `hermes doctor --fix` when no gateway or import is using the home. Quick snapshots, `hermes profile export` and `--clone-all` leave such a file out too. Only a plain file of exactly that name is treated so: a folder or link of that name is kept, backed up, and named by `hermes doctor`.
 - Unix sockets, devices, and symlinks — a zip cannot hold them; before they were excluded, a stray `gateway.sock` made every full backup report `Backup incomplete`.
   One link is not passed over in silence: when the home's own `state.db` or `shared-state.db` is a symlink, the link is still not followed, so the archive holds no copy of that store. The backup then reports `Backup incomplete`, names the link and exits `1`. Back up the file the link leads to, or put the file itself in the link's place.
 - `portal-recovery/` and `lost+found/` at the root of `~/.hermes` — the host's own state (Hermes Cloud's recovery snapshots, often unreadable by the agent, and the volume's `lost+found/`). `hermes import` skips them in older archives that still carry them. Same-named folders in a skill or a named agent are kept.
@@ -1242,6 +1246,7 @@ hermes backup                           # Full backup to ~/hermes-backup-*.zip
 hermes backup -o ~/backups/hermes.zip   # Full backup to specific path
 hermes backup --quick                   # Quick state-only snapshot
 hermes backup --quick --label "pre-upgrade"  # Quick snapshot with label
+hermes backup --quick --leave-out state.db  # Without the session database (another tool backs it up)
 ```
 
 ## `hermes checkpoints`
@@ -2366,6 +2371,8 @@ hermes profile install github.com/user/my-distro --alias
 hermes profile update work
 hermes -p work chat -q "Hello from work profile"
 ```
+
+`hermes profile export` is safe to run while the agent is working: every SQLite database in the profile is copied with SQLite's backup API, never as raw files, and each copy passes an integrity check before the archive is written. A database that cannot be copied that way (locked for the whole wait, or damaged) is named and the export exits `1` without writing an archive.
 
 ## `hermes completion`
 

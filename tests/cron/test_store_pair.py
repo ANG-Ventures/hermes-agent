@@ -1075,13 +1075,13 @@ def test_a_paused_copy_holds_the_effective_jobs_all_paused(records_home, tmp_pat
     doc["jobs"].append({**cj.get_job(a), "id": "gone", "name": "gone"})  # an older file still lists it
     (stage / "cron" / "jobs.json").write_text(json.dumps(doc))
     names = []
-    assert pause_staged_pair(stage, names) == ["jobs.json"] and sorted(names) == ["a", "b"]
+    assert pause_staged_pair(stage, names, home) == ["jobs.json"] and sorted(names) == ["a", "b"]
     copied = json.loads((stage / "cron" / "jobs.json").read_text())["jobs"]
     assert {j["id"]: (j["prompt"], j["model"]) for j in copied} == want
     assert not any(j["enabled"] or rs.STALE_KEY in j for j in copied) and not (stage / "cron" / "runtime_state.db").exists()
 
 
-@pytest.mark.parametrize("leg", ["export", "capture_fold", "paused_copy"])
+@pytest.mark.parametrize("leg", ["export", "paused_copy"])
 def test_a_portable_copy_that_would_lose_a_kept_definition_refuses(records_home, tmp_path, monkeypatch, leg):
     from cron import store_pair
     from hermes_cli.backup_keep_host.policy import pause_staged_pair
@@ -1096,11 +1096,9 @@ def test_a_portable_copy_that_would_lose_a_kept_definition_refuses(records_home,
     with pytest.raises(ValueError, match=gone):
         if leg == "export":
             profiles.export_profile("p", str(out / "export.tar.gz"))
-        elif leg == "capture_fold":
-            store_pair.capture(pdir, out, fold=True)
         else:
             store_pair.capture(pdir, out / "cron")
-            pause_staged_pair(out, [])
+            pause_staged_pair(out, [], pdir)
     if leg != "paused_copy":
         assert not out.exists() or not list(out.iterdir())
     assert _store_bytes(pdir / "cron") == before
@@ -1439,7 +1437,7 @@ def test_a_lock_refusal_does_not_need_the_name_of_the_holder(home, tmp_path, mon
 def test_an_unreadable_staged_row_is_dropped_alone(home, tmp_path, monkeypatch, caplog, leg, text):
     from cron import jobs as cj
     from cron import store_pair
-    from hermes_cli.backup_keep_host.policy import pause_staged_pair
+    from hermes_cli.backup_keep_host.policy import _pause_store
 
     torn, good = _job(cj, "torn", 1), _job(cj, "good", 1)
     cj.maybe_flush_runtime_mirror(force=True)  # a json-only copy has the counts
@@ -1458,7 +1456,7 @@ def test_an_unreadable_staged_row_is_dropped_alone(home, tmp_path, monkeypatch, 
         assert cj.load_jobs() == [] and not db.exists()
     elif leg == "paused_import":
         store_pair.restore_members({n: (lambda n=n: open(snap / n, "rb")) for n in store_pair.PAIR_NAMES}, home,
-                                   prepare=lambda stage: pause_staged_pair(stage, []))
+                                   prepare=_pause_store)
     else:
         store_pair.restore(snap, home, db_failed=leg == "db_failed")
     assert f"left out the unreadable staged row of cron job {torn}" in caplog.text

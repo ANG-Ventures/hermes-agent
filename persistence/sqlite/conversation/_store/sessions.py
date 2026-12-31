@@ -32,6 +32,7 @@ from persistence.sqlite.conversation._store.compression import (
     _CHAIN_CAP, _UNSET_CREATED_SQL, get_compression_chain, get_compression_tip,
 )
 from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict, without_unrouted_address
+from persistence.sqlite.conversation._store.deleted_rows import leave_rows_behind, owe_hooks
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
@@ -265,7 +266,6 @@ def _delete_delegate_children(
     retire_sessions(conn, ids, media_root=media_root, files=files)
     for chunk in _id_chunks(ids):
         ph = _session_ids_placeholders(chunk)
-        conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
         # FK safety: orphan any untagged stragglers pointing at a doomed row.
         if orphaned_child_ids is not None:
             orphaned_child_ids.extend(
@@ -274,7 +274,7 @@ def _delete_delegate_children(
                 ).fetchall()
             )
         conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
-        conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+    leave_rows_behind(conn, ids)
     return ids
 
 
@@ -1937,13 +1937,13 @@ def delete_session(
         orphaned_child_ids.extend(direct_orphans)
         for sid in scope:  # orphan remaining children (branches) so FK is satisfied
             conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (sid,))
-            conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
-        conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in scope])
+        leave_rows_behind(conn, scope)
         _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
         _delete_unreferenced_system_prompts(conn)
         removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)])
+        owe_hooks(conn, removed_ids, reason="delete", primary=session_id)
         return True
-    holder._execute_write(_do)
+    holder._execute_write(_do, foreign_keys=False)
     return tuple(removed_ids)
 
 
@@ -2085,16 +2085,16 @@ def delete_sessions(
             conn.execute(  # orphan children whose parent is in the kill list (FK)
                 f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk,
             )
-            conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-            conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+        leave_rows_behind(conn, expanded)
         _delete_unreferenced_system_prompts(conn)
         removed_ids.extend([*expanded, *delegate_ids])
+        owe_hooks(conn, removed_ids, reason="delete", primary=unique_ids[0] if len(unique_ids) == 1 else None)
         _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
         # Count the ids the CALLER asked for, not the expanded chain links —
         # the dashboard toast should say "3 deleted" when the user selected
         # 3 rows, however many physical links those rows had.
         return len(existing)
-    count = holder._execute_write(_do)
+    count = holder._execute_write(_do, foreign_keys=False)
     return count, tuple(removed_ids)
 
 

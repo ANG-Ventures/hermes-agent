@@ -34,10 +34,10 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
+from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, PROFILE_HISTORY_STORES, external_lands_on_proxy_token, is_import_staging
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
@@ -500,14 +500,18 @@ def quick_session_files(home: Path) -> list[str]:
                   if path.is_file() and not path.is_symlink())
 
 
-def quick_snapshot_entries(state_files, home: Path, manifest):
+def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[str]):
     """What a quick snapshot goes through: ``state_files``, then the files in the shards of ``sessions/``, but for
     those this run folded into its copy of ``state.db`` (:func:`folded_into_copy`). What is left is carried as a
     plain file: a session's file ``state.db`` does not name (one a restore or a fold left in its shard, which may
     hold the only copy of its turns), another program's database. They are left out, and that is said, when
     ``state.db`` did not reach ``manifest`` (over the size cap, a failed copy, a copy that could not be made
-    whole): the snapshot is then not a copy of the home's sessions at all."""
+    whole): the snapshot is then not a copy of the home's sessions at all. On a home with no ``state.db`` nothing
+    else says so, and each is named in ``failed_dbs``, as is a database behind a dead link."""
     yield from state_files
+    # A link to a file that is gone: there is a store, and no copy of it. The cron pair names its own.
+    failed_dbs += [rel for rel in state_files if rel.endswith(".db") and rel not in failed_dbs
+                   and (home / rel).is_symlink() and not (home / rel).exists()]
     session_files = quick_session_files(home)
     if "state.db" in manifest:
         yield from (rel for rel in session_files if not folded_into_copy(home / rel))
@@ -515,13 +519,22 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
               "and they are restored only with it")
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
+        if not os.path.lexists(home / "state.db"):
+            failed_dbs += session_files
 
 
-def quick_walk_leaves_out(path: Path, rel: str) -> bool:
+def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
-    private database copies, and every file SQLite keeps beside a live database."""
-    return (not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/"))
-            or is_database_sidecar(path))
+    private database copies, every file SQLite keeps beside a live database, what a killed import left, and what is no file. Of the last, a
+    ``*.db`` that is a link (its file is gone, or it leads to a folder), or that may not be looked at, is a database
+    without a copy: named in ``failed_dbs``."""
+    if not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/")) or is_database_sidecar(path):
+        return True
+    if os.path.isfile(path):  # False, on every Python, for one in a folder that may be listed but not entered
+        return is_import_staging(path.name)  # a killed import's copy of a board
+    if path.suffix == ".db" and (os.path.islink(path) or not os.path.isdir(path)):
+        failed_dbs.append(rel)
+    return True
 
 
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
@@ -623,11 +636,12 @@ class SnapshotEntry:
     fault: Optional[str] = None
 
 
-def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -> SnapshotEntry:
+def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True, database: bool = False) -> SnapshotEntry:
     """The one judge of a listed file: the preflight, the writer and the count of what was not restored all ask it,
     so none of them lets through what another refuses. ``src`` is the file a restore of ``rel`` reads. Restorable
     is a regular file inside ``snap_dir`` (no folder, no link that leaves it or leads nowhere) that can be read; a
-    database, by ``is_database_file`` and not by its name, that passes the integrity check its restore makes
+    database, by ``is_database_file`` and not by its name (``database``: known to be one from elsewhere, whatever is
+    left of its header), that passes the integrity check its restore makes
     (``pages=False`` for the writer: ``_safe_restore_db`` makes that check on the pages it is about to copy); an
     ``auth.json`` that holds an auth store."""
     kind: Literal["database", "auth", "file"] = "file"
@@ -644,7 +658,7 @@ def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -
             _snapshot_auth_store(src)
         except ValueError as exc:
             fault = f"the snapshot's {rel} cannot be restored ({exc})"
-    elif is_database_file(src):
+    elif database or is_database_file(src):
         from hermes_cli.backup import verify_sqlite_integrity
 
         kind = "database"
@@ -686,9 +700,10 @@ def named_snapshot_faults(staging: Path, files: Iterable[str]) -> list[str]:
     return faults
 
 
-def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) -> bool:
+def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path, databases: Iterable[str] = ()) -> bool:
     """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a listed
-    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads), when
+    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads; one of
+    ``databases``, the manifest's record, or one whose place in the home holds a database, is judged as one), when
     the place it goes to lies behind a link out of ``home`` (a restore does not write through one) or holds what
     is no regular file (:func:`destination_fault`), or when a ``state.db`` destination cannot prove its runtime
     epoch. Found only while writing, any of them leaves a home
@@ -699,7 +714,8 @@ def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) 
         entry = entry_paths(rel)
         if is_session_file(rel):
             continue
-        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir).fault
+        database = rel in databases or (entry is not None and entry[1].is_file() and is_database_file(entry[1]))
+        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir, database=database).fault
         if why is None and entry is None:
             dst = home / rel
             link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
@@ -1435,12 +1451,36 @@ def _default_new_file_mode() -> Optional[int]:
 _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = ContextVar("before_member_publish", default=None)
 
 
+def _refuse_damaged_database(staged: Path, target: Path, member: str) -> None:
+    """``OSError`` when the member extracted to ``staged`` fails the integrity check and is a SQLite database by its
+    header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite. A
+    ``target`` whose header cannot be read is taken for one only at a size a database can have (whole pages of at
+    least 512 bytes), so an unreadable ``.env`` is still replaced. Every page is checked, whatever the size: the
+    shortcut for large files is for updates."""
+    from hermes_cli.backup import verify_sqlite_integrity
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
+
+    headers = [read_header_bytes_preopen(path, length=16) for path in (staged, target)]
+    if b"SQLite format 3\0" not in headers:
+        if headers[1] is None and target.is_file() and (size := target.stat().st_size) and size % 512 == 0:
+            raise OSError("the file in its place cannot be read and may be a database; it was not replaced")
+        return
+    if (size := staged.stat().st_size) > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:
+        print(f"  Checking every page of {member} ({size / (1 << 30):.1f} GiB) before it is restored; this can take minutes ...",
+              flush=True)
+    check = verify_sqlite_integrity(staged, max_bytes=0)
+    for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves
+        staged.with_name(staged.name + side).unlink(missing_ok=True)
+    if not check["valid"]:
+        raise OSError(f"the archived database failed its integrity check ({check['message']}); it was not restored")
+
+
 def _extract_member_atomically(
     zf: zipfile.ZipFile,
     member: str,
     target: Path,
     new_file_mode: Optional[int] = None,
-    *, content: bytes | None = None,
+    *, content: bytes | None = None, staging_suffix: str = ".partial",
 ) -> None:
     """Restore one zip member onto *target* with no truncation window.
 
@@ -1471,7 +1511,8 @@ def _extract_member_atomically(
     Docker/NAS installs ``utils.restore_file_owner`` documents.  Both concerns
     delegate to the shared ``utils`` helpers rather than being re-derived here.
     The temp file is removed on any failure so a partial import leaves no
-    residue.
+    residue.  A SQLite database, by its header and not its name, is published
+    only when it passes the integrity check, and nothing else replaces one; ``OSError`` otherwise.
 
     The one bit of the old file *not* carried across is setuid/setgid.  The
     replacement bytes come out of the zip, so preserving those would let an
@@ -1487,7 +1528,7 @@ def _extract_member_atomically(
     owner, mode = _restored_file_metadata(target, new_file_mode, archive_mode)
     # Truncate the stem: mkstemp adds ~16 characters, and a member already near
     # NAME_MAX would otherwise fail here on a write that used to succeed.
-    fd, tmp_name = mkstemp_beside(target, prefix=f".{target.name[:80]}.", suffix=".partial")
+    fd, tmp_name = mkstemp_beside(target, prefix=f".{target.name[:80]}.", suffix=staging_suffix)
     try:
         with os.fdopen(fd, "wb") as dst:
             if mode is not None:
@@ -1509,6 +1550,7 @@ def _extract_member_atomically(
                     shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+        _refuse_damaged_database(Path(tmp_name), target, member)
         if before := _before_member_publish.get():
             before(Path(tmp_name), target)
         real_path = Path(atomic_replace(tmp_name, target))
@@ -1637,6 +1679,35 @@ class _NamesSessions(Exception):
     """An archive's ``state.db`` names a session in a file of its own."""
 
 
+def import_staging_leftovers(folder: Path) -> tuple[list[Path], list[Path]]:
+    """What bears the name of a ``hermes import``'s staged database directly in ``folder`` (``home_data_layout``'s
+    one pattern): the plain files, each of which can be a full copy of a database, and whatever else has such a
+    name (a folder, a link), which no import wrote and nothing here removes."""
+    files: list[Path] = []
+    other: list[Path] = []
+    with suppress(OSError):
+        for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+            if is_import_staging(entry.name):
+                (files if entry.is_file(follow_symlinks=False) else other).append(Path(entry.path))
+    return files, other
+
+
+def sweep_import_staging(folder: Path) -> list[Path]:
+    """Remove from ``folder`` the files a killed import left there (``import_staging_leftovers``); what was removed.
+    The caller holds the folder's ``exclusive_maintenance``, as every import does while it stages there: no
+    running import owns a file found now. ``folder`` is reached through no link, or nothing is removed."""
+    removed = []
+    files, other = import_staging_leftovers(folder) if os.path.realpath(folder) == os.path.abspath(folder) else ([], [])
+    for path in files:
+        with suppress(OSError):
+            path.unlink()
+            removed.append(path)
+            logger.info("removed what a killed import left: %s", path)
+    for path in other:
+        logger.warning("%s has the name of an import's staged database but is not a file: left where it is", path)
+    return removed
+
+
 def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_file_mode: Optional[int]) -> bool:
     """Put an archive's ``state.db`` where the home has none, as any member is put, with one read of it before it
     is published. False, with nothing published, when it names a session in a file of its own: that one goes
@@ -1651,7 +1722,7 @@ def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_f
 
     token = _before_member_publish.set(judged)
     try:
-        _extract_member_atomically(zf, member, target, new_file_mode)
+        _extract_member_atomically(zf, member, target, new_file_mode, staging_suffix=IMPORT_STAGING_SUFFIX)
     except _NamesSessions:
         return False
     except CopyNotWhole as exc:
@@ -1724,7 +1795,11 @@ def _import_db_member_exclusive(
     be made whole fails with the home's ``state.db`` untouched. After the home's ``state.db`` was replaced, the
     files ITS registry had named are set aside (``set_replaced_aside``). No session file is written into a home.
     """
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
+
     whole = session_files if target.name == "state.db" else None
+    for folder in {Path(os.path.realpath(target.parent)), target.resolve().parent}:  # where a staged copy can lie
+        sweep_import_staging(folder)
     if not target.exists():
         # "Missing" is not "unheld": a gateway or dashboard that had the database open when it
         # was unlinked still writes the deleted inode (the ``(deleted)`` fingerprint of #90950).
@@ -1738,8 +1813,8 @@ def _import_db_member_exclusive(
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
         if target.name != BOARD_NAME and (whole is None or _extracted_naming_none(zf, member, target, new_file_mode)):
-            if whole is None:
-                _extract_member_atomically(zf, member, target, new_file_mode)
+            if whole is None:  # a database: staged under the one name a killed import is known by
+                _extract_member_atomically(zf, member, target, new_file_mode, staging_suffix=IMPORT_STAGING_SUFFIX)
             return None
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as staging:
             staged = Path(staging) / target.name   # judged before anyone can open it
@@ -1757,7 +1832,7 @@ def _import_db_member_exclusive(
     owner = preserve_file_owner(target)
 
     fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=".dbimport"
+        dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=IMPORT_STAGING_SUFFIX
     )
     held = ExitStack()
     try:
@@ -1776,6 +1851,8 @@ def _import_db_member_exclusive(
             except CopyNotWhole as exc:
                 raise OSError(_not_whole(exc)) from exc
             replaced = replaced_registry(target)
+        if staged.stat().st_size > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:  # _safe_restore_db checks every page only up to it
+            _refuse_damaged_database(staged, target, member)
         if not _safe_restore_db(staged, target):
             from hermes_cli.backup import verify_sqlite_integrity
 

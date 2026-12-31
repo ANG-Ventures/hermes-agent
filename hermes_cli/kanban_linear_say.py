@@ -5,8 +5,9 @@ import sys
 import time
 
 from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
-from hermes_cli import kanban_linear_parts as pt
+from hermes_cli import kanban_linear_holds as klh, kanban_linear_parts as pt
 from hermes_cli.kanban_linear_checkpoint import AS_OF, TEXTS
+from hermes_cli.kanban_mirror_egress import FIELD_UNAPPROVED
 
 
 def utc(at: int) -> str:
@@ -84,14 +85,18 @@ def not_recovered(as_of, past: dict, texts) -> str:
     return "".join(f"{line}\n" for line in lines)
 
 
-def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
+def flush_report(outs: dict, cards: list, let_go: dict) -> tuple[str, int, int]:
     """``(lines, cards that failed, those of them still to be sent)``. Comments that wait for a later run keep Linear's
-    pace: printed, and no failure of this one (t_721ce4c3). Cards that wait for the quota are counted in one line, and
+    pace: printed, and no failure of this one (t_721ce4c3). Neither is a card in ``let_go``
+    (``kanban_linear_holds.let_go``), printed by its line there. Cards that wait for the quota are counted in one line, and
     :func:`quota_report` decides whether that is a failure."""
     lines, failed, unsent, waiting = "", 0, 0, 0
     for card in cards:
         out = outs[card]
         if out.status == lo.CONFIRMED:
+            continue
+        if card in let_go:
+            lines += let_go[card]
             continue
         if out.reason.startswith(f"{lq.PACED}:"):
             waiting += 1
@@ -103,6 +108,15 @@ def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
     if waiting:
         lines += f"quota: {waiting} card(s) wait for a later run\n"
     return lines, failed, unsent
+
+
+def over_cap_bodies(conn, enr: dict, outs: dict) -> str:
+    """One more line, with a code of its own, for each card that a body refused for its size keeps from being claimed. After
+    the refusals: the scheduled job names a held card by the code of its last line, and one without a code as ``other``.
+    A body refused for anything else keeps that code: a shorter text would not send it."""
+    return "".join(f"{lo.PENDING} {card}: {klh.BODY_OVER_CAP}\n" for card, out in outs.items()
+                   if out.status == lo.PENDING and out.reason.endswith(f"egress:{FIELD_UNAPPROVED}:body")
+                   and klh.body_holds_claim(conn, card, enr))
 
 
 def bootstrapped(got: dict) -> str:

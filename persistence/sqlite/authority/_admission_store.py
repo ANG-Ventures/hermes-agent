@@ -25,8 +25,8 @@ from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
 from ..gateway.turn_facts import (
-    CLAIM_ORDER, QUEUED, begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queued_rows,
-    set_places)
+    begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queue_head, queued_rows,
+    set_places, with_facts)
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
@@ -89,13 +89,13 @@ logger = logging.getLogger("hermes_state")
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
-                        hosted=None, fold=None, resumes_hold=False, inherits_hold_from=None,
+                        hosted=None, fold=None, resumes_hold=False, moves=None,
                         hold_result=None, facts=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
     write creating the row touches the queue hold: a held request this one replaces (``replaces``, ``supersedes``,
-    ``fold``, the row ``facts`` coalesces) or moves from (``inherits_hold_from``) holds this one, ``resumes_hold``
+    ``fold``, the row ``facts`` coalesces) or that moves here (``moves``) holds this one, ``resumes_hold``
     releases it; ``hold_result`` receives that outcome from the same transaction."""
     check_facts(facts)
     for value in (principal_id, session_id, request_id):
@@ -123,13 +123,16 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             if replaces is not None:
                 check_replaced_input(conn, replaces.admission_id,
                                      replacement_binding(principal_id, session_id, request_id))
+            if moves is not None:
+                _leave_queue(conn, moves, principal_id, session_id, request_id)
             return _row(old), False
         queue = queued_rows(conn, session_id)
         queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
-        if queued >= cap:
+        # A row moving here (``moves``) already had a place, and where it leaves from no drain runs it.
+        if queued >= cap and moves is None:
             logger.warning(
                 'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
                 session_id, queued, cap, principal_id,
@@ -148,7 +151,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         for previous in (*named, *coalesced):
             inherit_hold(conn, session_id, previous, request_id)
         conn.executemany(_CANCEL_QUEUED, [(previous,) for previous in coalesced])
-        if inherits_hold_from is not None and request_id in held_requests(conn, inherits_hold_from):
+        if moves is not None and request_id in held_requests(
+                conn, _leave_queue(conn, moves, principal_id, session_id, request_id)):
             add_held(conn, session_id, (request_id,))
         kept = resumes_hold and resume_hold(conn, session_id)
         admission_id = uuid.uuid4().hex
@@ -171,6 +175,18 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             hold_result.coalesced = coalesced
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
+
+
+def _leave_queue(conn, admission_id, principal_id, session_id, request_id):
+    """Cancel the queued row that moves to *session_id* in this write; the session it leaves. Only the same principal's
+    same request moves, and only from another session: any other row is not this input's to cancel."""
+    row = _admission(conn, admission_id)
+    if (row['principal_id'], row['request_id']) != (principal_id, request_id) or row['target_session_id'] == session_id:
+        raise AuthorityRefusal('admission_conflict')
+    if row['status'] != 'queued':
+        raise AuthorityRefusal('stale_generation')
+    conn.execute(_CANCEL_QUEUED, (admission_id,))
+    return row['target_session_id']
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -197,10 +213,10 @@ def list_session_admissions(holder, *, session_id: str, pending_only: bool = Tru
     with holder._read_ctx() as conn:
         # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
         # bound the (target, status, seq) index, so every probe scanned the session's history.
-        sql = ("SELECT a.*, f.author_kind, f.rank FROM session_admissions a LEFT JOIN admission_facts f USING(admission_id) "
-               "WHERE a.target_session_id=? "
-               + ("AND a.status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY a.seq")
-        return [_row(row) for row in conn.execute(sql, (session_id,))]
+        pending = "AND a.status IN ('queued','started','unknown') " if pending_only else ""
+        return [_row(row) for row in with_facts(lambda facts: conn.execute(
+            f"SELECT a.*, f.author_kind, f.rank FROM session_admissions a LEFT JOIN {facts} f USING(admission_id) "
+            f"WHERE a.target_session_id=? {pending}ORDER BY a.seq", (session_id,)).fetchall())]
 
 
 _ADMISSION_STATUSES = ('queued', 'started', 'unknown', 'terminal')  # the table's status CHECK
@@ -225,8 +241,23 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
 _ANY_HEAD = object()
 
 
+def _check_resume_parent(conn, session_id, epoch, cause, parent):
+    from ._runtime import RESULT_PREFIX
+    # resolve_unknown closes the facts row before the next claim. The old admission
+    # distinguishes this interrupted execution from a completed turn without text.
+    if cause != 'resume' or not isinstance(parent, str) or not conn.execute("""
+            SELECT 1 FROM turn_facts t JOIN session_admissions a ON a.admission_id=t.head_admission_id
+            WHERE t.turn_id=? AND t.session_id=? AND a.target_session_id=t.session_id
+              AND a.generation=t.generation AND a.owner_epoch<? AND t.owner_epoch<?
+              AND a.status='terminal' AND a.outcome='interrupted' AND t.reply_row IS NULL
+              AND (t.stop_cause IS NULL OR t.stop_cause IN ('restart','crash'))
+              AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=? || a.admission_id)
+            """, (parent, session_id, epoch, epoch, RESULT_PREFIX)).fetchone():
+        raise AuthorityRefusal('invalid_params', field='resume_of')
+
+
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        batch=(), turn_cause=None) -> dict[str, Any] | Literal[False] | None:
+                        batch=(), turn_cause=None, resume_of=None) -> dict[str, Any] | Literal[False] | None:
     """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
@@ -234,7 +265,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
     while queued. ``batch`` is the exact ordered ids of the queued rows right after ``head`` that start with it at
     the same generation (one execution); a stale prefix claims nothing and answers False. The claimed head carries
     ``batch``, its siblings' claimed rows. ``turn_cause`` begins the execution's turn record in this write; the head
-    carries its ``turn_id``."""
+    carries its ``turn_id``, None when the record could not be written."""
     check_turn_cause(turn_cause)
     batch = check_batch(head if isinstance(head, str) else None, batch)
     def write(conn):
@@ -250,7 +281,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute(f'SELECT a.* {QUEUED} {CLAIM_ORDER} LIMIT 1', (session_id,)).fetchone()
+        row = queue_head(conn, session_id)
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
@@ -261,6 +292,8 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
         if held_requests(conn, session_id) & {member['request_id'] for member in (row, *siblings)}:
             raise AuthorityRefusal('queue_held')
+        if resume_of is not None:
+            _check_resume_parent(conn, session_id, epoch, turn_cause, resume_of)
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         # The transcript high-water mark at the claim (``messages.id`` is AUTOINCREMENT across every
@@ -283,8 +316,9 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         _drop_claim_records(conn, *(member['admission_id'] for member in started))
         started[0]['batch'] = tuple(started[1:])
         if turn_cause is not None:
-            started[0]['turn_id'] = begin(conn, session_id=session_id, head_admission_id=row['admission_id'],
-                                          owner_epoch=epoch, generation=generation, cause=turn_cause)
+            started[0]['turn_id'] = best_effort(conn, 'claim', lambda: begin(
+                conn, session_id=session_id, head_admission_id=row['admission_id'], owner_epoch=epoch,
+                generation=generation, cause=turn_cause, resume_of=resume_of))
         return started[0]
     return holder._execute_write(write)
 

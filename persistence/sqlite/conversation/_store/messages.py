@@ -23,7 +23,7 @@ from persistence.sqlite._last_active import (
     _bump_effective_last_active_for_message, _recompute_effective_last_active_for_session,
 )
 from persistence.sqlite._schema_ddl import (
-    _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
+    DELETED_ROWS_COUNT_SQL, _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
@@ -1628,7 +1628,7 @@ def user_message_contains(holder: StoreHolder, session_ids: list[str], needle: s
     if not ids or not needle:
         return False
     row = holder._read_one(
-        f"SELECT 1 FROM messages WHERE session_id IN ({_placeholders(ids)}) AND role = 'user'"
+        f"SELECT 1 FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE id IN ({_placeholders(ids)})) AND role = 'user'"
         " AND timestamp >= ? AND (instr(content || char(10), ?) > 0 OR instr(content, ?) > 0"
         " OR instr(content, ?) > 0) LIMIT 1",
         (*ids, since, needle + "\n", needle + " ", needle + "\r"))
@@ -1665,6 +1665,7 @@ def get_messages_by_ids(holder: StoreHolder, session_id: str, row_ids: list[int]
     for those ids): one bounded read per id chunk."""
     rows = [row for chunk in _id_chunks(sorted({int(i) for i in row_ids})) for row in holder._read_all(
         f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id IN ({_placeholders(chunk)}) "
+        "AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id) "
         "ORDER BY id ASC", (session_id, *chunk))]
     return [_row_to_message_dict(holder, row, warn_context="get_messages_by_ids", summary_flag=True) for row in rows]
 
@@ -1677,6 +1678,7 @@ def find_pr_url_messages(holder: StoreHolder, session_ids: list[str]) -> list[di
             f"""SELECT session_id, content FROM messages
                     WHERE session_id IN ({_placeholders(chunk)})
                       AND role = 'tool' AND content LIKE '%/pull/%'
+                      AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id)
                     ORDER BY id ASC""",
             chunk)]
 
@@ -1835,7 +1837,8 @@ def conversation_revision(holder: StoreHolder, session_id: str, include_ancestor
     marks = _placeholders(ids)
     row = holder._read_one(
         f"SELECT COUNT(*), COALESCE(MAX(id), 0), (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions"
-        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN ({marks}) AND active = 1", (*ids, *ids))
+        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE id IN ({marks})) AND active = 1",
+        (*ids, *ids))
     if row is None:
         return (tuple(ids), 0, 0, 0)
     return (tuple(ids), int(row[0]), int(row[1]), int(row[2]))
@@ -2159,7 +2162,8 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
 
 def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
     """Count messages, optionally for a specific session."""
-    sql = "SELECT COUNT(*) FROM messages" + (" WHERE session_id = ?" if session_id else "")
+    sql = ("SELECT COUNT(*) FROM messages WHERE session_id = (SELECT id FROM sessions WHERE id = ?)" if session_id else
+           f"SELECT (SELECT COUNT(*) FROM messages) - ({DELETED_ROWS_COUNT_SQL})")
     row = holder._read_one(sql, (session_id,) if session_id else ())
     return int(row[0]) if row is not None else 0
 

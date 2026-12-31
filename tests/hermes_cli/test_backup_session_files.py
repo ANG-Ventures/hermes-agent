@@ -469,9 +469,10 @@ def _another_programs_database(home) -> str:
     return "sessions/ab/notes.db"
 
 
-def test_an_export_of_a_store_with_a_rollback_journal_to_play_back_is_written_as_before(monkeypatch, tmp_path):
-    """Reader F1: a store in rollback-journal mode whose gateway is inside a write is copied with its journal. The
-    copy cannot be read on a read-only connection, which is no word about session files: the export was refused."""
+def test_an_export_of_a_store_inside_a_spilled_write_is_refused_by_name_and_written_once_the_write_ends(monkeypatch, tmp_path):
+    """Reader F1: a store in rollback-journal mode whose gateway is inside a write used to be copied raw with its
+    journal, two files read at two moments. No consistent copy exists while the write holds the file, so the export
+    names the store and writes nothing; once the write has ended it is written, with no journal in it."""
     plain = _plain(monkeypatch)
     with closing(sqlite3.connect(plain / "state.db", isolation_level=None)) as writer:
         assert writer.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
@@ -479,10 +480,13 @@ def test_an_export_of_a_store_with_a_rollback_journal_to_play_back_is_written_as
         writer.execute("BEGIN IMMEDIATE")
         writer.executemany(INSERT, [("x" * 4000, f"spill-{n}") for n in range(200)])  # past the cache: into the file
         assert (plain / "state.db-journal").stat().st_size > 0
-        archive = profiles.export_profile("plain", str(tmp_path / "export"))
+        with pytest.raises(ValueError, match="state.db: no consistent copy"):
+            profiles.export_profile("plain", str(tmp_path / "export"))
+        assert not (tmp_path / "export.tar.gz").exists()
         writer.execute("ROLLBACK")
-    with tarfile.open(archive) as members:
-        assert {"plain/state.db", "plain/state.db-journal"} <= set(members.getnames())
+    with tarfile.open(profiles.export_profile("plain", str(tmp_path / "export"))) as members:
+        names = set(members.getnames())
+    assert "plain/state.db" in names and "plain/state.db-journal" not in names
 
 
 @pytest.mark.platforms("posix")

@@ -13,6 +13,8 @@ behind a link at restore, a home that holds nothing but a linked store, the auto
 Second round: a listed file that is a link out of the snapshot or a folder, a damaged database not named ``*.db``.
 Third round: the judge of a restore also judges a snapshot when it is made, and rotation counts by its record; an
 ``auth.json`` is judged by its place; a folder where a file is to be written.
+Card t_ad0898ec: a full backup to a path that holds an archive replaces it only with one that is complete and reads
+back; a database under any name whose header is damaged is refused at restore, and so is a damaged one at import.
 """
 from __future__ import annotations
 
@@ -23,12 +25,15 @@ import sqlite3
 import zipfile
 from argparse import Namespace
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 import persistence_assembly
-from hermes_cli import profiles
-from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
+from persistence.sqlite.admin import _backup
+from hermes_cli import backup, backup_integrity, profiles
+from hermes_cli.backup import (
+    _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup, run_import)
 from hermes_constants import get_default_hermes_root
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -442,3 +447,226 @@ def test_a_restore_onto_a_place_that_holds_no_regular_file_changes_no_file(full,
         assert (full / rel / (full / rel).name).read_text(encoding="utf-8") == "inside"
     said = capsys.readouterr().out
     assert rel in said and "nothing was restored" in said
+
+
+def _full_backup(out) -> bool:
+    return run_backup(Namespace(output=str(out), quick=False, label=None, keep=0))
+
+
+def _kept(out) -> list[Path]:
+    return sorted(out.parent.glob(f"{out.stem}.incomplete-*.zip"))
+
+
+def _import(archive):
+    return run_import(Namespace(zipfile=str(archive), force=True))
+
+
+def _no_header(db) -> None:
+    with open(db, "r+b") as handle:
+        handle.write(bytes(100))
+
+
+def _rot(monkeypatch) -> None:
+    """One byte of the archive's first member changes on disk after it was written."""
+    write = backup._write_zip_entries
+
+    def rotten(zf, *args, **kwargs):
+        total = write(zf, *args, **kwargs)
+        monkeypatch.setattr(backup, "_write_zip_entries", write)  # once: a second change would undo the first
+        first, end = zf.filelist[0], zf.fp.tell()
+        zf.fp.seek(first.header_offset + 30 + len(first.filename) + first.compress_size // 2)
+        byte = zf.fp.read(1)
+        zf.fp.seek(-1, os.SEEK_CUR)
+        zf.fp.write(bytes([byte[0] ^ 0xFF]))
+        zf.fp.seek(end)
+        return total
+
+    monkeypatch.setattr(backup, "_write_zip_entries", rotten)
+
+
+@pytest.mark.parametrize("fault", ["incomplete", "unreadable"])
+def test_a_backup_that_is_not_good_leaves_the_archive_at_its_path_and_is_kept_beside_it(
+        root, tmp_path, capsys, monkeypatch, fault):
+    out = tmp_path / "latest.zip"
+    assert _full_backup(out) is True
+    good = out.read_bytes()
+    if fault == "incomplete":
+        _zero_root_page(root / "state.db", "messages")
+    else:
+        _rot(monkeypatch)
+    capsys.readouterr()
+    assert _full_backup(out) is False
+    assert out.read_bytes() == good
+    said = capsys.readouterr().out
+    (kept,) = _kept(out)
+    assert f"Backup incomplete: {kept}" in said and f"{out} was left as it was" in said
+    assert zipfile.is_zipfile(kept)
+
+
+def test_a_good_backup_replaces_the_archive_at_its_path(root, tmp_path):
+    out = tmp_path / "latest.zip"
+    assert _full_backup(out) is True
+    _live_edit(root)
+    assert _full_backup(out) is True
+    with zipfile.ZipFile(out) as archive:
+        assert archive.read("config.yaml") == b"model: live\n"
+    assert list(tmp_path.glob("*.zip")) == [out]
+
+
+def test_an_incomplete_archive_never_replaces_a_users_zip_whatever_its_comment(root, tmp_path):
+    out, users = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip"
+    assert _full_backup(out) is True
+    with zipfile.ZipFile(users, "w") as archive:
+        archive.writestr("mine.txt", "mine")
+        archive.comment = b"Export notes\nIncomplete backup"
+    before = users.read_bytes()
+    _zero_root_page(root / "state.db", "messages")
+    assert _full_backup(out) is False and _full_backup(out) is False
+    assert users.read_bytes() == before
+    assert len(_kept(out)) == 2
+
+
+def test_an_incomplete_archive_never_replaces_the_one_of_another_output(root, tmp_path):
+    out, other = tmp_path / "latest.zip", tmp_path / "latest-2.zip"
+    assert _full_backup(out) is True and _full_backup(other) is True
+    (tmp_path / "latest.incomplete.zip").write_bytes(out.read_bytes())
+    _zero_root_page(root / "state.db", "messages")
+    assert _full_backup(other) is False
+    before = {path: path.read_bytes() for path in tmp_path.glob("*.zip")}
+    assert _full_backup(out) is False
+    assert {path: path.read_bytes() for path in before} == before
+    assert len(list(tmp_path.glob("*.zip"))) == len(before) + 1
+
+
+def test_a_name_that_is_taken_is_passed_over(tmp_path):
+    out, partial = tmp_path / "latest.zip", tmp_path / "partial"
+    assert backup.manual_backup_destination(partial, out, ["fault"]) == out  # free: nothing to lose
+    names = {backup.manual_backup_destination(partial, out, ["fault"]) for _ in range(20)}  # some within one second
+    assert len(names) == 20 and names == set(_kept(out))
+
+
+def test_more_than_three_kept_archives_are_listed_and_not_rotated(root, tmp_path, capsys):
+    out = tmp_path / "hermes-backup-latest.zip"
+    assert _full_backup(out) is True
+    for number in range(3):
+        (tmp_path / f"hermes-backup-latest.incomplete-20261230T00000{number}Z-7.zip").write_bytes(bytes(1_000_000))
+    old = _kept(out)
+    assert _full_backup(out) is True
+    assert "incomplete archives" not in capsys.readouterr().out
+    old.append(tmp_path / "hermes-backup-latest.incomplete-20261230T000003Z-7.zip")
+    old[-1].write_bytes(bytes(1_000_000))
+    assert run_backup(Namespace(output=str(out), quick=False, label=None, keep=1)) is True
+    said = capsys.readouterr().out
+    assert "4 incomplete archives" in said and "(4.0 MB)" in said and all(path.name in said for path in old)
+    assert _kept(out) == old and out.exists()
+
+
+def test_an_archive_kept_beside_the_good_one_inside_the_home_is_not_archived_again(root):
+    out = root / "latest.zip"
+    assert _full_backup(out) is True
+    _zero_root_page(root / "state.db", "messages")
+    assert _full_backup(out) is False and _full_backup(out) is False
+    for kept in _kept(out):
+        with zipfile.ZipFile(kept) as archive:
+            assert not [name for name in archive.namelist() if name.endswith(".zip")]
+
+
+@pytest.mark.parametrize("known_by", ["the manifest", "the live file"])
+def test_a_snapshot_database_not_named_db_with_a_damaged_header_is_refused_whole(full, capsys, known_by):
+    snapshot = create_quick_snapshot(hermes_home=full)
+    _no_header(full / "state-snapshots" / snapshot / HISTORY)
+    if known_by == "the manifest":
+        (full / HISTORY).unlink()
+    else:  # a snapshot of a release that recorded no databases
+        manifest = full / "state-snapshots" / snapshot / "manifest.json"
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        meta.pop("databases", None)
+        manifest.write_text(json.dumps(meta), encoding="utf-8")
+    assert f"the snapshot's {HISTORY} cannot be restored" in _refused_whole(full, snapshot, capsys)
+
+
+def test_an_import_does_not_put_a_file_without_a_header_over_a_database_not_named_db(full, tmp_path, capsys):
+    healthy = (full / HISTORY).read_bytes()
+    _no_header(full / HISTORY)
+    assert _full_backup(tmp_path / "out.zip") is True  # nothing says that this file was a database
+    (full / HISTORY).write_bytes(healthy)
+    assert _import(tmp_path / "out.zip") == 1
+    assert len(_moves(full / HISTORY)) == 40
+    said = capsys.readouterr().out
+    assert "Import incomplete" in said and f"{HISTORY}: the archived database failed its integrity check" in said
+
+
+def test_an_import_does_not_put_a_file_without_a_header_over_a_memory_providers_database(
+        full, tmp_path, capsys, monkeypatch, install_memory_provider):
+    user = tmp_path / "user"
+    (user / ".memstore").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: user)
+    install_memory_provider(full, ".memstore")
+    (full / "config.yaml").write_text("memory:\n  provider: declaring\n", encoding="utf-8")
+    store, plain = user / ".memstore" / "history.sqlite", user / ".memstore" / "notes.db"
+    healthy = (full / HISTORY).read_bytes()
+    store.write_bytes(bytes(100) + healthy[100:])
+    with zipfile.ZipFile(tmp_path / "out.zip", "w") as archive:
+        archive.write(full / "config.yaml", "config.yaml")
+        archive.write(store, "_external/.memstore/history.sqlite")
+        archive.writestr("_external/.memstore/notes.db", "archived")
+    store.write_bytes(healthy)
+    plain.write_text("live", encoding="utf-8")  # a .db that is no SQLite database
+    assert _import(tmp_path / "out.zip") == 1
+    assert store.read_bytes() == healthy
+    assert plain.read_text(encoding="utf-8") == "archived"
+    said = capsys.readouterr().out
+    assert "history.sqlite: the archived database failed its integrity check" in said
+
+
+@pytest.mark.platforms("posix")
+def test_an_import_does_not_put_a_file_without_a_header_over_a_database_it_cannot_read(full, tmp_path, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    healthy = (full / HISTORY).read_bytes()
+    _no_header(full / HISTORY)
+    assert _full_backup(tmp_path / "out.zip") is True
+    (full / HISTORY).write_bytes(healthy)
+    (full / ".env").write_text("AT=live\n", encoding="utf-8")
+    for rel in (HISTORY, ".env"):
+        (full / rel).chmod(0)
+    assert _import(tmp_path / "out.zip") == 1
+    for rel in (HISTORY, ".env"):
+        (full / rel).chmod(0o600)
+    assert (full / HISTORY).read_bytes() == healthy
+    assert (full / ".env").read_text(encoding="utf-8") == "AT=snapshot\n"  # no database has its size
+    assert f"{HISTORY}: the file in its place cannot be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("rel", "table"), [(HISTORY, "moves"), ("state.db", "messages")])
+def test_an_import_of_a_damaged_database_into_an_empty_home_fails_and_names_it(full, tmp_path, capsys, rel, table):
+    _zero_root_page(full / rel, table)
+    assert _full_backup(tmp_path / "out.zip") is False
+    shutil.rmtree(full)
+    full.mkdir()
+    capsys.readouterr()
+    assert _import(tmp_path / "out.zip") == 1
+    said = capsys.readouterr().out
+    assert "Import incomplete" in said and f"{rel}: the archived database failed its integrity check" in said
+    assert not (full / rel).exists()
+    assert (full / ".env").read_text(encoding="utf-8") == "AT=snapshot\n"  # the rest is restored
+    assert not list(full.rglob("*.partial*"))
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(("rel", "table"), [(HISTORY, "moves"), ("state.db", "messages")])
+def test_an_import_checks_every_page_of_a_database_too_large_for_the_update_check(
+        full, tmp_path, capsys, monkeypatch, rel, table, live):
+    healthy = (full / rel).read_bytes()
+    _zero_root_page(full / rel, table)
+    _full_backup(tmp_path / "out.zip")
+    (full / rel).write_bytes(healthy) if live else (full / rel).unlink()
+    for module in (backup_integrity, _backup):  # both sides of the check: every database here is over the limit
+        monkeypatch.setitem(module.verify_sqlite_integrity.__kwdefaults__, "max_bytes", 1)
+    monkeypatch.setattr(backup_integrity, "DEFAULT_INTEGRITY_CHECK_MAX_BYTES", 1)
+    capsys.readouterr()
+    assert _import(tmp_path / "out.zip") == 1
+    said = capsys.readouterr().out
+    assert f"{rel}: the archived database failed its integrity check" in said
+    assert f"Checking every page of {rel} (" in said and "can take minutes" in said
+    assert (full / rel).read_bytes() == healthy if live else not (full / rel).exists()

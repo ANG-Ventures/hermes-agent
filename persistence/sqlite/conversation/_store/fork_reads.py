@@ -232,6 +232,6 @@ def knows_platform_message_id(
         "SELECT 1 FROM messages INDEXED BY idx_messages_platform_msg_id WHERE platform_message_id = ?1 "
         "AND NOT COALESCE(CASE WHEN json_valid(display_metadata) "
         "THEN json_extract(display_metadata, '$.' || ?2) END, 0) "
-        "AND (?3 IS NULL OR "
-        "(SELECT s.transport_profile FROM sessions s WHERE s.id = messages.session_id) = ?3) LIMIT 1",
+        "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id "
+        "AND (?3 IS NULL OR s.transport_profile = ?3)) LIMIT 1",
         (platform_message_id, unless_flag, transport_profile)) is not None
