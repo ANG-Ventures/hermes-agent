@@ -1637,7 +1637,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         kwargs["retired_keys"] = retired_keys
                     retired = replacer({k: json.dumps(v) for k, v in data.items()}, **kwargs)
                     db_saved = True
-                    state.db_retirements.clear()
+                    state.db_retirements.difference_update(retired_keys)
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.
                     if retired:

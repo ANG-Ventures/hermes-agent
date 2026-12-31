@@ -464,11 +464,11 @@ MOVES = {
 @pytest.fixture(params=MOVES)
 def moved(request, open_store, unread):
     """A route that gets another key while state.db cannot be read: ``(store, new key, recovery)``."""
-    def _moved(durable, *, finished=False):
+    def _moved(durable, *, finished=False, row_moved=False):
         key, origin, move, new_key = MOVES[request.param]
         now = datetime.now()
 
-        def row(**settings):
+        def row(key=key, **settings):
             return json.dumps(SessionEntry(
                 session_key=key, session_id="s", created_at=now, updated_at=now, origin=origin, platform=origin.platform,
                 chat_type=origin.chat_type, **settings).to_dict())
@@ -478,9 +478,10 @@ def moved(request, open_store, unread):
         _file(seed).write_text(json.dumps({key: json.loads(row(reasoning_override={"effort": "low"}, metadata={"a": 0}))}))
         store = seed._routing_persistence
         if durable:
+            stored = new_key if row_moved else key
             raw_holder(store)._execute_write(lambda conn: conn.execute(
                 "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, ?)",
-                (seed._routing_scope(), key, row(**durable), now.timestamp())))
+                (seed._routing_scope(), stored, row(stored, **durable), now.timestamp())))
         if finished:
             store.state_meta.set(routing_file_key(seed.sessions_dir), hashlib.sha256(_file(seed).read_bytes()).hexdigest())
         seed.close_all_db_handles()
@@ -494,10 +495,11 @@ def moved(request, open_store, unread):
     return _moved
 
 
-def test_a_route_moved_in_the_outage_keeps_its_durable_settings(open_store, moved):
-    """state.db has the route under its old key: its row wins there too, but for what was set here."""
+@pytest.mark.parametrize("row_moved", [False, True])
+def test_a_route_moved_in_the_outage_keeps_its_durable_settings(open_store, moved, row_moved):
+    """state.db has the route under its old key, or already under the new one: its row wins but for what was set here."""
     high = {"reasoning_override": {"effort": "high"}, "yolo": True, "metadata": {"a": 1}}
-    store, key, recover = moved(high)
+    store, key, recover = moved(high, row_moved=row_moved)
     store.update_session(key, last_prompt_tokens=7)
     store.set_session_metadata(key, "b", 2)
     entry = _after(open_store, store, key, recover)
@@ -518,3 +520,17 @@ def test_a_dropped_route_does_not_come_back_under_its_new_key(moved, request):
     store, key, recover = moved(None, finished=True)
     recover()
     assert _routes(store) == ({key: "s"} if "slack" in request.node.name else {})
+
+
+def test_a_session_found_under_its_old_slack_key_is_one_route(open_store, unread):
+    """No file: the chat's next message finds its session by the old key, which is still the key of state.db's row."""
+    old = open_store()
+    entry = old.get_or_create_session(_slack())
+    old.set_session_yolo(entry.session_key, True)
+    old.close_all_db_handles()
+    store = open_store()
+    recover = unread(store)
+    key = store.get_or_create_session(_slack("T1")).session_key
+    assert key != entry.session_key
+    assert _after(open_store, store, key, recover).yolo is True
+    assert _rows(open_store()) == {key: entry.session_id}
