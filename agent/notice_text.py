@@ -41,3 +41,10 @@ def notice_kind(message: object) -> NoticeKind:
     # DiagnosticText and its subclasses carry ``kind`` too; read it there, so agent/ need not import gateway/.
     kind = getattr(message, "kind", None) if isinstance(message, str) else None
     return kind if isinstance(kind, NoticeKind) else NoticeKind.OTHER
+
+
+def route_status_kind(event_type: str, message: object) -> str:
+    """The kind a client is sent for *message*: ``route_change`` for a route line, else *event_type*. A client
+    gets a plain string, so without it a route line and a retry line look the same. Pass the producer's object."""
+    kind = notice_kind(message)
+    return kind.value if kind is NoticeKind.ROUTE_CHANGE else str(event_type)
