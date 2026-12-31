@@ -1254,7 +1254,7 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
         assert kb.claim_review_task(c, tid)
     for card in (tid, working):
         assert kb.block_task(c, card, kind='needs_input', reason='x')
-    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    c.execute("DELETE FROM task_events WHERE kind IN ('blocked','claimed')")   # by age: the claim is older
     for _ in range(2):
         assert rebuild('--open-cards', '--apply') == 0
         assert f'unblock them first: 1 {tid}\n' in capsys.readouterr().out

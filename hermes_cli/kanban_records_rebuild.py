@@ -292,7 +292,11 @@ def _review_block(c, tid):
                             'sendback', 'completed', 'reopened')
     row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
     if row is None:   # its event was pruned: too little is left to seed from
-        return 'lost' if reviews._was_review(c, tid, "new_status='blocked' AND id<=?", sys.maxsize) else None
+        # The claim's event is older, so gone too: the run says itself what it was for.
+        role = c.execute("SELECT r.role FROM task_status_audit a LEFT JOIN task_runs r ON r.id=a.old_run_id WHERE a.task_id=? AND "
+                         "a.new_status='blocked' AND a.old_status!='blocked' ORDER BY a.id DESC LIMIT 1", (tid,)).fetchone()
+        return 'lost' if (reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize)
+                          or role and role[0] == 'review') else None
     if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return None
     was = (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
