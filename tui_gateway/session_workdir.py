@@ -938,8 +938,10 @@ def _workdir_owner_db(session: dict, fail_log: str):
 @contextlib.contextmanager
 def _session_db(session: dict):
     """Yield the store that owns this session's row (profile-aware): a remote/profile session persists into its own
-    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable."""
-    with _workdir_owner_db(session, "failed to open profile db for session") as db:
+    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable.
+    Its readers follow that profile's ``records.message_origin``."""
+    from session_rules.origin import reader_batch
+    with _workdir_owner_db(session, "failed to open profile db for session") as db, reader_batch(session.get("profile_home")):
         yield None if db is _WORKDIR_DB_OPEN_FAILED else db
 
 
@@ -948,13 +950,12 @@ def _rewind_active_session_history(
     """Rewind one canonical user turn while retaining carrier scaffolding. Caller holds ``history_lock``. Persistent
     sessions go through the store's ``rewind_user_turn`` (the durable transcript is the authority; memory is installed
     only after the commit); a session without a key rewinds the warm history alone."""
-    from session_rules.turns import (
-        history_before_user_originated_turn, retryable_user_text, user_originated_turn_view,
-    )
+    from session_rules.origin import user_indices as live_user_indices
+    from session_rules.turns import history_before_user_originated_turn, retryable_user_text
 
     _require_transcript_owner(session)  # another surface may own the chat now: its transcript is not ours to cut
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    user_indices = [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    user_indices = live_user_indices(history)
     if user_ordinal < 0 or user_ordinal >= len(user_indices):
         raise ValueError("target user message is no longer in session history")
     session_key = str(session.get("session_key") or "").strip()
