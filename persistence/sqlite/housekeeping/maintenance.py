@@ -704,7 +704,8 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return tuple(SessionId(row["sid"]) for row in self._store.holder()._read_all(
                 "SELECT substr(m.key, ?1) AS sid FROM state_meta m WHERE m.key >= ?2 AND m.key < ?3"
-                " AND CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.deleted') END"
+                " AND CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.deleted')"
+                " AND json_extract(m.value, '$.pruned_since') IS NULL END"
                 " AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=substr(m.key, ?1)) ORDER BY m.key",
                 (len(RETIRED_PREFIX) + 1, *prefix_range(RETIRED_PREFIX))))
 

@@ -520,7 +520,7 @@ class InMemoryMaintenance:
         rows = self._rows()
         with authority_state(self._backend, self._scope).transaction() as staged:
             return tuple(SessionId(sid) for sid, marker in sorted(staged.authority["retired"].items())
-                         if marker.get("deleted") and sid not in rows)
+                         if marker.get("deleted") and not marker.get("pruned_since") and sid not in rows)
 
     def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
         with authority_state(self._backend, self._scope).transaction() as staged:

@@ -8,6 +8,8 @@ import pytest
 
 import session_retention
 from gateway.run_housekeeping_disk import housekeeping_settled_results
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine.lcm import index_pass
 from plugins.context_engine.lcm.dag import build_nodes_fts_spec
 from plugins.context_engine.lcm.store import build_message_fts_spec
@@ -159,6 +161,63 @@ def test_chats_deleted_without_a_note_go_and_no_others(chats, monkeypatch):
     assert chats.summaries() == {"all about one bittern"} and not _in_index(chats, "heron")
     noted = chats.engine._store.connection.execute("SELECT COUNT(*) FROM lcm_deleted_messages").fetchone()[0]
     assert noted == 24, "whose each removed message was is on record, as after any delete"
+
+
+def test_a_chat_pruned_after_it_came_back_keeps_its_history(chats):
+    _with_summary(chats, "back", "heron")
+    chats.delete("back")
+    chats.store.maintenance.settle_context_forget(chats.store.maintenance.context_forget_due())
+    raw_holder(chats.store)._execute_write(
+        lambda conn: conn.execute("INSERT INTO sessions(id, source, started_at) VALUES('back', 'cli', 1)"))
+    _with_summary(chats, "back", "bittern")
+    chats.store.sessions.end("back", "done")
+    assert chats.store.maintenance.prune_sessions(older_than_days=0, media_root=str(chats.home / "media")).deleted_ids
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("back") == 12 and chats.summaries() == {"all about one bittern"}
+    raw_holder(chats.store)._execute_write(
+        lambda conn: conn.execute("INSERT INTO sessions(id, source, started_at) VALUES('back', 'cli', 1)"))
+    chats.delete("back")
+    assert chats.store.maintenance.deleted_chats() == ("back",) and chats.rows("back") == 0
+
+
+def test_a_copied_homes_deletes_do_not_reach_the_active_homes_store(chats, tmp_path):
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    _with_summary(chats, "a", "bittern")
+    with open_persistence(profile_scope(home=copy)) as store:
+        store.sessions.create(NewSession(session_id="a", source="cli"))
+        assert store.sessions.delete("a", media_root=str(copy / "media"))
+        store.maintenance.settle_deletes(["a"])
+        store.maintenance.settle_context_forget(store.maintenance.context_forget_due())
+        assert store.maintenance.deleted_chats() == ("a",)
+        for _ in range(3):
+            housekeeping_settled_results()
+    assert chats.rows("a") == 12 and chats.summaries() == {"all about one bittern"}
+
+
+@pytest.mark.parametrize("also_here", [True, False])
+def test_nothing_goes_from_an_archive_that_may_be_another_profiles(chats, tmp_path, monkeypatch, also_here):
+    _with_summary(chats, "a", "bittern")
+    chats.move("a")
+    theirs = tmp_path / "lcm-archive.db"
+    (chats.home / "lcm-archive.db").rename(theirs)
+    (chats.home / "lcm-archive.db").symlink_to(theirs)
+    if also_here:
+        chats.say("a", "the heron")
+    _delete_unseen(chats, monkeypatch, "a")
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert len(chats.moved()["a"]) == 12
+
+
+def test_a_relative_store_path_is_cleared_too(chats, monkeypatch):
+    _with_summary(chats, "gone", "heron")
+    monkeypatch.chdir(chats.home)
+    monkeypatch.setenv("LCM_DATABASE_PATH", "lcm.db")
+    chats.delete("gone")
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron")
 
 
 def test_the_look_for_missed_chats_takes_a_few_at_a_time_and_ends(chats, monkeypatch):

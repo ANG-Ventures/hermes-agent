@@ -188,10 +188,14 @@ def weekly_context_cleanup(store, *, budget_s: float = INDEX_SCRUB_BUDGET_S) -> 
     """What the context engine's store gets once a week, a step at a time, apart from the deletes: the chats go that a user
     deleted and that no list names, because an older release deleted them or their note was lost, and then the words of
     all deleted chats leave its search index. The first goes the way of a delete, so ``finish_deletes`` runs before this.
-    A few reads when nothing is due."""
+    A few reads when nothing is due. Not for a store whose home cannot be bound (a copy outside ``profiles/``): the
+    engine's store in reach is another home's, where a chat deleted in the copy may live."""
+    from hermes_constants import get_hermes_home
     from plugins.context_engine import clear_index
     try:
-        with _bound_to_profile_of(store.scope.profile_dir):
+        with _bound_to_profile_of(store.scope.profile_dir) as (home, _profile):
+            if os.path.realpath(home) != os.path.realpath(get_hermes_home()):
+                return
             progress = _progress(store)
             if any(progress.get(token, _A_LOT) == _A_LOT for token in store.maintenance.context_forget_due().values()):
                 return  # rows are still going, and their words would be left for next week's pass

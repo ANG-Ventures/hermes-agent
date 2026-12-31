@@ -480,7 +480,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def deleted_chats(self) -> tuple[SessionId, ...]:
-        """Every chat a user deleted whose id no session has again, in a fixed order; not what a sweep or a prune removed."""
+        """Every chat a user deleted whose id no session has again, in a fixed order; not what a sweep or a prune removed, also when it removed a chat that had come back after its delete."""
         ...
 
     def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:

@@ -132,6 +132,13 @@ def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
     return deleted, time.monotonic() - began
 
 
+def is_linked_elsewhere(store_path: Path) -> bool:
+    """Whether the archive of this ``lcm.db`` is a link out of the folder that ``lcm.db`` is in. It may be another profile's,
+    and nothing in it says whose a message is."""
+    path = store_path.with_name(ARCHIVE_NAME)
+    return path.is_symlink() and path.resolve().parent != store_path.resolve().parent
+
+
 @contextmanager
 def moved_rows(store_path: Path) -> Iterator[MovedRows]:
     """The moved messages of the ``lcm.db`` at *store_path*, which itself need not exist. A store of another name

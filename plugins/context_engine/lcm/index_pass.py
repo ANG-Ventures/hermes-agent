@@ -44,7 +44,7 @@ def _get(conn: sqlite3.Connection, key: str) -> str | None:
 
 
 def _open(store_path: Path):
-    return closing(guard_connection(sqlite3.connect(f"{store_path.absolute().as_uri()}?mode=rw", uri=True, timeout=1.0,
+    return closing(guard_connection(sqlite3.connect(f"{store_path.as_uri()}?mode=rw", uri=True, timeout=1.0,
                                                     isolation_level=None, check_same_thread=False)))
 
 
@@ -62,6 +62,7 @@ def _runs_now(conn: sqlite3.Connection) -> bool:
 
 def clear_index(store_path: Path, budget_s: float) -> None:
     """Go on with this week's pass for about *budget_s* seconds, or begin it. A few reads when there is none."""
+    store_path = store_path.absolute()  # LCM_DATABASE_PATH can be relative, and the merge opens the file as a URI
     if not store_path.exists():
         return
     with _open(store_path) as conn:
@@ -89,7 +90,7 @@ def clear_index(store_path: Path, budget_s: float) -> None:
 
         configure_connection(conn)
         scrub_side_index(conn, store_path, {spec.table_name: spec.indexed_column for spec in specs}, "metadata", budget_s, go_on)
-        if _get(conn, INDEX_SCRUB_PASS) is None and not _runs_now(conn):
+        if not _runs_now(conn):
             logger.info("LCM has taken the words of deleted sessions out of the search indexes of %s", store_path)
 
 
@@ -99,11 +100,12 @@ def held_sessions(store_path: Path, session_ids: Collection[str]) -> set[str]:
     indexes due: a chat deleted before this pass existed left no mark."""
     from .moved_rows import moved_rows
 
+    store_path = store_path.absolute()
     asked = json.dumps(sorted(session_ids))
     held: set[str] = set()
     with moved_rows(store_path) as moved:
         held.update(moved.sessions_among(asked))
-    if not session_ids or not store_path.exists():
+    if not store_path.exists():
         return held
     with _open(store_path) as conn:
         there = _tables(conn)

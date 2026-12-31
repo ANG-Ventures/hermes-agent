@@ -352,9 +352,17 @@ def _store_path(hermes_home: str, config=None) -> Path:
 
 
 def held_sessions(session_ids, hermes_home: str) -> set[str]:
-    """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of."""
+    """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of. None while the archive may be another profile's: dropping a chat there is for the
+    user to ask, not for a weekly look."""
     from .index_pass import held_sessions as held
-    return held(_store_path(hermes_home), session_ids)
+    from .moved_rows import ARCHIVE_NAME, is_linked_elsewhere
+    store_path = _store_path(hermes_home)
+    found = held(store_path, session_ids)
+    if found and is_linked_elsewhere(store_path):
+        logger.info("LCM leaves the text of %d session(s) deleted earlier: %s is a link, maybe to another profile's file",
+                    len(found), store_path.with_name(ARCHIVE_NAME))
+        return set()
+    return found
 
 
 def clear_index(hermes_home: str, budget_s: float) -> None:
