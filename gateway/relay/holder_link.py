@@ -258,7 +258,9 @@ class SendOnce:
                                       metadata: Optional[dict[str, Any]]) -> Any:
         """The result of the ``send_media`` *action* whose answer was lost with the link: the file is in the chat, or
         it was lost too and nothing sends it again. Counted as sent, a lost one was told to nobody; said to be not
-        delivered, one that is in the chat was. So the chat is told what is known, once there is a link to say it on."""
+        delivered, one that is in the chat was. So the chat is told what is known, once there is a link to say it on.
+        The result is the relay's for a lost answer, a success marked ``ambiguous``: ``send_message`` and cron read
+        the mark only there, and a failure ended a batch at this file and was sent again."""
         from gateway.platforms.base import SendResult
 
         await self._link_again(SEND_AGAIN_S)
@@ -266,10 +268,9 @@ class SendOnce:
         shown = await self.emit_media_warning(  # ty: ignore[unresolved-attribute]  # the adapter's
             chat_id, UNCONFIRMED_LINE.format(name=name), caption=caption, reply_to=reply_to, metadata=metadata,
             shown_metadata=metadata)
-        return SendResult(
-            success=False, message_id=shown.message_id,
-            error=f"attachment not confirmed, it may be in the chat: no answer from the holder ({answer.get('error')})",
-            raw_response={"failure_notice_sent": bool(shown.success), "ambiguous": True})
+        return SendResult(success=True, message_id=shown.message_id, raw_response={
+            "failure_notice_sent": bool(shown.success), "ambiguous": True,
+            "error": f"attachment not confirmed, it may be in the chat: no answer from the holder ({answer.get('error')})"})
 
     async def _press_of_a_card_not_minted_here(self, event: Any, prompt_id: str, option_id: str) -> bool:
         """A button of a card this gateway process did not post was pressed: True, the press is spent. Behind a

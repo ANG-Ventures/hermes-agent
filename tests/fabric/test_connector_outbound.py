@@ -1288,8 +1288,30 @@ async def test_an_attachment_with_no_answer_from_the_holder_is_said_to_be_unconf
     file, said = held._client.shown()
     assert file["files"] == [("report.txt", b"data")]
     assert "(report.txt), and could not confirm that it arrived" in said["text"] and "deliver" not in said["text"]
-    assert not result.success and result.raw_response["failure_notice_sent"]
-    assert "may be in the chat" in result.error and "not delivered" not in result.error
+    assert result.raw_response["ambiguous"] and result.raw_response["failure_notice_sent"]
+    assert "may be in the chat" in result.raw_response["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_goes_on_after_an_attachment_the_holder_did_not_answer_for(held, host, monkeypatch, tmp_path):
+    """Prism 9bb71d1ee631: the unconfirmed file was a failure to ``send_message``, which then sent no later file
+    and told the model the send had failed, so that it sent the first one again."""
+    from gateway.outbound.send import _send_live_adapter_media
+
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    carry_out = host._gated_op
+
+    async def first_answer_lost(chat_id, action, **more):
+        answer = await carry_out(chat_id, action, **more)
+        return {"success": False, "ambiguous": True, "error": "relay transport connection lost"} \
+            if action["op"] == "send_media" and action.get("filename") == "one.txt" else answer
+    monkeypatch.setattr(host, "_gated_op", first_answer_lost)
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).write_text(name)
+    result = await _send_live_adapter_media(
+        host, CHAT, "", [(str(tmp_path / "one.txt"), False), (str(tmp_path / "two.txt"), False)])
+    assert [name for shown in held._client.shown() for name, _ in shown.get("files") or ()] == ["one.txt", "two.txt"]
+    assert result.get("success") and "[1] of 2" in result["delivery_unconfirmed"], result
 
 
 # ---- the second reader's finding N1 (card t_d639a3d8) ----------------------------------------------------------------

@@ -130,15 +130,19 @@ class Buffer:
                 self._db.executemany("INSERT OR REPLACE INTO file VALUES (?, ?, ?)",
                                      [(media_id, path, time.time()) for media_id, path in self._files_owed.items()])
                 self._forget_old()
+                # In the write of the new one: deleted after it, a file locked in between kept both, and the
+                # caller, told that nothing was kept, wrote the new one a second time.
+                dropped = next(iter(self._entries.values())) if len(self._entries) >= self._max else None
+                if dropped is not None:
+                    self._db.execute("DELETE FROM entry WHERE id = ?", (int(dropped.buffer_id),))
         finally:
             if busy_s is not None:
                 self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         self._files_owed.clear()
         self._known_chats.update(_chats_of(event))
         entry = self._entries[str(number)] = Entry(str(number), chat, event)
-        if len(self._entries) > self._max:
-            dropped = next(iter(self._entries.values()))
-            self.ack(dropped.buffer_id)
+        if dropped is not None:
+            del self._entries[dropped.buffer_id]
             logger.error("connector: buffer full (%d); the oldest unacknowledged event, %s of chat %s, is dropped",
                          self._max, dropped.buffer_id, dropped.chat)
             self.dropped.append(dropped)

@@ -1125,3 +1125,26 @@ def test_a_link_proof_is_no_bearer():
         forged = f"link:{nonce}:{link_proof(nonce, SECRET)}".encode()
         with pytest.raises(LinkRefused):
             verify_token("Bearer " + base64.urlsafe_b64encode(forged).decode(), lambda _id: [SECRET])
+
+
+def test_the_full_file_drops_its_oldest_in_the_write_of_the_new_one(tmp_path):
+    """Prism d97b8555bb52: the oldest was deleted after the new one was committed. A file locked between the two
+    raised from ``add``, whose caller took the new one for not kept and wrote it a second time."""
+    import sqlite3
+
+    buffer = Buffer(max_entries=2, path=tmp_path / "holder.db")
+    chat = ("discord", "1", "13")
+    for number in (1, 2):
+        buffer.add(chat, {"message_id": str(number), "source": {"chat_id": "13"}})
+    other = sqlite3.connect(tmp_path / "holder.db", timeout=0, isolation_level=None)
+
+    def lock_before_the_delete(statement):
+        if statement.startswith("DELETE FROM entry"):
+            with contextlib.suppress(sqlite3.OperationalError):  # the file is this buffer's: one write, no gap
+                other.execute("BEGIN IMMEDIATE")
+    buffer._db.set_trace_callback(lock_before_the_delete)
+    buffer.add(chat, {"message_id": "3", "source": {"chat_id": "13"}})
+    other.close()
+    assert [entry.event["message_id"] for entry in buffer.dropped] == ["1"]
+    kept = Buffer(max_entries=2, path=tmp_path / "holder.db")
+    assert [entry.event["message_id"] for entry in kept.unacked({chat})] == ["2", "3"]
