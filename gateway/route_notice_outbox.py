@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +124,16 @@ class RouteNoticeOutbox:
             if items:
                 self._save()
         return [e for e in items if now - float(e.get("dropped_at") or 0) <= MAX_AGE_S]
+
+    def discard(self, key: str, stale: Callable[[str], bool]) -> List[str]:
+        """Drop the pending notices of ``key`` that ``stale`` picks; returns their texts."""
+        with self._lock:
+            items = self._load().get(key) or []
+            dropped = [e for e in items if stale(str(e.get("message") or ""))]
+            if dropped:
+                items[:] = [e for e in items if e not in dropped]
+                self._save()
+        return [str(e.get("message") or "") for e in dropped]
 
     def pending(self, key: str) -> List[Dict[str, Any]]:
         with self._lock:

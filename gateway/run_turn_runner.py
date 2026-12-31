@@ -1747,39 +1747,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         state = peek(key) if key else None
         return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
 
-    def _announce_chat_pin_mismatch(self, model, provider, result, final_response) -> None:
-        """One durable notice per emitted reply, including cross-session wakes; once per
-        fallback episode when the emitting session is the pinned one on its own fallback."""
-        from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
-        from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
-        if not final_response or is_intentional_silence_agent_result(
-            result, final_response, internal=is_machinery_display_kind(self._ctx.persist_user_display_kind),
-        ):
-            return
-        store = getattr(self._runner, "session_store", None)
-        if getattr(type(store), "lookup_chat_model_pin", None) is None:
-            return
-        try:
-            _, pin = store.lookup_chat_model_pin(self._ctx.source)
-            agent = (self._ctx.agent_holder or [None])[0]
-            own, label = chat_pin_own_fallback(
-                agent, pin, store.get_chat_model_pin(self._ctx.session_key)[1])  # ty: ignore[missing-union-attribute]  # checked store
-            notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"), own_fallback=own,
-                                            fallback_label=label, fallback_event=getattr(agent, "_last_fallback_event", None))
-            # The pinned session's own fallback: once per episode, the 🔄 line
-            # already announced it (t_40a9186f: 8 notices in one night).
-            episode = (provider, model, (pin or {}).get("provider"), (pin or {}).get("model"))
-            if agent is not None:
-                if not notice:
-                    agent._chat_pin_notice_episode = None
-                elif own and getattr(agent, "_chat_pin_notice_episode", None) == episode:
-                    return
-                elif own:
-                    agent._chat_pin_notice_episode = episode
-            if notice:
-                self._status_callback_sync("info", notice)
-        except Exception:
-            logger.warning("Chat model-pin announcement failed", exc_info=True)
+    def _announce_served_route(self, model, provider, result, final_response) -> None:
+        from gateway.route_episode import announce_served_route
+        announce_served_route(self, model, provider, result, final_response)
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -2068,7 +2038,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             **usage,
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
-        self._announce_chat_pin_mismatch(resolved_model, resolved_provider, result, final_response)
+        self._announce_served_route(resolved_model, resolved_provider, result, final_response)
         previewed = result.get("response_previewed", False)
         viewer_meta = {}
         if local_sinks is not None:

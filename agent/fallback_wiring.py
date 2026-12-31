@@ -543,6 +543,40 @@ def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
                   fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
     """After an entry activated: arm the sticky writer (B1 guard inside
     ``fp.arm_sticky``). Returns the extra failover-row fields."""
+    extra = _arm_after_failover(agent, plan, failing=failing, fallback=fallback, fallback_index=fallback_index)
+    extra.update(_notice_times(agent, plan, extra.get("sticky_until_epoch")))
+    return extra
+
+
+def _notice_times(agent: Any, plan: FailoverPlan, sticky_until: Optional[float]) -> Dict[str, Any]:
+    """What the failed call and our own gates say about the return (notice only, not ledger columns).
+    ``retry_at`` is the epoch :func:`restore_allowed` waits for: the later of cooldown and sticky."""
+    from agent.retry_utils import parse_retry_after_seconds
+
+    out: Dict[str, Any] = {}
+    after = parse_retry_after_seconds((_pending(agent).get("headers") or {}).get("retry-after"))
+    if after:
+        out["retry_after_s"] = after
+    if plan.stated_reset_s:
+        out["stated_reset_s"] = plan.stated_reset_s
+    benched_s = (getattr(agent, "_rate_limited_until", 0) or 0) - hermes_time.deadline_clock()
+    retry_at = max(time.time() + benched_s if benched_s > 0 else 0.0, sticky_until or 0.0)
+    if retry_at:
+        out["retry_at"] = retry_at
+    return out
+
+
+def sticky_away(agent: Any) -> Optional[Dict[str, Any]]:
+    """The ``away`` fields (fallback_cause.away_fields) of a session rebuilt on its stored fallback,
+    whose agent never saw the failure itself. None without an active episode."""
+    state = _state(key_for(agent))
+    if state is None or not state.active or not state.cls:
+        return None
+    return {"why": fp._cause_phrase({"trigger_class": state.cls}), "reset_at": None, "retry_at": state.until_epoch}
+
+
+def _arm_after_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
+                        fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
     extra: Dict[str, Any] = {}
     if plan is LEGACY_PLAN or plan.cls not in fp.STICKY_CLASSES:
         return extra

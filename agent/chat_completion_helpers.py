@@ -3305,10 +3305,11 @@ def _emit_fallback_announce(
                 # overloaded", "auth failed", …) instead of guessing. Both the
                 # short label and the raw reason value are kept.
                 "reason_label": _fallback_reason_label(reason),
-                # The head label the 🔄 line rendered (head override included),
-                # reused by the chat-pin notice (t_40a9186f).
+                # The head label the 🔄 line rendered (head override included).
                 "head_label": _reason_label if kind != "recovery" else None,
-                **(_fbc.pin_refusal_event(ledger_row, _reason_label) if kind != "recovery" else {}),
+                # Why the expected route was left, for gateway/route_episode.py.
+                "away": (_fbc.away_fields(agent, ledger_row, _reason_label, (old_provider, old_model))
+                         if kind != "recovery" else None),
                 "reason": (str(getattr(reason, "value", reason))
                            if reason is not None else None),
                 "turn_id": getattr(agent, "_current_turn_id", None),
@@ -3417,38 +3418,21 @@ def _route_matches_pin(route, pin) -> bool:
             and route.get("provider") == pin.get("provider"))
 
 
-def chat_pin_own_fallback(agent, pin, session_override=None):
-    """``(own, label)``: whether the emitting session IS the pinned one, i.e. its
-    primary route (or its persisted session override) is the pin, so a reply on
-    another route is its own failover, not a different session's route
-    (t_40a9186f). ``label`` is the head label of the last 🔄 line, if any."""
-    if not pin:
-        return False, None
-    primary = getattr(agent, "_primary_runtime", None)
-    own = _route_matches_pin(primary, pin) or _route_matches_pin(session_override, pin)
-    if not own:
-        return False, None
-    ev = getattr(agent, "_last_fallback_event", None)
-    label = ev.get("head_label") or ev.get("reason_label") if isinstance(ev, dict) else None
-    return True, label
+def chat_pin_is_own(agent, pin, session_override=None) -> bool:
+    """Whether the emitting session IS the pinned one, i.e. its primary route (or its persisted
+    session override) is the pin, so a reply on another route is its own failover, not a
+    different session's route (t_40a9186f)."""
+    return bool(pin) and (_route_matches_pin(getattr(agent, "_primary_runtime", None), pin)
+                          or _route_matches_pin(session_override, pin))
 
 
-def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=False,
-                           fallback_label=None, fallback_event=None):
-    """The cross-session sibling of route-change announcements.
-
-    ``own_fallback``: the emitting session's primary IS the pinned route and it
-    replied on its own failover route (t_40a9186f: that read "emitting session
-    uses a different route"). ``fallback_label`` is the 🔄 line's head label; ``fallback_event``
-    (the agent's last failover) says in words why the relay refused the pinned seat."""
+def format_chat_pin_notice(model, provider, pin, *, reason=None):
+    """The cross-session sibling of route-change announcements: another session replied in a chat
+    pinned elsewhere. The pinned session's own fallback is gateway/route_episode.py's."""
     if not model or not pin or (_model_matches_pin(model, pin) and provider == pin.get("provider")):
         return None
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
-    if own_fallback:
-        from agent.fallback_cause import own_fallback_tail
-        tail = own_fallback_tail(fallback_event, fallback_label, pin.get("provider"), pinned)
-        return NoticeText(f"⚠️ replying on {live} {tail}", NoticeKind.ROUTE_CHANGE)
     why = (_fallback_reason_label(reason) if reason else None) or "emitting session uses a different route"
     return NoticeText(f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why}", NoticeKind.ROUTE_CHANGE)
 
