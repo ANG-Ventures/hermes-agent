@@ -4,8 +4,8 @@ Three sources, in this order:
 
 1. Chats with an entry (``restart_backfill_seen``): every span this gateway neither heard live nor read (between
    two stretches of listening, and from the newest message heard to the present), page after page, however many
-   messages that is; and each message an earlier process heard there and did not finish, by its id, however
-   long it had waited. Each message read is recorded as read at once, so a read that fails or is cut goes on
+   messages that is; and each message an earlier process heard there and did not finish, by its id, when it was
+   typed less than ``UNFINISHED_WITHIN_S`` ago. Each message read is recorded as read at once, so a read that fails or is cut goes on
    where it stopped and never goes back over a message heard live.
 2. Chats with no entry, so first used while the gateway was away: guild channels and threads whose newest
    message is after the gap began (from the client's cache, no request), and the DM of every allowlisted user
@@ -23,10 +23,11 @@ hour. The thread is not in the cache, and a request for every known chat missing
 absence (``_ARCHIVE_AFTER_S``).
 
 A message this gateway heard live is never read back, by age or by position. One it finished without a transcript
-row (a command, a typed answer to a question, a typed approval, one a gate refused) is not run by a later start; one
-it had not finished is: a message counts as finished only when the transcript holds it or the gateway said it
-consumed or refused it, not when it was parked, queued or handed to a turn. Within one process a message it heard
-or ran is not given again.
+row (a command, a typed answer to a question, a typed approval, one a gate refused, one dropped by ``/new``,
+``/queue clear``, ``/mute`` or the emergency stop) is not run by a later start; one it had not finished is, inside
+``UNFINISHED_WITHIN_S``: a message counts as finished only when the transcript holds it or the gateway said it
+consumed, refused or dropped it, not when it was parked, queued or handed to a turn. Within one process a message
+it heard or ran is not given again.
 
 Accepted: a command typed while the gateway was away is written down and handed over while the gateway is still
 restoring, where it waits in memory (1 to 3 s measured); a second kill in that time drops it. A command that cannot
@@ -59,6 +60,11 @@ _ARCHIVE_AFTER_S = 3600.0
 # A message older than this when the sweep reads it is not run. It also keeps every read inside what the holder
 # remembers of the messages it took (7 days, ``fabric.connector.buffer.KEEP_S``).
 RUN_WITHIN_S = 86400.0
+# A message an earlier process heard and did not finish is run only this long after it was typed; past it, it is
+# settled. The gateway before this record re-read 15 minutes, so no path that leaves a handled message unfinished
+# can bring it back later than that gateway did. Given up: a message that waited longer behind a turn, or whose
+# gateway stayed down longer, when the process died.
+UNFINISHED_WITHIN_S = 900.0
 
 
 @dataclass
@@ -74,6 +80,7 @@ class _Sweep:
     generation: int = 0
     floor: int = 0
     oldest: int = 0  # no message up to this id is run (``RUN_WITHIN_S``)
+    stale: int = 0   # no unfinished message up to this id is run (``UNFINISHED_WITHIN_S``)
     after: int = 0   # where the span being read began; 0 outside one
     long_away: bool = True
     channels: int = 0
@@ -84,6 +91,7 @@ class _Sweep:
     unanswerable_channels: int = 0
     unread_channels: int = 0
     left_out: int = 0
+    given_up: int = 0
 
     @property
     def state(self) -> Any:
@@ -145,6 +153,36 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
     return _SETTLED
 
 
+async def settle_turn(adapter: Any, event: Any) -> None:
+    """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
+    row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
+    stays unfinished, and a later start that finds no row runs it. A message typed in the chat meanwhile and
+    steered or redirected into the turn is finished once the turn's session holds it: its row names it only in
+    its text, which no lookup finds after ``/new`` (6 of 6 answered again 16 minutes later)."""
+    state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), getattr(event, "message_id", None)
+    if turn_id is None or store is None:
+        return
+    done = state.unfinished_of([
+        getattr(getattr(event, "raw_message", None), "id", None), turn_id,
+        *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())])
+    if done and await asyncio.to_thread(already_taken, adapter, None, str(turn_id)) != (True, True):
+        done = []
+    joined = len(done) > 1  # no row names a message the turn was joined from: on disk at once
+    source = getattr(event, "source", None)
+    others = [mid for mid in state.held_in([getattr(source, "chat_id", None), getattr(source, "thread_id", None)])
+              if mid not in done]
+    if others:
+        store._ensure_loaded()
+        entry = store._entries.get(store._generate_session_key(source))
+        session_id = entry.session_id if entry is not None else None
+        for mid in others if session_id else ():
+            if await asyncio.to_thread(store.has_platform_message_id_answerable, session_id, str(mid)) == (True, True):
+                done.append(mid)
+                joined = True
+    if state.settled(done) and joined:
+        asyncio.get_running_loop().run_in_executor(None, state.flush)
+
+
 async def _count_left_out(sweep: _Sweep, channel: Any, after: int, upto: int) -> None:
     """Count what was typed in ``channel`` after ``after`` and is too old to run: one request, so at most 100."""
     async for msg in channel.history(after=_After(after), oldest_first=True, limit=100):
@@ -161,8 +199,9 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, unfinished: list[int]
         answered, present = already_taken(sweep.adapter, None, str(mid))
         if answered and not present and (turn := sweep.state.turn_of(mid)):
             answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
-        if answered and (present or mid <= sweep.oldest):
-            sweep.left_out += not present
+        if answered and (present or mid <= sweep.stale):
+            sweep.left_out += not present and mid <= sweep.oldest
+            sweep.given_up += not present and mid > sweep.oldest
             sweep.state.settled([mid])
             continue
         found = [msg async for msg in channel.history(after=_After(mid - 1), oldest_first=True, limit=1)]
@@ -381,7 +420,7 @@ async def run(adapter: Any, *, now: float) -> None:
         losses = state.connection_losses
         sweep.generation, sweep.floor, chats = state.open_chats()
         floor = sweep.floor
-        sweep.oldest = snowflake_at(now - RUN_WITHIN_S)
+        sweep.oldest, sweep.stale = snowflake_at(now - RUN_WITHIN_S), snowflake_at(now - UNFINISHED_WITHIN_S)
         sweep.long_away = not floor or now - epoch_of(floor) >= _ARCHIVE_AFTER_S
         known, dm_users = state.known_chat_ids(), state.dm_user_ids()
         if adapter._client is not None:
@@ -391,14 +430,16 @@ async def run(adapter: Any, *, now: float) -> None:
             done |= await _sweep_unseen(sweep, floor, known, done, dm_users)
         await _sweep_windows(sweep, now, done | known)
         # One content-free summary line (privacy AC-12). ``reinject_attempts`` is an upper bound on what ran.
-        loud = sweep.left_out or sweep.reinject_attempts or sweep.reinject_failed or sweep.unanswerable_channels
+        loud = (sweep.left_out or sweep.given_up or sweep.reinject_attempts or sweep.reinject_failed
+                or sweep.unanswerable_channels)
         logger.log(
             logging.WARNING if loud else logging.INFO,
             "[%s] PHASE=restart_backfill channels=%d reinject_attempts=%d skipped_in_transcript=%d "
             "skipped_held=%d reinject_failed=%d unanswerable_channels=%d unread_channels=%d "
-            "left_out_over_24h=%d",
+            "unfinished_over_15m=%d left_out_over_24h=%d",
             adapter.name, sweep.channels, sweep.reinject_attempts, sweep.skipped_in_transcript,
-            sweep.skipped_held, sweep.reinject_failed, sweep.unanswerable_channels, sweep.unread_channels, sweep.left_out,
+            sweep.skipped_held, sweep.reinject_failed, sweep.unanswerable_channels, sweep.unread_channels,
+            sweep.given_up, sweep.left_out,
         )
         state.mark_outage_swept(losses, floor=now - adapter._discord_restart_backfill_lookback_seconds(),
                                 recovered=sweep.recovered)

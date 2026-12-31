@@ -343,11 +343,9 @@ class GatewayInboundMixin(
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
             return ""
-        logger.info(
-            "Gateway turn paused by global emergency stop (platform=%s chat=%s)",
-            getattr(getattr(source, "platform", None), "value", "unknown"),
-            getattr(source, "chat_id", None) or "unknown",
-        )
+        note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        logger.info("Gateway turn paused by global emergency stop (platform=%s chat=%s)",
+                    getattr(getattr(source, "platform", None), "value", "unknown"), getattr(source, "chat_id", None) or "unknown")
         return _paused_notice
 
     @staticmethod

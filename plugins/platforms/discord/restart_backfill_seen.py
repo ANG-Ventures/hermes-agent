@@ -298,6 +298,12 @@ class SeenChatsState:
             return sorted(mid for mid in ids
                           if mid in self._held or any(mid in rec["o"] for rec in self._seen.values()))
 
+    def held_in(self, channel_ids: Iterable[Any]) -> list[int]:
+        """The messages this process heard or ran in these chats and has not finished."""
+        chats = {str(cid) for cid in channel_ids if cid}
+        with self._lock:
+            return sorted(mid for mid, cid in self._held.items() if cid in chats)
+
     def joined(self, turn_id: Any, message_ids: Iterable[Any]) -> bool:
         """These unfinished messages run as one turn whose transcript row will carry ``turn_id`` only. True when
         that is news: the caller writes it to disk before the row can exist."""

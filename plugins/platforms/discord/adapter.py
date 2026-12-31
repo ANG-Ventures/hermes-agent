@@ -419,7 +419,7 @@ except ImportError:
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.restart_backfill_seen import SeenChatsState
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -5445,20 +5445,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)
 
     async def _settle_recorded(self, event: Any) -> None:
-        """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
-        row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
-        stays unfinished, and a later start that finds no row runs it."""
+        """A turn's handler returned for ``event``: ``restart_backfill_sweep.settle_turn``. Never raises."""
         try:
-            turn_id = getattr(event, "message_id", None)
-            ids = self._restart_recovery.unfinished_of([
-                getattr(getattr(event, "raw_message", None), "id", None), turn_id,
-                *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())])
-            if not ids or turn_id is None or getattr(self, "_session_store", None) is None:
-                return
-            if await asyncio.to_thread(already_taken, self, None, str(turn_id)) == (True, True):
-                self._restart_recovery.settled(ids)
-                if len(ids) > 1:  # no row names a message the turn was joined from: on disk at once
-                    asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+            await restart_backfill_sweep.settle_turn(self, event)
         except Exception:
             logger.debug("[%s] could not look up a finished turn's messages", self.name, exc_info=True)
 

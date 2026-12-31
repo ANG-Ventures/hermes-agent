@@ -222,8 +222,8 @@ async def test_an_admitted_message_is_run_by_each_start_until_the_transcript_hol
     chat = _Chat(987108)
     session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
     _finished(adapter._restart_recovery, chat.say(_id(3600), "seen"))
-    chat.say(_id(3000), "not for the bot")
-    admitted = chat.say(_id(2990), "for the bot")
+    chat.say(_id(300), "not for the bot")
+    admitted = chat.say(_id(290), "for the bot")
     _admits(adapter, unless=lambda msg: msg is not admitted)
     _restarted(adapter)
     _client(adapter, [chat])
@@ -263,22 +263,29 @@ async def test_a_typed_command_runs_once(home):
 
 
 @pytest.mark.asyncio
-async def test_a_message_still_waiting_when_the_gateway_died_is_found_however_long_it_waited(home):
+async def test_a_message_still_waiting_when_the_gateway_died_is_run_up_to_15_minutes_after_it_was_typed(home, caplog):
     """Queued behind a long turn, it is in no transcript; what others said after it, in its own channel too, does
-    not say it was stored (3 of 3 lost with the queue busy mode)."""
+    not say it was stored (3 of 3 lost with the queue busy mode). Past 15 minutes it is settled and counted, not
+    run: a message this gateway answered or dropped by a path that left it unfinished came back up to a day later
+    (14 of 14), where the gateway before this record went back 15 minutes."""
     adapter, _store, _db = _build_adapter_with_store(home)
     dm, busy = _Chat(987132, dm_with=PERSON), _Chat(987133)
     state = adapter._restart_recovery
-    state.note_message(dm.say(_id(1200), "heard twenty minutes before the kill, never run"))
+    state.note_message(dm.say(_id(960), "heard sixteen minutes before the start, never run"))
     state.note_message(busy.say(_id(400), "waited 400 s behind a long turn"))
     for n in range(3):
         _finished(state, busy.say(_id(300 - n), f"others talking {n}", author=_FakeAuthor(33333, "eve")))
     _restarted(adapter)
     _client(adapter, [busy], dms=[dm])
 
-    await adapter._backfill_missed_messages()
+    with caplog.at_level("INFO", logger=restart_backfill_sweep.__name__):
+        await adapter._backfill_missed_messages()
 
-    assert sorted(_texts(adapter)) == ["heard twenty minutes before the kill, never run", "waited 400 s behind a long turn"]
+    assert _texts(adapter) == ["waited 400 s behind a long turn"]
+    assert ["unfinished_over_15m=1 " in line for line in caplog.messages if "PHASE=restart_backfill " in line] == [True]
+    _restarted(adapter)
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter).count("heard sixteen minutes before the start, never run") == 0, "settled, not kept"
 
 
 @pytest.mark.asyncio
@@ -486,6 +493,52 @@ async def test_a_dm_steered_into_a_running_turn_is_not_run_again(home):
     await adapter._backfill_missed_messages()
 
     assert _texts(adapter) == ["and one more thing"], "given once, when it was heard"
+
+
+@pytest.mark.asyncio
+async def test_a_message_steered_into_a_turn_is_finished_with_that_turn_and_not_run_after_a_new_conversation(home):
+    """Typed while the model worked, it was redirected into the running turn and answered. Its row names it only in
+    the steer header, which only its own session's lookup reads: after ``/new`` and a restart it was answered again
+    in the new conversation (6 of 6, 16 minutes later; the gateway before this record 0 of 6)."""
+    from datetime import datetime
+
+    from agent.prompt_builder import steer_user_row
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent, ProcessingOutcome
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionEntry, SessionSource
+    from tests.fixtures.storage_seed import seed_session
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    dm = _Chat(987164, dm_with=PERSON)
+    source = adapter.build_source(chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), user_name="alice")
+    key = store._generate_session_key(source)
+
+    def conversation(session_id):
+        seed_session(db, session_id, "discord")
+        store._entries[key] = SessionEntry(session_key=key, session_id=session_id, created_at=datetime.now(),
+                                           updated_at=datetime.now(), origin=source)
+    conversation("sess-before")
+    _admits(adapter)
+    first, steered = dm.say(_id(620), "a long task"), dm.say(_id(600), "and one more thing")
+    for message in (first, steered):
+        await adapter._heard_message(message)
+    turn, event = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m, source=SessionSource(
+        platform=Platform.DISCORD, chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), message_id=str(m.id)))
+        for m in (first, steered))
+    append_row(db, "sess-before", role="user", content=first.content, platform_message_id=str(first.id))
+    row = steer_user_row(GatewayRunner(config=GatewayConfig())._steer_text_with_origin(steered.content, event), agent=None)
+    append_row(db, "sess-before", role="user", content=row["content"], display_kind=row["display_kind"])
+    await adapter.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    conversation("sess-after")  # /new
+    state = _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["a long task", "and one more thing"], "each given once, when it was heard"
+    assert state.open_chats()[2] == []
 
 
 def _dealt_with_live(adapter, chat):
