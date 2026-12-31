@@ -573,6 +573,22 @@ def test_the_json_kill_switch_prunes_none_of_the_rows_it_kept(home, clock, monke
     assert len(_rows(home)) == 10
 
 
+def test_a_locked_database_of_history_does_not_stop_json_mode(home, clock, monkeypatch):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    cj.save_jobs(_json_mode(monkeypatch))  # a new jobs.json: the next load looks at the database again
+    clock["now"] += timedelta(days=1)
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 0.2)
+    with contextlib.closing(sqlite3.connect(home / "cron" / rs.DB_NAME, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert _dispatch() == [jid]
+        assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+        other.execute("ROLLBACK")
+    assert _rows(home) == [("schedule", "done", "28 09:00")]
+
+
 def test_a_replay_marker_read_in_json_mode_leaves_the_kept_rows_alone(home, clock, monkeypatch):
     jid = _job(schedule="2026-12-28T09:00:00+00:00")
     clock["now"] += timedelta(hours=1)
@@ -587,8 +603,9 @@ def test_a_replay_marker_read_in_json_mode_leaves_the_kept_rows_alone(home, cloc
     assert _sql(home, "SELECT * FROM occurrences") == before
 
 
-@pytest.mark.parametrize("schedule", ["2026-12-28T09:00:00+00:00", DAILY])
-def test_a_run_cut_off_in_json_mode_is_not_taken_for_an_older_run_that_ended(home, clock, monkeypatch, schedule):
+@pytest.mark.parametrize("schedule, recorded", [("2026-12-28T09:00:00+00:00", False), (DAILY, True), (DAILY, False)])
+def test_a_run_cut_off_in_json_mode_is_not_taken_for_an_older_run_that_ended(home, clock, monkeypatch, schedule,
+                                                                             recorded):
     monkeypatch.setattr(occurrence_store, "_now", lambda: cj._occ_instant(clock["now"].isoformat()))
     jid = _job(schedule=schedule)
     cj.trigger_job(jid)
@@ -602,7 +619,8 @@ def test_a_run_cut_off_in_json_mode_is_not_taken_for_an_older_run_that_ended(hom
     assert _dispatch() == [jid]
     owner = _claim(jid)
     if schedule == DAILY:
-        assert cj.mark_job_run(jid, False, "Script exited with code -15", expected_fire_owner=owner)
+        if recorded:  # the runner watchdog asks for the re-fire of a run whose end nobody wrote down
+            assert cj.mark_job_run(jid, False, "Script exited with code -15", expected_fire_owner=owner)
         assert cj.request_restart_requeue(jid, "drain")
     else:
         assert shutdown_replay.mark_replay_pending(jid, fire_owner=owner, run_id="run-b")

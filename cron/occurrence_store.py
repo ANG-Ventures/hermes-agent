@@ -204,6 +204,12 @@ def closed_count(conn: sqlite3.Connection) -> int:
     return conn.execute(f"SELECT count(*) FROM occurrences WHERE NOT ({_IS_OPEN})").fetchone()[0]
 
 
+def holds_slots(conn: sqlite3.Connection) -> bool:
+    """``hand_back`` has something to do."""
+    return conn.execute(f"SELECT 1 FROM occurrences WHERE {_IS_OPEN} UNION ALL"
+                        " SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone() is not None
+
+
 def hand_back(conn: sqlite3.Connection) -> None:
     """jobs.json holds the slots from here on: only the closed rows stay. A scan makes the open ones again."""
     conn.execute(f"DELETE FROM occurrences WHERE {_IS_OPEN}")

@@ -3318,6 +3318,24 @@ def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
     return _rs.delete_rows_if_unchanged(conn, folded)
 
 
+def _retire_folded(folded: dict[str, str], stored: dict[str, list[tuple]], shown: Optional[Collection[str]],
+                   stays: bool) -> list[str]:
+    """Drop from the database what jobs.json now holds: the rows *folded*, the records of the jobs *shown* and, when
+    the database *stays*, the open occurrences. Returns the ids a sibling changed since. The kill switch comes by
+    after every save: with nothing to drop it takes no write lock, which a locked database would refuse."""
+    records = any(shown is None or row[0] in shown for table in ("job_override", "job_local") for row in stored[table])
+    if stays and not folded and not records:
+        with _rs.connect(_current_cron_store().cron_dir) as conn:
+            assert conn is not None  # create=True
+            if not occurrence_store.holds_slots(conn):
+                return []
+    with _runtime_txn() as conn:
+        changed = _retire_runtime_rows(conn, folded) + _rs.delete_records_if_unchanged(conn, stored, shown)
+        if stays and not changed:
+            occurrence_store.hand_back(conn)
+    return changed
+
+
 def _unfolded(conn, drop_orphans: bool) -> list[str]:
     """What removing the database would lose."""
     left = [r[0] for r in conn.execute(
@@ -3423,10 +3441,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             _write_definitions_file(merged, authoritative_rows=rows, removed_ids=gone)
         changed: list[str] = []
         if retire and _destructive_ok():  # compare-and-delete the folded rows only
-            with _runtime_txn() as conn:
-                changed = _retire_runtime_rows(conn, {j: text for j, text in texts.items() if j not in kept})
-                changed += _rs.delete_records_if_unchanged(
-                    conn, stored, file_ids - records.standing if keep_orphans else None)
+            changed = _retire_folded({j: text for j, text in texts.items() if j not in kept}, stored,
+                                     file_ids - records.standing if keep_orphans else None, stays)
         if retire and changed:
             # A sibling wrote these rows after our snapshot: jobs.json carries the older value,
             # so the database (still the source of truth for them) is kept.
@@ -3438,10 +3454,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                 return applied
             raise RuntimeRetireRefused(msg)
         if retire and stays:
-            with _runtime_txn() as conn:
-                occurrence_store.hand_back(conn)
             _occ_brought_up.discard(str(_runtime_db_path()))
-            # The kill switch comes by after every save: nothing to say when there was nothing to fold.
             logger.log(logging.WARNING if applied + len(kept) else logging.DEBUG,
                        "cron runtime-state: exported runtime fields of %d job(s) back into jobs.json; %s kept for %d "
                        "row(s) and %d retirement(s) or occurrence(s) that are over",
@@ -3965,8 +3978,9 @@ def _occ_interrupted(conn, jid: str, slots: _Slots, rows: list[occurrence_store.
             occurrence_store.move(conn, occ_id, expect="interrupted", to="done")
         return cut[-1] if cut else None
     # request_restart_requeue comes after the killed run was recorded; a replay marker takes a run that was not. A row
-    # closed before the job's last run is an older run's: the killed one had no row (json mode, or a lost write).
-    if not cut and not was_in_flight and not job.get("replay_pending"):
+    # closed before the job's last run is an older run's: the killed one had no row (json mode, or a lost write). So is
+    # every row while the claim stands: recording a run ends its claim, and the watchdog asks without recording.
+    if not cut and not was_in_flight and not slots.owner and not job.get("replay_pending"):
         last = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND state='done' AND updated_at>=?"
                             " ORDER BY updated_at DESC LIMIT 1",
                             (jid, _occ_instant(job.get("last_run_at")) or "")).fetchone()
