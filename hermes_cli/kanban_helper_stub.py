@@ -112,6 +112,8 @@ class HelperStub(loop.Stub):
         if msg.get("name") not in READ_TOOLS:
             return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
         args = {**dict(msg.get("args") or {}), "board": self.req["board"] or "default"}
+        if msg["name"] != "kanban_list":
+            args.setdefault("task_id", self.task)
         return super().on_tool({"name": msg["name"], "args": args})
 
     def on_tick(self, msg: dict) -> list[str]:
@@ -305,14 +307,11 @@ def _signalled(signum: int, _frame: Any) -> None:
 
 
 def main() -> int:
-    """``argv``: the request file. The caller holds ``<id>.lock`` for this process: it inherits the descriptor."""
-    path = Path(sys.argv[1])
+    """``argv``: the checkout, the commit every import comes from, and the request file. This process holds
+    ``<id>.lock`` for as long as it lives: it inherited the descriptor."""
+    commit, path = sys.argv[2], Path(sys.argv[3])
     req = json.loads(path.read_text(encoding="utf-8-sig"))
     signal.signal(signal.SIGTERM, _signalled)
-    commit = loop.runtime_commit() or ""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        from hermes_cli.pinned_imports import pin_imports
-        pin_imports(loop.ROOT, commit)          # a deploy while it runs must not change what it imports later
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.process_env_files import apply_process_env_files
@@ -329,7 +328,3 @@ def main() -> int:
     record(req, result)
     end_line(Path(req["home"]), req, result)
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
