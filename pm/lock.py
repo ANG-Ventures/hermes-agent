@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -268,6 +269,7 @@ class Facts:
         for key, value in self._packages.items():
             on_disk.setdefault(key, value)
         if "entry" in fact:
+            self._mark_installed((*_tool_rows(fact), *_tool_rows(on_disk.get(name))))
             fact = _with_history(fact, on_disk.get(name))
         self._packages = on_disk
         self._packages[name] = fact
@@ -372,6 +374,29 @@ class Facts:
         if changed:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages
+
+    def _mark_installed(self, rows) -> None:
+        """Mark the rows' entries as PM's before a row can be dropped: gc collects a superseded
+        entry only on that evidence, and entries recorded before marks existed get theirs here.
+        Without a mark gc keeps the entry, so a refused one is reported and fails nothing."""
+        from pm.store_door import change
+
+        digests: dict[str, str] = {}
+        for row in rows:  # the newest row of an entry comes first
+            if row.get("digest"):
+                digests.setdefault(row["entry"], row["digest"])
+        for name, mark in change(self.path.parent, mark=digests).items():
+            if mark.error:
+                print(f"not marking {name} as installed by pm: {mark.error}", file=sys.stderr)
+
+    def mark_recorded(self) -> None:
+        """Reread the file and mark every entry it records."""
+        self.reload()
+        self._mark_installed(row for name in self._packages for row in self.variants(name))
+
+    def recorded_digests(self) -> dict[str, str | None]:
+        """The digest recorded for each entry when it was installed."""
+        return {row["entry"]: row.get("digest") for name in self._packages for row in self.variants(name)}
 
     def entries_in_use(self) -> set[str]:
         return {fact["entry"] for name in self._packages

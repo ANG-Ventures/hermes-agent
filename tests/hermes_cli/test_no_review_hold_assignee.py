@@ -150,3 +150,30 @@ def test_undo_before_shadow(c, monkeypatch):
     assert not kb.undo_worker_review(c)
     assert not dispatch.has_spawnable_review(c)
     assert not dispatch.dispatch_once(c, dry_run=True).spawned
+
+
+def test_undo_owners_verb(c, capsys, monkeypatch):
+    from gateway.kanban_watchers_common import _acquire_singleton_lock, _release_singleton_lock
+    from hermes_cli import kanban_wait_backfill as backfill
+
+    monkeypatch.setattr(profiles, 'profile_exists', lambda name: name == 'worker')
+    tid = parked(c, 'verdict', 'worker', OP)
+    assert backfill.main(['--undo-owners']) == 0
+    assert f'{tid}: worker -> {OP}' in capsys.readouterr().out
+    assert kb.get_task(c, tid).assignee == 'worker'
+    lock, state = _acquire_singleton_lock(kb.kanban_home() / 'kanban' / '.dispatcher.lock')
+    assert state == 'held'
+    try:
+        assert backfill.main(['--undo-owners-apply']) == 1
+        assert 'stop the dispatcher' in capsys.readouterr().err
+        assert kb.get_task(c, tid).assignee == 'worker'
+    finally:
+        _release_singleton_lock(lock)
+    assert backfill.main(['--undo-owners-apply']) == 0
+    assert kb.get_task(c, tid).assignee == OP
+
+
+@pytest.mark.parametrize('assignee, held', [('worker', True), (OP, False)])
+def test_approved_card_on_the_machine_lane_is_on_hold(c, assignee, held):
+    tid = parked(c, 'land', assignee)
+    assert kb.review_on_hold(c, tid, assignee) is held

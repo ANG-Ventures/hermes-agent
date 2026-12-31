@@ -97,6 +97,44 @@ def test_a_finding_in_a_file_the_push_does_not_touch_is_not_read(repo):
     assert done.returncode == 0 and "nothing new red" in done.stderr and "red before" not in done.stderr, done.stderr
 
 
+_WORKFLOW = "on: push\njobs:\n  box:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bash {}\n"
+_NO_CALLER = "no workflow or action under .github/ runs scripts/box/{}"
+
+
+@pytest.fixture
+def ci_repo(repo):
+    """The same, plus two ci-job rows: run.sh, which a workflow runs, and inner.sh, which run.sh runs."""
+    rows = json.loads(_allowlist("agent/named.py"))
+    rows["sites"] += [{"path": f"scripts/box/{name}", "scope": "<top>", "kind": "docker-run", "count": 1, "class": "ci-job",
+                       "reason": "a container of the box job"} for name in ("run.sh", "inner.sh")]
+    _commit(repo, {"fleet/spawn-allowlist.json": json.dumps(rows, indent=2) + "\n",
+                   "scripts/box/run.sh": "#!/usr/bin/env bash\ndocker run img\nbash scripts/box/inner.sh\n",
+                   "scripts/box/inner.sh": "#!/usr/bin/env bash\ndocker run img\n",
+                   ".github/workflows/box.yml": _WORKFLOW.format("scripts/box/run.sh")})
+    _git(repo, "rm", "-q", "--cached", "agent/red.py")
+    (repo / "agent/red.py").unlink()
+    _git(repo, "commit", "-q", "-m", "clean")
+    _main_is_here(repo)
+    return repo
+
+
+def test_an_unrelated_change_gets_the_whole_trees_verdict_on_ci_job_rows(ci_repo):
+    _write(ci_repo, {"tests/test_other.py": "X = 1\n"})
+    for scope in ("--changed", "--full"):
+        done = _sh(ci_repo, sys.executable, "scripts/check", "--only", "spawn-site", scope)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("files", "orphans"), [
+    ({".github/workflows/box.yml": _WORKFLOW.format("scripts/other.sh")}, ("run.sh", "inner.sh")),
+    ({"scripts/box/run.sh": "#!/usr/bin/env bash\ndocker run img\n"}, ("inner.sh",)),
+])
+def test_a_push_that_removes_the_caller_of_a_ci_job_row_is_refused(ci_repo, files, orphans):
+    done = _push(ci_repo, _commit(ci_repo, files))
+    assert done.returncode == 1, done.stderr
+    assert [name for name in ("run.sh", "inner.sh") if _NO_CALLER.format(name) in done.stderr] == list(orphans), done.stderr
+
+
 def _baseline(files: dict[str, int]) -> str:
     return json.dumps({"scan": ["."], "library": [], "files": files}) + "\n"
 

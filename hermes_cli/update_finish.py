@@ -65,7 +65,10 @@ def finish_update(*, root, assume_yes, gateway_mode, pre_update_snapshot_id,
         _verify_fleet_after_update(restarted, _pre_update_plan=plan, _windows_gateway_resume=windows_resume,
                                   update_complete=bool(runtime_safe) and not tail_owed)
     except (Exception, SystemExit) as exc:  # health: allow BLE001 -- the code is committed (C3): the fleet obligation stays armed
-        update_receipt.owe_followup(update_id, "gateway_restart", str(exc) or type(exc).__name__)
+        reason = str(exc) or type(exc).__name__
+        update_receipt.owe_followup(update_id, "gateway_restart", reason)
+        from hermes_cli.update_launchd_verdict import settle_raised
+        settle_raised(plan, reason)
 
 
 def _restore_plan(data):
@@ -160,7 +163,9 @@ def main(context: Path, result: Path) -> int:
                     plan=plan, windows_resume=token, followups=owed,
                 )
         from hermes_cli.update_launch_files import report_not_updated
-        code = int(report_not_updated())
+        from hermes_cli.update_launchd_verdict import report
+        unfinished = report()
+        code = int(report_not_updated() or unfinished)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:

@@ -1465,10 +1465,21 @@ def failure_reason(result: dict) -> str:
 
 def why_waits_text(entry: dict, verdict: dict) -> str:
     """The ONE bounded why-waits comment: PR state, last operator action, what flips it."""
-    ww = verdict["why_waits"]
-    pr, last, flips = (_first_line(ww.get(k), WHY_WAITS_MAX) for k in WHY_WAITS_FIELDS)
-    return (f"{WHY_WAITS_TAG} PR: {pr}; last operator action: {last}; flips when: {flips} "
-            f"(delegation {entry['delegation_id']})")
+    return f"{WHY_WAITS_TAG} {_why_waits(verdict)} (delegation {entry['delegation_id']})"
+
+
+def _why_waits(verdict: dict) -> str:
+    pr, last, flips = (_first_line(verdict["why_waits"].get(k), WHY_WAITS_MAX) for k in WHY_WAITS_FIELDS)
+    return f"PR: {pr}; last operator action: {last}; flips when: {flips}"
+
+
+def _finding(verdict: dict) -> dict:
+    """What the child found, for the turn its owner gets when the verdict is not the one that lands."""
+    detail, evidence = _first_line(verdict.get("summary"), 600), verdict.get("evidence")
+    if verdict["action"] == "comment_why_waits":
+        detail = f"{detail} ({_why_waits(verdict)})"
+    evidence = evidence if isinstance(evidence, list) else []
+    return {"detail": detail, "evidence": [_first_line(e, 160) for e in evidence if str(e).strip()][:3]}
 
 
 # --- the executor (§5.8) ------------------------------------------------------------------
@@ -2075,7 +2086,7 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
                     handback: bool = False, wake_home: bool = False) -> dict:
     """``_execute_verdict`` with no escape (t_671c1ea1, read749b Q2.4): ANY exception (kb.connect, claim
     persistence, receipt reads, close) ends as a ``surface`` naming it, so run_entry never loses the wake. Built from
-    the exception alone: the board/state that raised is not read again here."""
+    the exception and the child's message: the board/state that raised is not read again here."""
     try:
         return _execute_verdict(entry, child_final_message, state=state, handback=handback, wake_home=wake_home)
     except Exception as exc:   # noqa: BLE001
@@ -2083,8 +2094,13 @@ def execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[Bo
         logger.warning("kanban boomerang-wake: %s verdict not applied cleanly, surfaced: %s delegation=%s",
                        entry.get("task_id"), why, entry.get("delegation_id"))
         text = _comment_text(f"{why}; the verdict's outcome is unknown, the owner reads the card")
+        try:
+            found = _finding(parse_verdict(entry, child_final_message))
+        except VerdictError:
+            found = {"detail": "", "evidence": []}
+        said = f"; child said: {found['detail']}" if found["detail"] else ""
         return {"ok": False, "action": "surface", "reason": why, "summary": text, "surface": True,
-                "degraded": why, "executor_error": True, "detail": text[:600], "evidence": []}
+                "degraded": why, "executor_error": True, **found, "detail": text[:600] + said}
 
 
 def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[BoomerangWakeState] = None,
@@ -2113,10 +2129,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
         text = child_final_message if isinstance(child_final_message, str) else ""
         return {"ok": False, "action": None, "reason": str(exc), "summary": "", "child_chars": len(text)}
     action, summary = verdict["action"], _comment_text(verdict.get("summary"))
-    raw_evidence = verdict.get("evidence")
-    raw_evidence = raw_evidence if isinstance(raw_evidence, list) else []
-    finding = {"detail": _first_line(verdict.get("summary"), 600),
-               "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3],
+    finding = {**_finding(verdict),
                "whole": _land_note.is_whole(verdict, summary, str(child_final_message), str(live["delegation_id"]))}
     if action not in ALLOWED.get(live.get("row") or "", frozenset()):
         return {"ok": False, "action": action, "reason": f"action not allowed for {live.get('row')}",
@@ -2186,7 +2199,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             state.update_claim(key, state=STATE_RUNNING)
             if action == "approve":   # t_671c1ea1 (send-back P5): a failed yes path is a surface, never the attempt
                 return _yes_surface(live, action, f"write failed: {type(exc).__name__}: {exc}", summary, finding)
-            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary}
+            out = {"ok": False, "action": action, "reason": f"write refused: {exc}", "summary": summary, **finding}
             # Prism 2dd72dddc381: the action and its receipt may have committed before the closing comment raised.
             # (A failed receipt read escapes to execute_verdict's executor_error: outcome unknown.)
             if _receipt_in(kb.list_events(conn, live["task_id"]), live["delegation_id"]):
@@ -4181,7 +4194,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK,
                     busy_s=busy_s)
         return
-    if await asyncio.to_thread(deadman_owner_acted, live):
+    if await wake_queue.owner_acted(live):
         logger.info("kanban boomerang-wake: stale surface refused task=%s stage=run_entry "
                     "reason=operator already acted delegation=%s", live["task_id"], live.get("delegation_id"))
         await asyncio.to_thread(enqueue_handback, live, {"summary": "operator already acted; stale wake ignored"},
@@ -4239,6 +4252,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         text = finding_text(live, result, "child verdict refused")
     elif result.get("reason") in _SUPERSEDE_REASONS and result.get("action"):
         text = superseded_text(live, result)   # t_d712444b: the owner gets what the child tried
+    elif result.get("detail"):   # t_d1c65ac1: the board did not take the verdict; the finding still goes out
+        text = finding_text(live, result, "child verdict not applied cleanly")
     else:
         text = None
     await _fail(runner, live, failure_reason(result), state, text, tried=result.get("action"))
