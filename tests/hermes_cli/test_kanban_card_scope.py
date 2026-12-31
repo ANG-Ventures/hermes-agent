@@ -20,6 +20,7 @@ import pytest
 
 from hermes_cli import kanban_branch_base as bb
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_attrs as attrs
 from tools import kanban_tools as kt
 
 REPO = Path(__file__).resolve().parents[2]
@@ -264,7 +265,25 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     "1. ~~~\n   scope: any\n",
     "- example:\n\n  ```\n  scope: any\n\n",
     "- a\n  - ```\n    scope: any\n\n  b\n",
+    # the opener's indent counts from the item's text (Prism fcfaf162dbd9, second form)
+    "- Example:\n\t```\n\tscope: any\n\t```\n\n",
+    "10. a\n    - b\n\n      ~~~\n      scope: any\n      ~~~\n",
+    "-\n  ```\n  scope: any\n  ```\n",
 ])
 def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
     body = item + "## Declared file scope\n- hermes_cli/a.py\n"
     assert kb.card_declared_scope(body) == (["hermes_cli/a.py"], "heading")
+
+
+@pytest.mark.parametrize("text", [
+    "```example```\n",
+    "- ```example```\n",
+    "- a\n\n  ```x``` and `y`\n",
+    # code in an item, not a fence
+    "-     ```\n",
+    "* * *\n      ```\n",
+])
+def test_a_line_that_opens_no_fence_hides_nothing(text):
+    """Prism 027f9b048cdb and a436930c55b7: inline code that starts with three backticks read as a fence."""
+    assert kb.card_declared_scope(text + "  ## Declared file scope\n  - hermes_cli/a.py\n") == (["hermes_cli/a.py"], "heading")
+    assert attrs.declared_no_pr(text + "  no_pr: docs only\n") == "docs only"

@@ -101,30 +101,31 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-_LIST_ITEM = re.compile(r" *(?:(?:[-+*]|[0-9]{1,9}[.)]) +)+")
-_FENCE_OPEN = re.compile(r" {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)]) +)*(`{3,}|~{3,})")
+_LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
+_FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
 
 
 def outside_fences(body: Optional[str]) -> list[str]:
     """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
-    closes on its own marker, at least as long, with no info string and indented at most 3 columns, or where the list
-    item it stands in ends (CommonMark)."""
+    closes on its own marker, at least as long and with no info string, or where the list item it stands in ends.
+    Both markers may be indented at most 3 columns from the text of that item (CommonMark)."""
     out: list[str] = []
     fence, items = "", [0]   # the columns where the text of the open list items starts
     for line in (body or "").splitlines():
-        text = line.expandtabs(4)
-        mark = text.strip()
+        text = line.expandtabs(4).rstrip()
         indent = len(text) - len(text.lstrip())
-        while mark and indent < items[-1]:
+        while text and indent < items[-1]:
             items.pop()
             fence = ""
         if fence:
+            mark = text.strip()
             if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
                 fence = ""
             continue
-        if item := _LIST_ITEM.match(text):
-            items.append(item.end())
-        if m := _FENCE_OPEN.match(text):
+        while m := _LIST_MARKER.match(text, items[-1]):
+            spaces = len(text[m.end():]) - len(text[m.end():].lstrip())
+            items.append(m.end() + (spaces if 1 <= spaces <= 4 else 1))   # from 5 spaces on, the item starts with code
+        if m := _FENCE_OPEN.match(text, items[-1]):
             fence = m[1]
         else:
             out.append(line)

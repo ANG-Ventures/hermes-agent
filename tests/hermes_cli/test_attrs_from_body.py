@@ -1,4 +1,5 @@
 """D2 P1: the body projection and every board writer, with no placement cutover."""
+import hashlib
 import json
 import sqlite3
 
@@ -341,3 +342,27 @@ def test_reach_survives_a_pool_file_that_does_not_validate(board, fleet):
     assert pool.read_pool(fleet).refused == "sidecar"
     tid = kb.create_task(conn, title="x", assignee="alpha", body="reach: gate-box, ci-a, prose")
     assert attrs.requirements(conn, tid).reach == ("gate-box", "ci-a")
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_backfill_reads_the_archived_text_of_a_reopened_card(board, fleet, monkeypatch, capsys, readable):
+    """Prism 5e895ec6fb22: judged by its retention stub, the card lost the rows its reopening had restored."""
+    from hermes_cli import kanban_attr_backfill as backfill, kanban_archive_read as archive
+
+    path, conn = board
+    _shadow(monkeypatch)
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="intro\nrequires: docker")
+    stub = f"intro\n[retention-stub: 9 chars moved to {archive.ARCHIVE_NAME} (abc); more]"
+    if readable:
+        with sqlite3.connect(path.with_name(archive.ARCHIVE_NAME)) as arch:
+            arch.execute("CREATE TABLE task_text (task_id TEXT, col TEXT, stub_sha256 TEXT, text TEXT)")
+            arch.execute("INSERT INTO task_text VALUES (?, 'body', ?, ?)",
+                         (tid, hashlib.sha256(stub.encode()).hexdigest(), kb.get_task(conn, tid).body))
+        arch.close()
+    conn.execute("UPDATE tasks SET body=? WHERE id=?", (stub, tid))
+    conn.commit()
+    args = ["--db", str(path)]
+    assert backfill.main([*args, "--apply"]) == 0
+    assert attrs.requirements(conn, tid).hard == ("docker",)
+    assert backfill.main([*args, "--check"]) == int(not readable)
+    assert (f"{tid} archived text not readable" in capsys.readouterr().out) is not readable

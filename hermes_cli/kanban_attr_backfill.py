@@ -4,6 +4,7 @@
 ``hermes kanban attr rm`` while its text still has the line, and --apply writes that row again: take out the line."""
 import argparse
 import re
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +27,14 @@ def _wrong_home(db):
     return None
 
 
+def _whole(conn, tid, body):
+    """The card's text, or None: retention moved it to the archive and it cannot be read there."""
+    if f" chars moved to {ARCHIVE_NAME}" not in (body or ""):
+        return body or ""
+    task = kb.get_task(conn, tid)
+    return task.body if task and task.body != body else None
+
+
 def reconcile(conn, *, apply=False, undo=False):
     """``(open cards, ids that differ, {card: repo words that are no owner/name})``."""
     changed, words, rows = [], {}, attrs.read_attrs
@@ -40,7 +49,12 @@ def reconcile(conn, *, apply=False, undo=False):
                 continue
             wanted = []
         else:
-            actual, wanted = attrs.project(rows(conn, tid), kb._lossy_text(body))
+            text = _whole(conn, tid, kb._lossy_text(body))
+            if text is None:   # a stub declares nothing: its rows may be right, and nothing here can tell
+                print(tid, "archived text not readable; rows left as they are")
+                changed += [] if apply else [tid]
+                continue
+            actual, wanted = attrs.project(rows(conn, tid), text)
             if odd := [value for name, value, _ in wanted if name == "repo" and not attrs.is_repo(value)]:
                 words[tid] = odd
             if actual == wanted:
@@ -264,6 +278,7 @@ def main(argv=None):
             with kb.write_txn(conn):
                 total, ids, _ = reconcile(conn, apply=args.apply, undo=args.undo)
         else:
+            conn.row_factory = sqlite3.Row   # get_task reads by name; a read-only board connection has no factory
             conn.execute("BEGIN")
             total, ids, words = reconcile(conn)
     for tid in ids:
