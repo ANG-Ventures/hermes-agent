@@ -13,6 +13,7 @@ import hashlib
 import re
 from typing import Any, Callable, Iterable, Optional
 
+from agent.i18n import t
 from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
@@ -93,9 +94,16 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
-def whole_first_line(event: Any) -> dict:
-    """Metadata: *event*'s first line at an action line's length. A wake's event stands behind its card's title."""
-    return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+def whole_line(event: Any) -> dict:
+    """Metadata: all that *event* says, as one line. Its handoff, review reason, red PR and unblocked children stand
+    below its first line, and a combined message is the only turn that carries them (Prism 2af0fa818d3f). A line its
+    producer built (PR first) leads. A child's read stands whole below the card lines: its first line is enough."""
+    if is_child_read(event.metadata):
+        return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+    text = (event.text or "").replace(t("gateway.kanban.wake.guidance"), "")   # the same for every card
+    said = " · ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    built = event.metadata.get(DIGEST_LINE_KEY)
+    return {DIGEST_LINE_KEY: f"{built} · {said}" if built else said}
 
 
 def set_line(line: dict, event: Any, *, keep_older: Any) -> None:

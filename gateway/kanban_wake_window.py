@@ -14,8 +14,9 @@ is a kanban wake or names a card.
 
 ``gateway.wake.offer`` hands every wake for a push chat to :func:`take`. A wake it takes is on disk first, in the file
 of the deferred wakes (``kanban_wake_defer.PendingWakes.window``), so its producer may count it as delivered and a
-restart loses nothing: the first notifier tick after the boot goes on with it. A release that crashes before its write
-sends twice, never not at all. The chat's own queue rules come after the window and are unchanged.
+restart loses nothing: the gateway's start goes on with it (:func:`resume`). One task releases, :func:`_watch`, which
+runs while a wake waits. A release that crashes before its write sends twice, never not at all. The chat's own queue
+rules come after the window and are unchanged.
 """
 from __future__ import annotations
 
@@ -37,10 +38,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CARDS = 12
 POLL_S = 1.0        # while a wake waits: how soon a due release, or a changed number, is seen
 RETRY_S = 10.0      # a chat that refused a release is asked again after this
-GIVE_UP_S = 24 * 3600.0     # as a boomerang handback's (``DEAD_LETTER_AFTER_S``)
-SEND_WAIT_S = 30.0  # a pass goes on after this; the send it waited for goes on beside it
+GIVE_UP_S = 24 * 3600.0     # from a wake's first refusal; as a boomerang handback's (``DEAD_LETTER_AFTER_S``)
 _BLOCKED_KINDS = frozenset({"blocked", "block_loop_detected"})
 _PIN = "gateway_session_id"
+REFUSED_AT = "refused_at"   # a row's first failed delivery
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,6 +54,8 @@ class Settings:
 
     def due(self, first: float, last: float, joined: bool) -> tuple[float, str]:
         """When a window that opened at ``first`` and was last joined at ``last`` releases, and by which rule."""
+        if not self.min_wait:   # switched off: what still waits leaves now
+            return first, "min"
         at, rule = first + self.min_wait, "min"
         if joined and last + self.per_event > at:
             at, rule = last + self.per_event, "per_event"
@@ -138,14 +141,16 @@ async def take(adapter: Any, event: Any) -> bool:
     """True: the window has *event*, on disk or already sent. False: the caller offers it itself, as with no window."""
     runner = getattr(adapter, "gateway_runner", None)
     meta = getattr(event, "metadata", None) or {}
-    if (runner is None or getattr(event, "_left_wake_window", False) or getattr(event, "media_urls", None)
+    if (runner is None or getattr(event, "_left_wake_window", False)
             or not (getattr(event, "wake_kind", None) == KANBAN or meta.get(CARD_ID_KEY))):
+        return False
+    key = event._wake_chat = runner._session_key_for_source(event.source)
+    if getattr(event, "media_urls", None):
         return False
     cfg = await asyncio.to_thread(read_settings)
     if not cfg.min_wait:
         return False
     store, now = _store(runner), time.time()
-    key = runner._session_key_for_source(event.source)
     rows = [_row(key, one, now) for one in _per_card(event)]
     if None in rows:
         return False
@@ -164,6 +169,12 @@ async def take(adapter: Any, event: Any) -> bool:
     return True
 
 
+def note_direct(adapter: Any, event: Any) -> None:
+    """The chat took *event* itself. A card wake (:func:`take` named its chat) counts for ``quiet_first``."""
+    if key := getattr(event, "_wake_chat", None):
+        _store(adapter.gateway_runner).window_sent[key] = time.time()
+
+
 def resume(runner: Any) -> None:
     """Watch the window until it is empty (no-op when it is, or is watched). At a boot: go on with what waited."""
     store = _store(runner)
@@ -173,40 +184,46 @@ def resume(runner: Any) -> None:
 
 
 async def _watch(runner: Any, store: Any) -> None:
-    while store.window and not getattr(runner, "_draining", False):
+    while (store.window or store.unsaved) and not getattr(runner, "_draining", False):
         await asyncio.sleep(POLL_S)
         try:
             await release_due(runner)
+            if store.unsaved:   # the file still holds wakes that left
+                await asyncio.to_thread(store.write)
         except Exception as exc:  # health: allow BLE001 -- the rows are on disk; the next pass tries again
             logger.warning("kanban wake window: pass failed: %s", exc, exc_info=True)
 
 
-async def release_due(runner: Any) -> None:
-    """Send every chat's message whose window is over."""
+async def release_due(runner: Any) -> list[asyncio.Future]:
+    """Start a send for every chat whose window is over. Not awaited here: a slow chat holds up no other."""
     store = _store(runner)
     if not store.window:
-        return
+        return []
     cfg, now = await asyncio.to_thread(read_settings), time.time()
     chats: dict[str, list] = {}
     for row in store.window:
-        chats.setdefault(row["key"], []).append(row["at"])
+        chats.setdefault(row["key"], []).append(row)
     sends = []
-    for key, times in chats.items():
-        at, rule = cfg.due(times[0], times[-1], len(times) > 1)
+    for key, rows in chats.items():
+        at, rule = cfg.due(rows[0]["at"], rows[-1]["at"], len(rows) > 1)
+        if any(REFUSED_AT in row for row in rows):   # it had its release; only ``window_retry`` holds it
+            at, rule = 0, "retry"
         if now >= at and now >= store.window_retry.get(key, 0) and key not in store.window_sends:
             sends.append(asyncio.ensure_future(_send(runner, store, key, cfg, rule)))
-    if sends:
-        await asyncio.wait(sends, timeout=SEND_WAIT_S)
+    return sends
 
 
 async def _send(runner: Any, store: Any, key: str, cfg: Settings, rule: str) -> None:
-    """Everything that waits for the chat ``key``, one send per chat at a time."""
+    """Everything that waits for the chat ``key``, one send per chat at a time. Never raises: the wakes are on disk."""
     while (running := store.window_sends.get(key)) is not None:
         await asyncio.wait({running})
     send = store.window_sends[key] = asyncio.ensure_future(_release(runner, store, key, cfg, rule))
     try:
         await asyncio.wait({send})
         send.result()
+    except Exception as exc:  # health: allow BLE001 -- the wakes stay and are tried again
+        store.window_retry[key] = time.time() + RETRY_S
+        logger.warning("kanban wake window: release for %s failed: %s", key, exc, exc_info=True)
     finally:
         if store.window_sends.get(key) is send:
             del store.window_sends[key]
@@ -221,7 +238,10 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
     # A card may have closed while its wake waited: the check a queued wake gets before its turn.
     dropped = [await asyncio.to_thread(filter_event, event, stage="window") for _row, event in pairs]
     await _forget(store, [row for (row, _e), gone in zip(pairs, dropped) if gone])
-    for batch in _batches([pair for pair, gone in zip(pairs, dropped) if not gone], cfg.max_cards):
+    store.window_retry.pop(key, None)
+    # Blocked first across the conversations too, and one that refuses its message stops no other's.
+    for batch in sorted(_batches([pair for pair, gone in zip(pairs, dropped) if not gone], cfg.max_cards),
+                        key=lambda batch: not any(_is_blocked(event) for _row, event in batch)):
         rows, events, now = [r for r, _e in batch], [e for _r, e in batch], time.time()
         event = _combined(events) if len(events) > 1 else events[0]
         event._left_wake_window = True
@@ -232,9 +252,8 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
             await admit_internal_event(adapter, event)
         except Exception as exc:  # health: allow BLE001 -- whatever refused it, the wakes stay and are tried again
             await _refused(store, key, rows, events, exc, now)
-            return
+            continue
         store.window_sent[key] = now
-        store.window_retry.pop(key, None)
         logger.info("kanban_wake_window release chat=%s events=%d cards=%d oldest_s=%.0f rule=%s "
                     "min_wait=%g per_event=%g max_wait=%g quiet_first=%g max_cards=%d", key, len(rows),
                     len({c for e in events for c in wake_cards(e)}), now - min(r["at"] for r in rows), rule,
@@ -248,7 +267,12 @@ async def _refused(store: Any, key: str, rows: list, events: list, exc: Exceptio
 
     store.window_retry[key] = now + RETRY_S
     logger.warning("kanban wake window: %d wake(s) for %s not taken (%s); kept for retry", len(rows), key, exc)
-    old = [(r, e) for r, e in zip(rows, events) if now - r["at"] > GIVE_UP_S]
+    first = [r for r in rows if REFUSED_AT not in r]
+    for row in first:
+        row[REFUSED_AT] = now
+    if first:
+        await _save(store)
+    old = [(r, e) for r, e in zip(rows, events) if now - r[REFUSED_AT] > GIVE_UP_S]
     for _r, event in old:
         logger.error("KANBAN_WAKE_DROPPED card=%s key=%s: %s", ",".join(wake_cards(event)) or "?", key, exc)
         turn_error_pager.page_dropped_wake(event, f"not taken for 24 h: {exc}", key)
@@ -259,10 +283,14 @@ async def _forget(store: Any, rows: list) -> None:
     if not rows:
         return
     store.window = [r for r in store.window if not any(r is gone for gone in rows)]
+    await _save(store)
+
+
+async def _save(store: Any) -> None:
     try:
         await asyncio.to_thread(store.write)
     except OSError:
-        store.unsaved = True   # logged there; the notifier's tick writes it
+        store.unsaved = True   # logged there; the watch writes it
 
 
 def _batches(pairs: list, max_cards: int) -> Iterator[list]:
@@ -290,13 +318,13 @@ def _combined(events: list) -> Any:
     """The existing digest of *events*, oldest first, to the conversation the newest pinned one names."""
     from gateway.run_busy import _add_to_wake_digest, _new_wake_digest
     from gateway.wake import GATEWAY_WAKE_META
-    from gateway.wake_digest import whole_first_line
+    from gateway.wake_digest import whole_line
 
     digest: Any = _new_wake_digest(next((e for e in reversed(events) if e.metadata.get(_PIN)), events[-1]))
     digest._wake_digest["waited"] = True
     cards = []
     for event in events:
-        event.metadata = {**whole_first_line(event), **event.metadata}
+        event.metadata = {**event.metadata, **whole_line(event)}
         _add_to_wake_digest(digest, event, released=True)
         cards += event.metadata.get(META_KEY) or []
     # The gateway's own wake, for the saved queue; its cards, for the release log and a deleted chat's record; and a

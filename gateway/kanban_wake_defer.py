@@ -792,10 +792,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     """:func:`_fire_due`. It is the last step of a notifier tick, so it also reports the wakes this tick held because
     the routing index or the conversation store cannot be read, the notifier's own included."""
     import asyncio
-    from gateway import kanban_wake_window
 
-    await kanban_wake_window.release_due(runner)
-    kanban_wake_window.resume(runner)   # after a boot nothing else watches what waited
     try:
         return await _fire_due(runner, now, downgrade)
     finally:

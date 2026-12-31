@@ -1,7 +1,7 @@
 """Card wakes for one chat wait together and leave as one ``[wake digest]`` (t_554dea85).
 
 Every wake goes through the real admission path (``deliver_wake`` -> the adapter's ``handle_message``) and every timed
-release through the notifier's own step (``kanban_wake_defer.tick``), on a clock the test turns.
+release through the window's own pass (``kanban_wake_window.release_due``), on a clock the test turns.
 """
 from __future__ import annotations
 
@@ -13,13 +13,18 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from agent.i18n import t
 from gateway import kanban_wake_defer as defer
 from gateway import kanban_wake_freshness as fresh
-from gateway.config import Platform
+from gateway import kanban_wake_window as window
+from gateway import turn_error_pager
+from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.wake import deliver_wake
+from gateway.wake_digest import DIGEST_LINE_KEY
 from gateway.wake_kind import KANBAN, WATCHER, wake_meta
+from tests.waiting import async_wait_until
 from hermes_constants import get_hermes_home
 
 CHAT, OTHER = "1553876718639390760", "1502228850338435153"
@@ -29,9 +34,13 @@ class Adapter:
     def __init__(self) -> None:
         self.handled: list = []
         self.refuse = False
+        self.refuse_pin = None
+        self.slow_chat, self.unblock = None, asyncio.Event()
 
     async def handle_message(self, event):
-        if not self.refuse:
+        if event.source.chat_id == self.slow_chat:
+            await self.unblock.wait()
+        if not self.refuse and (self.refuse_pin is None or event.metadata.get("gateway_session_id") != self.refuse_pin):
             self.handled.append(event)
             event._gateway_accepted = True
 
@@ -56,6 +65,11 @@ def _window(**numbers):
     path.write_text(yaml.safe_dump(cfg))
 
 
+async def _pass(runner):
+    """One pass of the window's watch, and the sends it started."""
+    await asyncio.gather(*await window.release_due(runner))
+
+
 @pytest.fixture
 def rig(monkeypatch):
     now = [1_000_000.0]
@@ -66,20 +80,24 @@ def rig(monkeypatch):
 
     async def at(seconds):
         now[0] = 1_000_000.0 + seconds
-        await defer.tick(out.runner)
-        return adapter.texts
+        await _pass(out.runner)
+        return out.adapter.texts
 
-    async def wake(card, text=None, *, sub="handback", chat=CHAT, kinds=("completed",), kind=KANBAN, pin=None):
+    def restart():
+        out.adapter = Adapter()                  # the next process: only the file is left
+        out.runner = _runner(out.adapter)
+
+    async def wake(card, text=None, *, sub="handback", chat=CHAT, kinds=("completed",), kind=KANBAN, pin=None, meta=None):
         text = text or f"{card} news"
         source = SessionSource(platform=Platform.DISCORD, chat_id=chat, user_id="117431298246705156", chat_type="group")
-        await deliver_wake(adapter, text=text, source=source, wake_kind=kind, metadata={
-            **wake_meta(sub=sub, card_id=card), **({"gateway_session_id": pin} if pin else {}),
+        await deliver_wake(out.adapter, text=text, source=source, wake_kind=kind, metadata={
+            **wake_meta(sub=sub, card_id=card), **(meta or {}), **({"gateway_session_id": pin} if pin else {}),
             fresh.META_KEY: [fresh.card_entry(None, card, kinds, now[0], text)]})
 
-    async def blocked(card, text=None):
-        await wake(card, text, sub="needs-input", kinds=("blocked",))
+    async def blocked(card, text=None, **kw):
+        await wake(card, text, sub="needs-input", kinds=("blocked",), **kw)
 
-    out.at, out.wake, out.blocked = at, wake, blocked
+    out.at, out.wake, out.blocked, out.restart = at, wake, blocked, restart
     return out
 
 
@@ -191,14 +209,10 @@ async def test_a_restart_keeps_the_held_wakes(rig):
     await rig.wake("t_aaaaaaa1", pin="sess-1")
     await rig.wake("t_aaaaaaa2", pin="sess-1")
     assert rig.adapter.texts == []
-    after = Adapter()                            # the next process: only the file is left
-    rig.runner, rig.adapter = _runner(after), after
-    rig.now[0] += 119
-    await defer.tick(rig.runner)
-    assert after.texts == []
-    rig.now[0] += 1
-    await defer.tick(rig.runner)
-    (event,) = after.handled
+    rig.restart()
+    assert await rig.at(119) == []
+    await rig.at(120)
+    (event,) = rig.adapter.handled
     assert "t_aaaaaaa1 news" in event.text and "t_aaaaaaa2 news" in event.text
     assert event.metadata["gateway_session_id"] == "sess-1" and event.source.chat_id == CHAT
     assert "window" not in json.loads(defer.state_path().read_text())
@@ -318,3 +332,176 @@ async def test_a_number_that_cannot_be_used_is_its_default(rig):
     _window(min_wait="soon", max_wait=-5, max_cards=0)
     await rig.wake("t_aaaaaaa1")
     assert rig.adapter.texts == ["t_aaaaaaa1 news"]
+
+
+def _notifier_text(card, status, *facts):
+    """A wake's text as the notifier builds it (``kanban_watchers``): the status, what the event says, the guidance."""
+    head = t("gateway.kanban.wake.message", task_id=card, status=t(f"gateway.kanban.wake.{status}"), title=f"{card} title",
+             assignee="daedalus", board="default")
+    return "\n".join([head, *facts]) + "\n\n" + t("gateway.kanban.wake.guidance")
+
+
+@pytest.mark.asyncio
+async def test_a_combined_wake_says_all_it_says_alone(rig):
+    """Prism 2af0fa818d3f: the combined line kept the status header and lost the PR, the reason and what to do."""
+    review = _notifier_text(
+        "t_aaaaaaa1", "review_requested", t("gateway.kanban.wake.review_detail", reason="PR #42: fix the schema mismatch"),
+        "Handed back for review but the PR cannot land (checks red: lint). Fix the PR before the merge pass.")
+    done = _notifier_text("t_aaaaaaa2", "completed", t("gateway.kanban.wake.handoff", summary="shipped the parser, 14 tests"),
+                          "It was the last blocker of t_ccccccc1 [ready]; those children are now unblocked: arm or dispatch them.")
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", review, sub="review", kinds=("review_requested",))
+    assert await rig.at(120) == [review]                              # alone
+    await rig.wake("t_aaaaaaa1", review, sub="review", kinds=("review_requested",))
+    await rig.wake("t_aaaaaaa2", done)
+    combined = (await rig.at(240))[1]
+    lines = {ln[2:12]: ln for ln in combined.splitlines() if ln.startswith("- ")}
+    for card, alone in (("t_aaaaaaa1", review), ("t_aaaaaaa2", done)):
+        said = [ln for ln in alone.splitlines() if ln and ln != t("gateway.kanban.wake.guidance")]
+        assert [ln for ln in said if ln not in lines[card]] == []
+    assert "PR #42: fix the schema mismatch" in lines["t_aaaaaaa1"]
+
+
+@pytest.mark.asyncio
+async def test_a_line_its_producer_built_leads_and_the_whole_text_follows(rig):
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", "Card one. Reason: held. Rebase it first.", meta={DIGEST_LINE_KEY: "o/r#7: held."})
+    await rig.wake("t_aaaaaaa2")
+    (text,) = await rig.at(120)
+    assert "- t_aaaaaaa1 (handback): o/r#7: held. · Card one. Reason: held. Rebase it first." in text
+
+
+@pytest.mark.asyncio
+async def test_the_give_up_clock_starts_at_the_first_refusal(rig, monkeypatch):
+    """Prism cf17701e6bb8: a wake that sat through a stopped gateway was deleted at its first refusal."""
+    paged = []
+    monkeypatch.setattr(turn_error_pager, "page_dropped_wake", lambda event, *_a: paged.append(event.text))
+    day = window.GIVE_UP_S
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    rig.restart()
+    rig.adapter.refuse = True
+    await rig.at(day + 3600)                                          # the first refusal
+    rig.restart()                                                     # the clock is on disk
+    rig.adapter.refuse = True
+    await rig.at(2 * day + 3600)
+    assert paged == []
+    rig.adapter.refuse = False
+    assert await rig.at(2 * day + 3620) == ["t_aaaaaaa1 news"]
+    rig.adapter.refuse = True
+    await rig.wake("t_aaaaaaa2")
+    await rig.at(3 * day)
+    await rig.at(4 * day + 1)
+    assert paged == ["t_aaaaaaa2 news"]
+    rig.adapter.refuse = False
+    assert await rig.at(5 * day) == ["t_aaaaaaa1 news"]
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_start_goes_on_with_the_window_when_the_notifier_is_off(rig, monkeypatch):
+    """Prism 13575d230fc5: only the notifier's tick resumed the window, and ``notify_in_gateway: false`` ends it."""
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    rig.runner._draining = True                                       # the old process's watch ends
+    rig.restart()
+    runner = rig.runner
+    runner.config, runner._failed_platforms = GatewayConfig(), {}
+    spawned = []
+    monkeypatch.setattr(runner, "_spawn_supervised", lambda _factory, name, **_kw: spawned.append(name))
+    monkeypatch.setattr(runner, "_spawn_reconnect_watcher", lambda: None)
+    monkeypatch.setattr(runner, "_start_owner_watchers", lambda: None)
+    monkeypatch.setattr(runner, "_checkout_admission_gate", lambda: None)
+    monkeypatch.setattr("gateway.dependency_generation_exit.arm_dependency_generation_watcher", lambda _runner: None)
+    runner._start_spawn_background_watchers()                         # no watcher body runs, the notifier's included
+    assert "kanban_notifier_watcher" in spawned
+    rig.now[0] += 120
+    await async_wait_until(lambda: rig.adapter.texts, timeout=5, what="the held wake")
+    assert rig.adapter.texts == ["t_aaaaaaa1 news"]
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_that_refuses_does_not_stop_a_blocked_wake_of_another(rig):
+    """Prism 5e70c55eb46f."""
+    _window(min_wait=120, max_wait=600)
+    rig.adapter.refuse_pin = "A"
+    await rig.wake("t_aaaaaaa1", pin="A")
+    await rig.wake("t_aaaaaaa2", pin="C")
+    await rig.blocked("t_bbbbbbb1", "worker asks", pin="B")
+    assert rig.adapter.texts == ["worker asks", "t_aaaaaaa2 news"]    # blocked first, and C is not stopped either
+    assert len(await rig.at(9)) == 2
+    rig.adapter.refuse_pin = None
+    assert (await rig.at(10))[2:] == ["t_aaaaaaa1 news"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_blocked_wake_is_tried_again_without_a_new_wait(rig):
+    _window(min_wait=120, max_wait=600)
+    rig.adapter.refuse = True
+    await rig.blocked("t_bbbbbbb1", "worker asks")
+    rig.adapter.refuse = False
+    assert await rig.at(9) == []
+    assert await rig.at(10) == ["worker asks"]
+
+
+@pytest.mark.asyncio
+async def test_min_wait_zero_lets_everything_go_whatever_the_other_numbers_say(rig):
+    """Prism 78b34076ce2a: the off switch."""
+    _window(min_wait=600, per_event=60, max_wait=1200, quiet_first=0)
+    await rig.wake("t_aaaaaaa1")
+    await rig.wake("t_aaaaaaa2")
+    await rig.wake("t_aaaaaaa3", chat=OTHER)
+    assert await rig.at(1) == []
+    _window(min_wait=0)
+    assert len(await rig.at(1)) == 2
+    assert not defer._state(rig.runner).window
+
+
+@pytest.mark.asyncio
+async def test_a_wake_delivered_directly_counts_for_quiet_first(rig):
+    """Prism 47f99eedc26f."""
+    _window(min_wait=0, max_wait=600, quiet_first=600)
+    await rig.wake("t_aaaaaaa1")                                      # no window: straight to the chat
+    _window(min_wait=120)
+    await rig.at(599)
+    await rig.wake("t_aaaaaaa2")
+    assert rig.adapter.texts == ["t_aaaaaaa1 news"]
+    await rig.wake("t_aaaaaaa3", chat=OTHER)                          # this chat got none
+    assert rig.adapter.texts == ["t_aaaaaaa1 news", "t_aaaaaaa3 news"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_chat_does_not_hold_up_another_ones_release(rig, monkeypatch):
+    """Prism 2926fe49d191: the watch waited up to 30 s for the slow send."""
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    _window(min_wait=120, max_wait=600)
+    rig.adapter.slow_chat = CHAT
+    await rig.wake("t_aaaaaaa1")
+    rig.now[0] += 120
+    await async_wait_until(lambda: defer._state(rig.runner).window_sends, timeout=5, what="the slow send")
+    await rig.wake("t_aaaaaaa2", chat=OTHER)
+    rig.now[0] += 120
+    await async_wait_until(lambda: rig.adapter.texts, timeout=5, what="the other chat's release")
+    assert rig.adapter.texts == ["t_aaaaaaa2 news"]
+    rig.adapter.unblock.set()
+    await async_wait_until(lambda: len(rig.adapter.texts) == 2, timeout=5, what="the slow chat's release")
+
+
+@pytest.mark.asyncio
+async def test_the_watch_writes_what_a_full_disk_kept_from_the_file(rig, monkeypatch):
+    """With the notifier off no tick does it, and the next boot would send the wake again."""
+    monkeypatch.setattr(window, "POLL_S", 0.01)
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1")
+    replace, full = defer.os.replace, [True]
+
+    def on_a_full_disk(*args):
+        if full[0]:
+            raise OSError(28, "No space left on device")
+        return replace(*args)
+    monkeypatch.setattr(defer.os, "replace", on_a_full_disk)
+    rig.now[0] += 120
+    await async_wait_until(lambda: rig.adapter.texts, timeout=5, what="the release")
+    assert "window" in json.loads(defer.state_path().read_text())
+    full[0] = False
+    await async_wait_until(lambda: "window" not in json.loads(defer.state_path().read_text()), timeout=5, what="the write")

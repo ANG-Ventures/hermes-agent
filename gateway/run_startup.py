@@ -1959,6 +1959,8 @@ class GatewayStartupMixin:
         """Spawn the long-lived supervised background watchers."""
         for method in self._PRE_RECONNECT_WATCHERS:
             self._spawn_supervised(getattr(self, method), method[1:])
+        from gateway import kanban_wake_window
+        kanban_wake_window.resume(self)  # the wakes the last process held, whether or not the notifier runs
         if self._failed_platforms:
             logger.info(
                 "Starting reconnection watcher for %d failed platform(s): %s",
