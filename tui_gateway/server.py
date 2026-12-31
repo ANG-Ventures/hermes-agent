@@ -3094,7 +3094,7 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and not display_metadata
             and not goal_resume and not existing.get("goal_resume")
-            and bool(existing.get("_automatic")) == automatic
+            and bool(existing.get("_automatic")) == automatic and existing.get("_origin") == origin
             and not existing.get("_queued_display_metadata")
             and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
@@ -3102,7 +3102,6 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
-        existing["_origin"] = origin if existing.get("_origin") == origin else None
         return existing
     if existing:
         session.setdefault("queued_prompts", []).append(queued)
@@ -3167,7 +3166,8 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     display_kind = kinds.pop() if len(kinds) == 1 else None
     kwargs: dict = {"queued_prompt_generation": queue_generation}
     origins = {e.get("_origin") for e in batch}
-    session["_queued_origin"] = origins.pop() if len(origins) == 1 else None
+    origin = origins.pop() if len(origins) == 1 and notes is None else None
+    session["_queued_origin"] = origin
     # Mixed batches keep every item in the model input, but only user text can answer a paused goal.
     kwargs["goal_reply"] = tuple(part for e in batch for part in e.get("_goal_replies", ()))
     if image_paths := [p for e in batch for p in (e.get("image_paths") or [])]:
@@ -3183,7 +3183,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     # its own row write between the re-append and the deactivation.
     with session["history_lock"]:
         dispatch_row = _replace_batch_user_rows(session, batch, text, display_kind,
-                                                kwargs.get("display_metadata"))
+                                                kwargs.get("display_metadata"), origin)
         still_queued = (([session["queued_prompt"]] if session.get("queued_prompt") else [])
                         + list(session.get("queued_prompts") or []))
         for envelope in still_queued:

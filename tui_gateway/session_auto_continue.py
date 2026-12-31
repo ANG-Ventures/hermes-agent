@@ -380,7 +380,7 @@ def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | 
     staged = _write_submit_user_row(
         session, envelope.get("text"), display_kind,
         accept_metadata={QUEUED_PROMPT_METADATA_KEY: True},
-        display_metadata=envelope.get("_queued_display_metadata"))
+        display_metadata=envelope.get("_queued_display_metadata"), writer=(envelope.get("_origin"),))
     if staged is not None:
         envelope["_submit_user_row"] = staged
         if display_kind:
@@ -401,6 +401,7 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
     early = queued.get("_submit_user_row")
     if not (isinstance(early, dict) and isinstance(early.get("_row_id"), int)):
         return None  # no accept-time row (write failed / pre-feature envelope): the turn persists as before
+    writer = (queued.get("_origin"),)
     # Append the replacement FIRST: if that write fails nothing is deactivated, the accept-time row
     # stays active (the message stays visible) and the turn's crash persist persists it as before.
     # The DISPATCHING envelope's replacement carries no marker (its turn adopts the row immediately);
@@ -408,12 +409,12 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
     # retires the row rather than gluing the never-run prompt into the previous turn.
     if is_dispatching:
         _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
-                                 display_metadata=queued.get("_queued_display_metadata"))
+                                 display_metadata=queued.get("_queued_display_metadata"), writer=writer)
     else:
         from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
         _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
                                  accept_metadata={QUEUED_PROMPT_METADATA_KEY: True},
-                                 display_metadata=queued.get("_queued_display_metadata"))
+                                 display_metadata=queued.get("_queued_display_metadata"), writer=writer)
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None  # re-append wrote nothing: keep the accept-time row active
@@ -465,11 +466,11 @@ def _ac_claim_batch(session: dict) -> list[dict]:
     return batch
 
 
-def _resolved_resume_text(session: dict, text: Any, token: str | None, *, media: bool = False) -> Any:
-    """Resolve a locally parked Desktop resume here, including a drain that raced another turn."""
+def _resolved_resume_text(session: dict, text: Any, token: str | None, *, media: bool = False):
+    """Resolve a locally parked Desktop resume here, including a drain that raced another turn: a ``Resumed``."""
+    from hermes_cli.goal_command import Resumed, refresh_resume
     if not token or not isinstance(text, str):
-        return text
-    from hermes_cli.goal_command import refresh_resume
+        return Resumed(text)
     from hermes_cli.goals import GoalManager
     with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]  # server globals
         return refresh_resume(GoalManager(session["session_key"]), text, token, media=media)
@@ -479,8 +480,8 @@ def _ac_resolve_batch(session, batch):
     """Retire stale generated rows without combining them with adjacent user submissions."""
     kept, texts = [], []
     for envelope in batch:
-        text = _resolved_resume_text(session, envelope.get("text"), envelope.get("goal_resume"),
-                                     media=bool(envelope.get("image_paths")))
+        text, writer = _resolved_resume_text(session, envelope.get("text"), envelope.get("goal_resume"),
+                                             media=bool(envelope.get("image_paths")))
         if text is None and envelope.get("goal_resume"):
             early = envelope.get("_submit_user_row")
             if isinstance(early, dict) and isinstance(early.get("_row_id"), int):
@@ -490,7 +491,8 @@ def _ac_resolve_batch(session, batch):
         if envelope.get("goal_resume") and text != envelope.get("text"):
             # An edited resume or leftover attachment must not replay stale text as a goal reply.
             envelope.pop("_goal_replies", None)
-            envelope["_origin"] = "continuation"  # the resume prompt was rebuilt here
+        if writer:
+            envelope["_origin"] = writer[0]
         kept.append(envelope)
         texts.append(text)
     return kept, texts
@@ -514,17 +516,18 @@ def _ac_batch_text(texts: list) -> Any:
 
 
 def _replace_batch_user_rows(session: dict, batch: list[dict], text: Any, display_kind: str | None,
-                             display_metadata: dict | None = None) -> dict | None:
+                             display_metadata: dict | None = None, origin: str | None = None) -> dict | None:
     """Durable half of a batched drain: ONE unmarked row carrying the combined text at the end,
     then each accept-time row is retired. No early rows (compute-host sessions, non-text payload,
     failed write) leave them active so nothing is lost. ``display_metadata`` re-attaches the
-    dispatching batch's quote target when a note rewrote the text. Caller holds ``history_lock``."""
+    dispatching batch's quote target when a note rewrote the text. ``origin``: the one writer of all of
+    *text*, None when it has several. Caller holds ``history_lock``."""
     if len(batch) == 1 and text == batch[0].get("text"):
         return _replace_queued_user_row_for_turn(session, batch[0], is_dispatching=True)
     early = [r for e in batch if isinstance(r := e.get("_submit_user_row"), dict) and isinstance(r.get("_row_id"), int)]
     if not early:
         return None
-    _persist_submit_user_row(session, text, display_kind, display_metadata=display_metadata)
+    _persist_submit_user_row(session, text, display_kind, display_metadata=display_metadata, writer=(origin,))
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None

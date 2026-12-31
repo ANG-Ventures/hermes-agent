@@ -48,7 +48,8 @@ HUMAN = frozenset({"human", "steer"})
 # stamp does not say whether such a row opens a task (a client also sends handoffs back, a cron report is ``cron`` too),
 # so every reader answers for it as for a row without a stamp.
 REQUESTS = frozenset({"client", "branch_task", "cron"})
-_MAY_BE_A_PERSONS = HUMAN | {"client", None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
+_A_PERSONS = HUMAN | {"client"}
+_MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
 # ``display_metadata`` key of a row the host joined from several: ``[[origin or None, uid or None, length], ...]`` in text
 # order, the texts joined by a blank line (the layout of ``turns.MERGED_TURN_SPANS``, plus the origin). A part joined to
@@ -224,9 +225,10 @@ def _picked(parts: list[Part], keep: Callable[[Part], bool]) -> tuple[Part, ...]
 
 
 def request_parts(parts: list[Part]) -> tuple[Part, ...]:
-    """The request in a joined text: what may be a person's, else the session's own."""
-    return (_picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS)
-            or _picked(parts, lambda part: part.origin in REQUESTS))
+    """The request in a joined text: what may be a person's, and the session's own unless a person's is known. Text of
+    unknown origin can be what the host wrote around that request, so it never replaces it."""
+    known = any(part.origin in _A_PERSONS for part in parts)
+    return _picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS or (not known and part.origin in REQUESTS))
 
 
 def author_parts(row: Any) -> Optional[list[Part]]:
@@ -251,9 +253,8 @@ def wire_parts(row: Any, wire: Any) -> Optional[list[Part]]:
     parts = author_parts(row)
     if not parts or not isinstance(wire, str) or not wire:
         return None
-    asks = any(part.origin in _MAY_BE_A_PERSONS for part in parts)
-    if not asks:
-        asks = any(part.origin in REQUESTS for part in parts)
+    asks = any(part.origin in _MAY_BE_A_PERSONS | REQUESTS for part in parts)
+    if not any(part.origin in _A_PERSONS for part in parts):
         parts = [part._replace(origin=None) if part.origin in REQUESTS else part for part in parts]
     if len(parts) == 1:
         return [parts[0]._replace(text=wire)]

@@ -199,10 +199,12 @@ def _refresh_resumes(authority, store, ref, rows):
             if not (token := cli.pop('goal_resume', None)):
                 continue
             original = payload['text']
-            resolved = refresh_resume(mgr, original, token, media=bool(payload.get('attachments_v1')))
+            resolved, writer = refresh_resume(mgr, original, token, media=bool(payload.get('attachments_v1')))
             if resolved is None:
                 return row['admission_id']
-            payload['text'] = row['resumed_goal'] = resolved
+            payload['text'] = resolved
+            if writer:
+                row['resumed_writer'] = writer
             if (api := cli.get('api_text')) and api.startswith(original):
                 cli['api_text'] = resolved + api[len(original):]
     return compile_claim(rows[0], rows if len(rows) > 1 else [])
@@ -244,7 +246,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         if row:
             authority.claimed[claimed.admission_id] = claimed
         if row and resumes and not batch:
-            row.update(payload=prepared['payload'], resumed_goal=prepared.get('resumed_goal'))
+            row.update(payload=prepared['payload'], resumed_writer=prepared.get('resumed_writer'))
         if row and batch:
             row.update(payload=prepared['payload'], batch_ids=followers, goal_reply=prepared['goal_reply'],
                        origin_rows=prepared['origin_rows'],

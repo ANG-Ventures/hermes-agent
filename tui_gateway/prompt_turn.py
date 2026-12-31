@@ -193,7 +193,7 @@ def _admit_prompt_turn(
         agent = session["agent"]
         claim = session.get("_notif_turn_claim")
         if queued_prompt_generation is not None:
-            origin = None  # a drained batch can include both people and notices
+            origin = session.pop("_queued_origin", None)  # the drain's: None for a batch of several writers
         elif claim is None:
             from tui_gateway.session_workdir import _submitted_origin
             from gateway.written import take_host_prompt

@@ -212,6 +212,7 @@ def test_the_wire_path_drops_what_the_direct_path_drops(backend, fold):
 
 
 _SENT = "Source: return 42\n\nfix it\n\n(log attached)"
+_HANDOFF = turns.LEGACY_SUMMARY_PREFIX + " work\n" + turns._SUMMARY_END_MARKER
 _JOINED = {"origin_spans": [["wake", None, 6], ["human", None, 6]]}
 
 
@@ -231,6 +232,15 @@ _JOINED = {"origin_spans": [["wake", None, 6], ["human", None, 6]]}
      ["check the backup", "verify the restore"]),
     ([row("do the task", "branch_task", api_content="do the task\n\n(recalled)"), row("also this", "human")],
      ["do the task\n\n(recalled)", "also this"]),
+    # Text of unknown origin around the session's own request does not replace it.
+    ([row("meta\n\ncheck backup", None, display_metadata={"origin_spans": [[None, None, 4], ["cron", None, 12]]})],
+     ["meta\n\ncheck backup"]),
+    ([row("meta\n\ncheck backup", None, api_content="meta\n\ncheck backup\n\n(recalled)", display_metadata={
+        "origin_spans": [[None, None, 4], ["cron", None, 12]]}), row("nudge", "wake")],
+     ["meta\n\ncheck backup\n\n(recalled)"]),
+    # No layout: the handoff's own end marker splits it, in the text that was sent.
+    ([row(_HANDOFF + "\n\nship it", "human", api_content=_HANDOFF + "\n\nship it\n\nSource: return 42")],
+     ["ship it\n\nSource: return 42", _HANDOFF]),
 ])
 def test_the_prune_keeps_a_request_as_it_was_sent(rows, kept, fold):
     from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users

@@ -9,7 +9,7 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, span_list, wire_parts
+from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, reader, span_list, wire_parts
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
@@ -198,8 +198,13 @@ def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The request copy's ``REQUEST_AUTHOR``, its layout moved onto the text the copy sends: a part cut out by the stored
     text would lose the context sent with it. ``None`` when the copy has no record or its parts cannot be placed."""
     record = copy.get(REQUEST_AUTHOR)
-    if not record or copy.get("content") == record["content"] or ORIGIN_SPANS not in (record.get("display_metadata") or {}):
+    if not record or copy.get("content") == record["content"]:
         return record
+    if ORIGIN_SPANS not in (record.get("display_metadata") or {}):
+        # Without a layout its wording splits it (a legacy summary with a live ask), so split the text that is sent.
+        facts = reader(record)
+        split = facts is not None and facts.content != record["content"]
+        return {**record, "content": copy.get("content")} if split else record
     parts = wire_parts(record, copy.get("content"))
     return _author_record(parts) if parts else None
 

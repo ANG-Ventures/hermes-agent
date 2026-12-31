@@ -115,10 +115,10 @@ def from_spans(text: Any, spans: Any) -> tuple:
 
 
 def note_host_prompt(prompts: dict, text: Any, origin: Optional[str] = None) -> None:
-    """A command handed *text* to a client, which sends it as its next input: it is not what the person typed."""
+    """A command handed *text* to a client, which sends it as its next input: it is not what the person typed. Each
+    command adds its own note, and one submission uses one up: two commands can hand out the same text."""
     if isinstance(text, str) and text.strip():
-        prompts.pop(_key(text), None)
-        prompts[_key(text)] = known_origin(origin)
+        prompts[_key(text)] = (*prompts.pop(_key(text), ()), known_origin(origin))[-_HOST_PROMPTS_MAX:]
         while len(prompts) > _HOST_PROMPTS_MAX:
             prompts.pop(next(iter(prompts)))
 
@@ -130,16 +130,17 @@ def note_directive(prompts: dict, result: Any, arg: Any, origin: Optional[str] =
 
 
 def host_prompt(prompts: Any, text: Any) -> Optional[dict]:
-    """``{"origin": ...}`` when *text* is one a command handed the client and the client has not sent yet."""
-    if not prompts or not isinstance(text, str) or (key := _key(text)) not in prompts:
+    """``{"origin": ...}`` when *text* is one a command handed the client and the client has not sent yet. Commands that
+    name different writers of one text leave it without an origin: nothing says which of them this one is."""
+    if not prompts or not isinstance(text, str) or not (noted := prompts.get(_key(text))):
         return None
-    return {"origin": prompts[key]}
+    return {"origin": noted[0] if len(set(noted)) == 1 else None}
 
 
 def take_host_prompt(prompts: Any, text: Any) -> None:
-    """The client sent *text*: the same words again are the person's own."""
-    if prompts and isinstance(text, str):
-        prompts.pop(_key(text), None)
+    """The client sent *text* for one command: once every note is used up, the same words are the person's own."""
+    if prompts and isinstance(text, str) and (left := prompts.pop(_key(text), ())[1:]):
+        prompts[_key(text)] = left
 
 
 def client_origin(prompts: Any, text: Any) -> Optional[str]:
@@ -154,14 +155,15 @@ def _key(text: str) -> str:
     return sanitize_user_prompt_text(text).strip()
 
 
-def claimed(row: dict) -> tuple:
-    """``_written`` of an admitted input: each member of its batch in the order ``session_queue_batch._join`` puts them."""
+def claimed(row: dict, peer: Any = None) -> tuple:
+    """``_written`` of an admitted input: each member of its batch in the order ``session_queue_batch._join`` puts them.
+    *peer*: the bot whose words this session's client forwards (``session_a2a.forward_author``)."""
     from gateway.session_queue_batch import batch_label
     rows = row.get("origin_rows") or [row]
     mixed = len({bool(automation_descriptor(r["payload"])) for r in rows}) > 1
     out: list[Part] = []
     for member in rows:
-        found = _admitted(member)
+        found = _admitted(member, peer)
         if mixed:
             out.append(Part("context_note", None, batch_label(member["payload"])))
             found = [found[0]._replace(gap=1), *found[1:]]
@@ -169,15 +171,15 @@ def claimed(row: dict) -> tuple:
     return tuple(out)
 
 
-def _admitted(row: dict) -> list[Part]:
+def _admitted(row: dict, peer: Any = None) -> list[Part]:
     from gateway.session_operator import is_viewer_input
     from gateway.session_results import input_facts
     payload = row["payload"]
     text = payload["text"]
-    if held := row.get("resumed_goal"):
-        return [Part("continuation", None, held)]
     if not isinstance(text, str):
         return [Part(None, None, "")]
+    if writer := row.get("resumed_writer"):  # the claim rebuilt it (``goal_command.refresh_resume``)
+        return [Part(writer[0], None, text)]
     if automation_descriptor(payload):
         facts = input_facts(payload, principal_id=row.get("principal_id") or "", request_id=row.get("request_id") or "")
         return [Part(None if facts.wake_kind == wakes.BOT else _AUTHOR_ORIGINS[facts.author_kind], None, text)]
@@ -192,6 +194,6 @@ def _admitted(row: dict) -> list[Part]:
     cli = payload.get("cli_turn_v1") or {}
     if (sent := cli.get("host_prompt")) is not None:  # a command wrote it (``SessionAuthority._submit``)
         return [Part(known_origin(sent.get("origin")), None, text)]
-    typed = (is_viewer_input(row) and not payload.get("unattended") and not payload.get("finite")
+    typed = (is_viewer_input(row) and not peer and not payload.get("unattended") and not payload.get("finite")
              and not cli.get("turn_author") and not (payload.get("display_v1") or {}).get("kind"))
     return [Part("human" if typed else None, None, text)]
