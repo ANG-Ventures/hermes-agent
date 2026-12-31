@@ -34,7 +34,7 @@ replay recorded GraphQL replies and never touch the network.
   one read, one aliased mutation and one read-back. New comments add one batched provider read and one batched
   index write: simulated creates cannot authorize an index. With ``enrollment_profile: large``, both write phases
   split at the measured JSON request budget. Each revision confirms only on its own matching read-back.
-* **Stored form (W7, card only).** IssueCreate / IssueUpdate ask for ``issue { id description }``. Successful
+* **Stored form (W7, card only).** IssueCreate / IssueUpdate ask for ``issue { id description updatedAt }``. Successful
   replies to writes carrying text can record a card's sent/stored hashes; see :meth:`LinearTransport._ours`.
   Comments do not use mutation replies: their index binds the projected source bytes to the remote ID, and
   confirmation requires the app's comment and that exact index on read-back.
@@ -132,9 +132,9 @@ DOCS = {
     "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ id team {{ id }} comments(first:"
                  f" 100, after: $after) {{ {_COMMENTS} }} }} }}"),
     "IssueCreate": ("mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success"
-                    " issue { id description } } }"),
+                    " issue { id description updatedAt } } }"),
     "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
-                    " $input) { success issue { id description } } }"),
+                    " $input) { success issue { id description updatedAt } } }"),
     "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
     "CommentUpdate": ("mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) { commentUpdate(id: $id, input:"
                       " $input) { success } }"),
@@ -163,7 +163,7 @@ STATUS_MOVES = ("query StatusMoves($issues: [ID!], $n: Int!) { issues(first: $n,
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
-_RETURNS = {"IssueCreate": "success issue { id description }", "IssueUpdate": "success issue { id description }"}
+_RETURNS = dict.fromkeys(("IssueCreate", "IssueUpdate"), "success issue { id description updatedAt }")
 _ISSUE_ACK_RETURNS = "success issue { id title description priority updatedAt state { name } team { id } }"
 
 
@@ -1002,6 +1002,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                         if "description" in inp:
                             self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
                     return
+        elif op in ("IssueCreate", "IssueUpdate"):
+            self._date_written(inp.get("id") if op == "IssueCreate" else variables.get("id"), reply.get("issue"))
         if op in ("IssueCreate", "IssueUpdate") and "description" in inp:
             kind, oid, sent, node, field = ("card", inp.get("id") if op == "IssueCreate" else variables.get("id"),
                                             inp["description"], reply.get("issue"), "description")
@@ -1813,7 +1815,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 # Use the exact wire baseline (not today’s draft) to recognise an older acknowledged revision.
                 # Only decode the current source if the stored-form receipt also proves that exact source.
                 status = ack[2].lower() if "status" not in kept else status
-        if self.large and text_stale and not facts.get("ack_changes"):
+        if (self.large or checkpoint) and text_stale and not facts.get("ack_changes"):
             source = eg.strip_origin_stamp(self._wire(key, None, local.get("body"))[1])
             live = issue.get("description") or ""
             if source is not None and self._stored_is("card", issue["id"], self._exact(source), live):

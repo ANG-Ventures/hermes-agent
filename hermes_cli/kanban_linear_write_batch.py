@@ -53,12 +53,24 @@ class WriteBatch:
     def _behind(self: Any, issue: dict, ack: Optional[tuple]) -> bool:
         """``issue`` was read from before our last accepted write of it, so it says nothing of what Linear holds now. Never
         one that shows the write: whatever its date, a card is not kept waiting for that. Nor one ``li.BEHIND_WITHIN``
-        after the write: the wait ends."""
-        at = issue.get("updatedAt")
-        if not ack or not at or self._issue_tuple(issue) == ack[:4]:
+        after the write: the wait ends. A board that is not large keeps no receipt, only the date of the write (t_e67f0ca8)."""
+        if self.large and (not ack or self._issue_tuple(issue) == ack[:4]):
             return False
-        written = li.written_at(self.conn, issue["id"])
-        return at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
+        return self._before_write(issue["id"], issue.get("updatedAt"))
+
+    def _before_write(self: Any, iid: str, at: Optional[str]) -> bool:
+        written = li.written_at(self.conn, iid)
+        return bool(at) and at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
+
+    def _date_written(self: Any, iid: Optional[str], node: Any) -> None:
+        if iid and not self.person_edits and isinstance(node, dict) and node.get("id") == iid:   # there ``person.judge`` decides
+            with lo._txn(self.conn):
+                li.mark_written(self.conn, iid, node.get("updatedAt"))
+
+    def read_late(self: Any, rev: lo.Revision, remote: Optional[dict]) -> bool:
+        """``remote``, a read of the card ``rev`` on a board without receipts, is from before our last write of its issue."""
+        return not self.large and rev.kind == "card" and self._before_write(
+            self._card_iid(rev.key), getattr(remote, "updated_at", ""))
 
     def _receipt_facts(self: Any, issue: dict, ack: tuple) -> dict:
         """``ack_changes``: the guarded fields a person changed since our write. Never the status: one off the receipt is

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_quota as lq, kanban_linear_transport as lt
-from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.linear_fake import PERSON, linear_markdown
 from tests.hermes_cli.test_kanban_linear_b2 import _id
 from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, Board
 
@@ -280,3 +280,124 @@ def test_a_late_look_at_who_moved_a_card_settles_nothing(b):
     assert b.held == ["status_request local=ready linear=Blocked"], step
     step = b.sync()
     assert f"applied as linear:{PERSON}" in step["stdout"] and _state(b)[:2] == ("blocked", "state-blocked"), step
+
+
+# --- a small board: no receipt of its issue writes (t_e67f0ca8) ---------------------------------------------------------
+
+@pytest.fixture(params=["inline", "deferred"])
+def small(request, tmp_path, monkeypatch, all_assignees_spawnable):
+    """A confirmed scheduled card on a board as house-voice is: ``real_text`` and a recovery checkpoint, no large profile."""
+    board = Board(tmp_path, monkeypatch, real=True, on=False, send=request.param if request.param == "deferred" else None,
+                  extra="        recovery_checkpoint: true\n")
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,) * 4)
+    board.lag = Lagging(board.fake, monkeypatch)
+    monkeypatch.setattr(lq, "now", lambda: datetime(2026, 12, 16, 10, tzinfo=timezone.utc).timestamp() + board.fake._tick + 1)
+    board.inline = request.param == "inline"
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.schedule_task(conn, board.card, reason="synthetic", until="2099-01-01T00:00:00Z")
+    assert board.sync()["exit"] == 0 and _state(board) == ("scheduled", "state-scheduled", lo.CONFIRMED, [])
+    return board
+
+
+def _verb(b, *argv):
+    """The verb and the send of what it wrote: its own, or the next sync's."""
+    step = b.run(*argv)
+    assert step["exit"] == 0, step
+    return step if b.inline else b.sync()
+
+
+@pytest.mark.parametrize("shown", ["nothing", "issue", "record"])
+def test_a_finished_card_is_not_held_while_reads_are_behind(small, shown):
+    """The live fault (HV-84, 2026-12-30 16:00 PST): a comment, 25 seconds later the card is done, and no read-back shows
+    all of it yet."""
+    b = small
+    _verb(b, "comment", b.card, "synthetic note")
+    assert b.state == lo.CONFIRMED
+    b.fake._tick += 25
+    node = b.fake._node
+
+    def behind(issue):
+        old, now = node(b.lag.old[b.iid]) if b.lag.old else None, node(issue)
+        return now if old is None else {**now, "attachments": old["attachments"]} if shown == "issue" else {
+            **old, "attachments": now["attachments"]}
+    if shown == "nothing":
+        b.lag.behind = 4
+        step = _verb(b, "complete", b.card, "--summary", "synthetic")
+        assert b.lag.behind == 0
+    else:
+        with b.monkeypatch.context() as m:
+            b.lag.old = copy.deepcopy(b.fake.issues)
+            m.setattr(b.fake, "_answer", b.lag.answer)
+            m.setattr(b.fake, "_node", behind)
+            m.setattr(b.fake, "_stored", lambda iid: type(b.fake)._stored(b.fake, iid))
+            step = _verb(b, "complete", b.card, "--summary", "synthetic")
+        b.lag.old = None
+    assert _state(b) == ("done", "state-done", lo.PENDING, []), step
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []), step
+
+
+def test_a_text_linear_rewrote_is_not_held_while_only_our_record_is_behind(small):
+    """The issue shows the new description in Linear's own form, the record still has the source of the one before."""
+    b, node, update = small, small.fake._node, small.fake._IssueUpdate
+    text = "# Synthetic\nalpha_beta step"
+    assert linear_markdown(text) != text
+    record = copy.deepcopy(b.fake.issues[b.iid]["attachments"])
+
+    def rewritten(v):
+        inp = v["input"]
+        return update({**v, "input": {**inp, "description": linear_markdown(inp["description"])}} if "description" in inp else v)
+    b.monkeypatch.setattr(b.fake, "_IssueUpdate", rewritten)
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_node", lambda issue: node({**issue, "attachments": record}))
+        step = _verb(b, "edit", b.card, "--body", text)
+    assert (b.state, b.held) == (lo.PENDING, []) and b.issue[1] == linear_markdown(text), step
+    step = b.sync()
+    assert step["exit"] == 0 and (b.state, b.held) == (lo.CONFIRMED, []), step
+
+
+@pytest.mark.parametrize("late,edit,held", [(299, "status", []), (299, "title", []), (301, "title", ["person_edit title"])])
+def test_a_small_boards_next_run_that_reads_behind_sends_nothing(small, late, edit, held):
+    b = small
+    _verb(b, "edit", b.card, "--title", AGENT)
+    old = copy.deepcopy(b.fake.issues)
+    _verb(b, "edit", b.card, "--title", "alpha card three")
+    assert b.state == lo.CONFIRMED
+    (at,), = b.rows("SELECT updated_at FROM linear_in_watermarks WHERE field = 'written'")
+    b.monkeypatch.setattr(lq, "now", lambda: datetime.fromisoformat(at).timestamp() + late)
+    if edit == "status":
+        _set(b, "ready")
+    else:
+        with contextlib.closing(kb.connect()) as conn:
+            assert kb.edit_task(conn, b.card, title="alpha card four")
+    old[b.iid]["title"] = "alpha card"
+    b.lag.old, b.lag.behind, n = old, 99, len(b.sent("IssueUpdate"))
+    step = b.sync()
+    assert b.held == held and len(b.sent("IssueUpdate")) == n and b.state != lo.CONFIRMED, step
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["seen", "read_behind"])
+@pytest.mark.parametrize("ours,theirs,held", [
+    (("edit", "--title", AGENT), {"title": HUMAN}, "person_edit title"),
+    (("edit", "--title", AGENT), {"description": "bravo step"}, "person_edit title body"),
+    (("complete", "--summary", "synthetic"), {"state": "state-blocked"}, "status_request local=done linear=Blocked")],
+    ids=["title", "body", "status"])
+def test_a_persons_change_right_after_our_write_on_a_small_board_is_held(small, ours, theirs, held, late):
+    """In the same window, between our write and its read-back. While reads are behind it is not known, and nothing is sent."""
+    b, write = small, small.fake._write_batch
+    _verb(b, "comment", b.card, "synthetic note")
+
+    def then_person(query, v):
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        reply = write(query, v)
+        b.fake.person_edit(b.iid, **theirs)
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
+    b.lag.behind = 4 if late else 0
+    step = _verb(b, ours[0], b.card, *ours[1:])
+    now = [] if late else [held if "state" in theirs else "readback_mismatch"]
+    assert b.lag.behind == 0 and b.held == now and b.state == (lo.PENDING if late else lo.CONFLICT), step
+    n = len(b.sent("IssueUpdate"))
+    step = b.sync()
+    assert b.held == ([held] if late else now) and len(b.sent("IssueUpdate")) == n, step
+    assert {k: b.fake.issues[b.iid][k] for k in theirs} == theirs

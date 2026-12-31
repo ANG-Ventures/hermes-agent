@@ -713,6 +713,19 @@ def _incomplete_record(remote: dict, sent: dict) -> bool:
         remote["record_priority"] != sent["state"]["priority"]))
 
 
+def _own_write_unseen(transport: Any, rev: Revision, remote: dict, loose: Any) -> bool:
+    """t_e67f0ca8: the read-back ``remote`` of the accepted send ``rev`` differs from it only by lagging it: it is from before
+    the write, or the issue shows all of it and only our record, which no person writes, does not yet. Not on a large board
+    (``record_status``): its receipt says so."""
+    if getattr(transport, "read_late", lambda *_: False)(rev, remote):
+        return True
+    sent = rev.payload["state"]
+    if "record_status" in remote or remote["state"]["status"] not in (sent["status"], f"linear:{str(sent['status']).capitalize()}"):
+        return False
+    live = {k: v for k, v in remote.items() if k not in ("record_stale", "record_priority")}
+    return _matches({**live, "state": {**remote["state"], "status": sent["status"]}}, rev.payload, loose)
+
+
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
     """``{field: (hash, sent_hash)}`` of ``card``'s guarded fields."""
     return {f: (h, s) for f, h, s in conn.execute(
@@ -1025,6 +1038,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFLICT, "person_edit"
     if remote is None or remote.get("ack_issue") or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing (of our accepted write) visible, or a raised send that changed nothing: not landed (yet)
+    if rev.kind == "card" and not raised and _own_write_unseen(transport, rev, remote, _loose(conn, rev)):
+        return PENDING, person.BEHIND
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote) or (   # t_608c7a7b: a person did, during a send without a text
             held := person.off_new_record(conn, rev, before, remote)) is None:
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
