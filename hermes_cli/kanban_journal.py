@@ -45,6 +45,8 @@ Format: one JSON object per line, newline-terminated, UTF-8::
 order in the file: a board write puts its lines there once the lock is free. :func:`read_entries` sorts by it. It is
 the wall clock, as ``ts`` is: lines written while the clock is set back can come out in the wrong order. Only the lines
 of one card's close verbs cannot: each has the version of its close row, which never goes back.
+``mono`` (this boot's id, and the nanoseconds of the monotonic clock, taken under the same lock) gives the commit order
+of two lines of one boot whatever is done to the wall clock. Replay finds the end of a snapshot by it.
 ``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
 
@@ -56,6 +58,12 @@ module adds (``comment_body``, ``task_body``, ``result``).
 * For close rows a journal is complete only from the time on when every process that writes the board runs #2306.
   Older builds wrote the row and no line, with ``records.close`` in ``shadow`` or ``on``, so nothing restores a gate
   or a settlement of that time: take a snapshot after the last process was updated, and restore from that or a newer one.
+* A close written while the clock is set back comes back only when every process that writes the board runs
+  hermes-agent#2509 (59b25bec3d15), not only #2306. Older builds write no ``line_id``: when one of them wrote the
+  snapshot's newest event, nothing says where in the file the snapshot ends, and replay goes by the time alone.
+* Two more cases need every one of them to write ``mono`` as well: a line that reached the file before an older one, with
+  the clock set back between the two, and a board that was once restored without its journal (a later clock can make the
+  lost lines look new). For both rules, too: take a new snapshot after the last process was updated.
 """
 
 from __future__ import annotations
@@ -69,6 +77,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from hermes_cli.kanban_db_connect import _boot_id
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +254,7 @@ def append(
         "run_id": run_id,
         "payload": payload if payload is not None else {},
         **({"line_id": line_id} if line_id else {}),
+        **({"mono": [boot, time.monotonic_ns()]} if (boot := _boot_id()) else {}),
     }
     try:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
@@ -251,7 +262,7 @@ def append(
         _note_failure(exc)
         return False
 
-    data = (line + "\n").encode("utf-8")
+    data = (line + "\n").encode("utf-8", "replace")    # half a surrogate pair is no text, and no board can hold it
     if into is not None:        # the caller has the board's write lock: no file, and no wait for a thread that writes one
         into.add(data)
         return True

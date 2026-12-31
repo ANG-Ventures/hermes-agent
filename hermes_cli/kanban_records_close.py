@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -191,14 +192,16 @@ class Replay:
                          if "seq" in self._columns else ())
         self._keeps_lines = bool(conn.execute(
             "SELECT 1 FROM pragma_table_info('task_events') WHERE name='line_id'").fetchone())
-        closed = conn.execute("SELECT line_id FROM task_events WHERE kind=? OR id=(SELECT max(id) FROM task_events) "
-                              "ORDER BY id", (EVENT_KIND,)).fetchall() if self._keeps_lines else []
-        self._newest = closed[-1][0] if closed else None
-        self._had_events = {r[0] for r in closed}   # the close events, by line
+        self._line = "line_id" if self._keeps_lines else "NULL"
+        self._last_event, self._newest = conn.execute(
+            f"SELECT id, {self._line} FROM task_events ORDER BY id DESC LIMIT 1").fetchone() or (0, None)
+        self._matched: set[int] = set()   # close events of the snapshot that have found their line
+        self.restored_comments: set[int | None] = set()
         self._posted = {(r[0], r[1]) for r in conn.execute(
             "SELECT task_id, json_extract(payload, '$.comment_id') FROM task_events "
             "WHERE kind='commented' AND json_valid(payload)")}
-        self._anchored, self._end = False, -1   # is the newest event's line in the file; where the snapshot ends
+        self._anchored = False   # is the newest event's line in the file
+        self._end: dict = {}     # the last line the snapshot has
         last_id = 0
         for record in entries:
             last_id = max(last_id, self._named_id(record))
@@ -215,21 +218,46 @@ class Replay:
         self._anchored |= newest
         if newest or (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
                       and tid in self._had and payload.get("seq") == self._had[tid]):
-            self._end = max(self._end, record.get("pos", -1))
+            if not self._end or self._follows(record, self._end)[0]:
+                self._end = record
 
-    def after_snapshot(self, record: dict, since: float | None = None) -> bool:
-        """Was the line written after the last one the snapshot has? By its place in the file, so a clock that was set
-        back does not hide it. A write that a restore without the journal took away stands before the lines of what the
-        board did next, so it stays away. No answer (False) when the snapshot's newest event has no line: the journal
-        was off, or an older build wrote it, and then only the time is left to go by. A caller that gave a time,
-        ``since``, goes by it alone."""
-        return since is None and self._anchored and record.get("pos", -1) > self._end
+    @staticmethod
+    def _follows(record: dict, end: dict) -> tuple[bool, bool]:
+        """Was ``record`` written after ``end``, and is that certain? Both have ``mono``: it gives the order within one
+        boot, and between two boots the place in the file does, for no writer lives through a reboot. Otherwise there
+        is only the place, and a line can reach the file before an older one."""
+        a, b = record.get("mono"), end.get("mono")
+        known = isinstance(a, list) and isinstance(b, list) and len(a) == len(b) == 2
+        if known and a[0] == b[0] and isinstance(a[1], int) and isinstance(b[1], int):
+            return a[1] > b[1], True
+        return record.get("pos", -1) > end.get("pos", -1), known
 
-    def had_event(self, record: dict, same_second: sqlite3.Cursor) -> bool:
-        """Two closes of a card in one second are two events, so ``line_id`` tells them apart where there is one."""
-        if self._keeps_lines and record.get("kind") == EVENT_KIND and isinstance(record.get("line_id"), str):
-            return record["line_id"] in self._had_events
-        return same_second.fetchone() is not None
+    def after_snapshot(self, record: dict, later: bool, since: float | None = None) -> bool:
+        """Was the line written after the last one the snapshot has? ``later``: its time says so. A clock that was set
+        back does not hide a line, and a write that a restore without the journal took away stays away: it came before
+        what the board did next. The time decides alone when the snapshot's newest event has no line (the journal was
+        off, or an older build wrote it), and when the caller gave it, ``since``."""
+        if since is not None or not self._anchored:
+            return later
+        follows, certain = self._follows(record, self._end)
+        return follows or (later and not certain)
+
+    def had_event(self, record: dict, kind: str, second: int) -> bool:
+        """Is the event on the board? ``line_id`` says so. A line without one, or a board without the column, has only
+        card, kind and second to go by. Two closes of a card in one second are two events, so there each event of the
+        snapshot also has to have the same payload, and stands for one line."""
+        rows = self._conn.execute(f"SELECT id, payload, {self._line} FROM task_events WHERE task_id=? AND kind=? "
+                                  "AND created_at=?", (record["task_id"], kind, second)).fetchall()
+        if self._keeps_lines and isinstance(record.get("line_id"), str):
+            return any(line == record["line_id"] for _, _, line in rows)
+        if kind != EVENT_KIND:
+            return bool(rows)
+        for event_id, payload, line in rows:
+            if (event_id <= self._last_event and event_id not in self._matched and line is None
+                    and json.loads(payload or "{}") == record.get("payload")):
+                self._matched.add(event_id)
+                return True
+        return False
 
     def keep_line(self, record: dict, event_id: int | None) -> None:
         """Give a restored event its ``line_id``, so the recovered board can be a snapshot too."""
@@ -253,10 +281,13 @@ class Replay:
 
     def has_comment(self, tid: str | None, payload: dict, rows: Iterable) -> bool:
         """Is the comment on the board? ``rows``: the ids of the comments with its card, author, text and second. One
-        under another id is this comment when the snapshot has the event of this post: an earlier recovery renumbered
-        it. Without that event it is another post, unless this line's id is not free."""
+        under another id is this comment when an earlier recovery renumbered it: the snapshot has the event of this
+        post, or, as a send-back's event names no id, this line's id is not free and no event names the other one."""
         cid, equal = _id(payload.get("comment_id")), [r[0] for r in rows]
-        return bool(equal) and (cid in equal or (tid, cid) in self._posted or self.comment_id(payload) is None)
+        if cid is None or cid in equal or (tid, cid) in self._posted:
+            return bool(equal)
+        return self.comment_id(payload) is None and any(
+            i not in self.restored_comments and (tid, i) not in self._posted for i in equal)
 
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:

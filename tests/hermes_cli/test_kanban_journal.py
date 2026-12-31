@@ -71,6 +71,12 @@ def test_a_journal_failure_never_raises(journal_env, monkeypatch):
     assert health["last_error"]
 
 
+def test_text_with_half_a_surrogate_pair_never_raises(journal_env):
+    kanban_journal, _ = journal_env
+    assert kanban_journal.append("b1", "t_a", "comment_body", {"body": "before \ud83d after"}) is True
+    assert [r["payload"]["body"] for r in kanban_journal.read_entries("b1")] == ["before ? after"]
+
+
 def test_off_switch(journal_env, monkeypatch):
     kanban_journal, jdir = journal_env
     monkeypatch.setenv("HERMES_KANBAN_JOURNAL", "off")

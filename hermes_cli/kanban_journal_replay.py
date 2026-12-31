@@ -33,16 +33,18 @@ What replay restores, and what it deliberately does not:
   operator rather than half-invented -- inventing a plausible-looking row is
   exactly the failure mode this card is about.
 
-Which lines are replayed: those later than the snapshot's newest second, and those
-that stand in the file after the line of the snapshot's newest event, whatever
-the clock said when they were written. The event and its line have the same random
-``line_id``.
+Which lines are replayed: those written after the line of the snapshot's newest
+event, whatever the wall clock said. The event and its line have the same random
+``line_id``, and ``mono`` orders two lines. Where one of the two has no ``mono`` (an
+older build wrote it), a line counts as later by its place in the file or by its time.
+When that event has no line at all, only the time is left: later than the snapshot's
+newest second.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
-body, created_at) match, or when they match under another id and the snapshot has
-the event of this post (an earlier recovery renumbered it); a line without an id is
-matched on those four alone.
+body, created_at) match, or when they match under another id and the snapshot's
+events say that an earlier recovery renumbered it; a line without an id is matched on
+those four alone. An event is present when its ``line_id`` is.
 """
 
 from __future__ import annotations
@@ -171,6 +173,8 @@ def replay_into(
     result = ReplayResult()
     conn = sqlite3.connect(str(into))
     conn.row_factory = sqlite3.Row
+    # The copied checkpoint triggers call this, and no witness speaks of a copy (as in kanban_comment_archive.make_whole).
+    conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
     try:
         watermark = _snapshot_watermark(conn) if since is None else float(since)
         result.snapshot_ts = watermark
@@ -194,7 +198,7 @@ def replay_into(
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             ts = kanban_journal.stamp(record)
-            if ts <= watermark and not closes.after_snapshot(record, since):
+            if not closes.after_snapshot(record, ts > watermark, since):
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -297,6 +301,7 @@ def replay_into(
                                    task_id, cur.lastrowid, exc)
                 finally:
                     conn.execute("RELEASE comment_records")
+                closes.restored_comments.add(cur.lastrowid)
                 result.comments_restored += 1
                 continue
 
@@ -355,11 +360,7 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-            elif closes.had_event(record, conn.execute(
-                "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
-                "AND created_at = ?",
-                (task_id, kind, int(ts)),
-            )):
+            elif closes.had_event(record, kind, int(ts)):
                 continue
             cur = conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
