@@ -2171,7 +2171,7 @@ def route_classified_error(
         _drain_wait = relay_same_route_wait(
             door=_door_wait, raw_retry_after=_drain_ra, waited_s=_drain_waited,
         )
-        _what = "lane door 503, no relay behind the door" if _door_wait else "relay draining for deploy"
+        _what = "our own servers are not answering" if _door_wait else "relay draining for deploy"
         if _drain_wait is not None:
             if _drain_waited == 0:
                 if _door_wait:
@@ -2181,7 +2181,7 @@ def route_classified_error(
                     _cause = _fbc.peek(agent)
                     _why = _fbc.cause_text(agent, _cause) if _cause is not None else _what
                     agent._emit_diagnostic_status(
-                        f"⏳ relays down, waiting up to {_drain_max:.0f}s to retry "
+                        f"⏳ our own servers are not answering, waiting up to {_drain_max:.0f}s to retry "
                         f"{getattr(agent, 'provider', '?')}/{model}: {_why}")
                 else:
                     agent._vprint(

@@ -76,9 +76,9 @@ def _agent():
     return ag, out
 
 
-DOOR_LINE = ("🔄 Model fallback (relays down): claude-alr/claude-fable-5-2 → "
-             "claude-elr/claude-fable-5-2 — lane door 503 (local_unavailable): no relay behind "
-             f"the door (ours, not Anthropic), {HHMMSS}")
+DOOR_LINE = ("🔄 Model fallback (our own servers were not answering): claude-alr/claude-fable-5-2 → "
+             "claude-elr/claude-fable-5-2 — 503 local unavailable "
+             f"(ours, not Anthropic), {HHMMSS}")
 
 
 def test_door_503_banner_names_the_door_and_its_cause():
@@ -98,26 +98,26 @@ def test_door_episode_posts_one_line_per_turn_not_one_per_rung():
     announce(ag, row2, old_provider="claude-dtlr", new_provider="claude-elr")
     fbc.flush_banner(ag)
     assert out == [
-        "🔄 Model fallback (relays down): fell back through 2 lanes to "
-        "claude-elr/claude-fable-5-2 (from claude-alr/claude-fable-5-2) — lane door 503 "
-        f"(local_unavailable): no relay behind the door (ours, not Anthropic), {HHMMSS}"]
+        "🔄 Model fallback (our own servers were not answering): fell back through 2 lanes to "
+        "claude-elr/claude-fable-5-2 (from claude-alr/claude-fable-5-2) — 503 local "
+        f"unavailable (ours, not Anthropic), {HHMMSS}"]
     # Per-hop detail stays on each row (the route-change audit log keeps every hop).
     assert "claude-dtlr/claude-fable-5-2" in row2["notice_text"]
 
 
 @pytest.mark.parametrize("cause,head,rider", [
-    ("local_unavailable", "relays down",
-     "lane door 503 (local_unavailable): no relay behind the door (ours, not Anthropic)"),
-    ("studio_unavailable", "relays down",
-     "lane door 503 (studio_unavailable): no relay behind the door (ours, not Anthropic)"),
-    ("upstream_unavailable", "relays down",
-     "lane door 503 (upstream_unavailable): no relay behind the door (ours, not Anthropic)"),
-    ("studio-failover", "relays down",
-     "lane door 503 (studio-failover): no relay behind the door (ours, not Anthropic)"),
+    ("local_unavailable", "our own servers were not answering",
+     "503 local unavailable (ours, not Anthropic)"),
+    ("studio_unavailable", "our own servers were not answering",
+     "503 studio unavailable (ours, not Anthropic)"),
+    ("upstream_unavailable", "our own servers were not answering",
+     "503 upstream unavailable (ours, not Anthropic)"),
+    ("studio-failover", "our own servers were not answering",
+     "503 studio failover (ours, not Anthropic)"),
     ("standby_drill", "standby drill",
      "planned standby drill, relays stopped on purpose (ours, not Anthropic)"),
-    ("door says\nno", "relays down", 'lane door 503 ("door says no") (ours, not Anthropic)'),
-    ("x" * 200, "relays down", f'lane door 503 ("{"x" * 59}…") (ours, not Anthropic)'),
+    ("door says\nno", "our own servers were not answering", '503 "door says no" (ours, not Anthropic)'),
+    ("x" * 200, "our own servers were not answering", f'503 "{"x" * 59}…" (ours, not Anthropic)'),
 ])
 def test_door_causes_render_short_label_and_rider(cause, head, rider):
     body = dict(DOOR_BODY, error=cause, relay_error_cause=cause)
@@ -140,7 +140,7 @@ def test_non_front_hop_keeps_old_rendering():
     body = dict(DOOR_BODY, relay_error_hop="relay")
     row = door_row(door_error(body))
     assert "door_cause" not in row
-    assert fp.head_label_override(row) != "relays down"
+    assert fp.head_label_override(row) != "our own servers were not answering"
 
 
 def test_wait_notice_uses_the_same_door_words():
@@ -151,7 +151,7 @@ def test_wait_notice_uses_the_same_door_words():
     cause = fbc.peek(ag)
     assert cause is not None
     assert fbc.cause_text(ag, cause) == (
-        "lane door 503 (local_unavailable): no relay behind the door (ours, not Anthropic)")
+        "503 local unavailable (ours, not Anthropic)")
 
 
 # ── D-2: the door 503 is waited out on the SAME route ─────────────────────
@@ -278,8 +278,8 @@ def test_door_503_for_30s_then_200_completes_on_the_primary_with_no_route_change
     activate.assert_not_called()
     assert agent._fallback_activated is False
     assert statuses == [
-        "⏳ relays down, waiting up to 90s to retry claude-alr/claude-fable-5-2: lane door 503 "
-        "(local_unavailable): no relay behind the door (ours, not Anthropic)"]
+        "⏳ our own servers are not answering, waiting up to 90s to retry claude-alr/claude-fable-5-2: 503 local "
+        "unavailable (ours, not Anthropic)"]
 
 
 def test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route():
@@ -302,9 +302,9 @@ def test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route():
     fallback_lines = [s for s in statuses if "Model fallback" in s]
     assert len(fallback_lines) == 1
     assert re.fullmatch(
-        r"🔄 Model fallback \(relays down\): claude-alr/claude-fable-5-2 → "
-        r"claude-elr/claude-fable-5-2( · context window \S+)? — lane door 503 \(local_unavailable\): no relay behind "
-        r"the door \(ours, not Anthropic\)(; .*)?, \d\d:\d\d:\d\d(-[\d:]+)?", fallback_lines[0]), \
+        r"🔄 Model fallback \(our own servers were not answering\): claude-alr/claude-fable-5-2 → "
+        r"claude-elr/claude-fable-5-2( · context window \S+)? — 503 local unavailable "
+        r"\(ours, not Anthropic\)(; .*)?, \d\d:\d\d:\d\d(-[\d:]+)?", fallback_lines[0]), \
         fallback_lines[0]
     assert all("cause not stated" not in s for s in statuses)
 
