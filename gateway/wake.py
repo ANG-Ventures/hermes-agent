@@ -187,6 +187,8 @@ async def offer(adapter: Any, event: Any) -> bool:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:
         raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
+    if event._gateway_accepted is True:
+        kanban_wake_window.note_direct(adapter, event)
     return event._gateway_accepted is True
 
 
