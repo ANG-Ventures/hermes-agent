@@ -1691,10 +1691,16 @@
 
 /* ---- Saved copy / failed refresh -------------------------------------- */
 
+/* Over the page, not in it: in the flow, the whole board jumped 48 px when the note went (measured live, 2026-12-31). */
 .hermes-kanban-old-note {
-  position: sticky;
-  top: 0;
-  z-index: 5;
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  z-index: 40;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 0.35);
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;

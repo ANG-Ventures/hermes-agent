@@ -2192,8 +2192,8 @@
         h("span", { className: "hermes-kanban-attention-text" },
           diagTasks.length === 1
             ? tx(t, "taskNeedsAttention", "1 task needs attention")
-            : tx(t, "tasksNeedAttention", "{n} tasks need attention",
-                { n: diagTasks.length }),
+            // The translations hold the words only, without the number.
+            : diagTasks.length + " " + tx(t, "tasksNeedAttention", "tasks need attention"),
         ),
         h("button", {
           className: "hermes-kanban-attention-toggle",
