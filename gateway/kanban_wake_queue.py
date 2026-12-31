@@ -364,7 +364,7 @@ def keep_started_names(data: dict, archived: dict) -> None:
         claims[name] = dict(claim, key=name)
         if claim.get("state") != ah.STATE_TERMINAL:
             claims[key] = archived.get(key) or dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart",
-                                                    redispatched_as=name)
+                                                    redispatched_as=name, reason=RESTART_CUT)
         for did, row in ah.BoomerangWakeState._handbacks_of(data).items():
             if row.get("claim_key") == key:
                 data["handbacks"][did] = dict(row, claim_key=name)
