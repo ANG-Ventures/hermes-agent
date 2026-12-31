@@ -3807,8 +3807,8 @@ def _write_occurrences(records: dict[str, Optional[dict[str, Any]]], *, named_ro
         if not _occurrences_on():
             _occ_brought_up.discard(str(_runtime_db_path()))  # the rows fall behind from here
             return
-        if not records or _write_refused_by_r4():
-            return
+        if not records or not _split_store() or _write_refused_by_r4():
+            return  # json mode in effect: no slot has a row, and those a fold kept are history
         from cron.runs_on import rows_for_this_host
 
         # A job another computer runs keeps its rows in that computer's file.
@@ -3844,6 +3844,9 @@ def _commit_occurrences(conn, records):
         # fields now decide for this id, even if the shadow mirror later fails.
         if conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
             conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + jid,) for jid in records])
+        # Here, with last_run_at: a crash before the rows are written must not read as the end of the claimed run.
+        conn.executemany("UPDATE occurrences SET lease_until=NULL WHERE job_id=? AND state IN ('claimed','running')",
+                         [(jid,) for jid in records if "unclaimed" in (_jobs_lock_state.occ_notes or {}).get(jid, {})])
         return False
     if getattr(_jobs_lock_state, "occ_unavailable", False):
         conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + jid,) for jid in records])
@@ -3947,7 +3950,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
 
 def _occ_ran(row: occurrence_store.Occurrence, job: dict[str, Any]) -> bool:
     """The job's fields hold the end of the run that claimed *row*: its scheduler died before the row said so. Only
-    the end of a run sets ``last_run_at``. A claim is as old as its lease, by the clock ``last_run_at`` is from."""
+    the end of a run sets ``last_run_at``. A claim is as old as its lease, by the clock ``last_run_at`` is from;
+    a run that held no claim takes the lease off (``_commit_occurrences``)."""
     ran, lease = _parse_aware(job.get("last_run_at") or ""), _parse_aware(row.lease_until or "")
     return bool(ran and lease and ran >= lease - timedelta(seconds=FIRE_CLAIM_TTL_SECONDS))
 
@@ -4137,7 +4141,8 @@ def prune_occurrences() -> None:
     try:
         if time.monotonic() - _occ_pruned_at.get(store, -_OCC_PRUNE_INTERVAL_S) < _OCC_PRUNE_INTERVAL_S:
             return
-        if not _occurrences_on() or not _split_store() or not _runtime_db_path().exists() or not _runtime_write_allowed():
+        # Not in json mode: the rows a fold kept are all there is until the switch goes back.
+        if not _occurrences_on() or not _rs.enabled() or not _runtime_db_path().exists() or not _runtime_write_allowed():
             return
         _occ_pruned_at[store] = time.monotonic()
         with _occurrence_txn() as conn:

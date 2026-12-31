@@ -349,6 +349,21 @@ def test_an_unclaimed_run_now_does_not_finish_the_run_of_an_expired_claim(home, 
     _quiet(caplog)
 
 
+def test_nor_when_its_scheduler_is_killed_before_the_rows_say_so(home, clock, caplog):
+    jid = _job()
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    _claim(jid)  # and its scheduler is gone
+    clock["now"] += timedelta(seconds=cj.FIRE_CLAIM_TTL_SECONDS + 60)
+    with pytest.MonkeyPatch.context() as killed:
+        killed.setattr(cj, "_write_occurrences", lambda *a, **k: None)
+        assert cj.mark_job_run(jid, True, defer_to_live_fire_claim=True)
+    cj._occ_brought_up.clear()  # the next process
+    assert cj.get_due_jobs() == []
+    assert _rows(home) == [("schedule", "cancelled", "28 09:00"), ("schedule", "due", "29 09:00")]
+    _quiet(caplog)
+
+
 def test_a_claim_older_than_its_row_is_not_put_on_the_slot_of_the_run_before(home, clock, caplog):
     _switch(home, "off")
     jid = _job()
@@ -514,6 +529,12 @@ def test_a_locked_database_holds_a_fire_up_for_a_moment_only(home, clock, caplog
     assert "database is locked" in caplog.text
 
 
+def _old_closed_rows(home, jid):
+    _sql(home, "INSERT INTO occurrences (id, job_id, due_at, cause, state, schedule_key, created_at, updated_at)"
+               " WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i+1 FROM n WHERE i<80)"
+               " SELECT 'old'||i, ?, '2025-01-01T00:00:'||i, 'manual', 'cancelled', '', '', '' FROM n", jid)
+
+
 def _json_mode(monkeypatch, on=True):
     monkeypatch.setenv(rs.ENV_MODE, "json") if on else monkeypatch.delenv(rs.ENV_MODE)
     return cj.load_jobs()
@@ -540,6 +561,32 @@ def test_the_json_kill_switch_keeps_the_rows_of_runs_that_are_over(home, clock, 
     _quiet(caplog)
 
 
+def test_the_json_kill_switch_prunes_none_of_the_rows_it_kept(home, clock, monkeypatch):
+    jid = _job()
+    _old_closed_rows(home, jid)
+    jobs = _json_mode(monkeypatch)
+    cj.save_jobs(jobs)
+    cj.prune_occurrences()
+    assert len(_rows(home)) == 80
+    _json_mode(monkeypatch, on=False)
+    cj.prune_occurrences()
+    assert len(_rows(home)) == 10
+
+
+def test_a_replay_marker_read_in_json_mode_leaves_the_kept_rows_alone(home, clock, monkeypatch):
+    jid = _job(schedule="2026-12-28T09:00:00+00:00")
+    clock["now"] += timedelta(hours=1)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    before = _sql(home, "SELECT * FROM occurrences")
+    assert [row[4] for row in before] == ["done"]
+    jobs = _json_mode(monkeypatch)
+    jobs[0][shutdown_replay.REPLAY_PENDING_KEY] = {"run_id": "run-b", "marked_at": clock["now"].isoformat()}
+    cj.save_jobs(jobs)
+    assert sum(map(len, shutdown_replay.consume_replay_markers().values())) == 1
+    assert _sql(home, "SELECT * FROM occurrences") == before
+
+
 def test_a_retiring_export_names_the_runs_it_would_lose_and_the_way_to_drop_them(home, clock):
     jid = _job()
     clock["now"] += timedelta(hours=1)
@@ -555,9 +602,7 @@ def test_a_retiring_export_names_the_runs_it_would_lose_and_the_way_to_drop_them
 
 def test_old_closed_rows_are_pruned_by_the_tick(home, clock, monkeypatch):
     jid = _job()
-    _sql(home, "INSERT INTO occurrences (id, job_id, due_at, cause, state, schedule_key, created_at, updated_at)"
-               " WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i+1 FROM n WHERE i<80)"
-               " SELECT 'old'||i, ?, '2025-01-01T00:00:'||i, 'manual', 'cancelled', '', '', '' FROM n", jid)
+    _old_closed_rows(home, jid)
     monkeypatch.setattr(scheduler_tick, "_tick_admitted", lambda *a, **k: 7)
     assert scheduler_tick.tick() == 7
     assert len(_rows(home)) == 11  # 10 closed, and the slot that is due
