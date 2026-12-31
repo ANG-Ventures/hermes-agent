@@ -362,7 +362,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
         reviewer, err = kb.resolve_reviewer(None, implementer)
         if err is not None:
             raise ValueError(f"{task_id}: superseded park refused: {err}")
-        sql = ("UPDATE tasks SET status = 'review', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+        sql = ("UPDATE tasks SET status = 'review', "
                "block_kind = NULL" + (", assignee = ?" if reviewer is not None else "") +
                " WHERE id = ? AND status IN ('running', 'ready', 'blocked', 'review')")
         args: tuple = ((reviewer,) if reviewer is not None else ()) + (task_id,)
