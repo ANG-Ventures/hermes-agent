@@ -2787,8 +2787,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             await sessions.create_with_transcript(NewSession(
                 session_id=fork_id, source="api_server", parent_session_id=source_id, lineage_kind=SessionLineageKind.BRANCH,
-                model=source.get("model"), system_prompt=source.get("system_prompt"), cwd=source.get("cwd"), git_repo_root=source.get("git_repo_root"),  # ty: ignore[missing-union-attribute]
-            ), [NewMessage.from_live(row.as_wire_row()) for row in rows])
+                model=source.get("model"), system_prompt=source.get("system_prompt"),  # ty: ignore[missing-union-attribute]
+            ), [NewMessage.from_live(row.as_wire_row()) for row in rows], parent_place=(source.get("cwd"), source.get("git_repo_root")))  # ty: ignore[missing-union-attribute]
         except Conflict:  # a second fork to this id got in first, or is still being written
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
         await sessions.end(source_id, "branched")

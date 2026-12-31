@@ -96,7 +96,7 @@ def _assert_sound(home, *sessions):
 def test_the_copy_equals_the_source_and_a_copy_in_one_write(store, tmp_path, between):
     steps = []
     between.append(lambda: steps.append(1))
-    assert store.sessions.create_with_transcript(FORK, _copy_of_source(store)) == "fork"
+    store.sessions.create_with_transcript(FORK, _copy_of_source(store))
     assert len(steps) == 23
     assert _rows(tmp_path, "fork") == _rows(tmp_path, "source")
     # What the fork did before: the row first, then all messages in one write. Fresh messages, whose uids are minted.
@@ -179,7 +179,7 @@ KILLED = """
         real(self, conn)
         if point == "inside the last step":
             die()
-    real, stepped_create._Copy._publish = stepped_create._Copy._publish, publish
+    real, stepped_create._MessageCopy.publish = stepped_create._MessageCopy.publish, publish
     stepped_create._insert_message_rows, stepped_create.time.sleep = counted, slept
     with open_persistence(profile_scope(home=Path(sys.argv[1]))) as store:
         store.sessions.create_with_transcript(FORK, _said(12))

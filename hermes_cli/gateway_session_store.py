@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-from hermes_cli.gateway_client import GatewayClientError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, GatewayClientError
 from hermes_cli.gateway_connection import RESUME_REFUSALS, GatewayConnection
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ _READS = frozenset({
 # The CLI's GatewayAgent has only a compressor view; /compress runs on the gateway.
 # Summary-model probe deadlines are written by the gateway worker's store, never here.
 _GATEWAY_OWNED = frozenset({
-    "create_session", "reopen_session", "append_messages_batch", "flush_token_counts",
+    "create_session", "create_session_with_transcript", "reopen_session", "append_messages_batch", "flush_token_counts",
     "update_session_model", "patch_session_model_config", "maybe_auto_archive",
     "maybe_auto_prune_and_vacuum", "set_meta", "update_token_counts", "close",
 })
@@ -307,7 +307,7 @@ class GatewaySessionStore:
                     "expected_revision": snapshot["revision"],
                     "expected_generation": snapshot["execution_generation"],
                     "operation": "branch", "payload": {"title": title} if title else {}}
-            receipt = self._call("session.mutate", abandon, **mutate) or {}
+            receipt = self._call("session.mutate", abandon, timeout=BRANCH_RPC_TIMEOUT, **mutate) or {}
             child = receipt.get("branched_session_id")
             if not child:
                 raise GatewayClientError("branch_failed")

@@ -67,6 +67,11 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
     if operation == 'import' and profile_dir is not None and len(payload['sessions']) <= _IMPORT_MAX_SESSIONS:
         memberships = _import_memberships(payload['sessions'], profile_dir)
 
+    copy = None
+    if operation == 'branch' and not prepare_only:
+        from ._mutation_publish import BranchCopy
+        copy = BranchCopy(holder, prepared)
+
     def write(conn):
         _epoch(conn, epoch)
         replay = replay_mutation_receipt(conn, key, digest)
@@ -76,6 +81,10 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         if session is None and operation != 'import':
             raise AuthorityRefusal('not_found')
         revision = session['runtime_revision'] if session else 0
+        if copy is not None and copy.claim is not None:
+            # A later write of a branch: the first one passed the fences below. Not checked again, because every turn moves
+            # the revision and a busy chat could then never be branched.
+            return commit(conn, session)
         if revision != expected_revision:
             raise AuthorityRefusal('revision_conflict')
         if expected_generation is not None and (session is None or session['runtime_generation'] != expected_generation):
@@ -96,8 +105,14 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
                 from ._runtime_guards import require_branchable
                 require_branchable(holder, conn, list({session_id, snapshot['target']}))
             return {'snapshot': snapshot}, None, False
-        affected, projection = apply_action(holder, conn, session_id, operation, payload, prepared=prepared,
-                                            media_root=media_root, owner=owner, memberships=memberships)
+        return commit(conn, session)
+
+    def commit(conn, session):
+        applied = apply_action(holder, conn, session_id, operation, payload, prepared=prepared,
+                               media_root=media_root, owner=owner, memberships=memberships, copy=copy)
+        if applied is None:
+            return None  # a step of a branch: nothing is published yet
+        affected, projection = applied
         gone = None
         if operation == 'delete':
             gone = SessionGone(tuple(projection.get('deleted_ids') or (session_id,)), 'delete')
@@ -112,11 +127,11 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _sqlite_text(_json({'digest': digest, 'result': result}))))
         return result, gone, False
-    return holder._execute_write(write, foreign_keys=operation != 'delete')
+    return copy.run(write) if copy is not None else holder._execute_write(write, foreign_keys=operation != 'delete')
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None,
-                 memberships=None):
+                 memberships=None, copy=None):
     if operation == 'compress':
         from ._mutation_publish import compress_in_transaction
         return compress_in_transaction(holder, conn, session_id, payload, prepared)
@@ -125,7 +140,7 @@ def apply_action(holder, conn, session_id, operation, payload, *, prepared=None,
         return POLICY_HANDLERS[operation](holder, conn, session_id, payload, prepared)
     if operation == 'branch':
         from ._mutation_publish import branch_in_transaction
-        return branch_in_transaction(holder, conn, session_id, payload, prepared)
+        return branch_in_transaction(holder, conn, session_id, payload, prepared, copy=copy)
     from ._mutation_publish import reset_in_transaction
     handlers = {'delete': partial(_delete, media_root=media_root, owner=owner),
                 'import': partial(_import, owner=owner, memberships=memberships or {}), 'rewind': _rewind,

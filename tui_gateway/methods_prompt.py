@@ -658,6 +658,7 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, 
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
     from storage_user_copy import describe_storage_failure
     try:
+        _persist_seeded_session(session)  # ty: ignore[unresolved-reference]
         if _ensure_session_db_row(session) is False:
             failure = describe_storage_failure(_db_error)
             error = _err(

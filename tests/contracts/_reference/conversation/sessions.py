@@ -26,7 +26,7 @@ from persistence import (
     RetiredSessionError,
     SessionId,
 )
-from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.messages import BatchAppendResult, NewMessage, ReplaceMode, RowDisposition, RowOutcome
 from persistence.conversation.sessions import (
     ACTIVITY_PROVENANCE_UNKNOWN,
     END_REASON_COMPRESSION,
@@ -439,18 +439,21 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         self._backend.lineage._stamp_ancestors(scope, table, spec.session_id)
         return SessionId(spec.session_id)
 
-    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage], *,
+                               parent_place: Optional[tuple[Optional[str], Optional[str]]] = None) -> BatchAppendResult:
         if spec.session_id in self._table(self._backend.scope):
             raise Conflict("session", spec.session_id)
         parent = spec.parent_session_id
         if parent not in self._table(self._backend.scope) and parent in authority_state(self._backend, self._backend.scope).snapshot["retired"]:
             marker = {name: parent for name in [_MARKER_BY_KIND.get(spec.lineage_kind)] if name}
-            spec = replace(spec, parent_session_id=None, lineage_kind=SessionLineageKind.NONE, model_config={**(spec.model_config or {}), **marker})
-        elif parent:
-            spec = replace(spec, cwd=None, git_repo_root=None)
+            cwd, git_repo_root = parent_place or (None, None)
+            spec = replace(spec, parent_session_id=None, lineage_kind=SessionLineageKind.NONE, model_config={**(spec.model_config or {}), **marker},
+                           cwd=spec.cwd or cwd, git_repo_root=spec.git_repo_root or git_repo_root)
         self.create(spec)
-        self._backend.messages.replace_transcript(spec.session_id, messages, ReplaceMode.DESTRUCTIVE)
-        return SessionId(spec.session_id)
+        rows = self._backend.messages.replace_transcript(spec.session_id, messages, ReplaceMode.DESTRUCTIVE).rows
+        return BatchAppendResult(outcomes=tuple(RowOutcome(
+            id=row.id, disposition=RowDisposition.APPENDED, timestamp=row.timestamp, db_row_snapshot=row.db_row_snapshot or "",
+            message_uid=row.message_uid, tool_call_uids=row.tool_call_uids, tool_call_uid=row.tool_call_uid) for row in rows))
 
     @staticmethod
     def _upsert(row: dict[str, Any], spec: NewSession, config: dict[str, Any], owner: Optional[str]) -> None:
