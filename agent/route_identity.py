@@ -20,6 +20,8 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from agent.route_reasons import NOTE_REASONS, failover_phrase
+
 logger = logging.getLogger(__name__)
 
 ROUTE_NOTE_DISPLAY_KIND = "route_note"
@@ -109,26 +111,12 @@ def effective_tier(known: Optional[Known], requested_tier: str) -> str:
 
 # --- reason enum (closed; raw provider text never enters a note) -------------------------------
 VOICE_NOTE = "voice note"  # not a failure: a spoken turn runs on the voice route's model and effort
-_REASONS = ("rate limit", "weekly cap", "quota", "provider overloaded", "connection dropped",
-            "safety refusal", "relay deploying", VOICE_NOTE, "unavailable")
-_REASON_MAP = {
-    "rate_limit": "rate limit", "upstream_rate_limit": "rate limit", "rate_upstream": "rate limit",
-    "pool_exhausted": "weekly cap", "quota_seat": "weekly cap",
-    "billing": "quota", "extra_usage_only": "quota", "model_entitlement": "quota", "quota_model": "quota",
-    "overloaded": "provider overloaded", "server_error": "provider overloaded",
-    "pool_stalled": "provider overloaded", "session_busy": "provider overloaded",
-    "pool_pressure": "provider overloaded",
-    "timeout": "connection dropped", "stream_parse": "connection dropped",
-    "decode_error": "connection dropped", "conn": "connection dropped",
-    "content_policy_blocked": "safety refusal", "refusal": "safety refusal",
-    "relay_draining": "relay deploying",
-}
+_REASONS = NOTE_REASONS | {VOICE_NOTE, "unavailable"}
 
 
 def reason_label(failover_reason: Any) -> str:
-    """Map a ``FailoverReason`` (or its value / a fallback_events class) onto the closed enum."""
-    key = str(getattr(failover_reason, "value", failover_reason) or "").strip().lower()
-    return _REASON_MAP.get(key, "unavailable")
+    """The plain phrase of a ``FailoverReason`` (or its value / a fallback_events class)."""
+    return failover_phrase(failover_reason) or "unavailable"
 
 
 # --- renderer ----------------------------------------------------------------------------------
@@ -285,7 +273,7 @@ def _current_reason(agent: Any, known: Optional[Known], now: Now) -> str:
         if effort_only or getattr(agent, "_provider_fallback_active", False) is not True:
             return VOICE_NOTE
     ev = getattr(agent, "_last_fallback_event", None)
-    return reason_label(ev.get("reason")) if isinstance(ev, dict) else "unavailable"
+    return (ev.get("refusal") or reason_label(ev.get("reason"))) if isinstance(ev, dict) else "unavailable"
 
 
 def route_notes_enabled() -> bool:

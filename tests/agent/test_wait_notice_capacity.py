@@ -232,7 +232,7 @@ def test_early_cut_classifies_as_relay_quota_and_renders_the_fable_banner(monkey
     assert (row["trigger_class"], row["class_source"]) == ("quota_model", "relay_probe")
     assert row["fable_allowance"]["exhausted"] == 25
     assert head_label_override(row) == "Fable weekly limit"
-    assert "Fable weekly allowance (7d_oi) exhausted on 25/25 seats" in format_cause_rider(row)
+    assert "Fable weekly allowance exhausted on 25/25 seats" in format_cause_rider(row)
 
 
 def test_error_classifier_falls_back_now(monkeypatch):

@@ -32,6 +32,7 @@ import hermes_time
 from agent import fallback_policy as fp
 from agent import fallback_sticky_store as fss
 from agent.fallback_sticky_store import StickyKey, StickyState
+from agent.route_reasons import failover_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -578,7 +579,7 @@ def sticky_away(agent: Any) -> Optional[Dict[str, Any]]:
     state = _state(key_for(agent))
     if state is None or not state.active or not state.cls:
         return None
-    return {"why": fp._cause_phrase({"trigger_class": state.cls}), "reset_at": None, "retry_at": state.until_epoch}
+    return {"why": failover_phrase(state.cls) or fp.BUDGET_CUT_HEAD, "reset_at": None, "retry_at": state.until_epoch}
 
 
 def _arm_after_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],

@@ -28,6 +28,7 @@ from agent import fallback_cause as fbc
 from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from agent.error_classifier import FailoverReason, classify_api_error
+from agent.route_reasons import PIN_REFUSAL_PHRASES
 
 TZ = _dt.timezone.utc
 TS = _dt.datetime(2026, 12, 5, 22, 54, 30, tzinfo=TZ).timestamp()
@@ -89,13 +90,13 @@ HEAD = f"ðŸ”„ Model fallback (pinned seat unavailable): {PIN}/claude-haiku-5-5 â
 
 
 @pytest.mark.parametrize("why,tail", [
-    ("drain", "pinned seat drained"),
-    ("quota_seat", "pinned seat out of quota"),
-    ("quota_model", "pinned seat out of quota"),
-    ("ineligible", "pinned seat not eligible"),
-    ("reserved_by:t_0123abcd", "pinned seat reserved"),
-    ("unknown_sub", "pinned seat not in the pool"),
-    ("throttle", "pinned seat held back by its new-account limits"),
+    ("drain", "pinned seat is set aside for maintenance"),
+    ("quota_seat", "pinned seat is out of quota for every model"),
+    ("quota_model", "pinned seat is out of quota for this model only"),
+    ("ineligible", "pinned seat cannot take requests right now"),
+    ("reserved_by:t_0123abcd", "pinned seat is reserved for other work"),
+    ("unknown_sub", "pinned seat is not set up on our servers"),
+    ("throttle", "pinned seat is held back by its new-account limits"),
     ("fable_reserved", "pinned seat is keeping the rest of its week for Fable"),
 ])
 def test_pinned_refusal_banner_names_the_reason(why, tail):
@@ -110,8 +111,8 @@ def test_pinned_refusal_banner_names_the_reason(why, tail):
 
 
 def test_unknown_plain_token_reason_is_shown_in_words():
-    line = banner(pin_error(pin_body("fable_drained")))
-    assert line == HEAD + f"pinned seat unavailable: fable drained, {HHMMSS}"
+    line = banner(pin_error(pin_body("new_reason")))
+    assert line == HEAD + f"pinned seat unavailable: new reason, {HHMMSS}"
 
 
 @pytest.mark.parametrize("why", [
@@ -170,9 +171,9 @@ def test_pinned_refusal_classifies_pin_refused_fall_back_now(headers):
 
 
 @pytest.mark.parametrize("why,words", [
-    *((_why, f"pinned seat {phrase}") for _why, phrase in fp.PIN_REFUSAL_PHRASES.items()),
-    ("reserved_by:t_0123abcd", "pinned seat reserved"),
-    ("fable_drained", "pinned seat unavailable: fable drained"),
+    *((_why, f"pinned seat {phrase}") for _why, phrase in PIN_REFUSAL_PHRASES.items()),
+    ("reserved_by:t_0123abcd", "pinned seat is reserved for other work"),
+    ("new_reason", "pinned seat unavailable: new reason"),
     ("seat-12 offline", "pinned seat unavailable"),  # not a plain token: no tail
 ])
 def test_the_away_reason_says_why_the_pin_was_refused(why, words):
@@ -276,7 +277,7 @@ def test_pinned_refusal_falls_back_on_the_first_answer():
     assert not any("retrying" in s.lower() for s in statuses), statuses
     fallback_lines = [s for s in statuses if "Model fallback" in s]
     assert len(fallback_lines) == 1 and "(pinned seat unavailable)" in fallback_lines[0], statuses
-    assert "pinned seat drained" in fallback_lines[0]
+    assert "pinned seat is set aside for maintenance" in fallback_lines[0]
 
 
 def test_plain_503_still_retries_before_the_fallback():

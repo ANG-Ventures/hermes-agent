@@ -26,8 +26,8 @@ def test_monthly_quota_wall_head_agrees_with_rider(_home, monkeypatch):
     row = _rows(_home)[0]
     text = row["notice_text"]
     assert row["reason"] == "billing" and row["trigger_class"] == "quota_seat", row
-    assert "(credit exhausted)" not in text, text
-    assert text.startswith("🔄 Model fallback (seat quota): "), text
+    assert "(credit or quota exhausted)" not in text, text
+    assert text.startswith("🔄 Model fallback (seat out of quota): "), text
     assert " — seat quota exhausted" in text, text
 
 

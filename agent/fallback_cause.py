@@ -33,6 +33,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 import hermes_time
+from agent.route_reasons import LABEL_PHRASES, UNEXPLAINED, refusal_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +267,7 @@ def cause_text(agent: Any, cause: "FailoverCause") -> str:
 # Hops whose status is the provider's own answer; every other stated hop is ours.
 _UPSTREAM_HOPS = frozenset({"bridge->upstream", "bridge→anthropic", "proxy→anthropic",
                             "cli→anthropic"})
-_OUR_HOP_NAMES = {"front": "lane door"}
+_OUR_HOP_NAMES = {"front": "our own front server"}
 
 
 def _stated_class(headers: Any, body: Any) -> Optional[str]:
@@ -295,7 +296,7 @@ def bounded_seat(value: Any) -> str:
 
 
 def _our_hop_status(ev: Dict[str, Any], status: Any) -> Optional[str]:
-    """``lane door 503 (local_unavailable)`` when the relay states the status came
+    """``our own front server 503 (local_unavailable)`` when the relay states the status came
     from one of OUR hops (front, relay, bridge, ...), else None (t_c5cddd09: the
     lane door's canned 503 rendered "(Anthropic 503)" though Anthropic never answered)."""
     h = ev.get("headers") if isinstance(ev.get("headers"), dict) else {}
@@ -462,9 +463,6 @@ def first_hop(prev: Any, old_provider: Optional[str], old_model: str, reason_lab
 
 # ── the chat's lines about its expected route (t_30f51ad8, t_446cee77) ────
 
-# Row fields that say how long something takes or took: the line states one clock time instead,
-# which stays true when a failed send is repeated later.
-_TIMED_ROW_KEYS = ("next_seat_in_s", "same_err_backoff_s", "quota_reset_at", "cause_wait", "attempts")
 # Pin refusals whose Retry-After is the relay's own reset, not a pacing hint.
 _RESET_PIN_REFUSALS = frozenset({"quota_seat", "quota_model", "fable_reserved"})
 _QUOTA_CLASSES = frozenset({"quota_model", "quota_seat"})
@@ -488,18 +486,21 @@ def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tup
 
 
 def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
-    """The 🔄 line's label and detail without its clock stamps and durations."""
+    """Why, in plain words only: the refused pin's own phrase, else the 🔄 line's label. That line's detail
+    (hop, seat, counts) stays on it and in the ledger; the vendor's own words are kept."""
     from agent import fallback_policy as fp
-    from agent.fallback_wiring import announce_seat_names
 
-    bare = {k: v for k, v in row.items() if k not in _TIMED_ROW_KEYS}
-    if isinstance(bare.get("fable_allowance"), dict):
-        bare["fable_allowance"] = {**bare["fable_allowance"], "earliest_reset": None}
-    detail = fp._TRAILING_WINDOW_RE.sub("", fp.format_cause_rider(bare, seat_names=announce_seat_names()))
-    head_label = (head_label or "").partition(", resets in ")[0]
-    if not head_label or head_label == fp.PIN_REFUSED_HEAD or head_label.lower() in detail.lower():
-        return detail
-    return f"{head_label}: {detail}"
+    if fp.pin_refusal_head(row):
+        return fp.pin_refusal_rider(row)
+    refused = refusal_phrase(row)
+    if refused:
+        return refused
+    head = (head_label or "").partition(", resets in ")[0]
+    if row.get("provider_message") and fp._plain_provider(row):
+        head = fp._provider_cause(row)
+    elif fp.local_refusal_head(row):
+        head = fp.local_refusal_rider(row).partition(": ")[2]
+    return LABEL_PHRASES.get(head, head).replace(fp.UNCLASSIFIED_CAUSE, UNEXPLAINED) or UNEXPLAINED
 
 
 def _stated_reset_at(row: Dict[str, Any]) -> Optional[float]:

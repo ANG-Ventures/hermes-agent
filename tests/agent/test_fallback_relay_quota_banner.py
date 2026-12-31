@@ -27,7 +27,7 @@ LIVE_HEADERS = {"x-relay-error-class": "quota_seat", "x-relay-error-hop": "relay
                 "x-relay-seat": "none", "x-relay-eligible": "0",
                 "x-pool-fable-allowance": "25/25; earliest_reset=2026-10-18T07:00:00Z"}
 EXPECTED = ("🔄 Model fallback (Fable weekly limit): claude-alr/claude-fable-5-1 → "
-            "claude-dtlr/claude-opus-5-5 — Fable weekly allowance (7d_oi) exhausted on "
+            "claude-dtlr/claude-opus-5-5 — Fable weekly allowance exhausted on "
             "25/25 seats; earliest reset Sun 00:00, 15:49:56")
 CAPPED = 'HTTP 503: ' + '{"error":"' + CAPPED_BODY["error"] + '"}'
 
@@ -97,13 +97,13 @@ def test_head_label_names_the_quota():
         "Fable weekly limit"
     weekly = "Claude Fable weekly limit reached"
     assert fp.head_label_override(_row(err_head=weekly)) == "Fable weekly limit"
-    assert fp.head_label_override(_row(from_model="claude-opus-5-5")) == "seat quota"
+    assert fp.head_label_override(_row(from_model="claude-opus-5-5")) == "seat out of quota"
     assert fp.head_label_override(_row(trigger_class="quota_model",
-                                       from_model="claude-opus-5-5")) == "model quota"
+                                       from_model="claude-opus-5-5")) == "model out of quota"
     # A Fable allowance with no exhausted seat is not evidence of the Fable limit.
     assert fp.head_label_override(_row(
         from_model="claude-opus-5-5",
-        fable_allowance={"exhausted": 0, "of": 25, "earliest_reset": None})) == "seat quota"
+        fable_allowance={"exhausted": 0, "of": 25, "earliest_reset": None})) == "seat out of quota"
     # Not relay-classed (text / direct pin): the caller's label path is unchanged.
     assert fp.head_label_override(_row(class_source="text")) is None
     assert fp.head_label_override(_row(trigger_class="rate_upstream")) is None
