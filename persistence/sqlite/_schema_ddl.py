@@ -829,7 +829,8 @@ DELETED_ROWS_PREFIX = "delete.rows.v1:"
 #: The ids given to messages taken from a chat that lives on start with this; no session has such an id.
 SET_ASIDE_PREFIX = "delete.aside.v1:"
 #: ``state_meta`` key prefix: the rows under this mark are of a session that is being written (``stepped_create``), until
-#: the epoch second the value starts with. After a space comes the id of the session it is a copy of.
+#: the epoch second the value starts with. After a space comes the id of the session it is a copy of. A branch that is there
+#: already while its messages are copied has a claim too, for that id.
 COPY_CLAIM_PREFIX = "create.rows.v1:"
 
 
