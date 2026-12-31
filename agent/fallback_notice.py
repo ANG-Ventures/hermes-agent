@@ -151,11 +151,15 @@ _MACHINE_READ_PLATFORMS = frozenset({"subagent", "cron", "api_server"})
 def name_context_refusal(agent, result) -> None:
     """End the reply of a turn that left a route refusing it as too large (``turn_overflow``) with one
     line naming both routes. Delivery text only: the stored transcript keeps the model's own words. A
-    reply meant to stay silent is left alone, or the marker would no longer silence it."""
+    reply meant to stay silent is left alone, or the marker would no longer silence it. So is the reply
+    of a finite command-line run (``chat --quiet``, ``-z``): its caller may parse stdout."""
     refused = agent._context_refusal_route
     if refused is None or agent.platform in _MACHINE_READ_PLATFORMS or result.get("completed") is not True:
         return
     from gateway.response_filters import is_autonomous_silence_response
+    from gateway.session_finite import is_finite_turn
+    if is_finite_turn():
+        return
     text = result.get("final_response")
     if result.get("failed") or not isinstance(text, str) or not text.strip() or is_autonomous_silence_response(text):
         return

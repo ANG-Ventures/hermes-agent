@@ -2669,12 +2669,15 @@ def run_conversation(
     from agent import turn_tool_tally
     from agent.interrupt_control import export_intervention, reset_intervention
     from agent.voice_turn_route import end_voice_turn_route
+    from agent.fallback_wiring import primary_refused_context
     from agent.turn_observer_lifecycle import observe_turn_completion
     from agent.message_metadata import turn_token_scope
     from tools.vision_tools_history_budget import native_turn_images
 
     preload_turn_completion_modules()
     agent._hold_silence_reply, agent._context_refusal_route = hold_silence_reply is True, None
+    # Read before a compaction this turn can forget the refusal.
+    agent._pinned_route_refused = primary_refused_context(agent)
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()

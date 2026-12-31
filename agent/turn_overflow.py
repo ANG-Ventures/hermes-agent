@@ -843,9 +843,10 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
             reason=FailoverReason.server_error.value, retryable=True, context_overflow=False,
         )
 
-    # A fallback that took the turn over from a refusing route may really be too small: it compresses like
-    # any overflow, but what does not fit it goes to the next fallback, never to a session reset.
-    keep_session = keep_session or agent._context_refusal_route is not None
+    # A fallback that took over from a refusing route, in this turn or an earlier one, may really be too
+    # small: it compresses like any overflow, but what does not fit it goes to the next fallback, never to
+    # a session reset.
+    keep_session = keep_session or agent._pinned_route_refused or agent._context_refusal_route is not None
 
     def _leave_or_keep() -> OverflowVerdict:
         return (_leave_refusing_route(st, _retry, request_tokens)
