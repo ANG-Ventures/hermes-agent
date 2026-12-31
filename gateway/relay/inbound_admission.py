@@ -1,5 +1,6 @@
 """Native admission of a connector-delivered relay message (``RelayAdapter._on_inbound``)."""
 import asyncio
+import contextvars
 import logging
 
 from gateway.relay.holder_switch import discord_holder
@@ -16,12 +17,13 @@ _REGISTERED_POLL_S = 0.05
 #: drops the link, and the connector gives them again, in order, on the next. A frame with no ``bufferId`` cannot
 #: come again and names no link: it is not given up on, and waits for the registration as long as it takes.
 REGISTERED_WAIT_CONNECTS = 20
-#: Behind a Discord holder: how long a delivery waits for the chat's delivery before it to be admitted. One
-#: admission that never ended (a plugin hook that hangs) held every later message of its chat for good, and
-#: nobody was told. Past it this delivery is admitted ahead of that one, and the chat gets ``STUCK_LINE``.
-LANE_WAIT_S = 30.0
-STUCK_LINE = ("⚠️ An earlier message here is still not taken in after 30 seconds and may never be read. "
-              "This one goes ahead of it. If the earlier one stays unanswered, please send it again.")
+#: Behind a Discord holder: how long one admission may take. One that never ended (a plugin hook that hangs) held
+#: every later message of its chat for good, and nobody was told. Past it the message is given up: its admission is
+#: ended, the chat gets ``GIVEN_UP_LINE``, and the chat's next message has its turn. Until then the next one waits,
+#: however slow this one is. Longer than a send waits for a link that is away (``holder_link.SEND_AGAIN_S``).
+ADMIT_WAIT_S = 300.0
+GIVEN_UP_LINE = ("⚠️ A message here could not be taken in within 5 minutes and was not read. "
+                 "Please send it again.")
 
 
 class AdmissionLanes(dict):
@@ -69,13 +71,7 @@ async def admit_relay_delivery(adapter, runner, event):
 async def _admit_after(previous, adapter, runner, event, registered_by):
     link = getattr(event, '_relay_link', None)  # None: the frame cannot be given again (no bufferId, no WS reader)
     if previous is not None:
-        # Its outcome is its own frame's ACK, not this one's.
-        waited, _ = await asyncio.wait([previous], timeout=LANE_WAIT_S if discord_holder() is not None else None)
-        if not waited:
-            logger.error("relay inbound: the delivery before this one in %s chat %s is not admitted after %.0f s; "
-                         "this one goes ahead of it, and the chat is told", event.source.platform.value,
-                         event.source.chat_id, LANE_WAIT_S)
-            adapter._send_lifecycle_ack(str(event.source.chat_id), STUCK_LINE, adapter._prompt_reply_metadata(event))
+        await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
     # A connector writes what it held as soon as the link is up, and at boot the gateway registers its adapters
     # only once every platform has connected. Until then admission knows no owner for this adapter and would refuse
     # the message for good. An adapter that is never registered is disconnected, which cancels this task: no ACK.
@@ -94,7 +90,35 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
     # link up, and the chat's later deliveries go on: the connector gives the frame again on its next link, where
     # admission runs in a new task. A holder is told of the failure by the transport (``inbound_failed``) and
     # stops offering a message that fails every time (``fabric.connector.ownership``).
-    await _admit(adapter, runner, event)
+    await (_admit(adapter, runner, event) if discord_holder() is None else _admit_in_time(adapter, runner, event))
+
+
+async def _admit_in_time(adapter, runner, event):
+    """``_admit``, given up after ``ADMIT_WAIT_S``: the frame is then acknowledged and a repeat of it is dropped. Not
+    given up while its row is being written: that write goes on when its caller is cancelled, and the message runs."""
+    from gateway.session_authority import native_write_started
+    from gateway.session_ingress_live_turn import remember_stopped
+    context = contextvars.copy_context()  # the admission's own: it says from outside whether the write has begun
+    admission = asyncio.create_task(_admit(adapter, runner, event), context=context)
+    try:
+        await asyncio.wait([admission], timeout=ADMIT_WAIT_S)
+    except asyncio.CancelledError:  # the adapter is disconnected
+        admission.cancel()
+        await asyncio.wait([admission])
+        raise
+    if admission.done() or context.get(native_write_started):
+        return await admission
+    admission.cancel()
+    await asyncio.wait([admission])
+    if not admission.cancelled():  # it ended just now, one way or the other
+        return admission.result()
+    platform, chat_id = event.source.platform.value, str(event.source.chat_id)
+    logger.error("relay inbound: message %s in %s chat %s was not admitted in %.0f s: given up, and the chat is told",
+                 event.message_id, platform, chat_id, ADMIT_WAIT_S)
+    said = await adapter._send_with_retry(chat_id, GIVEN_UP_LINE, metadata=adapter._prompt_reply_metadata(event))
+    if not said.success:  # nobody was told: unacknowledged, it stays the holder's, which offers it again
+        raise TimeoutError(f"not admitted in {ADMIT_WAIT_S:.0f} s, and the chat could not be told: {said.error}")
+    remember_stopped(event)
 
 
 def _comes_again(adapter, link):

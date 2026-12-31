@@ -5,6 +5,7 @@ gave each. Only ids and kinds were read, and the ids were replaced, so no text o
 """
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -1033,7 +1034,8 @@ async def test_a_caught_bearer_opens_no_link_and_does_not_take_the_gateways(serv
                 if answer is not None:
                     await ws.send_str(json.dumps({"type": "link_proof", "proof": answer}) + "\n")
                 refused = await asyncio.wait_for(ws.receive(), 15)
-                assert challenge["type"] == "link_challenge" and ws.close_code == 4401, refused
+                # None in time is no wrong secret: 4401 would switch a slow gateway's Discord off for good.
+                assert challenge["type"] == "link_challenge" and ws.close_code == (4408 if answer is None else 4401), refused
     assert server.link_for(HOST) is real and not real.ws.closed
 
 
@@ -1075,3 +1077,51 @@ async def test_one_gateway_whose_link_stalls_again_and_again_is_not_paged_for(ad
         now[0] += 20
         await asyncio.sleep(0)
     assert pages == []
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_whose_proof_is_late_twice_running_links_again(server, session_host, monkeypatch):
+    """The second reader's N2: the holder closed 4401, which a gateway takes for a revoked secret: at the second
+    one it switched its Discord off until a restart."""
+    host, connected = await session_host()
+    assert connected
+    transport, late = host._transport, [1, 2]
+    monkeypatch.setattr("fabric.connector.core.server.PROOF_WAIT_S", 0.2)
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    prove_link = transport._FRAME_HANDLERS["link_challenge"]
+
+    async def slow(self, frame):
+        if late:
+            await asyncio.wait_for(self._ws.wait_closed(), 10)  # the holder gave up waiting
+            late.pop()
+        await prove_link(self, frame)
+    monkeypatch.setitem(transport._FRAME_HANDLERS, "link_challenge", slow)
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not late and server.link_for(HOST) is not None
+                           and transport.is_platform_ready("discord"), what="the link after two late proofs")
+    assert not transport.auth_revoked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks", [True, False])
+async def test_a_holder_that_asks_for_no_proof_is_said_once(server, session_host, monkeypatch, caplog, asks):
+    """An older holder links as before, with none of the protection of the challenge: nothing said so."""
+    monkeypatch.setattr("gateway.relay.ws_transport.discord_holder", lambda: object())  # this host is behind a holder
+    if not asks:
+        monkeypatch.setattr(server, "_proven", AsyncMock(return_value=[]))
+    host, connected = await session_host()
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    assert connected
+    first = server.link_for(HOST)
+    await first.ws.close()
+    await async_wait_until(lambda: server.link_for(HOST) not in (None, first)
+                           and host._transport.is_platform_ready("discord"), what="the next link")
+    assert caplog.text.count("asked for no proof") == (0 if asks else 1)
+
+
+def test_a_link_proof_is_no_bearer():
+    """Whoever listens on the gateway's port picks the nonce: the proof of it must sign no ``gateway:expiry``."""
+    for nonce in ("0", str(2**40)):
+        forged = f"link:{nonce}:{link_proof(nonce, SECRET)}".encode()
+        with pytest.raises(LinkRefused):
+            verify_token("Bearer " + base64.urlsafe_b64encode(forged).decode(), lambda _id: [SECRET])

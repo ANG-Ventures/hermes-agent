@@ -93,6 +93,8 @@ _send_key: ContextVar[Optional[str]] = ContextVar("relay_send_key", default=None
 #: For how long a reply whose outcome is not known is tried again under its key. Discord remembers a nonce
 #: for "a few minutes"; the holder remembers the key for as long as it runs.
 SEND_AGAIN_S = 240.0
+UNCONFIRMED_LINE = ("⚠️ I sent a file attachment{name}, and could not confirm that it arrived. "
+                    "If it is not in this chat, please ask for it again.")
 
 
 class SendOnce:
@@ -225,8 +227,9 @@ class SendOnce:
         """*result*, a holder's answer to an action the holder carries out once for its id. While it says
         the frame was written and no answer came, the action is made *again* each time the link is there,
         for ``SEND_AGAIN_S``."""
-        until = time.monotonic() + SEND_AGAIN_S
-        while (answer_unknown(result) and time.monotonic() < until
+        until, may_be_posted = time.monotonic() + SEND_AGAIN_S, answer_unknown(result)
+        # A later try that found no link says nothing of the first one.
+        while (may_be_posted and answer_missing(result) and time.monotonic() < until
                and await self._link_again(until - time.monotonic())):
             result = await again()
             if result is not None and not result.get("success"):
@@ -246,9 +249,27 @@ class SendOnce:
         result = await ask()
         if behind_holder:
             result = await self._again_while_unknown(result, ask)
-            if answer_unknown(result):
+            if answer_missing(result):
                 return None
         return result
+
+    async def _attachment_unconfirmed(self, chat_id: str, action: Mapping[str, Any], answer: Mapping[str, Any],
+                                      caption: Optional[str], reply_to: Optional[str],
+                                      metadata: Optional[dict[str, Any]]) -> Any:
+        """The result of the ``send_media`` *action* whose answer was lost with the link: the file is in the chat, or
+        it was lost too and nothing sends it again. Counted as sent, a lost one was told to nobody; said to be not
+        delivered, one that is in the chat was. So the chat is told what is known, once there is a link to say it on."""
+        from gateway.platforms.base import SendResult
+
+        await self._link_again(SEND_AGAIN_S)
+        name = f" ({action['filename']})" if action.get("filename") else ""
+        shown = await self.emit_media_warning(  # ty: ignore[unresolved-attribute]  # the adapter's
+            chat_id, UNCONFIRMED_LINE.format(name=name), caption=caption, reply_to=reply_to, metadata=metadata,
+            shown_metadata=metadata)
+        return SendResult(
+            success=False, message_id=shown.message_id,
+            error=f"attachment not confirmed, it may be in the chat: no answer from the holder ({answer.get('error')})",
+            raw_response={"failure_notice_sent": bool(shown.success), "ambiguous": True})
 
     async def _press_of_a_card_not_minted_here(self, event: Any, prompt_id: str, option_id: str) -> bool:
         """A button of a card this gateway process did not post was pressed: True, the press is spent. Behind a
@@ -284,6 +305,11 @@ def answer_unknown(result: Optional[Mapping[str, Any]]) -> bool:
     """A holder's answer that says the frame was written and no answer came: it may have been carried out."""
     return result is not None and not result.get("success") and bool(
         result.get("ambiguous") or _no_answer(result.get("error")))
+
+
+def answer_missing(result: Optional[Mapping[str, Any]]) -> bool:
+    """No answer from the holder: ``answer_unknown``, or there was no link to write the frame to."""
+    return answer_unknown(result) or (result is not None and _not_connected(result.get("error")))
 
 
 def part_posted(result: Mapping[str, Any]) -> dict[str, Any]:

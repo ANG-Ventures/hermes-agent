@@ -57,6 +57,9 @@ _EDITS_KEPT = 512
 _PART_AGAIN_S = (1.0, 2.0, 4.0)
 INCOMPLETE_LINE = "⚠️ The reply above is incomplete: Discord refused a part of it, and it was not posted."
 _NOT_OUR_CHAT = "not a chat a message of this bot came from, nor one its config names"
+#: "network", as above: the host tries again and then owes the reply. Any other refusal it answers with one
+#: plain-text message cut at 3,500 characters, which counts as the reply.
+_CHAT_NOT_LOOKED_UP = "not sent: Discord gave no answer, over the network, on whose chat this is"
 _MEDIA_PATH = "/relay/media/"
 _UPLOAD_KEEP_S = 3600.0
 _TYPING_EVERY_S = 5.0  # the adapter's own refresh; a host sends a frame every 2 s
@@ -167,7 +170,10 @@ class DiscordOutbound:
             return _failed(_DISCORD_DOWN)
         for chat_id in {str(one) for one in (action.get("chat_id"), (action.get("metadata") or {}).get("thread_id"))
                         if one}:
-            if not await self._is_our_chat(chat_id):
+            ours = await self._is_our_chat(chat_id)
+            if ours is None:
+                return _failed(_CHAT_NOT_LOOKED_UP)
+            if not ours:
                 logger.warning("connector: %s to chat %s refused, asked on link %s: %s", op, chat_id, link.name,
                                _NOT_OUR_CHAT)
                 return _failed(f"{op}: {_NOT_OUR_CHAT}")
@@ -177,11 +183,11 @@ class DiscordOutbound:
             return _failed(_LINK_REPLACED)
         return await carry_out(action)
 
-    async def _is_our_chat(self, chat_id: str) -> bool:
+    async def _is_our_chat(self, chat_id: str) -> Optional[bool]:
         """Whether the holder may act in *chat_id*: a chat or thread a message of this bot came from, one the
         profile's config names (allowed and free-response channels, the home channel), a thread of such a
         channel, or the DM of a user the config allows. Whoever has the link secret could otherwise post
-        wherever the token reaches: other guilds, strangers' DMs."""
+        wherever the token reaches: other guilds, strangers' DMs. None: Discord could not be asked just now."""
         adapter = self._adapter
         home = getattr(adapter.config, "home_channel", None)
         named = {*adapter._get_allowed_channels(), *adapter._discord_free_response_channels(),
@@ -190,8 +196,11 @@ class DiscordOutbound:
             return True
         try:
             channel = await adapter._resolve_channel(chat_id)
-        except Exception:  # health: allow BLE001 -- a chat that cannot be looked up is not one of ours
-            return False
+        except Exception as failed:  # health: allow BLE001 -- whatever failed, the chat is not known: nothing is sent
+            if isinstance(failed, ValueError) or getattr(failed, "status", None) in (403, 404):
+                return False  # no such chat, or not the bot's to see
+            logger.warning("connector: chat %s could not be looked up, nothing is sent there: %r", chat_id, failed)
+            return None
         parent = getattr(channel, "parent_id", None)
         if parent is not None and (self._chats.knows_chat(str(parent)) or str(parent) in named):
             return True

@@ -26,6 +26,7 @@ from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
+from gateway.relay.holder_switch import discord_holder
 from gateway.relay.redial_backoff import DEFAULT_FIRST_WINDOW_S, DEFAULT_MAX_WINDOW_S, RedialBackoff
 from gateway.relay.transport import InboundHandler, RedeliveryNeeded, RelayCredentialsMissing
 from hermes_cli.urllib_security import require_tls_or_loopback
@@ -504,6 +505,8 @@ class WebSocketRelayTransport:
         # again. Generation-based (not a flag) so a descriptor-then-4401 on the
         # retry connection still counts as the refusal of the fresh token.
         self._dial_generation = 0
+        self._challenged_generation = 0  # the latest dial whose connector asked for a ``link_proof``
+        self._unchallenged_said = False
         self._auth_retry_generation: Optional[int] = None
         # Set by a provisional 4401; consumed by the next dial whose token
         # reaches an auth outcome (upgrade accepted → that generation is the
@@ -1269,6 +1272,12 @@ class WebSocketRelayTransport:
             self._descriptor = descriptor
         # Upgrade auth passed at least once: a LATER 4401 is a revocation.
         self._handshake_succeeded = True
+        if self._challenged_generation != self._dial_generation and not self._unchallenged_said \
+                and discord_holder() is not None:
+            self._unchallenged_said = True
+            logger.warning("relay: the Discord holder at %s asked for no proof that this gateway has the secret: it "
+                           "is of an older version, and a process that caught the login token can use it there. "
+                           "Update the holder", self._url)
         # Time this connection: only one that stays up resets the re-dial ladder.
         self._redial.connection_up(self._dial_generation)
         if newly_ready:
@@ -1401,6 +1410,7 @@ class WebSocketRelayTransport:
 
     async def _on_link_challenge(self, frame: dict[str, Any]) -> None:
         """A connector that asks for proof, on this socket, that the gateway has the secret (a Discord holder)."""
+        self._challenged_generation = self._dial_generation
         if self._upgrade_secret:
             from gateway.relay.auth import link_proof
             await self._send({"type": "link_proof", "proof": link_proof(str(frame.get("nonce") or ""),

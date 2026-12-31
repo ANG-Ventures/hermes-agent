@@ -1231,7 +1231,8 @@ async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_re
 
 
 @pytest.mark.asyncio
-async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch):
+@pytest.mark.parametrize("then", ["a link", "no link"])
+async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch, then):
     """M4. Taken for "no buttons here", the question was asked again as text and the card had dead buttons."""
     monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
@@ -1244,6 +1245,14 @@ async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, mo
             await link.ws.close()
         return answer
     server.outbound = answer_lost
+    write, tries = host._transport.send_outbound, []
+
+    async def send_outbound(action, **more):  # the second try may find that the new link went as well
+        tries.append(action["op"])
+        if then == "no link" and len(tries) == 2:
+            return {"success": False, "error": "relay transport not connected"}
+        return await write(action, **more)
+    monkeypatch.setattr(host._transport, "send_outbound", send_outbound)
     asked = await host._send_prompt(CHAT, prompt_kind="clarify", text="Which colour?", prompt_id="owner.1a2b",
                                     options=[{"id": "c0", "label": "red"}, {"id": "other", "label": "Other"}])
     assert lost and asked is not None and asked.success
@@ -1263,31 +1272,63 @@ async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(he
 
 
 @pytest.mark.asyncio
-async def test_an_attachment_with_no_answer_from_the_holder_is_not_counted_as_sent(held, host, monkeypatch):
-    """M6. Written into a link that had gone dark, it was lost and reported as sent."""
+async def test_an_attachment_with_no_answer_from_the_holder_is_said_to_be_unconfirmed(held, host, monkeypatch, tmp_path):
+    """M6: written into a link that had gone dark, it was lost and reported as sent. The second reader's N5: it was
+    then said to be not delivered, also when it is in the chat and only the answer was lost."""
     monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
-    monkeypatch.setattr(host, "_gated_op", AsyncMock(return_value={
-        "success": False, "ambiguous": True, "error": "relay transport connection lost"}))
-    result = await host.send_image(CHAT, "https://x.test/a.png", caption="the picture")
-    assert not result.success or any("https://x.test/a.png" in (m["text"] or "") for m in held._client.shown())
+    carry_out = host._gated_op
+
+    async def answer_lost(chat_id, action, **more):
+        answer = await carry_out(chat_id, action, **more)
+        return {"success": False, "ambiguous": True, "error": "relay transport connection lost"} \
+            if action["op"] == "send_media" else answer
+    monkeypatch.setattr(host, "_gated_op", answer_lost)
+    (tmp_path / "report.txt").write_text("data")
+    result = await host.send_document(CHAT, str(tmp_path / "report.txt"), caption="the report")
+    file, said = held._client.shown()
+    assert file["files"] == [("report.txt", b"data")]
+    assert "(report.txt), and could not confirm that it arrived" in said["text"] and "deliver" not in said["text"]
+    assert not result.success and result.raw_response["failure_notice_sent"]
+    assert "may be in the chat" in result.error and "not delivered" not in result.error
+
+
+# ---- the second reader's finding N1 (card t_d639a3d8) ----------------------------------------------------------------
+
+LONG = " ".join(f"k{n:04d}" for n in range(1200))
+
+
+def _missing(held):
+    shown = " ".join(m["text"] or "" for m in held._client.shown())
+    return sum(word not in shown for word in LONG.split())
 
 
 @pytest.mark.asyncio
-async def test_a_delivery_does_not_wait_for_ever_behind_one_that_is_never_admitted(monkeypatch):
-    """M9. One admission that hangs held every later message of its chat, and nobody was told."""
-    from gateway.relay import inbound_admission as admission
-
-    monkeypatch.setattr(admission, "discord_holder", lambda: object())
-    monkeypatch.setattr(admission, "LANE_WAIT_S", 0.05)
-    admitted, said = [], []
-    monkeypatch.setattr(admission, "_admit", AsyncMock(side_effect=lambda _a, _r, event: admitted.append(event)))
-    relay = SimpleNamespace(
-        platform=Platform.RELAY, _admission_lanes=admission.AdmissionLanes(), _prompt_reply_metadata=lambda _e: {},
-        _send_lifecycle_ack=lambda chat_id, line, _metadata: said.append((chat_id, line)))
-    runner = SimpleNamespace(_owning_profile=lambda *_: ("default",))
-    hung = asyncio.ensure_future(asyncio.Event().wait())
+async def test_a_reply_is_whole_while_another_process_has_the_holders_file(held, host, server, tmp_path):
+    """Whose chat it is was read from the file: refused, the reply went out as one plain-text message cut at 3,500
+    characters and counted as delivered."""
+    chats = server.out._chats = Buffer(path=tmp_path / "holder.db")
+    chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
     try:
-        await asyncio.wait_for(admission._admit_after(hung, relay, runner, turn(), 0.0), 10)
+        assert (await host._send_with_retry(CHAT, LONG)).success
     finally:
-        hung.cancel()
-    assert len(admitted) == 1 and said == [(CHAT, admission.STUCK_LINE)]
+        other.close()
+    assert _missing(held) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reply_waits_when_discord_cannot_say_whose_chat_it_is(held, host, monkeypatch):
+    """The other answer that can be missing: the look-up of a thread the holder has not seen a message from."""
+    client, asked = held._client, []
+    there = fake_channel(client, Thread, 99)
+
+    async def fetch_channel(_id):
+        asked.append(_id)
+        if len(asked) == 1:
+            raise ConnectionResetError("Discord went away")
+        client.channels[99] = there
+        return there
+    client.fetch_channel = fetch_channel
+    assert (await host._send_with_retry("99", LONG, base_delay=0.01)).success
+    assert len(asked) == 2 and _missing(held) == 0

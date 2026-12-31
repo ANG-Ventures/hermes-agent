@@ -712,8 +712,9 @@ upgrade. It is an HMAC-SHA256 scheme with a multi-secret rotation verify list
 
 The in-repo connector (`fabric/connector`, the Discord holder) also asks for proof on the socket: after a good
 upgrade it writes `{"type": "link_challenge", "nonce": …}` and takes the link into use only once the gateway answers
-`{"type": "link_proof", "proof": HMAC("link:" + nonce, secret)}` (`gateway/relay/auth.py: link_proof`) within 10 s;
-otherwise it closes 4401. A bearer is good for 300 s and any number of uses, and the gateway shows it to whoever
+`{"type": "link_proof", "proof": HMAC("link:" + nonce + ":proof", secret)}` (`gateway/relay/auth.py: link_proof`) within 10 s;
+a wrong proof is closed 4401, and none in time 4408 (`no link_proof in time`), which a gateway retries: it may be slow,
+or of a version from before the challenge. A bearer is good for 300 s and any number of uses, and the gateway shows it to whoever
 listens on the port it dials, so a bearer alone opens no link there. A process that relays the whole socket between
 the gateway and the connector is not stopped by this; that needs TLS on the link.
 

@@ -230,13 +230,14 @@ class DiscordHolder:
             await asyncio.to_thread(recovery.flush)
         await self._sink(inbound)
 
-    async def _say(self, event: Mapping[str, Any], line: str) -> None:
+    async def _say(self, event: Mapping[str, Any], line: str) -> bool:
         source = event["source"]
         thread_id = source.get("thread_id")
         result = await self._adapter.send(source["chat_id"], line,
                                           metadata={"thread_id": thread_id} if thread_id else None)
         if not result.success:
             logger.error("holder: not said in chat %s: %s", source["chat_id"], result.error)
+        return bool(result.success)
 
     def _set_down(self, path: Path, entry: Entry) -> None:
         """Write *entry*, which the gateway could not take, to the dead-letter file *path*; the page for it follows

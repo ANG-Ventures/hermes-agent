@@ -65,6 +65,8 @@ class Buffer:
         self._entries: dict[str, Entry] = {}  # in arrival order
         #: media id -> path of the file notes a locked file refused, until the next ``add`` writes them.
         self._files_owed: dict[str, str] = {}
+        #: Message ids ``note_taken`` could not write to the locked file: they are in ``_aside`` until the next start.
+        self._taken_aside: set[str] = set()
         #: Entries the bound dropped, for whoever tells their chats; the teller empties it.
         self.dropped: list[Entry] = []
         #: What whoever opened the file says was lost with the file before it; "" for nothing.
@@ -79,6 +81,8 @@ class Buffer:
             if "tries" not in [column[1] for column in self._db.execute("PRAGMA table_info(entry)")]:
                 self._db.execute("ALTER TABLE entry ADD COLUMN tries TEXT")  # a file from before the column
             self._db.execute("CREATE TABLE IF NOT EXISTS taken (message_id TEXT PRIMARY KEY, at REAL NOT NULL)")
+            aside = self._aside.read_text(encoding="utf-8").split() if self._aside and self._aside.exists() else []
+            self._db.executemany("INSERT OR IGNORE INTO taken VALUES (?, ?)", [(one, time.time()) for one in aside])
             self._db.execute("CREATE TABLE IF NOT EXISTS file (media_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
                              "at REAL NOT NULL)")
             # The chats (and threads) a message was taken from: the only ones, beside what the config names, the
@@ -96,6 +100,11 @@ class Buffer:
                 self._db.execute("ALTER TABLE held ADD COLUMN grant_shown TEXT")  # a file from before the column
             self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
             self._forget_old()
+        if self._aside is not None:
+            self._aside.unlink(missing_ok=True)  # what it held is in the file now
+        #: In memory, and not asked of the file: this is asked before every action, and a file another process has
+        #: locked gave no answer to it (a long reply was then cut to one plain-text message).
+        self._known_chats = {chat_id for (chat_id,) in self._db.execute("SELECT chat_id FROM chat")}
         #: When this buffer first existed. It cannot say of an earlier message whether it was handled.
         self.since: float = self._db.execute("SELECT at FROM born").fetchone()[0]
         for number, chat, event, tries in self._db.execute("SELECT id, chat, event, tries FROM entry ORDER BY id"):
@@ -125,6 +134,7 @@ class Buffer:
             if busy_s is not None:
                 self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         self._files_owed.clear()
+        self._known_chats.update(_chats_of(event))
         entry = self._entries[str(number)] = Entry(str(number), chat, event)
         if len(self._entries) > self._max:
             dropped = next(iter(self._entries.values()))
@@ -135,10 +145,33 @@ class Buffer:
         return entry
 
     def note_taken(self, message_ids: Iterable[str]) -> None:
-        """Remember platform messages that were taken and are kept as no entry (one no link can carry)."""
-        with self._db:
-            self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
-                                 [(message_id, time.time()) for message_id in message_ids])
+        """Remember platform messages that are settled and kept as no entry: one no link can carry, one whose
+        sender was told to send it again. The ids a locked file refuses are written beside it, so the next start
+        does not read those messages from the history and run them."""
+        ids = [str(message_id) for message_id in message_ids]
+        self._db.execute(f"PRAGMA busy_timeout = {_NOTE_BUSY_MS}")
+        try:
+            with self._db:
+                self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)", [(one, time.time()) for one in ids])
+            return
+        except sqlite3.OperationalError:
+            self._taken_aside.update(ids)
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+        if self._aside is None:
+            return
+        try:
+            with os.fdopen(os.open(self._aside, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "w") as out:
+                out.write("".join(f"{one}\n" for one in ids))
+                out.flush()
+                os.fsync(out.fileno())
+        except OSError:
+            logger.error("connector: not written that messages %s are settled: a restart of this holder may run them",
+                         ids, exc_info=True)
+
+    @property
+    def _aside(self) -> Optional[Path]:
+        return self.path.with_name(f"{self.path.name}.settled") if self.path is not None else None
 
     def _forget_old(self) -> None:
         """Drop what is past ``KEEP_S``, but not a file that an unacknowledged event names."""
@@ -181,10 +214,11 @@ class Buffer:
 
     def knows_chat(self, chat_id: str) -> bool:
         """Whether a message was ever taken from the chat or thread *chat_id*."""
-        return self._db.execute("SELECT 1 FROM chat WHERE chat_id = ?", (str(chat_id),)).fetchone() is not None
+        return str(chat_id) in self._known_chats
 
     def has_taken(self, message_id: str) -> bool:
-        return self._db.execute("SELECT 1 FROM taken WHERE message_id = ?", (message_id,)).fetchone() is not None
+        return message_id in self._taken_aside or self._db.execute(
+            "SELECT 1 FROM taken WHERE message_id = ?", (message_id,)).fetchone() is not None
 
     # -- who held what (``fabric.connector.ownership``) ---------------------------------------------------------------
     def note_held(self, *rows: tuple[str, Optional[str], int, Optional[Chat], bool, Any]) -> None:

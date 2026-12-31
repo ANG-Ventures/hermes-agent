@@ -146,10 +146,11 @@ class _Held:
 
 class ChatOwnership:
     """Plugs into *server*. *send* carries out an allowed outbound frame on the platform; *say* posts one line
-    in the chat an inbound event came from; *coordinator_up* answers whether the coordinator can be reached."""
+    in the chat an inbound event came from, and answers whether it is posted; *coordinator_up* answers whether the
+    coordinator can be reached."""
 
     def __init__(self, server: ConnectorServer, keys: Mapping[str, bytes], send: OutboundHandler, *,
-                 say: Callable[[Mapping[str, Any], str], Awaitable[None]],
+                 say: Callable[[Mapping[str, Any], str], Awaitable[Optional[bool]]],
                  coordinator_up: Callable[[], Awaitable[bool]], home: str = "", buffer: Optional[Buffer] = None,
                  dead_letter: Optional[Callable[[Entry], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
@@ -408,7 +409,9 @@ class ChatOwnership:
     async def _keep(self, chat: Chat, event: Mapping[str, Any], message_ids: Any) -> None:
         """Write *event* to the buffer. A file that refuses the write is tried again for ``KEEP_WAIT_S`` (off the
         event loop between tries, and at least once more); then the sender is told, and the error is raised:
-        the message was not taken. It was dropped after sqlite's 5 s with one ERROR line and no word to anyone."""
+        the message was not taken. Once told to send it again, its sender must not see it run as well: it is
+        settled, and the next start does not read it from the chat's history. When the line is not posted, that
+        start does."""
         until = self._clock() + KEEP_WAIT_S
         async with self._keeping:  # a later message of the chat is not written before this one
             while True:
@@ -421,7 +424,8 @@ class ChatOwnership:
                         continue
                     logger.error("connector: a message in chat %s was not written in %.0f s (%s): not taken, and "
                                  "its sender is told", chat, KEEP_WAIT_S, refused)
-                    await self._say(event, NOT_KEPT_LINE)
+                    if await self._say(event, NOT_KEPT_LINE):
+                        self.buffer.note_taken(message_ids)
                     raise
 
     async def _drain(self, host: str) -> None:

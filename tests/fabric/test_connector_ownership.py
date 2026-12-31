@@ -55,7 +55,7 @@ class Rig:
 
     def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None, **options):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
-        self.sent, self.said, self.platform_result = [], [], {"success": True}
+        self.sent, self.said, self.says, self.platform_result = [], [], True, {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
@@ -68,6 +68,7 @@ class Rig:
 
     async def _say(self, event, line):
         self.said.append((event["source"]["chat_id"], line))
+        return self.says
 
     async def _coordinator_up(self):
         if self.coordinator is None:
@@ -79,11 +80,11 @@ class Rig:
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
                                 "held_until_ms": 0, "hold_reason": ""}, key_id, key)
 
-    async def message(self, number, chat_id="13", session_key="1"):
+    async def message(self, number, chat_id="13", session_key="1", **more):
         """One message from the platform, as the inbound adapter hands it over."""
         await self.own.take(SimpleNamespace(session_key=session_key, wire={
             "text": f"message {number}", "message_type": "text", "message_id": str(number),
-            "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
+            "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}, **more))
 
 
 class Host:
@@ -1332,6 +1333,25 @@ async def test_a_file_locked_past_the_stated_time_costs_the_message_and_its_send
     with pytest.raises(sqlite3.OperationalError):
         await taking
     assert rig.said == [("13", ownership.NOT_KEPT_LINE)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [True, False])
+async def test_a_message_its_sender_was_told_to_send_again_is_not_run_by_the_next_holder(locked, tmp_path, told):
+    """The second reader's N3: the next start found it in the chat's history and ran it; whoever had sent it again
+    got it run twice. When the line was not posted nobody sends it again, and the next start does run it."""
+    rig, other = locked
+    rig.says = told
+    taking = asyncio.ensure_future(rig.message(1, message_ids=["1"]))
+    await asyncio.wait({taking}, timeout=1.0)
+    rig.clock += ownership.KEEP_WAIT_S
+    with pytest.raises(sqlite3.OperationalError):
+        await taking
+    assert rig.own.buffer.has_taken("1") is told
+    other.execute("ROLLBACK")                      # the lock outlives this holder: it never wrote to the file
+    for _ in range(2):                             # and the start after the next
+        assert Buffer(path=tmp_path / "holder.db").has_taken("1") is told
+    assert [one.name for one in tmp_path.glob("holder.db*")] == ["holder.db"]
 
 
 @pytest.mark.asyncio

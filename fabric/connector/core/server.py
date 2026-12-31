@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 #: Close code for a link whose secret is wrong, missing or revoked (contract section 6.1).
 UNAUTHORIZED_CLOSE = 4401
+#: Close code for a link whose bearer was good and whose proof did not come in time: a slow gateway, or one from
+#: before the challenge. Not 4401, which a gateway takes for a revoked secret: it then never dials again.
+NOT_PROVEN_CLOSE, NOT_PROVEN = 4408, "no link_proof in time"
 _HEARTBEAT_S = 60.0
 #: How long a caller has to answer the link's challenge, and how many lines it may write before its answer.
 PROOF_WAIT_S, _EARLY_LINES = 10.0, 16
@@ -175,11 +178,18 @@ class ConnectorServer:
         # The bearer says nothing of who shows it: a process that caught it (the gateway dials whoever listens on
         # its port) opened a link with it. The caller proves on this socket that it has the secret, before the
         # link counts for anything, the gateway's current link included.
-        early = await self._proven(ws, gateway_id)
+        try:
+            early = await self._proven(ws, gateway_id)
+        except LinkRefused as refused:
+            logger.warning("connector: link from %s as %s refused: its bearer was good, and its proof is not of "
+                           "the secret", request.remote, gateway_id)
+            await ws.close(code=UNAUTHORIZED_CLOSE, message=str(refused).encode())
+            return ws
         if early is None:
             logger.warning("connector: link from %s as %s refused: its bearer was good, and it did not prove on "
-                           "the link that it has the secret", request.remote, gateway_id)
-            await ws.close(code=UNAUTHORIZED_CLOSE, message=UNAUTHORIZED.encode())
+                           "the link in %.0f s that it has the secret (a gateway of an older version cannot)",
+                           request.remote, gateway_id, PROOF_WAIT_S)
+            await ws.close(code=NOT_PROVEN_CLOSE, message=NOT_PROVEN.encode())
             return ws
         self._accepted += 1
         link = Link(gateway_id, ws, generation=self._accepted, remote=str(request.remote or ""))
@@ -205,7 +215,7 @@ class ConnectorServer:
 
     async def _proven(self, ws: web.WebSocketResponse, gateway_id: str) -> Optional[list[str]]:
         """Challenge the caller. The lines it wrote before its proof, once the proof is good; None when none
-        came in ``PROOF_WAIT_S`` or it was wrong."""
+        came in ``PROOF_WAIT_S``. Raises :class:`LinkRefused` for a wrong one."""
         nonce, early = secrets.token_hex(16), []
         try:
             await ws.send_str(encode_frame({"type": "link_challenge", "nonce": nonce}))
@@ -220,8 +230,9 @@ class ConnectorServer:
                         except ValueError:
                             frame = None
                         if isinstance(frame, dict) and frame.get("type") == "link_proof":
-                            good = proves_link(gateway_id, nonce, frame.get("proof"), self._secrets_for)
-                            return early + lines[at + 1:] if good else None
+                            if not proves_link(gateway_id, nonce, frame.get("proof"), self._secrets_for):
+                                raise LinkRefused(UNAUTHORIZED)
+                            return early + lines[at + 1:]
                         if len(early) >= _EARLY_LINES:
                             return None
                         early.append(line)
