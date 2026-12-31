@@ -261,3 +261,217 @@ def test_in_place_edit(rig):
         data['claims'][e['key']]['status'] = 'changed'
         s._write(data)
     assert s.get_claim(e['key'])['status'] == 'changed'
+
+
+# --- before records.owed_wakes goes on (t_e7664abd) --------------------------
+
+
+def files(*claims, **sections):
+    state = bw.BoomerangWakeState()
+    state.path.parent.mkdir(exist_ok=True)
+    state.path.write_text(json.dumps({'claims': {c['key']: c for c in claims}, **sections}))
+
+
+def owner_settles(rig, eid):  # health: allow F811 -- pytest fixture
+    ref = wakes.gateway_op('owner', 'default', task_id=rig.tid, recipient=rig.cid,
+                           events=[[eid, 'review_requested']], boot_id=claimant_id())[str(eid)]
+    wakes.gateway_op('finish', 'default', refs=[ref], state='delivered')
+
+
+def report_of(e):
+    return {'del-1': dict(claim_key=e['key'], task_id=e['task_id'], parts=['turn'], turn='report')}
+
+
+@pytest.mark.parametrize('section', ['dead_letters', 'handbacks'])
+def test_report_beside_a_settled_owner_wake_is_imported(rig, section):  # health: allow F811 -- pytest fixture
+    e, other = dict(entry(rig, state='terminal'), outcome='surfaced'), entry(rig, 2)
+    owner_settles(rig, 1)
+    files(e, other, **{section: report_of(e)})
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert other['key'] in state.claims()
+        assert set(getattr(state, section)()) == {'del-1'}
+    assert rig.sql("SELECT count(*) FROM owed_wakes WHERE state='owed'") == [(0,)]
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+def test_deadman_page_of_an_answered_episode_starts_no_second_child(rig, deferred):  # health: allow F811 -- pytest fixture
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    episode, = rig.sql("SELECT id FROM task_events WHERE kind='review_requested'")[0]
+    with db.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, rig.tid, 'review_deadman', {'episode': episode, 'cycle': 0})
+    page, = rig.sql('SELECT max(id) FROM task_events')[0]
+    if deferred:   # the owner's wake waited before it was delivered
+        rig.tick(paused=True)
+        from gateway import kanban_wake_defer as defer
+        assert asyncio.run(defer.tick(rig.runner())) == 1
+    else:
+        owner_settles(rig, episode)
+    settled = rig.sql('SELECT holder, state FROM owed_wakes')
+    assert [row[1] for row in settled] == ['delivered']
+    files(dict(entry(rig, episode, 'terminal'), outcome='surfaced', resurface_delivered=True))
+    for _ in range(2):
+        assert bw.review_episode_answered(bw.BoomerangWakeState(), None, rig.tid, page)
+    assert rig.sql('SELECT holder, state FROM owed_wakes') == settled
+
+
+@pytest.mark.parametrize('between', ['off', 'shadow'])
+@pytest.mark.parametrize('ended', ['delivered', 'dead', 'pruned', 'rehomed'])
+def test_what_ended_while_the_files_ruled_stays_ended(rig, between, ended):  # health: allow F811 -- pytest fixture
+    from tests.hermes_cli.kanban_records_board import switch
+    e, runs = entry(rig), entry(rig, 2)
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e) and state.claim(runs['key'], runs)
+    state.update_claim(e['key'], state='terminal', outcome='surfaced', finished_at=1.0,
+                       handback=next(iter(report_of(e).items())))
+    switch(rig.home, owed_wakes=between)
+    state = bw.BoomerangWakeState()
+    if ended == 'dead':
+        state.dead_letter('del-1', dict(report_of(e)['del-1'], reasons={'turn': 'gone'}), left=[])
+    elif ended == 'rehomed':
+        rig.sql("UPDATE tasks SET home_conversation_id='another'")
+        state.update_claim(runs['key'], status='ready')
+    else:
+        state.drop_handback('del-1')
+    if ended == 'pruned':
+        state.update_claim(runs['key'], state='terminal', outcome='surfaced', finished_at=1.0)
+        assert state.prune_claims(time.time(), 60) == 2
+    switch(rig.home, owed_wakes='on')
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert set(state.handbacks()) == ({'del-1'} if ended == 'rehomed' else set())
+        assert set(state.dead_letters()) == ({'del-1'} if ended == 'dead' else set())
+        assert [k for k, c in state.claims().items() if c['state'] == 'running'] == (
+            [] if ended == 'pruned' else [runs['key']])
+    if ended == 'rehomed':
+        state.drop_handback('del-1')
+        assert not bw.BoomerangWakeState().handbacks()
+        assert rig.sql('SELECT count(*) FROM owed_wakes') == [(2,)]
+
+
+def test_restart_redispatches_each_open_claim_of_a_card(rig, monkeypatch):  # health: allow F811 -- pytest fixture
+    first, second = entry(rig, 1), entry(rig, 2)
+    state = bw.BoomerangWakeState()
+    assert state.claim(first['key'], first) and state.claim(second['key'], second)
+    started, lines = [], []
+
+    async def child(runner, row, store, run):
+        started.append(row['key'])
+
+    async def line(runner, row, text, **kw):
+        lines.append(text)
+
+    monkeypatch.setattr(bw.wake_queue, 'run_queued', child)
+    monkeypatch.setattr(bw, 'post_line', line)
+    monkeypatch.setattr(bw, '_INFLIGHT', {})
+
+    async def restart():
+        await bw.reconcile(rig.runner())
+        await asyncio.gather(*bw._INFLIGHT.values())
+
+    asyncio.run(restart())
+    assert sorted(started) == [first['key'], second['key']]
+    assert not lines and not state.handbacks() and not rig.adapter.handled
+    assert rig.sql('SELECT state, attempts FROM owed_wakes') == [('claimed', 2)] * 2
+
+
+@pytest.mark.parametrize('held', ['claimed', 'deferred', 'delivered', 'dead'])
+@pytest.mark.parametrize('waited', [False, True])
+def test_no_other_path_takes_a_helpers_row(rig, monkeypatch, held, waited):  # health: allow F811 -- pytest fixture
+    """The notifier, the owner's scan and a wake that was deferred with the switch off leave it as it is."""
+    from gateway import kanban_owner_wake as owner, kanban_wake_defer as defer
+    from tests.hermes_cli.kanban_records_board import switch
+
+    async def none(runner):
+        """The helpers' own pass is not one of the other paths."""
+
+    monkeypatch.setattr(bw.wake_queue, 'reconcile_tick', none)
+    if waited:
+        switch(rig.home, owed_wakes='off')
+        rig.tick(paused=True)
+        switch(rig.home, owed_wakes='on')
+    event, = rig.sql("SELECT id FROM task_events WHERE kind='review_requested'")[0]
+    e = entry(rig, event, 'running' if held == 'claimed' else 'deferred' if held == 'deferred' else 'terminal')
+    e['claimed_at'] -= 60
+    files(e, **({'handbacks': report_of(e)} if held == 'delivered' else
+                {'dead_letters': report_of(e)} if held == 'dead' else {}))
+    bw.BoomerangWakeState().claims()
+    before = rig.sql('SELECT id, gen, state, holder, recipient FROM owed_wakes')
+    assert [row[2:4] for row in before] == [(held, 'boomerang')]
+    if not waited:
+        rig.tick()
+    asyncio.run(defer.tick(rig.runner()))
+    asyncio.run(owner.tick(rig.runner(), use_default_pr_health=False))
+    assert not rig.adapter.handled
+    assert rig.sql('SELECT id, gen, state, holder, recipient FROM owed_wakes') == before
+
+
+def test_check_names_a_running_gateway_with_older_code(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from cron import lanes
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(tmp_path / 'tree'), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    code = tmp_path / 'tree' / 'hermes_cli' / 'kanban_wakes.py'
+    code.parent.mkdir(parents=True)
+    git('init', '-q')
+    shas = []
+    for path, text in ((code, 'old'), (code, 'new'), (code.with_name('other.py'), 'later')):
+        path.write_text(text)
+        git('add', '.')
+        git('commit', '-qm', text)
+        shas.append(git('rev-parse', 'HEAD'))
+    monkeypatch.setattr(lanes, '_runtime_tree', lambda: tmp_path / 'tree')
+    running = [lanes.GatewayEntry(Path(name), 1, None, sha, False)
+               for name, sha in (('old', shas[0]), ('new', shas[1]), ('later', shas[2]), ('unnamed', None))]
+    monkeypatch.setattr(lanes, 'host_gateways', lambda: running)
+    every, older = wakes.older_gateways()
+    assert every == running and [g.home.name for g in older] == ['old', 'unnamed']
+
+
+@pytest.mark.parametrize('held', ['closed', 'running', 'handbacks', 'dead_letters'])
+def test_import_goes_on_without_a_removed_board(rig, held):  # health: allow F811 -- pytest fixture
+    from hermes_cli import kanban_db as kb
+    kb.create_board('old')
+    kb.remove_board('old')
+    here = entry(rig)
+    gone = dict(entry(rig, 5, 'running' if held == 'running' else 'terminal'), board='old', key=f'old|{rig.tid}|5')
+    files(here, gone, **({held: report_of(gone)} if held in ('handbacks', 'dead_letters') else {}))
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert set(state.claims()) == {here['key']}
+        assert not state.handbacks()
+        assert set(state.dead_letters()) == ({'del-1'} if held in ('handbacks', 'dead_letters') else set())
+
+
+def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: allow F811 -- pytest fixture
+    """Two names of one database in the files: neither import ends what the other brought."""
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    kb.create_board('current')
+    aliases = kb.board_aliases_path()
+    aliases.parent.mkdir(exist_ok=True)
+    aliases.write_text(json.dumps({'old': 'current'}))
+    with db.connect_closing(board='current') as conn:
+        tid = kb.create_task(conn, title='renamed', assignee='worker')
+    claims, reports = [], {}
+    for n, board in enumerate(('old', 'current'), 1):
+        e = dict(entry(rig, n, 'terminal'), board=board, task_id=tid, key=f'{board}|{tid}|{n}', outcome='surfaced')
+        claims.append(e)
+        reports[f'del-{n}'] = report_of(e)['del-1']
+    files(*claims, handbacks=reports)
+    assert set(bw.BoomerangWakeState().handbacks()) == set(reports)
+    switch(rig.home, owed_wakes='off')
+    here = entry(rig, 3)
+    assert bw.BoomerangWakeState().claim(here['key'], here)
+    switch(rig.home, owed_wakes='on')
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert set(state.handbacks()) == set(reports) and not state.dead_letters()
+    for did in reports:
+        state.drop_handback(did)
+    assert not bw.BoomerangWakeState().handbacks()
