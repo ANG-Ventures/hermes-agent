@@ -219,12 +219,16 @@ async def test_a_chat_on_its_fallback_is_moved_back_to_its_own_lane(rig, monkeyp
     assert _states(await rig.run(a, *TO)) == {a: "skipped"}
 
 
+def _broken(**_kw):
+    raise RuntimeError("no client")
+
+
 def _on_spare(rig, monkeypatch, key, **agent):
     """*key*'s live agent serves on a lane that is not the chat's own; ``agent``: its flags and switch_model."""
     live = {key: (SimpleNamespace(**{"model": "spare", "provider": "claude-apr", "switch_model": lambda **_kw: None, **agent}), "sig")}
     monkeypatch.setattr(rig.runner, "_agent_cache", live, raising=False)
     monkeypatch.setattr(rig.runner, "_agent_cache_lock", threading.Lock(), raising=False)
-    monkeypatch.setattr(rig.runner, "_evict_cached_agent", lambda k: live.pop(k, None))
+    monkeypatch.setattr(rig.runner, "_evict_cached_agent", lambda k, **_kw: live.pop(k, None))
     return live
 
 
@@ -234,10 +238,7 @@ async def test_a_refused_move_off_the_fallback_is_a_failure(rig, monkeypatch):
     await rig.run(a, *TO)
     told = len(rig.sent_with("Moved to"))
 
-    def broken(**_kw):
-        raise RuntimeError("no client")
-
-    live = _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=broken)
+    live = _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
     batch = await rig.run(a, *TO)
     assert _states(batch) == {a: "failed"} and "no client" in batch.rows[0].note
     assert a in live and len(rig.sent_with("Moved to")) == told
@@ -245,7 +246,7 @@ async def test_a_refused_move_off_the_fallback_is_a_failure(rig, monkeypatch):
     # A gateway that stopped after /model saved: the pin shows that the move landed, also when a second /model fails.
     live[a][0].switch_model = lambda **_kw: None
     batch = await rig.run(a, *TO)
-    _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=broken)
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
     batch.rows[0].state = "waiting"
     await rig.engine.tick()
     await rig.settled(batch)
@@ -268,6 +269,30 @@ async def test_a_newer_pick_after_a_move_off_the_fallback_is_kept_not_reverted(r
     batch = await rig.run(a, *TO, "--effort", "high")
     await rig.revert("--batch", batch.id)
     assert _states(batch) == {a: "reverted"} and rig.engine._effort(a) == "low"
+
+    # One whose /model is refused put nothing back, though the model reads right: it can be tried again.
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True)
+    batch = await rig.run(a, *TO, "--effort", "high")
+    live = _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "switched"} and "not reverted: " in batch.rows[0].note
+    live.clear()
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "reverted"} and rig.engine._effort(a) == "low"
+
+
+@pytest.mark.asyncio
+async def test_every_topic_of_the_chat_leaves_its_fallback_with_the_one_that_moves(rig, monkeypatch):
+    ten, twenty, thirty = [await rig.chat(_src(A, thread_id=topic)) for topic in ("10", "20", "30")]
+    other = await rig.chat(_src(B))
+    await rig.run(ten, other, *TO)
+    live = _on_spare(rig, monkeypatch, ten, _fallback_activated=True)
+    live[twenty] = live[thirty] = live[other] = live[ten]
+    closed = []
+    monkeypatch.setattr(rig.runner, "_clear_fallback_for_user_route", lambda key, *_a, **_kw: closed.append(key))
+    batch = await rig.run(ten, twenty, *TO)
+    assert _states(batch) == {ten: "switched", twenty: "skipped"}
+    assert set(live) == {other} and {twenty, thirty} <= set(closed) and other not in closed
 
 
 @pytest.mark.asyncio

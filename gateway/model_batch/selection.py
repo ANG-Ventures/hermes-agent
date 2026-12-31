@@ -71,7 +71,7 @@ def route_line(model: str, provider: str) -> str:
     return "/".join(part for part in (provider, model) if part) or "the configured default"
 
 
-def _on_fallback(agent: Any) -> bool:
+def on_fallback(agent: Any) -> bool:
     """Whether the chat's live agent left the chat's own lane, or was built off it. The lane names alone do not
     tell: an agent can spell its own lane in another way. A voice turn's own route sets the flag too, and keeps
     the chat's in its state until the turn ends."""
@@ -180,7 +180,7 @@ class Selection:
             if not self._matches(row.title, {(row.from_model, row.from_provider),
                                              (serving.get("model") or "", serving.get("provider") or "")}):
                 return None
-            if _on_fallback(runner._resident_agent_for(key)):
+            if on_fallback(runner._resident_agent_for(key)):
                 row.serving = route_line(serving.get("model") or "", serving.get("provider") or "")
             row.to_model, row.to_provider = self._target[0] or row.from_model, self._target[1]
             row.command = f"/model {row.to_model} --provider {row.to_provider} --session"

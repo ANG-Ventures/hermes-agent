@@ -15,7 +15,7 @@ from typing import Any, Optional
 from gateway.chat_model_pins import ChatModelPins
 from gateway.model_batch.records import OPEN_STATES, Batch, BatchFiles, Row, new_id
 from gateway.model_batch.request import BatchRefused, BatchRequest
-from gateway.model_batch.selection import Actor, Selection, route_line, same_route, saved_choice
+from gateway.model_batch.selection import Actor, Selection, on_fallback, route_line, same_route, saved_choice
 from gateway.model_batch.turns import BUSY, run_after_turn, run_when_idle, turn_mark
 from hermes_constants import canonical_reasoning_word
 
@@ -273,6 +273,8 @@ class ModelBatches:
         row.to_model, row.to_provider = now["model"], now["provider"]
         row.to_alias, row.landed_revision = now.get("alias", ""), revision
         row.landed_effort = self._effort(key) if batch.effort else ""
+        if row.serving:
+            await self._free_other_topics(key)
         await self._settle(batch, row, "reverting" if row.state == "reverting" else "switched")
         await self._runner._send_model_switch_followup(
             source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{row.serving or route_line(row.from_model, row.from_provider)}`) "
@@ -295,8 +297,9 @@ class ModelBatches:
         if restore_effort:
             commands.append(f"/reasoning {row.prior_effort}")
         done = await self._run(key, source, commands)
-        now, revision = await self._saved(key)
-        if not same_route(now, row.prior):
+        before, (now, revision) = (now, revision), await self._saved(key)
+        # As in _switch: after a move off a fallback the prior model is there also when /model was refused.
+        if not same_route(now, row.prior) or not ("/model" in done["landed"] or (now, revision) != before):
             why = _first_line(done["replies"])
             await self._settle(batch, row, "switched", f"not reverted: {why}")
             if batch.until_tries and batch.until is None:  # the last automatic try
@@ -321,6 +324,18 @@ class ModelBatches:
             revision = ChatModelPins(store.sessions_dir).revision(*pin) if pin else ""
             return saved_choice(self._runner, session_key), revision
         return await asyncio.to_thread(read)
+
+    async def _free_other_topics(self, session_key: str) -> None:
+        """The chat's other sessions share its choice, which did not change: nothing else takes them off their fallback."""
+        store = self._runner.session_store
+        pin = store._chat_pin_key(session_key)
+        for entry in store.snapshot_entries() if pin else ():
+            other = entry.session_key
+            if other == session_key or store._chat_pin_key(other, entry) != pin:
+                continue
+            if on_fallback(agent := self._runner._resident_agent_for(other)):
+                await asyncio.to_thread(self._runner._clear_fallback_for_user_route, other, agent)
+                self._runner._evict_cached_agent(other, release_after_turn=True)
 
     async def _hand_back(self, prior: str, restored: str) -> None:
         """A revert put back what an earlier batch had set: that batch can be reverted next."""
