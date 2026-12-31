@@ -196,9 +196,8 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
     if legacy == TRIGGER_NEEDS_INPUT and any(
             w.release_by == "operator" and w.kind in ("capability", "external") for w in linked):
         return legacy
-    # A needs_input block asks the operator, whatever may release it first (t_b4c6350f).
     if kinds & {"ruling", "person_step"} or any(w.on_actor == waits.ASKED for w in linked):
-        typed = TRIGGER_NEEDS_INPUT
+        typed = TRIGGER_NEEDS_INPUT   # a needs_input block asks the operator, whatever may release it first
     elif not deferred and kinds - {"unknown", "start_hold"}:
         typed = TRIGGER_PRECONDITION
     else:

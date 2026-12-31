@@ -1048,7 +1048,7 @@ def _creation_park(conn, task_id):
     """``(event id, payload, run)`` of the creation hold while no release followed it. A new reason or a date parks the
     card again and leaves the hold on: it waits for its operator (t_b4c6350f)."""
     for eid, payload, at, run in conn.execute(
-            "SELECT id,payload,created_at,run_id FROM task_events WHERE task_id=? AND kind='blocked' ORDER BY id DESC",
+            "SELECT id,payload,created_at,run_id FROM task_events WHERE task_id=? AND +kind='blocked' ORDER BY id DESC",
             (task_id,)):
         if creation_hold(data := _payload(payload)):
             return None if _left(conn, task_id, eid, at) else (eid, data, run)
@@ -1202,6 +1202,22 @@ def recheck(conn, task_ids):
         return False
     finally:
         conn.execute('RELEASE recheck_waits')
+
+
+# The block that puts a card back under its start hold. "waiting for" makes it a wake (kanban_owner_wake).
+PAST_DATE = {'reason': 'its date has passed; waiting for the operator to release the start hold', 'source': 'initial_status'}
+
+
+def held_past_date(conn, task_id):
+    """What keeps a card from starting on its date, in ``on``: ``start_hold``, ``wait`` or None. next_eligible_at is the
+    timer. What the board read from text is an early exit, never an extra gate. The date does not lift a start hold."""
+    # The rows can be gone (undone while the switch was off): repair them before they answer.
+    if not recheck(conn, [task_id]):
+        return 'wait'
+    parked = park(conn, task_id)
+    if any(w.source == 'declared' and w.kind not in ('time', 'start_hold') for w in parked):
+        return 'wait'
+    return 'start_hold' if any(w.kind == 'start_hold' for w in parked) else None
 
 
 def on_tick(conn, candidates):

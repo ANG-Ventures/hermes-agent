@@ -126,6 +126,19 @@ def test_initial_hold_does_not_name_a_precondition(board):
     assert scan('on') == []
 
 
+def test_a_date_that_passes_under_a_start_hold_wakes_the_owner(board):
+    conn, _, _, scan = board
+    assert scan('on') == []
+    due = int(time.time()) + 600
+    task = kb.create_task(conn, title='held', assignee='worker', session_id='home', boomerang_wake=False,
+                          initial_status='blocked')
+    assert kb.schedule_task(conn, task, wake_at=due)
+    assert scan('on') == []
+    kb.wake_due_scheduled(conn, now=due)
+    assert kb.get_task(conn, task).status == 'blocked'
+    assert wake.TRIGGER_PRECONDITION in [trigger for _, trigger in scan('on')]
+
+
 @pytest.mark.parametrize('decision', [True, False])
 def test_deferred_block_with_optional_decision(board, decision, caplog):
     conn, task, _, scan = board
