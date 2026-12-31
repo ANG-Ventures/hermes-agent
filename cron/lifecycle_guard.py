@@ -66,14 +66,15 @@ import signal
 import stat
 import sys
 import threading
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
+from cron.lifecycle_shell_groups import grouped_commands
 from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_only_secret_free
 
 logger = logging.getLogger(__name__)
@@ -1590,8 +1591,8 @@ def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterat
         yield segment
 
 
-def _iter_command_segments(command: str) -> Iterator[list[str]]:
-    """Yield shell-tokenized command segments, honoring quotes and comments.
+def _iter_command_segments(command: str, *, keep_controls: bool = False) -> Iterator[list[str]]:
+    """Yield shell-tokenized command segments, honoring quotes and comments (*keep_controls*: see ``_split_segments``).
 
     A newline inside a quoted token is data, not a command separator.
     First split on logical lines (newlines outside quotes), then tokenize
@@ -1599,60 +1600,20 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
     (unbalanced quotes), fall back to per-physical-line tokenization for
     that logical line.
     """
-    normalized = command.replace("\\\n", "")
-    logical_lines = _split_logical_lines(normalized)
-
-    for line in logical_lines:
+    for line in _split_logical_lines(command.replace("\\\n", "")):
         check_time()
-        # Try to tokenize the logical line as a whole.
         try:
-            lexer = shlex.shlex(
-                line,
-                posix=True,
-                punctuation_chars=";&|()",
-            )
-            lexer.whitespace_split = True
-            lexer.commenters = "#"
-            tokens = list(lexer)
+            tokens = _shlex_tokens(line)
         except ValueError:
-            # Fall back to per-physical-line tokenization for this logical line.
-            # This handles cases where quotes are unbalanced across lines.
             for physical_line in line.splitlines():
                 check_time()
                 try:
-                    lexer = shlex.shlex(
-                        physical_line,
-                        posix=True,
-                        punctuation_chars=";&|()",
-                    )
-                    lexer.whitespace_split = True
-                    lexer.commenters = "#"
-                    tokens = list(lexer)
+                    tokens = _shlex_tokens(physical_line)
                 except ValueError:
                     continue
-
-                segment: list[str] = []
-                for token in tokens:
-                    if token and set(token) <= _CONTROL_CHARS:
-                        if segment:
-                            yield segment
-                            segment = []
-                        continue
-                    segment.append(token)
-                if segment:
-                    yield segment
+                yield from _split_segments(tokens, keep_controls=keep_controls)
             continue
-
-        segment: list[str] = []
-        for token in tokens:
-            if token and set(token) <= _CONTROL_CHARS:
-                if segment:
-                    yield segment
-                    segment = []
-                continue
-            segment.append(token)
-        if segment:
-            yield segment
+        yield from _split_segments(tokens, keep_controls=keep_controls)
 
 
 def _executable_name(token: str) -> str:
@@ -3387,6 +3348,7 @@ def _iter_referenced_shell_scripts(
     *,
     cwd: Optional[str] = None,
     keep_oversized: bool = False,
+    segments: Optional[list[list[str]]] = None,
 ) -> Iterator[tuple[Path, bool]]:
     """Yield ``(script, by_shell)`` for scripts executed directly or through a POSIX shell
     (*by_shell*: see ``_references_at``).
@@ -3404,9 +3366,10 @@ def _iter_referenced_shell_scripts(
     purpose — peeling must never REMOVE a reference the un-peeled read would
     have found. A local script named ``./timeout`` is a script, not the
     coreutils wrapper, and reading only the peeled index would skip it.
+    *segments* replaces the segments of *command*.
     """
     effective_cwd = cwd
-    for segment in _iter_command_segments(command):
+    for segment in _iter_command_segments(command) if segments is None else segments:
         index = _command_token_index(segment)
         if index is None:
             continue
@@ -3420,9 +3383,9 @@ def _iter_referenced_shell_scripts(
             yield from _references_at(segment, peeled, effective_cwd, keep_oversized)
 
 
-def _iter_shell_command_payloads(command: str) -> Iterator[str]:
-    """Yield code passed through ``sh|bash|... -c`` or ``eval`` for recursive scanning."""
-    for segment in _iter_command_segments(command):
+def _iter_shell_command_payloads(command: str, grouped: Iterable[list[str]] = ()) -> Iterator[str]:
+    """Yield code passed through ``sh|bash|... -c`` or ``eval`` in *command* or *grouped* for recursive scanning."""
+    for segment in chain(_iter_command_segments(command), grouped):
         index = _command_token_index(segment)
         if index is None:
             continue
@@ -3446,12 +3409,14 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
                 break
 
 
-def _iter_payloads(command: str, shell_command: str, cwd: Optional[str]) -> Iterator[tuple[str, Optional[str]]]:
+def _iter_payloads(
+    command: str, shell_command: str, cwd: Optional[str], grouped: list[list[str]],
+) -> Iterator[tuple[str, Optional[str]]]:
     """``(text, cwd)`` of the shell text *command* runs through a shell's ``-c`` or ``eval``, or starts as a process from
     a python heredoc body. The body runs in one of the directories the shell's ``cd``s move through."""
     from cron.lifecycle_read_only_bodies import python_process_commands
 
-    for payload in _iter_shell_command_payloads(shell_command):
+    for payload in dict.fromkeys(_iter_shell_command_payloads(shell_command, grouped)):
         yield payload, cwd
     for payload in python_process_commands(command):
         for body_cwd in _shell_cwds(shell_command, cwd):
@@ -3588,17 +3553,18 @@ def _collect_heredoc_written_scripts(
 
 def _walk_candidates(
     command: str, shell_command: str, python_bodies: tuple[str, ...], masked_bodies: list[str],
-    cwd: Optional[str], executed: bool, soft: bool,
+    cwd: Optional[str], executed: bool, soft: bool, grouped: list[tuple[Path, bool]],
 ) -> list[tuple[Path, bool, bool, bool]]:
     """``(path, executed, by_shell, soft)`` per referenced script: executed-view paths first, then
     paths only mentioned in masked bodies. *shell_command* is *command* with its inert heredoc bodies
     masked; *python_bodies* are the python ones and *masked_bodies* the same bodies without the paths
     they provably only read. A heredoc body written to a candidate path is that script's text (see
-    the walk); a body that is only written stays documentation (#88336)."""
+    the walk); a body that is only written stays documentation (#88336). *grouped* are the scripts of the commands
+    in groups and called functions."""
     referenced_command = shell_command + "\n" + "\n".join(masked_bodies)
     candidates = [
         (path, executed, by_shell, soft)
-        for path, by_shell in _iter_referenced_shell_scripts(referenced_command, cwd=cwd)
+        for path, by_shell in chain(_iter_referenced_shell_scripts(referenced_command, cwd=cwd), grouped)
     ]
     # t_94a8d819: `_references_at` drops an OVERSIZED file without the x bit, because the shell
     # cannot run it at command position. A python body is not shell: `exec(open(p).read())` runs
@@ -4383,14 +4349,19 @@ def _contains_unsafe_gateway_action(
     shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
     masked_bodies = without_paths_only_read(command, python_bodies, output_runs)
 
-    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd):
+    # Only text a shell runs: `if "/x/y" in names` in a python or node script is not a command.
+    grouped = grouped_commands(_iter_command_segments(shell_command, keep_controls=True)) if (
+        executed and not soft_refs) else []
+    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd, grouped):
         if recurse(payload, payload_cwd, executed):
             return True
 
     # Files the shell itself names; feeds only the refusal wording (read-as-data vs executed), so
     # it is computed after the payload walk and can never change a verdict (Apollo, #529).
+    grouped_scripts = list(_iter_referenced_shell_scripts(shell_command, cwd=cwd, segments=grouped))
     try:
-        shell_named = {path for path, _ in _iter_referenced_shell_scripts(shell_command, cwd=cwd)}
+        shell_named = {path for path, _ in chain(
+            _iter_referenced_shell_scripts(shell_command, cwd=cwd), grouped_scripts)}
     except Exception:
         shell_named = set()
 
@@ -4400,6 +4371,7 @@ def _contains_unsafe_gateway_action(
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
         walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        grouped_scripts,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only
