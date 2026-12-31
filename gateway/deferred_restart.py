@@ -170,6 +170,7 @@ class DeferredRestartCoordinator:
         self._owned_requests: dict[str, DeferredRestartRequest] = {}
         self._delivery_ready: set[str] = set()
         self._approved_ids: set[str] = set()
+        self._held_ids: set[str] = set()  # stored, but its approval is not settled: nothing may act on it yet
         # Leader-latch I/O is serialized so a durable write running on a worker
         # thread cannot interleave with the compensating cleanup that runs when
         # the awaiting coroutine is cancelled mid-write. Without this, the
@@ -237,19 +238,43 @@ class DeferredRestartCoordinator:
         """This boot's request for *session_key* that has not finished, if there is one."""
         return next((request for request in self.scan()
                      if request.session_key == session_key and request.boot_id == self.boot_id
-                     and request.state not in {"consumed", "rejected"}), None)
+                     and request.request_id not in self._held_ids and request.state not in {"consumed", "rejected"}), None)
 
     def submit_approved(self, *, session_key: str, reason: str, requester: str) -> DeferredRestartRequest:
         """File a request a person approved in this process.
 
         It arms without a breadcrumb: that file is how an outside script proves which session asked, and it
         expires after ten minutes, which a long turn outlives. This proof is held in memory instead."""
-        request = submit_deferred_restart(
-            self.hermes_home, session_key=session_key, boot_id=self.boot_id,
-            handoff=f"The gateway restart you requested is done. Why you asked for it: {reason}",
-            requester=requester, reason=reason)
-        self._approved_ids.add(request.request_id)
+        request = self.submit_held(session_key=session_key, reason=reason, requester=requester)
+        self.approve_held(request)
         return request
+
+    def submit_held(self, *, session_key: str, reason: str, requester: str) -> DeferredRestartRequest:
+        """Store a request that no turn end arms until ``approve_held``. A one-use approval is spent in between, so
+        that nothing which can fail is left to do once it is spent."""
+        request_id = uuid.uuid4().hex
+        self._held_ids.add(request_id)  # before the file exists: a turn end that finds it unheld would reject it
+        try:
+            return submit_deferred_restart(
+                self.hermes_home, session_key=session_key, boot_id=self.boot_id, request_id=request_id,
+                handoff=f"The gateway restart you requested is done. Why you asked for it: {reason}",
+                requester=requester, reason=reason)
+        except BaseException:
+            self._held_ids.discard(request_id)
+            raise
+
+    def approve_held(self, request: DeferredRestartRequest) -> None:
+        self._approved_ids.add(request.request_id)
+        self._held_ids.discard(request.request_id)
+
+    def withdraw_held(self, request: DeferredRestartRequest) -> None:
+        """Drop a held request that got no approval. One that cannot be deleted stays held, so it never arms."""
+        try:
+            request.path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Held restart request %s could not be deleted; it stays held", request.request_id, exc_info=True)
+            return
+        self._held_ids.discard(request.request_id)
 
     def arm_for_session(
         self,
@@ -262,6 +287,7 @@ class DeferredRestartCoordinator:
             request
             for request in self.scan()
             if request.state == "submitted" and request.session_key == session_key
+            and request.request_id not in self._held_ids
         ]
         if not matching:
             return "absent"

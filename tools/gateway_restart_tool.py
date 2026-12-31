@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _FILE_LOCK = threading.Lock()  # parallel calls in one turn file one request
 _MAX_REASON_CHARS = 500
+_GATE_CALLER = "gateway_restart"  # the name the gate writes on a record this tool spends
 _GATE_TIMEOUT_S = 90  # the gate reads his message back from the chat, for some chats over ssh (45 s there)
 
 
@@ -128,11 +129,13 @@ def _gate_check(*args: str) -> tuple[bool, dict[str, Any], str]:
     env = bridge_session_env(served_profile_child_env(target_home=get_hermes_home()))
     try:
         done = subprocess.run(
-            [sys.executable, str(script), "check", "--json", "--scope", scope, "--caller", "gateway_restart",
+            [sys.executable, str(script), "check", "--json", "--scope", scope, "--caller", _GATE_CALLER,
              "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
             timeout=_GATE_TIMEOUT_S)
         answer = json.loads(done.stdout)
+        if not isinstance(answer, dict):
+            raise ValueError("not a JSON object")
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         logger.warning("The restart gate gave no answer: %s", type(exc).__name__)
         return False, {}, f"the restart gate gave no answer ({type(exc).__name__})"
@@ -147,6 +150,26 @@ def _recorded_word() -> str | None:
     approved, answer, _why = _gate_check("--peek")
     records = answer.get("records") or []
     return Path(records[0]["file"]).name if approved and len(records) == 1 and records[0].get("verified") else None
+
+
+def _spend(record: str) -> str | None:
+    """Spend *record* for this restart: None when it is spent, else why not, for the agent.
+
+    A gate that dies or times out may have spent it first. The gate's own record then says so: it names the caller and
+    the pid of each spend, and the record was unspent when this call looked a moment ago."""
+    spent, answer, why = _gate_check("--expect-id", record)
+    if spent:
+        return None
+    if answer.get("approved") is False:  # he has answered: the reason goes to the agent, no second question to him
+        return f"The owner's word is recorded ({record}), but the restart gate did not release it: {why} Nothing was filed."
+    unspent, answer, _why = _gate_check("--peek", "--expect-id", record)
+    if unspent:
+        return f"The owner's word is recorded ({record}) and still unspent, but {why}. Nothing was filed. Call this again."
+    if any(use.get("caller") == _GATE_CALLER and use.get("pid") == os.getpid()
+           for row in answer.get("records") or [] for use in (row.get("consumed") or {}).values()):
+        return None
+    return (f"The owner's word ({record}) may have been spent, and nothing was filed: {why}, and it does not say now "
+            "whether the word is spent. No restart will happen. Tell the owner so; a new restart may need a new word.")
 
 
 def _filed(request, note: str) -> str:
@@ -166,8 +189,7 @@ def gateway_restart_tool(reason: str) -> str:
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     coordinator = runner._get_deferred_restart_coordinator()
 
-    def file_request(approval: str) -> str:
-        request = coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester())
+    def filed(request, approval: str) -> str:
         logger.warning("PHASE=gateway_restart_filed request=%s session=%s requester=%s approval=%s reason=%s",
                        request.request_id, session_key, request.requester, approval, reason)
         return _filed(request, "filed")
@@ -176,11 +198,17 @@ def gateway_restart_tool(reason: str) -> str:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
         if record := _recorded_word():
-            spent, _answer, why = _gate_check("--expect-id", record)
-            if not spent:  # he has answered: the gate's reason goes to the agent, no second question goes to him
-                return tool_error(f"The owner's word is recorded ({record}), but the restart gate did not release it: "
-                                  f"{why} Nothing was filed.")
-            return file_request(record)
+            # Stored first, spent second: his word is used once, so no write that can fail may follow the spend.
+            try:
+                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester())
+            except OSError as exc:
+                return tool_error(f"The restart request could not be stored ({type(exc).__name__}). Nothing was filed, "
+                                  f"and the owner's word ({record}) is still unspent.")
+            if refusal := _spend(record):
+                coordinator.withdraw_held(request)
+                return tool_error(refusal)
+            coordinator.approve_held(request)
+            return filed(request, record)
     if refusal := _nobody_to_ask(session_key):
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     who, approvers, refusal = _approvers(runner, session_key)
@@ -199,7 +227,7 @@ def gateway_restart_tool(reason: str) -> str:
     with _FILE_LOCK:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
-        return file_request("prompt")
+        return filed(coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester()), "prompt")
 
 
 def check_gateway_restart_requirements() -> bool:

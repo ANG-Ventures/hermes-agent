@@ -73,6 +73,10 @@ args = sys.argv[1:]
 with open(os.path.join(here, "calls.jsonl"), "a") as log:
     log.write(json.dumps({"args": args, "session": os.environ.get("HERMES_SESSION_KEY")}) + "\\n")
 path = os.path.join(here, "record.json")
+dies = os.path.join(here, "dies")  # how the spending call dies, when it does: "before" or "after" the spend
+die = open(dies).read() if os.path.exists(dies) and "--peek" not in args else ""
+if die == "before":
+    sys.exit(1)
 rec = json.load(open(path))
 scope = args[args.index("--scope") + 1]
 ok = (scope in rec["scope"] and rec["expires"] > time.time() and scope not in rec["consumed"]
@@ -81,9 +85,13 @@ if "--peek" not in args:
     ok = ok and args[args.index("--expect-id") + 1] == "record.json" and not rec.get("held")
     if ok:
         rec["consumed"].append(scope)
+        rec["by"] = {"caller": args[args.index("--caller") + 1], "pid": int(args[args.index("--holder-pid") + 1])}
         json.dump(rec, open(path, "w"))
-row = {"file": path, **({"verified": {"id": "1"}} if rec["verified"] else {})}
-print(json.dumps({"approved": ok, "records": [row] if ok else []}))
+        if die:
+            sys.exit(1)
+row = {"file": path, "consumed": {s: rec.get("by", {"caller": "another", "pid": 1}) for s in rec["consumed"]},
+       **({"verified": {"id": "1"}} if rec["verified"] else {})}
+print(json.dumps({"approved": ok, "records": [row] if ok or "--expect-id" in args else []}))
 if not ok:
     print("RESTART REFUSED: the window is HELD by another executor.", file=sys.stderr)
 sys.exit(0 if ok else 13)
@@ -153,6 +161,63 @@ def test_a_recorded_word_the_gate_does_not_release_files_nothing_and_asks_nobody
     gate_file = _Gate(chat, held=True)
     assert "HELD by another executor" in chat.call()["error"]
     assert chat.prompts == [] and chat.requests() == [] and gate_file.consumed() == []
+
+
+def test_a_request_that_cannot_be_stored_leaves_his_word_unspent(tmp_path, monkeypatch):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    dropbox = chat.runner._get_deferred_restart_coordinator().requests_dir
+    dropbox.parent.mkdir(parents=True, exist_ok=True)
+    dropbox.write_text("in the way", encoding="utf-8")
+    assert "still unspent" in chat.call()["error"]
+    assert gate_file.consumed() == [] and chat.prompts == []
+
+    dropbox.unlink()
+    assert chat.call()["status"] == "filed"  # the same word, and no question
+    assert gate_file.consumed() == ["default"] and chat.prompts == [] and len(chat.requests()) == 1
+
+
+@pytest.mark.parametrize("dies,filed", [("before", False), ("after", True)])
+def test_a_gate_that_dies_in_the_spend_leaves_his_word_unspent_or_the_request_filed(tmp_path, monkeypatch, dies, filed):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    (gate_file.dir / "dies").write_text(dies, encoding="utf-8")
+    out = chat.call()
+    assert (out.get("status") == "filed") is filed, out
+    assert (gate_file.consumed() == ["default"]) is filed and len(chat.requests()) == int(filed)
+    assert filed or "still unspent" in out["error"]
+    assert chat.prompts == []
+
+
+def test_when_nobody_can_say_whether_his_word_was_spent_the_error_says_so(tmp_path, monkeypatch):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    script = gate_file.dir / "restart-approval.py"
+    script.write_text(_GATE.replace("        if die:\n", "        os.remove(__file__)\n        if True:\n"), encoding="utf-8")
+    error = chat.call()["error"]
+    assert "may have been spent" in error and "nothing was filed" in error
+    assert gate_file.consumed() == ["default"] and chat.requests() == [] and chat.prompts == []
+
+
+def test_a_held_request_arms_only_once_it_is_approved(tmp_path, monkeypatch):
+    """A /stop can end the turn while the gate is still deciding."""
+    coordinator = DeferredRestartCoordinator(tmp_path, boot_id="1:2")
+
+    def arm():
+        return coordinator.arm_for_session("k", consume_breadcrumb=lambda _key: True)
+
+    refused = coordinator.submit_held(session_key="k", reason="r", requester="Ace")
+    assert arm() == "absent" and coordinator.pending_for_session("k") is None
+    with monkeypatch.context() as patch:
+        patch.setattr("pathlib.Path.unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("read-only")))
+        coordinator.withdraw_held(refused)
+    assert arm() == "absent" and coordinator.pending_for_session("k") is None  # it could not be deleted
+    coordinator.withdraw_held(refused)
+    assert coordinator.scan() == []
+
+    held = coordinator.submit_held(session_key="k", reason="r", requester="Ace")
+    coordinator.approve_held(held)
+    assert coordinator.pending_for_session("k") == held and arm() == "armed"
 
 
 @pytest.mark.parametrize("caller", ["_cron", "_worker", "_subagent"])
