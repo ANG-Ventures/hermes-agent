@@ -1023,6 +1023,43 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
             assert _live(c) == [(11, 7)]
 
 
+@pytest.mark.parametrize('since', ['listed', 'retired', 'unreadable'])
+@pytest.mark.parametrize('undo', [False, True])
+def test_a_rebuilt_wait_stays_the_operators_when_the_registry_changes(home, monkeypatch, since, undo):
+    """7bac61baa264: whether an operator declared it was worked out again from the registry of the day."""
+    boards.switch(home, links='off', prs='on', actors='on')
+    registry = home / 'config/actors.json'
+    registry.parent.mkdir(exist_ok=True)
+
+    def write(*aliases):
+        registry.write_text(json.dumps({'schema': kanban_actors.SCHEMA, 'external_prefixes': [], 'actors': [dict(
+            id='apollo', kind='operator_agent', aliases=list(aliases), operator=True, spawnable=False, assignee_label=None)]}))
+    write('release-operator')
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,'release-operator',?,100,'token')",
+                  (tid, f'stacked-on: {REPO}#7@{SHA}'))
+        _said(c, tid, run, 100, f'stacked-on: {REPO}#8@{SHA}')
+        c.commit()
+        assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+        assert _live(c) == [(11, 7), (11, 8)]
+        if since == 'retired':
+            write()
+        elif since == 'unreadable':
+            registry.write_text('{')
+        monkeypatch.setattr(kanban_actors, '_KEPT', {})
+        if undo:
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            assert not _links(c)
+            return
+        boards.switch(home, links='on', prs='on', actors='on')
+        for parent in (7, 8):
+            assert cli('lands-after', PR, f'{REPO}#{parent}') == 0
+        assert cli('link-end', PR, f'{REPO}#7') != 0
+        assert cli('link-end', PR, f'{REPO}#8') == 0   # the worker's own line
+        assert _live(c) == [(11, 7)]
+
+
 def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
     """8f3eb4fe8802: the worker has its own board pinned, and the links are on the default board."""
     kb.create_board('project')

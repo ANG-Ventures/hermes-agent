@@ -81,7 +81,8 @@ Each row stores who wrote it and how that was proven. Readers check `proof`, nev
 | `worker_run` | written inside a dispatched run (`run_id` set) | no |
 | `machine` | the kernel, or an automation author | no |
 | `unverified` | an operator label that could not be proven | no |
-| `rebuilt` | recreated from text | may hold, never permits |
+| `rebuilt` | recreated from text; on a `pr_links` row, from an operator's line | may hold, never permits |
+| `rebuilt_worker` | `pr_links` only: recreated from a worker's line | no |
 | `imported` | came in through `kanban import` | may hold, never permits |
 
 D2 owns actors. When D2 adds an actor id, `by_actor` becomes a reference to it; `proof` stays.

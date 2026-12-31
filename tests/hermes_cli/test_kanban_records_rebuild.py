@@ -558,7 +558,7 @@ class GitHub:
     def query(self, repo, number):
         self.asked.append(number)
         state = self.answer(number)
-        return state and {'state': state}
+        return state and {'state': state, **({'merged_at': '1970-01-01T00:00:09Z'} if state == 'MERGED' else {})}
 
 
 def owned(c, numbers, status='done', closed=None):
@@ -666,7 +666,7 @@ def test_interrupted_run_on_a_copy_resumes(board, tmp_path, monkeypatch, capsys)
 def test_old_answer_is_reused_only_for_a_merged_pr(board, monkeypatch):
     c, _ = board
     owned(c, [20, 21])
-    old = [dict(repo='ang-ventures/hermes-agent', number=n, state=state, at=1) for n, state in ((20, 'MERGED'), (21, 'OPEN'))]
+    old = [dict(repo='ang-ventures/hermes-agent', number=n, state=state, merged_at='1970-01-01T00:00:09Z', at=1) for n, state in ((20, 'MERGED'), (21, 'OPEN'))]
     path = kb.kanban_db_path()
     path.with_name(path.name + '.pr-lookups.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in old))
     github = GitHub(monkeypatch)
@@ -1663,3 +1663,85 @@ def test_pr_link_gives_the_card_the_pr_when_it_runs(board, monkeypatch, source, 
     post(c, tid, 'lands-after: #7')   # at 10
     assert rebuild('--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def test_a_merged_answer_kept_without_its_time_is_asked_again(board, monkeypatch):
+    """e5455cf2c513: kept by an older build. The PR then seemed to end at the rebuild, so it was the line's child."""
+    c, tid = board
+    path = kb.kanban_db_path()
+    old = dict(repo='ang-ventures/hermes-agent', number=11, state='MERGED', at=int(time.time()))
+    path.with_name(path.name + '.pr-lookups.jsonl').write_text(json.dumps(old) + '\n')
+    merged(monkeypatch, 11, 7)
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 5, own_prs=[OLD])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+@pytest.mark.parametrize('given, waits', [(12, [(20, 7)]), (16, [(20, 7)]), (30, [])])
+def test_a_stack_line_counts_for_each_pr_given_before_its_prs_had_merged(board, monkeypatch, given, waits):
+    """d6e67278d841: once #10 and #11 had merged, the line gave no PR a wait, whenever the card got it."""
+    c, tid = board
+    at = {10: 15, 11: 18}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n: {
+        'state': 'MERGED', 'merged_at': f'1970-01-01T00:00:{at[n]}Z'} if n in at else {'state': 'OPEN'})
+    ran(c, tid, 1, own_prs=[PR, PR[:-2] + '10'])
+    ran(c, tid, given, own_prs=[PR[:-2] + '20'])
+    ran(c, tid, 40, own_prs=[PR[:-2] + '30'])   # never gets it
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+@pytest.mark.parametrize('parks, waits', [
+    ([(20, 11, 13)], [(13, 7)]),                  # #12 came in the same second
+    ([(20, 11, 13), (25, 13, 12)], [(12, 7)]),    # replaced twice
+    ([(5, 11, 12), (20, 11, 13)], [(13, 7)]),     # the park from before the line is not about it
+    ([(20, 11, 21)], []),                         # another card's PR
+    ([(20, 11, 7)], []),                          # by the parent itself
+    ([(20, 11, 14), (20, 14, 11)], []),           # to and fro, and the card has neither any more
+])
+def test_the_wait_goes_to_the_successor_the_park_named(board, monkeypatch, parks, waits):
+    """0f58c67968cb: the wait went to the only PR of that time, or to none, although the event names one."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    gone = {closed: at for at, closed, _ in parks}
+    for number in (12, 13):
+        linked(c, tid, number, at=20)
+    if 14 in gone:
+        linked(c, tid, 14, at=20)
+    for number, at in gone.items():
+        c.execute("UPDATE card_prs SET ended_at=?,end_reason='superseded' WHERE number=?", (at, number))
+    for at, closed, successor in parks:
+        event(c, tid, 'routed_pr_superseded', at, targets=[dict(closed=PR[:-2] + str(closed), successor=PR[:-2] + str(successor))])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('source', ['handback', 'verb'])
+@pytest.mark.parametrize('at, waits', [(7, [(12, 7)]), (15, [])])
+def test_a_recorded_pr_that_has_merged_since_is_not_the_child(board, monkeypatch, line, source, at, waits):
+    """65f7ef9982c5: GitHub was asked only about PRs without a row, so a recorded one looked open for ever."""
+    c, tid = board
+    merged(monkeypatch, 11, at)
+    linked(c, tid, 11, source=source)
+    linked(c, tid, 12, at=5 if at == 7 else 20)
+    before = links(c)
+    post(c, tid, line)   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+    assert links(c) == before   # who has the PR stays as it was recorded
+
+
+def test_the_answers_about_recorded_prs_are_asked_only_for_cards_with_a_line(board, monkeypatch):
+    c, tid = board
+    github = GitHub(monkeypatch)
+    linked(c, tid, 11)
+    linked(c, kb.create_task(c, title='no line'), 12)
+    post(c, tid, 'lands-after: #7')
+    assert rebuild('--rate', '6000') == 0
+    assert github.asked == [11]

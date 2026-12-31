@@ -305,9 +305,9 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
     live = c.execute(f"""SELECT to_head,set_by,proof FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after'
                          AND to_repo=? AND to_number=? AND ended_at IS NULL""", (*source, *target)).fetchone()
     if live:
-        theirs, ours = _by_operator(*live[1:]), _by_operator(by, proof)
+        theirs, ours = _by_operator(live[2]), _by_operator(proof)
         explicit = head is None and live[0] is not None
-        taken = live[2] == 'rebuilt' and proof != 'rebuilt' and not replay
+        taken = live[2] in REBUILT and proof not in REBUILT and not replay
         new = {'to_head': None} if explicit else {}
         if (ours or not theirs) and (explicit or taken or ours > theirs):
             new.update(set_by=by, proof=proof)
@@ -322,13 +322,18 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
     return done.lastrowid if done.rowcount else None
 
 
-def _by_operator(by, proof):
-    """An operator declared the link. A rebuilt one has only the comment's author, whom :func:`declarer` has proven."""
-    from hermes_cli import kanban_actors
-    from hermes_cli.kanban_identity import is_operator_label
+REBUILT = ('rebuilt', 'rebuilt_worker')   # the proof of a link that a replay wrote: an operator's line, a worker's
 
-    return proof == 'operator' or proof == 'rebuilt' and (
-        is_operator_label(by.split('/')[0]) or kanban_actors.resolve(by).operator)
+
+def _by_operator(proof):
+    """An operator declared the link. The proof says so from the write on: the actor registry can change."""
+    return proof in ('operator', 'rebuilt')
+
+
+def _written_as(proof):
+    """The ``proof`` to store for a line whose author :func:`declarer` has proven, or who writes it now."""
+    replayed = rec._link_proof.get()
+    return 'rebuilt_worker' if replayed == 'rebuilt' and not _by_operator(proof) else replayed or proof
 
 
 def _alter(c, db, source, target, changed, where, **new):
@@ -348,18 +353,18 @@ def _alter(c, db, source, target, changed, where, **new):
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed):
+def _stack(c, target, sources, by, proof, *, head, late, local, replay, changed):
     """The links of a ``#N@sha`` line, for the card's PRs in the repo of ``target``, the parent: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link.
-    A ``spent`` line gives no new one."""
+    The PRs in ``late`` get no new one."""
     for child in sources:
         if child[0] != target[0] or child == target:
             continue
         if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
-        elif not spent:
+        elif child not in late:
             yield _link(c, child, target, by, proof, local=local, replay=replay, head=head, changed=changed)
 
 
@@ -373,12 +378,28 @@ class _Row(NamedTuple):
     replaced: bool
 
 
-def _history(c, tid):
-    return [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
+def _history(c, tid, merged):
+    """``merged``: when GitHub says a PR merged. Nothing ends the row of a recorded PR when it merges."""
+    rows = [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason IS 'superseded'
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
-           WHERE p.task_id=? AND p.role='implements'""", (tid,))]
+           WHERE p.task_id=? AND p.role='implements' ORDER BY p.id""", (tid,))]
+    return [row._replace(ended=merged.get(row.pr)) if row.ended is None else row for row in rows]
+
+
+def _parks(c, tid):
+    """``(closed PR, the successor the park named)``, oldest first."""
+    from hermes_cli import kanban_db as kb
+
+    parks = []
+    for (payload,) in c.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='routed_pr_superseded' ORDER BY id", (tid,)):
+        for park in kb._json_dict(payload).get('targets') or ():
+            try:
+                parks.append((_pr_key(park['closed']), _pr_key(park['successor'])))
+            except (KeyError, TypeError, ValueError):   # it names no PR
+                continue
+    return parks
 
 
 def _had(rows, at):
@@ -391,27 +412,36 @@ def _had(rows, at):
     return had
 
 
-def _child(rows, at, sources):
-    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the only one it
-    had when that was superseded. Once the PR has merged, no later one takes up its wait."""
-    while len(prs := {row.pr for row in _had(rows, at)}) == 1:
+def _child(rows, at, sources, parks):
+    """The one PR of ``sources`` that a line without its child is about: the card's only one of then, or the one that
+    replaced it: the successor its last park names, or without a park (events are pruned) the only one the card had
+    when it was superseded. Once the PR has merged, no later one takes up its wait."""
+    every, prs = rows, {row.pr for row in _had(rows, at)}
+    while len(prs) == 1:
         pr, = prs
         if pr in sources:
             return pr
-        at = max((row.ended for row in rows if row.pr == pr and row.replaced), default=None)
-        if at is None:
+        last = next((row for row in reversed(every) if row.pr == pr), None)
+        if last is None or not last.replaced:
             return None
-        rows = [row for row in rows if row.pr != pr]
+        named = max((i for i, (closed, _) in enumerate(parks) if closed == pr), default=None)
+        if named is not None:
+            prs, parks = {parks[named][1]}, parks[named + 1:]   # only later parks: two PRs can replace each other
+        else:
+            rows = [row for row in rows if row.pr != pr]
+            prs = {row.pr for row in _had(rows, last.ended)}
     return None
 
 
-def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
-    """The ids of the links it made. ``said_at``: the time of a comment that is read again (:func:`_link`)."""
+def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None, merged=None):
+    """The ids of the links it made. ``said_at``: the time of a comment that is read again (:func:`_link`).
+    ``merged``: PR -> when it merged, for :func:`_history`."""
+    merged = merged or {}
     made, replay = [], None if said_at is None else (tid, said_at)
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
-                                            'AND ended_at IS NULL', (tid,))]
+                                            'AND ended_at IS NULL', (tid,)) if tuple(r) not in merged]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
-    history = [] if said_at is None else _history(c, tid)
+    history = [] if said_at is None else _history(c, tid, merged)
     repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(history, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
@@ -422,12 +452,15 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             continue
         repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not when each PR
-            # it was about has merged.
+            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not for one the
+            # card got after the last PR it was about had merged.
             target = _key(repo or parent[1], int(parent[2]))
             then = _had([row for row in history if row.pr != target and row.pr[0] == target[0]], said_at)
-            spent = bool(then) and all(row.ended is not None and not row.replaced for row in then)
-            made += _stack(c, target, sources, by, rec._link_proof.get() or proof, head=parent[3].lower(), spent=spent,
+            late = ()
+            if then and all(row.ended is not None and not row.replaced for row in then):
+                last = max(row.ended for row in then)
+                late = set(sources) - {row.pr for row in history if row.since <= last}
+            made += _stack(c, target, sources, by, _written_as(proof), head=parent[3].lower(), late=late,
                            local=local, replay=replay, changed=changed)
             continue
         try:
@@ -442,7 +475,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                     children = [s for s in sources if s != target and repo in (None, s[0])]
                     source = children[0] if len(children) == 1 else None
                 else:
-                    source = _child([row for row in history if row.pr != target and repo in (None, row.pr[0])], said_at, sources)
+                    source = _child([row for row in history if row.pr != target and repo in (None, row.pr[0])],
+                                    said_at, sources, _parks(c, tid))
                 if source is None:
                     continue
             else:
@@ -450,7 +484,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
         except ValueError:   # not a declaration
             continue
         if source != target:
-            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, changed=changed,
+            made.append(_link(c, source, target, by, _written_as(proof), local=local, changed=changed,
                               replay=replay and (None if len(parts) == 2 else tid, said_at)))
     return [link for link in made if link is not None]
 

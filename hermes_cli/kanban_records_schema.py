@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS pr_links (
     to_number   INTEGER NOT NULL,
     to_head     TEXT,
     set_by      TEXT NOT NULL,
-    proof       TEXT NOT NULL,
+    proof       TEXT NOT NULL,      -- operator | worker_run | rebuilt (from an operator's line) | rebuilt_worker
     created_at  INTEGER NOT NULL,
     ended_at    INTEGER
 );
