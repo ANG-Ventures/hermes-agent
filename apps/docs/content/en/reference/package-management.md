@@ -691,16 +691,21 @@ hermes pm install chromium
 
 #### What gc collects in `tools/`
 
-`tools/` can also hold tools you put there by hand. `pm gc` leaves those alone and prints
-`left alone, not installed by pm: PATH` for each. PM marks every tool it installs with a file named
-like the entry in `tools/.installed-by-pm/` that holds the digest of the installed files. gc collects
-an unreferenced directory only when its files still match that digest or the one `facts.json` held as
-this run began, or when it is PM's own scratch or download cache. So a tool you put under the name of
-one PM installed, or one whose files you changed, is left alone.
+`tools/` can also hold tools you put there by hand. `pm gc` deletes a directory there only when nothing
+references it and its files, as they are on disk now, have the digest PM recorded when it installed
+them. Everything else stays, and gc prints `left alone, not installed by pm: PATH` for each. So a tool
+you put under the name of one PM installed, or one whose files you changed, is left alone.
 
-A tool version that PM installed and replaced before it wrote these marks has neither a mark nor a
-record, so gc leaves it alone too, with the same line. Remove such a directory by hand once you know
-nothing uses it. Versions still recorded when you update are marked and collected as usual later.
+The digest is the one in `facts.json` as the run began, or the one in `tools/.installed-by-pm/`, where PM
+keeps a file for each tool it installs. A cached download (`fetch-SHA256`) goes when its file still has
+that SHA-256. PM records no digest for these, so gc lists them and never deletes them:
+
+- A tool version PM installed and replaced before it kept these files. Remove such a directory by hand
+  once you know nothing uses it. Versions still recorded when you update are collected as usual later.
+- A tool staged for another platform with `pm install --target`.
+- `.staging-*`, the scratch of an interrupted install. Remove it by hand while no install runs.
+- `.reclaim-*`, what is left of a tool that was in use when it was replaced or collected. The next
+  install or upgrade of a tool clears it.
 
 No automatic sweep removes an unreferenced directory from `tools/`. An install deletes only its own
 `.reclaim-*` leftovers there, and the startup sweeps work on `installs/`.

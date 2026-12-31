@@ -12,19 +12,18 @@ import sys
 import tempfile
 import time
 import urllib.error
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from pm import termux_libs
 from pm.filesystem import long_root, native
-from pm.install import (_SET_ASIDE_PREFIX, _facts, _lockfile, _reclaim_set_aside, _remove_entry, _store, ensure,
-                        stage_only)
+from pm.install import _facts, _lockfile, _store, ensure, stage_only
 from pm.operations import lock_project
 from pm.package import InstallError
 from pm.paths import repo_root
 from pm.registry import get_package, source_install_packages, tool_roots
 from pm.store import ALL_TARGETS, current_target, hash_url
+from pm.store_door import SET_ASIDE_PREFIX, OnDisk, change, owned
 from pm.update import Resolved, resolve_package, reuse_index_responses
 
 
@@ -605,59 +604,35 @@ def _live_pin(store, lockfile, gone=()):
     return live
 
 
-def _dead_entries(store, keep: set[str], recorded: dict[str, str | None]) -> tuple[list[Path], list[Path]]:
-    """``(dead, foreign)``: PM's entries nothing keeps, and the directories PM did not install.
-
-    ``tools/`` also holds tools installed by hand. An unreferenced directory is garbage only when
-    PM made it, judged by its bytes (``Store.installed_by_pm``): ``recorded`` holds the digests in
-    facts as this sweep began."""
-    dead, foreign = [], []
-    for item in sorted(store.root.iterdir()):
-        if not item.is_dir():
-            continue
-        # Scratch dirs are created and removed under this same lock, so any
-        # that remain belong to a killed installer. Other dot-dirs stay:
-        # .previous-* is the restore point the next install of that entry
-        # consumes, and it is only safe to drop after that verification.
-        if item.name.startswith(".") and not item.name.startswith(".staging-"):
-            continue
-        if item.name not in keep:
-            ours = store.installed_by_pm(item.name, recorded.get(item.name))
-            (dead if ours else foreign).append(item)
-    return dead, foreign
+def _unreferenced(store, keep: set[str]) -> list[Path]:
+    """The directories in ``tools/`` nothing references, PM's or not. Other dot-dirs are no garbage:
+    .previous-* is the restore point the next install of that entry consumes, and it is only safe to
+    drop after that verification."""
+    return [item for item in sorted(store.root.iterdir()) if item.is_dir() and item.name not in keep
+            and (not item.name.startswith(".") or item.name.startswith(tuple(_LEFTOVERS)))]
 
 
-def _remove_dead(store, item: Path) -> Path | None:
-    """Remove *item*; returns where its tree still is on disk, None once it is gone.
+# Trees PM recorded no digest for: a killed or held-up operation left them part-way.
+_LEFTOVERS = {
+    ".staging-": "scratch of an interrupted install; remove it by hand",
+    SET_ASIDE_PREFIX: "set aside by pm; the next install or upgrade of a tool clears it",
+}
 
-    It leaves its name first: a tree deleted part-way in place would no longer match its digest,
-    and no later gc would know it as PM's. What a hold keeps is retried as set aside."""
-    aside = store.entry(f"{_SET_ASIDE_PREFIX}{uuid.uuid4().hex}")
-    try:
-        item.rename(aside)
-    except OSError as exc:
-        print(f"✗ could not remove {item.name}: {exc}")
-        return item
-    error = None
-    try:
-        _remove_entry(store, aside.name, attempts=1)
-    except OSError as exc:
-        error = exc
-    if not os.path.lexists(aside):
-        return None
-    print(f"✗ could not remove {item.name} whole, what is left is {native(aside)}: {error}")
-    return aside
+
+def _why_left_alone(path: Path) -> str:
+    return next((why for prefix, why in _LEFTOVERS.items() if path.name.startswith(prefix)), "not installed by pm")
 
 
 def _report_left_alone(foreign: list[Path]) -> None:
     for path in foreign:
-        print(f"left alone, not installed by pm: {native(path)}")
+        print(f"left alone, {_why_left_alone(path)}: {native(path)}")
     if foreign:
-        print(f"gc: left {len(foreign)} director{'y' if len(foreign) == 1 else 'ies'} in tools/ alone. A version pm "
-              "installed and replaced before it marked its installs looks the same; remove an unused one by hand")
+        print(f"gc: left {len(foreign)} director{'y' if len(foreign) == 1 else 'ies'} in tools/ alone: pm recorded no "
+              "digest that matches the files. A version pm installed and replaced before it recorded digests for gc "
+              "looks the same; remove an unused one by hand")
 
 
-def _gc_store(store, facts, *, gone=(), only=None, left: dict[Path, Path] | None = None) -> tuple[int, int]:
+def _gc_store(store, facts, *, gone=(), only=None, on_disk: dict[Path, OnDisk] | None = None) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
     Removes every store entry PM made that nothing references: fetch-<sha> download-cache
@@ -668,8 +643,8 @@ def _gc_store(store, facts, *, gone=(), only=None, left: dict[Path, Path] | None
     install. ``gone`` is the install state dirs just removed: their keys leave the owners
     recorded in facts, unless another root still holds that key. ``only`` limits the sweep to
     those paths and the facts rows naming them; ``gone`` is then the state dirs a full run
-    would remove, judged as already removed. ``left`` gets, for each tool that could not be
-    removed whole, where its tree is now. Returns (removed, kept).
+    would remove, judged as already removed. ``on_disk`` gets what the store door reports for
+    each tool. Returns (removed, kept).
     """
     from pm.download_state import collect_partials
     from pm import paths
@@ -694,17 +669,19 @@ def _gc_store(store, facts, *, gone=(), only=None, left: dict[Path, Path] | None
                                  or (name not in RETIRED_DEFAULTS and live(name, row)))
         keep = facts.entries_in_use()
         partials = collect_partials(partials_dir, only=only)
-        removed += _reclaim_set_aside(store, only=only)
-        dead, foreign = _dead_entries(store, keep, recorded)
-        for item in dead:
-            if only is not None and item not in only:
-                continue
-            print(f"removing {item.name}")
-            remains = _remove_dead(store, item)
-            removed += remains is None
-            if remains is not None and left is not None:
-                left[item] = remains
-        store.drop_stale_marks()
+        unreferenced = [item for item in _unreferenced(store, keep) if only is None or item in only]
+        results = change(store.root, delete={item.name: recorded.get(item.name) for item in unreferenced})
+    foreign = []
+    for name, now in results.items():
+        if now.path is None:
+            print(f"removed {name}")
+            removed += 1
+        elif now.owned:
+            print(f"✗ could not remove {name} whole, what is left is {native(now.path)}: {now.error}")
+        else:
+            foreign.append(now.path)
+    if on_disk is not None:
+        on_disk.update({store.entry(name): now for name, now in results.items()})
     if only is None:
         _report_left_alone(foreign)
     else:
@@ -734,8 +711,10 @@ def _store_garbage(store, gone: list[Path]) -> tuple[list[Path], list[Path]]:
         recorded = planned.recorded_digests()
         planned.forget(RETIRED_DEFAULTS)
         planned.drop_dead_pins(_live_pin(store, _lockfile(), gone))
-        dead, foreign = _dead_entries(store, planned.entries_in_use(), recorded)
-        return [*garbage, *sorted(store.root.glob(f"{_SET_ASIDE_PREFIX}*")), *dead], foreign
+        unreferenced = _unreferenced(store, planned.entries_in_use())
+        ours = owned(store.root, {item.name: recorded.get(item.name) for item in unreferenced})
+        return ([*garbage, *(item for item in unreferenced if ours[item.name])],
+                [item for item in unreferenced if not ours[item.name]])
 
 
 def _disk_size(path: Path) -> int:
@@ -816,7 +795,7 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
 
     plan = _gc_plan(store)
     known = {_gc_path_key(path): (path, why) for path, why in plan.items() if not path.is_symlink()}
-    foreign = {_gc_path_key(path) for path in plan.foreign}
+    foreign = {_gc_path_key(path): path for path in plan.foreign}
     chosen, refused = {}, 0
     for name in requested:
         key = _gc_path_key(name)
@@ -824,7 +803,7 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
             chosen[key] = known[key]
             continue
         refused += 1
-        reason = ("no such path" if key is None else "not installed by pm" if key in foreign
+        reason = ("no such path" if key is None else _why_left_alone(foreign[key]) if key in foreign
                   else "a full gc would keep it")
         print(f"✗ {name}: {reason}")
     if refused:
@@ -833,11 +812,11 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
     if dry_run:
         return _print_dry_run(list(chosen.values()))
     only = {path for path, _why in chosen.values()}
-    left: dict[Path, Path] = {}  # item -> where its tree is on disk after the run
+    tools: dict[Path, OnDisk] = {}
     # The store first, right after the plan: removing large installs takes long enough for a
     # planned one to be back in use, and its tools were judged as released.
     for planned, collect in (
-        (plan.store, lambda: _gc_store(store, _store_facts(store), gone=plan.orphans, only=only, left=left)),
+        (plan.store, lambda: _gc_store(store, _store_facts(store), gone=plan.orphans, only=only, on_disk=tools)),
         (plan.orphans, lambda: _orphan_installs(only=only)),
         (plan.generations, lambda: collect_generations(repo_root(), only=only)),
         (plan.runtimes, lambda: collect_runtime_generations(
@@ -848,15 +827,18 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
                 collect()
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"✗ {exc}")
-    left.update({path: path for path in only if os.path.lexists(path)})
-    for path in sorted(only):
-        if path not in left:
+    # A tool's outcome is what the store door found afterwards; the other collectors remove in place.
+    after = {path: tools.get(path) or OnDisk(path if os.path.lexists(path) else None) for path in sorted(only)}
+    for path, now in after.items():
+        if now.path is None:
             print(f"removed {native(path)}")
-        elif left[path] == path:
-            print(f"✗ left {native(path)}: it came into use or could not be removed whole")
+        elif now.path == path:
+            print(f"✗ left {native(path)}: {now.error or 'it came into use or could not be removed whole'}")
         else:
-            print(f"✗ left {native(left[path])}: what could not be removed of {native(path)}; the next gc retries it")
-    print(f"gc: removed {len(only) - len(left)} of {len(only)} item(s)")
+            print(f"✗ left {native(now.path)}: what could not be removed of {native(path)}; "
+                  "the next install or upgrade of a tool clears it")
+    left = sum(now.path is not None for now in after.values())
+    print(f"gc: removed {len(after) - left} of {len(after)} item(s)")
     return 1 if left else 0
 
 

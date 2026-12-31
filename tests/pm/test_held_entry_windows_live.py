@@ -47,6 +47,9 @@ def test_mapped_dll_in_replaced_entry_does_not_fail_reinstall(pm_env):
     finally:
         kernel32.FreeLibrary(handle)
     cmd_gc(None)
+    assert list(runtime.glob(".reclaim-*")), "gc has no recorded digest for a set-aside tree"
+    (entry / "bin/faketool").unlink()
+    ensure("faketool", base_env={})
     assert not list(runtime.glob(".reclaim-*"))
 
 

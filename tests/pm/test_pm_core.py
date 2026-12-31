@@ -20,6 +20,7 @@ from pm.lock import Facts, Lockfile
 from pm.package import InstallError, compose_env
 from pm.packages import BinaryPackage, Venv
 from pm.store import Store, current_target, tree_digest
+from pm.store_door import change
 from tests.pm._fixtures import make_tar, served as served  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
@@ -511,13 +512,13 @@ def test_gc_keeps_used_removes_orphans(pm_env):
     ensure("faketool", base_env={})
     orphan = runtime / "orphan-9.9-nowhere"
     orphan.mkdir()
-    Store(runtime).mark_installed(orphan.name, tree_digest(orphan))
-    # A killed installer's scratch dir; its restore point must survive gc.
+    change(runtime, mark={orphan.name: tree_digest(orphan)})
+    # A killed installer's scratch dir has no recorded digest, and its restore point is still needed.
     (runtime / ".staging-abandoned" / "tree").mkdir(parents=True)
     (runtime / ".previous-faketool-1.0").mkdir()
     cmd_gc(None)
     assert not orphan.exists()
-    assert not (runtime / ".staging-abandoned").exists()
+    assert (runtime / ".staging-abandoned" / "tree").is_dir()
     assert (runtime / ".previous-faketool-1.0").is_dir()
     assert any(p.name.startswith("faketool-1.0") for p in runtime.iterdir())
 
@@ -556,10 +557,14 @@ def test_held_replaced_entry_does_not_fail_reinstall_and_is_reclaimed(pm_env, mo
         assert entry_name in runner.env["PATH"]
         assert (runtime / entry_name / "bin/faketool").read_bytes() == b"#!x"
         assert not (runtime / f".previous-{entry_name}").exists()
-    assert len(list(runtime.glob(".reclaim-*"))) == 2
+    leftovers = list(runtime.glob(".reclaim-*"))
+    assert len(leftovers) == 2
 
     held["on"] = False
-    cmd_gc(None)
+    cmd_gc(None)  # PM recorded no digest for these trees, so they are the next install's to clear
+    assert leftovers and all(tree.is_dir() for tree in leftovers)
+    (runtime / entry_name / "bin/faketool").unlink()
+    ensure("faketool", base_env={})
     assert not list(runtime.glob(".reclaim-*"))
     assert (runtime / entry_name / "bin/faketool").is_file()
 
@@ -615,10 +620,14 @@ def test_held_displacement_does_not_fail_restore_and_gc_spares_interrupted_one(p
     install.ensure("faketool", explicit=True, base_env={})
     assert not (entry / "corrupt.txt").exists()
     assert not store.entry(f".previous-{entry_name}").exists()
-    assert len(list(runtime.glob(".reclaim-*"))) == 1
+    leftovers = list(runtime.glob(".reclaim-*"))
+    assert len(leftovers) == 1
 
     held["on"] = False
-    cmd_gc(None)
+    cmd_gc(None)  # PM recorded no digest for these trees, so they are the next install's to clear
+    assert leftovers and all(tree.is_dir() for tree in leftovers)
+    (runtime / entry_name / "bin/faketool").unlink()
+    install.ensure("faketool", base_env={})
     assert not list(runtime.glob(".reclaim-*"))
     assert interrupted.is_dir()
     assert (entry / "bin/faketool").is_file()

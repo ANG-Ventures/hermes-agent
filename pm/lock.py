@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -376,12 +377,17 @@ class Facts:
 
     def _mark_installed(self, rows) -> None:
         """Mark the rows' entries as PM's before a row can be dropped: gc collects a superseded
-        entry only on that evidence, and entries recorded before marks existed get theirs here."""
-        from pm.store import Store
+        entry only on that evidence, and entries recorded before marks existed get theirs here.
+        Without a mark gc keeps the entry, so a refused one is reported and fails nothing."""
+        from pm.store_door import change
 
-        store = Store(self.path.parent)
-        for row in rows:
-            store.mark_installed(row["entry"], row.get("digest"))
+        digests: dict[str, str] = {}
+        for row in rows:  # the newest row of an entry comes first
+            if row.get("digest"):
+                digests.setdefault(row["entry"], row["digest"])
+        for name, mark in change(self.path.parent, mark=digests).items():
+            if mark.error:
+                print(f"not marking {name} as installed by pm: {mark.error}", file=sys.stderr)
 
     def mark_recorded(self) -> None:
         """Reread the file and mark every entry it records."""

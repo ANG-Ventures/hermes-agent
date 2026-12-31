@@ -19,7 +19,7 @@ from pm.filesystem import is_junction, long_root
 from pm.install import _lockfile
 from pm.lock import Facts
 from pm.registry import get_package, walk
-from pm.store import Store, current_target
+from pm.store import current_target
 from pm.testenv import DEVELOPER_TOOLS
 
 # Local AI engines (llamacpp-*) and Chromium install into the writable store on
@@ -433,7 +433,6 @@ def prune_staged_store(store_dir: Path, names: list[str]) -> None:
     for entry in store_dir.iterdir():
         if entry.is_dir() and not entry.name.startswith(".") and entry.name not in keep:
             shutil.rmtree(entry)
-    Store(store_dir).drop_stale_marks()
 
 
 def prepare_native(*, out: Path, ref: str, source: Path, cache: Path,

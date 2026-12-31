@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
-from pm.filesystem import durable_write_bytes, inherit_parent_acl, is_junction, long_root, retry_held
+from pm.filesystem import inherit_parent_acl, is_junction, long_root, retry_held
 
 # Inert desktop metadata that must never decide a package's layout or digest.
 JUNK_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".localized"})
@@ -297,7 +297,7 @@ def _zip_symlink(member: str, target: str, dest: Path) -> None:
         link.write_text(target, encoding="utf-8")
 
 
-def _is_os_metadata(path: Path) -> bool:
+def is_os_metadata(path: Path) -> bool:
     """Only inert regular metadata files are excluded, never links or directories.
 
     A directory or executable that happens to carry one of these names is
@@ -343,7 +343,7 @@ def flatten_single_dir(dest: Path) -> None:
     (bin/, cmd/, lib/...). Refuses on name collisions. The tree was extracted
     seconds ago, when a Windows scanner still holds it (#131884)."""
     keep = {"bin", "cmd", "lib", "libexec", "share", "etc", "usr"}
-    entries = [entry for entry in dest.iterdir() if not _is_os_metadata(entry)]
+    entries = [entry for entry in dest.iterdir() if not is_os_metadata(entry)]
     if len(entries) != 1 or not entries[0].is_dir() or entries[0].name in keep:
         return
     inner = entries[0]
@@ -352,7 +352,7 @@ def flatten_single_dir(dest: Path) -> None:
     # metadata is harmless; every other collision must preserve both trees.
     for item in items:
         target = dest / item.name
-        if os.path.lexists(target) and not (_is_os_metadata(item) and _is_os_metadata(target)):
+        if os.path.lexists(target) and not (is_os_metadata(item) and is_os_metadata(target)):
             return
     for item in items:
         target = dest / item.name
@@ -421,7 +421,7 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
         dirnames[:] = descend
         for fname in filenames:
             path = Path(dirpath) / fname
-            if skip_metadata and _is_os_metadata(path):
+            if skip_metadata and is_os_metadata(path):
                 continue
             files.append((path.relative_to(root).as_posix(), path))
     files.sort(key=lambda item: item[0])
@@ -458,10 +458,6 @@ def fetch_entry_name(digest: str) -> str:
     return f"fetch-{digest}"
 
 
-# Holds one file per tool entry PM installed: named like the entry, holding the digest of its bytes.
-INSTALLED_MARKS = ".installed-by-pm"
-
-
 class Store:
     """One directory of immutable published entries plus a scratch area.
     Hash-keyed archives survive failed installs. Publication releases them."""
@@ -474,53 +470,6 @@ class Store:
 
     def published(self, name: str) -> bool:
         return self.entry(name).is_dir()
-
-    def _mark(self, name: str) -> Path | None:
-        """Where *name*'s mark is or goes; None when something PM did not write is in the way. PM
-        writes regular files in a real directory: a link there leads to a file that is not PM's."""
-        marks = self.root / INSTALLED_MARKS
-        mark = marks / name
-        if marks.is_symlink() or is_junction(marks) or (os.path.lexists(mark) and not stat.S_ISREG(mark.lstat().st_mode)):
-            return None
-        return mark
-
-    def mark_installed(self, name: str, digest: str | None) -> None:
-        """Record that PM installed the tree with *digest* as entry *name*: ``tools/`` also holds tools
-        installed by hand, and gc collects only what PM installed. *digest* is the one recorded at the
-        install, never one taken now: the directory may have been replaced since. Beside the entry, not
-        in it: a file inside would change the tree digest other checkouts' releases verify. They skip
-        dot-dirs, so they leave it alone. Without a mark gc keeps the entry, so a refused one is
-        reported and does not fail the install."""
-        if digest and name == Path(name).name and self.published(name):
-            mark = self._mark(name)
-            if mark is None:
-                print(f"not marking {name} as installed by pm: {self.root / INSTALLED_MARKS / name} is not a "
-                      "regular file in a real directory", file=sys.stderr)
-                return
-            durable_write_bytes(mark, digest.encode("utf-8"))
-
-    def installed_by_pm(self, name: str, recorded: str | None = None) -> bool:
-        """Whether PM made *name*: a tool whose bytes match the digest *recorded* in facts or in its
-        mark, a cross-target stage, a cached archive or scratch. A tool put there by hand under the
-        name of one PM installed does not match, so it is not PM's."""
-        entry = self.entry(name)
-        if entry.is_symlink():
-            return False
-        if (name.startswith(".staging-") or re.fullmatch(r"fetch-[a-f0-9]{64}", name)
-                or (entry / ".pm-stage-pin.json").is_file()):
-            return True
-        try:
-            mark = self._mark(name)
-            digests = {recorded, mark.read_text(encoding="utf-8") if mark and mark.is_file() else None} - {None}
-            return any(digest_matches(entry, digest) for digest in digests)
-        except OSError:
-            return False  # unreadable bytes prove nothing
-
-    def drop_stale_marks(self) -> None:
-        """Forget entries that are gone."""
-        for mark in (self.root / INSTALLED_MARKS).glob("*"):
-            if not self.published(mark.name) and self._mark(mark.name):
-                mark.unlink(missing_ok=True)
 
     def fetch(self, url: str, sha256: str, scratch: Path, progress=None, *, pause_event: threading.Event | None = None) -> Path:
         tick = (lambda done, total, ranges: progress(done, total)) if progress is not None else None
