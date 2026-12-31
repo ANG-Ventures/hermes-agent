@@ -280,20 +280,15 @@ def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref
 
 def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_job=None, proof=None,
                   task_id=None, session_ref=None, send_back=False, held_run=None):
-    """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
-
-    A 'none' (from the caller, a chat or a send-back) is written also while the switch cannot be read: with no stamp
-    the comment would later count as one from before the switch.
+    """Stamp this INSERT, including savepoint probes, whatever ``records.actors`` says and also while it cannot be
+    read: the switch is for the readers. So no stamp means a comment from before this rule, and one written during a
+    rollback or a config outage carries what was proven then. Replay passes an explicit 'none'.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
     write past commit would expose unstamped comments and outlive a rolled-back probe.
     """
-    mode = record_switch.mode_if_read("actors")
-    if mode == "off":
-        return
     try:
-        if mode is not None:
-            schema.note_stamping(conn, comment_id)
+        schema.note_stamping(conn, comment_id)
         actor = resolve(author)
         # The CLI also associates human comments with a claimed review run.
         # Keep that link on the row without mistaking it for a worker.
@@ -305,12 +300,10 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
                 run_id = None
         if proof is None and _typed_in_chat():
             proof = "none"
-        if mode is None and proof != "none":
-            return
         fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
-        if mode == "on" or not conn.in_transaction:
+        if record_switch.mode("actors") == "on" or not conn.in_transaction:
             raise
         records.failed("actors", exc)
 

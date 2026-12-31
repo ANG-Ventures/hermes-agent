@@ -257,9 +257,8 @@ def _may_dispatch(conn, comment) -> bool:
     """A ruling author's comment, read with ``records.actors`` on. Only direct proof counts: a scoped signing grant
     never authorized dispatch, even if its signer is a ruling author.
 
-    No stamp at all is a comment from before the switch: the label was the rule then, and stays it for that comment.
-    A writer under the switch always stamps, so one written after its first use, while it was off again, counts for
-    nothing. Only on the default board: any other may have been imported, and an archive's comments may have no stamp
+    No stamp at all is a comment from before comments were stamped: the label was the rule then, and stays it for that
+    comment. Only on the default board: any other may have been imported, and an archive's comments may have no stamp
     either, so there a ruling needs proof."""
     proof = comment["actor_proof"]
     if proof is None:

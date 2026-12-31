@@ -319,7 +319,7 @@ CREATE TABLE IF NOT EXISTS board_identity (
     slug            TEXT NOT NULL,
     source_board_id TEXT,            -- the board an import was exported from
     created_at      INTEGER NOT NULL,
-    stamps_from     INTEGER          -- task_comments.id: the first one written with records.actors not off
+    stamps_from     INTEGER          -- task_comments.id: the first one the kernel stamped
 );
 """
 
@@ -550,16 +550,16 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
 
 
 def note_stamping(conn: sqlite3.Connection, comment_id: Optional[int] = None) -> None:
-    """Record, once per board, the first comment written with ``records.actors`` not off (None: the next one). Switching
-    it off again does not move it. A snapshot that replay restores into may predate the column."""
+    """Record, once per board, the first comment that was stamped (None: the next one). It never moves, so a later row
+    without a stamp (a failed stamp, a writer on an older build) is not taken for an old one. A snapshot that replay restores into may predate the column."""
     if "stamps_from" in _columns(conn, "board_identity"):
         conn.execute("UPDATE board_identity SET stamps_from = COALESCE(?, (SELECT COALESCE(MAX(id), 0) + 1 "
                      "FROM task_comments)) WHERE stamps_from IS NULL", (comment_id,))
 
 
 def label_was_the_rule(conn: sqlite3.Connection, comment_id: int) -> bool:
-    """Whether a comment without a stamp is from before ``records.actors`` was first switched on, when the label alone
-    made a ruling. A later one was written while the switch was back off, and nothing proves its author.
+    """Whether a comment without a stamp is from before comments were stamped, when the label alone made a ruling.
+    Nothing proves the author of a later one.
 
     Only on the default board, the one no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other
     board nothing lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no

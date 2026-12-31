@@ -5748,8 +5748,30 @@ def _recorded_answer(conn, task_id, block):
     # A3 stamps the event id at write time, including for same-second re-blocks.
     if block is None:
         return False
-    row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
-    return row is not None and row.value == "answered"
+    # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
+    stamped = record_switch.mode("actors") == "on"
+    for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        try:
+            if not stamped or _ruling_is_proven(conn, row.comment_id):
+                return row.value == "answered"
+        except (sqlite3.Error, _actors.RegistryError) as exc:
+            _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+    return False
+
+
+def _ruling_is_proven(conn, comment_id):
+    r = conn.execute("SELECT id, author, actor_id, actor_kind, actor_proof, via_child FROM task_comments WHERE id = ?",
+                     (comment_id,)).fetchone()
+    if r is None:
+        return False
+    if r["actor_proof"] is None:
+        # Written before comments were stamped, when the label was the rule (kanban_worker_policy._may_dispatch).
+        return _krs.label_was_the_rule(conn, r["id"])
+    # A missing registry may describe a claim via FALLBACK, but cannot
+    # authorize it. Check the stamp still agrees with the author.
+    actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get((r["author"] or "").strip().lower())
+    return bool(actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"]))
 
 
 def _answered_after(conn, task_id, event_id):
@@ -5785,10 +5807,9 @@ def _answered_after(conn, task_id, event_id):
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     unread = None
     for r in conn.execute(
-        f"SELECT id, author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5800,21 +5821,11 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         if not typed:
             return True
-        if r["actor_proof"] is None:
-            # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
-            if _krs.label_was_the_rule(conn, r["id"]):
-                return True
-            continue
-        # A missing registry may describe a claim via FALLBACK, but cannot
-        # authorize it. Check the stamp still agrees with the author.
         try:
-            actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get(author.lower())
+            if _ruling_is_proven(conn, r["id"]):
+                return True
         except _actors.RegistryError as exc:
-            unread = exc  # an older answer, from before the switch, may still count
-            continue
-        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
-                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
-            return True
+            unread = exc  # an older answer, from before the stamps, may still count
     if unread:
         raise unread
     return False
@@ -9647,29 +9658,17 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
-def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
-    """Keep only verified operator proof, even before actor stamping is enabled."""
+def _journal_actor(conn, cid, author):
+    """Keep only verified operator proof, from the comment's own stamp."""
     from hermes_cli import kanban_identity as ident, kanban_journal
 
-    if kanban_journal.disabled():   # the proof costs about 1 ms and only the journal's line keeps it
+    if kanban_journal.disabled():
         return {}
     from gateway.session_context import is_cron_session
 
     if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
         return {}
-    if _actors.record_switch.mode("actors") != "off":
-        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
-    else:
-        if _actors._typed_in_chat():
-            return {}
-        actor = _actors.resolve(author)
-        if send_back:
-            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
-            if explicit:
-                return {}
-        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
-            run_id = None
-        proof = _actors._proof(author, actor, run_id, None, None)
+    proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
     return {"actor_proof": proof} if proof in ("token", "gateway") else {}
 
 
@@ -9790,7 +9789,7 @@ def _add_comment_txn(
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
                 **({} if unproven_author or grant_id or receipt else
-                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, session_ref)),
+                   _journal_actor(conn, cur.lastrowid, signer)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -17378,8 +17377,7 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author,
-                                          int(current_run_id), session_ref, send_back=True, held_run=expected_run_id)
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, comment_author)
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
