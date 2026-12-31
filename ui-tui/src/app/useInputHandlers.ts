@@ -373,10 +373,6 @@ export function dismissSensitivePrompt(
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
 
-export function shouldDetachEditedHistoryInput(historyIdx: null | number, history: readonly string[], value: string) {
-  return historyIdx !== null && value !== history[historyIdx]
-}
-
 /** Ctrl+<letter> chords that act without disturbing a typed draft. */
 const CTRL_CHORDS: Record<string, (composer: InputHandlerContext['composer']) => void> = {
   // Ctrl+O opens the model picker — the same overlay `/model` opens, but
@@ -606,7 +602,6 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     // edit no longer applies, or Enter would rewind history and send the queued text in its place.
     cancelPendingRewind(actions.sys)
     cActions.setQueueEdit(index)
-    cActions.setHistoryIdx(null)
     cActions.setInput(cActions.queueDraft(index))
 
     return true
@@ -621,32 +616,14 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
         return
       }
 
-      if (cur === null) {
-        cRefs.historyDraftRef.current = cState.input
-      }
-
-      const index = cur === null ? h.length - 1 : Math.max(0, cur - 1)
-
-      cActions.setHistoryIdx(index)
-      cActions.setQueueEdit(null)
-      cActions.setInput(h[index] ?? '')
-
-      return
+      return cActions.recallHistory(cur === null ? h.length - 1 : Math.max(0, cur - 1))
     }
 
     if (cur === null) {
       return
     }
 
-    const next = cur + 1
-
-    if (next >= h.length) {
-      cActions.setHistoryIdx(null)
-      cActions.setInput(cRefs.historyDraftRef.current)
-    } else {
-      cActions.setHistoryIdx(next)
-      cActions.setInput(h[next] ?? '')
-    }
+    cActions.recallHistory(cur + 1 >= h.length ? null : cur + 1)
   }
 
   // CLI parity: Ctrl+B toggles a VAD-bounded push-to-talk capture

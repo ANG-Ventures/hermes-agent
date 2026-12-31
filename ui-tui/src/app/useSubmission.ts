@@ -67,7 +67,7 @@ export const expandPasteTokens = (tokens: ComposerToken[]) =>
 
 const slashArgument = (command: string) => /^\/\S+\s+([\s\S]+)$/.exec(command)?.[1] ?? ''
 
-/** What of the draft counts as typed: nothing, when it came from a queued row the user did not type. */
+/** What of the draft counts as typed: nothing, when it came from a text the user did not type. */
 const typedDraft = (full: string, tokens: ComposerToken[], actions: ComposerActions) => {
   const typed = actions.isRowData(full) ? undefined : typedInput(tokens)
 
@@ -319,10 +319,15 @@ export function useSubmission(opts: UseSubmissionOptions) {
     [gw, sys]
   )
 
-  const sayWithheld = useCallback(
-    (typed: string, chips: ComposerToken[] | undefined) => {
-      if (readShell(typed, chips).withheld) {
+  // Text that reads as a shell command and goes to the model instead says so. A slash command's text never runs.
+  const sayNotRun = useCallback(
+    (text: string, chips: ComposerToken[] | undefined) => {
+      const { command, markers, withheld } = readShell(text, chips ?? [])
+
+      if (withheld) {
         sys(t('canonical.queue.pasteNotRun'))
+      } else if (!chips && (command !== undefined || markers.length) && !looksLikeSlashCommand(text)) {
+        sys(t('canonical.queue.untypedNotRun'))
       }
     },
     [sys]
@@ -345,7 +350,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         return shellExec(command, destination, item)
       }
 
-      sayWithheld(display, chips)
+      sayNotRun(display, chips)
 
       if (chips && markers.length) {
         patchUiState({ busy: true })
@@ -361,7 +366,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       send(text, true, undefined, value => value, { destination, queueItem: item })
     },
-    [interpolate, sayWithheld, send, shellExec]
+    [interpolate, sayNotRun, send, shellExec]
   )
 
   // Honors `display.busy_input_mode` from config.yaml (CLI parity):
@@ -383,7 +388,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       // A row that stays in the local queue says so when it is sent.
       if (gw.isCanonical || mode !== 'queue') {
-        sayWithheld(item.display, chips)
+        sayNotRun(item.display, chips)
       }
 
       const enqueueText = () => {
@@ -428,7 +433,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // and file-drop interpolation exactly once.
       send(item.text, true, item.display, value => value, { destination, queueItem: item.settle ? item : undefined, attachments: item.attachments, typed })
     },
-    [composerActions, gw, sayWithheld, send]
+    [composerActions, gw, sayNotRun, send]
   )
 
   const dispatchSubmission = useCallback(
@@ -445,22 +450,17 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       // An armed backtrack edit: a plain message rewinds to before the picked prompt and sends;
       // a slash or shell command disarms it (nothing cut) and runs as usual.
-      // History stores resolved content, not `[[…]]` labels: tokens are cleared
-      // on submit, so recall must be self-contained. Image tokens resolve to
-      // nothing — a detached image can't be re-attached by recalling the text.
-      // Idempotent on token-free text, so re-submitting a recalled entry is
-      // stable.
       const submissionTokens = [...composerRefs.tokensRef.current]
       const submission = prepareSubmission(full, submissionTokens)
       const { chips, typed } = typedDraft(full, submissionTokens, composerActions)
-      const toHistory = submission.text
 
       // Expanded here, before clearIn() empties the tokens the async rewind would expand against;
       // the tokens ride along so a rewind that cuts nothing restores the draft whole.
-      if (sendPendingRewind({ ...submission, tokens: submissionTokens }, getUiState().sid)) {
+      if (sendPendingRewind({ ...submission, data: !typed, tokens: submissionTokens }, getUiState().sid)) {
         // The sent row shows each chip and expands it from these bodies, as an ordinary submit's does.
         stagePastes(full, submission.text, submissionTokens)
-        composerActions.pushHistory(toHistory)
+        sayNotRun(full, chips)
+        composerActions.pushHistory(full)
         composerActions.clearIn()
 
         return
@@ -494,7 +494,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         const slash = prepareSlashSubmission(full, submissionTokens)
 
         appendMessage({ kind: 'slash', role: 'system', text: slash.display })
-        composerActions.pushHistory(toHistory)
+        composerActions.pushHistory(full)
 
         const parsed = parseSlashCommand(full)
 
@@ -559,7 +559,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       stagePastes(full, submission.text, submissionTokens)
 
       if (unbound && editIdx === null) {
-        composerActions.pushHistory(toHistory)
+        composerActions.pushHistory(full)
         journaled(() =>
           composerActions.enqueue(submission.text, submission.display, destination, submission.attachments, typed))
 
@@ -614,7 +614,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         })
       }
 
-      composerActions.pushHistory(toHistory)
+      composerActions.pushHistory(full)
 
       if (getUiState().busy) {
         return void journaled(() =>
@@ -622,7 +622,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
             ...queueItem(submission.text, submission.display), attachments: submission.attachments, ...typed }))
       }
 
-      sayWithheld(full, chips)
+      sayNotRun(full, chips)
       const { markers } = readShell(full, chips)
 
       if (markers.length) {
@@ -657,7 +657,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       gw,
       handleBusyInput,
       interpolate,
-      sayWithheld,
+      sayNotRun,
       send,
       sendQueued,
       shellExec,

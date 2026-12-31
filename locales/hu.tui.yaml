@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[szüneteltetve: újraindításkor elveszett · ↑ ki
 canonical.queue.statusInputNotSaved: "bevitel nincs mentve"
 canonical.queue.unconfirmedPrefix: "[nincs megerősítve · Alt+K újra] "
 canonical.queue.unknownExecution: "ismeretlen végrehajtás — újrapróbálás előtt Ctrl+X az elvetéshez"
+canonical.queue.untypedNotRun: "szövegként elküldve, nem futott le: nem itt begépelt szöveget tartalmaz — ürítsd ki a beviteli mezőt, és gépeld be a parancsot a futtatáshoz"
 canonical.submit.admissionNotConfirmed: "befogadás nincs megerősítve — a bevitel megmaradt; Alt+K: újrapróbálás ugyanazzal az identitással"
 canonical.submit.busyTextOnly: "futás közbeni javítás csak szöveget fogad — a kép megmaradt; küldd el a /queue paranccsal"
 canonical.submit.correction: "javítás: {0}"

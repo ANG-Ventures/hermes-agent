@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[ar sos: caillte san atosú · ↑ roghnaigh, Ctrl+X c
 canonical.queue.statusInputNotSaved: "ionchur gan sábháil"
 canonical.queue.unconfirmedPrefix: "[gan dearbhú · Alt+K triail arís] "
 canonical.queue.unknownExecution: "forghníomhú anaithnid — Ctrl+X le scriosadh roimh thriail arís"
+canonical.queue.untypedNotRun: "seolta mar théacs, níor ritheadh é: tá téacs ann nár clóscríobhadh anseo — folmhaigh an t-ionchur agus clóscríobh an t-ordú chun é a rith"
 canonical.submit.admissionNotConfirmed: "glacadh gan dearbhú — ionchur coinnithe; Alt+K le triail arís leis an aitheantas céanna"
 canonical.submit.busyTextOnly: "ní ghlacann ceartúcháin le linn oibre ach le téacs — íomhá coinnithe; seol í le /queue"
 canonical.submit.correction: "ceartúchán {0}"
