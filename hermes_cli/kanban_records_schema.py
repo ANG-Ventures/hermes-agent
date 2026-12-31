@@ -318,7 +318,8 @@ CREATE TABLE IF NOT EXISTS board_identity (
     board_id        TEXT NOT NULL,   -- 'brd_' + 16 hex
     slug            TEXT NOT NULL,
     source_board_id TEXT,            -- the board an import was exported from
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    stamps_from     INTEGER          -- task_comments.id: the first one written with records.actors not off
 );
 """
 
@@ -346,6 +347,7 @@ COLUMNS = (
     ("tasks", "card_kind", "card_kind TEXT"),
     ("task_runs", "role", "role TEXT"),
     ("kanban_notify_subs", "conversation_id", "conversation_id TEXT"),
+    ("board_identity", "stamps_from", "stamps_from INTEGER"),
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
@@ -541,11 +543,23 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
 
 
-def is_default_board(conn: sqlite3.Connection) -> bool:
-    """The one board no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other board nothing
-    lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no source board."""
-    row = conn.execute("SELECT slug FROM board_identity").fetchone()
-    return row is not None and row[0] == "default"
+def note_stamping(conn: sqlite3.Connection, comment_id: Optional[int] = None) -> None:
+    """Record, once per board, the first comment written with ``records.actors`` not off (None: the next one). Switching
+    it off again does not move it. A snapshot that replay restores into may predate the column."""
+    if "stamps_from" in _columns(conn, "board_identity"):
+        conn.execute("UPDATE board_identity SET stamps_from = COALESCE(?, (SELECT COALESCE(MAX(id), 0) + 1 "
+                     "FROM task_comments)) WHERE stamps_from IS NULL", (comment_id,))
+
+
+def label_was_the_rule(conn: sqlite3.Connection, comment_id: int) -> bool:
+    """Whether a comment without a stamp is from before ``records.actors`` was first switched on, when the label alone
+    made a ruling. A later one was written while the switch was back off, and nothing proves its author.
+
+    Only on the default board, the one no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other
+    board nothing lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no
+    source board."""
+    row = conn.execute("SELECT slug, stamps_from FROM board_identity").fetchone()
+    return row is not None and row[0] == "default" and (row[1] is None or comment_id < row[1])
 
 
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,

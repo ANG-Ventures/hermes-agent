@@ -33,7 +33,7 @@ D3_TABLES = {
     "workspaces": "id owner_task_id host path kind state holder_run_id source_id created_at updated_at",
     "owed_wakes": "id task_id cause_event_id recipient trigger state reason not_before attempts holder holder_boot_id "
                   "claim_expires delegation_id outcome detail gen created_at updated_at",
-    "board_identity": "singleton board_id slug source_board_id created_at",
+    "board_identity": "singleton board_id slug source_board_id created_at stamps_from",
 }
 D2_COLUMNS = {"tasks": "close_kind assignee_actor creator_actor",
               "task_comments": "actor_id actor_kind actor_proof via_child"}

@@ -198,8 +198,8 @@ def ruled_board(*comments, slug="default"):
     db.row_factory = sqlite3.Row
     db.executescript("CREATE TABLE tasks(id, status, assignee); CREATE TABLE task_events(id,task_id,kind,payload);"
                      "CREATE TABLE task_comments(id INTEGER PRIMARY KEY,task_id,author,actor_proof);"
-                     "CREATE TABLE board_identity(slug);")
-    db.execute("INSERT INTO board_identity VALUES (?)", (slug,))
+                     "CREATE TABLE board_identity(slug, stamps_from);")
+    db.execute("INSERT INTO board_identity VALUES (?, NULL)", (slug,))
     for parent, author, proof in comments:
         db.execute("INSERT INTO tasks SELECT ?,'triage','coder' WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)",
                    (parent, parent))
@@ -260,7 +260,37 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
         assert not kb._ruled_since_block(conn, before)
 
 
-@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "one failed read"])
+@pytest.mark.parametrize("first", ["comment under shadow", "comment under on", "backfill"])
+def test_a_ruling_written_while_the_switch_is_back_off_needs_proof(home, monkeypatch, first):
+    """Prism a38f59802166: on, off, an unstamped comment, on again."""
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "absent")
+    monkeypatch.setattr(ident, "_runs_under_operator_gateway", lambda name: False)
+    rec.switch(home, actors="off")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        def answered(author):
+            tid = kb.create_task(conn, title="ask", assignee="coder")
+            assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
+            kb.add_comment(conn, tid, author, "APOLLO RULED: A")
+            return tid
+
+        before = answered("ace")
+        for _ in range(2):      # a second rollback does not move the boundary
+            rec.switch(home, actors="shadow" if "shadow" in first else "on")
+            if first == "backfill":
+                kanban_actors.backfill(conn, apply=True)
+            else:
+                kb.add_comment(conn, before, "coder", "note")
+            rec.switch(home, actors="off")
+            during = answered("ace")
+            assert policy.find_ruled_parent(conn, [during]) and kb._ruled_since_block(conn, during)
+            rec.switch(home, actors="on")
+            assert policy.find_ruled_parent(conn, [before]) and kb._ruled_since_block(conn, before)
+            assert not policy.find_ruled_parent(conn, [during]) and not kb._ruled_since_block(conn, during)
+
+
+@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "- records", "[]", "records", "0", "one failed read"])
 def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, monkeypatch, outage):
     """Prism 4ec11789ed44, c24022210441, 3944fed65729: the switch reads off then, and with no stamp the comment read as
     one from before it."""
@@ -491,6 +521,19 @@ def test_a_childs_note_on_another_card_wakes_its_owner(home, monkeypatch):
         for mode in ("off", "shadow", "on"):
             assert not owner_wake.machine_comment(
                 "coder (subagent)", "another-session", conn=conn, task_id=tid, comment_id=cid, mode=mode)
+
+
+def test_a_note_by_a_child_of_a_machine_wakes_the_owner(home):
+    """Prism 764a11af9dca: ``kanban (subagent)`` is not the kernel's own note."""
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="parked")
+        for author, quiet in (("kanban (subagent)", False), ("[grant:g-0123456789abcdef] kanban (subagent)", False),
+                              ("unverified:kanban (subagent)", True), ("kanban", True)):
+            cid = kb.add_comment(conn, tid, author, "note")
+            assert conn.execute("SELECT actor_kind FROM task_comments WHERE id=?", (cid,)).fetchone()[0] == "automation"
+            assert [owner_wake.machine_comment(author, "another-session", conn=conn, task_id=tid, comment_id=cid, mode=mode)
+                    for mode in ("off", "shadow", "on")] == [quiet] * 3, author
 
 
 def stamped_comment(conn, author, kind, proof, run_id=None):

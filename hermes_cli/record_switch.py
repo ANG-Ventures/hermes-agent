@@ -48,7 +48,7 @@ _BOARD_NAMES = frozenset(NAMES)
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
-_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, or a bad ``records``
+_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, a list or a word, or a bad ``records``
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
 RECHECK_S = 0.1
@@ -123,7 +123,10 @@ def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False)
         _CACHE[path] = (now, sig, cached[2])
         return cached[2]
     try:
-        out = _parse(read_config(Path(path)).get("records"))
+        doc = read_config(Path(path))
+        if not isinstance(doc, dict):
+            _log.warning("%s is not a mapping; every record switch reads off", path)
+        out = _parse(doc.get("records")) if isinstance(doc, dict) else _UNREAD
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- off is the safe mode; logged below. The backend's outage is a SystemExit
         # Not cached: a transient failure must not keep a writer off (Prism b487ee6273cb).
         _CACHE.pop(path, None)
@@ -185,8 +188,13 @@ def _frozen(config_json: str) -> Mapping[str, Mode]:
 
 def _board_owner_config(path: Path) -> Any:
     from hermes_cli import kanban_db as kb
+    from hermes_cli.config_backend import read_config_doc
 
-    return kb._board_home_config_raw(path)
+    found = kb._board_home_config_raw(path)
+    if found:
+        return found
+    doc = read_config_doc(path)   # the read above answers {} for a file that is a list or a word, as for an empty one
+    return {} if doc is None else doc
 
 
 def _profile_config(path: Path) -> Any:

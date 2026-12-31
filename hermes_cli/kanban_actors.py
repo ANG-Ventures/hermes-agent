@@ -19,7 +19,7 @@ from functools import lru_cache
 from typing import NamedTuple, Optional
 
 from hermes_constants import named_profile_is_live
-from hermes_cli import kanban_records as records, record_switch
+from hermes_cli import kanban_records as records, kanban_records_schema as schema, record_switch
 
 _log = logging.getLogger(__name__)
 
@@ -292,6 +292,8 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
     if mode == "off" or (mode is None and proof != "none"):
         return
     try:
+        if mode is not None:
+            schema.note_stamping(conn, comment_id)
         actor = resolve(author)
         # The CLI also associates human comments with a claimed review run.
         # Keep that link on the row without mistaking it for a worker.
@@ -347,6 +349,8 @@ def backfill(conn, *, apply=False):
         for table in ("tasks", "task_comments", "task_events", "task_runs", "board_identity"):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
+        if apply:
+            schema.note_stamping(conn)
         events = {}
         # Import copies the entire archive before appending markers in one
         # transaction. The boundary is board-wide, including for later cards.

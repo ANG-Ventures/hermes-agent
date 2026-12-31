@@ -5788,7 +5788,7 @@ def _has_ruling(conn, task_id, n, *, typed):
     columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     unread = None
     for r in conn.execute(
-        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        f"SELECT id, author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5802,7 +5802,7 @@ def _has_ruling(conn, task_id, n, *, typed):
             return True
         if r["actor_proof"] is None:
             # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
-            if _krs.is_default_board(conn):
+            if _krs.label_was_the_rule(conn, r["id"]):
                 return True
             continue
         # A missing registry may describe a claim via FALLBACK, but cannot
