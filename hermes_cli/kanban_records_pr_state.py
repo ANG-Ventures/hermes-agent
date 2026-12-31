@@ -277,7 +277,7 @@ def links_db(c):
     return db
 
 
-def _link(c, source, target, by, proof, *, local=False, again=True):
+def _link(c, source, target, by, proof, *, local=False, again=True, head=None):
     """The id of the new link, or None when the board has it. ``again=False``: or had it, and it was ended."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
@@ -285,25 +285,31 @@ def _link(c, source, target, by, proof, *, local=False, again=True):
     if not again and c.execute(f"SELECT 1 FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' "
                                'AND to_repo=? AND to_number=?', (*source, *target)).fetchone():
         return None
-    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
-                         VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
-                     (*source, *target, by, proof, int(time.time())))
+    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
+                         VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
+                     (*source, *target, head, by, proof, int(time.time())))
     return done.lastrowid if done.rowcount else None
 
 
 # What workers write (kanban-worker references/stacked-on-open-parent-pr.md): the parent, the head the branch was cut
 # from, and often a note after it.
-_PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@[0-9a-f]{7,40}\b.*', re.I)
+_PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stacked(parent, sources):
-    """``(child, parent)`` for the card's PRs that a ``#N@sha`` line is about: those in the parent's repo, because a
-    branch is cut from its own repo. When the parent is the card's PR too, only the later ones: a pair of lines in a
-    chain of PRs must not make two PRs wait for each other."""
+def _stack(c, parent, sources, by, proof, *, local, again):
+    """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
+    the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
+    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
     for child in sources:
         target = _key(parent[1] or child[0], parent[2])
-        if child[0] == target[0] and child != target and (target not in sources or child[1] > target[1]):
-            yield child, target
+        if child[0] != target[0] or child == target:
+            continue
+        if target not in sources or child[1] > target[1]:
+            yield _link(c, child, target, by, proof, local=local, again=again, head=parent[3].lower())
+        else:
+            db = 'main' if local else links_db(c)
+            c.execute(f"UPDATE {db}.pr_links SET ended_at=? WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
+                      'AND to_number=? AND to_head IS NOT NULL AND ended_at IS NULL', (int(time.time()), *child, *target))
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
@@ -317,8 +323,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
             _missing_owner(tid)
             continue
         if parent:
-            made += [_link(c, *pair, by, rec._link_proof.get() or proof, local=local, again=again)
-                     for pair in _stacked(parent, sources)]
+            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, again=again)
             continue
         try:
             if len(parts) == 2:
@@ -421,7 +426,11 @@ def link_declared(c, tid):
             if proof == 'operator' or proof == 'worker_run' and implements(c, tid, row['run_id']):
                 _comment_links(c, tid, row['body'], by, proof, again=False)
 
-    _write_links(c, declared, when=lines)
+    if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
+        from hermes_cli.kanban_db_connect import on_commit
+        on_commit(c, lambda: _write_links(c, declared, when=lines))
+    else:
+        _write_links(c, declared, when=lines)
 
 
 # --- PR-only verbs -------------------------------------------------------------------------------

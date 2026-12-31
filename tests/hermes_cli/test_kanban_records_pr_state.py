@@ -541,11 +541,12 @@ def test_parent_line_of_a_card_with_several_prs(home, monkeypatch):
         assert [link[:3:2] for link in _links(c)] == [(12, 11), (13, 11), (13, 12)]
 
 
+@pytest.mark.parametrize('prs_mode', ['shadow', 'on'])
 @pytest.mark.parametrize('mode', ['shadow', 'on'])
 @pytest.mark.parametrize('how', ['opened', 'handback'])
 @pytest.mark.parametrize('board', ['default', 'other'])
-def test_parent_named_before_the_pr_exists(home, monkeypatch, mode, how, board):
-    boards.switch(home, links=mode, prs=mode)
+def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, how, board):
+    boards.switch(home, links=mode, prs=prs_mode)
     if board != 'default':
         kb.create_board(board)
     with kb.connect_closing(board=board) as c, kb.connect_closing() as default:
@@ -606,3 +607,27 @@ def test_lift_for_every_head(home, lifted_before):
         assert [h.reason for h in held(head)] == ['by hand']
     with pytest.raises(SystemExit):
         cli('hold', 'lift', PR)
+
+
+@pytest.mark.parametrize('before', [(), (11,)])
+def test_prs_given_one_by_one_never_wait_for_each_other(home, monkeypatch, before):
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, *before)
+        for n in (11, 12):
+            kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#{n}@{SHA}', run_id=run)
+        c.commit()
+        for n in (11, 12, 13):
+            assert cli('pr-opened', REPO, str(n), '--head-ref', f'builder/{tid}-x') == 0
+        live = 'SELECT number, to_number FROM pr_links WHERE ended_at IS NULL ORDER BY number, to_number'
+        assert [tuple(r) for r in c.execute(live)] == [(12, 11), (13, 11), (13, 12)]
+
+
+def test_an_explicit_link_to_a_later_pr_stays(home):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        assert cli('lands-after', PR, f'{REPO}#12') == 0
+        tid = kb.create_task(c, title='explicit')
+        for n in (11, 12):
+            prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#12@{SHA}')
+        assert [link.to_number for link in state.links(REPO, 11)] == [12]
