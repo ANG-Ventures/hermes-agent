@@ -27,7 +27,7 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
-from .._schema_ddl import DELETED_ROWS_PREFIX
+from .._schema_ddl import DELETED_ROWS_PREFIX, NOT_DELETED_ROW_SQL
 from ._store.after_turn import append_outside_turn
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
@@ -982,7 +982,7 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder):
             with holder._read_ctx() as conn:
-                cur = conn.execute(f"SELECT content, api_content FROM messages WHERE {SPILLOVER_SQL_FILTER}")
+                cur = conn.execute(f"SELECT content, api_content FROM messages WHERE {NOT_DELETED_ROW_SQL} AND {SPILLOVER_SQL_FILTER}")
                 while rows := cur.fetchmany(2000):
                     yield from ((content, api_content) for content, api_content in rows)
 

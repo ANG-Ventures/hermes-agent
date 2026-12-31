@@ -490,6 +490,10 @@ class InMemoryMaintenance:
         if gone := [sid for sid in session_ids if self._backend.sessions.get(sid) is None]:
             remove(gone)
 
+    def retire_archives(self, session_ids: Sequence[SessionId]) -> bool:
+        """Its deletes note the archives themselves."""
+        return False
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Its deletes take every message with them."""
         return None

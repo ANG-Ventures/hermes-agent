@@ -19,11 +19,11 @@ from typing import Any, Optional
 from persistence.core.errors import AuthorityRefusal, Conflict, StoreContention
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._schema import _index_healed_rows_for_trigram
-from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
+from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import stamp_message_uid
 
-from .deleted_rows import COPY_CLAIM_PREFIX, STEP_S, drop_rows_set_aside, trigram_needs_session
+from .deleted_rows import STEP_S, drop_rows_set_aside, trigram_needs_session
 from .messages import _execute_transcript_write, _insert_message_rows, _stamp_tool_call_uids
 from .messages_sql import _SET_COUNTERS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
 from .retirement import create_conflict
