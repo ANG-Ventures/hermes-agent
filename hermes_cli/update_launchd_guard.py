@@ -103,7 +103,7 @@ def _born(pid: int) -> str:
     with suppress(OSError, subprocess.TimeoutExpired):
         shown = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=10, check=False, stdin=subprocess.DEVNULL,
-                               env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+                               env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "TZ": "UTC"})
         return " ".join((shown.stdout or "").split())
     return ""
 
