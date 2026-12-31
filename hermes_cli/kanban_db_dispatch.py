@@ -1942,11 +1942,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         # ``gave_up`` on top of the ``timed_out`` already emitted.
         if cur.rowcount == 1:
             _record_task_failure(
-                conn, tid,
-                error=error,
-                outcome="timed_out",
-                release_claim=False,
-                end_run=False,
+                conn, tid, error=error, outcome="timed_out",
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
     if read_error is not None:
@@ -2008,11 +2005,13 @@ def detect_stale_running(
         tid = row["id"]
         lock = row["claim_lock"] or ""
 
+        owner_window = _kb._worker_owner_window(conn, tid, pid, row["current_run_id"])
+        if _kb._claim_moved(conn, row):
+            continue    # a beat or a new run since the SELECT (each earlier kill waits up to 5 s): judged next tick
         # Terminate the worker if it's still host-local.
         termination = _kb._terminate_reclaimed_worker(
             pid, lock, signal_fn=signal_fn, conn=conn, task_id=tid,
-            run_id=row["current_run_id"],
-            owner_window=_kb._worker_owner_window(conn, tid, pid, row["current_run_id"]),
+            run_id=row["current_run_id"], owner_window=owner_window,
             started_at=_kb._row_get(row, "worker_started_at"),
         )
 
@@ -2626,8 +2625,8 @@ def detect_crashed_workers(
     # clean-exit-but-still-running case, which is accounted against its
     # own bounded violation streak instead of the unified failure
     # counter (see the post-txn loop below).
-    crash_details: list[tuple[str, int, str, bool, str, Optional[str]]] = []
-    # (task_id, pid, claimer, protocol_violation, error_text, stderr_tail)
+    crash_details: list[tuple[str, int, str, bool, str, Optional[str], Optional[int]]] = []
+    # (task_id, pid, claimer, protocol_violation, error_text, stderr_tail, run_id)
     dead: list[tuple] = []  # (row, pid, exit_kind, exit_code) for every dead pid
     cohort_dead: list[str] = []
     system_interrupted: list[str] = []
@@ -3101,7 +3100,7 @@ def detect_crashed_workers(
                     crash_details.append(
                         (row["id"], pid, row["claim_lock"],
                          protocol_violation, error_text,
-                         event_payload.get("stderr_tail"))
+                         event_payload.get("stderr_tail"), run_id)
                     )
     # Outside the main txn: account each crashed task and maybe trip the
     # breaker (the retried task transitions to blocked with a ``gave_up`` event
@@ -3123,7 +3122,7 @@ def detect_crashed_workers(
     if crash_details:
         # Fingerprint errors to detect systemic failures.
         _fp_counts: dict[str, int] = {}
-        for _, _, _, _, err_text, _ in crash_details:
+        for _, _, _, _, err_text, _, _ in crash_details:
             fp = _error_fingerprint(err_text)
             _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
         for (
@@ -3131,8 +3130,7 @@ def detect_crashed_workers(
             pid,
             claimer,
             protocol_violation,
-            error_text,
-            stderr_tail,
+            error_text, stderr_tail, run_id,
         ) in crash_details:
             if protocol_violation:
                 streak, identical = _kb._protocol_violation_history(conn, tid)
@@ -3197,8 +3195,7 @@ def detect_crashed_workers(
                     outcome="crashed",
                     failure_limit=violation_limit,
                     force_trip=True,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra=violation_extra,
                 )
                 if tripped:
@@ -3215,8 +3212,7 @@ def detect_crashed_workers(
                     outcome="provider_rejected",
                     failure_limit=_PROVIDER_REJECTED_FAILURE_LIMIT,
                     force_trip=_rej_streak >= _PROVIDER_REJECTED_FAILURE_LIMIT,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra={"pid": pid, "claimer": claimer, "provider_rejected": True,
                                          "provider_rejected_streak": _rej_streak,
                                          "liveness": liveness.get(tid)},
@@ -3231,8 +3227,7 @@ def detect_crashed_workers(
                     error=error_text,
                     outcome="crashed",
                     force_trip=True,
-                    release_claim=False,
-                    end_run=False,
+                    release_claim=False, end_run=False, closed_run_id=run_id,
                     event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True,
                                          "liveness": liveness.get(tid)},
                 )
@@ -3249,12 +3244,9 @@ def detect_crashed_workers(
             if stderr_tail:
                 failure_payload["stderr_tail"] = stderr_tail
             tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
+                conn, tid, error=error_text, outcome="crashed",
                 failure_limit=1 if is_systemic else None,
-                release_claim=False,
-                end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra=failure_payload,
             )
             if tripped:
@@ -3359,6 +3351,7 @@ def _record_task_failure(
     infrastructure: bool = False,
     run_metadata_extra: Optional[dict] = None,
     expected_run_id: Optional[int] = None,
+    closed_run_id: Optional[int] = None,
     precondition: Optional[Callable[[sqlite3.Connection], bool]] = None,
     restore_origin: Optional[tuple] = None,
 ) -> bool:
@@ -3385,6 +3378,7 @@ def _record_task_failure(
       run with the appropriate outcome. This just increments the
       counter; if the breaker trips, the task is re-transitioned
       into ``blocked`` and a ``gave_up`` event is emitted.
+      With ``closed_run_id``, a newer run voids the count (returns None).
 
     ``event_payload_extra`` merges into the ``gave_up`` event payload
     when the breaker trips, so callers can include outcome-specific
@@ -3420,6 +3414,12 @@ def _record_task_failure(
         # transaction, so a successor run that claimed it meanwhile is never reset (Prism 606e8aff45d3).
         if expected_run_id is not None and (row["status"] != "running"
                                             or row["current_run_id"] != int(expected_run_id)):
+            return None
+        # ``closed_run_id``: the caller ended this run in an EARLIER transaction. A claim fits in between, and the
+        # card, its counter and its breaker then belong to that successor, also after the successor has ended.
+        if closed_run_id is not None and conn.execute(
+                "SELECT 1 FROM task_runs WHERE task_id=? AND id>? LIMIT 1", (task_id, int(closed_run_id))).fetchone():
+            _kb._log.info("kanban: late %s of %s run %s not counted: a newer run exists", outcome, task_id, closed_run_id)
             return None
         # ``precondition``: a caller-owned re-check that must hold UNDER this write lock
         # (t_bf2c4ade: admit releases its own claim only while the run has no worker evidence).
