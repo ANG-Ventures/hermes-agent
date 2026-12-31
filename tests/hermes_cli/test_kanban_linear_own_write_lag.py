@@ -635,6 +635,28 @@ def test_a_move_back_is_not_written_over_after_a_failed_read_back(small):
     assert b.fake.issues[b.iid]["state"] == "state-scheduled"
 
 
+def test_a_title_after_a_failed_read_back_is_taken_in_once_our_record_shows(small):
+    """Prism 99df37d09006: our send was of the status alone, so a title changed since is theirs to import and no conflict."""
+    b = small
+    _unread(b, "complete", b.card, "--summary", "synthetic")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    step = b.sync()
+    assert b.held == [] and b.local[0] == b.issue[0] == HUMAN, step
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []) and b.issue[0] == HUMAN, step
+
+
+def test_a_move_back_beside_our_record_is_not_written_over_after_a_failed_read_back(small):
+    b = small
+    _unread(b, "complete", b.card, "--summary", "synthetic")
+    b.fake.person_edit(b.iid, state="state-scheduled")
+    n = len(b.sent("IssueUpdate"))
+    for _ in range(2):
+        step = b.sync()
+        assert b.held == ["status_request local=done linear=Scheduled"] and len(b.sent("IssueUpdate")) == n, step
+    assert b.fake.issues[b.iid]["state"] == "state-scheduled"
+
+
 def test_a_failed_read_back_alone_costs_one_run(small):
     """Our record shows in the next run: it ends the wait, and a later comment's write of that record starts none."""
     b = small

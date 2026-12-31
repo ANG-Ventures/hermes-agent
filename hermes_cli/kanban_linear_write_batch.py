@@ -115,6 +115,8 @@ class WriteBatch:
             if landed and not unread:   # so what we sent is the baseline: one from before it is a person's undo
                 self.conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash, sent_hash = NULL "
                                   "WHERE card = ? AND sent_hash IS NOT NULL", (rev.key,))
+        if landed and unread:   # nothing says what the issue took: the card is judged as one that never waited
+            return None
         if remote is None or remote.get("status_request") or lo._matches(remote, rev.payload, lo._loose(self.conn, rev)):
             return None
         held = person.edits(self.conn, rev, remote) if landed else []
