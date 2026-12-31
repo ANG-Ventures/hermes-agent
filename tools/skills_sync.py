@@ -600,7 +600,11 @@ def _rmtree_writable(path: Path) -> None:
         for p in (os.path.dirname(fpath), fpath):
             with suppress(OSError):
                 os.chmod(p, stat.S_IRWXU)
-        func(fpath)
+        if func is os.open:  # an unreadable directory: rmtree skips it after this hook, so delete it here
+            os.close(os.open(fpath, os.O_RDONLY))  # still unreadable: raise, do not recurse
+            shutil.rmtree(fpath, onerror=_on_error)
+        else:
+            func(fpath)
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=_on_error)
     else:

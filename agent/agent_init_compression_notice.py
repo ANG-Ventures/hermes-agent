@@ -107,7 +107,7 @@ def _codex_gpt55_autoraise_notice_seen(autoraise: dict[str, Any]) -> bool:
     try:
         current = _codex_gpt55_autoraise_notice_state(autoraise)
         return _codex_gpt55_autoraise_notice_marker().read_text(
-            encoding="utf-8"
+            encoding="utf-8-sig"
         ).strip() == current
     except (OSError, KeyError, TypeError, ValueError):
         return False

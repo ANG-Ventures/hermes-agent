@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from fabric.contracts import wire
 from fabric.lease import HolderWord, sleep_counting_clock
 from gateway.relay.holder_switch import discord_holder
+from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 
 HOLD_OP = "fabric_hold"
 #: Spec 4.3: a session host that loses the holder link for this long stops and releases its lease.
@@ -110,23 +111,30 @@ class SendOnce:
     Not covered: a reply the delivery ledger sends again later ("Recovered reply") is another send with a key
     of its own."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        #: chat id -> the message that holds the cut beginning of a streamed reply and how that reply starts,
+        #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``).
+        self._cut_beginnings: dict[str, tuple[str, str]] = {}
+
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
         send = super()._send_with_retry  # ty: ignore[missing-attribute]  # the adapter's, after this mixin
         if _send_key.get() is not None or discord_holder() is None:
             return await send(*args, **kwargs)
         token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
         try:
+            chat_id = args[0] if args else kwargs.get("chat_id")
+            cut = self._cut_beginning_of(chat_id, args[1] if len(args) > 1 else kwargs.get("content"))
             result = await send(*args, **kwargs)
             unknown = result if _outcome_unknown(result) else None
             if unknown is None and not _no_link(result):
-                return result
+                return await self._cut_beginning_removed(chat_id, cut, result)
             while time.monotonic() < until and await self._link_again(until - time.monotonic()):
-                logger.warning("relay: a reply to %s %s; sent again under its key",
-                               args[0] if args else kwargs.get("chat_id"),
+                logger.warning("relay: a reply to %s %s; sent again under its key", chat_id,
                                "found no link to the holder" if _no_link(result) else "got no answer from the holder")
                 result = await send(*args, **kwargs)
                 if result.success:
-                    return result
+                    return await self._cut_beginning_removed(chat_id, cut, result)
                 if unknown is None and _outcome_unknown(result):
                     unknown = result
                 await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
@@ -134,6 +142,62 @@ class SendOnce:
             return unknown or result
         finally:
             _send_key.reset(token)
+
+    @property
+    def SPLITS_OVERSIZED_FINAL_EDIT(self) -> bool:
+        """Behind a holder the gateway's last edit of a reply carries all of it (``edit_message``), so a reply
+        whose stream was cut is finished in the message it began."""
+        return discord_holder() is not None
+
+    async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False,
+                           metadata: Optional[dict[str, Any]] = None) -> Any:
+        """The adapter's edit. Behind a holder, the gateway's edit that finishes a streamed reply
+        (``FINISHING_STREAMED_REPLY``; the stream's own edits are not it) says that it is the last, so the
+        holder's adapter posts what does not fit the message as continuations instead of refusing it, and one
+        that found no link, or got no answer, is made again when the link is there, for ``SEND_AGAIN_S`` (an
+        edit shows the same text however often it is made, and the holder posts its continuations once, by the
+        edit's key). A link drop used to leave the cut beginning in the chat, and the whole reply was then
+        posted beside it. Given up after that time, or answered with only a part of the reply shown (Discord
+        refused a continuation), the message is noted: the reply is sent whole next, and the noted message is
+        removed when that is posted."""
+        edit = self._edit_once  # ty: ignore[unresolved-attribute]  # the adapter's one edit frame
+        if not (finalize and FINISHING_STREAMED_REPLY.get()) or discord_holder() is None:
+            return await edit(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+        token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
+        try:
+            result = await edit(chat_id, message_id, content, finalize=True, metadata=metadata)
+            while (not result.success and (_not_connected(result.error) or _no_answer(result.error))
+                   and time.monotonic() < until and await self._link_again(until - time.monotonic())):
+                logger.warning("relay: the edit that finishes a reply to %s found no link to the holder; made "
+                               "again", chat_id)
+                result = await edit(chat_id, message_id, content, finalize=True, metadata=metadata)
+                if not result.success:
+                    await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
+        finally:
+            _send_key.reset(token)
+        if not result.success and (_not_connected(result.error) or _no_answer(result.error) or _part_shown(result)):
+            self._cut_beginnings[str(chat_id)] = (str(message_id), _start(content))  # the reply is sent whole next
+        return result
+
+    def _cut_beginning_of(self, chat_id: Any, content: Any) -> Optional[str]:
+        """The noted message the reply *content*, now sent to *chat_id*, takes the place of: its note is spent,
+        posted or not. Another reply to that chat (another turn's, a notice) is not that reply and takes none."""
+        message_id, start = self._cut_beginnings.get(str(chat_id), (None, ""))
+        if message_id is None or _start(content) != start:
+            return None
+        del self._cut_beginnings[str(chat_id)]
+        return message_id
+
+    async def _cut_beginning_removed(self, chat_id: Any, cut: Optional[str], result: Any) -> Any:
+        """*result*, of a reply sent to *chat_id*. When it was posted and the chat still shows *cut*, the
+        beginning of a streamed reply whose finishing edit was given up (a link down longer than
+        ``SEND_AGAIN_S``), that beginning is deleted: the reply just posted is the whole of it. Not posted, the
+        beginning stays, and no later reply removes it: it is all the chat shows of that reply."""
+        if result.success and cut is not None:
+            if not await self.delete_message(str(chat_id), cut):  # ty: ignore[unresolved-attribute]  # the adapter's
+                logger.warning("relay: the cut beginning %s of a reply to %s was not removed; the whole reply "
+                               "is posted beside it", cut, chat_id)
+        return result
 
     @staticmethod
     def _is_timeout_error(error: Optional[str]) -> bool:
@@ -166,6 +230,17 @@ def _not_connected(error: Optional[str]) -> bool:
     return "relay transport not connected" in str(error or "").lower()
 
 
+def _part_shown(result: Any) -> bool:
+    """The holder's answer to a last edit that shows only a part of the reply."""
+    raw = getattr(result, "raw_response", None)
+    return isinstance(raw, Mapping) and bool(raw.get("partial_overflow"))
+
+
+def _start(content: Any) -> str:
+    """How a reply starts: what ties the whole reply being sent to the cut beginning noted for it."""
+    return str(content or "").lstrip()[:80]
+
+
 def _no_link(result: Any) -> bool:
     return not result.success and _not_connected(result.error)
 
@@ -177,11 +252,15 @@ def _outcome_unknown(result: Any) -> bool:
 
 
 def framed(adapter: Any, action: dict) -> dict:
-    """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one
-    (:class:`SendOnce`), and with the frame header when the adapter has a holder link."""
-    key = _send_key.get()
-    if key is not None and action.get("op") == "send":
+    """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one, ``finalize``
+    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), and with the frame header
+    when the adapter has a holder link."""
+    key, op = _send_key.get(), action.get("op")
+    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and discord_holder() is not None
+    if key is not None and (op == "send" or finishing):
         action = {**action, "send_key": key}
+    if finishing:
+        action = {**action, "finalize": True}
     link = getattr(adapter, "holder_link", None)
     header = link.header(action) if link is not None else None
     return action if header is None else {**action, "frame_header": header}

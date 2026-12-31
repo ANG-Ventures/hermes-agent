@@ -154,3 +154,24 @@ def test_child_connection_is_query_only_even_after_comment(monkeypatch, tmp_path
         authors = [c.author for c in kb.list_comments(conn, tid)]
     assert row["status"] != "done"
     assert authors == ["apollo (subagent)"]
+
+
+def test_a_childs_comment_leaves_a_writable_connection_writable(monkeypatch, tmp_path):
+    """A spawned descendant may write a board outside its fence. One comment there made its connection read-only, and
+    every later write on it failed with "attempt to write a readonly database"."""
+    fenced, own = tmp_path / "fenced", tmp_path / "own"
+    fenced.mkdir()
+    own.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(own))
+    for name in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", str(fenced))
+    (own / "config.yaml").write_text("records:\n  conversations: 'shadow'\n  card_homes: 'shadow'\n", encoding="utf-8")
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", session_id="operator:apollo", session_explicit=True)
+        assert kb.set_task_session(conn, tid, None)
+        assert kb.backfill_unhomed(conn) == [tid]    # its comment is in the transaction that empties the home
+        assert conn.execute("SELECT home_kind FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "none"
+        assert kb.complete_task(conn, tid, summary="done")

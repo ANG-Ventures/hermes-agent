@@ -1552,25 +1552,23 @@ class SessionsUnreadable(RuntimeError):
 
 
 def _session_row(session_id: str) -> tuple[str, Optional[dict]]:
-    """``(profile, state.db row)`` of a session, from the first profile that has it. Raises ``SessionsUnreadable`` when
-    none has it and one could not be asked."""
-    from persistence_assembly import open_persistence_reader
+    """``(profile, its source and session_key)`` of a session, from the first profile that has it. Raises
+    ``SessionsUnreadable`` when none has it and one could not be asked."""
     from hermes_cli.profiles import get_profile_dir, list_profile_names
 
     broken: list[str] = []
     for name in list_profile_names():
-        home = Path(get_profile_dir(name))
-        if not (home / "state.db").is_file():
+        path = Path(get_profile_dir(name)) / "state.db"
+        if not path.is_file():
             continue
         try:
-            with open_persistence_reader(home, record_init_error=False) as store:
-                record = store.sessions.get(session_id)
-        except Exception as exc:  # health: allow BLE001 -- one profile's broken store must not hide the others; logged
+            row = _kb.peek_session(path, session_id, "source, session_key")
+        except (sqlite3.Error, OSError) as exc:   # one profile's broken store must not hide the others
             _kb._log.warning("kanban records: %s: the sessions of profile %s are unreadable (%s)", HOMES, name, exc)
             broken.append(name)
             continue
-        if record is not None:
-            return name, record.as_session_row()
+        if row is not None:
+            return name, {"source": row[0], "session_key": row[1]}
     if broken:
         raise SessionsUnreadable(f"session {session_id} may be in a profile that cannot be read: {', '.join(broken)}")
     return "", None
@@ -1582,8 +1580,6 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
     here (``create``), unless ``records.conversations`` is off. *calling*: the session is the caller's own, so when two
     chats run it, it is the one that calls, not the one that resumed it last. Raises ``ConversationStoreUnavailable`` and
     ``SessionsUnreadable``."""
-    from gateway.config import Platform
-    from gateway.session import SessionSource
     from gateway.session_policy import SURFACES
     from session_keys import profile_from_session_key
     from hermes_cli import conversations, record_switch
@@ -1608,9 +1604,13 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
         if found := conversations.of_key(key, profile=named if named and named != "default" else profile):
             return found
     if row and row["source"] in {*SURFACES, "local", "desktop"} and record_switch.mode("conversations") != "off":
+        if not create:
+            return _NEW_CONVERSATION
+        from gateway.config import Platform   # here: gateway.session loads the agent, 0.4 s of a `kanban create`
+        from gateway.session import SessionSource
+
         return conversations.upsert(SessionSource(platform=Platform.LOCAL, chat_id="cli", chat_type="dm"),
-                                    profile=profile, session_key=None, session_id=session_id
-                                    ) if create else _NEW_CONVERSATION
+                                    profile=profile, session_key=None, session_id=session_id)
     if lost is not None:
         raise lost
     return None
@@ -1814,6 +1814,7 @@ def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, 
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    from hermes_cli import record_switch
     from hermes_cli.conversations import ConversationStoreUnavailable
 
     p = argparse.ArgumentParser(prog="python -m hermes_cli.kanban_db_notify")
@@ -1824,6 +1825,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.apply and homes_mode() == "off":
         print(f"records.{HOMES} is off: set it to 'shadow' first, or what happens after the backfill is not recorded",
               file=sys.stderr)
+        return 2
+    if args.apply and record_switch.mode("conversations") == "off":
+        print("records.conversations is off: set it to 'shadow' first, or cards whose chat it does not hold are recorded "
+              "without one", file=sys.stderr)
         return 2
     try:
         with closing(_kbc.connect(board=args.board, readonly=not args.apply)) as conn:
