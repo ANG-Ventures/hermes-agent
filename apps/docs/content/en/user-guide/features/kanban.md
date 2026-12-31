@@ -1322,7 +1322,8 @@ slot, and its 45-minute limit starts when its child starts.
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
-`model.aliases` names for the slot. A one-seat provider whose seat is
+`model.aliases` names for the slot (an alias written without a provider names none).
+Write a provider name in `wake_child.provider`, not `auto`. A one-seat provider whose seat is
 reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
 
