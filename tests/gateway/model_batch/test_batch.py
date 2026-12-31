@@ -316,8 +316,8 @@ async def test_until_reverts_by_itself_also_after_a_restart(rig):
     restarted = ModelBatches(rig.runner, files)
     await restarted.tick()
     await _wait_for(lambda: rig.pinned(a) is None, "the automatic revert")
-    await restarted.settled(await restarted.find(batch.id))
-    assert _states(BatchFiles(files._dir.parent.parent).load()[batch.id]) == {a: "reverted"}
+    # the file: the row in memory says "reverted" a moment before it is saved
+    await _wait_for(lambda: _states(BatchFiles(files._dir.parent.parent).load()[batch.id]) == {a: "reverted"}, "the saved revert")
 
 
 @pytest.mark.asyncio
@@ -401,6 +401,17 @@ async def test_the_slash_command_lists_first_and_moves_only_after_the_answer(rig
     rig.runner.config.platforms[Platform.TELEGRAM].extra.clear()
     refused = await rig.runner._handle_model_batch_command(_event(line, _src(user_id="u2")))
     assert "only this gateway's owner" in refused
+
+
+@pytest.mark.asyncio
+async def test_with_approvals_off_the_slash_command_lists_and_moves_without_asking(rig, monkeypatch):
+    a, b = await rig.two_chats()
+    monkeypatch.setattr(rig.runner, "_read_user_config", lambda: {"approvals": {"mode": "off"}})
+    answer, asked = _slash(rig, monkeypatch, "/model-batch --all-active --model gpt-5.5 --provider openrouter --reason off")
+    assert "started" in await answer and not asked
+    assert rig.sent_with("2 to move")
+    await _wait_for(lambda: rig.sent_with("2 switched"), "the result")
+    assert rig.pinned(a) == rig.pinned(b) == "gpt-5.5"
 
 
 def _slash(rig, monkeypatch, line, user_id=OWNER):
