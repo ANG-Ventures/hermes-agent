@@ -250,6 +250,50 @@ async def test_the_resume_that_answered_first_wins(home):
     assert second.runner._is_telegram_boot_redelivered_duplicate(again, None) is True
 
 
+async def _joined_leftovers(home):
+    """A process died with "long" in work and "tail" fetched; the next one joined the two before their turn."""
+    first = await _life(home)
+    await first.fetch("long", "tail")
+    second = await _life(home)
+    for _work, update, _late in await second.files.leftovers():
+        second.files.dispatching(update["update_id"])
+    head, tail = second.event(1, "long"), second.event(2, "tail")
+    mark_merged(head, tail)
+    return second, head, tail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names_its_update", [False, True])
+async def test_an_answer_to_the_head_is_none_to_the_message_joined_to_it(home, names_its_update):
+    life, joined, tail = await _joined_leftovers(home)
+    assert offered_again(joined) and not answered_meanwhile(life.runner, joined)
+    head = MessageEvent(text="long", source=_source(), message_id="long")
+    if names_its_update:  # the row of a turn that the dead process began
+        head._update_files = joined._update_files[:1]
+    life.record(head, "answer of the resumed turn")
+    assert not answered_meanwhile(life.runner, joined)
+    assert life.runner._is_telegram_boot_redelivered_duplicate(joined, None) is False
+    life.record(MessageEvent(text="tail", source=_source(), message_id="tail"), "answer to tail")
+    assert answered_meanwhile(life.runner, joined)  # each by its own message id
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_keeps_the_file_of_what_was_joined_to_an_answered_message(home):
+    life, joined, _tail = await _joined_leftovers(home)
+    life.held.add("long")
+    life.record = lambda *a, **kw: None  # the turn of the joined message is cut before it wrote anything
+    await life.adapter.handle_message(joined)
+    await async_wait_until(lambda: life.turns, what="the running turn")
+    _Kept.record(life, MessageEvent(text="long", source=_source(), message_id="long"), "answer of the resumed turn")
+    life.drain()
+    for lane in (life.adapter._active_sessions, life.adapter._session_tasks, life.adapter._pending_messages):
+        lane.clear()
+    life.runner._running_agents.clear()
+    await async_wait_until(lambda: "long" not in _on_disk(home), what="the deletion of the answered one")
+    await _looked()
+    assert _on_disk(home) == ["tail"]
+
+
 # ---- a restart that was planned ----
 
 @pytest.mark.asyncio
