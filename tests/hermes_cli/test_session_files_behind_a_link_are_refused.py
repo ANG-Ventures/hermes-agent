@@ -20,10 +20,13 @@ import persistence_assembly
 from hermes_cli import backup_links, backup_restore, profile_transfer, profiles, profiles_export_scrub
 from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, run_quick_backup
 from persistence.sqlite.admin import session_file
+from tests.hermes_cli import test_backup_session_files as shared
 from tests.hermes_cli.test_backup_session_file_identity import _after_the_copy_of_state_db, _fixture_of
 from tests.hermes_cli.test_backup_session_files import (  # noqa: F401 -- fixtures, the lab among them
-    ALL, _backup, _copy_texts, _heated, _plain, home, root, session_files_lab)
+    ALL, _backup, _copy_texts, _heated, _plain, session_files_lab)
 from tests.hermes_cli.test_session_files_write_in import _archive, _import, _no_real_gateway_service  # noqa: F401
+
+home, root = shared.home, shared.root  # fixtures: bound here, since an imported name that is also an argument reads as unused
 
 pytestmark = pytest.mark.platforms("posix")
 RULE = "session files must live inside the home; links are not supported"

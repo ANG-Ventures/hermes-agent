@@ -29,12 +29,12 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import (
-    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, kept_incomplete,
+    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _census_gate, _find_corrupt_members, kept_incomplete,
     KEPT_INCOMPLETE_NAME, manual_backup_destination, publish_private_tree, salvage_path)
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_leave_out import manifest_record, names_to_leave_out, say_left_alone
+from hermes_cli.backup_leave_out import left_out_record, manifest_record, names_to_leave_out, print_left_out, say_left_alone
 from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
@@ -49,7 +49,7 @@ from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
 
 from hermes_cli.backup_links import drop_when_linked, linked_session_files, linked_store_errors, linked_while_copied, refuse_linked_session_files
 from hermes_cli.backup_restore import (
-    ExternalPlan, external_restore_roots, left_out_record, print_left_out,
+    ExternalPlan, external_restore_roots,
     _count_cron_jobs,
     _count_kanban_rows,
     _count_session_rows,
@@ -1087,43 +1087,6 @@ def run_backup(args) -> bool:
     except _PairArchiveError as exc:  # the partial zip was discarded; nothing published
         print(f"Error: {exc}. No archive written.")
         raise SystemExit(1) from exc
-
-
-def _census_gate(files_to_add, census_out: str, gate_cmd: Optional[str]) -> None:
-    """Write the would-carry census of THIS scan and let an external gate refuse the run before the zip opens.
-
-    t_5bea54fb: the fleet runner's growth tripwire used to walk the tree itself and then let this command walk it
-    again (>15 min each at load ~220). Reusing the scan's own list makes it one walk. Census shape (consumed by
-    fleet-backup-rehome scripts/lib/full-tier-preflight.py --census-json): {"files", "bytes", "dirs":
-    {"<dir, depth <= 2>": [files, bytes]}, "at"}. The gate is a command line run with no shell; its exit status
-    is propagated as this command's exit status when nonzero (75 = refused, EX_TEMPFAIL), and no archive is made.
-    """
-    dirs: dict = {}
-    files = size = 0
-    for abs_path, rel in files_to_add:
-        try:
-            st = os.lstat(abs_path)
-        except OSError:
-            continue
-        files += 1
-        size += st.st_size
-        parts = Path(rel).parts[:-1]
-        for d in range(min(2, len(parts)) + 1):
-            acc = dirs.setdefault("/".join(parts[:d]) or ".", [0, 0])
-            acc[0] += 1
-            acc[1] += st.st_size
-    tmp = f"{census_out}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"files": files, "bytes": size, "dirs": dirs, "at": int(time.time())}, f)
-    os.replace(tmp, census_out)
-    print(f"Census: {files} files, {size} bytes -> {census_out}")
-    if not gate_cmd:
-        return
-    import shlex
-    rc = subprocess.run(shlex.split(gate_cmd), check=False).returncode
-    if rc != 0:
-        print(f"Census gate refused the backup (exit {rc}); no archive written.")
-        raise SystemExit(rc)
 
 
 def _run_backup_locked(args, hermes_root: Path) -> bool:

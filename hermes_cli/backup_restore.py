@@ -34,7 +34,7 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, PROFILE_HISTORY_STORES, external_lands_on_proxy_token, is_import_staging
+from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, external_lands_on_proxy_token, is_import_staging
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
@@ -475,8 +475,8 @@ def keeping_copy(src: Path) -> Iterator[None]:
     try:
         yield
     except BaseException:
-        folded = _FOLDED.get()
-        for place in [place for place in folded or () if place.parents[2] == src.parent]:
+        folded = _FOLDED.get() or {}
+        for place in [place for place in folded if place.parents[2] == src.parent]:
             del folded[place]
         raise
 
@@ -1225,35 +1225,6 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> b
         return False
 
 
-_LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
-
-
-def left_out_record(hermes_root: Path) -> bytes:
-    """The conversation stores a full backup of *hermes_root* leaves out, as the archive's zip comment; ``b""`` for
-    none. A comment, not a member: every release's import would write a member into the restored home.
-
-    Unprintable characters are escaped: raw ``PK\\x05\\x06`` in a comment reads as the zip's end record, and the
-    whole archive is then refused."""
-    stores = sorted(path.relative_to(hermes_root).as_posix() for name in PROFILE_HISTORY_STORES
-                    for path in hermes_root.glob(f"profiles/[!.]*/{name}") if path.is_file())
-    lines = ("".join(c if c.isprintable() else ascii(c)[1:-1] for c in store) for store in stores)
-    return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
-
-
-def print_left_out(record: bytes, limit: int | None = 10) -> None:
-    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
-    named before the list points at the archive; None names them all, for an archive the user will not have."""
-    header, *stores = record.decode("utf-8", "replace").split("\n")
-    if header != _LEFT_OUT_HEADER:
-        return
-    print(f"\n  {header} ({len(stores)} file(s)):")
-    for store in stores[:limit]:
-        print(f"    {sanitize_command_for_display(store)}")
-    if limit is not None and len(stores) > limit:
-        print(f"    ... and {len(stores) - limit} more (full list: unzip -z <archive>)")
-    print("  Copy a profile's chats on the source machine with: hermes -p <name> backup --quick")
-
-
 def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
     """Check that a zip looks like a Hermes backup.
 
@@ -1961,7 +1932,8 @@ def _import_db_member_exclusive(
         restore_file_owner(target, owner)
         restore_file_mode(target, mode)
         if left := set_replaced_aside(target, replaced):
-            whole.imported(member)  # it IS in the home, with the files it names folded in: none of them is carried
+            if whole is not None:
+                whole.imported(member)  # it IS in the home, with the files it names folded in: none of them is carried
             raise OSError(f"it was replaced; {'; '.join(left)}")
         return count_staged(staged) if count_staged else None
     finally:

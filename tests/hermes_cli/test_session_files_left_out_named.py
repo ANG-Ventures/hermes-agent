@@ -15,9 +15,12 @@ from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
 from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX
 from persistence.sqlite.admin import session_file, session_move
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.hermes_cli import test_session_files_write_in as shared
 from tests.hermes_cli.test_session_files_write_in import (  # noqa: F401 -- fixtures, the lab among them
     _archive, _copy, _heated, _import, _listed, _named, _no_real_gateway_service, _old_snapshot, _opened, _place,
-    _replaced, _texts, _written, home, session_files_lab)
+    _replaced, _texts, _written, session_files_lab)
+
+home = shared.home  # fixtures: bound here, since an imported name that is also an argument reads as unused
 
 
 def _rel(home) -> str:

@@ -23,8 +23,11 @@ import persistence_assembly
 from hermes_cli import backup, backup_restore, profile_transfer, profiles
 from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot
 from persistence.sqlite.admin import session_file
+from tests.hermes_cli import test_backup_session_files as shared
 from tests.hermes_cli.test_backup_session_files import (  # noqa: F401 -- fixtures, the lab among them
-    ALL, INSERT, _backup, _copy_texts, _file_texts, _heated, _manifest, _plain, _rel, _written, home, root, session_files_lab)
+    ALL, INSERT, _backup, _copy_texts, _file_texts, _heated, _manifest, _plain, _rel, _written, session_files_lab)
+
+home, root = shared.home, shared.root  # fixtures: bound here, since an imported name that is also an argument reads as unused
 
 REPO = Path(__file__).parents[2]
 ACKED = "acknowledged after the snapshot"

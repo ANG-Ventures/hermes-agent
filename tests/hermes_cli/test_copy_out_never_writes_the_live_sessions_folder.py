@@ -19,9 +19,12 @@ from hermes_cli import profile_transfer, profiles
 from hermes_cli.backup import create_quick_snapshot
 from persistence.core.errors import CopyNotWhole
 from persistence.sqlite.admin import session_file, session_whole
+from tests.hermes_cli import test_backup_session_files as shared
 from tests.hermes_cli.test_backup_session_file_identity import _carried, _fixture_of
 from tests.hermes_cli.test_backup_session_files import (  # noqa: F401 -- fixtures, the lab among them
-    ALL, _copy_texts, _file_texts, _heated, _home_as_it_is, home, root, session_files_lab)
+    ALL, _copy_texts, _file_texts, _heated, _home_as_it_is, session_files_lab)
+
+home, root = shared.home, shared.root  # fixtures: bound here, since an imported name that is also an argument reads as unused
 
 pytestmark = pytest.mark.platforms("posix")
 EVERY_COMMAND = ["snapshot", "backup", "automatic backup", "pack", "export"]
