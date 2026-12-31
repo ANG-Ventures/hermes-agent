@@ -620,6 +620,33 @@ async def test_a_follow_up_after_an_expired_command_goes_to_its_user_or_nowhere(
     expired.followup.send.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bob_expired", [False, True], ids=["usable", "expired"])
+async def test_a_follow_up_never_skips_another_users_newer_command(held, host, bob_expired):
+    """The frame names the shared session only: with Alice's last command expired, the answer may be Bob's."""
+    events = []
+    host.handle_message = AsyncMock(side_effect=events.append)
+    alice, bob, expired = (slash(held._client.channels[13]) for _ in range(3))
+    bob.id, expired.id = 5556, 5557
+    bob.user = SimpleNamespace(**{**vars(alice.user), "id": alice.user.id + 1})
+    for command in (bob, expired) if bob_expired else (expired,):
+        command.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+    runs = []
+    for count, command in enumerate((alice, bob, expired), 1):
+        runs.append(asyncio.create_task(held._run_simple_slash(command, "/usage")))
+        await async_wait_until(lambda: len(events) == count, what="a command at the gateway")
+    assert len({host._event_session_key(event) for event in events}) == 1
+    sent = await host.send_follow_up(host._event_session_key(events[1]), "discord.interaction_token", "Bob's")
+    assert not sent.success
+    await host.send("13", "for Alice", reply_to="5555")
+    if not bob_expired:
+        await host.send("13", "for Bob", reply_to="5556")
+    await asyncio.gather(*runs)
+    alice.edit_original_response.assert_awaited_once_with(content="for Alice")
+    if not bob_expired:
+        bob.edit_original_response.assert_awaited_once_with(content="for Bob")
+
+
 # ---- a link or a Discord connection that is down --------------------------------------------------------------------
 
 @pytest.fixture

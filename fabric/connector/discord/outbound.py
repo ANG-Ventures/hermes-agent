@@ -248,10 +248,13 @@ class DiscordOutbound:
         return take
 
     async def _follow_up(self, action: Frame) -> dict[str, Any]:
-        # The session's last command, or if that one expired, the one before it from the same user: a thread's session
-        # is shared, and the answer is private to whoever gave the command.
+        # The session's newest command whose token works. A thread's session is shared, the answer is private to whoever
+        # gave the command, and the frame does not say whose it is: any expired command after it must be the same user's.
         given = [c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]]
-        command = next((c for c in given if not c.expired and c.interaction.user.id == given[0].interaction.user.id), None)
+        command = next((c for c in given if not c.expired), None)
+        if command is not None and any(c.interaction.user.id != command.interaction.user.id
+                                       for c in given[:given.index(command)]):
+            command = None
         if command is None or action["kind"] != "discord.interaction_token":
             return _failed("no such capability for this session")
         if command.settle(action["content"]):
