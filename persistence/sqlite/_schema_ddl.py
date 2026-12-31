@@ -832,7 +832,8 @@ SET_ASIDE_PREFIX = "delete.aside.v1:"
 #: the epoch second the value starts with.
 COPY_CLAIM_PREFIX = "create.rows.v1:"
 #: A condition on ``messages``: the row is not of a deleted session. One of a session that is being written is not either,
-#: also when its claim has run out: until a step takes the claim away, its writer can still finish.
+#: also when its claim has run out: until a step takes the claim away, its writer can still finish. What it has yet to write
+#: is not asked about: the chat it copies is its parent, and when that one is deleted the copy fails.
 NOT_DELETED_ROW_SQL = (f"session_id NOT IN (SELECT substr(d.key, {len(DELETED_ROWS_PREFIX) + 1}) FROM state_meta d "
                        f"WHERE d.key >= '{DELETED_ROWS_PREFIX}' AND d.key < '{DELETED_ROWS_PREFIX[:-1]};' AND NOT EXISTS "
                        f"(SELECT 1 FROM state_meta c WHERE c.key = '{COPY_CLAIM_PREFIX}' || substr(d.key, {len(DELETED_ROWS_PREFIX) + 1})))")

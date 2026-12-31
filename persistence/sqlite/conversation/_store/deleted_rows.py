@@ -59,9 +59,7 @@ STALLED_WARN_EVERY_S = 3600.0
 _ASIDE_BUDGET_S = 0.5
 #: Its id after ``SET_ASIDE_PREFIX`` starts with this when the words of the rows are to leave the search indexes too.
 _CLEARED = "cleared:"
-#: Or with this when a copy of the messages lives on elsewhere and names the same files, so that they stay.
-_COPIED = "copied:"
-#: After the count in a deleted chat's mark: the files its messages name are noted already (``retire_archives``), or stay.
+#: After the count in a mark: the files these messages name are noted already (``retire_archives``), or stay.
 _FILES_SETTLED = " files settled"
 #: Ids one write of ``while_gone`` checks and removes the files of.
 _GONE_BATCH = 100
@@ -98,12 +96,12 @@ def set_rows_aside(conn, session_id: str, *, from_id: int = 0, active_only: bool
     it, in a write that runs with ``foreign_keys=False`` -> whether there were any. No trigger and no index of the words is
     involved, so this costs about 0.1 ms a row at 6 KB; ``drop_deleted_rows`` deletes them. *cleared*: their words leave
     the search indexes too. *copied*: the files they name stay."""
-    aside = SET_ASIDE_PREFIX + (_CLEARED if cleared else _COPIED if copied else "") + uuid.uuid4().hex
+    aside = SET_ASIDE_PREFIX + (_CLEARED if cleared else "") + uuid.uuid4().hex
     moved = conn.execute(f"UPDATE messages SET session_id=? WHERE session_id=? AND id >= ?{' AND active = 1' if active_only else ''}",
                          (aside, session_id, from_id)).rowcount
     if not moved:
         return False
-    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, moved))
+    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{_FILES_SETTLED if copied else ''}"))
     if active_only:  # what the trigger messages_display_identity_delete does for the copies that stay
         conn.execute(
             "UPDATE messages SET display_order = (SELECT MIN(peer.id) FROM messages AS peer WHERE peer.session_id = ?1 "
@@ -243,7 +241,7 @@ def _step(conn, limit_s: float, run: _Pass) -> bool:
         run.at = session_id
         conn.execute("DELETE FROM state_meta WHERE key=?", (COPY_CLAIM_PREFIX + session_id,))  # its writer stops there
         mark = conn.execute("SELECT value FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone()[0]
-        files_stay = str(mark).endswith(_FILES_SETTLED) or session_id.startswith(SET_ASIDE_PREFIX + _COPIED)
+        files_stay = str(mark).endswith(_FILES_SETTLED)
         while (row := conn.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id LIMIT 1",
                                    (session_id,)).fetchone()) is not None:
             if not files_stay:
