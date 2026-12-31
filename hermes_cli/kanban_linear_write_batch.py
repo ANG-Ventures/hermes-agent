@@ -91,12 +91,12 @@ class WriteBatch:
         if not self.large and not self.person_edits and self.record_sent.get(iid) == self._record_digest(meta) and (
                 "card", self._sent("card", key=meta["task_id"])) in self._expect:
             with lo._txn(self.conn):
-                li.await_record(self.conn, iid, self.record_sent[iid])
+                li.await_record(self.conn, iid, self.record_sent[iid], "unread")
 
     def _record_behind(self: Any, iid: str, meta: dict) -> bool:
         """The issue waits for a record of ours, and ``meta`` is another one: it says nothing of whose the state is. Not for the
         read-back of the send itself (``record_sent``), which ``lo._own_write_unseen`` judges."""
-        record, waits = li.awaited_record(self.conn, iid)
+        record, waits, _ = li.awaited_record(self.conn, iid)
         return waits and iid not in self.record_sent and record != self._record_digest(meta)
 
     def awaited(self: Any, rev: lo.Revision, remote: Optional[dict], comments: Any) -> Optional[tuple[str, str]]:
@@ -104,7 +104,7 @@ class WriteBatch:
         send would be judged against the record from before that write, and written over a person's undo or our own index.
         None: it waits for nothing, or no longer."""
         iid = self._card_iid(rev.key)
-        record, waits = li.awaited_record(self.conn, iid) if iid else ("", False)
+        record, waits, unread = li.awaited_record(self.conn, iid) if iid else ("", False, False)
         if not record:
             return None
         landed = getattr(remote, "record_seen", None) == (iid, record) and not self.read_late(rev, remote)
@@ -112,7 +112,7 @@ class WriteBatch:
             return lo.PENDING, person.BEHIND
         with lo._txn(self.conn):
             li.end_wait(self.conn, iid)
-            if landed:   # so what we sent is the baseline: one from before it is a person's undo
+            if landed and not unread:   # so what we sent is the baseline: one from before it is a person's undo
                 self.conn.execute("UPDATE kanban_linear_out_text SET hash = sent_hash, sent_hash = NULL "
                                   "WHERE card = ? AND sent_hash IS NOT NULL", (rev.key,))
         if remote is None or remote.get("status_request") or lo._matches(remote, rev.payload, lo._loose(self.conn, rev)):
