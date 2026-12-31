@@ -65,7 +65,7 @@ Hang ceilings:
 | Where | Ceiling | Applies when |
 |---|---|---|
 | owner wait in `_run_single_child` (`_wait_child_turn`) | `delegation.hung_child_seconds` (default 900, floor 60, `0` disables) | always, including `child_timeout_seconds: 0`. A hang is a liveness fault, not a budget. Reaped as `status=timeout`, `timeout_phase=no_progress` |
-| owner wait, before the first model call starts | `delegation.first_call_seconds` (default 600, floor 60, `0` disables) | no model request has gone out yet (`model_call_started`, not the iteration counter). `status=error`, `timeout_phase=before_first_llm_call`; the error names the last step |
+| owner wait, before the first model call starts | `delegation.first_call_seconds` (default 600, floor 60, `0` disables) | no model request has gone out yet (`model_call_started`, not the iteration counter). Counted from the turn's start; no progress event restarts it. `status=error`, `timeout_phase=before_first_llm_call`; the error names the last step |
 | owner wait, `timed_out_running` check | `child_timeout` | `child_timeout_seconds > 0` |
 | late thread (`_supervise_child_future`) | `min(child_timeout, hung_child_seconds)` | `child_timeout_seconds > 0`; the wall cap (`child_max_wall_seconds`) still applies |
 

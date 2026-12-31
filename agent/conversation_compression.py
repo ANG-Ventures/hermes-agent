@@ -3171,7 +3171,10 @@ def _run_summary_dispatch(
     # inactivity-based and a byte-trickling provider hits the stream total ceiling.
     from agent.auxiliary_client import aux_cost_sink, aux_interrupt_protection, aux_progress_hook
     from agent.conversation_compression_deadline import compression_deadline_scope
-    _progress_hook = commit_fence.touch_progress if commit_fence is not None else (lambda: None)
+    def _progress_hook() -> None:
+        agent._model_call_started = True  # a summary token came back: not stuck before a first call
+        if commit_fence is not None:
+            commit_fence.touch_progress()
     # Return leg: cancel frees the owner but the provider daemon streams on to its own larger
     # ceiling; share the host deadline (live: prompt reading pushes it back) so orphans stop with it.
     # A LATE successful summary must not undo the host's timeout cooldown: the

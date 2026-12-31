@@ -33,7 +33,7 @@ class ChildHung(TimeoutError):
 
 
 class NoFirstCall(ChildHung):
-    """The child started no model call and made no progress event for delegation.first_call_seconds."""
+    """The child started no model call within delegation.first_call_seconds."""
 
     status, phase = "error", "before_first_llm_call"
 
@@ -42,7 +42,7 @@ class NoFirstCall(ChildHung):
 
     def describe(self, api_calls: int, step: str) -> str:
         return (
-            f"Subagent had started no model call and made no progress for {self.seconds:g}s "
+            f"Subagent started no model call in {self.seconds:g}s "
             f"(delegation.first_call_seconds). It was stopped. Last step reached: {step}."
         )
 

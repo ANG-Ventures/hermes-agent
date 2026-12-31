@@ -1328,8 +1328,8 @@ def _wait_child_turn(
     ``FuturesTimeoutError`` exactly like ``future.result(timeout=...)``.
     ``hung_seconds`` is the liveness bound, independent of the budget: no
     progress event anywhere in the subtree for that long raises
-    ``ChildHung``. ``delegation.first_call_seconds`` is the same bound while
-    the child has started no model call; it raises ``NoFirstCall``.
+    ``ChildHung``. ``delegation.first_call_seconds`` bounds the time before
+    the child's first model call; it raises ``NoFirstCall``.
     """
     first_call = first_call_seconds()
     if not hung_seconds and not first_call:
@@ -1370,12 +1370,13 @@ def _supervise_child_future(
     the subtree's existing idle time (a just-submitted turn whose agent was
     built long ago, e.g. queued behind max_concurrent_children).
 
-    *first_call* is the ceiling while the child has started no model call:
-    ``("no_first_call", None)``.
+    *first_call* is the limit on the time before the child's first model call:
+    ``("no_first_call", None)``. No progress event restarts it: before the send
+    those are only wait tickers and retries (t_63cca41b).
     """
     poll = max(0.05, min(5.0, ceiling / 4.0))
-    last_sig = _progress_signature(child)
-    last_progress = time.monotonic() - (
+    last_sig, started = _progress_signature(child), time.monotonic()
+    last_progress = started - (
         0.0 if from_now else min(_subtree_idle_seconds(child), ceiling)
     )
     while True:
@@ -1395,11 +1396,11 @@ def _supervise_child_future(
                 # spun forever on a raised TimeoutError).
                 return "done", future.result()
         now = time.monotonic()
+        if first_call and now - started >= first_call and started_no_call(child):
+            return "no_first_call", None
         sig = _progress_signature(child)
         if sig != last_sig:
             last_sig, last_progress = sig, now
-        elif first_call and now - last_progress >= first_call and started_no_call(child):
-            return "no_first_call", None
         elif now - last_progress >= ceiling:
             return "hung", None
 
