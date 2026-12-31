@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from gateway import queue_mgmt
+from gateway import queue_mgmt, written
 
 
 def droppable_goal_turn(runner: Any, event: Any) -> bool:
@@ -37,6 +37,7 @@ def shed_goal_prompt(event: Any) -> None:
     """Cut the ended goal's prompt from a turn kept for the person's message merged into it."""
     prompt = getattr(event, "_goal_prompt", None)
     if prompt and event.text.startswith(prompt):
+        event._written = written.without_first(event, prompt)
         event.text = event.text[len(prompt):].lstrip("\n")
         event._goal_prompt = event._goal_round = None
 

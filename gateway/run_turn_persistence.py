@@ -677,14 +677,19 @@ class GatewayTurnPersistenceMixin:
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
         from gateway.response_filters import persisted_user_metadata_for_event
-        from gateway.session_results import event_origin
-        if origin := event_origin(event):
-            _user_entry["origin"] = origin
         _event_meta = persisted_user_metadata_for_event(event)
         if prepared.persistence_owner or _event_meta:
             _user_entry["display_metadata"] = {
                 **({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
                 **inbound_record.display_metadata(event, runner), **_event_meta}
+        from agent.session_persistence import record_origin_parts
+        from gateway import written
+        from session_rules.origin import fit_parts, stamp
+        origin, parts = written.fitted(event)
+        if origin:
+            stamp(_user_entry, origin)
+        elif parts and (parts := fit_parts(_user_entry["content"], parts)):
+            record_origin_parts(_user_entry, parts)
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
         if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):

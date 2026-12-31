@@ -1,0 +1,138 @@
+"""The push hook runs the Router Core lints (.github/router-core/) on a copy of the changed files, in seconds."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+
+import pytest
+
+from tests.scripts.test_code_health_cli import REPO, _add_engine, _commit, _git, _init, _load_checker, _sh, _write
+from tests.scripts.test_prepush_lints import _push
+
+_CORE = ".github/router-core"
+_SPAWN = "import subprocess\n\n\ndef {}(host):\n    subprocess.run(['ssh', host, 'make'])\n"
+_DISPATCH = "hermes_cli/kanban_db_dispatch.py"
+_ROUTES = """def _dispatch_once_locked(conn, ready_rows):
+    row_route = {r["id"]: _route_row(conn, r) for r in ready_rows}
+    for row_index, row in enumerate(ready_rows):
+        print(row_index, row_route[row["id"]])
+"""
+_DECIDER = "def f(load1, ncpu):\n    return load1 > 0.9 * ncpu\n"
+
+
+def _allowlist(*paths: str) -> str:
+    rows = [{"path": path, "scope": "go", "kind": "ssh", "count": 1, "reason": "test", "expires": "2099-01-01"} for path in paths]
+    return json.dumps({"schema": 1, "sites": rows}, indent=2) + "\n"
+
+
+def _main_is_here(repo):
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A branch on a main with one allowlisted spawn (named.py), and one no row covers (red.py)."""
+    path = _init(tmp_path / "repo")
+    staged = _add_engine(path)
+    shutil.copy2(REPO / "scripts/prepush-lints.py", path / "scripts/prepush-lints.py")
+    shutil.copytree(REPO / _CORE, path / _CORE, ignore=shutil.ignore_patterns("__pycache__"))
+    _write(path, {"fleet/spawn-allowlist.json": _allowlist("agent/named.py"), "agent/named.py": _SPAWN.format("go"),
+                  "agent/red.py": _SPAWN.format("old"), _DISPATCH: _ROUTES,
+                  "fleet/admission-decider-baseline.json": '{"scan": ["."], "library": [], "files": {}}\n'})
+    _git(path, "add", "--all", "-f", "--", ".gitignore", "pyproject.toml", "ruff.toml", "hermes_cli", "fleet", _CORE, *staged)
+    _git(path, "commit", "-q", "-m", "main")
+    _main_is_here(path)
+    _git(path, "checkout", "-q", "-b", "work")
+    return path
+
+
+@pytest.mark.parametrize(("files", "check", "said"), [
+    ({"agent/new.py": _SPAWN.format("go")}, "spawn-site", "agent/new.py:5: go: ungated ssh spawn (1x)"),
+    # the pull request that deletes a row, and does not touch the file it covered
+    ({"fleet/spawn-allowlist.json": _allowlist()}, "spawn-site", "agent/named.py:5: go: ungated ssh spawn (1x)"),
+    # a row whose site is gone
+    ({"agent/named.py": "X = 1\n"}, "spawn-site", "agent/named.py: go ssh: allowlist row is stale"),
+    # a second spawn beside the one main already has
+    ({"agent/red.py": _SPAWN.format("old") + "    subprocess.run(['ssh', host, 'x'])\n"}, "spawn-site", "ungated ssh spawn (2x)"),
+    ({_DISPATCH: _ROUTES.replace("    row_route =", "    if conn:\n        row_route =")}, "queue-loops", f"{_DISPATCH}:3: "),
+    ({"scripts/decider.py": _DECIDER}, "admission-decider", "scripts/decider.py: 1 new host-load comparison(s)"),
+    ({"scripts/decider.py": _DECIDER, "fleet/admission-decider-baseline.json":
+      '{"scan": ["."], "library": [], "files": {"scripts/decider.py": 1}}\n'}, "admission-decider", "baseline row added (1)"),
+    ({f"{_CORE}/lint-registry-parity.py": "X = 1\n"}, "router-core-pin", "FAIL lint-registry-parity.py"),
+])
+def test_a_push_that_adds_a_router_core_finding_is_refused(repo, files, check, said):
+    done = _push(repo, _commit(repo, files))
+    assert done.returncode == 1, done.stderr
+    assert f"=== {check} ===" in done.stderr and said in done.stderr, done.stderr
+
+
+def test_the_whole_tree_run_on_a_commit_reaches_the_scan(repo):
+    """The self-test commits to a repo of its own; the snapshot's GIT_DIR must not answer for it."""
+    sha = _commit(repo, {"agent/new.py": _SPAWN.format("go")})
+    done = _sh(repo, sys.executable, "scripts/check", "--only", "spawn-site", "--commit", sha)
+    assert done.returncode == 1 and "agent/new.py:5: go: ungated ssh spawn (1x)" in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("name", "said"), [("lint-registry-parity.py", "FAIL lint-registry-parity.py"), ("PIN.json", "FAIL PIN.json")])
+def test_a_push_that_deletes_a_pinned_file_is_refused(repo, name, said):
+    _git(repo, "rm", "-q", f"{_CORE}/{name}")
+    _git(repo, "commit", "-q", "-m", "delete")
+    done = _push(repo, _git(repo, "rev-parse", "HEAD").strip())
+    assert done.returncode == 1 and said in done.stderr, done.stderr
+
+
+def test_mains_own_finding_does_not_refuse_a_push_that_moves_or_shrinks_it(repo):
+    two = _SPAWN.format("old") + "    subprocess.run(['ssh', host, 'x'])\n"
+    _commit(repo, {"agent/red.py": two})
+    _main_is_here(repo)
+    for text in ("# moved\n" + two, _SPAWN.format("old")):
+        done = _push(repo, _commit(repo, {"agent/red.py": text}))
+        assert done.returncode == 0 and "red before this push too" in done.stderr and "spawn-site" in done.stderr, done.stderr
+
+
+def test_a_finding_in_a_file_the_push_does_not_touch_is_not_read(repo):
+    done = _push(repo, _commit(repo, {"agent/clean.py": "X = 1\n"}))
+    assert done.returncode == 0 and "nothing new red" in done.stderr and "red before" not in done.stderr, done.stderr
+
+
+def _baseline(files: dict[str, int]) -> str:
+    return json.dumps({"scan": ["."], "library": [], "files": files}) + "\n"
+
+
+def test_a_baseline_cleanup_is_not_refused_for_mains_own_finding(repo):
+    ledger = "fleet/admission-decider-baseline.json"
+    _commit(repo, {"scripts/a.py": _DECIDER, "scripts/old.py": _DECIDER, ledger: _baseline({"scripts/a.py": 1})})
+    _main_is_here(repo)
+    clean = {"scripts/a.py": "X = 1\n", ledger: _baseline({})}
+    done = _push(repo, _commit(repo, clean))
+    assert done.returncode == 0 and "red before this push too" in done.stderr and "admission-decider" in done.stderr, done.stderr
+    done = _push(repo, _commit(repo, {**clean, "scripts/new.py": _DECIDER}))
+    assert done.returncode == 1 and "scripts/new.py: 1 new" in done.stderr, done.stderr
+
+
+def test_a_deleted_row_whose_path_is_escaped_in_the_ledger_is_judged(repo):
+    _commit(repo, {"fleet/spawn-allowlist.json": _allowlist("agent/named.py", "agent/caf\u00e9.py"),
+                   "agent/caf\u00e9.py": _SPAWN.format("go")})
+    assert "\\u00e9" in (repo / "fleet/spawn-allowlist.json").read_text(encoding="utf-8")
+    _main_is_here(repo)
+    done = _push(repo, _commit(repo, {"fleet/spawn-allowlist.json": _allowlist("agent/named.py")}))
+    assert done.returncode == 1 and "agent/caf\u00e9.py:5: go: ungated ssh spawn (1x)" in done.stderr, done.stderr
+
+
+@pytest.mark.platforms("posix")
+def test_a_backslash_in_a_file_name_does_not_climb_out_of_the_slice(repo):
+    check = _load_checker()
+    (repo.parent / "sentinel.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "..\\sentinel.py").write_text("X = 2\n", encoding="utf-8")
+    changed = check._changed_paths("HEAD", None, repo, None)
+    assert changed == ["..\\sentinel.py"]
+    cut = check._slice([*changed, "../sentinel.py", str(repo.parent / "sentinel.py")], "HEAD", repo)
+    assert "..\\sentinel.py" in cut and not [rel for rel in cut if "sentinel" in rel and rel != "..\\sentinel.py"]
+
+
+def test_the_hook_judges_the_merge_base_on_a_slice_for_exactly_the_checks_that_are_sliced():
+    from tests.scripts.prepush_walk import _hook
+    rows = _load_checker()._CI_ELSEWHERE
+    assert _hook()._SLICED == {name: step.sliced_unless for name, step in rows.items() if step.sliced_unless is not None}

@@ -24,7 +24,7 @@ from gateway.session_contract import (
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_backfills.legacy_rows import backfill_compression_created_sources, backfill_legacy_session_owners
 from gateway.session_events import READ_THEN_LOCK_READS, Overtaken, SessionEvents
-from gateway import inbound_record, session_input_cancel, session_queue_hold
+from gateway import inbound_record, session_input_cancel, session_queue_hold, written
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
@@ -93,6 +93,8 @@ class LiveSession:
     # ``mutation_lock`` because its transcript write cannot be rolled back): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
     claim_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The latest texts a command handed a client to send, with who wrote each (``written.note_directive``).
+    host_prompts: dict = field(default_factory=dict)
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
@@ -1108,7 +1110,7 @@ class SessionAuthority:
                 'clarify_batch', 'observe_computer', 'client', 'system_context', 'client_turn_id'}
                 or not isinstance(request.payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
-        from gateway.session_ingress_media import admit_attachments
+        from gateway.session_ingress_media import admit_attachments, release_refused_capture
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
@@ -1123,6 +1125,10 @@ class SessionAuthority:
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+        host_prompts = self.sessions[request.ref.session_id].host_prompts
+        if (prompt := written.host_prompt(host_prompts, payload['text'])) is not None:
+            # Committed with this input: the drain may run after a restart, or after the person typed the same text.
+            payload['cli_turn_v1'] = {**payload.get('cli_turn_v1', {}), 'host_prompt': prompt}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
@@ -1149,12 +1155,14 @@ class SessionAuthority:
                     api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold), hold_result=decision)
                 return admission_row(row), created, decision.kept
             except Exception:
-                self._release_refused_capture(request, payload)
+                release_refused_capture(self, request.request_id, payload)
                 raise
 
         async def admitted(result):
             row, created, kept = result
             session_queue_hold.retire(self, request.ref, request.request_id, committed=created)  # an edit's successor
+            if created and prompt is not None:
+                written.take_host_prompt(host_prompts, payload['text'])
             if created and _trace is not None and row is not None:
                 park_turn_trace(row['admission_id'], _trace.mark('admitted'))
             if resumes_hold and created:
@@ -1169,25 +1177,6 @@ class SessionAuthority:
         hop = None if payload.get('attachments_v1', {}).get('media') else store.aio.call
         return await tracked_write(self, admit, then=admitted, ordered=True, runner=hop,
                                    after=partial(self._schedule_admitted, request.ref), refused=refused)
-
-    def _release_refused_capture(self, request, payload):
-        """Retire refused captures without deleting shared bytes or masking the original refusal.
-        Failed collection is retried by delete/prune."""
-        media = payload.get('attachments_v1', {}).get('media', [])
-        if not media:
-            return
-        from gateway.session_ingress_media import drop_capture_lease
-        drop_capture_lease()  # its own lease must not keep the refused bytes from collection
-        from session_retention import collect_retired_media
-        from session_rules.media import admission_media_references
-        try:
-            store = authority_persistence(self)
-            store.admissions.record_retired_media(admission_media_references({'attachments_v1': {'media': media}}))
-            collect_retired_media(store, store.scope.profile_dir)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception(
-                'Releasing refused attachments of request %s failed', request.request_id)
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')

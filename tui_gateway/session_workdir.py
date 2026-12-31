@@ -794,6 +794,54 @@ def _submit_row_owner_key(staged: dict, session: dict) -> str:
     return recorded or _submit_row_target_key(session)
 
 
+def _note_host_prompt(session: dict | None, text: Any, origin: str | None = None) -> None:
+    """A command here handed the client *text* to send as its next prompt (``gateway.written``)."""
+    from gateway.written import note_host_prompt
+    if session is not None:
+        note_host_prompt(session.setdefault("_host_prompts", {}), text, origin)
+
+
+def _note_retried_prompt(session: dict, row: dict, text: str) -> None:
+    """/retry hands the client the stored *row*'s request: it stays its writer's."""
+    from gateway.written import of_row
+    sent = of_row(row, text)
+    _note_host_prompt(session, text, sent[0].origin if len(sent) == 1 else None)
+
+
+def _note_directive(session: dict | None, name: str, result: Any, arg: Any) -> None:
+    """``_note_host_prompt`` for the *result* of the command *name*; /retry noted the retried row's own writer."""
+    from gateway.written import note_directive
+    if session is not None and name != "retry":
+        note_directive(session.setdefault("_host_prompts", {}), result, arg)
+
+
+def _replayed_text(session: dict, typed: str) -> str:
+    """A rewind replays what the transcript shows: re-expand a skill invocation or `/work fix it` sends nine literal
+    chars."""
+    text = _expand_skill_invocation_for_replay(typed, str(session.get("session_key") or ""))  # ty: ignore[unresolved-reference]  # server globals
+    if text != typed:
+        _note_host_prompt(session, text)
+    return text
+
+
+def _host_prompt_field(session: dict, text: Any, queued: bool = False) -> dict:
+    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command. A
+    drained queue's frame always says who wrote it (``_enqueue_prompt``), None when that is not one writer."""
+    if queued:
+        return {"host_prompt": {"origin": session.get("_queued_origin")}}
+    from gateway.written import host_prompt
+    return {"host_prompt": noted} if (noted := host_prompt(session.get("_host_prompts"), text)) else {}
+
+
+def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str | None:
+    """Who wrote a prompt a client submitted: a person, unless a command here handed the client that text, the client
+    sent it off screen (a widget's intent), or it is a hosted room's task."""
+    if session.get("_hosted_room_task"):
+        return "client"
+    from gateway.written import client_origin
+    return None if display_kind else client_origin(session.get("_host_prompts"), text)
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
                            display_metadata: dict | None = None) -> dict | None:
@@ -825,7 +873,8 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
     if accept_metadata or session.get("_notif_turn_claim") is None:
-        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
+        if origin := _submitted_origin(session, raw_text, display_kind):
+            staged["origin"] = origin
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:

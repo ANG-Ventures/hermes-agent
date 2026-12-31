@@ -46,16 +46,40 @@ def _refuse_worker_transport(args) -> None:
                  "process and cannot hold the card. No session was started.")
 
 
+def _verify_claimed_run(card: str, run_id: Optional[int]) -> None:
+    """Refuse to start unless *run_id*, handed over from ``hermes kanban claim``, is an open run of *card*.
+    Without its own run id a worker cannot close its run. The card's current run is never taken as the answer: it
+    may be a successor's."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_board_registry import locate
+    if run_id is None:
+        sys.exit(f"--kanban-worker requires HERMES_KANBAN_RUN_ID, the number on the \"Run:\" line of `hermes kanban "
+                 f"claim {card}` (got {os.environ.get('HERMES_KANBAN_RUN_ID', '')!r}). No session was started.")
+    try:
+        board, path = locate(card)
+        with kb.scoped_current_board(board):
+            runs, _spawned = kb.read_card_runs(card) or ([], set())
+    except Exception as exc:  # an unread board proves nothing
+        sys.exit(f"--kanban-worker cannot check run {run_id} of {card}: {exc}. No session was started.")
+    if not any(run.id == run_id and run.ended_at is None for run in runs):
+        sys.exit(f"--kanban-worker: run {run_id} does not hold {card} (never issued for it, ended or replaced). "
+                 "Claim the card again to get a new run. No session was started.")
+    if board != kb.DEFAULT_BOARD:
+        os.environ["HERMES_KANBAN_DB"] = path  # as the dispatcher does: the cap receipt opens the board bare
+
+
 def _claim_card_for_chat(args) -> None:
     """``hermes chat --kanban-worker``: stamp this process as the owner of its unstamped card."""
     _refuse_worker_transport(args)
     if not getattr(args, "kanban_worker", False):
         return
     from agent import delegation_context as dc, execution
-    if (not execution.from_process_env().task_id or os.environ.get(dc.KANBAN_OWNER_PID_ENV)
+    card = execution.from_process_env()
+    if (not card.task_id or os.environ.get(dc.KANBAN_OWNER_PID_ENV)
             or os.environ.get(dc.DELEGATED_CHILD_ENV_MARKER) or dc.is_delegated_child_context()
             or execution.current().kind != "nested"):
         sys.exit("--kanban-worker requires an unstamped HERMES_KANBAN_TASK outside a delegation")
+    _verify_claimed_run(card.task_id, card.run_id)
     os.environ[dc.KANBAN_OWNER_PID_ENV] = str(os.getpid())
     execution.enter_process_from_env()
 
