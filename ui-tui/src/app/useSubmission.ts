@@ -33,7 +33,7 @@ const NO_SHELL = { command: undefined, markers: [], withheld: false }
 
 /**
  * The one place that reads text for shell: a whole `!cmd` line, or its `{!cmd}` markers. Nothing from a
- * paste is shell input, and a chip's label previews its paste, so every label is blanked first and the
+ * paste is shell input, and a chip's label is not typed text, so every label is blanked first and the
  * commands are cut from the blanked text. One that would hold a chip is `withheld`: it goes out as text.
  * `chips` is undefined for text the user did not type.
  */
@@ -45,7 +45,7 @@ export const readShell = (
     return NO_SHELL
   }
 
-  // Longest first: a preview can itself hold another chip's label.
+  // Longest first: a file's name can itself hold another chip's label.
   const labels = chips.map(chip => chip.label).sort((a, b) => b.length - a.length)
   const blanked = labels.reduce((text, label) => text.replaceAll(label, '\0'.repeat(label.length)), typed)
   const holdsChip = (text: string) => text.includes('\0')
@@ -67,11 +67,18 @@ export const expandPasteTokens = (tokens: ComposerToken[]) =>
 
 const slashArgument = (command: string) => /^\/\S+\s+([\s\S]+)$/.exec(command)?.[1] ?? ''
 
+/** What of the draft counts as typed: nothing, when it came from a queued row the user did not type. */
+const typedDraft = (full: string, tokens: ComposerToken[], actions: ComposerActions) => {
+  const typed = actions.isRowData(full) ? undefined : typedInput(tokens)
+
+  return { chips: typed?.chips, typed }
+}
+
 /** A slash command's argument as typed; undefined when a chip supplied part of the command word, which cuts its label. */
-const typedArgument = (full: string, tokens: ComposerToken[]) => {
+const typedArgument = (full: string, tokens: ComposerToken[] | undefined) => {
   const display = slashArgument(full)
 
-  return tokenChips(display, tokens).length === tokenChips(full, tokens).length ? { ...typedInput(tokens), display } : undefined
+  return tokens && tokenChips(display, tokens).length === tokenChips(full, tokens).length ? { ...typedInput(tokens), display } : undefined
 }
 
 export const queueItemFromSlash = (displayCommand: string, expandedCommand: string): QueueItem | undefined => {
@@ -89,10 +96,10 @@ export const queueItemFromSlash = (displayCommand: string, expandedCommand: stri
  * again; another command runs and leaves the row queued. A row that is an expansion shows only its label,
  * so it cannot be edited: `refused` keeps it, the draft and the selection, as `locked` (being sent) does.
  */
-const readQueueEdit = (typed: string, tokens: ComposerToken[], refs: ComposerRefs, actions: ComposerActions) => {
+const readQueueEdit = (typed: string, chips: ComposerToken[] | undefined, refs: ComposerRefs, actions: ComposerActions) => {
   const editIdx = refs.queueEditRef.current
   const isSlash = looksLikeSlashCommand(typed)
-  const { command } = readShell(typed, tokens)
+  const { command } = readShell(typed, chips)
 
   if (editIdx === null) {
     return { command, editIdx, locked: false, refused: false, runsCommand: isSlash }
@@ -107,8 +114,7 @@ const readQueueEdit = (typed: string, tokens: ComposerToken[], refs: ComposerRef
     locked: Boolean(row?.inFlight),
     refused: Boolean(row && isExpansion(row) && typed !== row.display),
     runsCommand: isSlash && !sameCommand,
-    // A row that is data may itself begin with `!`: the user did not type that one.
-    command: (row && typedChips(row)) || !label.startsWith('!') ? command : undefined
+    command: row && typedChips(row) ? command : undefined
   }
 }
 
@@ -446,7 +452,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // stable.
       const submissionTokens = [...composerRefs.tokensRef.current]
       const submission = prepareSubmission(full, submissionTokens)
-      const typed = typedInput(submissionTokens)
+      const { chips, typed } = typedDraft(full, submissionTokens, composerActions)
       const toHistory = submission.text
 
       // Expanded here, before clearIn() empties the tokens the async rewind would expand against;
@@ -482,7 +488,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       const live = getUiState()
 
       const unbound = isUnbound(live)
-      const { command, editIdx, locked, refused, runsCommand } = readQueueEdit(full, submissionTokens, composerRefs, composerActions)
+      const { command, editIdx, locked, refused, runsCommand } = readQueueEdit(full, chips, composerRefs, composerActions)
 
       if (runsCommand) {
         const slash = prepareSlashSubmission(full, submissionTokens)
@@ -526,13 +532,13 @@ export function useSubmission(opts: UseSubmissionOptions) {
           // Image tokens are labels in the command; the descriptors and their
           // expander ride along so a skill/alias send still carries the image.
           slashRef.current(slash.command, {
-            argument: typedArgument(full, submissionTokens),
+            argument: typedArgument(full, chips),
             attachments: submission.attachments,
             expand: expandTokens(submissionTokens),
             unsaved: error => {
               // A row picked while the command ran owns the composer now.
               const kept =
-                composerRefs.queueEditRef.current === null && composerActions.restoreDraft(full, submissionTokens, destination)
+                composerRefs.queueEditRef.current === null && composerActions.restoreDraft(full, submissionTokens, destination, !typed)
 
               sys(kept ? t('canonical.queue.notSavedDraftKept', error.message) : `error: ${error.message}`)
               patchUiState({ status: t('canonical.queue.statusInputNotSaved') })
@@ -616,8 +622,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
             ...queueItem(submission.text, submission.display), attachments: submission.attachments, ...typed }))
       }
 
-      sayWithheld(full, submissionTokens)
-      const { markers } = readShell(full, submissionTokens)
+      sayWithheld(full, chips)
+      const { markers } = readShell(full, chips)
 
       if (markers.length) {
         const staged = journaled(() =>

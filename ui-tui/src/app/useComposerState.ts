@@ -10,11 +10,11 @@ import type {
   InputDetectDropResponse
 } from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { PasteEvent } from '../components/textInput.js'
 import { droppedTokens, expandTokens, imageAttachments, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
-import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, placeToken, shiftSpan } from '../domain/pasteExpand.js'
+import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, shiftSpan } from '../domain/pasteExpand.js'
 import { useCompletion } from '../hooks/useCompletion.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
 import { typedChips, typedInput, useQueue } from '../hooks/useQueue.js'
@@ -48,7 +48,7 @@ const TOKEN_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 /**
  * Over the limits the oldest chips lose their payload and send their label. The token stays, so the
- * label, which previews the paste, is still known not to be typed text.
+ * label is still known not to be typed text.
  */
 const trimTokens = (tokens: ComposerToken[]): ComposerToken[] => {
   let total = 0
@@ -128,6 +128,17 @@ export function looksLikeDroppedPath(text: string): boolean {
   }
 
   return false
+}
+
+/** What the composer holds of a queued row, from the moment the row is loaded until the draft is sent or emptied. */
+interface RowDraft {
+  chips: readonly ComposerToken[]
+  /** The user did not type the row, so nothing here is read for shell. */
+  data: boolean
+  /** The row left with its text: only an input line still showing that text is the row's. */
+  left?: boolean
+  /** As loaded; undefined for a draft that was already edited. */
+  text?: string
 }
 
 /** The draft an in-flight paste or attach was started on. */
@@ -256,7 +267,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   const { historyRef, historyIdx, setHistoryIdx, historyDraftRef, pushHistory } = useInputHistory()
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
 
+  const rowDraft = useRef<null | RowDraft>(null)
+
   const clearIn = useCallback(() => {
+    rowDraft.current = null
     draftLife.current++
     draftEpoch.current++
     setPasteSpan(null)
@@ -333,6 +347,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       // line is still in it. A sibling result landing first leaves this one's token textless for a moment.
       const own = value === landingValue.current
 
+      if (rowDraft.current?.left || (!value && !inputBufRef.current.length && queueEditRef.current === null)) {
+        rowDraft.current = null
+      }
+
       const gone = droppedTokens(tokensRef.current, [...inputBufRef.current, value].join('\n')).filter(
         token => !(own && unlanded.current.has(token))
       )
@@ -354,24 +372,69 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       gone.forEach(token => unlanded.current.delete(token))
       setComposerTokens(prev => prev.filter(token => !gone.includes(token)))
     },
-    [gw, queueRef, setComposerTokens]
+    [gw, queueEditRef, queueRef, setComposerTokens]
   )
 
+  /**
+   * The one place a row's selection ends other than by sending or clearing the draft: the row was sent or
+   * removed, or something else was picked. Its text leaves with it unless the user changed it; a changed
+   * draft stays, and stays data when the row was.
+   */
+  const leaveRow = useCallback(() => {
+    const draft = rowDraft.current
+
+    if (!draft || draft.left) {
+      return
+    }
+
+    const text = [...inputBufRef.current, inputRef.current].join('\n')
+
+    if (!text) {
+      rowDraft.current = null
+    } else if (text === draft.text && tokensRef.current.every(token => draft.chips.includes(token))) {
+      draft.left = true
+      draftLife.current++
+      draftEpoch.current++
+      setInput('')
+      setComposerTokens([])
+
+      if (historyDraftRef.current === text) {
+        historyDraftRef.current = ''
+      }
+    }
+  }, [historyDraftRef, setComposerTokens, setInput])
+
+  const isRowData = useCallback((text: string) => {
+    const draft = rowDraft.current
+
+    return Boolean(draft?.data && (!draft.left || draft.text === text))
+  }, [])
+
+  // The row can also go without a call here: the drain sent it, or another client did.
+  useEffect(() => {
+    if (queueEditRef.current === null) {
+      leaveRow()
+    }
+  }, [leaveRow, queueEditIdx, queueEditRef])
+
   // A queued row's text is loaded with its chips, so an edit submits what the row holds, never a bare label.
-  // Deselecting leaves both: the text may stay in the composer, and its chips go when the text does.
   const setQueueEdit = useCallback(
     (index: null | number) => {
       if (index === null) {
-        return selectRow(null)
+        selectRow(null)
+
+        return leaveRow()
       }
 
       // The row's text replaces the line being edited, and the chips in it.
       syncTokens('')
       selectRow(index)
       const row = queueRef.current[index]
-      setComposerTokens(prev => [...prev, ...((row && typedChips(row)) ?? [])])
+      const chips = row && typedChips(row)
+      rowDraft.current = { chips: chips ?? [], data: !chips, text: queueDraft(index) }
+      setComposerTokens(prev => [...prev, ...(chips ?? [])])
     },
-    [queueRef, selectRow, setComposerTokens, syncTokens]
+    [leaveRow, queueDraft, queueRef, selectRow, setComposerTokens, syncTokens]
   )
 
   const discardToken = useCallback(
@@ -436,10 +499,6 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         const next = insert(current, at)
         const len = next.value.length - current.length
 
-        if (token) {
-          setComposerTokens(prev => placeToken(prev.filter(other => other !== token), token, current.slice(0, at)))
-        }
-
         landings.current.push({ at, len, value: next.value })
         landingValue.current = next.value
 
@@ -452,7 +511,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return { ...insert(value, cursor), land }
     },
-    [discardToken, isFresh, setComposerTokens]
+    [discardToken, isFresh]
   )
 
   /**
@@ -691,7 +750,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         return insertLanding(draft, value, cursor, cleanedText, false)
       }
 
-      const label = pasteTokenLabel(cleanedText, lineCount)
+      const label = pasteTokenLabel(lineCount, tokensRef.current)
       const token: ComposerToken = { kind: 'paste', label, text: cleanedText }
       setComposerTokens(prev => trimTokens([...prev, token]))
       const inserted = insertLanding(draft, value, cursor, label, true, token)
@@ -1034,7 +1093,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
    * took it out of the composer cut nothing. Only into the session it was typed in; a draft the user
    * started since stays, after it, and an image label both use is renumbered on the restored side. */
   const restoreDraft = useCallback(
-    (display: string, draftTokens: readonly ComposerToken[], destination: SubmissionDestination) => {
+    (display: string, draftTokens: readonly ComposerToken[], destination: SubmissionDestination, data = false) => {
       if (!isCurrentDestination(destination)) {
         return false
       }
@@ -1061,6 +1120,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       setComposerTokens(prev => [...kept, ...prev])
 
+      if (data) {
+        rowDraft.current = { chips: [], data }
+      }
+
       if (buffered) {
         setInputBuf(prev => [restored, ...prev])
       } else {
@@ -1081,6 +1144,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     const destination = captureDestination()
     const draft = captureDraft(inputRef.current)
     const draftTokens = [...tokensRef.current]
+    const typed = isRowData([...inputBuf, input].join('\n')) ? undefined : typedInput(draftTokens)
     const dir = mkdtempSync(join(tmpdir(), 'hermes-'))
     const file = join(dir, 'prompt.md')
     const [cmd, ...args] = resolveEditor()
@@ -1105,7 +1169,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       }
 
       if (!(isCurrentDestination(destination) && isFresh(draft))) {
-        enqueue(expandTokens(draftTokens)(text), text, destination, imageAttachments(text, draftTokens), typedInput(draftTokens))
+        enqueue(expandTokens(draftTokens)(text), text, destination, imageAttachments(text, draftTokens), typed)
 
         return
       }
@@ -1116,7 +1180,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     } finally {
       rmSync(dir, { force: true, recursive: true })
     }
-  }, [captureDraft, enqueue, input, inputBuf, isFresh, setInput, setInputBuf, submitRef])
+  }, [captureDraft, enqueue, input, inputBuf, isFresh, isRowData, setInput, setInputBuf, submitRef])
 
   const actions = useMemo(
     () => ({
@@ -1134,6 +1198,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       handleTextPaste,
       openEditor,
       prependQueue: prependQ,
+      isRowData,
       restoreDraft,
       pushHistory,
       queueDraft,
@@ -1162,6 +1227,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       handleTextPaste,
       openEditor,
       prependQ,
+      isRowData,
       restoreDraft,
       pushHistory,
       queueDraft,

@@ -54,7 +54,7 @@ export const queueItem = (text: string, display = text): QueueItem => ({ display
  * The chips of a row that says it was typed. Only such a row is read for `!` and `{!cmd}`; any other (a
  * slash command's expansion, text from elsewhere, a record of an older TUI) is data: undefined.
  */
-export const typedChips = (item: QueueItem) => (item.typed === true ? item.chips : undefined)
+export const typedChips = (item: QueueItem) => (item.typed === true && Array.isArray(item.chips) ? item.chips : undefined)
 
 /** A row that shows a label for text the user did not type, such as `/review foo` for a skill body. */
 export const isExpansion = (item: QueueItem) => !typedChips(item) && item.text !== item.display
@@ -88,7 +88,7 @@ export function takeQueueItem(
   const own = typedChips(item)
   const chips = tokenChips(editedDisplay, tokens).map(chip => chip.token)
 
-  // A label shows only the ends of its paste, so the same text can hold an edited one.
+  // A label shows only the length of its paste, so the same text can hold an edited one.
   if (editedDisplay === item.display && (!own || sameContent(chips, tokenChips(item.display, own).map(chip => chip.token)))) {
     return item
   }
@@ -124,12 +124,19 @@ export function removeAtInPlace<T>(arr: T[], i: number): T[] {
   return arr
 }
 
+const liveServerRows = () => (getUiState().info?.pending_submissions ?? []).filter(isServerQueued)
+
 interface PendingQueue {
   revision?: number
   destination?: SubmissionDestination
   edit: number | null
+  /** The admission being edited, when it is a row the gateway holds: its place moves as rows before it go. */
+  editServer?: string
   items: QueueItem[]
 }
+
+/** Where `item` is now; null once another client sent or removed it. */
+const rowIndex = (items: QueueItem[], item: QueueItem) => (items.includes(item) ? items.indexOf(item) : null)
 
 /** Drop row `i`; the row being edited stays the one being edited, or none when it is the one dropped. */
 function dropRow(queue: PendingQueue, i: number): void {
@@ -220,9 +227,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
       target.items = rebuildQueue(loadPendingInputs(owner), [...target.items, ...source.items])
 
       if (edited) {
-        target.edit = target.items.indexOf(edited)
+        target.edit = rowIndex(target.items, edited)
       }
 
+      target.editServer ??= source.editServer
       queues.current.delete(oldKey)
       queues.current.set(newKey, target)
     }
@@ -245,7 +253,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
     if (queue.revision !== pendingInputRevision) {
       const edited = queue.edit === null ? undefined : queue.items[queue.edit]
       queue.items = rebuildQueue(loadPendingInputs(destination), queue.items)
-      queue.edit = edited ? queue.items.indexOf(edited) : null
+      queue.edit = edited ? rowIndex(queue.items, edited) : null
       queue.revision = pendingInputRevision
     }
 
@@ -299,16 +307,37 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
     [getQueue]
   )
 
+  // Indexes past the local items address server rows (read live, not from
+  // render state: key handlers run between renders).
+  const serverRowAt = useCallback(
+    (index: number) => {
+      const local = queueRef.current.length
+
+      return index >= local ? liveServerRows()[index - local] : undefined
+    },
+    [queueRef]
+  )
+
   const queueEditRef = useMemo(
     () => ({
       get current() {
-        return getQueue().edit
+        const { edit, editServer, items } = getQueue()
+
+        if (editServer === undefined) {
+          return edit
+        }
+
+        const at = liveServerRows().findIndex(row => row.admission_id === editServer)
+
+        return at < 0 ? null : items.length + at
       },
       set current(value: number | null) {
-        getQueue().edit = value
+        const queue = getQueue()
+        queue.editServer = value === null ? undefined : serverRowAt(value)?.admission_id
+        queue.edit = queue.editServer === undefined ? value : null
       }
     }),
-    [getQueue]
+    [getQueue, serverRowAt]
   )
 
   const serverRows = (ui.info?.pending_submissions ?? []).filter(isServerQueued)
@@ -324,17 +353,6 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
           : t('canonical.queue.serverRow', String(row.status), String(row.user))
     )
   ]
-
-  // Indexes past the local items address server rows (read live, not from
-  // render state: key handlers run between renders).
-  const serverRowAt = useCallback(
-    (index: number) => {
-      const local = queueRef.current.length
-
-      return index >= local ? (getUiState().info?.pending_submissions ?? []).filter(isServerQueued)[index - local] : undefined
-    },
-    [queueRef]
-  )
 
   const queueDraft = useCallback(
     (index: number) => serverRowAt(index)?.user ?? queueRef.current[index]?.display ?? '',

@@ -499,7 +499,7 @@ const body = 'example {!echo x}\nend'
 // A label as an older TUI saved it on a row: its preview still holds the marker as pasted.
 const label = '[[ example {!echo x} end [2 lines] ]]'
 const bang = '!echo x\nend'
-const bangLabel = pasteTokenLabel(bang, 2)
+const bangLabel = '[[ !echo x end [2 lines] ]]'
 
 const paste = (h: ReturnType<typeof mount>, chip = label, text = body) =>
   h.composer.actions.setComposerTokens([{ kind: 'paste', label: chip, text }])
@@ -513,8 +513,8 @@ const restart = (h: ReturnType<typeof mount>) => {
   rows.splice(0, rows.length, ...pendingInputs.loadPendingInputs(rows[0]!.destination!))
 }
 
-const mountShell = () => {
-  const h = mount(false, method =>
+const mountShell = (canonical = false) => {
+  const h = mount(canonical, method =>
     method === 'shell.exec' ? OUT
       : method === 'prompt.submit' ? { status: 'streaming' }
         : method === 'input.detect_drop' ? { matched: false }
@@ -807,7 +807,7 @@ it('a paste too large to keep still never lends its label to the shell', async (
   try {
     patchUiState({ pasteCollapseLines: 5 })
     const text = await pasteAt(h, `${'a\n'.repeat(2 * 1024 * 1024)}{!echo x}`)
-    expect(text).toContain('echo x}')
+    expect(text).not.toContain('echo')
     await h.submit(text)
     await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
     expect(commands(h)).toEqual([])
@@ -841,23 +841,172 @@ async function type(h: ReturnType<typeof mount>, text: string) {
   await flush()
 }
 
-it('sending the queue head while a row is loaded keeps the paste of the text left in the composer', async () => {
-  const h = mountShell()
+/** Rows as the queue can hold them, and what each sends: `data` ones were not typed by the user. */
+const ROWS = {
+  'a row saved by an older version': { data: true, display: `look ${label}`, text: `look ${body}` },
+  'a data row': { data: true, display: 'note {!echo x}', text: 'note {!echo x}' },
+  'a data row with `!`': { data: true, display: '!echo x', text: '!echo x' },
+  'a typed row with a paste': { data: false, display: `look ${label}`, text: `look ${body}` }
+}
 
-  try {
-    h.composer.actions.enqueue('first')
-    paste(h)
-    await h.submit(`/queue look ${label}`)
-    await load(h, 1)
-    // What Ctrl+K does.
+const addRow = (h: ReturnType<typeof mount>, { data, display, text }: (typeof ROWS)[keyof typeof ROWS]) =>
+  h.composer.actions.enqueue(text, display, undefined, undefined,
+    data ? undefined : { chips: [{ kind: 'paste', label, text: body }], typed: true })
+
+/** Another way than Enter, Esc or Ctrl+X for the selection of the last row to end. */
+const LEAVE = {
+  'Ctrl+K sends another row': (h: ReturnType<typeof mount>) => {
     const head = h.composer.actions.dequeue(true)!
     h.composer.actions.setQueueEdit(null)
     h.sendQueued(head)
+  },
+  'the drain sends the row': async (h: ReturnType<typeof mount>) => {
+    await drain(h)
+    h.composer.refs.queueRef.current[0]!.settle!(true)
+  },
+  'the row is removed': (h: ReturnType<typeof mount>) => h.composer.actions.removeQueue(0)
+}
+
+it.each(Object.keys(ROWS).flatMap(row => Object.keys(LEAVE).map(how => [row, how] as const)))(
+  '%s leaves the composer when %s', async (name, how) => {
+    const h = mountShell()
+    const row = ROWS[name as keyof typeof ROWS]
+
+    try {
+      if (how.startsWith('Ctrl+K')) { h.composer.actions.enqueue('first') }
+
+      addRow(h, row)
+      patchUiState({ busy: true })
+      await load(h, h.composer.refs.queueRef.current.length - 1)
+      await LEAVE[how as keyof typeof LEAVE](h)
+      await vi.waitFor(() => expect(h.composer.state.input).toBe(''))
+      expect(h.composer.refs.queueEditRef.current).toBeNull()
+      expect(h.composer.refs.tokensRef.current).toEqual([])
+      const before = sent(h, 'prompt.submit').length
+      patchUiState({ busy: false })
+      await h.submit(h.composer.state.input)
+      expect(sent(h, 'prompt.submit')).toHaveLength(before)
+      expect(commands(h)).toEqual([])
+      // What the user types next is the user's own again.
+      await type(h, '!echo typed')
+      await h.submit('!echo typed')
+      expect(commands(h)).toEqual(['echo typed'])
+    } finally { h.close() }
+  })
+
+it.each(['!echo x now', 'note {!echo x} now', '/queue {!echo x}'])(
+  'a data row the user changed to %j stays, and stays data, after its selection ends', async edited => {
+    const h = mountShell()
+
+    try {
+      h.composer.actions.enqueue('first')
+      h.composer.actions.enqueue('note !echo x {!echo x}')
+      await load(h, 1)
+      await type(h, edited)
+      LEAVE['Ctrl+K sends another row'](h)
+      await flush()
+      expect(h.composer.state.input).toBe(edited)
+      patchUiState({ busy: false })
+      await h.submit(edited)
+      await flush()
+      h.composer.actions.removeQueue(0)
+
+      for (let row = h.composer.actions.dequeue(true); row; row = h.composer.actions.dequeue(true)) {
+        h.sendQueued(row)
+        row.settle!(true)
+      }
+
+      await flush()
+      expect(commands(h)).toEqual([])
+      expect(sent(h, 'prompt.submit').map(params => params.text)).toContain(edited.replace('/queue ', ''))
+    } finally { h.close() }
+  })
+
+it('deleting the front of a selected data row makes no command of the rest', async () => {
+  const h = mountShell()
+
+  try {
+    h.composer.actions.enqueue('note !echo x')
+    await load(h)
+    await type(h, '!echo x')
+    await h.submit('!echo x')
     await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
-    patchUiState({ busy: false })
-    await h.submit(h.composer.state.input)
-    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(2))
-    expect(sent(h, 'prompt.submit').map(params => params.text)).toEqual(['first', `look ${body}`])
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it('a row the gateway holds stays selected as others go, and leaves the composer when it goes', async () => {
+  const h = mountShell(true)
+  const hold = (...users: string[]) => patchUiState({ info: { pending_submissions: users.map(user => (
+    { admission_id: user, status: 'queued', user })) } as any })
+
+  try {
+    hold('first', `look ${label}`, 'last')
+    await flush()
+    await load(h, 1)
+    hold(`look ${label}`, 'last')
+    await vi.waitFor(() => expect(h.composer.state.queueEditIdx).toBe(0))
+    expect(h.composer.state.input).toBe(`look ${label}`)
+    hold('last')
+    await vi.waitFor(() => expect(h.composer.state.input).toBe(''))
+    expect(h.composer.refs.queueEditRef.current).toBeNull()
+    await load(h)
+    h.composer.actions.setQueueEdit(null)
+    // Enter can still carry the line the input shows until it draws again.
+    hold('{!echo x}')
+    await flush()
+    await load(h)
+    h.composer.actions.setQueueEdit(null)
+    await h.submit('{!echo x}')
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it.each(['x', {}, null])('a saved row whose chips are %j is data and is still sent', async chips => {
+  const h = mountShell()
+
+  try {
+    h.composer.actions.enqueue('at {!echo x}')
+    Object.assign(h.composer.refs.queueRef.current[0]!, { chips, typed: true })
+    pendingInputs.savePendingInput(h.composer.refs.queueRef.current[0]!)
+    restart(h)
+    await drain(h)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    expect(sent(h, 'prompt.submit')[0].text).toBe('at {!echo x}')
+    expect(commands(h)).toEqual([])
+  } finally { h.close() }
+})
+
+it('a row picked while a command ran keeps the composer when the command cannot be saved', async () => {
+  let answer!: (value: unknown) => void
+  const h = mount(true, method => (method === 'slash.exec' ? new Promise(resolve => { answer = resolve }) : undefined))
+
+  try {
+    h.composer.actions.enqueue('B')
+    await h.submit('/review bar')
+    await load(h)
+    vi.spyOn(pendingInputs, 'savePendingInput').mockImplementation(() => { throw new Error('EACCES') })
+    answer({ type: 'skill', name: 'review', message: 'BODY bar', display: '/review bar' })
+    await vi.waitFor(() => expect(h.sys).toHaveBeenCalledWith('error: EACCES'))
+    expect(h.composer.state.input).toBe('B')
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+  } finally { vi.restoreAllMocks(); h.close() }
+})
+
+it('no edit of a chip puts its paste in the line, and deleting one of two leaves the other its own', async () => {
+  const h = mountShell()
+
+  try {
+    patchUiState({ pasteCollapseLines: 5 })
+    const one = await pasteAt(h, '!id\nb\nc\nd\n{!id}')
+    expect(one).toBe(pasteTokenLabel(5))
+    await type(h, `${one} `)
+    const both = await pasteAt(h, '!id\nB\nC\nD\n{!id}')
+    const rest = both.slice(one.length + 1)
+    await type(h, rest)
+    await h.submit(rest)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
+    expect(sent(h, 'prompt.submit')[0].text).toBe('!id\nB\nC\nD\n{!id}')
     expect(commands(h)).toEqual([])
   } finally { h.close() }
 })
@@ -907,7 +1056,7 @@ it('an edit inside a queued paste is sent even when the chip reads the same', as
     await type(h, h.composer.state.input.replace('AAA', 'BBB'))
     patchUiState({ busy: false })
     await h.submit(h.composer.state.input)
-    expect(pasteTokenLabel(long('BBB'), 8)).toBe(row)
+    expect(pasteTokenLabel(8)).toBe(row)
     await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toHaveLength(1))
     expect(sent(h, 'prompt.submit')[0].text).toBe(long('BBB'))
   } finally { h.close() }

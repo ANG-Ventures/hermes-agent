@@ -444,7 +444,9 @@ export interface ComposerActions {
   pushHistory: (text: string) => void
   /** Put a submitted draft (text with chips + their tokens) back into the same session's empty
    *  composer; false when the session changed or the composer is in use. */
-  restoreDraft: (display: string, tokens: readonly ComposerToken[], destination: SubmissionDestination) => boolean
+  restoreDraft: (display: string, tokens: readonly ComposerToken[], destination: SubmissionDestination, data?: boolean) => boolean
+  /** Whether `text` in the composer came from a queued row the user did not type: it is never read for shell. */
+  isRowData: (text: string) => boolean
   /** Composer text for queue-edit slot `index` (local items first, then server-queued rows). */
   queueDraft: (index: number) => string
   removeQueue: (index: number) => void
@@ -453,7 +455,8 @@ export interface ComposerActions {
   setHistoryIdx: StateSetter<null | number>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
-  /** Select a queued row for editing, its chips loaded into the composer with it; null deselects. */
+  /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
+   *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
   takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[]) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
