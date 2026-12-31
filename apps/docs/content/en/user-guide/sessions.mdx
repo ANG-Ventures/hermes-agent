@@ -857,11 +857,13 @@ and the counts; the full list goes to your direct messages. If that cannot be de
   skipped and the others move.
 - **When:** each chat is switched through its own `/model`, between turns. A chat in mid-turn is switched when that
   turn ends. `--reason` is posted in every chat that moves.
+  A chat already on the target is skipped, unless a fallback serves it now: then it goes back to its own lane.
 - **Back:** `--revert` restores the model, lane and effort each chat had. A chat whose model somebody changed in the
   meantime is left alone. `--until` does it at a time (`+6h`, epoch seconds or ISO-8601), also after a restart;
   if that fails five times over 20 minutes, the chat is told. The command ends with an error code when a chat could not
   be moved or put back; run `--revert` again to retry.
-  A chat whose model you changed and then set back to the batch's own model counts as unchanged.
+  Setting the batch's own model again, by `/model` or a later batch, counts as a change too. To undo several batches,
+  revert the newest first.
 - **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
   provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on
   an unsupported adapter (only Discord and Telegram chats can be moved). Yours are
