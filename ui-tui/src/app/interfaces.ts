@@ -14,7 +14,7 @@ import type { MutableRefObject, ReactNode, RefObject, SetStateAction } from 'rea
 
 import type { PasteEvent } from '../components/textInput.js'
 import type { GatewayClient } from '../gatewayClient.js'
-import type { QueueItem } from '../hooks/useQueue.js'
+import type { QueueItem, TypedInput } from '../hooks/useQueue.js'
 import type { ParsedVoiceRecordKey } from '../lib/platform.js'
 import type { RpcResult } from '../lib/rpc.js'
 import type { ActiveWidget } from '../sdk/types.js'
@@ -435,9 +435,9 @@ export interface ComposerActions {
   /** Attach several images in order to the destination current at the call; stops on any change. */
   attachImagePaths: (paths: readonly string[], options?: { followTyping?: boolean }) => Promise<void>
   clearIn: () => void
-  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], chips?: ComposerToken[]) => QueueItem
+  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem
   dequeue: (retry?: boolean) => QueueItem | undefined
-  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], chips?: ComposerToken[]) => QueueItem | void
+  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem | void
   handleTextPaste: (event: PasteEvent) => MaybePromise<ComposerPasteResult | null>
   openEditor: () => Promise<void>
   prependQueue: (item: QueueItem, destination?: SubmissionDestination) => void
@@ -453,6 +453,7 @@ export interface ComposerActions {
   setHistoryIdx: StateSetter<null | number>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
+  /** Select a queued row for editing, its chips loaded into the composer with it; null deselects. */
   setQueueEdit: (index: null | number) => void
   takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[]) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
@@ -600,8 +601,8 @@ export interface GatewayEventHandlerContext {
 export interface SlashSubmission {
   attachments: Array<{ path: string; mime: string }>
   expand: (text: string) => string
-  /** The command's argument as typed, with its chips: `cmd` carries the pastes expanded. */
-  argument?: { chips: ComposerToken[]; display: string }
+  /** The command's argument as typed: `cmd` carries the pastes expanded. Unset when a paste supplied part of the command word. */
+  argument?: TypedInput & { display: string }
   /** The prompt could not be saved, so nothing was sent: put the draft back. */
   unsaved?: (error: Error) => void
 }
@@ -650,7 +651,7 @@ export interface SlashHandlerContext {
     page: (text: string, title?: string) => void
     panel: (title: string, sections: PanelSection[]) => void
     send: (text: string, showUserMessage?: boolean, displayText?: string, expandOverride?: (value: string) => string,
-      submitOpts?: { attachments?: Array<{ path: string; mime: string }>; chips?: ComposerToken[] }) => void
+      submitOpts?: { attachments?: Array<{ path: string; mime: string }>; typed?: TypedInput }) => void
     setHistoryItems: StateSetter<Msg[]>
     sys: (text: string) => void
     trimLastExchange: (items: Msg[]) => Msg[]

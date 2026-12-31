@@ -217,7 +217,7 @@ Notes:
 - Queue auto-drains after each assistant response, unless a queued item is currently being edited.
 - `Up/Down` prioritizes queued-message editing over history. History only activates when there is no queue to edit.
 - Queued drafts keep their original `!cmd` and `{!cmd}` text while you edit them. Shell commands and interpolation run when the queued item is actually sent.
-- Only text you typed is read for `!cmd` and `{!cmd}`. A paste in a queued item is data, also after a restart. A slash command already expanded in the queue cannot be edited: remove it with `Ctrl+X` and type it again.
+- Only text you typed is read for `!cmd` and `{!cmd}`. A paste folded into a chip is data, its label included, also in a queued item and after a restart; a command with a chip inside it is sent as text, with a notice. A slash command already expanded in the queue cannot be edited: remove it with `Ctrl+X` and type it again.
 - If you load a queued item into the input and resubmit plain text, that queue item is replaced, removed from the queue preview, and promoted to send next. If the agent is still busy, the edited item is moved to the front of the queue and sent after the current run completes.
 - Completion requests are debounced by 60 ms. Input starting with `/` uses `complete.slash`. A trailing token that starts with `./`, `../`, `~/`, `/`, or `@` uses `complete.path`.
 - Text pastes are inserted inline directly into the draft. Nothing is newline-flattened.

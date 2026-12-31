@@ -3,6 +3,7 @@ import { lookupSlashName, parseCommandDispatch, parseSlashCommand } from '@herme
 import { scoreSlashMenuItem } from '@hermes/shared/slash-score'
 
 import type { GatewayClient } from '../gatewayClient.js'
+import { typedInput } from '../hooks/useQueue.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
 import { launchWidget } from '../sdk/host.js'
 import { getWidgetApp } from '../sdk/registry.js'
@@ -115,7 +116,7 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
       const typedArg = submission?.argument
 
       if (typedArg) {
-        ctx.composer.enqueue(arg, typedArg.display.trim(), undefined, undefined, typedArg.chips)
+        ctx.composer.enqueue(arg, typedArg.display.trim(), undefined, undefined, typedInput(typedArg.chips))
       } else {
         ctx.composer.enqueue(arg)
       }

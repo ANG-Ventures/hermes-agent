@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { prependQueueItem, queueItem, removeAtInPlace, takeQueueItem } from '../hooks/useQueue.js'
+import { prependQueueItem, queueItem, removeAtInPlace, takeQueueItem, typedInput } from '../hooks/useQueue.js'
 
 describe('removeAtInPlace', () => {
   it('removes the item at the given index in place', () => {
@@ -23,13 +23,13 @@ describe('queue items', () => {
   it('keeps execution text and collapsed display together through edit and requeue', () => {
     const display = '[[ first.. [3 lines] .. last ]]'
     const text = 'first\nmiddle\nlast'
-    const chips = [{ kind: 'paste' as const, label: display, text }]
-    const queue = [{ ...queueItem(text, display), chips }, queueItem('next')]
+    const typed = typedInput([{ kind: 'paste', label: display, text }])
+    const queue = [{ ...queueItem(text, display), ...typed }, queueItem('next')]
 
-    const edited = takeQueueItem(queue, 0, `before ${display} after`)
+    const edited = takeQueueItem(queue, 0, `before ${display} after`, typed.chips)
 
     expect(edited).toEqual({
-      chips,
+      ...typed,
       display: `before ${display} after`,
       text: `before ${text} after`
     })
@@ -37,7 +37,7 @@ describe('queue items', () => {
 
     prependQueueItem(queue, edited!)
     expect(queue[0]).toEqual({
-      chips,
+      ...typed,
       display: `before ${display} after`,
       text: `before ${text} after`
     })

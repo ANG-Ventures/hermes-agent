@@ -110,6 +110,18 @@ export function expandPasteChip(value: string, cursor: number, tokens: ComposerT
   }
 }
 
+/**
+ * `tokens` with `token` placed among its same-label ones by where its chip stands in the text: `before` is
+ * the text ahead of it. `expandTokens` pairs same-label chips in list order, so list order is text order.
+ */
+export function placeToken(tokens: ComposerToken[], token: ComposerToken, before: string): ComposerToken[] {
+  const ahead = before.split(token.label).length - 1
+  const twins = tokens.flatMap((other, i) => (other.label === token.label ? [i] : []))
+  const at = twins[ahead] ?? tokens.length
+
+  return [...tokens.slice(0, at), token, ...tokens.slice(at)]
+}
+
 /** Whether `cursor` sits inside the expanded span, where typed or pasted text joins the paste. */
 export const insideSpan = (span: null | PasteSpan, cursor: number) => Boolean(span && cursor > span.start && cursor <= span.end)
 
@@ -128,21 +140,10 @@ export function collapsePasteSpan(value: string, span: PasteSpan, tokens: Compos
   const text = value.slice(span.start, span.end)
   const label = pasteTokenLabel(text, text.split('\n').length)
   const token: ComposerToken = { kind: 'paste', label, text }
-  const before = value.slice(0, span.start).split(label).length - 1
-  let seen = 0
-  let at = tokens.length
-
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i]!.label === label && seen++ === before) {
-      at = i
-
-      break
-    }
-  }
 
   return {
     cursor: span.start + label.length,
-    tokens: [...tokens.slice(0, at), token, ...tokens.slice(at)],
+    tokens: placeToken(tokens, token, value.slice(0, span.start)),
     value: value.slice(0, span.start) + label + value.slice(span.end)
   }
 }

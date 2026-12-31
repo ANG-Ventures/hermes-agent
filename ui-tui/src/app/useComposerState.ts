@@ -13,11 +13,11 @@ import { useStore } from '@nanostores/react'
 import { useCallback, useMemo, useRef, useState } from 'react'
 
 import type { PasteEvent } from '../components/textInput.js'
-import { droppedTokens, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
-import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, shiftSpan } from '../domain/pasteExpand.js'
+import { droppedTokens, expandTokens, imageAttachments, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
+import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, placeToken, shiftSpan } from '../domain/pasteExpand.js'
 import { useCompletion } from '../hooks/useCompletion.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
-import { useQueue } from '../hooks/useQueue.js'
+import { typedChips, typedInput, useQueue } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
 import { isUsableClipboardText, readClipboardText } from '../lib/clipboard.js'
 import { resolveEditor } from '../lib/editor.js'
@@ -46,23 +46,25 @@ import { getUiState } from './uiStore.js'
 const TOKEN_MAX_COUNT = 32
 const TOKEN_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
+/**
+ * Over the limits the oldest chips lose their payload and send their label. The token stays, so the
+ * label, which previews the paste, is still known not to be typed text.
+ */
 const trimTokens = (tokens: ComposerToken[]): ComposerToken[] => {
   let total = 0
-  const out: ComposerToken[] = []
+  let kept = tokens.length
 
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const token = tokens[i]!
-    const size = token.text?.length ?? 0
+  while (kept > 0) {
+    total += tokens[kept - 1]!.text?.length ?? 0
 
-    if (out.length >= TOKEN_MAX_COUNT || total + size > TOKEN_MAX_TOTAL_BYTES) {
+    if (tokens.length - kept >= TOKEN_MAX_COUNT || total > TOKEN_MAX_TOTAL_BYTES) {
       break
     }
 
-    total += size
-    out.unshift(token)
+    kept--
   }
 
-  return out.length === tokens.length ? tokens : out
+  return kept ? tokens.map((token, i) => (i < kept ? { kind: 'paste', label: token.label, text: token.label } : token)) : tokens
 }
 
 /** Insert text at the cursor position, adding spacing to separate from adjacent non-whitespace. */
@@ -247,9 +249,15 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     dequeue,
     prependQ,
     removeQ,
-    setQueueEdit,
+    setQueueEdit: selectRow,
     takeQ
   } = useQueue(gw)
+
+  const editedRowChips = useCallback((): ComposerToken[] => {
+    const row = queueEditRef.current === null ? undefined : queueRef.current[queueEditRef.current]
+
+    return (row && typedChips(row)) ?? []
+  }, [queueEditRef, queueRef])
 
   const { historyRef, historyIdx, setHistoryIdx, historyDraftRef, pushHistory } = useInputHistory()
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
@@ -261,10 +269,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setInput('')
     setInputBuf([])
     setComposerTokens([])
-    setQueueEdit(null)
+    selectRow(null)
     setHistoryIdx(null)
     historyDraftRef.current = ''
-  }, [historyDraftRef, setComposerTokens, setHistoryIdx, setInput, setInputBuf, setPasteSpan, setQueueEdit])
+  }, [historyDraftRef, setComposerTokens, setHistoryIdx, setInput, setInputBuf, setPasteSpan, selectRow])
 
   /**
    * Fold the expanded paste back into a chip; its payload is the text as
@@ -339,9 +347,12 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         return
       }
 
+      const rowChips = editedRowChips()
+
       for (const token of gone) {
-        // `image.detach` drops the path from the standalone queue of images AND clips.
-        if ((token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
+        // `image.detach` drops the path from the standalone queue of images AND clips. A queued row's
+        // own stay attached: the row still holds them until the edit is submitted.
+        if (!rowChips.includes(token) && (token.kind === 'image' || token.kind === 'media') && !gw.isCanonical) {
           void gw.request('image.detach', { path: token.path, session_id: getUiState().sid }).catch(() => {})
         }
       }
@@ -349,7 +360,25 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       gone.forEach(token => unlanded.current.delete(token))
       setComposerTokens(prev => prev.filter(token => !gone.includes(token)))
     },
-    [gw, setComposerTokens]
+    [editedRowChips, gw, setComposerTokens]
+  )
+
+  // A queued row's text is loaded with its chips, so an edit submits what the row holds, never a bare label.
+  const setQueueEdit = useCallback(
+    (index: null | number) => {
+      const left = editedRowChips()
+
+      if (index === null) {
+        setComposerTokens(prev => prev.filter(token => !left.includes(token)))
+      } else {
+        // The row's text replaces the line being edited, and the chips in it.
+        syncTokens('')
+      }
+
+      selectRow(index)
+      setComposerTokens(prev => [...prev, ...editedRowChips()])
+    },
+    [editedRowChips, selectRow, setComposerTokens, syncTokens]
   )
 
   const discardToken = useCallback(
@@ -414,6 +443,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         const next = insert(current, at)
         const len = next.value.length - current.length
 
+        if (token) {
+          setComposerTokens(prev => placeToken(prev.filter(other => other !== token), token, current.slice(0, at)))
+        }
+
         landings.current.push({ at, len, value: next.value })
         landingValue.current = next.value
 
@@ -426,7 +459,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return { ...insert(value, cursor), land }
     },
-    [discardToken, isFresh]
+    [discardToken, isFresh, setComposerTokens]
   )
 
   /**
@@ -1054,6 +1087,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   const openEditor = useCallback(async () => {
     const destination = captureDestination()
     const draft = captureDraft(inputRef.current)
+    const draftTokens = [...tokensRef.current]
     const dir = mkdtempSync(join(tmpdir(), 'hermes-'))
     const file = join(dir, 'prompt.md')
     const [cmd, ...args] = resolveEditor()
@@ -1078,7 +1112,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       }
 
       if (!(isCurrentDestination(destination) && isFresh(draft))) {
-        enqueue(text, text, destination, undefined, [])
+        enqueue(expandTokens(draftTokens)(text), text, destination, imageAttachments(text, draftTokens), typedInput(draftTokens))
 
         return
       }

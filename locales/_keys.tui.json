@@ -124,6 +124,7 @@
   "canonical.queue.notSavedOrderNotRestored",
   "canonical.queue.notSavedQueueKept",
   "canonical.queue.pasteNotApplied",
+  "canonical.queue.pasteNotRun",
   "canonical.queue.serverRow",
   "canonical.queue.statusInputNotSaved",
   "canonical.queue.unconfirmedPrefix",

@@ -56,6 +56,8 @@ export const canonicalEn = {
       statusInputNotSaved: 'input not saved',
       // Enter on an edited queue row that shows only a label for its text (a slash command's expansion).
       expansionNotEditable: 'this queued row cannot be edited — Ctrl+X removes it, then type it again',
+      // A `!cmd` line or a `{!cmd}` marker with a paste or attachment chip inside it.
+      pasteNotRun: 'sent as text, not run: a shell command cannot hold a paste or an attachment',
       unknownExecution: 'unknown execution — Ctrl+X to discard before retrying',
       invalidRecord: (name: string) => `Invalid pending input record: ${name}`,
       clipboardImageFailed: (message: string) => `clipboard image failed: ${message}`,
