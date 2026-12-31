@@ -22,11 +22,11 @@ import re
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
-from hermes_cli.kanban_records_prs import _key
+from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
@@ -198,8 +198,10 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
     if kind == "sendback" or _text(said.get("operator_kind")) == "machine":
         record = {**record, "operator_kind": "machine"}
     posted = json.dumps(record) if comment_id else "{}"
-    if target[1] and head == read:
-        record = {**record, "base_sha": said.get("base_sha") or record.get("base_sha")}
+    # A base goes with the head it was read with. A producer's own words come first, else the reviewer's.
+    told = [(_sha(record.get("head_sha")), record), (read, said)]
+    bases = [_sha(by.get("base_sha")) for at, by in (reversed(told) if kind == "sendback" else told) if at == head]
+    record = {**record, "base_sha": next(filter(None, bases), None)}
     return _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict",
                 head=head, by=who, proof=proof, posted=posted, pr=pr, cycle_id=cycle_id, comment_id=comment_id,
                 event_id=seen.event if event else None, run_id=run_id)
@@ -625,10 +627,10 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
             cycle = conn.execute("SELECT id, open_event, opened_at FROM review_cycles WHERE id = ?", (waits,)).fetchone()
         if cycle is not None:
             _close(conn, task_id, cycle, outcome, seen, by[0])
-        elif in_review:   # it began before the switch was on, or another process has closed it
+        elif in_review and not always:   # it began before the switch was on, or another process has closed it
             asked = _newest(conn, task_id, "review_requested") or 0
             _conclude(conn, task_id, None, asked, outcome, seen, by[0])
-        elif always:   # no reviewer's run is behind it: a record of an older review is not about this
+        elif always:   # the card's last move may be the end of an older review: its record is not about this
             _conclude(conn, task_id, None, seen.event, outcome, seen, by[0])
     rec.write(conn, "reviews", rows, when=ended)
 
@@ -711,6 +713,78 @@ def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> lis
     return ids
 
 
+# --- the diff a send-back judged, before its transaction -------------------------------------------
+
+def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: str) -> Any:
+    """The PR a send-back is about, or None when nobody said which: the one its review ``record`` names, else the card's
+    own one its reason names, else the only one of the newest hand-back that is still to be landed."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
+    from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
+
+    def fleet(*texts):
+        return {_key(ref.repo, ref.number): ref for ref in split_fleet(extract_pr_refs(*texts))[0]}
+
+    if record.get("pr"):
+        named = extract_pr_refs(str(record["pr"]))
+        return next(iter(fleet(str(record["pr"])).values()), None) if len(named) == 1 else None
+    own = fleet(*kb._card_recorded_pr_refs(conn, task_id))
+    full = {_key(ref.repo, ref.number) for ref in extract_pr_refs(reason)}
+    short = _QUALIFIED_RE.sub(" ", _URL_RE.sub(" ", reason))   # a number alone, or with the name of its own repository
+    said = [ref for key, ref in own.items() if key in full or re.search(
+        rf"(?<![\w.-])(?:PRs?|{re.escape(ref.repo.split('/')[-1])})?#{ref.number}\b|(?<![\w./-])/?pull/{ref.number}\b",
+        short, re.IGNORECASE)]
+    if said or full:   # a PR of another card: not one of this card's
+        return said[0] if len(said) == 1 else None
+    if rec.record_switch.mode("prs") == "on":   # as the routed reader: the refs include what the card has already landed
+        rows = [row for row in prs_for_card(task_id, open_only=False, conn=conn) if row.role == IMPLEMENTS]
+        for row in rows:
+            if row.end_reason in ("merged", "abandoned") and not any(
+                    r.ended_at is None and (r.repo, r.number) == (row.repo, row.number) for r in rows):
+                own.pop((row.repo, row.number), None)
+    for run in reversed(kb.list_runs(conn, task_id)):
+        handed = [own[key] for key in fleet(*recorded_pr_refs(run.metadata)) if key in own]
+        if handed:
+            return handed[0] if len(handed) == 1 else None
+    return None
+
+
+def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
+    """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event. The head and the base its
+    review record says were read stand; one GitHub read fills in what it leaves out, a base only for the head it belongs
+    to. With no PR to name, the routed head alone. ``{}`` on any fault: a send-back never fails for it."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_handback_head as hh
+
+    try:
+        reader = hh._default_reader()
+        record = json.loads(coverage_text) if coverage_text else {}
+        if not coverage_text and reader is not None:
+            run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            record = _run_record(conn, task_id, run[0])[0] if run and run[0] else {}
+        seen = _sha(record.get("head_sha"))
+        ref = _send_back_pr(conn, task_id, record, reason) if reader is not None else None
+        if ref is not None and reader is not None:
+            if reader is hh.read_pr:   # it also pages through the commits, and leaves the base out
+                raw, error = hh._gh([f"repos/{ref.repo}/pulls/{ref.number}"])
+                pull = {} if error else json.loads(raw)
+                tips = {side: pull[side]["sha"] for side in ("head", "base")} if pull else {}
+            else:
+                tips = reader(ref.repo, ref.number) or {}
+            if not tips.get("head"):
+                return {}
+            head = seen or tips["head"]
+            base = (_sha(record.get("base_sha")) if seen else None) or (
+                tips.get("base") if head == tips["head"].lower() or not seen else None)
+            return {"pr": f"{ref.repo}#{ref.number}", "head_sha": head, **({"base_sha": base} if base else {})}
+    except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
+        kb._log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
+        return {}
+    head = kb._send_back_routed_head(conn, task_id)
+    # Another head than the record's: a later push, or another PR of the card. A reader then takes the record's.
+    return {"head_sha": head} if head and seen in (None, head.lower()) else {}
+
+
 # --- pr_verdicts ----------------------------------------------------------------------------------
 
 def _text(value: Any) -> str:
@@ -790,6 +864,27 @@ def read_comment(author: str, body: str, *, run_id: Optional[int], grant_id: Opt
     return rec.prepare("reviews", read)
 
 
+def sent_back(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], *, run_id: int, held_run: Optional[int],
+              session_ref: Optional[str]) -> Optional[Said]:
+    """``comment`` (:func:`read_comment` with no run) as the record a send-back posts on the run it closes. That link is
+    no proof of its author: the rules are those of the comment's own stamp (:func:`kanban_actors.stamp_comment`)."""
+    def read() -> Optional[Said]:
+        from hermes_cli import kanban_actors as actors
+
+        if comment is None:
+            return None
+        run, proof = actors._send_back_proof(conn, task_id, comment.author, actors.resolve(comment.author), run_id,
+                                             held_run, session_ref)
+        if proof == "none" or actors._typed_in_chat():
+            proof = "unverified"
+        elif run is not None:
+            proof = "worker_run"
+        else:
+            proof = comment.proof
+        return replace(comment, run_id=run_id, proof=proof, holds=comment.holds and proof in _OPERATOR_PROOFS)
+    return rec.prepare("reviews", read)
+
+
 @rec.guarded("reviews")
 def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], comment_id: Optional[int]) -> None:
     """The comment is stored. One that a verb adds while it runs does not end the review: the verb does."""
@@ -811,7 +906,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
             record, verdict = posted.record, _verdict(posted.record)
             pr, head = _pr(record), _sha(record.get("head_sha"))
             if verdict == "approve" and (
-                    "pr" in record and pr[1] is None   # a PR nobody can read: it must not permit the card's others
+                    record.get("pr") is not None and pr[1] is None   # a PR nobody can read: it must not permit the card's others
                     or comment.holds or pr in held or held and (None, None) in (pr, *held)):
                 head = None   # nor may an approval permit what its own comment holds
             _add(conn, task_id, record, verdict=verdict, head=head, posted=posted.text, pr=pr, **common)

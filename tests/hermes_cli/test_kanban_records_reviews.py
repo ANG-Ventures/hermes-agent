@@ -5,6 +5,7 @@ import ast
 import collections
 import contextlib
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -882,12 +883,15 @@ def test_a_comment_inside_a_verb_leaves_the_end_of_the_review_to_the_verb(home, 
 
 @pytest.mark.parametrize("record", [{}, {"verdict": "approve", "pr": OTHER}, {"verdict": "CHANGES_REQUESTED", "pr": OWN}])
 def test_a_record_posted_with_the_send_back_leaves_the_rows_of_one_posted_before_it(conn, record):
+    from hermes_cli import kanban_db_dispatch as kbd
+
     line = json.dumps({**LENSES, **record})
     rows = []
     for inline in (True, False):
         conn.execute("DELETE FROM card_prs")   # or the second card would only work on the PR of the first
         tid = _in_review(conn, metadata={"pr_urls": [OWN]})
         assert kb.claim_review_task(conn, tid, claimer="reviewer")
+        assert kbd._set_worker_pid(conn, tid, os.getpid())
         run = kb.get_task(conn, tid).current_run_id
         if not inline:
             kb.add_comment(conn, tid, "reviewer", f"review_coverage: {line}", run_id=run)
@@ -917,13 +921,18 @@ def test_a_send_back_s_own_target_wins_over_an_earlier_record(conn, payload, wan
                                                       **payload})
     assert ok, why
     (end,) = _ends(conn)
-    assert end == ("changes_requested", *want, "c" * 40 if payload["pr"] == 11 else None, 1)
+    assert end == ("changes_requested", *want, "c" * 40 if want == (11, HEAD) else None, 1)   # a base goes with its head
 
 
-@pytest.mark.parametrize("pr", [False, 0, "", None, [], 11, "hermes-home#11", f"{OWN} {OTHER}"])
+@pytest.mark.parametrize("pr", [False, 0, "", [], 11, "hermes-home#11", f"{OWN} {OTHER}"])
 def test_an_approval_with_a_pr_nobody_can_read_has_no_head(conn, pr):
     kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD, pr=pr))
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, None)]
+
+
+def test_an_approval_with_a_null_pr_is_for_the_card_as_one_with_none(conn):
+    kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD, pr=None))
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, HEAD)]
 
 
 @pytest.mark.parametrize("reviewed", [False, True])
@@ -950,6 +959,20 @@ def test_a_producer_s_send_back_of_a_card_in_no_review_is_a_verdict_with_no_cycl
     assert kb.request_sendback(conn, tid, payload=want)[0]
     assert _ends(conn)[before:] == [("changes_requested", 11, BASE, None, None), ("changes_requested", 11, None, None, None)]
     assert [v.head_sha for v in krv.verdicts(REPO, 11)[:2]] == [None, BASE]
+
+
+@pytest.mark.parametrize("landed", ["ready", "todo"])
+def test_a_producer_s_send_back_right_after_a_reviewer_s_takes_nothing_from_it(conn, landed):
+    """The card's last move is still the one out of review, and this send-back did not make it."""
+    tid = _in_review(conn)
+    if landed == "todo":
+        kb.link_tasks(conn, kb.create_task(conn, title="p", assignee="worker"), tid)
+        _raw(conn, tid, "review")
+    _send_back(conn, tid, {"pr": OWN})
+    assert kb.get_task(conn, tid).status == landed
+    assert kb.request_sendback(conn, tid, payload={k: v for k, v in SENDBACK.items() if k != "head"}) == (True, "requeued")
+    assert conn.execute("SELECT number, head_sha, comment_id, run_id, cycle_id, record FROM pr_verdicts "
+                        "ORDER BY id DESC LIMIT 1").fetchone()[:] == (11, None, None, None, None, "{}")
 
 
 def _again_blocked(conn, tid):
@@ -1132,6 +1155,8 @@ def github(monkeypatch):
 
 
 THIRD = f"{REPO}#13"
+ELSEWHERE = "ANG-Ventures/hermes-agent"
+LIVE = f"{11:040x}"   # the head of #11 on GitHub now
 
 
 @pytest.mark.parametrize("handed, extra, reason, want", [
@@ -1140,6 +1165,11 @@ THIRD = f"{REPO}#13"
     ([[OWN, OTHER]], {"pr": OTHER}, "fix x", 12),
     ([[OWN, OTHER]], {}, "#12: fix x", 12),
     ([[OWN]], {"pr": THIRD}, "fix x", 13),
+    ([[OWN, OTHER]], {}, f"https://github.com/{REPO}/pull/12: fix x", 12),
+    ([[OWN, OTHER]], {}, f"PR#12, not {ELSEWHERE}#11 or other#11: fix x", 12),
+    ([[OWN, f"{ELSEWHERE}#11"]], {}, "hermes-agent#11: fix x", f"{ELSEWHERE}#11"),
+    ([[OWN]], {}, f"Regression in https://github.com/{ELSEWHERE}/pull/11", None),
+    ([[OWN]], {}, f"Regression in {ELSEWHERE}#11", None),
 ])
 @pytest.mark.parametrize("mode", ["off", "shadow"])
 def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, handed, extra, reason, want):
@@ -1154,10 +1184,85 @@ def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, 
     ok, why = kb.request_changes(conn, tid, reason=reason, claimer="reviewer", coverage=json.dumps({**LENSES, **extra}))
     assert ok, why
     said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
-    assert (said["pr"], said["head_sha"], said["base_sha"]) == (f"{REPO}#{want}", f"{want:040x}", BASE)
-    assert github == [f"repos/{REPO}/pulls/{want}"]
+    if want is None:
+        assert "pr" not in said
+        return
+    repo, number = want.split("#") if isinstance(want, str) else (REPO, want)
+    # GitHub has another head by now: the event keeps the one the record says was read, and no base is known for it
+    assert (said["pr"], said["head_sha"], said.get("base_sha")) == (f"{repo}#{number}", HEAD, None)
+    assert github == [f"repos/{repo}/pulls/{number}"]
     if mode == "shadow":
-        assert _ends(conn)[-1][:3] == ("changes_requested", want, HEAD)   # the head its record says was read
+        assert _ends(conn)[-1][:4] == ("changes_requested", int(number), HEAD, None)
+
+
+@pytest.mark.parametrize("record, head, base", [
+    ({"head_sha": "n/a: not read"}, LIVE, BASE),
+    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, LIVE, BASE),   # a base alone is of no known diff
+    ({"head_sha": LIVE}, LIVE, BASE),
+    ({"head_sha": LIVE, "base_sha": "c" * 40}, LIVE, "c" * 40),          # the base branch has moved on since
+    ({"head_sha": HEAD, "base_sha": "c" * 40}, HEAD, "c" * 40),
+    ({"head_sha": HEAD}, HEAD, None),                                    # and the PR too
+])
+@pytest.mark.parametrize("inline", [True, False])
+def test_a_send_back_records_the_diff_its_reviewer_read(conn, github, record, head, base, inline):
+    tid = _in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    said = {**LENSES, "pr": OWN, **record}
+    if not inline:
+        kb.add_comment(conn, tid, "reviewer", _coverage(**said), run_id=run)
+    ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run, coverage=json.dumps(said) if inline else None)
+    assert ok, why
+    event = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (event["pr"], event["head_sha"], event.get("base_sha")) == (OWN, head, base)
+    assert _ends(conn) == [("changes_requested", 11, head, base, 1)]
+
+
+@pytest.mark.parametrize("reason, want", [("fix CI", 12), ("fix CI of #11", 11)])
+def test_a_send_back_that_names_no_pr_is_not_about_a_merged_one(home, conn, github, reason, want):
+    """The newest hand-back names #11, which has merged since; #12 is still open."""
+    rec.switch(home, reviews="shadow", prs="on")
+    tid = _in_review(conn, metadata={"pr_urls": [OTHER]})
+    _send_back(conn, tid, {"pr": OTHER})
+    assert kb.claim_task(conn, tid)
+    _review(conn, tid, metadata={"pr_urls": [OWN]})
+    conn.execute("UPDATE card_prs SET ended_at = 1, end_reason = 'merged' WHERE number = 11")
+    assert conn.execute("SELECT count(*) FROM card_prs WHERE ended_at IS NULL AND role = 'implements'").fetchone()[0] == 1
+    ok, why = kb.request_changes(conn, tid, reason=reason, claimer="reviewer", coverage=json.dumps(LENSES))
+    assert ok, why
+    assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1].lower() == f"{REPO}#{want}".lower()
+
+
+def test_a_head_of_a_pr_nobody_named_does_not_replace_the_one_that_was_read(conn, github, monkeypatch):
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: LIVE)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    _send_back(conn, tid)
+    assert "head_sha" not in [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+
+
+@pytest.mark.parametrize("claimer, how, proof", [
+    ("default", "nobody", "unverified"), ("apollo", "nobody", "unverified"), ("reviewer", "nobody", "worker_run"),
+    ("apollo", "session", "operator"), ("reviewer", "session", "machine"), ("default", "bare claim", "unverified"),
+    ("reviewer", "worker", "worker_run"), ("apollo", "typed in chat", "unverified"),
+])
+def test_an_inline_record_is_proven_as_its_comment_is(conn, monkeypatch, operator, claimer, how, proof):
+    """The link to the run it closes proves nothing: a parked send-back opens that run itself (test_actor_stamp.py)."""
+    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    tid, extra = _in_review(conn), {}
+    if how in ("bare claim", "worker"):
+        extra["expected_run_id"] = kb.claim_review_task(conn, tid).current_run_id
+        assert how == "bare claim" or kbd._set_worker_pid(conn, tid, os.getpid())
+    elif how != "nobody":
+        extra["session_ref"] = "0123456789ab"
+        monkeypatch.setattr(actors, "_typed_in_chat", lambda: how == "typed in chat")
+    said = {**LENSES, "items": ["CHANGES REQUESTED: one finding"]}   # an operator's words hold; nobody else's do
+    ok, why = kb.request_changes(conn, tid, reason="fix", claimer=claimer, coverage=json.dumps(said), **extra)
+    assert ok, why
+    run = conn.execute("SELECT max(id) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+    rows = conn.execute("SELECT proof, by_actor, run_id FROM pr_verdicts WHERE event_id IS NULL").fetchall()
+    assert [tuple(r) for r in rows] == [(proof, claimer, run)] * (2 if proof == "operator" else 1)
 
 
 def test_a_send_back_names_the_pr_of_the_record_its_run_posted(conn, github):
