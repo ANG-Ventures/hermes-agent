@@ -6843,12 +6843,12 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
                 raise ValueError(problem)
             # The operator CLI audits the actual declarations after commit.
             overrides.setdefault('audit', {})[key] = view
-    if placement and req.host:
+    if (placement or undo and 'requires' in changed and attrs.pinned_by_hand(rows)) and req.host:
         _, hosts, aliases = attrs.pin_registry()
         pin, _ = pool.resolve_pin(f'host: {req.host}', hosts, aliases)
         if pin in (pool.PIN_STUDIO, pool.STUDIO_HOST):
             reasons = kanban_studio_capability.create_reasons(kanban_host_capabilities.load_map(kanban_home() / 'fleet'))
-            if not reasons or not pool.studio_pin_justified(view, reasons):
+            if not reasons or not reasons.intersection(req.hard):   # the rows, as dispatch reads them: not the text
                 raise ValueError('host: studio requires a Studio-served reason')
     if creating or changed & {'repo', 'work_kind'}:
         check_factory_first(title, view, creator_task_id)
