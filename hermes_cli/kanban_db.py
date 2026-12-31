@@ -10216,7 +10216,7 @@ def _append_event(
         if cid:
             payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
-    line_id = secrets.token_hex(8)   # also with the journal off: replay must see that this event has no line
+    line_id = "ln_" + secrets.token_hex(8)   # also with the journal off: replay must see that this event has no line
     if kind == "review_requested":
         review_exit_id = conn.execute(
             "SELECT COALESCE(max(id), 0) FROM task_status_audit "

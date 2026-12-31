@@ -74,6 +74,7 @@ HOST_MEASUREMENTS = (
     (re.compile(r"cpu_busy=[0-9.]+"), "cpu_busy=<host>"),
     (re.compile(r"\bload [0-9.]+ not read"), "load <host> not read"),
     (re.compile(r"\bbrd_[0-9a-f]{16}\b"), "brd_<random>"),
+    (re.compile(r"\bln_[0-9a-f]{16}\b"), "ln_<random>"),
 )
 
 # Home directories outside the board's effects: logs, and the config loader's
