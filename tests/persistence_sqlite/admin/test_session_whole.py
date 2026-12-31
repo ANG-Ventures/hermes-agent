@@ -468,3 +468,48 @@ def test_make_whole_killed_at_every_third_line_leaves_the_home_as_it_was_and_onl
     assert kills >= 10 and _named(stage / "state.db") == [] and _tree(stage) == ["state.db"]
     for session_id in ("one", "two"):
         assert _texts(stage / "state.db", session_id) == _texts(session_file.path_for(home, session_id), session_id)
+
+
+# ── which file a copy holds (card t_c5b50d03): the very file that was folded, or an earlier version of it ──
+
+
+def _file_door(path: Path):
+    return persistence_assembly.open_store_admin(path, read_only=True, provider="sqlite")
+
+
+def _write(path: Path, text: str) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(INSERT, ("one", text, text))
+        conn.commit()
+
+
+def test_a_copy_holds_the_file_that_was_folded_and_an_earlier_version_of_it_and_no_other(lab, tmp_path):
+    home, door = lab
+    _heated(home, door)
+    place = session_file.path_for(home, "one")
+    earlier = tmp_path / "earlier" / place.name
+    earlier.parent.mkdir()
+    shutil.copyfile(place, earlier)
+    _write(place, "after the earlier copy")
+    _stage, done, _copies = _captured(home, tmp_path)
+    (folded,) = done.files
+    assert folded.record.session_id == "one" and folded.record.generation is not None
+
+    assert _file_door(place).session_file_held_in(folded, live=True)  # as it was folded
+    assert _file_door(earlier).session_file_held_in(folded)  # the copy holds what an earlier version held
+    assert sorted(path.name for path in earlier.parent.iterdir()) == [place.name]  # the read left nothing beside it
+
+    written_again = tmp_path / "again" / place.name
+    written_again.parent.mkdir()
+    shutil.copyfile(earlier, written_again)
+    _write(written_again, "a turn the folded file never had")
+    assert not _file_door(written_again).session_file_held_in(folded)  # the same version number, another mark
+
+    _write(place, "after the fold")
+    assert not _file_door(place).session_file_held_in(folded, live=True)  # a later version: a turn the copy lacks
+
+    _other_process(home, "fold+heat", "one")
+    assert not _file_door(place).session_file_held_in(folded, live=True)  # another heat's file at the same place
+
+    assert not _file_door(home / "state.db").session_file_held_in(folded)  # not a session's file
+    assert not _file_door(tmp_path / "nothing.db").session_file_held_in(folded)  # not there

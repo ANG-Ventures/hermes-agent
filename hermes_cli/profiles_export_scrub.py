@@ -119,6 +119,7 @@ def _closed_wal_copy(source: Path, target: Path) -> bool:
             return False
         shutil.copyfile(source, target)
         if unwritten() == before:
+            shutil.copymode(source, target)  # as a tree copy gives it, whatever the umask
             return True
     except OSError:
         pass
@@ -191,15 +192,23 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
     to play back, a folder that takes no ``-shm``): the staged tree is left as it is, with every file under
     ``sessions/``. Some: ``state.db`` is copied anew with the backup API in a folder of its own and brought to hold
     what the files it names hold (``backup_restore.whole_store_copy``, which only reads the profile); that copy
-    takes the place of the staged one, and the files folded into it are taken out of the staged tree. Every other
-    file there stays. ValueError when the copy cannot be made whole: an archive whose ``state.db`` names a session's
-    file it does not hold is not written."""
+    takes the place of the staged one, and each staged file it is shown to hold (the file that was folded, or an
+    earlier version of it: ``backup_restore.folded_into_copy``) is taken out of the staged tree. Every other file
+    there stays, a session's file a restore or a heat replaced in the profile meanwhile among them. ValueError,
+    before anything is copied, for a profile that keeps sessions in files behind a link (``sessions/``, a shard or
+    a file: ``backup_restore.linked_session_files``), and again when such a link turns up in the staged tree (one
+    put there while the tree was copied): nothing is folded or taken out through a link. ValueError too when the
+    copy cannot be made whole: an archive whose ``state.db`` names a session's file it does not hold is not
+    written."""
     from persistence.core.admin import AdminUnsupported
     from persistence.core.errors import CopyNotWhole, PersistenceError
     from persistence_assembly import open_store_admin
-    from hermes_cli.backup_restore import copy_out_run, whole_store_copy  # heavy: not at CLI start
+    from hermes_cli.backup_restore import (  # heavy: not at CLI start
+        _linked_place, copy_out_run, folded_into_copy, linked_session_files, sessions_named_by, whole_store_copy)
 
     source, copy = profile_dir / "state.db", staged / "state.db"
+    if refusal := linked_session_files(profile_dir):
+        raise ValueError(f"refusing export: {refusal}")
     if (source.is_symlink() and "state.db" not in ignore(str(profile_dir), ["state.db"])
             and not source.resolve().is_relative_to(profile_dir.resolve())):
         # Refused, not written incomplete: the archive would hold the link and not the store, and
@@ -218,12 +227,15 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
     admin = open_store_admin(copy, read_only=False, provider="sqlite")  # reads no configuration
     if isinstance(admin, AdminUnsupported):
         return
-    try:
-        admin.make_whole(lambda session_id, dest: False)  # fetches nothing: only asks whether the copy names any
-        return
+    try:  # a read of the copy alone: nothing is fetched, and no link of the staged tree is gone through
+        if not sessions_named_by(copy):
+            return
     except (PersistenceError, OSError) as exc:
         if not isinstance(exc, CopyNotWhole) or exc.reason == "unread":
             return
+    if link := _linked_place(staged):  # put in the profile after the look above, while the tree was copied
+        raise ValueError(f"refusing export: {profile_dir / link.relative_to(staged)} is a symbolic link: session "
+                         "files must live inside the home; links are not supported")
 
     def fresh_copy(dst: Path) -> bool:
         live = open_store_admin(source)
@@ -239,8 +251,10 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
             for side in ("", "-wal", "-shm", "-journal"):
                 copy.with_name(copy.name + side).unlink(missing_ok=True)
             shutil.move(own / "state.db", copy)
-            for shard in (staged / "sessions").glob("[0-9a-f][0-9a-f]"):
-                for name in (f"{session_id}.db{side}" for _home, session_id in folded for side in ("", "-wal", "-shm", "-journal")):
-                    (shard / name).unlink(missing_ok=True)
+            for place in folded:  # only the very file that was folded, or an earlier version of it
+                taken = staged / place.relative_to(profile_dir)
+                if folded_into_copy(taken, place=place):
+                    for side in ("", "-wal", "-shm", "-journal"):
+                        taken.with_name(taken.name + side).unlink(missing_ok=True)
     finally:
         shutil.rmtree(own, ignore_errors=True)

@@ -57,12 +57,11 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, copy_out_run, folded_into_copy, is_session_file, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
+    _is_store_file, copy_out_run, folded_into_copy, is_session_file, keeping_copy, linked_session_files, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
     named_snapshot_faults, snapshot_restorable, unrestorable_copies, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
-    _safe_restore_db,
-    _set_config_path_value,
+    _safe_restore_db, _set_config_path_value,
     _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
 
@@ -850,7 +849,8 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
                 return None
         elif not (check := verify_sqlite_integrity(tmp_db))["valid"]:
             on_error(rel_path, f"archived, but the database is damaged ({check['message']})")
-        _write_zip_file(zf, tmp_db, str(rel_path))
+        with keeping_copy(abs_path):
+            _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
 
@@ -1061,6 +1061,14 @@ def _worktree_bundle_meta(worktree: Path, commits: int) -> dict[str, Any]:
     return meta
 
 
+def _refuse_linked_session_files(root: Path, **scope) -> None:
+    """Exit 1, with the one line that names it, before a command writes anything for a home whose session files
+    lie behind a link (``backup_restore.linked_session_files``)."""
+    if refusal := linked_session_files(root, **scope):
+        print(f"Error: {refusal}. Nothing was written.")
+        raise SystemExit(1)
+
+
 def run_backup(args) -> bool:
     """Create a zip backup of the Hermes home directory.
 
@@ -1075,6 +1083,7 @@ def run_backup(args) -> bool:
     if not hermes_root.is_dir():
         print(f"Error: Hermes home directory not found at {hermes_root}")
         sys.exit(1)
+    _refuse_linked_session_files(hermes_root, profiles=True)
 
     try:
         with _backup_operation_lock(hermes_root):
@@ -1383,6 +1392,8 @@ def run_import(args) -> Optional[int]:
                           f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
             return 1
 
+        _refuse_linked_session_files(hermes_root, profiles=True)
+
         # Extract
         print(f"\nImporting {file_count} files ...")
         t0 = time.monotonic()
@@ -1672,7 +1683,7 @@ def _import_members_exclusive(
         except (OSError, ValueError, RuntimeError, *_ZIP_MEMBER_READ_ERRORS) as exc:
             errors.append(f"  {label}: {exc}")
 
-    return restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk
+    return restored, restored_external, errors + session_files.not_folded(), skipped_runtime, db_shrunk, kanban_shrunk
 
 
 def _revive_gateway_after_import(hermes_root: Path) -> None:
@@ -1955,6 +1966,10 @@ def create_quick_snapshot(
     to open or copy; ``ValueError``, before any work, for any other name."""
     skipped = names_to_leave_out(leave_out, _QUICK_STATE_FILES)
     home = hermes_home or get_hermes_home()
+    if refusal := linked_session_files(home):
+        print(f"  ✗ Snapshot: {refusal}. Nothing was written.")
+        logger.error("Quick snapshot refused: %s", refusal)
+        return None
     with _backup_operation_lock(home):
         return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size,
                                              failed_dbs=[] if failed_dbs is None else failed_dbs, skipped=skipped)
@@ -2781,6 +2796,7 @@ def cmd_backup(args) -> None:
 def run_quick_backup(args) -> None:
     """CLI entry point for hermes backup --quick. Exits 1 when a database was left out; the rest is kept."""
     failed_dbs: list[str] = []
+    _refuse_linked_session_files(get_hermes_home())
     snap_id = create_quick_snapshot(label=getattr(args, "label", None), failed_dbs=failed_dbs,
                                     leave_out=getattr(args, "leave_out", None) or ())
     if snap_id:
@@ -2801,6 +2817,10 @@ def run_quick_backup(args) -> None:
 
 def _write_full_zip_backup(out_path: Path, hermes_root: Path, extra: list[tuple[Path, Path]] = ()) -> Optional[Path]:
     """Single-flight wrapper for automatic full zip backups; ``extra``: ``(path, arcname)`` outside the home."""
+    if refusal := linked_session_files(hermes_root, profiles=True):
+        print(f"  ✗ Backup: {refusal}. Nothing was written.")
+        logger.error("Full-zip backup refused: %s", refusal)
+        return None
     try:
         with _backup_operation_lock(hermes_root):
             return _write_full_zip_backup_locked(out_path, hermes_root, list(extra))
