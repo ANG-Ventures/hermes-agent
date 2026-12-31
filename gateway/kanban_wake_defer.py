@@ -704,6 +704,20 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
     return True
 
 
+def _ended_in_rows(state, key, row, on, drop) -> bool:
+    """None of the payload's rows could be taken. True: in *on* that ends the wake."""
+    if row.get("has_legacy_wake"):
+        return False
+    if on:
+        logger.info("kanban wake deferred dropped for %s on %s/%s: its rows have ended or belong to another delivery",
+                    row["task_id"], row["platform"], row["chat_id"])
+        state.rows.pop(key, None)
+    elif not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
+        logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from the "
+                       "file", key, row["wake_refs"])
+    return on
+
+
 async def tick(runner: Any, *, now: Optional[float] = None,
                downgrade: Optional[Callable[[dict], Optional[str]]] = None) -> int:
     """Re-evaluate every pending row. Returns the number of wakes fired.
@@ -766,16 +780,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                                                refs=row["wake_refs"], boot_id=claimant_id())
                 if held is None:
                     continue
-                if not held and not row.get("has_legacy_wake"):
-                    if on:
-                        logger.info("kanban wake deferred dropped for %s on %s/%s: its rows have ended or belong to "
-                                    "another delivery", task_id, platform_str, chat_id)
-                        state.rows.pop(key, None)
-                        dirty = True
-                        continue
-                    if not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
-                        logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the "
-                                       "rows; sent from the file", key, row["wake_refs"])
+                if not held and _ended_in_rows(state, key, row, on, drop):
+                    dirty = True
+                    continue
                 # Keep the durable deferral receipt intact until admission succeeds.
                 row = row.copy()
                 row["wake_refs"] = list(held.values())
