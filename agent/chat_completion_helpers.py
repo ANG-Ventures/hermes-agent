@@ -3291,6 +3291,8 @@ def _emit_fallback_announce(
     # compaction as "after fallback."
     if record_event:
         try:
+            from agent.fallback_cause import pin_refusal_event
+
             agent._last_fallback_event = {
                 "old_model": old_model,
                 "new_model": new_model,
@@ -3307,6 +3309,7 @@ def _emit_fallback_announce(
                 # The head label the 🔄 line rendered (head override included),
                 # reused by the chat-pin notice (t_40a9186f).
                 "head_label": _reason_label if kind != "recovery" else None,
+                **(pin_refusal_event(ledger_row, _reason_label) if kind != "recovery" else {}),
                 "reason": (str(getattr(reason, "value", reason))
                            if reason is not None else None),
                 "turn_id": getattr(agent, "_current_turn_id", None),
@@ -3434,17 +3437,23 @@ def chat_pin_own_fallback(agent, pin, session_override=None):
 
 
 def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=False,
-                           fallback_label=None):
+                           fallback_label=None, fallback_event=None):
     """The cross-session sibling of route-change announcements.
 
     ``own_fallback``: the emitting session's primary IS the pinned route and it
     replied on its own failover route (t_40a9186f: that read "emitting session
-    uses a different route"). ``fallback_label`` is the 🔄 line's head label."""
+    uses a different route"). ``fallback_label`` is the 🔄 line's head label; ``fallback_event``
+    (the agent's last failover) says in words why the relay refused the pinned seat."""
     if not model or not pin or (_model_matches_pin(model, pin) and provider == pin.get("provider")):
         return None
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
     if own_fallback:
+        from agent.fallback_cause import pin_refusal_tail
+
+        refused = pin_refusal_tail(fallback_event, pin.get("provider"), pinned)
+        if refused:
+            return NoticeText(f"⚠️ replying on {live} — {refused}", NoticeKind.ROUTE_CHANGE)
         if fallback_label:
             return NoticeText(f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}",
                               NoticeKind.ROUTE_CHANGE)

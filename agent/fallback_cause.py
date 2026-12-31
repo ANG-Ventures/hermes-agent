@@ -31,6 +31,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
+import hermes_time
+
 logger = logging.getLogger(__name__)
 
 # Harness timers: they end a wait, they are never its cause.
@@ -447,3 +449,33 @@ def _emit(agent: Any, msg: str) -> None:
         emit(msg)
     else:
         logger.warning("route-change announce has no _emit_status sink; message dropped: %s", msg)
+
+
+# ── the ⚠️ own-fallback line of a refused pin (t_30f51ad8) ───────────────
+
+def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
+    """Fields for ``_last_fallback_event`` when the relay refused the pinned seat: why, in words,
+    and when a benched primary is tried again. ``{}`` for any other failover."""
+    from agent.fallback_policy import PIN_REFUSED_HEAD, pin_refusal_rider
+
+    if not isinstance(row, dict) or head_label != PIN_REFUSED_HEAD:
+        return {}
+    out: Dict[str, Any] = {"pin_rider": pin_refusal_rider(row)}
+    bench = row.get("same_err_backoff_s")  # fallback_wiring.same_error_on_failover
+    if bench:
+        # The restore waits for the later of the bench and the sticky cooldown (restore_allowed).
+        out["pin_retry_at"] = hermes_time.deadline_clock() + max(float(bench), float(row.get("cooldown_s") or 0))
+    return out
+
+
+def pin_refusal_tail(event: Any, pin_provider: Optional[str], pinned: str) -> Optional[str]:
+    """``pinned seat drained; back to <pinned> in about 20 min``, or None when the last failover
+    was not the relay refusing this pin. The time is what is left now: the line posts at turn end."""
+    if not isinstance(event, dict) or not event.get("pin_rider") or event.get("old_provider") != pin_provider:
+        return None
+    left = (event.get("pin_retry_at") or 0) - hermes_time.deadline_clock()
+    if left <= 0:
+        return f"{event['pin_rider']}; back to {pinned} when it is available"
+    minutes = max(1, round(left / 60))
+    when = f"{minutes} min" if minutes < 120 else f"{round(minutes / 60)} h"
+    return f"{event['pin_rider']}; back to {pinned} in about {when}"

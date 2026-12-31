@@ -1765,7 +1765,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             own, label = chat_pin_own_fallback(
                 agent, pin, store.get_chat_model_pin(self._ctx.session_key)[1])  # ty: ignore[missing-union-attribute]  # checked store
             notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"),
-                                            own_fallback=own, fallback_label=label)
+                                            own_fallback=own, fallback_label=label,
+                                            fallback_event=getattr(agent, "_last_fallback_event", None))
             # The pinned session's own fallback: once per episode, the 🔄 line
             # already announced it (t_40a9186f: 8 notices in one night).
             episode = (provider, model, (pin or {}).get("provider"), (pin or {}).get("model"))
