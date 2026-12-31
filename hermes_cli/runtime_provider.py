@@ -754,7 +754,8 @@ _POOL_ENTRY_SIMPLE_MODES: dict[str, tuple] = {
 def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url) -> tuple:
     """(api_mode, base_url) for a pool entry of ``provider``."""
     pconfig = PROVIDER_REGISTRY.get(provider)
-    if (isinstance(entry, PooledCredential) and pconfig and provider not in POOLED_KEY_STAYS_ON_ROW
+    if (isinstance(entry, PooledCredential) and pconfig and pconfig.auth_type == "api_key"
+            and provider not in POOLED_KEY_STAYS_ON_ROW
             and (entry.base_url or "").rstrip("/") in ("", default := (pconfig.inference_base_url or "").rstrip("/"))):
         # Also a relay with its own key, which the row's effective URL leaves out: the caller swaps that key in.
         configured = _config_base_url_for_provider(model_cfg, provider)
@@ -1279,11 +1280,11 @@ def listing_credentials(provider: str, model_cfg: dict[str, Any]) -> tuple[str, 
     """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends. The provider's URL is
     resolved only for a key outside the pool, because Z.AI's is found by probing its hosts with the key."""
     if (pconfig := PROVIDER_REGISTRY.get(provider)) is None:  # a ``providers.<id>`` entry: its own key and URL
-        creds = resolve_api_key_provider_credentials(provider)
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
         return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
     row, key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
     if row is None:
-        creds = resolve_api_key_provider_credentials(provider)
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
         key, url = str(creds.get("api_key") or "").strip(), _unpooled_key_base_url(provider, model_cfg, creds)
     else:
         url = _pool_row_url(provider, row, model_cfg)
