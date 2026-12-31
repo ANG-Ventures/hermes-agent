@@ -300,7 +300,7 @@ def _render_wake_digest(state: dict) -> str:
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
-# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words, shared)`` snapshot, so a leftover is classified from the
+# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words, shared, parts)`` snapshot, so a leftover is classified from the
 # entries it was built from, never from the live buffer, which a later steer may already have refilled
 # (Prism 83626dd6bc5a, 96e62751d3d9, t_506536db r5). One per-agent lock serialises steer+record against
 # the drain, so no entry can land on the wrong side of a drain.
@@ -352,10 +352,11 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
             with _lock:
                 text = _orig()
                 if text:
-                    entries = _attrs.pop(_STEER_ENTRIES_ATTR, None) or []
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
+                    entries, _attrs[_STEER_ENTRIES_ATTR], parts = inbound_record.drained_entries(
+                        _attrs, text, _attrs.get(_STEER_ENTRIES_ATTR) or [], drained)
                     drained.append((text, entries, inbound_record.drained_words(_attrs, text),
-                                    inbound_record.drained_shared(_attrs, text)))
+                                    inbound_record.drained_shared(_attrs, text), parts))
                     del drained[:-_STEER_ENTRIES_MAX]
                     row = getattr(agent, "_turn_user_row", None)
                     if row is not None:
@@ -377,7 +378,7 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 fresh = _steer_buffer_empty(agent)
                 accepted = _orig(text, **kwargs)   # a client's queued steer has a ticket, a spoken one its voice
                 if accepted:   # a redirect the turn could not apply comes back with its record
-                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=inbound_record.steered_record())
+                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=inbound_record.steered_record(), ticket=kwargs.get("ticket"))
             return accepted
 
         prev_requeue = attrs.get("_steer_requeue_sink")
@@ -479,7 +480,7 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, words, shared in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words, shared, _parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
                 return inbound_record.steer_display_metadata(drained_text, entries, words, shared)
     return inbound_record.steer_display_metadata(text, ())
@@ -523,15 +524,14 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None) -> None:
-    cleaned = (text or "").strip()
-    if not cleaned:
+                        consent: Optional[tuple] = None, ticket: Any = None) -> None:
+    if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
