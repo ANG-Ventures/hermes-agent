@@ -333,27 +333,61 @@ async def test_every_chat_a_yes_moves_is_posted_before_the_question(rig, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_list_posted_where_others_read_names_no_direct_chat(rig, monkeypatch):
-    direct, group = await rig.chat(_src("555", chat_type="dm")), await rig.chat(_src(A))
+async def test_where_others_read_other_chats_are_listed_only_in_the_owners_direct_messages(rig, monkeypatch):
+    private, group = await rig.chat(_src("555", chat_type="dm")), await rig.chat(_src(A))
     store = rig.runner.session_store
-    rig.titles.update({store.entry_for(direct).session_id: "Lab results", store.entry_for(group).session_id: "Looper"})
-    monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
-    line = "/model-batch --all-active --model gpt-5.5 --provider openrouter --dry-run"
-    in_group = await rig.runner._handle_model_batch_command(_event(line, _src(A)))
-    assert "Lab results" not in in_group and "Looper" in in_group and "2 to move" in in_group
-    asked = {}
+    sid = store.entry_for(private).session_id
+    rig.titles.update({sid: "Lab results", store.entry_for(group).session_id: "Looper"})
+    asked, posts = {}, []
 
     async def confirm(**kw):
         asked.update(kw)
 
+    async def send(chat_id, text, *_a, **_kw):
+        posts.append((chat_id, text))
+        return SimpleNamespace(success=chat_id != blocked)
+
+    async def direct(user_id):
+        return "dm-of-" + user_id
+
     monkeypatch.setattr(rig.runner, "_request_slash_confirm", confirm)
-    await rig.runner._handle_model_batch_command(_event(line.replace("--dry-run", "--reason x"), _src(A)))
+    monkeypatch.setattr(rig.adapter, "send", send)
+    monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
+    line = f"/model-batch {sid} {group} --model gpt-5.5 --provider openrouter --reason maintenance"
+
+    def shared():
+        return "\n".join([text for chat, text in posts if chat == A] + [asked.get("message", "")])
+
+    # No direct chat, or one that takes no message: refused before anything changed.
+    for blocked, find in ((None, None), (f"dm-of-{OWNER}", direct)):
+        if find is None:
+            monkeypatch.delattr(type(rig.adapter), "direct_chat_id", raising=False)
+        else:
+            monkeypatch.setattr(rig.adapter, "direct_chat_id", find, raising=False)
+        answer = await rig.runner._handle_model_batch_command(_event(line, _src(A)))
+        assert "nothing was changed" in answer and not asked and sid not in answer + shared()
+    rig.assert_nothing_written(private, group)
+
+    blocked = None
+    posts.clear()
+    assert await rig.runner._handle_model_batch_command(_event(line, _src(A))) is None
+    assert "2 to move" in shared() and "Looper" in shared()
     await asked["handler"]("once")
-    await _wait_for(lambda: rig.sent_with("2 switched"), "the result")
-    assert rig.sent_with("Looper") and not rig.sent_with("Lab results")
-    await rig.revert()
-    in_direct = await rig.runner._handle_model_batch_command(_event(line, _src()))
-    assert "Lab results" in in_direct and "Looper" in in_direct
+    await _wait_for(lambda: "2 switched" in shared(), "the result")
+    assert "Lab results" not in shared() and sid not in shared()
+    told = [text for chat, text in posts if chat == f"dm-of-{OWNER}"]
+    assert len(told) == 2 and all("Lab results" in text and sid in text for text in told)
+    in_direct = await rig.runner._handle_model_batch_command(_event("/model-batch --status", _src()))
+    assert "Lab results" in in_direct and len(told) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_chat_on_an_adapter_that_cannot_admit_it_is_skipped_as_unsupported(rig, monkeypatch):
+    a = await rig.chat(_src(A))
+    monkeypatch.delattr(type(rig.adapter), "chat_refusal", raising=False)
+    del rig.adapter.chat_refusal
+    batch = await rig.run(a, *TO)
+    assert batch.rows[0].state == "skipped" and batch.rows[0].note.startswith("unsupported adapter")
 
 
 @pytest.mark.asyncio

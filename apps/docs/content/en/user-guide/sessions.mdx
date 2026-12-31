@@ -841,8 +841,8 @@ hermes sessions set-model --revert
 ```
 
 In a chat, `/model-batch` takes the same flags. It posts the list and asks first; a yes moves only the chats in that
-list. Only the gateway's owner can use it. In a chat that others can read, direct chats and chats of another server are
-listed without their titles.
+list. Only the gateway's owner can use it. In a chat that others can read, it lists only that chat
+and the counts; the full list goes to your direct messages. If that cannot be delivered, nothing is changed.
 
 - **Which chats:** session ids, `--all-active` (active in the last 24 hours), or `--where` with `platform`,
   `profile`, `provider`, `model` (what the chat runs now), `title` (text in it) and `active` (hours, or `30m`, `2d`).
@@ -860,8 +860,8 @@ listed without their titles.
   if that fails five times over 20 minutes, the chat is told. The command ends with an error code when a chat could not
   be moved or put back; run `--revert` again to retry.
 - **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
-  provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on a
-  platform that cannot be switched from outside (only Discord and Telegram can). Yours are
+  provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on
+  an unsupported adapter (only Discord and Telegram chats can be moved). Yours are
   the chats of the ids in `gateway.owner_reach.owner_ids`.
 
 ### Repair Stranded Gateway Sessions

@@ -187,6 +187,9 @@ class Selection:
         """Why this chat cannot go to its target, else ``""`` with the row's target as ``/model`` will save it.
         Runs in the chat's profile scope."""
         runner = self._runner
+        adapter = runner._delivery_adapter_for(source)
+        if adapter is not None and not hasattr(adapter, "chat_refusal"):
+            return "unsupported adapter (only Discord and Telegram chats can be moved)"
         if pinned := pick_refusal(runner, source):
             return pinned.removeprefix("❌ ")
         if refused := await runner._agent_route_target_refusal(source):

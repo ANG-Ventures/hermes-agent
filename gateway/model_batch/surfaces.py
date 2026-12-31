@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import logging
 import shlex
 import time
 from collections import Counter
@@ -14,6 +15,8 @@ from gateway.model_batch.engine import engine_of, named_rows
 from gateway.model_batch.records import Batch, Row
 from gateway.model_batch.request import BatchRefused, BatchRequest, parse_tokens
 from gateway.model_batch.selection import Actor, route_line
+
+logger = logging.getLogger(__name__)
 
 VERB = "session-model-batch"
 SERVER_TIMEOUT = 90.0  # a request asks the lane for its models and the platform about each chat
@@ -38,13 +41,14 @@ def view(batch: Batch, rows: list[Row], *, dry_run: bool = False, warnings: Opti
             "rows": [{name: getattr(row, name) for name in _SHOWN} for row in rows]}
 
 
-def table(answer: dict[str, Any], *, skipped: Optional[int] = None) -> str:
+def table(answer: dict[str, Any], *, skipped: Optional[int] = None, only: Optional[frozenset[str]] = None) -> str:
     """One line per row and a summary. ``skipped``: at most so many chats that stay as they are; every chat that
-    moves is always listed."""
+    moves is always listed. ``only``: list just these session keys; the summary still counts all."""
     rows = [Row(**row) for row in answer["rows"]]
-    stay = [row for row in rows if row.state == "skipped"]
-    lines = [_row_line(row) for row in [*(row for row in rows if row.state != "skipped"), *stay[:skipped]]]
-    if hidden := len(rows) - len(lines):
+    listed = [row for row in rows if only is None or row.session_key in only]
+    stay = [row for row in listed if row.state == "skipped"]
+    lines = [_row_line(row) for row in [*(row for row in listed if row.state != "skipped"), *stay[:skipped]]]
+    if hidden := len(listed) - len(lines):
         lines.append(f"... and {hidden} more skipped")
     counts = Counter("waiting for its turn to end" if row.mid_turn else _word(row) for row in rows)
     summary = f"{len(rows)} chats: " + ", ".join(f"{n} {word}" for word, n in counts.items()) if rows else "No chat matches."
@@ -122,11 +126,14 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
         return _USAGE
     try:
         request = parse_tokens(shlex.split(text))
-        actor = await _chat_actor(event)
+        actor, user_id = await _chat_actor(event), str(event.sender_id())
         preview = await perform(runner, dataclasses.replace(request, dry_run=not request.status), actor)
     except ValueError as exc:  # BatchRefused, or shlex on an open quote
         return f"❌ {exc}"
-    listing = table(_told_in(runner, event.source, preview), skipped=_CHAT_SKIPPED)
+    try:
+        listing = await _told_in(runner, event.source, user_id, preview)
+    except BatchRefused as exc:
+        return f"❌ {exc}"
     asked = _changing(preview, request)
     if request.status or request.dry_run or not asked:
         return listing
@@ -145,7 +152,7 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
             started = await perform(runner, bound, actor, approved)
         except BatchRefused as exc:
             return f"❌ {exc}"
-        runner._track_background_task(_report(runner, event.source, started["batch"], bound.session_ids))
+        runner._track_background_task(_report(runner, event.source, started["batch"], bound.session_ids, user_id))
         return f"🔀 Batch {started['batch']} started; the result follows here."
 
     prefix = runner._typed_command_prefix_for(event.source.platform)
@@ -164,27 +171,54 @@ async def _posted(runner: Any, event: Any, text: str) -> bool:
     return bool((await adapter.send(str(event.source.chat_id), text, metadata=metadata)).success)
 
 
-async def _report(runner: Any, source: Any, batch_id: str, session_keys: tuple[str, ...]) -> None:
+async def _report(runner: Any, source: Any, batch_id: str, session_keys: tuple[str, ...], user_id: str) -> None:
     engine = engine_of(runner)
     batch = await engine.find(batch_id)
     await engine.settled(batch)
     answer = view(batch, [row for row in batch.rows if row.session_key in session_keys])
-    await runner._send_model_switch_followup(source, table(_told_in(runner, source, answer), skipped=_CHAT_SKIPPED))
+    try:
+        text = await _told_in(runner, source, user_id, answer)
+    except BatchRefused:  # the batch has run: the counts are all that may be said here
+        text = (f"{table(answer, only=_rows_of_chat(runner, source, answer))}\nThe other chats could not be listed in "
+                f"your direct messages; use `/model-batch --status --batch {batch.id}` there.")
+    await runner._send_model_switch_followup(source, text)
 
 
-def _told_in(runner: Any, source: Any, answer: dict[str, Any]) -> dict[str, Any]:
-    """*answer* as it may be posted in *source*'s chat. Where others read along, a direct chat, and a chat of another
-    server or platform, is listed without its title."""
+async def _told_in(runner: Any, source: Any, user_id: str, answer: dict[str, Any]) -> str:
+    """The text for *source*'s chat. Where others read along it lists that chat only; the full list goes to the
+    owner's direct chat first. :class:`BatchRefused` when that cannot be delivered."""
     if source.chat_type == "dm" and not source.shared_session:
-        return answer
+        return table(answer, skipped=_CHAT_SKIPPED)
+    here = _rows_of_chat(runner, source, answer)
+    text = table(answer, skipped=_CHAT_SKIPPED, only=here)
+    if not (others := len(answer["rows"]) - len(here)):
+        return text
+    if not await _sent_directly(runner, source, user_id, table(answer, skipped=_CHAT_SKIPPED)):
+        raise BatchRefused("others can read this chat and the list could not be sent to your direct messages, so nothing "
+                           "was changed. Run it in a direct chat with me, or use `hermes sessions set-model`.")
+    return f"{text}\n{others} of them are in other places; your direct messages have the full list."
 
-    def shown(row: dict[str, Any]) -> bool:
-        entry = runner.session_store.entry_for(row["session_key"])
-        origin = entry.origin if entry is not None else None
-        return (origin is not None and origin.chat_type != "dm" and origin.platform == source.platform
-                and (origin.chat_id == source.chat_id or bool(source.scope_id) and origin.scope_id == source.scope_id))
 
-    return {**answer, "rows": [row if shown(row) else {**row, "title": "(title not shown here)"} for row in answer["rows"]]}
+def _rows_of_chat(runner: Any, source: Any, answer: dict[str, Any]) -> frozenset[str]:
+    """The session keys in *answer* that belong to *source*'s own chat."""
+    def place(where: Any) -> tuple[Any, ...]:
+        return where.platform, str(where.chat_id), str(where.thread_id or "")
+
+    keys = [row["session_key"] for row in answer["rows"]]
+    entries = [entry for key in keys if (entry := runner.session_store.entry_for(key)) is not None]
+    return frozenset(entry.session_key for entry in entries if entry.origin is not None and place(entry.origin) == place(source))
+
+
+async def _sent_directly(runner: Any, source: Any, user_id: str, text: str) -> bool:
+    adapter = runner._delivery_adapter_for(source)
+    find = getattr(adapter, "direct_chat_id", None)
+    if find is None:
+        return False
+    try:
+        return bool((await adapter.send(await find(user_id), text)).success)
+    except Exception:
+        logger.warning("Model batch: no direct message to the owner on %s", source.platform.value, exc_info=True)
+        return False
 
 
 def _changing(answer: dict[str, Any], request: BatchRequest) -> list[Row]:

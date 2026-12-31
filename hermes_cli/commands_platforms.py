@@ -445,7 +445,7 @@ _SLACK_VIA_HERMES_ONLY = frozenset({
     "boomerang", "merge", "resume-handoff",
     # overview: the fleet operator's session card overview, used from Discord (t_66ffcd4f).
     "overview",
-    # model-batch: the owner moves many chats at once, rarely; `/hermes model-batch` reaches it.
+    # model-batch: moves Discord and Telegram chats only, so Slack does not offer it.
     "model-batch"})
 
 
