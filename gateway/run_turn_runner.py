@@ -30,7 +30,7 @@ from gateway.owner_reach import Asked
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import card_reason_with_why, ea_default_reason_text
 from gateway.run_config_loaders import ephemeral_prompt_for_turn
-from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
+from gateway.run_resume_evidence import ResumeEvidence, continue_stored_question, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -1253,14 +1253,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _uses_telegram_observed_group_context, build_resume_recovery_note)
         from gateway.auto_resume import _resume_reason_phrase, fallback_has_standing_work
         ctx = self._ctx
+        if continue_stored_question(self._runner, ctx, agent_history, agent):
+            return "", ctx.persist_user_timestamp
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
         api_text = cli_turn(ctx.inbound_message_id).get('api_text')
         if api_text is not None:
             # The classic CLI's model-facing message (voice prefix, its own model-switch and
             # skills-reload notes); the admitted text stays the persisted user row.
-            clean_text = persist_override if persist_override is not None else ctx.message
-            persist_override = clean_text
+            persist_override = clean_text = persist_override if persist_override is not None else ctx.message
             ctx.message = api_text
         # Auto-continue: history ending with a tool result means the previous turn was cut off
         # (restart, crash, SIGTERM). Session-level resume_pending (drain-timeout shutdown) uses
@@ -1278,8 +1279,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # interruption stamp): the transcript clock can be hours older for an active thread, and the
         # startup auto-resume turn has empty text, so gating on it alone yields a blank user message.
         mark_is_fresh = resume_pending and _is_fresh_gateway_interruption(
-            getattr(entry, "last_resume_marked_at", None), window_secs=window,
-        )
+            getattr(entry, "last_resume_marked_at", None), window_secs=window)
 
         def evidence() -> ResumeEvidence:
             if self._live_resume_history is not None:

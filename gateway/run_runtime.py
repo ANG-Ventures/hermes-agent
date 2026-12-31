@@ -913,6 +913,10 @@ async def recover_profile_native_sessions(runner, authority):
     with owner_scope(authority):
         _prime_recovered_egress(bindings)
         outcome = await authority.recover_native_sessions(bindings)
+        from gateway.session_persistence import authority_persistence
+        from gateway.session_unattended_unknown import settle_unrouted_wakes
+        await asyncio.to_thread(settle_unrouted_wakes, authority_persistence(authority), authority.epoch,
+                                pending - {sid for sid, _origin, _adapter in bindings})
         outcome.update(dict.fromkeys(recover_detached_sessions(authority, pending - set(outcome)), 'detached'))
     for sid, verdict in outcome.items():
         logger.info('Native session startup recovery %s (%s): %s', sid, authority.profile_id, verdict)

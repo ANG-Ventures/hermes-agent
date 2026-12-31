@@ -14,10 +14,11 @@ async def _boot(home, phase):
     from gateway.platforms.base import SendResult
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
-    from gateway.run_runtime import recover_profile_native_sessions
+    from gateway.run_runtime import recover_profile_native_sessions, release_unknown_turn_markers
     from gateway.session_authority import initialize_session_authority
     from gateway.session_ingress_context import native_callback
     from gateway.session_results import claimed_turn, execution_result
+    from persistence.authority.vocabulary import ADMISSION_WAKE_MAX
     from persistence.conversation.messages import NewMessage
     from tests.gateway.test_command_bypass_active_session import _StubAdapter
 
@@ -26,6 +27,8 @@ async def _boot(home, phase):
     adapter.gateway_runner = runner
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner._wire_adapter_handlers(adapter)
+    if (home / 'relay').exists():
+        _deliver_through_relay(runner, adapter, lambda line: log(line))
     from gateway.session_ingress_context import register_transport_home
     register_transport_home(runner, None, home)
     owner = await initialize_session_authority(runner, profile_id=str(home), instance_id=str(os.getpid()))
@@ -43,17 +46,37 @@ async def _boot(home, phase):
     async def handle(event):
         turn = db.turn_facts.get(claimed_turn.get()[0])
         log(f'run {event.text} {turn.attempt} {turn.turn_id} {turn.resume_of}')
+        if phase == 'finish' and (home / 'model').exists() and turn.resume_of:
+            log('model ' + _model_input(runner, event, turn.session_id))
+        if phase == 'finish' and (home / 'redelivery').exists():
+            log(f'redelivered {runner._is_telegram_boot_redelivered_duplicate(event, turn)} reply_to {event.message_id}')
         if phase != 'finish' and event.text == 'question':
             sid = turn.session_id
-            user = db.messages.append(sid, NewMessage(role='user', content=event.text))
-            if phase in ('reply', 'flush'):
+            if phase == 'unasked':
+                os.kill(os.getpid(), signal.SIGKILL)
+            user = db.messages.append(sid, NewMessage(role='user', content=event.text,
+                                                      platform_message_id=event.message_id))
+            if phase == 'silent':
+                key = runner.session_store.get_or_create_session(event.source).session_key
+                assert runner.session_store.mark_turn_active(key)
+                db.messages.append(sid, NewMessage(role='assistant', content='NO_REPLY'))
+                if not (home / 'undecided').exists():
+                    await runner._record_room_silence_decision(key, {'final_response': 'NO_REPLY'}, True)
+            elif phase in ('reply', 'flush', 'chatter'):
                 reply = db.messages.append(sid, NewMessage(role='assistant', content='stored answer'))
+                if phase == 'chatter':
+                    db.messages.append(sid, NewMessage(role='user', content='side chatter', observed=True))
                 if phase == 'reply':
                     assert db.turn_facts.finish(turn_id=turn.turn_id, user_row=user, reply_row=reply)
             elif phase != 'early':
                 tool = 'write_file' if phase in ('unsafe', 'observed') else 'read_file'
                 db.messages.append(sid, NewMessage(role='assistant', content='', tool_calls=[
                     {'id': 'c', 'type': 'function', 'function': {'name': tool, 'arguments': '{}'}}]))
+                if phase == 'full':
+                    for i in range(ADMISSION_WAKE_MAX):
+                        await owner.admit_automation(adapter, MessageEvent(
+                            text=f'wake{i}', source=event.source, internal=True, allow_gateway_control=False,
+                            metadata={'gateway_session_id': sid}), f'["completion","probe",{i}]')
                 if phase == 'observed':
                     db.messages.append(sid, NewMessage(role='user', content='side chatter', observed=True))
             if phase in ('user_stop', 'user_reset'):
@@ -72,6 +95,15 @@ async def _boot(home, phase):
             os.kill(os.getpid(), signal.SIGKILL)
         owner.resolve_unknown_as_owner = before_close
     if phase in ('finish', 'again', 'handoff'):
+        release_unknown_turn_markers(runner)
+        if (home / 'moved').exists():
+            runner.session_store.reset_session(runner.session_store.list_sessions()[0].session_key)
+        if (home / 'offline').exists():
+            runner.adapters = {}
+            log(str(await recover_profile_native_sessions(runner, owner)))
+            log('offline ' + ' '.join(sorted(row.status for sid in db.admissions.pending_targets(
+                statuses=frozenset({'unknown', 'queued'})) for row in db.admissions.list(session_id=sid))))
+            runner.adapters = {Platform.TELEGRAM: adapter}
         log(str(await recover_profile_native_sessions(runner, owner)))
     else:
         source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
@@ -85,8 +117,9 @@ async def _boot(home, phase):
             event = MessageEvent(text='question', source=source, internal=True, allow_gateway_control=False,
                                  metadata={'gateway_session_id': receipt.ref.session_id})
             await owner.admit_automation(adapter, event, '["completion","probe",1]')
-        for text in (() if phase == 'wake' else ('question', 'next')):
-            event = MessageEvent(text=text, source=source, message_id=text)
+        for update, text in enumerate(() if phase == 'wake' else ('question', 'next')):
+            event = MessageEvent(text=text, source=source, message_id=text,
+                                 platform_update_id=101 + update if (home / 'redelivery').exists() else None)
             with native_callback(runner, event, home):
                 receipt = await owner.admit_native(event)
         owner._schedule = schedule
@@ -94,6 +127,46 @@ async def _boot(home, phase):
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
     await asyncio.gather(*getattr(owner, 'lost_turn_notices', ()))
     runner.session_store.close_all_db_handles()
+
+
+def _model_input(runner, event, session_id):
+    """What the real turn runner sends the model for *event*, and the user row it stores."""
+    import json
+    from types import SimpleNamespace
+
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
+    sent = {}
+
+    def run_conversation(message, **kwargs):
+        sent.update(message=message, stored=kwargs.get('persist_user_message'),
+                    history=[m.get('content') for m in kwargs['conversation_history'] or []])
+        return {}
+    entry = runner.session_store.get_or_create_session(event.source)
+    turn = TurnRunner(runner, TurnContext(
+        source=event.source, session_id=session_id, session_key=entry.session_key, message=event.text, user_config={},
+        history=runner.session_store.load_transcript(session_id), inbound_message_id=event.message_id))
+    agent = SimpleNamespace(run_conversation=run_conversation, session_id=session_id)
+    history, observed, _ = turn._load_turn_history(agent, False)
+    turn._run_conversation_with_approval(agent, history, observed, *turn._prepare_turn_message(history, agent))
+    return json.dumps(sent)
+
+
+def _deliver_through_relay(runner, adapter, log):
+    """Replay owed replies as a Relay does: one without a recorded tenant is refused."""
+    from unittest.mock import AsyncMock
+
+    from gateway.delivery_ledger import sweep_recoverable
+    from gateway.relay.obligation_replay import send_relay_obligation
+
+    async def redeliver():
+        for row in sweep_recoverable():
+            relay = AsyncMock()
+            runner._release_runtime_claim_quiet = AsyncMock()
+            await send_relay_obligation(runner, relay, row, row['content'], {})
+            log(f"relayed {relay.send_for_platform.await_count} to {row['routing_metadata']}")
+    runner._redeliver_pending_obligations = redeliver
+    adapter._final_delivery_metadata = lambda source, metadata: {**metadata, 'user_id': source.user_id}
 
 
 def _process(home, phase):
@@ -152,13 +225,100 @@ def test_boot_legacy_notice(tmp_path, mode, phase):
             assert not db.execute("SELECT 1 FROM admission_facts WHERE author_kind='resume'").fetchone()
 
 
+def _recovered(home, phase, *flags):
+    """Kill a turn in *phase*, boot again; the events of both lives."""
+    (home / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
+    for flag in flags:
+        (home / flag).touch()
+    _process(home, phase)
+    _process(home, 'finish')
+    return (home / 'events').read_text().splitlines()
+
+
+def _runs(events):
+    return [line.split()[1] for line in events if line.startswith('run ')]
+
+
+@pytest.mark.platforms("posix")
+def test_recovery_refused_at_the_claim_tells_the_chat_once(tmp_path):
+    """The person stopped the turn after its recovery was queued: closed, told, and the queue moves."""
+    import sqlite3
+    from contextlib import closing
+    (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
+    _process(tmp_path, 'cut')
+    _process(tmp_path, 'handoff')
+    with closing(sqlite3.connect(tmp_path / 'state.db')) as db, db:
+        assert db.execute("UPDATE turn_facts SET stop_cause='user_stop'").rowcount == 1
+    _process(tmp_path, 'finish')
+    events = (tmp_path / 'events').read_text().splitlines()
+    assert _runs(events) == ['question', 'next']
+    assert sum('not be run again' in line for line in events) == 1
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('phase', ['cut', 'unasked'])
+def test_resumed_turn_model_input(tmp_path, phase):
+    """A question the transcript holds is continued, not asked again; one it never stored is asked."""
+    import json
+    events = _recovered(tmp_path, phase, 'model')
+    sent = json.loads(next(line for line in events if line.startswith('model ')).removeprefix('model '))
+    if phase == 'unasked':
+        assert (sent['message'], sent['history']) == ('question', [])
+    else:
+        assert sent['history'][0] == 'question' and sent['stored'] == ''
+        assert 'question' not in sent['message'] and 'NEW message' not in sent['message']
+        assert 'continue your interrupted work' in sent['message'] and 'read_file' in sent['message']
+
+
+@pytest.mark.platforms("posix")
+def test_resumed_turn_is_no_telegram_redelivery(tmp_path):
+    events = _recovered(tmp_path, 'cut', 'redelivery')
+    assert [line for line in events if line.startswith('redelivered')] == [
+        'redelivered False reply_to question', 'redelivered False reply_to next']
+
+
+@pytest.mark.platforms("posix")
+def test_full_wake_queue_still_recovers(tmp_path):
+    runs = _runs(_recovered(tmp_path, 'full'))
+    assert runs[:3] == ['question', 'question', 'next'] and len(runs) > 3
+
+
+@pytest.mark.platforms("posix")
+def test_stored_reply_survives_later_chatter_and_names_its_relay_tenant(tmp_path):
+    events = _recovered(tmp_path, 'chatter', 'relay')
+    assert _runs(events) == ['question', 'next']
+    assert "relayed 1 to {'user_id': '42'}" in events
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('decided', [True, False])
+def test_stored_silence_is_judged_as_live_delivery(tmp_path, decided):
+    events = _recovered(tmp_path, 'silent', *(() if decided else ('undecided',)))
+    assert _runs(events) == ['question', 'next']
+    assert sum('only a silence marker' in line for line in events) == (not decided)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('where', ['moved', 'offline'])
+def test_cut_wake_without_a_recovery_pass(tmp_path, where):
+    """No pass ever visits a conversation its chat left: closed at boot. A platform still down is
+    visited when it connects, so its wake waits and then runs."""
+    import sqlite3
+    from contextlib import closing
+    events = _recovered(tmp_path, 'wake', where)
+    assert _runs(events) == ['question'] * (2 if where == 'offline' else 1)
+    if where == 'offline':
+        assert 'offline unknown' in events
+    with closing(sqlite3.connect(tmp_path / 'state.db')) as db:
+        assert not db.execute("SELECT 1 FROM session_admissions WHERE status!='terminal'").fetchone()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['ordinary', 'missing', 'user_stop', 'other'])
 async def test_claim_parent_is_owner_only(tmp_path, monkeypatch, case):
     from gateway.session_authority import admission_row
     from gateway.session_queue_batch import claim_ready
     from gateway.session_unattended_unknown import _RECOVERY
-    from persistence.core.errors import AuthorityRefusal
     from tests.gateway.test_session_authority_cancel_settlement import REF, _authority
     from tests.fixtures.storage_seed import seed_session
 
@@ -186,9 +346,9 @@ async def test_claim_parent_is_owner_only(tmp_path, monkeypatch, case):
                 assert await claim_ready(*args)
                 assert 'resume_of' not in claim.call_args.kwargs
         else:
-            with pytest.raises(AuthorityRefusal, match='invalid_params'):
-                await claim_ready(*args)
-            assert store.admissions.get(admission_id=row.admission_id).status == 'queued'
+            assert await claim_ready(*args) is False  # the drain takes the next row
+            closed = store.admissions.get(admission_id=row.admission_id)
+            assert (closed.status, closed.outcome) == ('terminal', 'cancelled')
             assert not owner.executing
 
 
