@@ -1599,7 +1599,7 @@ def _a_live_alerts_home(monkeypatch) -> list:
 
     async def wake_home(_runner, _entry, text, **_kw):
         woken.append(text)
-    monkeypatch.setattr(alh, "live_alerts_home", lambda _store, sid, _read: SimpleNamespace(session_id=sid) if sid else None)
+    monkeypatch.setattr(alh, "live_alerts_home", lambda _store, sid, _read, **_kw: SimpleNamespace(session_id=sid) if sid else None)
     monkeypatch.setattr(alh, "wake_home", wake_home)
     return woken
 
