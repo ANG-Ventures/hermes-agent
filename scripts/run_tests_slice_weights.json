@@ -406,7 +406,7 @@
  "tests/hermes_cli/test_plugin_host_launcher.py": 32,
  "tests/hermes_cli/test_plugin_host_linked_homes.py": 32,
  "tests/hermes_cli/test_plugin_host_route_auth.py": 16,
- "tests/hermes_cli/test_plugin_identity_property.py": 512,
+ "tests/hermes_cli/test_plugin_identity_property.py": 128,
  "tests/hermes_cli/test_plugin_install_inspected_sha_catalog.py": 8,
  "tests/hermes_cli/test_plugin_install_ref.py": 16,
  "tests/hermes_cli/test_plugin_oauth.py": 32,
@@ -587,7 +587,7 @@
  "tests/tools/test_delegate_child_shell_state.py": 8,
  "tests/tools/test_delegate_detached_safety.py": 16,
  "tests/tools/test_delegation_code_pin.py": 256,
- "tests/tools/test_delegation_unit_import.py": 16,
+ "tests/tools/test_delegation_unit_import.py": 64,
  "tests/tools/test_execute_code_deleted_cwd.py": 8,
  "tests/tools/test_execute_code_local_session_approval.py": 16,
  "tests/tools/test_file_operations_delete.py": 8,
@@ -792,5 +792,14 @@
  "tests/e2e/test_interrupt_close_owns_transcript_e2e.py": 32,
  "tests/e2e/test_relay_native_anthropic_stream.py": 8,
  "tests/e2e/test_relay_native_openai_stream.py": 8,
- "tests/e2e/test_wake_prefix_byte_stability.py": 16
+ "tests/e2e/test_wake_prefix_byte_stability.py": 16,
+ "tests/hermes_cli/test_update_launchd_guard.py": 64,
+ "tests/gateway/test_boot_recovery_turn_facts.py": 128,
+ "tests/cron/test_cron_runner_parent.py": 32,
+ "tests/hermes_cli/test_kanban_card_homes_on.py": 32,
+ "tests/hermes_cli/test_kanban_coordinator_stopped_move.py": 32,
+ "tests/hermes_cli/test_import_staging_leftovers.py": 64,
+ "tests/hermes_cli/test_kanban_home_files.py": 32,
+ "tests/hermes_cli/test_session_files_behind_a_link_are_refused.py": 64,
+ "tests/hermes_cli/test_kanban_linear_switch.py": 64
 }
