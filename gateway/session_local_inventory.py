@@ -144,6 +144,9 @@ def _session_provider(view, config=None):
 
 _INVENTORY_CACHE_MAX = 32
 _FRESH_INVENTORY_TTL_S = 30.0  # matches tools.registry._CHECK_FN_TTL_SECONDS for fresh opens / info polls
+# Longest a create or resume waits for a cold inventory: clients give up on the whole request at 30 s
+# (``DEFAULT_RPC_TIMEOUT``), and a build on a busy gateway has taken 50 to 78 s. The build goes on for the next open.
+_INVENTORY_ANSWER_S = 10.0
 _RECONNECT_INVENTORY_TTL_S = 300.0  # bounded reuse window for live same-epoch WS reconnects (#165070)
 
 
@@ -357,12 +360,14 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
-async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False):
+async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False, inventory: bool = True):
     """``local_session_info`` plus main's inventory, every read off the owner loop. The inventory is
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
     inventory for the longer reconnect window (#165070). *resume*: never wait on a rebuild when an
-    expired inventory for the same key exists (#166279).
+    expired inventory for the same key exists (#166279), and answer without the inventory fields when
+    a first build outlasts ``_INVENTORY_ANSWER_S``. *inventory* false: the client draws no banner, so
+    nothing is built for it.
 
     A delete or prune can retire *ref* between the caller's ``authorize`` and the off-loop read; that
     answers ``not_found`` (a ``KeyError`` here would escape the RPC)."""
@@ -384,18 +389,25 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
             raise
 
     info, usage = await to_thread(_read_local_and_usage)
-    cwd = info.get("cwd")
-    max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
-    inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,
-                                                              serve_stale=resume)
-    if from_cache:
-        inventory.update(await asyncio.to_thread(volatile_inventory, cwd))
-    if info.get('tool_count') is None:
-        # A lazy session: the tools its first turn loads (the banner's own count).
-        info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
     if usage is not None:
         info['usage'] = usage
-    return {**inventory, **info}
+    if not inventory:
+        return info
+    cwd = info.get("cwd")
+    max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
+    build = _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s, serve_stale=resume)
+    try:
+        fields, from_cache = await asyncio.wait_for(build, _INVENTORY_ANSWER_S if resume else None)
+    except TimeoutError:
+        logger.warning('session inventory for %s not ready after %.0fs: answering without it',
+                       ref.session_id, _INVENTORY_ANSWER_S)
+        return info
+    if from_cache:
+        fields.update(await asyncio.to_thread(volatile_inventory, cwd))
+    if info.get('tool_count') is None:
+        # A lazy session: the tools its first turn loads (the banner's own count).
+        info['tool_count'] = sum(len(names) for names in (fields.get('tools') or {}).values())
+    return {**fields, **info}
 
 
 def agent_inventory(agent) -> dict:
