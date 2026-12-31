@@ -29,6 +29,7 @@ from gateway.run_compression_hold import CompressionLockRead, compression_active
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import note_inbound_settled
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
@@ -2214,9 +2215,7 @@ class GatewayBusySessionMixin:
 
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
-
-        Returns True when the message was consumed as an approval response.
-        """
+        Returns True when the message was consumed as an approval response."""
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
         # has_blocking_approval so a conversational "yes" never fires a command.
@@ -2252,6 +2251,7 @@ class GatewayBusySessionMixin:
                         session_key, _verb, _normalized_args,
                     )
                     _adapter = self._delivery_adapter_for(event.source)
+                    note_inbound_settled(_adapter, event)
                     if _adapter and _reply:
                         _text, _eph_ttl = _adapter._unwrap_ephemeral(_reply)
                         if _text:

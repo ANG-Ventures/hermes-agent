@@ -46,6 +46,9 @@ class _Pool:
     def has_available(self, *, model=None):
         return self._available
 
+    def entries(self):
+        return []
+
 
 @pytest.mark.parametrize(
     "primary, ladder, pool_available, raise_match, expected",

@@ -216,7 +216,8 @@ def test_native_envelope_carries_a_resume_without_a_round(monkeypatch):
     from gateway import session_envelope
     source = _resume_event().source
     monkeypatch.setattr(session_envelope, '_validate_native', lambda *a, **k: {**source.to_dict(), 'is_bot': False})
-    runner = SimpleNamespace(session_store=SimpleNamespace(_generate_session_key=lambda source: _GW_KEY))
+    runner = SimpleNamespace(session_store=SimpleNamespace(_generate_session_key=lambda source: _GW_KEY),
+                             _adapter_for_source=lambda source: None)
     turn = MessageEvent(text='new wording', source=source, inherit_channel_pin=True, wake_kind='goal')
     for kind, is_goal in (('goal', True), (None, False)):
         turn.wake_kind = kind

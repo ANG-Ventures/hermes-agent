@@ -221,3 +221,18 @@ def test_live_aggregate_single_message_writes_no_companions(tmp_path):
     # 301 was never a constituent → still absent.
     answered, present = store.has_platform_message_id_answerable("s1", "301")
     assert (answered, present) == (True, False)
+
+
+def test_a_discord_batch_gets_no_companion_row_before_its_turn_ran(tmp_path):
+    """The rows are written as the turn is prepared. A kill before the model call left the batch's later messages
+    "in the transcript", and Discord's restart sweep, which reads that, never ran them (11 of 111 in a kill run)."""
+    from types import SimpleNamespace
+
+    from gateway.config import Platform
+
+    store = _make_store(tmp_path)
+    store.test_db.create_session(session_id="s1", source="discord")
+    event = _AggEvent(message_id="300", constituent_ids=["300", "301"])
+    event.source = SimpleNamespace(platform=Platform.DISCORD)
+    _runner_with_store(store)._persist_telegram_aggregate_constituents(event, _Entry("s1"))
+    assert store.has_platform_message_id_answerable("s1", "301") == (True, False)
