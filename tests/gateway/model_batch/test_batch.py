@@ -174,6 +174,51 @@ async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig, m
 
 
 @pytest.mark.asyncio
+async def test_a_revert_leaves_a_later_choice_of_the_same_model_alone(rig):
+    a, _ = await rig.two_chats()
+    other = ["--model", "gpt-5.5-mini", *TO[2:]]
+    first, second, third = [await rig.run(a, *to) for to in (TO, other, TO)]
+    await rig.revert("--batch", first.id)
+    assert _states(first) == {a: "kept"} and rig.pinned(a) == "gpt-5.5"
+
+    # Newest first, each batch still finds the chat as it left it, also after a restart.
+    rig.engine._batches = None
+    for batch, left_on in ((third, "gpt-5.5-mini"), (second, "gpt-5.5")):
+        assert _states(await rig.revert("--batch", batch.id)) == {a: "reverted"}
+        assert rig.pinned(a) == left_on
+    await rig.runner._handle_model_command(_event("/model reset", _src(A)))
+    first, second = [await rig.run(a, *to) for to in (TO, other)]
+    for batch in (second, first):
+        assert _states(await rig.revert("--batch", batch.id)) == {a: "reverted"}
+    assert rig.pinned(a) is None
+
+    # The same model typed by hand is a later choice too.
+    batch = await rig.run(a, *TO)
+    await rig.runner._handle_model_command(_event("/model gpt-5.5 --provider openrouter", _src(A)))
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "kept"} and rig.pinned(a) == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["_fallback_activated", "_pre_agent_fallback"])
+async def test_a_chat_on_its_fallback_is_moved_back_to_its_own_lane(rig, monkeypatch, flag):
+    a, b = await rig.two_chats()
+    await rig.run(a, b, *TO)
+    here = {"model": "gpt-5.5", "provider": "custom:openrouter"}  # the lane under another name, no fallback
+    live = {a: SimpleNamespace(model="spare", provider="claude-apr", switch_model=lambda **_kw: None, **{flag: True}),
+            b: SimpleNamespace(**here)}
+    monkeypatch.setattr(rig.runner, "_resident_agent_for", live.get)
+    monkeypatch.setattr(rig.runner, "_evict_cached_agent", lambda key: live.pop(key, None))
+    listed = await rig.run(a, b, *TO, "--dry-run")
+    assert _states(listed) == {a: "planned", b: "skipped"}
+    assert "openrouter/gpt-5.5 (now on its fallback claude-apr/spare) -> openrouter/gpt-5.5" in table(view(listed, listed.rows))
+    assert _states(await rig.run("--where", "provider=claude-apr", *TO)) == {a: "switched"}
+    assert a not in live and rig.pinned(a) == "gpt-5.5"  # /model ran: the next turn starts on the chat's own lane
+    assert rig.sent_with("Moved to `openrouter/gpt-5.5` (was `claude-apr/spare`)")
+    assert _states(await rig.run(a, *TO)) == {a: "skipped"}
+
+
+@pytest.mark.asyncio
 async def test_until_reverts_by_itself_also_after_a_restart(rig):
     a, _ = await rig.two_chats()
     batch = await rig.run(a, *TO, "--until", "+1h")

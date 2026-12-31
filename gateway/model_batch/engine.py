@@ -12,6 +12,7 @@ import logging
 import time
 from typing import Any, Optional
 
+from gateway.chat_model_pins import ChatModelPins
 from gateway.model_batch.records import OPEN_STATES, Batch, BatchFiles, Row, new_id
 from gateway.model_batch.request import BatchRefused, BatchRequest
 from gateway.model_batch.selection import Actor, Selection, route_line, same_route, saved_choice
@@ -244,10 +245,10 @@ class ModelBatches:
     async def _switch(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
         if not row.prior_saved:  # once: after a restart mid-switch the chat may already hold the target
-            prior = await asyncio.to_thread(saved_choice, self._runner, key)
+            prior, revision = await self._saved(key)
             if row.state != "waiting":  # reverted or replaced meanwhile
                 return
-            row.prior, row.prior_saved = prior, True
+            row.prior, row.prior_revision, row.prior_saved = prior, revision, True
             if batch.effort:  # the landed one before it lands: a stop in between must not hide it from a revert
                 row.prior_effort, row.landed_effort = self._effort(key), canonical_reasoning_word(batch.effort)
             if prior:  # changed since the batch was made, when it waited for a turn to end
@@ -260,25 +261,27 @@ class ModelBatches:
         if batch.effort:
             commands.append(f"/reasoning {batch.effort}")
         done = await self._run(key, source, commands)
-        now = await asyncio.to_thread(saved_choice, self._runner, key)
+        now, revision = await self._saved(key)
         # What /model saved is the truth, also when it spells the route in another way than was foreseen.
         if now is None or not ("/model" in done["landed"]
                                or same_route(now, {"model": row.to_model, "provider": row.to_provider})):
             await self._settle(batch, row, "failed", _first_line(done["replies"]))
             return
         row.to_model, row.to_provider = now["model"], now["provider"]
-        row.to_alias = now.get("alias", "")
+        row.to_alias, row.landed_revision = now.get("alias", ""), revision
         row.landed_effort = self._effort(key) if batch.effort else ""
         await self._settle(batch, row, "reverting" if row.state == "reverting" else "switched")
         await self._runner._send_model_switch_followup(
-            source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{route_line(row.from_model, row.from_provider)}`) "
+            source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{row.serving or route_line(row.from_model, row.from_provider)}`) "
                     f"by {batch.actor}: {batch.reason}")
 
     async def _put_back(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
-        now = await asyncio.to_thread(saved_choice, self._runner, key)
+        now, revision = await self._saved(key)
         landed = same_route(now, {"model": row.to_model, "provider": row.to_provider})
-        if not landed or (now or {}).get("alias", "") != row.to_alias:
+        # The same model again, set by a later batch or /model, is a newer choice.
+        newer = bool(row.landed_revision) and revision != row.landed_revision
+        if not landed or newer or (now or {}).get("alias", "") != row.to_alias:
             back = same_route(now, row.prior)
             await self._settle(batch, row, "reverted" if back else "kept",
                                "" if back else "its model was changed after the batch; left as it is")
@@ -288,7 +291,8 @@ class ModelBatches:
         if restore_effort:
             commands.append(f"/reasoning {row.prior_effort}")
         done = await self._run(key, source, commands)
-        if not same_route(await asyncio.to_thread(saved_choice, self._runner, key), row.prior):
+        now, revision = await self._saved(key)
+        if not same_route(now, row.prior):
             why = _first_line(done["replies"])
             await self._settle(batch, row, "switched", f"not reverted: {why}")
             if batch.until_tries and batch.until is None:  # the last automatic try
@@ -297,11 +301,30 @@ class ModelBatches:
                             f"stays on `{route_line(row.to_model, row.to_provider)}`: {why}. Try "
                             f"`/model-batch --revert --batch {batch.id}`.")
             return
+        await self._hand_back(row.prior_revision, revision)
         effort_back = not restore_effort or self._effort(key) == row.prior_effort
         await self._settle(batch, row, "reverted", "" if effort_back else f"its effort was not put back to {row.prior_effort}")
         await self._runner._send_model_switch_followup(
             source, f"🔀 Moved back to `{route_line(row.from_model, row.from_provider)}` (was "
                     f"`{route_line(row.to_model, row.to_provider)}`) by {batch.reverted_by}: {batch.revert_reason}")
+
+    async def _saved(self, session_key: str) -> tuple[Optional[dict[str, Any]], str]:
+        """The chat's own choice and the revision of its pin, the revision first: a change in between makes it
+        stale, so a revert leaves the chat alone."""
+        def read() -> tuple[Optional[dict[str, Any]], str]:
+            store = self._runner.session_store
+            pin = store._chat_pin_key(session_key)
+            revision = ChatModelPins(store.sessions_dir).revision(*pin) if pin else ""
+            return saved_choice(self._runner, session_key), revision
+        return await asyncio.to_thread(read)
+
+    async def _hand_back(self, prior: str, restored: str) -> None:
+        """A revert put back what an earlier batch had set: that batch can be reverted next."""
+        for batch in list((await self._loaded()).values()) if prior else ():
+            if rows := [row for row in batch.rows if row.landed_revision == prior]:
+                for row in rows:
+                    row.landed_revision = restored
+                await self._save(batch)
 
     async def _run(self, session_key: str, source: Any, commands: list[str]) -> dict[str, list[str]]:
         """Each command through its typed handler (``landed``, ``replies``), its reply kept for the row instead of posted. The /model
