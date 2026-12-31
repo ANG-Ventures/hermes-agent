@@ -504,7 +504,7 @@ class GatewayTurnPrepareMixin:
         else:
             _log_missing_session_override(self, skey, model)
 
-        runtime_kwargs, unavailable_override, override_away, primary_route, ch = None, None, None, None, None
+        runtime_kwargs, unavailable_override, override_away, primary_route, ch = None, None, {}, None, None
         if override and override.get("provider"):
             try:
                 runtime_kwargs = _resolve_session_override_runtime(override, managed_oauth=managed_oauth)
