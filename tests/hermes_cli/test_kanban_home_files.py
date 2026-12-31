@@ -628,3 +628,37 @@ def test_a_step_that_found_the_home_silent_says_so_quietly_and_any_other_failure
         _tick_step_failed(log, "tick failed: %s", ValueError("a bad row"))
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
         ("DEBUG", "tick failed: it did not answer gateway-wakes"), ("WARNING", "tick failed: a bad row")]
+
+
+def test_a_link_where_a_sent_file_goes_is_not_replaced_and_a_private_file_stays_private(homes):
+    """Prism 0f67c1070f76, af84e1812cf9: a link made on the moved home where the first home has a file is named,
+    not written over; a plugin file only its owner reads on the first home is not readable by others here."""
+    first, moved, use = homes
+    lane = first / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    lane.mkdir(parents=True)
+    (lane / "key.py").write_text("private\n", encoding="utf-8")
+    (lane / "key.py").chmod(0o600)
+    (lane / "run.py").write_text("run\n", encoding="utf-8")
+    (lane / "run.py").chmod(0o755)
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha"
+    modes = {n: (there / "plugins" / "model-providers" / "lane" / n).stat().st_mode & 0o777 for n in ("key.py", "run.py")}
+    assert modes == {"key.py": 0o600, "run.py": 0o755}
+    (moved / "own-soul.md").write_text("made here\n", encoding="utf-8")
+    (there / "SOUL.md").unlink()
+    (there / "SOUL.md").symlink_to(moved / "own-soul.md")
+    (first / "profiles" / "alpha" / "SOUL.md").write_text("changed\n", encoding="utf-8")
+    assert "is a link on this computer" in khf.take(moved, khf.bundle(first))["want"]["profile:alpha"]
+    assert (there / "SOUL.md").is_symlink() and (moved / "own-soul.md").read_text(encoding="utf-8") == "made here\n"
+
+
+def test_what_waited_through_a_long_copy_is_stamped_with_the_time_it_was_staged(homes):
+    """Prism 5436fe97f4ec: files staged before a copy that took an hour read as just confirmed when the board was
+    taken, and the home placed by them for 300 s more."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    khf.take(moved, sent, at=khf.time.time() - 3600)
+    assert "over 300 s ago" in khf.fault(moved)
+    khf.take(moved, sent)
+    assert khf.fault(moved) == ""

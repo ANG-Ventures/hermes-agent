@@ -152,7 +152,7 @@ def _sent_files(sent: dict) -> dict:
         for member in tar:
             fh = tar.extractfile(member) if member.isfile() else None
             if fh is not None and member.name not in (*_PROFILE_TEXT, MEMORY):
-                files[member.name] = (fh.read(), 0o755 if member.mode & 0o100 else 0o644)
+                files[member.name] = (fh.read(), member.mode & 0o755 | 0o600)   # never wider than the first home's
     for text in (*_PROFILE_TEXT, MEMORY):
         if text in sent["texts"]:
             files[text] = (base64.b64decode(sent["texts"][text]), 0o600)
@@ -161,15 +161,15 @@ def _sent_files(sent: dict) -> dict:
 
 def _behind_a_link(home: Path, name: str) -> str:
     """Why the file ``name`` of the profile directory ``home`` is neither written nor taken back, or "": it is not
-    a path below ``home``, or a directory on the way is a link (what lies behind one was made on this computer)."""
+    a path below ``home``, or it or a directory on the way is a link (a link was made on this computer)."""
     parts = Path(name).parts
     if not parts or Path(name).is_absolute() or ".." in parts:
         return f"{name!r} is not a path below {home}"
     path = home
-    for part in parts[:-1]:
+    for part in parts:
         path = path / part
         if path.is_symlink():
-            return f"{path} is a link on this computer; nothing is written or removed behind it"
+            return f"{path} is a link on this computer; nothing is written or removed there or behind it"
     return ""
 
 
@@ -288,9 +288,10 @@ def staged(root: Path, token: str) -> Optional[dict]:
         return None
 
 
-def take(root: Path, sent: dict) -> dict:
+def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     """On the board's home (or the computer about to be it): write what was sent and stamp what is confirmed.
-    ``want``: the units this home lacks and was not sent, with why; the sender sends them with its next call."""
+    ``want``: the units this home lacks and was not sent, with why; the sender sends them with its next call.
+    ``at``: when ``sent`` was read on the first home, for what waited in a move's staging directory (default: now)."""
     stamp = read_stamp(root)
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
@@ -314,7 +315,7 @@ def take(root: Path, sent: dict) -> dict:
         if unit.startswith(_PROFILE) and unit not in sent["digests"]:
             _retire_profile(root, unit[len(_PROFILE):])
     held = {unit: digest for unit, digest in held.items() if sent["digests"].get(unit)}
-    stamp = {"from": sent.get("from") or "", "at": time.time(), "units": held, "want": want}
+    stamp = {"from": sent.get("from") or "", "at": time.time() if at is None else at, "units": held, "want": want}
     _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
     return {"units": held, "want": want}
 

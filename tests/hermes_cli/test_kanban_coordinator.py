@@ -368,6 +368,13 @@ def test_a_home_that_gave_its_board_is_no_home_again_by_a_hand_command(hosts, mo
         with kbc.connect_closing() as conn:
             kb.add_comment(conn, task, "late", "a second writer")
     assert kco.status(a)["stale"]
+    kco.pointer_path(a).unlink()                # or removed by hand: no file reads as here (Prism 69c31ac131ae)
+    with pytest.raises(ValueError, match="gave the board"):
+        kco.read_pointer(a)
+    with pytest.raises(ValueError, match="gave the board"):
+        with kbc.connect_closing() as conn:
+            kb.add_comment(conn, task, "late", "a second writer")
+    kco.write_pointer(a, kco.Pointer())
     assert kco.recover(a) == {"move": "tok", "taken": True, "home": "b-host", "repointed": []}
     there = kco.read_pointer(a)
     assert (there.state, there.ssh, there.origin) == (kco.AWAY, "b", socket.gethostname())
