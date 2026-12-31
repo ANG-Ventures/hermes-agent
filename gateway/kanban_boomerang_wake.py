@@ -175,7 +175,7 @@ class BoomerangWakeState:
         if archived:
             hot = raw.get("claims")
             raw["claims"] = {**archived, **(hot if isinstance(hot, dict) else {})}
-        wake_queue.keep_started_names(raw)
+        wake_queue.keep_started_names(raw, archived)
         if not raw:
             return {}
         return self._migrate_card_text(self._migrate_blocked(self._migrate(raw)))

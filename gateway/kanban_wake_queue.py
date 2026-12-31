@@ -232,9 +232,10 @@ def started_as(key: str) -> Optional[str]:
                  if k.startswith(key + "#") and not k.endswith("#cancel") and not t.done()), None)
 
 
-def keep_started_names(data: dict) -> None:
+def keep_started_names(data: dict, archived: dict) -> None:
     """The other way round, for that helper's own reads and writes, which go on through the state it was started with:
-    its claim, which the import stored under *key*, is ``<key>#restartN`` to it again."""
+    its claim, which the import stored under *key*, is ``<key>#restartN`` to it again. Of the
+    claim that was cut the import kept nothing: *archived* has it, or it is said here as the files say it."""
     from gateway import kanban_boomerang_wake as ah
 
     claims = data.get("claims")
@@ -246,8 +247,9 @@ def keep_started_names(data: dict) -> None:
             continue
         claim = claims[key]
         claims[name] = dict(claim, key=name)
-        if claim.get("state") != ah.STATE_TERMINAL:   # as the files say it of the claim that was cut
-            claims[key] = dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart", redispatched_as=name)
+        if claim.get("state") != ah.STATE_TERMINAL:
+            claims[key] = archived.get(key) or dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart",
+                                                    redispatched_as=name)
         for did, row in ah.BoomerangWakeState._handbacks_of(data).items():
             if row.get("claim_key") == key:
                 data["handbacks"][did] = dict(row, claim_key=name)

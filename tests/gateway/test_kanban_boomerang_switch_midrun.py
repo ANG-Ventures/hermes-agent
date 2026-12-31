@@ -130,6 +130,22 @@ def test_a_retried_helper_sees_that_its_claim_was_closed(rig, restart, before):
     assert seen == ['lost'] * 2
 
 
+def test_the_archived_claim_that_was_cut_keeps_its_own_helper(rig, monkeypatch):
+    """The rows know the event by its retry only: what the retried helper writes must not rename the archived first one."""
+    switch(rig.home, owed_wakes='off')
+    state, cut = bw.BoomerangWakeState(), entry(rig)
+    retry = dict(cut, key=cut['key'] + '#restart1', delegation_id='del-new')
+    assert state.claim(cut['key'], cut) and state.claim(retry['key'], retry)
+    state.update_claim(cut['key'], state='terminal', outcome='redispatched_after_restart', redispatched_as=retry['key'])
+    archived = state.get_claim(cut['key'])
+    monkeypatch.setattr(bw, '_INFLIGHT', {retry['key']: SimpleNamespace(done=lambda: False)})
+    switch(rig.home, owed_wakes='on')
+    bw.BoomerangWakeState().claims()
+    assert state.update_claim(retry['key'], child_session='child')
+    assert bw.read_keyed_jsonl(state.archive_path, 'key')[cut['key']] == archived == state.get_claim(cut['key'])
+    assert archived['delegation_id'] == cut['delegation_id']
+
+
 def test_shadow_still_reports_a_row_that_lost_a_write(rig, caplog):
     switch(rig.home, owed_wakes='shadow')
     e = entry(rig)
@@ -206,3 +222,31 @@ def test_a_pr_found_red_after_the_notifiers_wake_reaches_the_owner_once(rig, mon
     assert len(rig.adapter.handled) == (1 if carried else 2)
     assert 'cannot land' in rig.adapter.handled[-1].text
     assert 'record_mismatch' not in caplog.text
+
+
+@MODES
+def test_a_pr_found_red_after_a_wake_moved_to_the_alerts_home_reaches_it_once(rig, monkeypatch, gateway, mode):
+    """That wake is the notifier's too, sent under a claim of the home's own row."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
+    from hermes_cli import conversations
+
+    switch(rig.home, owed_wakes=mode)
+    source = SessionSource(Platform.DISCORD, ALERTS, chat_type='group', user_id=HUMAN)
+    home = rig.store.get_or_create_session(source)
+    cid = conversations.upsert(source, profile='default', session_key=home.session_key, session_id=home.session_id)
+    gateway.adapters[Platform.DISCORD] = rig.adapter
+    rig.sql(f"UPDATE tasks SET boomerang_wake=0, assignee='human:apollo', session_id='{home.session_key}', "
+            f"home_kind='conversation', home_conversation_id='{cid}'")
+    rig.sql("""UPDATE task_events SET payload='{"summary":"PR ANG-Ventures/hermes-agent#1712 ready"}'
+               WHERE kind='review_requested'""")
+    rig.sql("UPDATE kanban_notify_subs SET user_id='member', chat_type='group', delivery_metadata=NULL")
+    notify(monkeypatch, gateway)
+    assert [event.source.chat_id for event in rig.adapter.handled] == [ALERTS]
+    health = dict(state='open', mergeable_state='dirty', failing=[])
+    for _ in range(2):
+        asyncio.run(owner.tick(gateway, pr_health=lambda repo, number: health))
+        gateway._kanban_owner_wake_state.last_wake.clear()
+    assert [event.source.chat_id for event in rig.adapter.handled] == [ALERTS] * 2
+    assert 'cannot land' in rig.adapter.handled[-1].text
