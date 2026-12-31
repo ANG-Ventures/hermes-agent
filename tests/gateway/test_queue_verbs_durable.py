@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from tests.gateway.test_obligation_wake_freshness import decisions  # noqa: F401
+
 
 @asynccontextmanager
 async def chat(monkeypatch, in_process):
@@ -256,3 +258,60 @@ async def test_claim_rechecks_freshness(monkeypatch, obligation):
         row, _ = await authority._claim_next(ref, authority.sessions[owner])
         await execute_admission(authority, ref, row)
         assert dropped == [True]
+
+
+@pytest.mark.asyncio
+async def test_new_native_message_resumes_saved_wake(monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+        live = authority.sessions[owner]
+        ref = SessionRef(authority.profile_id, owner)
+        await wake(send, 'saved', 't_00000001')
+        await send('/stop')
+        store = authority.persistence.admissions
+        for text in ('B', 'hello'):  # Redelivery of the cancelled message must not resume work.
+            event = MessageEvent(text=text, source=live.source, message_id=text)
+            with native_callback(runner, event, get_hermes_home()):
+                await authority.admit_native(event)
+            assert bool(store.queue_hold(session_id=owner)) == (text == 'B')
+            assert bool(live.held_requests) == (text == 'B')
+        row, _ = await authority._claim_next(ref, live)
+        assert row['payload']['text'] == 'hello'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mixed', [False, True])
+async def test_folded_obligation_rechecks_saved_text(monkeypatch, mixed, decisions):
+    import sqlite3
+    from gateway import kanban_wake_freshness as fresh, queue_mgmt
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress import execute_admission
+    from tests.gateway.test_obligation_wake_freshness import _text
+
+    path, boards, _ = decisions
+    ids = ['ob_66296ecbf9d0', 'ob_2baa438fdfca']
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await wake(send, 'notice', 't_a486319d')
+        text, meta = fresh.obligation_wake(_text(ids if mixed else ids[:1]), now=100)
+        await wake(send, text, 't_a486319d', **meta)
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE obligations SET state='resolved' WHERE id=?", ids[:1])
+        await send('/queue clear')
+        runner._session_state(key).turn.agent = None
+        results = []
+
+        async def dequeue(event):
+            await queue_mgmt.gate_stopped_event(runner, key, event, adapter)
+            results.append((await fresh.drop_stale(event), event.text))
+
+        monkeypatch.setattr(runner, '_handle_message', dequeue)
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, authority.sessions[owner])
+        await execute_admission(authority, ref, row)
+        assert boards == ['default'] * (2 if mixed else 1)
+        expected, _ = fresh.obligation_wake(_text(ids[1:] if mixed else ids[:1]), now=100)
+        assert results == [(not mixed, expected + '\n\n[1 earlier notice for this card: kanban]')]

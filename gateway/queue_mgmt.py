@@ -354,6 +354,14 @@ def _restore_freshness(runner, event):
         for name in ('kanban_wake_cards', 'kanban_wake_obligations'):
             if name in markers:
                 event.metadata[name] = markers[name]
+        # Only the claimed row can identify the exact suffix added by the durable fold.
+        obligation = markers.get('kanban_wake_obligations')
+        kinds = claim.payload.get('wake_kinds')
+        if obligation and kinds and obligation['text'] == claim.payload.get('wake_base_text'):
+            from gateway.run_busy import _with_folded_note
+            footer = _with_folded_note('', kinds)
+            if event.text == obligation['text'] + footer:
+                event.metadata['kanban_wake_obligations'] = dict(obligation, text=event.text, saved_footer=footer)
 
 
 async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) -> bool:
