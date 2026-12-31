@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-import time
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +23,12 @@ def _child(tmp_path, monkeypatch, source: str) -> None:
     child = tmp_path / "child.py"
     child.write_text(source, encoding="utf-8")
     monkeypatch.setattr(lifecycle_guard, "_reader_argv", lambda _path, _limit: [sys.executable, str(child)])
+
+
+def _stalled_reader(tmp_path) -> tuple[str, Path]:
+    """A child that never answers in time, and the file it writes if the guard waits for it to end."""
+    finished = tmp_path / "finished"
+    return f"import pathlib, time; time.sleep(30); pathlib.Path({str(finished)!r}).touch()", finished
 
 
 def _lifecycle_script(tmp_path):
@@ -126,14 +132,14 @@ def test_refusals_name_their_cause(tmp_path):
 @pytest.mark.platforms("posix")
 def test_a_child_read_that_never_returns_fails_closed_within_its_limit(tmp_path, monkeypatch):
     """A child stuck on its read is killed and the scan is refused."""
-    _child(tmp_path, monkeypatch, "import time; time.sleep(30)")
+    source, finished = _stalled_reader(tmp_path)
+    _child(tmp_path, monkeypatch, source)
     monkeypatch.setattr(lifecycle_guard, "_WORKER_TIMEOUT_S", 0.5)
     script = _lifecycle_script(tmp_path)
 
-    started = time.monotonic()
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {script}", cwd=str(tmp_path))
 
-    assert time.monotonic() - started < 10
+    assert not finished.exists()
     assert unsafe is True
     assert refusal == f"`{script}` could not be read within the 0.5 s scan time limit"
 
@@ -143,7 +149,8 @@ def test_a_stalled_mention_refuses_the_command(tmp_path, monkeypatch):
     """A mention whose read times out refuses at once: an interpreter may run the unread file."""
     spawned = []
     child = tmp_path / "child.py"
-    child.write_text("import time; time.sleep(30)", encoding="utf-8")
+    source, finished = _stalled_reader(tmp_path)
+    child.write_text(source, encoding="utf-8")
 
     def argv(path, _limit):
         spawned.append(path)
@@ -158,10 +165,9 @@ def test_a_stalled_mention_refuses_the_command(tmp_path, monkeypatch):
         mentions.append(f"import os; os.system('{mention}')")
     command = "python3 - <<'PY'\n" + "\n".join(mentions) + "\nPY"
 
-    started = time.monotonic()
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
 
-    assert time.monotonic() - started < 3
+    assert not finished.exists()
     assert len(spawned) == 1
     assert unsafe is True
     assert refusal == f"`{tmp_path / 'notes0.txt'}` could not be read within the 0.5 s scan time limit"

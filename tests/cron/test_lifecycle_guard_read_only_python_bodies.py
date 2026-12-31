@@ -105,3 +105,64 @@ def test_a_file_whose_text_can_reach_a_shell_is_refused(refused, command):
 def test_a_script_whose_output_the_caller_redirects_is_refused(refused, tmp_path):
     (tmp_path / "report.sh").write_text(_heredoc(READ, "X=$(date); ").replace("{f}", str(tmp_path / "card.out")))
     assert refused("bash report.sh > y.sh; bash y.sh")
+
+
+# t_59b77363: the older mask, used when no ``$(...)`` stands before the heredoc, trusted these five.
+
+@pytest.mark.parametrize("command", [
+    _heredoc(READ, owner="./python3 - <<'P'"),
+    _heredoc(READ, owner="timeout 5 /tmp/python3 - <<'P'"),
+    _heredoc("from pathlib import Path\nPath('{f}').replace('y.sh')\n", after="\nbash y.sh\n"),
+    _heredoc("from pathlib import Path\nPath('{f}').replace(target='y.sh')\n", after="\nbash y.sh\n"),
+    _heredoc(READ, owner="python3 - <<'P' > y.sh", after="\nbash y.sh\n"),
+    _heredoc(READ, 'eval "$(', "python3 - <<'P'", '\n)"\n'),
+])
+def test_text_the_older_mask_let_reach_a_shell_is_refused(refused, command):
+    assert refused(command)
+
+
+@pytest.mark.parametrize("command,runs", [
+    ("bash report.sh > y.sh; bash y.sh", True),
+    ("bash -c 'bash report.sh' > y.sh; bash y.sh", True),
+    ("bash report.sh | sh", True),
+    ("bash report.sh | cat | sh", True),
+    ("bash report.sh | tee y.sh; bash y.sh", True),
+    ("{\nbash report.sh\n} > y.sh; bash y.sh", True),
+    ("f() {\nbash report.sh\n}; f > y.sh; bash y.sh", True),
+    ("exec > y.sh; bash report.sh; bash y.sh", True),
+    ('eval "$(bash report.sh)"', True),
+    ("bash report.sh", False),
+    ("bash report.sh 2>&1 | tail -5", False),
+    ("bash report.sh > out.txt; tail -5 out.txt", False),
+    ("cat notes | sed -n 1p; echo a > b; bash report.sh", False),  # another command's output
+])
+def test_a_reading_script_is_refused_only_when_its_output_may_run(refused, tmp_path, command, runs):
+    (tmp_path / "report.sh").write_text(_heredoc(READ).replace("{f}", str(tmp_path / "card.out")))
+    assert refused(command) is runs
+
+
+@pytest.mark.parametrize("before", ["", "X=$(date); "])
+@pytest.mark.parametrize("call", [
+    "import subprocess\nsubprocess.run(['bash', '{f}'])\n",
+    "import subprocess\nsubprocess.run(['bash', '-x', '{f}', str(1)], check=True)\n",
+    "import subprocess\nsubprocess.run('bash {f}', shell=True)\n",
+    "import subprocess\nsubprocess.run(['bash {f}'], shell=True)\n",
+    "import subprocess as sp\nsp.check_output(('/bin/bash', '{f}'))\n",
+    "from subprocess import Popen\nPopen(['{f}'])\n",
+    "import os\nos.system('bash {f}')\n",
+])
+def test_a_script_a_body_starts_as_a_process_is_refused(refused, before, call):
+    assert refused(_heredoc(call, before))
+
+
+def test_a_script_a_tab_stripped_body_starts_is_refused(refused):
+    assert refused("python3 - <<-'P Q'\n\timport subprocess\n\tsubprocess.run(['bash', '{f}'])\n\tP Q\n")
+
+
+@pytest.mark.parametrize("call", [
+    "subprocess.run(['cat', '{f}'])",
+    "subprocess.run(['echo', '{f}'], shell=True)",  # the shell runs `echo`; the file is only its $0
+    "subprocess.run(['bash', '-n', '{f}'])",
+])
+def test_a_process_that_does_not_run_the_file_is_allowed(refused, call):
+    assert not refused(_heredoc(f"import subprocess\n{call}\n"))
