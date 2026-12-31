@@ -42,7 +42,7 @@ from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
-    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_import_staging, is_proxy_token_path, profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
@@ -659,7 +659,7 @@ def _is_link_path(path: Path) -> bool:
 def _should_exclude(rel_path: Path) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
     parts = rel_path.parts
-    if _in_excluded_root_dir(rel_path):
+    if _in_excluded_root_dir(rel_path) or is_import_staging(rel_path.name):  # a file: a killed import's copy
         return True
     # Prefix-excluded dirs are matched on ANCESTOR components only: a regular file whose own
     # name starts with ``chrome-`` is preserved.

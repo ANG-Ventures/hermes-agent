@@ -8,7 +8,10 @@ import json
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
+
+from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_live_connection, read_header_bytes_preopen
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
 # their ``.lock`` dir and ``.corrupt-<ms>`` sidecars: machine-wide root state every profile reads at the
@@ -85,9 +88,105 @@ def scrub_export_secrets(staged: Path) -> None:
         path.write_text(redacted, encoding="utf-8")
 
 
+def _is_database(path: Path, store: bool) -> bool:
+    """Whether *path* is a SQLite database of the profile's own: a regular file, not a link, that is the profile's
+    *store* by its place (whatever its header says: a damaged one fails the export, it is not copied as a file),
+    has SQLite's header, or is open in this process (whose locks a raw read of the header would drop)."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+    return store or has_live_connection(path) or (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+
+
+def _closed_wal_copy(source: Path, target: Path) -> bool:
+    """Copy the bytes of a WAL-mode database that SQLite cannot open where it lies: its folder takes no new file,
+    so no ``-shm`` can be made. Only when no process can be writing it: a WAL database (bytes 18 and 19 of the
+    header) is written through its ``-wal`` alone, and there is none, nor a ``-journal``; and the main file is the
+    same before and after the copy, so no checkpoint ran meanwhile. Any other database SQLite opens there itself,
+    and one it cannot copy is refused."""
+    def unwritten() -> tuple[int, int] | None:
+        if (os.access(source.parent, os.W_OK) or has_live_connection(source)
+                or any(os.path.lexists(f"{source}{side}") for side in ("-wal", "-journal"))):
+            return None
+        info = source.stat()
+        return info.st_size, info.st_mtime_ns
+
+    try:
+        before = unwritten()
+        if before is None or (read_header_bytes_preopen(source, length=20) or b"")[18:20] != b"\x02\x02":
+            return False
+        shutil.copyfile(source, target)
+        if unwritten() == before:
+            return True
+    except OSError:
+        pass
+    target.unlink(missing_ok=True)
+    return False
+
+
+def _snapshot_database(source: Path, target: Path) -> str | None:
+    """Put the database *source* at *target* through SQLite's backup API and run the integrity check on the copy.
+    None when the copy is there and sound, or when *source* is gone since its folder was listed (it is not in the
+    profile any more); else why there is none, with nothing left at *target*."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES, verify_sqlite_integrity  # heavy: not at CLI start
+    from hermes_cli.backup_restore import _is_store_file
+    from hermes_cli.backup_sqlite import _safe_copy_db
+
+    store = open_store_admin(source, provider="sqlite") if _is_store_file(source) else None  # reads no configuration
+    admin = None if isinstance(store, AdminUnsupported) else store
+    copied = _safe_copy_db(source, target) if store is None else admin is not None and admin.backup_to(target)
+    if not copied and not _closed_wal_copy(source, target):
+        if not os.path.lexists(source):
+            return None
+        return f"{source}: no consistent copy could be taken (is it damaged, locked, or in a write that does not end?)"
+    check = (admin.verify_file(target, max_bytes=DEFAULT_INTEGRITY_CHECK_MAX_BYTES) if admin is not None
+             else verify_sqlite_integrity(target))
+    for side in SQLITE_SIDECARS:  # what reading the copy made beside it
+        target.with_name(target.name + side).unlink(missing_ok=True)
+    if check["valid"] is True:
+        return None
+    target.unlink(missing_ok=True)
+    return f"{source}: its copy fails the integrity check ({check['message']})"
+
+
+def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str]):
+    """*ignore* for the tree copy that also takes every SQLite database out of the raw copy, with its ``-wal``,
+    ``-shm`` and ``-journal``, and stages it itself (``_snapshot_database``) when the walk reaches its folder; one
+    with no sound copy is named in *refused*. The cron store's database is only left out: the capture of its
+    pair copies it under the cron lock (``profiles._capture_cron_pair``)."""
+    from cron.runtime_state import DB_NAME as CRON_DB_NAME
+    from hermes_cli.backup_restore import _STORE_FILE_NAMES
+
+    def wrapped(directory: str, contents: list) -> set:
+        ignored = set(ignore(directory, contents))
+        folder = Path(directory)
+        databases: list[str] = []
+        for entry in sorted((e for e in contents if e not in ignored), key=len):  # a database before its sidecars
+            if any(entry == database + side for database in databases for side in SQLITE_SIDECARS):
+                continue  # part of that database, never one of its own
+            if _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
+                databases.append(entry)
+        for entry in databases:
+            ignored.update((entry, *(entry + side for side in SQLITE_SIDECARS if not (folder / (entry + side)).is_dir())))
+            if folder == profile_dir / "cron" and entry == CRON_DB_NAME:
+                continue
+            target = staged / folder.relative_to(profile_dir) / entry
+            target.parent.mkdir(parents=True, exist_ok=True)  # the walk makes the folder after this listing
+            if why := _snapshot_database(folder / entry, target):
+                refused.append(why)
+        return ignored
+
+    return wrapped
+
+
 def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
-    """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names: byte for byte, as
-    before session files. The staged ``state.db`` is then asked once which sessions it says are in files of their
+    """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. Every SQLite
+    database is copied with the backup API and checked (``_snapshotting_databases``), never as raw files: a writer may
+    be running. The staged ``state.db`` is then asked once which sessions it says are in files of their
     own. None (every profile with no session in a file), or a copy that cannot be read that far (a rollback journal
     to play back, a folder that takes no ``-shm``): the staged tree is left as it is, with every file under
     ``sessions/``. Some: ``state.db`` is copied anew with the backup API in a folder of its own and brought to hold
@@ -108,7 +207,12 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
         raise ValueError(f"refusing export: {source} is a symbolic link to {os.readlink(source)}, outside the "
                          "profile, so the archive would hold the link and not the conversations; put the store "
                          "itself at that place and run the export again")
-    shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore)
+    refused: list[str] = []
+    shutil.copytree(profile_dir, staged, symlinks=True, dirs_exist_ok=True,
+                    ignore=_snapshotting_databases(ignore, profile_dir, staged, refused))
+    if refused:
+        raise ValueError("refusing export: no archive was written, because a database in it would not be readable. "
+                         + "; ".join(refused))
     if not copy.is_file() or copy.is_symlink():  # a link is archived as a link, with the files its store names
         return
     admin = open_store_admin(copy, read_only=False, provider="sqlite")  # reads no configuration
