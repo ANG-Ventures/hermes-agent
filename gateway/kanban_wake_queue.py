@@ -35,6 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
+from gateway.kanban_wake_freshness import was_in_turn
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
@@ -593,20 +594,24 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 
 
 LOST_PREFIX = "⚠️ boomerang-wake lost "
+DELIVERED = "the wake was delivered"   # of a ``delivered_line``: ``_handed_over`` takes it back without proof of a turn
+NOT_HERE = ", not to this chat"
+# limit-reason: two local reads take ms; the same reads of a board on another computer may take 600 s each (CALL_S)
+WORDING_WAIT_S = 10.0
 
 
 def lost_lines(task_id: str, reason: str) -> dict:
     """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
-    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
+    ``delivered_line`` once the owner session accepted the wake (``_handed_over``), else ``line``. The line goes to the
     claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
     why = reason.removeprefix("gateway restart, ")
     cut = why != reason
     delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                 f"({why}); the wake was delivered to ")
+                 f"({why}); {DELIVERED} to ")
     return {
         "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
         "delivered_line": delivered + "this session",
-        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+        "delivered_away_line": delivered + "the card's owner session" + NOT_HERE}
 
 
 def _route_is_home(runner: Any, handback: dict) -> bool:
@@ -627,6 +632,23 @@ def _route_is_home(runner: Any, handback: dict) -> bool:
     target = hr.HomeTarget(str(route.get("platform") or "").lower(), str(route.get("chat_id") or ""),
                            str(route.get("thread_id") or ""))
     return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
+
+
+def _handed_over(line: str) -> str:
+    """A ``delivered_line`` for a wake the session accepted, with no proof that a turn ran on it: a busy queue, a stop
+    or a crash can still lose it (t_b43bcc62)."""
+    return line.replace(DELIVERED, "the wake was handed over") + "; whether a turn ran on it is not known"
+
+
+async def _for_wording(read: Callable[..., Any], *args: Any, unread: Any) -> Any:
+    """``read(*args)`` off the loop, or ``unread`` when it fails or takes over ``WORDING_WAIT_S``. Only the wording of
+    an owed line depends on it, so it must not hold the line."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(read, *args), WORDING_WAIT_S)
+    except Exception as exc:  # health: allow BLE001 -- the line is owed whatever this read says
+        logger.warning("kanban boomerang-wake: %s for the line of %s not read: %r", read.__name__,
+                       args[-1].get("task_id"), exc)
+        return unread
 
 
 def _later_wake(state: Any, handback: dict) -> str:
@@ -656,19 +678,18 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
-        # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
-        # that is still owed or was dead-lettered.
-        line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+        # ``delivered_line``: only on the turn part's receipt (``arrived``), never for a turn that is still owed or
+        # was dead-lettered. That receipt is the session's acceptance; "delivered" also needs the turn.
+        delivered = handback.get("delivered_line") if arrived else None
         away = handback.get("delivered_away_line") if arrived else None
-        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
-            line = away
-        line = str(line or "")
+        if away and not (here := await _for_wording(_route_is_home, runner, handback, unread=None)):
+            delivered = away if here is False else away.removesuffix(NOT_HERE)
+        later = ""
         if str(handback.get("line") or "").startswith(LOST_PREFIX):
-            try:
-                line += await asyncio.to_thread(_later_wake, state, handback)
-            except Exception as exc:  # health: allow BLE001 -- the line is owed whatever the other claims say
-                logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback.get("task_id"), exc)
-        return await ah.post_line(runner, handback, line)
+            later = await _for_wording(_later_wake, state, handback, unread="")
+        if delivered and not was_in_turn(handback.get("board"), handback["task_id"], handback["delegation_id"]):
+            delivered = _handed_over(delivered)
+        return await ah.post_line(runner, handback, str(delivered or handback.get("line") or "") + later)
     finally:
         ah._SEND_FAILURE.reset(token)
 

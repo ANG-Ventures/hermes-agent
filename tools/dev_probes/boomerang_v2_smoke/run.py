@@ -1520,6 +1520,8 @@ def _s4_redispatch_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_pat
 
 
 S4_CUT_DELIVERED = "helper cut by a gateway restart (retry spent); the wake was delivered to this session"
+#: The same, posted before a turn had started on the wake (the usual case: the line follows the acceptance at once).
+S4_CUT_HANDED_OVER = S4_CUT_DELIVERED.replace("delivered", "handed over")
 
 
 def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path: Path) -> None:
@@ -1545,7 +1547,7 @@ def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path:
     lost = ctx.poll(lambda: find_chat(chat, re_lost_line(card)), ctx.tick_window + ctx.tick)
     rest = lost.content if lost else ""
     rep.check(f"{arm}: origin chat `boomerang-wake {card}: {S4_CUT_DELIVERED}`",
-              PASS if lost and S4_CUT_DELIVERED in rest else FAIL, rest or "absent")
+              PASS if S4_CUT_DELIVERED in rest or S4_CUT_HANDED_OVER in rest else FAIL, rest or "absent")
     re_redis = re.compile(ctx.plan["expect"]["redispatch_log_regex"].format(card=re.escape(card)))
     redis = find_log(log, re_redis, after_ts=after)
     rep.check(f"{arm}: no redispatch for {card}", FAIL if redis else PASS, redis or "none")

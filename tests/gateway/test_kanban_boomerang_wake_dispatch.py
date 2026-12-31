@@ -34,6 +34,8 @@ HUMAN = "117431298246705156"
 WORKER_SID = "20261019_000001_worker"
 CHILD_SID = "20261019_000002_child"
 REPO = "ANG-Ventures/hermes-agent"
+# The fake adapter accepts a turn and runs none (t_b43bcc62).
+HANDED_OVER = "the wake was handed over to this session; whether a turn ran on it is not known"
 
 
 class Adapter:
@@ -1468,10 +1470,10 @@ def test_refused_live_parent_fork_takes_the_bound_path(env, path):
     assert children == ([] if path == "bound" else ["fork"])
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     # t_f53b9671: a refused fork (any eligibility reason, incl. the switch off) delivers the wake with no
-    # failure line. t_71436b28: nor does the bound; its one line says the wake was delivered.
+    # failure line. t_71436b28: nor does the bound; its one line says where the wake went.
     lines = [s for s in env["adapter"].sent if "boomerang-wake" in s]
     assert lines == ([f"boomerang-wake {tid}: no helper ran (this session was busy for 300 s); the wake was "
-                      "delivered here instead"] if path == "bound" else [])
+                      "handed over here instead; whether a turn ran on it is not known"] if path == "bound" else [])
     assert not any("boomerang.live_parent_no_fork" in s for s in env["adapter"].sent)
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
@@ -2122,7 +2124,7 @@ def test_reconciler_dead_child_resurfaced_once(env, caplog):
         f"delegation={entry['delegation_id']}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert ah.BoomerangWakeState().get_claim(entry["key"])["resurfaced"] is True
     assert len(env["dispatched"]) == 1, "a spent retry was redispatched"
 
@@ -2193,8 +2195,8 @@ def test_restart_with_moved_card_or_expired_budget_is_lost(env):
     _kill(env, b)
     assert asyncio.run(ah.reconcile(env["runner"])) == 2
     assert sorted(s for s in env["adapter"].sent if "boomerang-wake" in s) == sorted([
-        f"boomerang-wake {moved}: helper cut by a gateway restart (card moved); the wake was delivered to this session",
-        f"boomerang-wake {old}: helper cut by a gateway restart (budget expired); the wake was delivered to this session"])
+        f"boomerang-wake {moved}: helper cut by a gateway restart (card moved); {HANDED_OVER}",
+        f"boomerang-wake {old}: helper cut by a gateway restart (budget expired); {HANDED_OVER}"])
     assert len(env["dispatched"]) == 2, "a moved/expired claim was redispatched"
 
 
@@ -2322,7 +2324,7 @@ def test_queued_lost_resurface_is_not_dropped_by_a_newer_owner_comment(env):
     asyncio.run(ah.reconcile(env["runner"]))
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     assert env["adapter"].sent == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert state.handbacks() == {}
 
 
@@ -2411,7 +2413,7 @@ def test_redispatched_verification_killed_again_is_lost_once(env):
     assert _reconcile(env) == 0
     assert env["dispatched"][-1] is new and len(env["dispatched"]) == 2
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
 
 
@@ -2425,7 +2427,7 @@ def test_restart_review_wake_with_verdict_on_board_still_warns(env):
     _kill(env, entry)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); {HANDED_OVER}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "lost"
 
@@ -2472,7 +2474,7 @@ def test_ac14_live_child_past_max_cancelled_first_late_handoff_dropped(env):
     assert order[0] == "cancel" and order.index("child-exit") < order.index("resurface"), order
     assert not any(s.startswith("[boomerang-wake]") for s in env["adapter"].sent), env["adapter"].sent
     assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: no helper result (timeout); the wake was delivered to this session"]
+        f"boomerang-wake {tid}: no helper result (timeout); {HANDED_OVER}"]
     with kb.connect_closing() as conn:
         assert not any(e.kind == ah.RECEIPT_KIND for e in kb.list_events(conn, tid))
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway import ask_store
+from gateway.kanban_wake_freshness import note_in_turn
 
 if TYPE_CHECKING:
     from gateway.platforms.base import SendResult
@@ -18,7 +19,9 @@ def reply_reached_turn(runner: Any, event: Any) -> None:
     """The one place a reply closes the question it answers: a turn has its words now. Called as the agent
     run starts on *event* (its own turn or a queued follow-up's) or takes it in (steer, redirect), so after
     every gate that can refuse it. Accepting the message earlier proves nothing: a paused, muted or
-    draining gateway still drops it, and the question must stay open then."""
+    draining gateway still drops it, and the question must stay open then. A kanban wake is noted for the same
+    reason (``was_in_turn``)."""
+    note_in_turn(event)
     if getattr(event, "native_reply", None) and not event.internal:
         if adapter := runner._delivery_adapter_for(event.source):
             adapter.close_replied_ask(event)
