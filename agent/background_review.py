@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat, report_skipped_review, session_lane
+from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat, report_skipped_review
 from agent.i18n import t
 from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
@@ -442,8 +442,8 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
     concrete model, resolve that runtime and set ``routed=True``. A ``model_by_main`` entry that
-    matches the session's main model wins over that pair and changes only the model. A configured
-    route onto a seat reserved for Fable moves to its model's alias lane, or raises ReviewSeatReserved."""
+    matches the session's main model wins over that pair and changes only the model, unless the
+    session's seat is reserved for Fable: the review then moves to the model's alias lane, or raises ReviewSeatReserved."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -459,17 +459,15 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     task_provider, task_model, task_base_url, task_api_key = (
         str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
     )
-    by_main, moved = _review_model_by_main(agent, task), None
-    if by_main:
-        moved = lane_off_reserved_seat(session_lane(agent), by_main)
-    elif task_provider and task_model:
-        moved = lane_off_reserved_seat(task_provider, task_model, task_base_url)
+    by_main = _review_model_by_main(agent, task)
+    moved = lane_off_reserved_seat(agent, by_main) if by_main else None
     if moved:
         (task_provider, task_model, task_api_key), task_base_url = moved, None
     elif by_main:
         return parent if by_main == agent.model else _same_provider_runtime(agent, parent, by_main)
     if not (task_provider and task_provider != "auto" and task_model) or (
         task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
+        and not (moved and task_api_key)  # but for the alias's own key
     ):
         return parent
     try:

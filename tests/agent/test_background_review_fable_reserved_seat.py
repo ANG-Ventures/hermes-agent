@@ -72,10 +72,11 @@ def relay(monkeypatch):
     srv.server_close()
 
 
-def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=None, pins=None, **block):
+def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=None, pins=None,
+                base_url=None, **block):
     """A session's agent on the seat. ``resolved``: built from what the resolver returns for the ``providers:``
     entry (``provider="custom"``, the lane only in ``requested_provider``), asked for by that name (True: the
-    lane's); else as a plugin's lane, by name."""
+    lane's); else as a plugin's lane, by name. ``base_url``: the session's own endpoint."""
     lane = {"api_key": "k", "api_mode": "chat_completions"}
     (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({  # as written: the seat is listed first
         "model": {"provider": "cpa", "aliases": aliases or {}},
@@ -86,12 +87,12 @@ def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=No
     }, sort_keys=False))
     from run_agent import AIAgent
 
-    route = {"provider": SEAT, "api_key": "k", "base_url": f"{relay.url}/seat/v1", "api_mode": "chat_completions"}
+    route = {"provider": SEAT, "api_key": "k", "base_url": base_url or f"{relay.url}/seat/v1", "api_mode": "chat_completions"}
     if resolved:
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
         name = SEAT if resolved is True else resolved
-        rt = resolve_runtime_provider(requested=name, target_model=main)
+        rt = resolve_runtime_provider(requested=name, target_model=main, explicit_base_url=base_url)
         assert (rt["provider"], rt["requested_provider"]) == ("custom", name)
         route = {key: rt[key] for key in (*route, "requested_provider")}
     return AIAgent(**route, **(pins or {}), model=main, max_iterations=3, enabled_toolsets=["skills"], quiet_mode=True, skip_context_files=True,
@@ -143,19 +144,18 @@ def test_with_no_other_lane_the_review_is_skipped_with_one_line(relay, caplog, a
     assert len(told) == explicit        # only /refine, which was told the review started
 
 
-def test_a_static_route_onto_a_reserved_seat_moves_too(relay):
-    _review(relay, aliases={"opus": f"{POOL}/opus"}, provider=SEAT, model="opus")
+@pytest.mark.parametrize("resolved", [False, True])
+def test_a_session_on_another_endpoint_than_its_lane_keeps_its_review(relay, resolved):
+    """The lane's name with a ``base_url`` of its own is not on the seat: moved, the review would leave the user's
+    endpoint; with no alias it would be lost."""
+    _review(relay, resolved=resolved, base_url=f"{relay.url}/own/v1")
+    assert relay.asked == [("own", "opus")]
+
+
+def test_the_seats_url_without_its_v1_is_still_the_seat(relay):
+    """As an Anthropic session carries it."""
+    _review(relay, aliases={"opus": f"{POOL}/opus"}, base_url=f"{relay.url}/seat")
     assert relay.asked == [("pool", "opus")]
-
-
-def test_a_static_route_with_its_own_endpoint_is_not_on_the_seat(relay):
-    _review(relay, provider=SEAT, model="opus", base_url=f"{relay.url}/pool/v1", api_key="own-key")
-    assert relay.asked == [("pool", "opus")] and relay.keys == ["Bearer own-key"]
-
-
-def test_a_static_route_that_spells_out_the_seats_endpoint_is_on_it(relay):
-    _review(relay, provider=SEAT, model="opus", base_url=f"{relay.url}/seat/v1/", api_key="own-key")
-    assert relay.asked == []
 
 
 def test_an_alias_under_the_exact_model_id_names_the_lane(relay, monkeypatch):
@@ -170,7 +170,16 @@ def test_the_aliass_own_key_goes_with_it(relay, monkeypatch):
     assert relay.asked == [("pool", "opus")] and relay.keys == ["Bearer alias-key"]
     monkeypatch.delenv("REVIEW_ALIAS_KEY", raising=False)
     _review(relay, aliases={"opus": {**row, "api_key": "${REVIEW_ALIAS_KEY}"}})
+    _review(relay, aliases={"opus": {**row, "key_env": "REVIEW_ALIAS_KEY"}})
     assert len(relay.asked) == 1        # an empty key: skipped, not sent with the lane's
+    monkeypatch.setenv("REVIEW_ALIAS_KEY", "env-key")
+    _review(relay, aliases={"opus": {**row, "key_env": "REVIEW_ALIAS_KEY"}})
+    assert relay.keys[1:] == ["Bearer env-key"]
+
+
+def test_an_alias_back_to_the_sessions_own_model_still_brings_its_key(relay):
+    _review(relay, aliases={"opus": {"provider": SEAT, "model": FABLE, "api_key": "alias-key"}})
+    assert relay.asked == [("seat", FABLE)] and relay.keys == ["Bearer alias-key"]
 
 
 def test_a_moved_review_keeps_the_sessions_openrouter_restrictions(relay, monkeypatch):
