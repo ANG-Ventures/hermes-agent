@@ -1263,8 +1263,8 @@
     // Runs ``act`` on cards ``ids`` if they are still where the page showed them
     // when the person looked (``seen``). On the saved copy, or after a failed
     // refresh, it first waits for the server's board, and does nothing when that
-    // cannot be had. ``askServer``: always ask the server first. For after a
-    // window.prompt, which stops this page: what it holds is from before the prompt.
+    // cannot be had. ``askServer``: always ask the server first, because the page can be
+    // behind it: its event stream may be down, and a window.prompt stops it altogether.
     const whenCurrent = useCallback(function (ids, seen, act, askServer) {
       const noBoard = function () {
         setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
@@ -1295,12 +1295,13 @@
       if (askServer) requestBoard(boardUrlRef.current, boardNowRef.current);
       else if (!boardRequestRef.current) loadBoard();
     }, [loadBoard, requestBoard, doneLimit, t]);
-    // Asks first. The board goes on changing behind the question, so the cards are checked again after the yes.
-    const confirmFor = useCallback(function (ids, req) {
+    // Asks first. The board goes on changing behind the question, so the server is asked again after the yes.
+    // ``promptNext``: the caller asks it after one more prompt, so here the page's own board will do.
+    const confirmFor = useCallback(function (ids, req, promptNext) {
       const seen = look();
       return kanbanDialogs.request(req).then(function (r) {
         if (!r.confirmed) return r;
-        return new Promise(function (resolve) { whenCurrent(ids, seen, function () { resolve(r); }); });
+        return new Promise(function (resolve) { whenCurrent(ids, seen, function () { resolve(r); }, !promptNext); });
       });
     }, [kanbanDialogs, whenCurrent]);
 
@@ -1403,7 +1404,7 @@
         description: confirmMsg,
         confirmLabel: tx(t, "confirmStatusLabel." + newStatus, "Confirm"),
         destructive: true,
-      });
+      }, newStatus === "done");
     }, [confirmFor, t]);
 
     // The patch fields a move needs besides the status; null when cancelled.

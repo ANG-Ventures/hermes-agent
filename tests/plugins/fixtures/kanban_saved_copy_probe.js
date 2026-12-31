@@ -304,9 +304,7 @@ const cases = {
     for (const start of [(p) => p.columns().onDelete("t_1"), (p) => p.columns().onDeleteSelected(1),
       (p) => p.columns().onMove("t_1", "archived"), (p) => p.named("BulkActionBar").props.onApply({ archive: true }, "Archive?")]) {
       let p = await ask(start);
-      server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));
-      p.named("BoardToolbar").props.onRefresh();
-      await p.render();
+      server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));  // no event told the page
       await p.yes();
       assert.deepStrictEqual(p.writes(), [], "it was finished while the question was open");
       assert.match(p.notDone(), /t_1/);
@@ -331,9 +329,7 @@ const cases = {
         await p.render();
         await p.yes();
         assert.strictEqual(p.named("KanbanDialogs").props.dialogProps.title, "Archive instead?");
-        if (changes) server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));
-        p.named("BoardToolbar").props.onRefresh();
-        await p.render();
+        if (changes) server.board = () => Promise.resolve(board([card("t_1", "running"), card("t_2", "ready")]));  // no event told the page
         await p.yes();
         assert.deepStrictEqual(posts(p), changes ? [] : [{ ids, archive: true }]);
         if (changes) assert.match(p.notDone(), /t_1/);
@@ -374,8 +370,6 @@ const cases = {
     p.named("BulkActionBar").props.onApply({ status: "done" }, "Mark 1 task(s) as done?");
     await p.render();
     server.board = () => Promise.resolve(board([card("t_1", "ready")]));
-    p.named("BoardToolbar").props.onRefresh();
-    await p.render();
     await p.yes();
     assert.deepStrictEqual(p.writes(), []);
   },
