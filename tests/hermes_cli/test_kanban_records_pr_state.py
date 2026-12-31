@@ -631,3 +631,56 @@ def test_an_explicit_link_to_a_later_pr_stays(home):
             prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#{n}'), role='implements', source='opened')
         kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#12@{SHA}')
         assert [link.to_number for link in state.links(REPO, 11)] == [12]
+
+
+def _give(tid, *numbers):
+    for n in numbers:
+        assert cli('pr-opened', REPO, str(n), '--head-ref', f'builder/{tid}-x') == 0
+
+
+@pytest.mark.parametrize('actors', ['off', 'on'])
+def test_operator_line_before_the_pr_counts_whatever_the_actor_switch(home, monkeypatch, actors):
+    boards.switch(home, links='on', prs='on', actors=actors)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='early')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        monkeypatch.setattr(ident, 'operator_label_proven', lambda name: False)
+        monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'absent')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#8@{SHA}')   # only the name
+        _give(tid, 11)
+        assert [link[2] for link in _links(c)] == [7]
+
+
+@pytest.mark.parametrize('early', [False, True])
+def test_an_explicit_line_outlives_the_inferred_link_it_repeats(home, monkeypatch, early):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, *(() if early else (11,)))
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        if early:
+            kb.add_comment(c, tid, 'builder', f'lands-after: {REPO}#12', run_id=run)
+            _give(tid, 11)
+        else:
+            monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+            assert cli('lands-after', PR, f'{REPO}#12') == 0
+        assert [(link.to_number, link.to_head) for link in state.links(REPO, 11)] == [(12, None)]
+        _give(tid, 12)
+        assert [link.to_number for link in state.links(REPO, 11)] == [12]
+        assert len(_links(c)) == 1
+
+
+@pytest.mark.parametrize('again', [False, True])
+def test_a_new_pr_does_not_take_up_a_wait_that_was_ended(home, monkeypatch, again):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        c.execute('UPDATE task_comments SET created_at=100')
+        c.execute('UPDATE pr_links SET ended_at=200')
+        if again:   # said after the end: a wait of its own
+            c.execute("INSERT INTO task_comments(task_id,author,body,run_id,created_at) VALUES(?,'builder',?,?,300)",
+                      (tid, f'stacked-on: {REPO}#7@{SHA}', run))
+        c.commit()
+        _give(tid, 20)
+        assert [link.to_number for link in state.links(REPO, 20)] == ([7] if again else [])

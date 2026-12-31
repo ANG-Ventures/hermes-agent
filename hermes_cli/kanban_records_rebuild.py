@@ -173,7 +173,14 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')}")
+    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
+    for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
+                                        'AND was IS NOT NULL').fetchall():
+        old, now = json.loads(was), c.execute(f'SELECT * FROM {links}.pr_links WHERE id=?', (row_id,)).fetchone()
+        if now and dict(now) == json.loads(wrote):   # else live work has changed it since, or declared it again
+            c.execute(f'UPDATE OR IGNORE {links}.pr_links SET to_head=?,set_by=?,proof=?,ended_at=? WHERE id=?',
+                      (*(old[k] for k in ('to_head', 'set_by', 'proof', 'ended_at')), row_id))
+        yield
     for table, proof in _PROOF.items():
         yield from _delete(c, table, f"{proof}='rebuilt' AND rowid {noted(table)}")
     # A cycle that live work ended, resumed or posted a verdict in is live history by now, and so is its stamp.
@@ -595,11 +602,23 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
         if ('pr_links' in tables and 'card_prs' in tables
-                and (proof == 'operator' or proof == 'worker_run' and state.implements(c, tid, run))
-                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
-            made = state._comment_links(c, tid, body, by, proof, local=local)
-            for link in () if journal else made:
-                _note(c, 'pr_links', link)
+                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())
+                and (may := state.declarer(c, row, by, proof))):
+            changed = []
+            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed)
+            if not journal:
+                for link in made:
+                    _note(c, 'pr_links', link)
+                if changed:
+                    _note_links(c, changed, 'main' if local else state.links_db(c))
+
+
+def _note_links(c, changed, db):
+    """Links the rebuild changed. One it made itself has a note without ``was``: an undo deletes it."""
+    for was in changed:
+        wrote = json.dumps(dict(c.execute(f'SELECT * FROM {db}.pr_links WHERE id=?', (was['id'],)).fetchone()))
+        c.execute("INSERT INTO records_rebuilt VALUES('pr_links',?,?,?) ON CONFLICT(tab,row_id) DO UPDATE SET "
+                  'wrote=excluded.wrote WHERE was IS NOT NULL', (was['id'], json.dumps(was), wrote))
 
 
 def _hold(c, row, by, proof, grant, copy):

@@ -1279,3 +1279,28 @@ def test_a_sent_back_card_blocked_since_is_no_review(board):
     c.execute("DELETE FROM task_events WHERE task_id=? AND kind!='review_requested'", (tid,))
     assert rebuild('--open-cards', '--apply') == 0
     assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+
+
+@pytest.mark.parametrize('line', ['stacked', 'explicit'])
+def test_undo_gives_back_a_link_the_rebuild_changed(board, line):
+    """A rebuild can end a live link, or make an inferred one explicit. It had no note of the row before."""
+    c, tid = board
+    run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,'implement')",
+                    (tid,)).lastrowid
+    parent, sha = PR[:-2] + '12', 'a' * 40
+    body = f'stacked-on: {parent}@{sha}' + (f'\nlands-after: {PR} {parent}' if line == 'explicit' else '')
+    c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)', (tid, body, 'worker', run))
+    linked(c, tid, 11)
+    if line == 'stacked':
+        linked(c, tid, 12)   # given while the switch was off
+    c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at) "
+              "VALUES('ang-ventures/hermes-agent',11,'lands_after','ang-ventures/hermes-agent',12,?,'worker','worker_run',10)", (sha,))
+
+    def row():
+        return [tuple(r) for r in c.execute('SELECT * FROM pr_links ORDER BY id')]
+    before = row()
+    for _ in range(2):   # the second run finds the first one's work done
+        assert rebuild('--apply') == 0
+        assert len(row()) == 1 and row() != before
+    assert rebuild('--undo', '--apply') == 0
+    assert row() == before
