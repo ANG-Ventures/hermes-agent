@@ -3,7 +3,8 @@
 A slow first turn can spend many seconds inside ``init_agent`` or ``build_system_prompt_parts``
 with no log line saying which stage held the time. ``BuildStageClock`` records, per stage, the
 wall time and the calling thread's own CPU time (``time.thread_time()``) and logs ONE line when
-the whole build took ``SLOW_BUILD_S`` or more:
+the whole build took ``SLOW_BUILD_S`` or more (a prompt build, once per session, is always logged, so
+that the share of slow ones can be read):
 
     PHASE=agent_build_stages session=<id> platform=<p> total_ms=.. cpu_ms=.. stages=tools:wall=..,cpu=..;...
 
@@ -42,8 +43,8 @@ def _now() -> Tuple[float, float]:
 class BuildStageClock:
     """Consecutive laps plus nested sub-spans for one build on one thread."""
 
-    def __init__(self, phase: str) -> None:
-        self.phase = phase
+    def __init__(self, phase: str, *, slow_s: Optional[float] = None) -> None:
+        self.phase, self._slow_s = phase, slow_s
         self._ok = True
         self._laps: List[Tuple[str, float, float]] = []
         self._subs: Dict[str, list] = {}
@@ -99,7 +100,7 @@ class BuildStageClock:
         if not self._ok:
             return None
         total_wall = self._last[0] - self._start[0]
-        if total_wall < SLOW_BUILD_S:
+        if total_wall < (SLOW_BUILD_S if self._slow_s is None else self._slow_s):
             return None
         parts = [f"{n}:wall={w * 1000:.0f},cpu={c * 1000:.0f}" for n, w, c in self._laps]
         for n, (w, c, k) in self._subs.items():
@@ -109,7 +110,7 @@ class BuildStageClock:
         return f"total_ms={total_wall * 1000:.0f} cpu_ms={total_cpu * 1000:.0f} stages={';'.join(parts)}"
 
     def finish(self, session: object = None, **fields: object) -> None:
-        """Deactivate and log one INFO line when the build took ``SLOW_BUILD_S`` or more.
+        """Deactivate and log one INFO line when the build took ``slow_s`` (default ``SLOW_BUILD_S``) or more.
 
         The total ends at the last ``lap``; call ``lap`` for the final stage first."""
         self.deactivate()

@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from agent.i18n import t
 from gateway import ask_store
-from gateway.platforms.base import SendResult
+from gateway.platforms.base import ConversationStoreUnavailable, SendResult
 from gateway.session_identity import replace_source
 
 logger = logging.getLogger(__name__)
@@ -59,9 +59,12 @@ def tap_owner(adapter, source) -> Optional[str]:
     owner = configured or person
     if not owner or (person and person != owner):
         return None
-    if owner != user_id and (adapter._source_session_key(replace_source(source, user_id=owner))
-                             != adapter._source_session_key(source)):
-        return None
+    try:
+        if owner != user_id and (adapter._source_session_key(replace_source(source, user_id=owner))
+                                 != adapter._source_session_key(source)):
+            return None
+    except ConversationStoreUnavailable:
+        return None  # the question goes out all the same, to be answered in words
     return owner
 
 
@@ -300,9 +303,14 @@ async def handle_interaction(adapter, interaction) -> None:
     event.source.role_authorized = bool(adapter._allowed_role_ids)
     # This answers its own question only, never a newer prompt the session is waiting on.
     event.allow_gateway_control = False
+    try:
+        key = adapter._event_session_key(event)
+    except ConversationStoreUnavailable:
+        key = None  # told below, to who tapped: the question stays open, there is nothing to send again
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
-                adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
-    undelivered = _refusal(adapter, event)  # the key above pinned its identity
+                adapter.name, ask_id, q + 1, record["session_key"], key)
+    undelivered = (t("platform.discord.prompt.clarify_not_delivered") if key is None
+                   else _refusal(adapter, event))  # the key above pinned its identity
     if undelivered is None:
         ref = ask_store.question_ref(record, q)
         await record_tap(adapter._asks_dir, interaction, ref=ref, ask_id=ask_id, number=q + 1,

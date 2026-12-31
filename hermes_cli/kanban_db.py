@@ -2703,8 +2703,7 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL,
     actor_profile    TEXT,
     actor_session_id TEXT,
-    boottime   REAL,
-    boot_id    TEXT
+    boottime   REAL, boot_id TEXT, line_id TEXT
 );
 
 -- Historical attempt record. Each time the dispatcher claims a task, a
@@ -4403,20 +4402,23 @@ def session_owner_profile(session_id: Optional[str]) -> Optional[str]:
         if not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0
-            )
-            try:
-                hit = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)
-                ).fetchone()
-            finally:
-                conn.close()
+            hit = peek_session(path, sid, "1")
         except Exception:
             continue
         if hit is not None:
             return name
     return None
+
+
+def peek_session(path: Path, session_id: str, columns: str) -> Optional[tuple]:
+    """*columns* of one session of the ``state.db`` at *path*, None when it has no such session; raises when it cannot
+    be read. For a question to every profile: with 31 of them this takes 25 ms, and persistence readers, which probe
+    the search tables first, 60 ms and their import."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    try:
+        return conn.execute(f"SELECT {columns} FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+    finally:
+        conn.close()
 
 
 def _actor_profiles(actor: MutationActor) -> frozenset[str]:
@@ -5734,13 +5736,10 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id, *_BLOCK_REASON_EVENTS),
         ).fetchone()[0]
 
-    def question():
-        return max((w.opened_event_id for w in _kwaits.park(conn, task_id)
-                    if w.kind in ('ruling', 'person_step') and w.opened_event_id is not None), default=None)
-
     def legacy():
         return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
-                              lambda: _answered_after(conn, task_id, question()), hold=False)
+                              lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
+                              hold=False)
 
     return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
@@ -5759,8 +5758,10 @@ def _answered_after(conn, task_id, event_id):
     # add_comment logs one ``commented`` event in the comment's own txn, so the
     # newest N comments are the N written after the block. A comment written by a
     # path that logs no event only shrinks that window (fails toward paging).
+    # The heartbeat term adds nothing but names idx_events_non_heartbeat: without it SQLite walks every comment
+    # event of the board, 0.13 s a card on a 5-million-event board.
     n = conn.execute(
-        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'commented' AND id > ?",
+        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'commented' AND kind != 'heartbeat' AND id > ?",
         (task_id, event_id),
     ).fetchone()[0]
     if not n:
@@ -5879,7 +5880,7 @@ def needs_input_page_candidates(
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
             "SELECT t.id,w.reason,w.opened_event_id FROM tasks t JOIN task_waits w ON w.task_id=t.id "
             "WHERE t.status IN ('blocked','triage') AND w.scope='park' AND w.state='open' "
-            "AND w.kind IN ('ruling','person_step') ORDER BY w.id")
+            f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
     questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
@@ -9607,16 +9608,18 @@ def delegated_child_write(conn: sqlite3.Connection):
 
     The capability token is reset on EVERY exit, including a PRAGMA that raises on a
     closed connection (Prism 87255cd0399f): it is set inside the outer try and reset
-    in the outermost finally, after the fence is restored.
+    in the outermost finally, after the fence is restored. A connection that had no fence (a spawned descendant on a
+    board outside its fenced root, or an outer lift) gets none: its later writes would fail as "readonly database".
     """
     lift = None
     try:
         lift = _DELEGATED_CHILD_COMMENT_GRANT.set(True)
+        fence = conn.execute("PRAGMA query_only").fetchone()[0]
         conn.execute("PRAGMA query_only=OFF")
         try:
             yield
         finally:
-            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA query_only={fence}")
     finally:
         if lift is not None:
             _DELEGATED_CHILD_COMMENT_GRANT.reset(lift)
@@ -9635,8 +9638,10 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
 
 def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
     """Keep only verified operator proof, even before actor stamping is enabled."""
-    from hermes_cli import kanban_identity as ident
+    from hermes_cli import kanban_identity as ident, kanban_journal
 
+    if kanban_journal.disabled():   # the proof costs about 1 ms and only the journal's line keeps it
+        return {}
     from gateway.session_context import is_cron_session
 
     if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
@@ -9879,13 +9884,13 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
 
 
 def scrub_archive_cron_receipts(db_path: Path) -> None:
-    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
-    with the archive's own triggers off, and refuse the archive if any survive
-    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
-    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
+    triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     with contextlib.closing(connect_tracked(db_path)) as conn:
+        # A checkpointed board's triggers call this where they cannot be switched off (Python 3.11).
+        conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
@@ -10175,10 +10180,10 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None, _status_after: Optional[str] = None,
+    run_id: Optional[int] = None, _status_after: Optional[str] = None, seq: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
-    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in."""
+    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in. ``seq``: the line's."""
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):
@@ -10211,6 +10216,7 @@ def _append_event(
         if cid:
             payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
+    line_id = "ln_" + secrets.token_hex(8)   # also with the journal off: replay must see that this event has no line
     if kind == "review_requested":
         review_exit_id = conn.execute(
             "SELECT COALESCE(max(id), 0) FROM task_status_audit "
@@ -10235,19 +10241,19 @@ def _append_event(
             payload = {**json.loads(provisional[1]), **(payload or {})}
             payload.pop("source", None)
             conn.execute(
-                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
-                (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
+                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=?,line_id=? WHERE id=?",
+                (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
             return
     now = time.time()
     event = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
-        "actor_profile, actor_session_id, boottime, boot_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "actor_profile, actor_session_id, boottime, boot_id, line_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
-         boot[0] if boot else None, boot[1] if boot else None),
+         boot[0] if boot else None, boot[1] if boot else None, line_id),
     )
     _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
@@ -10256,7 +10262,7 @@ def _append_event(
     # the ~119 call sites. Outside the kanban home on purpose: the 2026-09-21
     # deleter took the whole kanban directory, so a journal inside it would
     # have died with the data it protects. Best-effort: a journal failure must never fail the board write.
-    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now)
+    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now, seq=seq, line_id=line_id)
 
 
 def _append_deferred_event_once(
@@ -10558,7 +10564,9 @@ def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
     """Newest ``task_events`` row of ``kind`` (optionally scoped to one run)."""
-    sql = "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?"
+    # +kind: SQLite would take the index on kind and read every such event of the board (20 ms, mostly under the write
+    # lock; 400 ms with cold pages) instead of the card's own events (0.03 ms).
+    sql = "SELECT payload FROM task_events WHERE task_id = ? AND +kind = ?"
     params: tuple[Any, ...] = (task_id, kind)
     if run_id is not None:
         sql += " AND run_id = ?"
@@ -10666,8 +10674,8 @@ def _cycle_resume(conn, task_id):
 
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
-    return _review_answer(task_id, "resume", lambda: _event_resume(conn, task_id),
-                          lambda: _cycle_resume(conn, task_id))
+    return _kwaits.pruned_resume(conn, task_id) or _review_answer(
+        task_id, "resume", lambda: _event_resume(conn, task_id), lambda: _cycle_resume(conn, task_id))
 
 
 def _event_resume(conn, task_id):
@@ -10784,12 +10792,11 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     except (sqlite3.Error, _krec.RecordsUnreadable):
         _log.warning("Cannot read park waits; holding promotions", exc_info=True)
         return 0
-    if repairs and _kwaits.mode() == 'on':
+    if repairs:   # at shadow too: comparing a card with waits not yet written logs a difference that is none
         with write_txn(conn):
             _kwaits.on_tick(conn, repairs)
-        repairs = []
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    if not due and not repairs:
+    if not due:
         return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
@@ -10807,8 +10814,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 {"status": resume_status} if resume_status != "ready" else None,
             )
             promoted += 1
-        if repairs:
-            _kwaits.on_tick(conn, repairs)
     return promoted
 
 
@@ -11475,7 +11480,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Opt
 @_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None, event_extra=None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -11517,7 +11522,7 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee, event_extra=event_extra)
         if run_id is None:
             return None
         claimed = _snapshot_claimed_card_pin(get_task(conn, task_id))
@@ -12062,11 +12067,11 @@ def release_stale_claims(
         # expiries while the reviewer waited on CI); the card goes back to
         # ``review`` uncounted. A dispatcher reviewer run (spawn failed, wedged)
         # still counts: that loop is what the breaker exists for.
-        if not operator_review:
+        if not operator_review and not _kbd._kdg.never_started(conn, row["id"], row["current_run_id"], row["claim_lock"]):
             _record_task_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
             )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
@@ -12583,8 +12588,8 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
     ``(None, True)`` when the card was never reviewed."""
-    rr = conn.execute(
-        "SELECT max(id) FROM task_events WHERE task_id = ? AND kind = 'review_requested'", (task_id,),
+    rr = conn.execute(   # +kind: the index on kind reads every such event of the board, 0.2 s with cold pages
+        "SELECT max(id) FROM task_events WHERE task_id = ? AND +kind = 'review_requested'", (task_id,),
     ).fetchone()[0]
     if rr is None:
         return None, True
@@ -12890,7 +12895,7 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
 def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
     legacy = card_declared_scope(task.body)[0]
     if recorded is not None and recorded != legacy:
-        _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
+        _attrs.differs("scope_path", task.id)
     return legacy
 
 
@@ -12972,7 +12977,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     from hermes_cli import kanban_open_pr as op
 
     def rows():
+        from hermes_cli import kanban_superseded_open as successors
+
         refs = op.implementing_refs(task_id, conn=conn)
+        # A verified park routes its successor even when another card implements it: the card waits for that PR, so
+        # neither the contract nor an unrelated survivor passes it.
+        parked: dict = {}
+        closed = successors.superseded_prs(conn, task_id, successors=parked)
         if routed_only:
             # Ownership alone does not prove a route. Keep the contract bound
             # to PRs which actually triggered review, not a merged sibling.
@@ -12982,24 +12993,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
                 urls = md.get("auto_routed_open_prs")
                 if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
                     routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
-            # A verified park routes its successor even when another card
-            # implements it. This constrains the bind, not survivor ownership.
-            from hermes_cli import kanban_superseded_open as successors
-            parked = {}
-            closed = successors.superseded_prs(conn, task_id, successors=parked)
             routed.difference_update(closed)
             owned = (str(ref) for ref in refs if str(ref).lower() in routed)
             return list(dict.fromkeys([*owned, *parked]))
-        return [str(ref) for ref in refs]
+        return list(dict.fromkeys([*(str(ref) for ref in refs), *parked]))
 
-    mode = op.record_switch.mode("prs")
-    if mode == "on":
-        return rows()
-    legacy = _legacy_routed_prs(conn, task_id, routed_only)
-    if mode == "shadow":
-        old = {str(ref).lower() for ref in op.extract_pr_refs(*legacy)}
-        op.compare_prs(task_id, "contract" if routed_only else "survivor", sorted(old), sorted(rows()))
-    return legacy
+    return op.read_prs(task_id, "contract" if routed_only else "survivor",
+                       lambda: _legacy_routed_prs(conn, task_id, routed_only), rows)
 
 
 def _legacy_routed_prs(conn, task_id, routed_only):
@@ -23491,7 +23491,6 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
-_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -23505,22 +23504,7 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    # Fenced code blocks are examples, never the card's own declaration. A
-    # fence closes only on the SAME marker char, at least as long, with no
-    # info string (CommonMark); toggling on any fence-looking line let a
-    # ``` inside a ~~~ example expose its ``scope: any`` (Prism cc6692a839eb).
-    lines: list[str] = []
-    fence: Optional[str] = None
-    for ln in text.splitlines():
-        m = _FENCE_RE.match(ln)
-        if fence is None:
-            if m:
-                fence = m.group(1)
-            else:
-                lines.append(ln)
-        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
-                and not ln.strip()[len(m.group(1)):].strip():
-            fence = None
+    lines = _attrs.outside_fences(text)
     if any(_SCOPE_ANY_RE.match(ln) for ln in lines):
         return [], "any"
     start = next((i for i, ln in enumerate(lines) if _SCOPE_HEADING_RE.match(ln)), None)

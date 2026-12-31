@@ -39,14 +39,16 @@ from persistence.sqlite.conversation._store.sql_common import (
 # ``active`` holds nothing else. Each copy is paired with the shown rows after it in Python.
 _HANDOFF_ROW_SQL = (" g.role IN ('user', 'assistant') AND (g._compressed_summary = 1"
                     " OR instr(g.content, '[CONTEXT COMPACTION') > 0 OR instr(g.content, '[CONTEXT SUMMARY]') > 0)")
+# The lineage's sessions that exist: the rows a deleted one left are still going (``deleted_rows``).
+_SEGMENTS_SQL = "(SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(:segments)))"
 _SHOWN_ROWS_SQL = (
-    "SELECT g.id AS _shown_id, g.message_uid AS _shown_uid, g.session_id IN (SELECT value FROM json_each(:segments))"
-    " AND" + _HANDOFF_ROW_SQL + " AS _holds FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
+    "SELECT g.id AS _shown_id, g.message_uid AS _shown_uid, g.session_id IN " + _SEGMENTS_SQL
+    + " AND" + _HANDOFF_ROW_SQL + " AS _holds FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
 # The full rows of the shown rows that can hold a handoff themselves; every other shown row is read for its
 # id, uid and flag only, so an ordinary page never loads its bodies (images, tool results) a second time.
 _HOLDER_ROWS_SQL = "SELECT g.* FROM messages g WHERE g.id IN (SELECT value FROM json_each(:ids))"
 _HANDOFF_COPIES_SQL = " UNION ALL ".join(
-    f"SELECT g.* FROM messages g{index} WHERE g.session_id IN (SELECT value FROM json_each(:segments)) AND {active}"
+    f"SELECT g.* FROM messages g{index} WHERE g.session_id IN {_SEGMENTS_SQL} AND {active}"
     " AND g.message_uid IN (SELECT value FROM json_each(:uids)) AND g.id < :below AND" + _HANDOFF_ROW_SQL
     for index, active in ((' INDEXED BY idx_messages_session_uid', 'g.active = 1'),
                           (' INDEXED BY idx_messages_session_active', 'g.active = 0'), ('', 'g.active IS NULL')))
@@ -98,6 +100,9 @@ def display_generations(holder: StoreHolder, session_id: str, lineage_ids: list[
     The rows are read into dicts first: the dedupe and the decode read ~30 columns of each row by name, a
     linear scan on a ``sqlite3.Row`` (10-30 ms of a ~4,800-row lineage, more with longer messages)."""
     first_ids: dict[int, int] = {}
+    listed = {row[0] for row in holder._read_all(  # not a deleted one: the rows it left are still going (``deleted_rows``)
+        "SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(lineage_ids),))}
+    lineage_ids = [sid for sid in lineage_ids if sid in listed]
     fetched = _fetch_conversation_rows(holder, lineage_ids, "", with_session_id=False, with_compacted=True)
     rows = _dedupe_display_generations(holder, [row_dict(row) for row in fetched], drop_removed=True, first_ids=first_ids)
     messages = _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=True,
@@ -129,10 +134,11 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     the summed revision."""
     ids = list(lineage_ids) or [session_id]
     marks = _placeholders(ids)
+    held = f"SELECT id FROM sessions WHERE id IN ({marks})"
     row = holder._read_one(
-        f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 1"
+        f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({held}) AND active = 1"
         " AND (session_id <> ? OR id <= ?)),"
-        f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 0),"
+        f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({held}) AND active = 0),"
         f" (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({marks}))",
         (*ids, session_id, int(through_id), *ids, *ids))
     if row is None:
@@ -297,9 +303,9 @@ def transcript_tool_calls_before(holder: StoreHolder, segment_ids: list[str], be
     *segment_ids* below row id *before_id*, nearest first."""
     with holder._read_ctx() as conn:
         return [tuple(row) for row in conn.execute(
-            "SELECT tool_calls, tool_call_uids FROM messages WHERE session_id IN (SELECT value FROM json_each(?))"
-            " AND role = 'assistant' AND tool_calls IS NOT NULL AND id < ? ORDER BY id DESC LIMIT ?",
-            (json.dumps(list(segment_ids)), int(before_id), int(limit))).fetchall()]
+            f"SELECT tool_calls, tool_call_uids FROM messages WHERE session_id IN {_SEGMENTS_SQL}"
+            " AND role = 'assistant' AND tool_calls IS NOT NULL AND id < :before ORDER BY id DESC LIMIT :limit",
+            {"segments": json.dumps(list(segment_ids)), "before": int(before_id), "limit": int(limit)}).fetchall()]
 
 
 # -- session.list picker fields ----------------------------------------------------------------------

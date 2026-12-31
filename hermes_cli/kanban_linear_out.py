@@ -131,8 +131,8 @@ _SCHEMA = (
     STORED_SCHEMA,
     RELEASE_SCHEMA,
     SECRET_SCHEMA,
-    # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
-    # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
+    # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows go on a
+    # reopen or a new prerequisite. A card created later is included, until ``cap.linear_leave_out`` adds it.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
     # t_4ddd96ba: per card, a person's status move in Linear (kanban_linear_moves): the history entry last answered and
     # the state it moved to; ``write_back``: the state the next send may overwrite, once; ``waiting``, ``runs``: a state
@@ -518,11 +518,10 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         if current is None and continues and kept and (gone := ca.enrol_refusal(conn, board)):
             raise LinearOutRefused(ca.ENROL_MISSING, gone)
-        with _txn(conn):
+        with _txn(conn):   # one commit: linear_gate refuses a board whose tables are there without their owner row
             for sql in _SCHEMA:
                 conn.execute(sql)
-        enr = cap.enroll(conn, namespace)
-        with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
+            enr = cap.enroll_in_txn(conn, namespace)
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
             if owner is None:  # A new owner needs its own format row even when reusing retained IDs.
@@ -1549,7 +1548,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
     stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the found text is
     applied to the local card and the conflict cleared in ONE local transaction; the card is then pending until a
     flush reads Linear back equal to it. H1: ``person`` over a Linear description led by ``origin:`` is refused
-    (:data:`REFUSE_ORIGIN_LINE`); ``agent`` marks the card for the next flush, which sends the local text."""
+    (:data:`REFUSE_ORIGIN_LINE`); ``agent`` marks the card for the next flush, which sends the local text. An issue
+    without our record: ``kanban_linear_person.release_unrecorded``."""
     if stands not in ("agent", "person"):
         raise ValueError("stands must be 'agent' or 'person'")
     with board_sync_lock(conn):
@@ -1559,12 +1559,15 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                            (card,)).fetchone()
         first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
-        found = _texts(first)
-        if first is None or found is None or first != second:
-            raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
         from hermes_cli import kanban_linear_moves as moves, kanban_linear_person as person
+        unrecorded = person.release_unrecorded(transport, card, row and str(row[0]), reason, stands)
+        if unrecorded is not None:
+            first = second = unrecorded
+        found = _texts(first)
+        if first is None or found is None or first != second:
+            raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         if reason.startswith("status_request ") or first.get("status_request") not in (None, write_back(conn, card)):
             return moves.release(conn, card, reason, first, stands)
         live = _guarded(first)
@@ -1612,7 +1615,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
                 kb.sync_body(conn, card, found["body"], local or "")
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
-    return found
+    return {**found, "over": person.going_over(conn, card, unrecorded is not None)}
 
 
 def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
@@ -1781,7 +1784,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
     from hermes_cli import kanban_linear_person as person
     if (found := linear_settings(conn)) is None:
         return None
-    _board, settings, enr = found
+    board, settings, enr = found
     person.refuse_claim(conn, settings)
     try:
         cap.upgrade_link_capture(conn, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
@@ -1791,7 +1794,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         if build is None:
             from hermes_cli.kanban_linear_transport import build
         transport = build(settings)
-        transport.waits = False   # a claim or an inline verb: no request sleeps, the viewer query of ``bind`` included
+        transport.board, transport.waits = board, False   # a claim or an inline verb never sleeps, ``bind``'s viewer query included
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
     return Gate(transport, enr.enrollment_id, bool(settings.get("real_text")), settings.get("send") == "deferred")

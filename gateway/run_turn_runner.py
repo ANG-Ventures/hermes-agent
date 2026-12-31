@@ -834,11 +834,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Bind policy synchronously before accepting steering; the async slot tracker
         # may still hold the previous context when this cached agent is reused.
         agent._gateway_receiving_turn_context = ctx
-        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6); a steer
-        # that arrives now belongs to this turn, so reopen before the agent becomes reachable.
-        _open_steer = getattr(agent, "_open_steer", None)
-        if callable(_open_steer):
-            _open_steer()
+        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6), and may carry
+        # a late message's interrupt of it: reopen and drop that before the agent becomes reachable.
+        _open = getattr(agent, "_open_for_next_turn", None)
+        if callable(_open) and _open():
+            logger.warning("an interrupt of the ended turn was dropped for %s", ctx.session_key)
         ctx.agent_holder[0] = agent  # interrupt support
         if self._approval_owner is not None:
             authority, owner_id, generation = self._approval_owner
@@ -1443,7 +1443,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 from gateway.inbound_record import turn_author, turn_writers
-                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled) = turn_author(api, ctx.source), turn_writers(ctx.source)
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted) = turn_author(api, ctx.source), turn_writers(ctx.source)
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:

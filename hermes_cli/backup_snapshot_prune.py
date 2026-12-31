@@ -16,24 +16,28 @@ Known limits, accepted rather than handled:
 - This covers pruning only: a screen or log that fails while the snapshot is still being copied can still fail it.
 - Only an ``Exception`` is contained: Ctrl-C or a kill during the prune still ends the update.
 - The prunes a person asks for (``/backup snapshot prune``, and the newest-20 rule after a manual snapshot) go by age
-  and by the manifest's own record of soundness; they judge no manifest that lacks the record.
+  and by the manifest's own record of soundness; they judge no manifest that lacks the record. A folder without a
+  manifest.json is not a snapshot to them: it is never deleted and takes no snapshot's place.
 
 Soundness. A snapshot is counted toward retention only when it is a recovery point (:func:`is_sound`). One that is
 not (a database copy failed or was left out for its size, or it holds a file a restore refuses) is kept for
 salvage, the newest ``SALVAGE_KEEP`` of them, and never takes the slot of a sound one: the last sound snapshot is
-not deleted while only unsound ones are newer. During an update a manifest from before the record is judged then.
+not deleted while only unsound ones are newer. A sound one that was asked to leave a file out
+(``hermes backup --quick --leave-out``) is counted apart as well: it is no recovery point for that file. During an update a manifest from before the record is judged then.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+from hermes_cli.backup_leave_out import left_out_on_request
 from hermes_cli.backup_restore import snapshot_faults
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,22 @@ def contained(root: Path) -> Iterator[None]:
     except Exception:
         with suppress(Exception):  # a logging handler can raise too, e.g. on a closed stderr
             logger.warning("Snapshot prune stopped in %s", root, exc_info=True)
+
+
+def _newest_mtime(path: Path) -> Optional[float]:
+    """Newest lstat mtime over path and everything under it; None when any entry is unreadable."""
+    try:
+        newest = path.lstat().st_mtime
+        for dirpath, dirnames, filenames in os.walk(path, onerror=_raise_walk_error):
+            for name in dirnames + filenames:
+                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+    except OSError:
+        return None
+    return newest
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def _say(line: str) -> None:
@@ -113,13 +133,22 @@ def is_sound(snap: Path, judge: Callable[[Path, dict], list[str]] | None = None)
         return False
 
 
+def _slot(snap: Path, judge: Callable[[Path, dict], list[str]] | None) -> str:
+    """Which count of :func:`beyond_slots` ``snap`` is in."""
+    if not is_sound(snap, judge):
+        return "salvage"
+    meta = json.loads((snap / "manifest.json").read_text(encoding="utf-8-sig"))
+    return "part" if left_out_on_request(meta) else "whole"
+
+
 def beyond_slots(snaps: Iterable[Path], keep: int, judge: Callable[[Path, dict], list[str]] | None = None) -> Iterator[Path]:
     """Those of ``snaps`` (newest first) to delete: the sound ones (:func:`is_sound`) after the newest ``keep``,
     and those that are not after the newest ``SALVAGE_KEEP``. The two are counted apart, so a snapshot no restore
-    takes never has the slot of one a restore does, however many newer ones there are."""
-    left = {True: keep, False: SALVAGE_KEEP}
+    takes never has the slot of one a restore does, however many newer ones there are. Nor does one that was asked
+    to leave a file out have the slot of a whole one: ``keep`` of those are kept beside them."""
+    left = {"whole": keep, "part": keep, "salvage": SALVAGE_KEEP}
     for snap in snaps:
-        kind = is_sound(snap, judge)
+        kind = _slot(snap, judge)
         if left[kind] > 0:
             left[kind] -= 1
         else:

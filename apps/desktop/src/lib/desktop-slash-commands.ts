@@ -1,6 +1,7 @@
 import { hyphenatedSlashName, lookupSlashName } from '@hermes/shared/slash'
 
 import { translateNow } from '@/i18n/runtime'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { peekCachedSlashCompletion } from '@/lib/slash-completion-cache'
 
 import {
@@ -962,6 +963,11 @@ export function isModelPickerCommand(command: string): boolean {
 
 export function desktopSlashUnavailableMessage(command: string): string | null {
   const canonical = canonicalDesktopSlashCommand(command)
+
+  if (canonical === '/update' && adminManagesUpdates()) {
+    return translateNow('settings.about.adminManaged')
+  }
+
   const surface = resolveDesktopCommand(canonical)?.surface
 
   if (!surface) {

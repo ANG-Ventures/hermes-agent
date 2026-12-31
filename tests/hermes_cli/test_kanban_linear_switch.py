@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import time
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from hermes_cli import kanban as kc, kanban_backend_setting as kbs, kanban_db as kb, kanban_db_capture as cap
 from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_rebuild as klr
 from hermes_cli import kanban_linear_switch as lsw, kanban_linear_transport as lt, kanban_linear_watch as watch
-from hermes_cli import linear_client as lc
+from hermes_cli import kanban_transfer as kt, linear_client as lc
 from hermes_cli.kanban_archive_read import exact_rows
 from scripts import linear_rebuild_check
 from tests.hermes_cli.linear_busiest_card import _seed
@@ -363,6 +365,42 @@ def test_on_goes_on_with_every_issue_and_the_checkpoint_is_confirmed(board):
     assert cli("linear-status")["stdout"].startswith("default: on; pending=0 held=0; last confirmed checkpoint 2")
 
 
+def _confirmed():
+    return json.loads(_on(None, "linear-status", "--json")["stdout"])["boards"][0]["confirmed"]
+
+
+def test_an_idle_sync_does_not_make_the_confirmed_checkpoint_newer(board):
+    """No ``checkpoint_as_of``: a sync with nothing to send publishes nothing and reuses the clean witness."""
+    card = _do(kb.create_task, title="alpha card", body="")
+    assert cli("linear-sync")["exit"] == 0
+    path = cp._path(cp.operational_path(kb.kanban_db_path()))
+    long_ago = int(time.time()) - 86_400
+    os.utime(path, (long_ago, long_ago))                                        # as if that sync had run yesterday
+    lsw._confirmed_path("default").unlink()                                     # and before linear-status existed
+    serial = cp.read(path)["serial"]
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and cp.read(path)["serial"] == serial, step
+        assert _confirmed()["at"] == long_ago
+    witness = cp.read(path)
+    cp._store(path, {**witness, "file": [witness["file"][0] - 5, witness["file"][1]]})   # the volume got another number
+    os.utime(path, (long_ago, long_ago))
+    assert cli("linear-sync")["exit"] == 0 and cp.read(path)["file"] == witness["file"]
+    assert _confirmed()["at"] == long_ago
+    _do(kb.add_comment, card, "lane", "a change")
+    assert cli("linear-sync")["exit"] == 0 and _confirmed()["at"] > long_ago + 86_000
+
+
+def test_a_checkpoint_that_ended_before_it_was_noted_leaves_the_last_one(board):
+    _do(kb.create_task, title="alpha card", body="")
+    assert cli("linear-sync")["exit"] == 0
+    lsw._write(lsw._confirmed_path("default"), {"generation": 1, "at": 5})
+    noted, path = _confirmed(), cp._path(cp.operational_path(kb.kanban_db_path()))
+    witness = cp.read(path)
+    cp._changed(path, witness, "pending")
+    assert lsw.confirmed("default", witness) is witness and _confirmed() == noted
+
+
 def test_twice_is_once(board):
     _do(kb.create_task, title="alpha card", body="")
     assert cli("linear-on")["exit"] == 0 and cli("linear-sync")["exit"] == 0
@@ -484,6 +522,36 @@ def test_one_board_goes_off_under_its_running_sync(two, monkeypatch):
     step = _on("side", "linear-sync")
     assert len(seen) == 2 and step["exit"] == 0 and "switched off for board side" in step["stdout"], (seen, step)
     assert _on("default", "linear-sync")["exit"] == 0 and len(seen) > 2
+
+
+def test_an_imported_copy_with_the_same_entry_goes_off_alone(board, tmp_path):
+    """The record names boards: another board that writes to the same place in Linear goes on, by every way to send."""
+    cfg = kb.kanban_home() / "config.yaml"
+    card = _do(kb.create_task, title="alpha card", body="", assignee="lane")
+    assert cli("linear-sync")["exit"] == 0
+    assert kt.import_board(kt.export_board("default", str(tmp_path / "default"))["archive"], "copy")["board"] == "copy"
+    raw = yaml.safe_load(cfg.read_text())
+    raw["kanban"]["backend"]["boards"]["copy"] = "linear"
+    raw["kanban"]["linear"]["boards"]["copy"] = dict(raw["kanban"]["linear"]["boards"]["default"])
+    cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert _on(None, "linear-off", "--board", "copy")["exit"] == 0
+    assert kb.linear_backend_boards() == ["default"]
+    _do(kb.add_comment, card, "lane", "written after the copy went off")
+    step = _on("default", "linear-sync")
+    assert step["exit"] == 0 and len(board.comments) == 1, step
+    assert _on("default", "linear-sync", "--dry-run")["exit"] == 0
+    step = _on("default", "linear-sync", "--rebuild")
+    assert step["exit"] == 0 and "staged=1 comments=1" in step["stdout"], step
+    requests = len(board.requests)
+    assert _do(kb.gated_claim, card, kb.claim_task).status == "running" and len(board.requests) > requests
+
+    requests = len(board.requests)                                              # and the copy sends nothing
+    entry = kbs.linear_enrollment("default")
+    assert lt.build(entry, board="default").bind_recovery().me
+    for off in ("copy", None):   # None: a caller that does not say its board is refused by the destination
+        with pytest.raises(lt.LinearError, match="switched off"):
+            lt.build(entry, board=off).bind_recovery()
+    assert len(board.requests) == requests
 
 
 def test_a_board_off_with_its_tables_in_place_is_no_linear_board_beside_one_that_is(two, monkeypatch):

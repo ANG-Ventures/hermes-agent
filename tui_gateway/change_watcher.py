@@ -19,7 +19,14 @@ from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
 
 if TYPE_CHECKING:
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from utils import is_truthy_value
+
     _served_profile_homes: set[Path]
+    _hermes_home: str | Path
+
+    def _load_cfg() -> dict: ...
+    def _active_config_path() -> Path: ...
 
     def profile_name_for_home(home: Path) -> str | None: ...
     def _launch_home() -> Path: ...
@@ -160,12 +167,55 @@ def _files_sig(paths) -> tuple:
     return tuple(sorted(entries))
 
 
+# config.yaml path -> (signature of it and the managed config, the skin name they configure). An effective
+# config read copies the whole document and, for a served profile, resolves its secrets to check every
+# ``${VAR}``: too much for each home on every 0.5 s tick. The watcher drops homes it no longer serves.
+_skin_name_by_config: dict[str, tuple[tuple, str]] = {}
+
+
+def _skin_stat_first() -> bool:
+    """``gateway.skin_watch_stat_first`` in the root profile's ``config.yaml``."""
+    from hermes_cli.config_backend import user_config_ignored
+    from hermes_cli.config_effective import load_user_config_raw_last_good
+    from hermes_constants import profile_layout_root
+
+    if user_config_ignored():  # no file is read, so nothing is kept
+        return False
+    gateway = load_user_config_raw_last_good(profile_layout_root(Path(_hermes_home)) / "config.yaml").get("gateway")
+    return is_truthy_value(gateway.get("skin_watch_stat_first") if isinstance(gateway, dict) else None, default=True)
+
+
+def _configured_skin() -> str:
+    """The active home's configured skin name, read again only when a config file's stat signature moved."""
+    from agent.safe_worker_policy import worker_config_snapshot
+    from hermes_cli.config import _load_config_cache_sig
+    from hermes_cli.config_backend import user_config_ignored
+    from hermes_cli.config_effective import value_moves_only_with_files
+    from hermes_cli.config_read_errors import FailedConfigRead
+    from hermes_cli.skin_engine import configured_skin_name
+
+    if worker_config_snapshot() is not None or user_config_ignored():  # its config is not the file
+        return configured_skin_name(_load_cfg())
+    path = _active_config_path()
+    try:
+        sig = _load_config_cache_sig(path)[1]
+    except OSError:
+        sig = None
+    known = _skin_name_by_config.get(str(path))
+    if known is not None and known[0] == sig:
+        return known[1]
+    config = _load_cfg()
+    name = configured_skin_name(config)
+    # Another reader can have read this version of the file well while this read failed.
+    if sig is not None and not isinstance(config, FailedConfigRead) and value_moves_only_with_files(path, sig, "display", "skin"):
+        _skin_name_by_config[str(path)] = (sig, name)
+    return name
+
+
 def _skin_sig() -> tuple[str, float | None]:
     """(active skin name, its user-file mtime). Built-ins have no file, so only
     their name moves; a user skin's mtime lets an in-place color edit repaint too."""
-    from hermes_cli.skin_engine import configured_skin_name
-
-    name = configured_skin_name(_load_cfg())
+    name = _configured_skin()
     try:
         return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
@@ -219,7 +269,7 @@ def _under_home(home: str, fn):
 def _note_skin_broadcast() -> None:
     """Sync the baseline after the /skin RPC emits so the watcher doesn't re-broadcast it."""
     global _last_skin_sig
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):  # the watcher starts right after its first call
         if home := _skin_home_for(get_hermes_home_override()):
             sig = _skin_sig()
             key = _skin_sig_key(home)
@@ -350,22 +400,28 @@ def _broadcast_profile_skin(home: Path, payload: dict) -> None:
 
 def _broadcast_skin_if_changed() -> None:
     """Emit ``skin.changed`` when the active skin moved, via the SAME live path as
-    ``/skin`` so every surface repaints. The check is a dict lookup + one stat per home.
+    ``/skin`` so every surface repaints. The check is a few stats per home (``_configured_skin``).
 
     Profile-bound TUIs stay isolated to their own home; host-scoped multiplexed Desktop/Webapp
     sockets receive profile-tagged ``skin.changed`` events for both the launch home and every
     served sibling profile home.
     """
     global _last_skin_sig
+    # An unreadable config costs its own home this pass, not the others; an outage of the config backend is a
+    # SystemExit, which would end the one watcher thread.
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):
+        if not _skin_stat_first():
+            _skin_name_by_config.clear()  # every home's config is read on this pass
     transports = by_home, host_scoped = _skin_transports()
     launch = _watcher_home()
     launch_resolved = _resolve_path_cached(launch)
 
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):
         sig = _skin_sig()
         if sig != _last_skin_sig:
+            payload = resolve_skin()  # before the signature is kept: a read that fails here is tried again
             _last_skin_sig = sig
-            _deliver_skin(launch, resolve_skin(), transports, launch)
+            _deliver_skin(launch, payload, transports, launch)
 
     # Secondary homes: each profile-bound peer's, plus every served sibling for host-scoped peers.
     roots = _served_skin_roots()
@@ -376,15 +432,17 @@ def _broadcast_skin_if_changed() -> None:
             secondary.setdefault(resolved, str(home))
 
     for resolved, home_str in secondary.items():
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, ConfigBackendUnavailable):
             sig = _under_home(home_str, _skin_sig)
             key = str(resolved)
+            if sig == _skin_sig_by_home.get(key):
+                continue
+            payload = _under_home(home_str, resolve_skin)  # as above: before the signature is kept
             with _skin_seed_lock:
                 seen = _skin_sig_by_home.get(key)
                 _skin_sig_by_home[key] = sig
             if sig == seen or (seen is None and not host_scoped):
                 continue  # first sight seeds: the attach's ready/describe already carried this skin
-            payload = _under_home(home_str, resolve_skin)
             if seen is not None:
                 _deliver_skin(Path(home_str), payload, transports, launch)
             elif _off_stock(payload):
@@ -397,6 +455,9 @@ def _broadcast_skin_if_changed() -> None:
     live_secondary_keys = {str(r) for r in secondary} | {str(_resolve_path_cached(h)) for h in roots}
     for stale in [h for h in list(_skin_sig_by_home) if h not in live_secondary_keys]:
         _skin_sig_by_home.pop(stale, None)
+    for path in list(_skin_name_by_config):
+        if str(_resolve_path_cached(Path(path).parent)) not in live_secondary_keys | {str(launch_resolved)}:
+            _skin_name_by_config.pop(path, None)
 
 
 def _active_pet():
@@ -1002,7 +1063,7 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     started = clock()
     try:
         sig = sig_fn()
-    except Exception:  # health: allow BLE001 -- a failing signature probe must never kill the shared change-watcher thread or skip sibling watches
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failing signature probe must never kill the shared change-watcher thread or skip sibling watches
         finished = clock()
         _change_checked_at[event] = finished
         _update_probe_backoff(event, interval, finished - started, changed=False)
@@ -1031,7 +1092,7 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     before = _change_sigs[event]
     try:
         payload = diff_fn(before, sig) if diff_fn is not None else payload_fn()
-    except Exception:  # health: allow BLE001 -- a failing payload builder must never kill the shared change-watcher thread; leave sig unconsumed so the next tick retries
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failing payload builder must never kill the shared change-watcher thread; leave sig unconsumed so the next tick retries
         _finish(changed=True)
         return
     _change_sigs[event] = sig
@@ -1060,7 +1121,7 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
         _process_watch_event(
             event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
         )
-    with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failed poll must never end the watcher thread
         _push_approval_mode_changes()
 
 

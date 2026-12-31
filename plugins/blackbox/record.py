@@ -141,6 +141,8 @@ class TurnRecord:
     # Dollar receipts of the turn's claude-duet/duet calls (agent/duet_receipt.py, t_2fd76742), persisted as
     # turns.cost_receipts_json; None for every other route.
     cost_receipts: Optional[List[Dict[str, Any]]] = None
+    # The agent's session. Stored only for a turn id that does not name it (store._session_of_turn).
+    session_id: Optional[str] = None
     # Not persisted on the main row — written to the side table:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)  # {name,args_preview,result_preview}
 

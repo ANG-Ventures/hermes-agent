@@ -3,6 +3,7 @@
 import pytest
 
 from persistence.housekeeping.maintenance import IMPORT_MAX_MESSAGES_PER_SESSION, IMPORT_MAX_SESSION_BYTES
+from persistence.sqlite.conversation._store.deleted_rows import drop_deleted_rows
 from persistence.sqlite.conversation._store.messages import append_message, message_count
 from persistence.sqlite.conversation._store.sessions import create_session, delete_session, get_session
 
@@ -34,7 +35,7 @@ class TestDeleteAndExport:
 
         assert "s1" in delete_session(db, "s1", media_root=media_root)
         assert get_session(db, "s1") is None
-        assert message_count(db, session_id="s1") == 0
+        assert drop_deleted_rows(db, 60) and message_count(db, session_id="s1") == 0
 
     def test_export_nonexistent(self, store):
         assert store.maintenance.export_session("nope") is None

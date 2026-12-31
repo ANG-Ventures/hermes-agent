@@ -257,6 +257,22 @@ def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False)
     refresh_linear_exclusions(conn)
 
 
+def linear_leave_out(conn: sqlite3.Connection, card: str) -> bool:
+    """t_49153e95: a closed ``card`` that never got an issue in Linear joins the cards a fresh enrollment leaves out, and
+    the ids reserved for it go. A reopen or a new prerequisite takes it back in. False, nothing written: this enrollment
+    excludes none, an included card requires it, or Linear may hold a comment of it or a link that names it. Inside the
+    caller's write transaction."""
+    if (not has_linear_exclusion_table(conn) or linear_mapped_comments(conn, card)
+            or any(card in kb.gating_parents(conn, child) and linear_card_included(conn, child) for child in kb.child_ids(conn, card))
+            or conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND "
+                            "substr(key, 1, instr(key, '>') - 1) = ?", (card,)).fetchone()):
+        return False
+    conn.execute("INSERT OR IGNORE INTO kanban_linear_out_excluded (card) VALUES (?)", (card,))
+    conn.execute("DELETE FROM kanban_linear_out_sent WHERE (kind = 'card' AND key = :card) OR "
+                 "(kind = 'link' AND substr(key, instr(key, '>') + 1) = :card)", {"card": card})
+    return True
+
+
 def linear_left_behind(conn: sqlite3.Connection) -> dict[str, str]:
     """t_3d8f660f: ``{card: its status, or "deleted"}`` of the cards an earlier enrollment put in Linear that are out of
     this one's scope: their issues stay as they are."""
@@ -683,39 +699,44 @@ def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
     Re-enrolling under the same namespace preserves the existing enrollment and upgrades intact
     legacy link capture in place. A different namespace is refused: one board, one stable namespace.
     """
-    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
-        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
     if conn.in_transaction:
         raise CaptureError("enroll needs a connection with no open transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = _meta(conn)
-        if existing is not None:
-            if existing.namespace != namespace:
-                raise CaptureError(
-                    f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
-                )
-            _verify(conn, namespace, existing.enrollment_id)
-            _upgrade_link_capture_in_txn(conn)
-            conn.execute("COMMIT")
-            return existing
-        for sql in _SCHEMA:
-            conn.execute(sql)
-        for sql in CAPTURE_TRIGGERS.values():
-            conn.execute(sql)
-        enrollment_id = uuid.uuid4().hex
-        conn.execute(
-            "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
-            "VALUES (1, ?, ?, 1, 0, ?)",
-            (namespace, enrollment_id, int(time.time())),
-        )
-        for sql in _SNAPSHOT:
-            conn.execute(sql)
+        enr = enroll_in_txn(conn, namespace)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    return enr
+
+
+def enroll_in_txn(conn: sqlite3.Connection, namespace: str) -> Enrollment:
+    """:func:`enroll` inside the caller's write transaction."""
+    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
+        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
+    existing = _meta(conn)
+    if existing is not None:
+        if existing.namespace != namespace:
+            raise CaptureError(
+                f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
+            )
+        _verify(conn, namespace, existing.enrollment_id)
+        _upgrade_link_capture_in_txn(conn)
+        return existing
+    for sql in _SCHEMA:
+        conn.execute(sql)
+    for sql in CAPTURE_TRIGGERS.values():
+        conn.execute(sql)
+    enrollment_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
+        "VALUES (1, ?, ?, 1, 0, ?)",
+        (namespace, enrollment_id, int(time.time())),
+    )
+    for sql in _SNAPSHOT:
+        conn.execute(sql)
     return Enrollment(namespace, enrollment_id, 1, False)
 
 

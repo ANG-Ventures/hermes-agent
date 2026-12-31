@@ -28,7 +28,8 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from session_rules.fork_markers import defuse_steer_origin
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import (
+    carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
@@ -208,6 +209,7 @@ class GatewayInboundMixin(
             return None
 
         is_internal = bool(getattr(event, "internal", False))  # e.g. background-process notifications
+        await inbound_record.keep_last_count(self, source)
 
         # Ignored-channel guard runs FIRST — before startup-restore queueing, plugin hooks, auth,
         # and session setup — so an ignored channel can never reach pairing/auth/session state.
@@ -235,8 +237,7 @@ class GatewayInboundMixin(
             and not getattr(event, "_hermes_startup_restore_replay", False)
             and not executing_admission.get()
         ):
-            self._queue_startup_restore_event(event)
-            return None
+            return park_during_start(self, event)
 
         if is_internal:
             return event, source, True
@@ -478,7 +479,7 @@ class GatewayInboundMixin(
             # Selection-shaped but invalid (out-of-range number, bad comma-list): keep the clarify
             # armed for retry — don't cancel, don't treat as an unrelated follow-up.
             return _retain("invalid selection attempt")
-        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE:
+        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE and not question_stays_open(self, source):
             # Native-choice prompts reject unmatched prose so it continues through normal busy
             # routing. Release this clarify first: redirect() degrades to steer() while tools
             # execute, and that steer cannot drain until the clarify tool returns.
@@ -732,6 +733,7 @@ class GatewayInboundMixin(
         the command (#81370). A refused or hook-denied command leaves the caller's input alone."""
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
+        chat_cleared(self, self._session_key_for_source(event.source))
 
     async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
@@ -984,7 +986,7 @@ class GatewayInboundMixin(
         a demotion, or an interrupt — the ended turn lets the FIFO run the follow-up next)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         superseded = self._clarify_takeover(event, _quick_key)
-        mode = "interrupt" if superseded else self._effective_busy_input_mode(source)
+        mode = "interrupt" if superseded else replay_busy_mode(event, self._effective_busy_input_mode(source))
         if (mode == "interrupt" and not superseded and not getattr(event, "internal", False)
                 and not event.get_command() and (self._hm_text_only(event) or event.message_type == MessageType.VOICE)
                 and self._hm_in_telegram_grace(event, source, _quick_key)):
@@ -1027,7 +1029,7 @@ class GatewayInboundMixin(
             return _result
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
-                                     else self._effective_busy_input_mode(source))
+                                     else replay_busy_mode(event, self._effective_busy_input_mode(source)))
         if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
             return None
 
@@ -1043,7 +1045,9 @@ class GatewayInboundMixin(
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
         if self._draining:
-            queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
+            if await carry_silently(self, event, _quick_key):
+                return None
+            queue_during_drain = queues_in_drain(self, event, _quick_key, effective_busy_input_mode)
             if queue_during_drain:
                 self._queue_or_replace_pending_event(_quick_key, event)
             else:
@@ -1620,6 +1624,7 @@ class GatewayInboundMixin(
         from gateway.run import _AGENT_PENDING_SENTINEL
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
+            replied(self, event)  # refused for good: a stored message is not handed over again
             return None
         event, source, is_internal = _admitted
         self._hm_model_effort_typo(event)

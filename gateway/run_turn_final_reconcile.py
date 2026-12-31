@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+from contextvars import ContextVar
 from typing import Any, Callable, Optional
 
 from gateway.delivery_ledger import flood_wait_seconds, is_flood_error
@@ -21,6 +22,11 @@ logger = logging.getLogger("gateway.run")
 
 _FLOOD_WAIT_SLACK_SECS = 1.0
 _MAX_FLOOD_WAITS = 2
+
+#: True while ``edit_streamed_message`` edits a streamed reply's message up to the complete reply. The relay
+#: adapter behind a Discord holder reads it (``gateway/relay/holder_link.py``): that edit waits for the holder's
+#: link and carries the whole reply; the stream's own edits do neither.
+FINISHING_STREAMED_REPLY: ContextVar[bool] = ContextVar("finishing_streamed_reply", default=False)
 
 # ``edit_preview_to_final`` result when the turn was replaced (/new, /stop) before or during a wait:
 # nothing more is owed. Distinct from an adapter edit that returned no receipt (``None``), which the
@@ -146,9 +152,13 @@ async def edit_streamed_message(consumer: Any, source: Any, response: dict, cont
     ``(session, error)`` and an exception logs ``fail_exc`` as ``(session, exc)``; either way
     ``already_sent`` stays unset so the normal final send delivers the content."""
     try:
-        result = await edit_preview_to_final(
-            consumer.adapter, source.chat_id, consumer.message_id, content, getattr(consumer, "metadata", None),
-            still_current=getattr(consumer, "_run_still_current", None))
+        token = FINISHING_STREAMED_REPLY.set(True)
+        try:
+            result = await edit_preview_to_final(
+                consumer.adapter, source.chat_id, consumer.message_id, content, getattr(consumer, "metadata", None),
+                still_current=getattr(consumer, "_run_still_current", None))
+        finally:
+            FINISHING_STREAMED_REPLY.reset(token)
     except Exception as edit_err:  # health: allow BLE001 -- any edit failure falls back to the normal final send
         logger.warning(fail_exc, sk, edit_err)
         return

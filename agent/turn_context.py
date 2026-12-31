@@ -23,7 +23,9 @@ from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
 from agent.memory_context import build_memory_context_block, sanitize_context
+from agent.memory_manager import group_capture_off
 from agent.memory_provider import is_trivial_prompt
+from session_rules.shared_turns import open_turn, shared_mark
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, drop_stale_api_content, flatten_message_text,
     message_uid_or_none, stamp_message_uid,
@@ -58,7 +60,7 @@ from agent.turn_handoff import consume_handoff_context
 from agent.image_token_cost import bind_image_token_cost
 from tools.connectors.data_use import record_data_use
 from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
-from agent.turn_author import parse_turn_author
+from agent.turn_author import parse_turn_author, turn_is_shared
 
 logger = logging.getLogger(__name__)
 
@@ -1511,6 +1513,8 @@ def _memory_turn_start(
             author_id=_author.get("id") or None, author_name=_author.get("name") or None,
             author_is_bot=bool(_author.get("is_bot")), session_id=agent.session_id or "",
             previous_message=previous_message,
+            **{flag: True for flag, on in (("turn_shared", turn_is_shared(agent)),
+                                           ("turn_uncounted", vars(agent).get("_turn_uncounted") is True)) if on},
         ) or {}
     return _query, _handles
 
@@ -1837,19 +1841,19 @@ def build_turn_context(
     if isinstance(title_user_message, str):
         title_user_message = mask_user_message_content(title_user_message)
 
-    # Turn identity is bound BEFORE the primary restore: its recovery /
-    # restore_refused ledger rows belong to THIS turn (C7 k73).
+    # Bound BEFORE the primary restore: its recovery / restore_refused ledger rows belong to THIS turn (C7 k73).
     effective_task_id, turn_id = _bind_turn_identity(
         agent, task_id, stream_callback, persist_user_message,
         persist_user_timestamp, persist_user_platform_id,
     )
     agent._restore_primary_runtime()
+    from agent.fallback_wiring import leave_refused_primary
+    leave_refused_primary(agent)
     from agent.fallback_notice import fallback_notice_hidden, surface_hidden_fallback
     surface_hidden_fallback(agent)
     if getattr(agent, "_pending_fallback_notice", None) and not fallback_notice_hidden(agent):
-        # A switch decided before this turn (primary credentials failed at build) is announced before the
-        # turn starts, like an in-turn switch is announced when it happens: never after the answer. A
-        # background wake turn leaves it pending for the next turn the user is watching.
+        # A switch decided before this turn (primary credentials failed at build) is announced before the turn
+        # starts, never after the answer. A background wake turn leaves it for the next turn the user watches.
         agent._emit_pending_fallback_notice()
     # A slot-configured seat follows a re-rendered model-slots.json from this turn on.
     from agent.model_slots import refresh_slot_for_turn
@@ -1901,6 +1905,10 @@ def build_turn_context(
     _hydrate_from_history(agent, conversation_history)
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
+    agent._marks_shared_turns = group_capture_off(vars(agent).get("_memory_manager"))
+    if agent._marks_shared_turns:
+        open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
+    agent._opener_mark = shared_mark(user_msg)
     # Append the user message now that close persistence is safe.
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1

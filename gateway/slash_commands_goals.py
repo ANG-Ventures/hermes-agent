@@ -8,6 +8,7 @@ import logging
 import weakref
 
 from agent.i18n import t
+from gateway import inbound_record
 from gateway.platforms.event import MessageEvent, MessageType
 
 # Log-record parity with gateway/run.py and the origin module.
@@ -122,6 +123,7 @@ class GatewayGoalCommandsMixin:
                     message_type=event.message_type if media else MessageType.TEXT,
                     source=event.source,
                     message_id=event.message_id if kickoff else None,
+                    metadata=inbound_record.display_metadata(event) if kickoff else {},
                     edit_revision=event.edit_revision if kickoff else None,  # an edited /goal: own admission id
                     channel_prompt=event.channel_prompt if kickoff else None,
                     auto_skill=event.auto_skill if kickoff else None,
@@ -131,6 +133,10 @@ class GatewayGoalCommandsMixin:
                     media_text_inlined=list(event.media_text_inlined) if media else [],
                     media_filenames=list(event.media_filenames) if media else [],
                 )
+                if not kickoff:
+                    from session_rules.automation import goal_round_key
+                    turn.wake_kind = "goal"
+                    turn._goal_round = goal_round_key(state) if state is not None else None
                 self._enqueue_fifo(quick_key, turn, adapter)
         except Exception as exc:
             logger.debug("goal %s failed: %s", label, exc)

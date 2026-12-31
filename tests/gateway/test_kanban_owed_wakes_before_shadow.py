@@ -1,0 +1,277 @@
+"""What must hold before ``records.owed_wakes`` leaves off: gateways on older code, a file and rows that disagree, and
+a way back to off."""
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+
+from gateway import kanban_wake_defer as defer, kanban_watchers_notifier as notifier
+from tests.gateway import test_kanban_notifier_conversation as conversation_board
+from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, gateway, mismatches, tick, turns
+from tests.hermes_cli import kanban_records_board as rec
+from hermes_cli import conversations, kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+
+rig = conversation_board.rig
+FILE_MODES = pytest.mark.parametrize("mode", ["off", "shadow"])
+
+
+def handoff(rig, summary="again"):
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, rig.tid, "review_requested", {"summary": summary})
+
+
+def mixed(rig):
+    """One deferred row with a recorded wake and, since the switch went back to off, one without a record."""
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="off")
+    handoff(rig)
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert row["wake_refs"] and row["has_legacy_wake"]
+    return row
+
+
+def fire(rig):
+    runner = rig.runner()
+    fired = asyncio.run(defer.tick(runner))
+    return fired, defer._state(runner).rows
+
+
+# --- a gateway on code from before the wake plan -----------------------------
+
+
+@MODES
+def test_older_gateway_gets_its_line_and_its_wake(rig, monkeypatch, caplog, mode):
+    rec.switch(rig.home, owed_wakes=mode)
+    rig.sql("UPDATE tasks SET boomerang_wake=0")
+    away = Away(monkeypatch)
+    answer = away.at_home
+
+    def older(reader, pointer, **kwargs):
+        if reader == "notify-claim":
+            for item in kwargs["items"]:
+                del item["wake"]
+        return answer(reader, pointer, **kwargs)
+
+    monkeypatch.setattr(away.co, "at_home", older)
+    runner = gateway(rig)
+    for n in (1, 2):
+        tick(rig, monkeypatch, runner)
+        assert len(rig.adapter.sent) == n and turns(rig) == ["chat-1"] * n
+        handoff(rig)
+    assert not rig.states()
+    told = [r for r in caplog.records if "sends no wake plan" in r.getMessage()]
+    assert len(told) == (0 if mode == "off" else 1)
+
+
+@pytest.mark.parametrize("profile", ["../../escaped", "..", "/tmp/escaped"])
+def test_note_of_an_older_caller_stays_in_its_directory(rig, caplog, profile):
+    for _ in range(2):
+        notifier._note_old_caller(profile)
+    notes = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan"
+    assert len(list(notes.iterdir())) == 1 and not list(rig.home.rglob("escaped"))
+    assert len([r for r in caplog.records if f"profile {profile} runs" in r.getMessage()]) == 1
+
+
+# --- the file and the rows disagree ------------------------------------------
+
+
+@FILE_MODES
+def test_wake_whose_row_is_missing_is_sent_from_the_file(rig, caplog, mode):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick(paused=True)
+    assert rig.states() == [("deferred",)]
+    rig.sql("DELETE FROM owed_wakes")
+    rec.switch(rig.home, owed_wakes=mode)
+    caplog.clear()
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and len(mismatches(caplog)) == 1
+    assert fire(rig) == (0, {})
+
+
+@FILE_MODES
+def test_wake_whose_row_is_missing_is_still_dropped_with_its_card(rig, caplog, mode):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick(paused=True)
+    rig.sql("DELETE FROM owed_wakes")
+    rig.sql("UPDATE tasks SET status='done'")
+    rec.switch(rig.home, owed_wakes=mode)
+    caplog.clear()
+    assert fire(rig) == (0, {})
+    assert not turns(rig) and not mismatches(caplog)
+
+
+@FILE_MODES     # on ends only what it has taken itself
+@pytest.mark.parametrize("end", ["delivered", "card done", "platform gone"])
+def test_claim_of_another_holder_is_not_settled(rig, mode, end):
+    mixed(rig)
+    rec.switch(rig.home, owed_wakes=mode)
+    # The file was written, the gateway died before the row was deferred, and another took the wake after the lease.
+    rig.sql("UPDATE owed_wakes SET state='claimed', holder='owner_wake', holder_boot_id='other', claim_expires=9999999999")
+    if end == "card done":
+        rig.sql("UPDATE tasks SET status='done'")
+    elif end == "platform gone":
+        state = defer._state(rig.runner())
+        for row in state.rows.values():
+            row["platform"] = "no-such-platform"
+        state.write()
+    assert fire(rig) == (int(end == "delivered"), {})
+    assert rig.sql("SELECT state, holder FROM owed_wakes") == [("claimed", "owner_wake")]
+
+
+# --- the route of a wake that joined a recorded one --------------------------
+
+
+@FILE_MODES
+@pytest.mark.parametrize("gone", ["row", "chat", "both"])
+def test_joined_wake_keeps_its_own_route(rig, monkeypatch, mode, gone):
+    mixed(rig)
+    rec.switch(rig.home, owed_wakes=mode)
+    if gone != "chat":
+        rig.sql("DELETE FROM owed_wakes")
+    if gone != "row":
+        monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert fire(rig) == (1, {})
+    event, = rig.adapter.handled
+    assert event.source.chat_id == "chat-1" and "gateway_session_key" not in event.metadata
+
+
+def test_first_wake_keeps_its_route_when_a_recorded_one_joins(rig):
+    pending = defer.PendingWakes(rig.home / "pending.json")
+    sub = dict(task_id=rig.tid, platform="telegram", chat_id="chat-1", conversation_id=rig.cid)
+    common = dict(board="default", sub_profile=None, kinds=["blocked"], text="t", reason="busy", owner="human:a",
+                  home_sid=None, event_ts=1)
+    pending.add(sub=sub, cursor=1, session_key="creator", **common)
+    for cursor in (2, 3):
+        row = pending.add(sub={**sub, "_wake_key": "stored"}, cursor=cursor, session_key="stored",
+                          wake_refs=[["ow", cursor, 1]], **common)
+        assert (row["session_key"], row["legacy_session_key"]) == ("stored", "creator")
+    row = pending.add(sub=sub, cursor=4, session_key="creator-2", **common)
+    assert (row["session_key"], row["legacy_session_key"]) == ("stored", "creator-2")
+
+
+def test_joined_wake_of_an_older_file_outlives_its_stored_chat(rig, monkeypatch):
+    mixed(rig)
+    state = defer._state(rig.runner())
+    for row in state.rows.values():
+        del row["legacy_session_key"]       # written before the row kept it
+    state.write()
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    get = conversations.get
+    monkeypatch.setattr(conversations, "get", lambda cid: (c := get(cid)) and replace(c, state="gone"))
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    rec.switch(rig.home, owed_wakes="on")
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and ("dead",) not in rig.states()
+
+
+def test_imported_wake_keeps_its_route_when_a_recorded_one_joins(rig, monkeypatch):
+    rec.switch(rig.home, owed_wakes="off")
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    defer.prepare(rig.runner())
+    handoff(rig)
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert len(row["wake_refs"]) == 2 and not row.get("has_legacy_wake")
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and set(rig.states()) == {("delivered",)}
+
+
+def test_imported_wake_without_its_rows_goes_by_its_own_route(rig):
+    mixed(rig)
+    rec.switch(rig.home, owed_wakes="on")
+    defer.prepare(rig.runner())
+    row, = defer._state(rig.runner()).rows.values()
+    assert "_wake_key" in row["sub"] and not row.get("has_legacy_wake")
+    rec.switch(rig.home, owed_wakes="off")
+    rig.sql("DELETE FROM owed_wakes")
+    assert fire(rig) == (1, {})
+    event, = rig.adapter.handled
+    assert "gateway_session_key" not in event.metadata      # the stored chat still resolves
+
+
+def test_wake_deferred_in_shadow_keeps_its_route_when_one_of_on_joins(rig, monkeypatch):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    handoff(rig)
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert len(row["wake_refs"]) == 2 and "_wake_key" in row["sub"]
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and set(rig.states()) == {("delivered",)}
+
+
+def test_recorded_wake_follows_its_conversation_to_a_new_key(rig, monkeypatch):
+    rig.tick(paused=True)
+    moved = rig.store.get_or_create_session(replace(rig.entry.origin, user_id="renamed")).session_key
+    old, lookup = rig.entry.session_key, rig.store.lookup_by_session_key
+    assert moved != old and conversations.rekey(rig.cid, moved)
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None if key == old else lookup(key))
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    assert fire(rig) == (1, {})
+    event, = rig.adapter.handled
+    assert event.metadata["gateway_session_key"] == moved and rig.states() == [("delivered",)]
+
+
+def test_recorded_wake_whose_chat_is_gone_ends(rig, monkeypatch):
+    rig.tick(paused=True)
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    fired, rows = fire(rig)
+    assert not fired and rows and rig.states() == [("deferred",)]
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    assert fire(rig) == (0, {})
+    assert rig.states() == [("dead",)] and not rig.adapter.handled
+
+
+# --- the claim on the board --------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_subscription_deleted_before_the_claim(rig, mode):
+    rec.switch(rig.home, owed_wakes=mode)
+    with kbc.connect_closing() as conn:
+        sub, = kbn.list_notify_subs(conn, rig.tid)
+        plan = notifier._wake_plan(sub, mode, [])
+        conn.execute("DELETE FROM kanban_notify_subs")
+        assert kbn.claim_unseen_events_for_sub(conn, **notifier._sub_key(sub), wake=plan)[2] == []
+    assert not rig.states()
+
+
+@MODES
+def test_board_that_will_not_open_costs_the_other_no_wake(rig, monkeypatch, mode):
+    conversation_board.collect(rig)      # owed, and its gateway died
+    rig.sql("UPDATE kanban_notify_subs SET last_event_id=0")
+    rec.switch(rig.home, owed_wakes=mode)
+    kb.create_board("sick")
+    connect = kbc.connect
+
+    def broken(*args, board=None, **kwargs):
+        if board == "sick":
+            raise OSError("will not open")
+        return connect(*args, board=board, **kwargs)
+
+    monkeypatch.setattr(kbc, "connect", broken)
+    listed = json.loads(json.dumps(notifier.home_pending(["default"], True)))
+    item, = listed["items"]
+    assert list(listed["left_out"]) == ["sick"] and item["board"] == "default"
+    ask = {**notifier._sub_key(item["sub"]), "how": {"stamp": notifier._stamp()},
+           "wake": notifier._wake_plan(item["sub"], item["wake_mode"], item["candidates"])}
+    got = json.loads(json.dumps(notifier.home_claim([{"board": "sick", **ask}, {"board": "default", **ask}])))
+    row, = got["rows"]
+    assert row["i"] == 1 and row["events"] and list(got["left_out"]) == ["sick"]
+    if mode == "off":      # the answer of a home that knows no wakes
+        assert (item["wake_mode"], item["candidates"]) == ("off", []) and "wake" not in row
+        assert rig.states() == [("owed",)]
+        return
+    d = {"sub": item["sub"], "board": "default", "wake": row["wake"], "events": [kb.Event(**e) for e in row["events"]]}
+    asyncio.run(notifier.take_wakes(d))
+    assert len(d["held"]) == 1 and rig.states() == [("claimed",)]
+    asyncio.run(notifier.finish_wakes(d, "delivered"))
+    assert rig.states() == [("delivered",)]

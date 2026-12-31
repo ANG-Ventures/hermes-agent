@@ -163,7 +163,9 @@ def _rehome_messages(conn, pairs: list[tuple[str, str]]) -> int:
     match = " OR ".join(f"instr({column}, ?) > 0" for column in present for _form in forms)
     params = [form for _column in present for form in forms]
     changed = 0
-    for row in conn.execute(f"SELECT id, {', '.join(present)} FROM messages WHERE {match}", params).fetchall():
+    # A deleted chat's rows leave the search indexes by the text they went in with (``deleted_rows``): they stay as they are.
+    for row in conn.execute(f"SELECT id, {', '.join(present)} FROM messages WHERE ({match}) "
+                            "AND session_id IN (SELECT id FROM sessions)", params).fetchall():
         values = {column: row[index + 1] for index, column in enumerate(present)}
         updated = {column: _rehomed(value, pairs) for column, value in values.items()}
         moved = {column: value for column, value in updated.items() if value != values[column]}

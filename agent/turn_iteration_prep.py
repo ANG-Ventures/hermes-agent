@@ -19,7 +19,8 @@ from typing import Any, Dict, List, Tuple
 
 from agent import execution
 from agent.display import KawaiiSpinner
-from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason, steer_senders
+from agent.interrupt_control import (
+    interrupt_issuer, interrupted_during_api_call_reason, redirect_row_display_metadata, steer_senders)
 from agent.turn_author import note_corrections
 from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
@@ -576,7 +577,9 @@ def apply_retry_restarts(
                 from agent.voice_turn_route import spoken_mode
                 _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
                 _words = vars(agent).get("_redirect_last_drain_words") or ()
-                with steer_senders(None, tuple(_words)):
+                _shared = vars(agent).get("_redirect_last_drain_shared", False)
+                _record = redirect_row_display_metadata(agent, _unapplied).get("inbound_record")
+                with steer_senders(None, tuple(_words), _shared, _record):
                     agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical

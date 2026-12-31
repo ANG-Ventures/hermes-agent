@@ -9,12 +9,14 @@ Real path: a live script, the runner's own bounded kill (``_skew_kill``) and the
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 from datetime import timedelta
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only runner")
@@ -30,9 +32,18 @@ def env(hermes_env, monkeypatch):
     paged, filed = [], []
     monkeypatch.setattr(sched, "_deliver_result", lambda job, content, **kw: paged.append(content))
     monkeypatch.setattr(shutdown_replay, "page_alerts", lambda key, text: filed.append(text) or True)
+    _hide_older_processes(monkeypatch)
     _next_runner()
     yield SimpleNamespace(home=hermes_env, scripts=hermes_env / "scripts", paged=paged, filed=filed)
     _next_runner()
+
+
+def _hide_older_processes(monkeypatch):
+    """One cut walks the host's process table dozens of times: 20 s with 9,000 processes on ci-box. A process
+    older than the test is not its script's, so the walk skips it; the scan and the kill stay the real ones."""
+    listed = psutil._psplatform.pids
+    older = set(listed()) - {os.getpid()}
+    monkeypatch.setattr(psutil._psplatform, "pids", lambda: [pid for pid in listed() if pid not in older])
 
 
 def _next_runner():

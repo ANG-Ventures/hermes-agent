@@ -74,7 +74,14 @@ Implement fresh from tests. Period.
 
 ### RED — Write Failing Test
 
-Write one minimal test showing what should happen.
+Write one minimal test showing what should happen. Start with the observable rule, not a neighboring test's implementation. Pick the cheapest check that actually fails when the rule is broken:
+
+- Shape or wiring: try a typed contract or structural check. Plant a wrong field at the real caller. Validate untyped inputs at runtime; annotations alone cannot do that.
+- Repeated examples: state one property with an independent expected result. Generate cases against the real implementation and keep a small reproducible counterexample. For retries, passing a sibling must not erase an outstanding failure.
+- Races: explore bounded event orders and replay counterexamples against the implementation. State the bounds; the model can drift.
+- Integration or UI: exercise the user path in a cheap local preview. For requests, test success, then write two separate sequences on one page: a visible success followed by a server refusal, and a visible success followed by an unreachable server. After each second request settles, assert that the failure is visible and the old success is gone. A refusal on a fresh page does not cover this. Do not require anything of the pending state unless the task specifies it. Do not defer these cases to staging. Label mocks; verify the deployed path where authorized and attach observable evidence.
+
+Before replacing a test, compare the exact faults caught on both sides; keep unique catches and the project's required suite.
 
 **Good test:**
 ```python
@@ -164,8 +171,9 @@ We'll fix it in REFACTOR.
 # Run the specific test
 pytest tests/test_feature.py::test_specific_behavior -v
 
-# Then run ALL tests to check for regressions
-pytest tests/ -q
+# Then check for regressions with the project's own runner, the way CI runs it
+# (a raw single-process pytest of the whole tree is a different signal)
+<project's CI test command>
 ```
 
 Confirm:
@@ -176,6 +184,10 @@ Confirm:
 **Test fails?** Fix the code, not the test.
 
 **Other tests fail?** Fix regressions now.
+
+### Mutation Proof — Break It Again
+
+After green, break the one line the test guards (invert the branch, change the constant, or put the bug back). The same test must fail for the intended reason. Restore the fix and rerun. A test that stays green proves nothing.
 
 ### REFACTOR — Clean Up
 
@@ -301,6 +313,7 @@ Before marking work complete:
 - [ ] Watched each test fail before implementing
 - [ ] Each test failed for expected reason (feature missing, not typo)
 - [ ] Wrote minimal code to pass each test
+- [ ] After green, broke the guarded line, saw the test fail again, then restored it
 - [ ] All tests pass
 - [ ] Output pristine (no errors, warnings)
 - [ ] Tests use real code (mocks only if unavoidable)
@@ -330,8 +343,8 @@ terminal("pytest tests/test_feature.py::test_name -v")
 # GREEN — verify pass
 terminal("pytest tests/test_feature.py::test_name -v")
 
-# Full suite — verify no regressions
-terminal("pytest tests/ -q")
+# Regressions — through the project's CI runner
+terminal("<project's CI test command>")
 ```
 
 ### With delegate_task
@@ -347,10 +360,11 @@ delegate_task(
     2. Run test to verify it fails
     3. Write minimal code to pass
     4. Run test to verify it passes
-    5. Refactor if needed
-    6. Commit
+    5. Break the fix in isolation; confirm the same test fails for the intended reason. Restore and rerun.
+    6. Refactor if needed, rerun the project's required checks and report the evidence.
+    7. Commit
 
-    Project test command: pytest tests/ -q
+    Project test command: <insert the actual project CI runner and required flags>
     Project structure: [describe relevant files]
     """,
     toolsets=['terminal', 'file']

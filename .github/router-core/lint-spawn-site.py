@@ -38,7 +38,7 @@ SPAWN SITE (one per (file, enclosing function, kind); a function with three ssh 
   runner-mint     a CI runner registration (generate-jitconfig / actions/runners/registration-token)
   kanban-dispatch `hermes|hermes kanban dispatch`
   named           a call to a known spawn entrypoint in another repo's tree (NAMED_SPAWNS: the dispatcher's
-                  _default_spawn, Prism's start_arm, browserd's open_session)
+                  _default_spawn, Prism's start_arm)
 
 GATED (AST/scope based, never line distance): the spawn carries a reservation bound in the SAME function.
   python  the function binds a name from an admit call (`d, rid = placement.admit(...)`,
@@ -76,13 +76,15 @@ no row, or more spawns than its count; a row is expired; a row is stale (its key
 ungated spawns: lower the count / delete the row, so the list only shrinks). The seeded rows ARE the cutover
 inventory for Card B. Never add a row for new code: call alloc_client.
 ROW CLASS (t_667c1690): a row may carry `"class": "readprobe" | "control" | "own-allocator" | "safety-drill" |
-"fixed-host"` (and a one-line `reason`) INSTEAD of `expires`: it never expires, and the class must be EARNED at every site of the row
+"fixed-host" | "ci-job"` (and a one-line `reason`) INSTEAD of `expires`: it never expires, and the class must be EARNED at every site of the row
 (ROW_CLASSES below): a read probe shows a timeout of at most 300 s on the whole ssh call and a visible remote command
 that does not detach; a control action shows a visible remote command whose every verb is a control verb, holds no
 docker-run / runner-mint / workflow-run and does not pick its host from the pool; an own-allocator file imports its
 allocator; a fixed-host row (t_915772da) is an ssh or systemd-run whose function holds no docker-run / runner-mint /
 workflow-run and does not pick its host, with a reason of its own that says what runs and why only that machine can
-run it: the lint cannot read those two facts, so the reason is the reviewed claim, as for the one-shot. A classed row that does not earn its class is red; the stale check is unchanged. A row with no class keeps
+run it: the lint cannot read those two facts, so the reason is the reviewed claim, as for the one-shot; a ci-job row
+(t_b812e37e) is a docker-run on the runner of a CI job GitHub has already placed: a workflow or action of this repo runs
+the script. A classed row that does not earn its class is red; the stale check is unchanged. A row with no class keeps
 needing an expiry. `--differential REF` (run by hand, nothing in CI runs it) proves this lint finds every site the
 lint at REF finds, each command-position drop listed with its reason.
 Known limits of the classes (t_6e5d04b6; stated, not checked): a readprobe's `timeout` bounds the LOCAL ssh client,
@@ -96,6 +98,8 @@ value of GIT_SSH_COMMAND.
 NO ROW (t_4bb97725; Ace, Discord 1587064679996592343): an ssh site whose whole remote command runs only NO_ROW_VERBS
 (test, true, id, sha256sum: they change nothing on the host) needs no row, and a row that still counts it is stale.
 Same limit as the classes: an argument filled in at run time (`test -d $DEST`) is not read.
+
+ALLOWED BY NAME (t_b812e37e): the sites of ALLOWED_SITES need no row; each has its reason there.
 
 OPERATOR ONE-SHOT (t_9a970a74): a script a person runs by hand against a fixed appliance or host (enroll an
 agent, install an add-on, edit a DNS rewrite) places no work, so the router has nothing to balance. Such a file
@@ -173,14 +177,14 @@ EXCLUDE = re.compile(r"(^|/)(tests?|fixtures|\.venv|venv|node_modules|retired|_a
                      r"|^plans/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$")
 # cheap pre-filter: a file with none of these cannot hold a spawn
 PREFILTER = re.compile(r"ssh|docker|systemd-run|kickstart|workflow|jitconfig|registration-token|kanban|"
-                       r"_default_spawn|start_arm|open_session")
+                       r"_default_spawn|start_arm")
 # Extensionless shebang scripts are scanned only under these top-level dirs. The CI trigger (.github/ci/suites.json
 # lf_spawn_site_lint) and the autocommit gate (scripts/lib/main-gate-set.json spawn-site-lint#2) must list
 # `<dir>/**` for each, plus **/*.py **/*.sh **/*.bash; lint() checks that parity, so scan surface == trigger surface.
 EXTLESS_DIRS = ("scripts", "fleet", "bin", "profiles", "skills-shared", "var", "cron", "hooks")
 TRIGGER_GLOBS = ("**/*.py", "**/*.sh", "**/*.bash") + tuple(f"{d}/**" for d in EXTLESS_DIRS)
 ARGV_CAP = 32   # tokens kept per bound argv (cmd.append in a loop)
-NAMED_SPAWNS = frozenset(("_default_spawn", "start_arm", "open_session"))
+NAMED_SPAWNS = frozenset(("_default_spawn", "start_arm"))
 # 100.84.24.94 is a client's own Mac (skill ganymede-operations): the router has no row for it and places nothing there.
 NON_FLEET = re.compile(r"^(?:[\w.-]+@)?(?:github\.com|gitlab\.com|localhost|127\.0\.0\.1|::1|100\.84\.24\.94)$")
 
@@ -621,6 +625,16 @@ def _sub_key(node) -> str | None:
     return None
 
 
+def _docker_globals(head: list) -> tuple[int, bool]:
+    """(index of the subcommand of docker argv ``head``, True when a global option names another daemon): the walk skips
+    docker's global options and their operands."""
+    i, away = 1, False
+    while i < len(head) and isinstance(head[i], str) and head[i].startswith("-"):
+        away = away or bool(re.match(r"--(?:host|context)(?:=|$)|-[Dv]*[Hc]", head[i]))
+        i += 2 if head[i] in DOCKER_VALUE_OPTS else 1
+    return i, away
+
+
 def _classify_argv(head: list) -> str | None:
     if not head:
         return None
@@ -641,9 +655,7 @@ def _classify_argv(head: list) -> str | None:
             return None
         return "ssh"
     if base == "docker":
-        i = 1   # skip docker's global options (and their operands) before the subcommand
-        while i < len(head) and isinstance(head[i], str) and head[i].startswith("-"):
-            i += 2 if head[i] in DOCKER_VALUE_OPTS else 1
+        i = _docker_globals(head)[0]
         if head[i:i + 1] == ["run"] or head[i:i + 2] == ["container", "run"]:
             return "docker-run"
     if base == "systemd-run":
@@ -1706,19 +1718,23 @@ def _sh_ends_in_comment(s: str) -> bool:
     return False
 
 
-def _sh_logical_lines(text: str):
+def _sh_logical_lines(text: str, bodies: dict | None = None):
     """(first physical line number, logical line, breaks): a trailing unquoted backslash continues the command onto
     the next physical line (`docker \\` + `run img` is one `docker run img`), so classification sees the joined
     command; ``breaks`` are the offsets in the logical line where each following physical line starts (a spawn is
     reported on the physical line it sits on, the same line the per-line lint reported).
     Bash semantics for heredoc bodies: a QUOTED heredoc (<<'EOF') body is literal, never folded, so a body line
-    ending in `\\` cannot swallow the terminator; an unquoted body folds `\\`-newline like bash does."""
+    ending in `\\` cannot swallow the terminator; an unquoted body folds `\\`-newline like bash does.
+    ``bodies`` is filled with {the command that opens a heredoc, its line: [(line, body line)]}."""
     buf, start, heredoc, quoted = [], 0, None, False
+    body_of: list = []
     for i, raw in enumerate(text.splitlines(), 1):
         line = raw.rstrip()
         if heredoc and quoted:
             if line.strip() == heredoc:
                 heredoc = None
+            else:
+                body_of.append((i, line))
             yield i, line, []
             continue
         if not buf:
@@ -1738,13 +1754,38 @@ def _sh_logical_lines(text: str):
         if heredoc:   # unquoted body: the terminator is a whole logical line
             if logical.strip() == heredoc:
                 heredoc = None
+            else:
+                body_of.append((start, logical))
         elif not logical.lstrip().startswith("#"):
             hd = re.search(r"(?<![<\d])<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1", logical)
             if hd:   # the body starts on the NEXT physical line
                 heredoc, quoted = hd.group(2), bool(hd.group(1))
+                body_of = []
+                if bodies is not None:
+                    bodies[(logical, start)] = body_of
         yield start, logical, breaks
     if buf:
         yield start, "".join(buf), list(itertools.accumulate(len(b) for b in buf[:-1]))
+
+
+# t_7d8de899: `cat >&2 <<EOF` and nothing else on the line: the body goes to stderr, where nothing reads it as a script.
+# A `cat <<EOF` to stdout, a file or a pipe is not in here: its text can be run.
+SH_PRINT_HEREDOC = re.compile(r"\s*cat\s+(?:1?>&2\s*<<-?\s*(['\"]?)[A-Za-z_]\w*\1|<<-?\s*(['\"]?)[A-Za-z_]\w*\2\s*1?>&2)\s*")
+
+
+def _sh_printed_lines(text: str) -> set:
+    """The first line numbers of the heredoc body lines that are only printed: the opener is SH_PRINT_HEREDOC and the
+    body runs nothing (quoted, or no `$(` / backtick in it that is not escaped)."""
+    bodies: dict = {}
+    for _ in _sh_logical_lines(text, bodies):
+        pass
+    out: set = set()
+    for (opener, _), body in bodies.items():
+        m = SH_PRINT_HEREDOC.fullmatch(opener)
+        if m and (m.group(1) or m.group(2)
+                  or not any(re.search(r"\$\(|`", re.sub(r"\\.", "", ln)) for _, ln in body)):
+            out |= {i for i, _ in body}
+    return out
 
 
 def _sh_spawn_offsets(text: str, kind: str, cmd_vars: tuple | None = None, drops: list | None = None) -> list[int]:
@@ -1839,8 +1880,8 @@ SH_ONE_LINE_FUNC = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][\w:.-]*)\s*\(\)\s
 SH_ARG_REF = re.compile(r"\$\{?(?:[@*]|[1-9])")
 
 
-def _sh_lead_word(words: list) -> str | None:
-    """The command word of shell ``words`` (assignments, SH_WRAPPERS and their options skipped); '' when none."""
+def _sh_lead_at(words: list) -> int:
+    """The index of the command word of shell ``words`` (assignments, SH_WRAPPERS and their options skipped)."""
     i = 0
     while i < len(words):
         w = words[i]
@@ -1850,8 +1891,14 @@ def _sh_lead_word(words: list) -> str | None:
         if _sh_wrapper(w):
             i = _sh_skip_wrapper(words, i + 1, _sh_wrapper(w))
             continue
-        return os.path.basename(w.strip("\"'"))
-    return ""
+        break
+    return i
+
+
+def _sh_lead_word(words: list) -> str | None:
+    """The command word of shell ``words``; '' when none."""
+    at = _sh_lead_at(words)
+    return os.path.basename(words[at].strip("\"'")) if at < len(words) else ""
 
 
 def _sh_word_start(cmd: str, at: int) -> int:
@@ -2203,6 +2250,7 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
     stack: list[tuple[str, str]] = []           # (function name, indent)
     gated_in: dict[str, bool] = defaultdict(bool)
     cmd_vars = _sh_ctx(text) if CMDPOS else None
+    printed = _sh_printed_lines(text) if CMDPOS else set()
 
     def substs(t):
         return list(_sh_unquoted_subst(t)) if CMDPOS else list(re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", t))
@@ -2214,7 +2262,8 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
         for m in substs(t):
             b[m.start():m.end()] = _sh_blank(m)
         return "".join(b)
-    for i, line, breaks in _sh_logical_lines(text):   # heredoc bodies are still classified (fed to bash/ssh, they run)
+    for i, line, breaks in _sh_logical_lines(text):   # heredoc bodies are still classified (fed to bash/ssh, they run),
+        # except one that is only printed (_sh_printed_lines)
         m = SH_FUNC.match(line)
         if m:
             stack.append((m.group(2) or m.group(4), m.group(1) or m.group(3) or ""))
@@ -2225,7 +2274,7 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
         scope = stack[-1][0] if stack else "<top>"
         s = line.lstrip()
         lead = len(line) - len(s)
-        if not s or s.startswith("#"):
+        if not s or s.startswith("#") or i in printed:
             continue
         cmds = _sh_commands(s)
         # each command's offset in s, by a cursor: two identical commands on one line get their own positions
@@ -2867,8 +2916,21 @@ def load_allowlist(path: Path) -> list[dict]:
 #                  names (that machine's files, screen, service or appliance), so allocd has nothing to choose, and
 #                  whose command or bound the lint cannot read. What runs and why there is the reviewed claim of the
 #                  reason; a template reason is a claim nobody made, so a repeated one is red.
-ROW_CLASSES = ("readprobe", "control", "own-allocator", "safety-drill", "fixed-host")
-FIXED_HOST_KINDS = frozenset(("systemd-run", "ssh"))
+#   ci-job         (t_b812e37e) kind docker-run; the function holds no other spawn kind and does not pick its host, the
+#                  file points docker at no other host, docker is the command itself (nothing such as ssh carries it), and a workflow or action under .github/ runs the script, or runs
+#                  a script beside it that names it (any number of such steps). A person may still run it by hand: that
+#                  container is on their own machine
+ROW_CLASSES = ("readprobe", "control", "own-allocator", "safety-drill", "fixed-host", "ci-job")
+ALLOWED_SITES = {
+    ("scripts/release.py", "dispatch_desktop_build", "workflow-run"):
+        "hermes-agent: starts the Stable Release workflow; GitHub places its jobs, so allocd has no host to choose",
+}
+DOCKER_ENV = re.compile(r"\bDOCKER_(?:HOST|CONTEXT)\b")
+# the words after `docker`, of a shell command and of a python argv list alike (quotes and commas part them)
+DOCKER_WORD = re.compile(r"""\bdocker\b(?![\w/.-])["']?""")
+ARG_WORD = re.compile(r"""(?:[\s,]|\\\n)*((?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"',\\])+)""")
+SSH_NAMED = re.compile(r"(?i)(?<!\.)ssh")   # `ssh`, `_ssh(`, `SSH_CMD`; not `~/.ssh`
+FIXED_HOST_KINDS = frozenset(("ssh", "systemd-run"))
 FIXED_HOST_REASON_MIN = 40
 DRILL_REGISTRY = "config/backup-lanes.json"
 SAFETY_DRILL_KINDS = frozenset(("ssh", "docker-run", "systemd-run"))
@@ -3942,6 +4004,145 @@ def _fixed_host_check(head: str, p: str, sc: str, k: str, text: str, kinds: set,
     return out
 
 
+def _code_lines(p: Path) -> str:
+    """The file without its comment lines ('' when it cannot be read)."""
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+YAML_KEY = re.compile(r"""(["']?)([\w./-]+)\1\s*:(?:\s+(.*))?$""")
+
+
+def _run_steps(p: Path) -> str:
+    """The shell text of the `run:` steps of a workflow (jobs.<id>.steps) or an action (runs.steps), without `${{ }}`
+    expressions. A `run:` key anywhere else (env, with, defaults) is no step. A folded or plain value is one line."""
+    out: list = []
+    at: list = []   # the open keys, outermost first: (column, key); a list item is the key "-"
+    text = None     # (column of the key, its lines or None when it is no step, folded) while a value is being read
+    for ln in re.sub(r"\$\{\{.*?\}\}", "x", _code_lines(p)).splitlines() + ["end:"]:
+        col, rest = len(ln) - len(ln.lstrip()), ln.strip()
+        if text and (not rest or col > text[0]):
+            if text[1] is not None:
+                text[1].append(rest if text[2] else ln)
+            continue
+        if text and text[1]:
+            out.append((" " if text[2] else "\n").join(text[1]))
+        text = None
+        while re.match(r"-(?:\s|$)", rest):
+            at = [k for k in at if k[0] < col or (k[0] == col and k[1] != "-")] + [(col, "-")]
+            col, rest = col + len(rest) - len(rest[1:].lstrip()), rest[1:].lstrip()
+        m = YAML_KEY.match(rest)
+        if not m:
+            continue
+        at = [k for k in at if k[0] < col] + [(col, m.group(2))]
+        keys, v = [k for _, k in at], m.group(3) or ""
+        step = keys[-3:] == ["steps", "-", "run"] and (keys[0] == "jobs" and len(keys) == 5 or keys[0] == "runs" and len(keys) == 4)
+        if re.match(r"[|>][-+\d]*\s*(?:#.*)?$", v):
+            text = (col, [] if step else None, v[0] == ">")
+        elif v and v[0] not in "#&!":
+            v = v[1:v.rfind(v[0])] if v[0] in "\"'" else re.sub(r"\s#.*", "", v)
+            text = (col, [v] if step else None, True)
+    return "\n".join(out)
+
+
+def _sh_runs(text: str, p: str) -> bool:
+    """A command of shell ``text`` is script ``p``, or an interpreter whose script is ``p`` (comments, heredoc bodies and
+    the arguments of another command do not count, nor does a syntax check, `bash -n`)."""
+    bodies: dict = {}
+    lines = list(_sh_logical_lines(text, bodies))
+    fed = {i for body in bodies.values() for i, _ in body}
+    for cmd in (c for i, ln, _ in lines if i not in fed
+                for t in (ln, *(m.group(1) or m.group(2) or "" for m in _sh_unquoted_subst(ln))) for c in _sh_commands(t)):
+        words = [w.strip("\"'").removeprefix("./") for w in _sh_words(cmd) or []]
+        words = words[_sh_lead_at(words):]
+        if words and re.fullmatch(r"bash|sh|python3?|source|\.", os.path.basename(words[0]) or words[0]):
+            words = list(itertools.dropwhile(lambda w: re.fullmatch(r"-[^\Wcnmo]+", w), words[1:]))
+        if words[:1] == [p]:
+            return True
+    return False
+
+
+def _ci_runs(root: Path, p: str, seen: frozenset = frozenset()) -> bool:
+    """A step of a workflow or action runs script ``p`` (_sh_runs), or runs a script of the same directory that names it."""
+    gh = root / ".github"
+    if any(_sh_runs(_run_steps(y), p) for d in ("workflows", "actions") for y in sorted((gh / d).rglob("*.y*ml"))):
+        return True
+    name, here = os.path.basename(p), os.path.dirname(p)
+    named = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])")
+    seen = seen | {name}
+    return any(sib.suffix in (".py", ".sh") and sib.name not in seen and named.search(_code_lines(sib))
+               and _ci_runs(root, f"{here}/{sib.name}", seen) for sib in sorted((root / here).iterdir()))
+
+
+def _docker_away(p: str, text: str) -> bool:
+    """The file points docker at another daemon: DOCKER_HOST / DOCKER_CONTEXT, `docker context`, or a global option."""
+    argvs = [["docker", *(m.group(1).replace('"', "").replace("'", "") for m in _words_from(text, d.end()))]
+             for d in DOCKER_WORD.finditer(text)]
+    if is_python(p, text):
+        argvs += [h for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.List, ast.Tuple)) for h in [_argv_head(n)]
+                  if h and isinstance(h[0], str) and os.path.basename(h[0]) == "docker"]
+    return bool(DOCKER_ENV.search(text)) or any(away or a[i:i + 1] == ["context"] for a in argvs for i, away in [_docker_globals(a)])
+
+
+def _words_from(text: str, at: int, most: int = 24):
+    """The next argument words of ``text`` from offset ``at`` (matches of ARG_WORD)."""
+    while most and (m := ARG_WORD.match(text, at)):
+        yield m
+        at, most = m.end(), most - 1
+
+
+def _docker_carried(p: str, sc: str, text: str) -> str:
+    """What may carry the docker run of scope ``sc`` to another machine, '' when docker is the command itself. Python: any
+    ssh the file names. Shell: the command word in front of docker, or the heredoc its line sits in."""
+    if is_python(p, text):
+        tree = ast.parse(text)
+        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        for n in ast.walk(tree):
+            nm = {ast.Name: "id", ast.Attribute: "attr", ast.alias: "name", ast.Constant: "value"}.get(type(n))
+            if nm and id(n) not in docs and SSH_NAMED.search(str(getattr(n, nm))):
+                return f"line {getattr(n, 'lineno', 0)} names ssh"
+        return ""
+    bodies: dict = {}
+    list(_sh_logical_lines(text, bodies))
+    fed = {i for body in bodies.values() for i, _ in body} - _sh_printed_lines(text)
+    ctx = _sh_ctx(text)
+    for i, ln, _ in _sh_scope_text(text).get(sc, []):
+        if ln.lstrip().startswith("#"):
+            continue
+        subs = list(_sh_unquoted_subst(ln))
+        outer = ln
+        for m in subs:
+            outer = outer[:m.start()] + _sh_blank(m) + outer[m.end():]
+        for cmd in (c for t in (outer, *(m.group(1) or m.group(2) or "" for m in subs)) for c in _sh_commands(t)):
+            for o in [] if SH_NOISE.match(cmd) else _sh_spawn_offsets(cmd, "docker-run", ctx):
+                words = _sh_words(cmd[:o])   # None: docker sits inside a quoted string
+                lead = "a quoted string" if words is None else _sh_lead_word([*words, "docker"])
+                if i in fed or lead != "docker":
+                    return f"line {i}: in " + ("a heredoc body" if i in fed else lead)
+    return ""
+
+
+def _ci_job_check(root: Path, head: str, p: str, sc: str, k: str, text: str, kinds: set) -> list[str]:
+    if k != "docker-run":
+        return [f"{head}: a ci-job row is kind docker-run only"]
+    out = []
+    if kinds - {"docker-run"}:
+        out.append(f"{head}: {sc} also holds {', '.join(sorted(kinds - {'docker-run'}))}: that leaves the CI job")
+    picks = _host_picks(p, sc, text)
+    if picks or _docker_away(p, text):
+        out.append(f"{head}: {p} chooses where docker runs ({(picks or ['DOCKER_HOST / --host'])[0]}): a ci-job container "
+                   f"runs on the job's own runner")
+    carried = _docker_carried(p, sc, text)
+    if carried:
+        out.append(f"{head}: docker is not the command itself ({carried}): what runs it may be another machine")
+    if not _ci_runs(root, p):
+        out.append(f"{head}: no workflow or action under .github/ runs {p} (nor a script beside it that names it)")
+    return out
+
+
 def class_findings(root: Path, rows: list, sites: list) -> list[str]:
     """Findings for classed rows that fail their class check (ROW_CLASSES)."""
     out = []
@@ -3969,6 +4170,8 @@ def class_findings(root: Path, rows: list, sites: list) -> list[str]:
             out += _control_check(head, p, sc, k, texts[p], kinds[(p, sc)], sorted(site_lines[(p, sc, k)]))
         elif cls == "safety-drill":
             out += _safety_drill_check(root, head, p, sc, k, texts[p])
+        elif cls == "ci-job":
+            out += _ci_job_check(root, head, p, sc, k, texts[p], kinds[(p, sc)])
         elif cls == "fixed-host":
             why = " ".join(str(r["reason"]).split())
             out += _fixed_host_check(head, p, sc, k, texts[p], kinds[(p, sc)], why, said[why])
@@ -4129,7 +4332,7 @@ def lint(root: Path, allowlist: Path, today: dt.date, only: set | None = None) -
     marker_findings += probe_findings
     sites = [x for x in sites if not (x[2] == "ssh" and (x[0], x[1]) in readprobe)]
     no_row = no_row_sites(root, sites)
-    sites = [x for x in sites if x not in no_row]
+    sites = [x for x in sites if x not in no_row and x[:3] not in ALLOWED_SITES]
     # Prism 64813682c743: findings about the allowlist name the SELECTED file (repo-relative), never the constant
     # default: the owner split attributes a duplicate-row finding to its path, and --allowlist may pick another file.
     try:
@@ -5055,10 +5258,23 @@ CP_WRAP_SH = ("#!/bin/bash\nretry() { local n=0; until \"$@\"; do n=$((n+1)); [ 
               "chrt -i 0 ssh -o BatchMode=yes h3 job\n"
               "/usr/bin/flock -w 5 /tmp/l nice -n 10 ssh -o BatchMode=yes h4 job\n"
               "retry ssh -o BatchMode=yes h5 job\n")
+PH_HELP = ("#!/bin/sh\nif [ \"$u\" != 0 ]; then\n    cat >&2 <<EOF\nDon't use --user $u. Start as root:\n\n"
+           "    docker run -e PUID=\\$(id -u) -e PGID=\\$(id -g) ...\nEOF\n    exit 1\nfi\n")
 FH_SSH = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', 'nas', cmd])\n"
 FH_PICK = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', choose_host(), cmd])\n"
 FH_UNIT = "#!/bin/bash\nsystemd-run --unit=census /bin/bash ./census.sh loop\n"
 FH_WHY = "lists the backup folders of the NAS; the folders are only there"
+CJ_SH = "#!/bin/bash\nsmoke() {\n  docker run --rm img true\n}\n"
+CJ_WF = "jobs:\n  a:\n    steps:\n      - run: scripts/ci/smoke.sh img\n"
+CJ_STEP = "jobs:\n  a:\n    steps:\n      "
+CJ_ACTION = "runs:\n  steps:\n    - run: |\n        set -eu\n        python3 scripts/ci/build.py --x\n"
+CJ_HOP = {"scripts/ci/smoke.sh": CJ_SH, "scripts/ci/pack.sh": "#!/bin/bash\n. \"$HERE/smoke.sh\"\n",
+          "scripts/ci/build.py": "CMD = ['bash', 'scripts/ci/pack.sh']\n", ".github/actions/b/action.yml": CJ_ACTION}
+CJ_PATHS = "on:\n  push:\n    paths:\n      - scripts/ci/smoke.sh\n# run: scripts/ci/smoke.sh\nkey: ${{ hashFiles('a', 'scripts/ci/smoke.sh') }}\n"
+CJ_KEY = ("jobs:\n  a:\n    steps:\n      - run: echo ${{ hashFiles('scripts/ci/smoke.sh') }}\n      - uses: actions/cache@v4\n"
+          "        with:\n          key: ${{ hashFiles('scripts/ci/smoke.sh') }}\n          path: |\n            scripts/ci/smoke.sh\n")
+CJ_PY = "import subprocess\n\ndef smoke():\n    subprocess.run(['docker', 'run', 'img'])\n"
+AS_RELEASE = "import subprocess\n\ndef dispatch_desktop_build(tag):\n    subprocess.run(['gh', 'workflow', 'run', 'x.yml'])\n"
 RC_OWN_ALLOC = "import subprocess\nimport ci_authority\n\ndef ssh(alias, script):\n    return subprocess.run(['ssh', alias, script])\n"
 RC_OWN_ALLOC_NONE = "import subprocess\n\ndef ssh(alias, script):\n    return subprocess.run(['ssh', alias, script])\n"
 # t_6e5d04b6: detach forms the timeout does not bound (ssh -f backgrounds the client; at / batch queue the job)
@@ -5211,6 +5427,58 @@ def _selftest(scratch: Path) -> int:
         ("Prism r2: echo \"$(ssh h ...)\" is RED", {"e.sh": PR2_ECHO_SUBST}, [], 1),
         ("admit in ANOTHER function does not gate (same-scope rule) -> RED", {"a.py": ADMIT_ELSEWHERE}, [], 1),
         ("bash ALLOC_RESERVATION from alloc-admit in scope is GREEN", {"pool.sh": GATED_DOCKER}, [], 0),
+        *((f"t_b812e37e: ci-job {what} is {'RED' if rc else 'GREEN'}", files,
+           [crow("scripts/ci/smoke.sh", "smoke", "docker-run", "ci-job")], rc) for what, files, rc in (
+            ("script a workflow runs", {"scripts/ci/smoke.sh": CJ_SH, ".github/workflows/w.yml": CJ_WF}, 0),
+            ("script an action reaches through two scripts beside it", CJ_HOP, 0),
+            ("script no workflow runs", {"scripts/ci/smoke.sh": CJ_SH, ".github/workflows/w.yml": "jobs: {}\n"}, 1),
+            ("script only a path filter, a comment and hashFiles name",
+             {"scripts/ci/smoke.sh": CJ_SH, ".github/workflows/w.yml": CJ_PATHS}, 1),
+            ("script only a cache step names", {"scripts/ci/smoke.sh": CJ_SH, ".github/workflows/w.yml": CJ_KEY}, 1),
+            ("container on another docker host", {"scripts/ci/smoke.sh": CJ_SH.replace("  docker", "  DOCKER_HOST=$h docker"),
+                                                  ".github/workflows/w.yml": CJ_WF}, 1))),
+        *((f"t_b812e37e: ci-job python argv {opt or 'with no docker option'} is {'RED' if rc else 'GREEN'}",
+           {"scripts/ci/smoke.py": CJ_PY.replace("'run'", opt + "'run'"),
+            ".github/workflows/w.yml": CJ_WF.replace("scripts/ci/smoke.sh", "python3 scripts/ci/smoke.py")},
+           [crow("scripts/ci/smoke.py", "smoke", "docker-run", "ci-job")], rc) for opt, rc in (
+            ("", 0), ("'--debug', ", 0), ("'--host', 'tcp://b:2375', ", 1), ("'-H=tcp://b:2375', ", 1), ("'--debug', '-H', h, ", 1),
+            # Prism a30af80e51fa: an option with an operand before the host flag hid it
+            ("'--log-level', 'info', ", 0), ("'--log-level', 'info', '--host', 'ssh://b', ", 1), ("'-l', lv(a, b), '-c', 'b', ", 1))),
+        *((f"t_b812e37e: ci-job shell `{run.strip()}` is {'RED' if rc else 'GREEN'}",
+           {"scripts/ci/smoke.sh": CJ_SH.replace("docker run --rm img true", run), ".github/workflows/w.yml": CJ_WF},
+           [crow("scripts/ci/smoke.sh", "smoke", "docker-run", "ci-job")], rc) for run, rc in (
+            ("docker --log-level info run img", 0), ("docker --log-level info --host ssh://b run img", 1),
+            ("docker --log-level \"$L V\" -Hssh://b run img", 1), ("docker -l info \\\n    --context b run img", 1),
+            # Prism 36f73fcbffc4: docker has to be the command itself
+            ("sudo -E docker run img", 0), ("id=$(docker run -d img)", 0), ("ssh pool-box 'docker run img'", 1),
+            ("$SSH pool-box docker run img", 1), ("$SSH pool-box bash <<EOF\ndocker run img\nEOF", 1))),
+        *((f"t_b812e37e: ci-job python `{call}` is {'RED' if rc else 'GREEN'}",
+           {"scripts/ci/smoke.py": CJ_PY.replace("['docker', 'run', 'img']", call),
+            ".github/workflows/w.yml": CJ_WF.replace("scripts/ci/smoke.sh", "python3 scripts/ci/smoke.py")},
+           [crow("scripts/ci/smoke.py", "smoke", "docker-run", "ci-job")], rc) for call, rc in (
+            ("'docker run --rm img', shell=True", 0), ('"ssh pool-box \'docker run --rm img\'", shell=True', 1),
+            ("f'{SSH} pool-box docker run img', shell=True", 1))),
+        # Prism 2e10306bb1b8: only a command of a real step runs the script
+        *((f"t_b812e37e: ci-job workflow with {what} is {'RED' if rc else 'GREEN'}",
+           {"scripts/ci/smoke.sh": CJ_SH, ".github/workflows/w.yml": CJ_STEP + step},
+           [crow("scripts/ci/smoke.sh", "smoke", "docker-run", "ci-job")], rc) for what, step, rc in (
+            ("the script in a trailing comment", "- run: echo skipped # bash scripts/ci/smoke.sh\n", 1),
+            ("the script in a trailing comment of a block", "- run: |\n          echo skipped  # bash scripts/ci/smoke.sh\n", 1),
+            ("an env key named run", "- env:\n          run: scripts/ci/smoke.sh\n        run: echo no\n", 1),
+            ("a run: line inside another step's text", "- with:\n          script: |\n            run: scripts/ci/smoke.sh\n", 1),
+            ("the script as an argument of echo", "- run: echo bash scripts/ci/smoke.sh\n", 1),
+            ("a syntax check only", "- run: bash -n scripts/ci/smoke.sh\n", 1),
+            ("a named step and a pipe", "- name: x  # y\n        run: |  # z\n          set -eu\n          if ! bash scripts/ci/smoke.sh | tee log; then exit 1; fi\n", 0),
+            ("a quoted run", "- run: \"X=1 ./scripts/ci/smoke.sh a\"  # y\n", 0),
+            ("a folded run", "- run: >-\n          scripts/ci/smoke.sh\n          a\n", 0))),
+        ("t_b812e37e: ci-job function that also uses ssh is RED",
+         {"scripts/ci/smoke.sh": CJ_SH.replace("}", "  ssh pool-x9 'make all'\n}"), ".github/workflows/w.yml": CJ_WF},
+         [crow("scripts/ci/smoke.sh", "smoke", "docker-run", "ci-job"), row("scripts/ci/smoke.sh", "smoke", "ssh")], 1),
+        ("t_b812e37e: a ci-job row of kind ssh is RED", {"scripts/ci/go.py": UNGATED_PY_SSH},
+         [crow("scripts/ci/go.py", "go", "ssh", "ci-job")], 1),
+        ("t_b812e37e: a site of ALLOWED_SITES needs no row", {"scripts/release.py": AS_RELEASE}, [], 0),
+        ("t_b812e37e: the same call under another name is RED",
+         {"scripts/release.py": AS_RELEASE.replace("dispatch_desktop_build", "other")}, [], 1),
         ("python alloc_client.admit -> env ALLOC_RESERVATION is GREEN", {"go.py": GATED_PY}, [], 0),
         ("r3: argv rebound AFTER the spawn does not hide it (cmd = ['echo']) -> RED", {"l.py": PR3_LATE_ARGV}, [], 1),
         ("r3: env carrying ALLOC_RESERVATION then env = {} does not gate -> RED", {"o.py": PR3_ENV_OVERWRITE}, [], 1),
@@ -5773,6 +6041,18 @@ def _selftest(scratch: Path) -> int:
         ("t_667c1690: safety-drill row whose function picks its host is RED",
          {"scripts/x-restore-drill.py": RC_SD_PICK, "config/backup-lanes.json": RC_SD_REG},
          [crow("scripts/x-restore-drill.py", "ssh", "ssh", "safety-drill")], 1),
+        ("t_7d8de899: docker run in a help text printed to stderr is no spawn -> GREEN", {"h.sh": PH_HELP}, [], 0),
+        ("t_7d8de899: the same with a quoted delimiter and the redirect last -> GREEN",
+         {"h.sh": PH_HELP.replace(">&2 <<EOF", "<<'EOF' >&2").replace("\\$(", "$(")}, [], 0),
+        *((f"t_7d8de899: the same text is RED when it can run: {opener}", {"h.sh": PH_HELP.replace("cat >&2 <<EOF", opener)}, [], 1)
+          for opener in ("cat <<EOF", "cat > /tmp/x.sh <<EOF", "cat <<EOF | sh", "sh >&2 <<EOF", "ssh nas cat >&2 <<EOF")),
+        ("t_7d8de899: an unescaped $( .. ) in the printed text runs -> RED",
+         {"h.sh": PH_HELP.replace("Start as root:", "Up: $(\nssh ci-box job\n)")}, [], 1),
+        ("t_7d8de899: a spawn after the printed text is RED", {"h.sh": PH_HELP + "docker run img\n"}, [], 1),
+        ("t_7d8de899: a printed-text opener inside another heredoc's body hides nothing after it -> RED",
+         {"h.sh": "#!/bin/sh\npython3 - <<'PY'\ncat >&2 <<EOF\nPY\ndocker run img\n"}, [], 1),
+        ("t_7d8de899: a method named open_session is no spawn -> GREEN",
+         {"s.py": "def go(store, launch):\n    return store.open_session(launch)\n"}, [], 0),
         ("t_915772da: fixed-host rows with their own reasons are GREEN (command not visible, no bound; systemd-run)",
          {"f.py": FH_SSH, "u.sh": FH_UNIT},
          [frow("f.py", "ask", "ssh", FH_WHY), frow("u.sh", "<top>", "systemd-run", FH_WHY + " (unit)")], 0),

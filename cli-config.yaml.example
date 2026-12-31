@@ -470,6 +470,9 @@ model:
 #   warm_refusal_ab_pct: 50       # % of sessions (lineage hash) in the warm-seat refusal arm (§4.4)
 #   local_relay_restart_wait_s: 20  # connection error on a 127.0.0.1/localhost base_url: wait up to N s
 #                                   # for the relay port to come back, retry the SAME model; 0 = off
+#   context_rejection_fallback: true  # a route that refuses a request as too large under half its window,
+#                                   # after one compression that did not help: use the next fallback, and
+#                                   # stay there until the conversation is compacted or the model changed
 
 # Stale worktree sweep (startup of `hermes -w` + every 6h from the cron ticker, over
 # every repo Hermes created a worktree in). With archive_dirty on, idle dirty/unpushed trees are archived to
@@ -2476,6 +2479,9 @@ auth:
 # Update Behavior
 # =============================================================================
 updates:
+  # true = an administrator installs updates on this host: /update in any chat says so and
+  # starts nothing. Set it in the root config; it covers every profile. `hermes update` still runs.
+  managed: false
   # Disable passive CLI/banner update checks with `hermes config set updates.check false`.
   # Explicit `hermes update --check` and `hermes update` remain available.
   check: true

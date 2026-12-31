@@ -28,11 +28,16 @@ import stat
 import time
 import uuid
 from collections.abc import Collection, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
+from gateway.run_exit_backstop import exit_after_transcripts
+from hermes_cli.config_effective import load_user_config_effective
+from persistence import ProfileScope
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +214,72 @@ def writing_outside_a_turn(home: Path, session_id: str) -> Iterator[Outside]:
             _note_outside(home, session_id, found)
 
 
+def home_of(persistence: Any) -> Path:
+    """The profile home *persistence*, a store's handle, is of: where the hand-over's files of its sessions are.
+    A handle that names no profile is of the current home."""
+    scope = getattr(persistence, "scope", None)
+    return Path(scope.profile_dir) if isinstance(scope, ProfileScope) else get_hermes_home()
+
+
+def switched_on(home: Path) -> bool:
+    """Whether ``placement.sessions`` is ``fabric`` in the config of the profile *home* is of. A config that
+    cannot be read is off. The writers that ask (an observed message, `/merge`, a message a restart recovers,
+    `/new`) do, when it is off, exactly what they did before a chat could be placed."""
+    try:
+        return sessions_mode(load_user_config_effective(Path(home) / "config.yaml")) == FABRIC
+    except Exception:   # health: allow BLE001 -- whatever the read raised: off, and the caller writes as before
+        logger.debug("host pin: the config of %s could not be read; placement counts as off", home, exc_info=True)
+        return False
+
+
+def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Outside:
+    """Append *message*, which no turn wrote (a `/merge` fold, a message a restart recovers), to *persistence*'s
+    transcript of *session_id*. Off (``switched_on`` of the home that store is of): the append and nothing else.
+    On: inside ``writing_outside_a_turn`` of that home, its profile's, whichever profile is bound here (a handle
+    that names no profile is of the current home). Raises only when the message was not written: once it is, a
+    note that fails is logged, and the caller must not take the write for one that did not happen. Blocking."""
+    try:
+        home = home_of(persistence)
+        on = switched_on(home)
+    except Exception:   # health: allow BLE001 -- the home cannot be told: the write goes on as before
+        on = False
+    if not on:
+        persistence.messages.append(session_id, message)
+        return Outside()
+    found, wrote = Outside(), False
+    try:
+        with writing_outside_a_turn(home, session_id) as found:
+            persistence.messages.append(session_id, message)
+            wrote = True
+    except OSError:
+        if not wrote:
+            raise
+        logger.exception("fabric: a message of session %s is written; what the chat is owed of it was not noted",
+                         session_id)
+    return found
+
+
+_late_notes: Optional[ThreadPoolExecutor] = None    # one thread, made at the first late note
+
+
+def note_when_free(home: Path, session_id: str) -> None:
+    """A message that is no turn's was written into the gateway's transcript of *session_id* on a thread that may
+    not wait for ``mirror_lock`` (the event loop), and the lock was held: what the chat is owed of it is noted on
+    a thread that waits. That thread writes no message and starts nothing; a gateway that stops waits for it as
+    for its transcript writes (``run_exit_backstop.exit_after_transcripts``)."""
+    global _late_notes
+
+    def note() -> None:
+        try:
+            with mirror_lock(home):
+                _note_outside(home, session_id, Outside())
+        except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
+            logger.exception("fabric: what session %s is owed of an observed message was not noted", session_id)
+    if _late_notes is None:
+        _late_notes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fabric-observed")
+    exit_after_transcripts([_late_notes.submit(note)])
+
+
 def _note_outside(home: Path, session_id: str, found: Outside) -> None:
     note_mirrored(home, session_id)
     found.unseen_on = _on_pool_computer(home, session_id)
@@ -263,6 +334,11 @@ class PinnedHostUnavailable(RuntimeError):
     def __init__(self, host: str):
         super().__init__(failure_line(host))
         self.host = host
+
+
+class PinAskRefused(RuntimeError):
+    """The allocator refused the ask for a reason no wait changes (it does not know this caller's token). Nothing
+    ran; ``str()`` is the user's line. ``admit`` does not wait on it."""
 
 
 class PinWaitCancelled(RuntimeError):
@@ -374,7 +450,8 @@ def admit(request: Mapping[str, Any], pin: Optional[str], ask: Callable[[Mapping
     With a pin, every ask names the pinned computer and only an answer naming it is accepted. A refusal, an
     allocator that cannot be reached and a grant on any other computer (handed back through *release*) all count
     as "not answering": the start waits, asking again, until *wait_s* has passed, then raises
-    :class:`PinnedHostUnavailable`. Blocking: call it off the event loop.
+    :class:`PinnedHostUnavailable`. An *ask* that raises :class:`PinAskRefused` is not waited on. Blocking: call
+    it off the event loop.
     """
     if not pin:
         return ask(request)
@@ -384,6 +461,8 @@ def admit(request: Mapping[str, Any], pin: Optional[str], ask: Callable[[Mapping
         answer = None
         try:
             answer = ask(asked)
+        except PinAskRefused:
+            raise
         except Exception:  # unreachable or refused: the pinned start waits, it never falls back
             logger.debug("host pin: the allocator ask for %s failed", pin, exc_info=True)
         host = _answer_host(answer)

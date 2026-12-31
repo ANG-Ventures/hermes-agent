@@ -95,7 +95,8 @@ async def test_resume_shows_the_turns_a_compression_archived(tmp_path, monkeypat
 async def test_cli_undo_prefix_keeps_the_summary_after_a_rotated_compression(tmp_path, monkeypatch):
     """``GatewaySessionStore.rewind_user_turn`` and ``/compress`` take the live rows as the CLI's history:
     the prefix before the newest user turn holds the summary the store keeps active (review of #140971)."""
-    from session_rules.turns import history_before_user_originated_turn, user_indices
+    from session_rules.origin import user_indices
+    from session_rules.turns import history_before_user_originated_turn
     authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
     db = authority.persistence
     _append(db, physical, 'OLD_Q', 'OLD_A', 'TAIL_Q', 'TAIL_A')

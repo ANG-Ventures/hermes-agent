@@ -11,13 +11,14 @@ from contextvars import ContextVar
 from gateway import wake_kind as wakes
 from persistence.authority.admissions import AdmissionFacts, SteerTransfers, TurnRows
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
 
 
-#: ``[turn id]`` of the executing admission until its agent takes it (``run_as_claimed``).
+#: ``[turn id]`` of the executing admission until its agent takes it (``run_claimed_turn``).
 claimed_turn: ContextVar[list | None] = ContextVar("claimed_turn", default=None)
 
 # An automation identity's first part -> wake kind, where the producer stamped none on the event.
@@ -104,10 +105,10 @@ def run_as_claimed(agent, message, kwargs):
     from agent.turn_context import input_origin
     from gateway.session_context import _SESSION_TURN_EVENT
     with input_origin(agent, event_origin(_SESSION_TURN_EVENT.get())):
-        return _run_claimed_turn(agent, message, kwargs)
+        return run_claimed_turn(agent, message, kwargs)
 
 
-def _run_claimed_turn(agent, message, kwargs):
+def run_claimed_turn(agent, message, kwargs):
     """The turn's ``run_conversation``, under the id its claim recorded. An id serves one run: a second run of the
     same admission gets its own, as today. An agent that could not reserve the id has not started, so the turn runs
     without it."""
@@ -119,7 +120,7 @@ def _run_claimed_turn(agent, message, kwargs):
     turn_id = held.pop()
     try:
         return agent.run_conversation(message, turn_id=turn_id, **kwargs)
-    except (DuplicateTurnIdError, OSError, sqlite3.Error):
+    except (DuplicateTurnIdError, OSError, sqlite3.Error, PersistenceError):
         if turn_id in (getattr(agent, '_relay_pending_turn_id', None), getattr(agent, '_current_turn_id', None)):
             raise
         logger.warning('Turn %s could not reserve its id; it runs under another one', turn_id, exc_info=True)

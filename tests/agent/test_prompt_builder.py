@@ -198,7 +198,7 @@ class TestDynamicContextFileCap:
 
 class TestParseSkillFile:
     def test_prepared_headers_are_one_shot_and_revalidated(self, monkeypatch, tmp_path):
-        from agent import prompt_builder as pb
+        from agent import prompt_builder as pb, skill_parse_cache
 
         monkeypatch.setattr(pb, "_BOOT_HEADERS", {})
         monkeypatch.setattr(pb, "_FIRST_INDEX_BUILD", threading.Event())
@@ -211,7 +211,8 @@ class TestParseSkillFile:
             path.write_text(old, encoding="utf-8-sig", newline="\r\n")
         real = pb.parse_frontmatter
         calls = []
-        monkeypatch.setattr(pb, "parse_frontmatter", lambda text: calls.append(text) or real(text))
+        for module in (pb, skill_parse_cache):
+            monkeypatch.setattr(module, "parse_frontmatter", lambda text: calls.append(text) or real(text))
         checks = []
         monkeypatch.setattr(pb, "skill_matches_apps", lambda meta: checks.append(meta) or False)
         pb.warm_skill_headers(lambda: False)
@@ -340,7 +341,7 @@ class TestParseSkillFile:
         skill_file = tmp_path / "SKILL.md"
         long_desc = "A" * 100
         skill_file.write_text(f"---\ndescription: {long_desc}\n---\n")
-        _, _, desc = _parse_skill_file(skill_file)
+        _, desc = _parse_skill_file(skill_file)
         assert len(desc) <= 60
         assert desc.endswith("...")
 
@@ -354,9 +355,8 @@ class TestParseSkillFile:
 
         monkeypatch.setattr(type(skill_file), "read_text", boom)
         with caplog.at_level(logging.DEBUG, logger="agent.prompt_builder"):
-            is_compat, frontmatter, desc = _parse_skill_file(skill_file)
+            frontmatter, desc = _parse_skill_file(skill_file)
 
-        assert is_compat is True
         assert frontmatter == {}
         assert desc == ""
         assert "Failed to parse skill file" in caplog.text

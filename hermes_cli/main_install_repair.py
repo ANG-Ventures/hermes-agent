@@ -249,6 +249,16 @@ def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
             pass  # still locked or in use — try again next run
 
 
+def _report_skipped_check(kind: str, exc: Exception) -> None:
+    """One terminal line naming the check and the module or error class; the error's text goes to the log only."""
+    module = exc.name if isinstance(exc, ImportError) else None
+    print(f"  ⚠ Check for missing {kind} packages skipped: "
+          + (f"cannot import {module}" if module else type(exc).__name__))
+    # No handler means file logging could not start: lastResort would put the error's text on the terminal.
+    if logger.hasHandlers():
+        logger.warning("configured-%s dependency check skipped: %s", kind, exc)
+
+
 def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
     """Check configured platforms/MCP in the fresh, selected update-build child.
 
@@ -277,7 +287,8 @@ def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
                 missing.append((entry.label, entry.install_hint or "Run `hermes setup` to install support.",
                                 entry.name))
     except Exception as exc:
-        logger.debug("configured-platform dependency check skipped: %s", exc)
+        # Rows found before the failure still count; the user must know the rest were not checked.
+        _report_skipped_check("platform", exc)
     try:
         import importlib.util
         from hermes_cli.config import load_config_readonly
@@ -285,7 +296,7 @@ def _configured_features_missing_deps() -> list[tuple[str, str, str]]:
         if (load_config_readonly().get("mcp_servers") or {}) and importlib.util.find_spec("mcp") is None:
             missing.append(("MCP servers", "Run `hermes pm install` to install MCP support.", "mcp"))
     except Exception as exc:
-        logger.debug("configured-MCP dependency check skipped: %s", exc)
+        _report_skipped_check("MCP", exc)
     return missing
 
 

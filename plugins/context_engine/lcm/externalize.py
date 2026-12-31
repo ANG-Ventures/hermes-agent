@@ -935,7 +935,7 @@ def reassign_externalized_payloads(
     return moved
 
 
-def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes_home: str = "") -> int:
+def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes_home: str = "", still_deleted) -> int:
     """Delete the payload files of these sessions. Only the session named in a file can open it (``lcm_describe``,
     ``lcm_expand``), so no other chat loses anything. Reads the head of every file in the folder.
 
@@ -948,7 +948,9 @@ def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes
                     len(session_ids), storage_dir)
         return 0
     removed = 0
-    for path in storage_dir.glob("*.json"):
+    paths = list(storage_dir.glob("*.json"))
+    session_ids = still_deleted(session_ids)  # after the listing: a chat that comes back now writes files not in it
+    for path in paths:
         if not _PAYLOAD_FILENAME_RE.fullmatch(path.name) or not path.is_file():  # opening a pipe waits for a writer
             continue
         try:

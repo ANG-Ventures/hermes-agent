@@ -18,6 +18,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from session_rules.origin import reader_batch
+
 logger = logging.getLogger(__name__)
 
 
@@ -216,7 +218,9 @@ def _prefill_from_tail(tail: Optional[Dict[str, Any]]) -> Optional[str]:
                 user_originated_turn_view,
             )
 
-            if is_compaction_summary_message(tail):
+            from session_rules.origin import reader
+            facts = reader(tail)
+            if is_compaction_summary_message(tail) or (facts and facts.mode == "on"):
                 live = user_originated_turn_view(tail)
                 if isinstance(live, dict):
                     live_content = live.get("content")
@@ -322,6 +326,7 @@ def tail_preview(session_id: str, max_len: int = 240, *, db: Any = None) -> Dict
     }
 
 
+@reader_batch()
 def plan_undo(
     msgs: list[dict[str, Any]], n: int
 ) -> tuple[Optional[int], Optional[dict[str, Any]], bool]:

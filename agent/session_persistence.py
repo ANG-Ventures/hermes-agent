@@ -27,10 +27,12 @@ from agent.message_metadata import (
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
 from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
+from session_rules.shared_turns import SHARED_TURN, mark_shared, shared_mark
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
-    MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, uid_list, _durable_content, _is_ephemeral_scaffolding,
+    INFLIGHT_TASK_RESTATEMENT, MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, turn_row_index, uid_list, _durable_content,
+    _is_ephemeral_scaffolding,
 )
 from agent.transcript_repair import sync_flushed_message_markers
 from persistence.conversation.messages import NewMessage, RowDisposition
@@ -335,15 +337,86 @@ def _origin_spans_apart(agent, batch_rows: list[dict], batch_msgs: list[dict]) -
             _set_origin_spans(msg, spans)
 
 
+def _store_opener_mark(agent, messages: list[dict]) -> None:
+    """Store whether the running turn is a shared one (session_rules/shared_turns.py) on the row that opened it. The write
+    of new rows is not enough: the row may be stored before (a surface wrote it at submit, or words of a shared chat
+    joined the turn later), and a compaction puts a copy in its place. So it is found by the turn's uid."""
+    mark = vars(agent).get("_opener_mark")
+    if mark is None:
+        return
+    rows = _opener_rows(messages, vars(agent).get("_current_turn_message_uid"), mark)
+    landed, first = bool(rows), None
+    for row in rows:
+        if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
+            mark_shared(row, mark)
+        try:
+            stored = _stored_row_id(agent, row)
+        except Exception:
+            logger.warning("the row that opened the turn was not looked up", exc_info=True)
+            return
+        landed = stored is not None and _merge_row_metadata(agent, stored, {SHARED_TURN: shared_mark(row)}) and landed
+        first = stored if row is rows[0] else first
+    if mark and first is not None:
+        landed = _mark_stored_behind(agent, first) and landed
+    if landed:
+        agent._opener_mark = None
+
+
+def _mark_stored_behind(agent, first: int) -> bool:
+    """A compaction may have written "private" on a stored row of the running turn that no dict stands for any more: the
+    repair joins a tool call to the summary before it. So the active rows behind *first* are read too."""
+    verbs = _user_row_verbs(agent)
+    try:
+        behind = [row_id for row_id in verbs.active_message_ids(agent.session_id) if row_id > first]
+        private = [row.id for row in verbs.get_messages_by_ids(agent.session_id, behind)
+                   if (row.display_metadata or {}).get(SHARED_TURN) is False] if behind else []
+    except Exception:
+        logger.warning("the stored rows of a shared turn were not read", exc_info=True)
+        return False
+    return all([_merge_row_metadata(agent, row_id, {SHARED_TURN: True}) for row_id in private])
+
+
+def _opener_rows(messages: list[dict], turn_uid: Any, mark: bool) -> list[dict]:
+    """The rows that hold the words the running turn opened with. A compaction inside the turn puts them in its summary;
+    it may also restate the request in a row behind that summary, and a mark there does not reach back. It may have
+    written "private" on a row it kept behind them (``mark_rewritten``), where a mark before it ends: the rows with a mark
+    are among them, whatever it says now, so that a write that failed is made again."""
+    index = turn_row_index(messages, turn_uid)
+    if not mark:
+        return messages[index:index + 1] if index >= 0 else []
+    start = index
+    if index < 0 or (messages[index].get("display_metadata") or {}).get(INFLIGHT_TASK_RESTATEMENT):
+        start = next((at for at in reversed(range(index if index >= 0 else len(messages)))
+                      if isinstance(messages[at], dict) and messages[at].get(COMPRESSED_SUMMARY_METADATA_KEY)), index)
+    if start < 0:
+        return []
+    return [row for at, row in enumerate(messages[start:], start) if at in (start, index) or shared_mark(row) is not None]
+
+
+def _stored_row_id(agent, row: dict) -> Optional[int]:
+    """The active stored row of *row*: a user row by its uid, else (a summary may have none) by its row id."""
+    verbs = _user_row_verbs(agent)
+    find, uid = getattr(verbs, "active_user_row_by_message_uid", None), message_uid_or_none(row)
+    if row.get("role") == "user" and callable(find) and uid and (found := find(agent.session_id, uid)):
+        return found[0]
+    find, row_id = getattr(verbs, "resolve_active_row_id", None), row.get("_row_id") or row.get("_db_persisted_row_id")
+    return find(agent.session_id, row_id) if callable(find) and row_id else None
+
+
 def _merge_origin_spans(agent, row_id: Any, spans: Optional[list]) -> bool:
     """Merge a layout into its stored row (``None`` removes the stored one); whether it landed."""
+    return _merge_row_metadata(agent, row_id, {ORIGIN_SPANS: spans})
+
+
+def _merge_row_metadata(agent, row_id: Any, patch: dict[str, Any]) -> bool:
+    """Merge *patch* into a stored row's ``display_metadata``; whether it landed."""
     merge = getattr(_user_row_verbs(agent), "merge_message_display_metadata", None)
     if not isinstance(row_id, int) or not callable(merge):
         return False
     try:
-        return bool(merge(agent.session_id, row_id, display_kind=None, display_metadata={ORIGIN_SPANS: spans}))
+        return bool(merge(agent.session_id, row_id, display_kind=None, display_metadata=patch))
     except Exception:
-        logger.warning("origin spans of row %s were not stored", row_id, exc_info=True)
+        logger.warning("%s of row %s was not stored", "/".join(patch), row_id, exc_info=True)
         return False
 
 
@@ -1313,6 +1386,7 @@ class SessionPersistenceMixin:
                 batch_rows, batch_msgs = _db_flush_collect(self, messages, conversation_history, replay)
             with timed(self, "write"), _origin_spans_apart(self, batch_rows, batch_msgs):
                 _db_flush_write(self, batch_rows, batch_msgs, messages)
+            _store_opener_mark(self, messages)
             _record_turn_output_uids(self, batch_msgs)
             self._session_row_replay_pending = None
             # Markers are now the sole truth; reset the one-shot seed so no id() outlives this flush.

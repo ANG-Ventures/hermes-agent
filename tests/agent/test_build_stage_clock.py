@@ -138,10 +138,11 @@ class TestPromptBuild:
         for stage in ("identity", "guidance", "env_probe", "coding", "context_files", "memory", "plugins", "tail"):
             _stage_field(lines[0], stage)
 
-    def test_fast_prompt_build_logs_nothing(self, caplog, prompt_env, clock):
+    def test_a_fast_prompt_build_is_logged_too(self, caplog, prompt_env, clock):
+        """With the slow ones alone nobody could tell how many of all builds were slow (t_23b7c3c2)."""
         caplog.set_level(logging.INFO, logger=_LOGGER)
         build_system_prompt_parts(_make_agent(session_id="fast"))
-        assert _phase_lines(caplog, "prompt_build_stages") == []
+        assert len(_phase_lines(caplog, "prompt_build_stages")) == 1
 
     def test_timer_failures_do_not_change_the_build(self, caplog, prompt_env, monkeypatch):
         # The clock line carries the wall time; pin it so the three builds are byte-comparable.

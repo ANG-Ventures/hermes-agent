@@ -5,6 +5,7 @@ from typing import Callable, TypeVar
 
 from persistence import StoreContention
 from persistence.conversation.messages import ConversationRequest
+from session_rules.origin import reader_batch
 
 _T = TypeVar("_T")
 
@@ -39,10 +40,11 @@ def model_history(messages) -> list:
     return rows
 
 
-def child_history(persistence, target: str, *, repair: bool) -> list:
-    """The child's OWN conversation (no ancestors), row ids included."""
-    messages = persistence.messages.read_conversation(
-        target, ConversationRequest(repair_alternation=repair, include_row_ids=True))
+def child_history(persistence, target: str, *, repair: bool, home=None) -> list:
+    """The child's OWN conversation (no ancestors), row ids included. *home*: the named profile it belongs to."""
+    with reader_batch(home):
+        messages = persistence.messages.read_conversation(
+            target, ConversationRequest(repair_alternation=repair, include_row_ids=True))
     return model_history(messages) if repair else [m.as_openai_message() for m in messages]
 
 
@@ -58,16 +60,16 @@ def resume_with_prefix(persistence, target: str) -> tuple[list, list, list]:
             [m.as_openai_message() for m in prefix])
 
 
-def read_history(persistence, target: str, *, omit_messages: bool) -> tuple[list, list, list]:
+def read_history(persistence, target: str, *, omit_messages: bool, home=None) -> tuple[list, list, list]:
     """Retire abandoned queue rows on ``persistence``, then restore the model/display projections and the ancestor
     display prefix (model-fed history drops a dangling tool-call tail; display keeps it) as one retryable read. The
     restore reads through ``open_long_read``, so a large transcript never queues on the store's writer mutex; it
-    sees the retirement, which commits before its reader opens."""
+    sees the retirement, which commits before its reader opens. *home*: the named profile the chat belongs to."""
     from persistence_assembly import open_long_read
 
     def read():
         persistence.sessions.retire_undrained_queue_rows(target)
-        with open_long_read(persistence) as reader:
+        with open_long_read(persistence) as reader, reader_batch(home):
             if omit_messages:
                 return child_history(reader, target, repair=True), [], []
             return resume_with_prefix(reader, target)

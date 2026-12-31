@@ -637,7 +637,7 @@ You can also update directly from Telegram, Discord, Slack, WhatsApp, or Teams b
 /update
 ```
 
-This pulls the latest code, updates dependencies, and restarts running gateways. The bot will briefly go offline during the restart (typically 5–15 seconds) and then resume.
+This pulls the latest code, updates dependencies, and restarts running gateways. The bot will briefly go offline during the restart (typically 5–15 seconds) and then resume. Where an administrator installs updates, set `updates.managed: true` in the root `config.yaml`: `/update` then says so and starts nothing.
 
 ### Manual source maintenance and rollback
 

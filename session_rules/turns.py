@@ -23,6 +23,7 @@ from session_rules.recovery import (
 from session_rules.replay_blocks import (
     ORDERED_REPLAY_SIDECARS, carry_into_codex_items, carry_into_ordered_sidecar, resync_ordered_sidecar,
 )
+from session_rules.shared_turns import mark_shared, shared_mark
 from session_rules.tool_result_order import (
     drop_stray_tool_results, order_tool_results_by_call, prune_unanswered_tool_calls,
 )
@@ -580,7 +581,7 @@ def _is_synthetic_compression_user_turn(message: Any) -> bool:
     """Recognize internal user-role rows by content marker (the store drops metadata)."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
-    if _is_context_summary_message(message):
+    if _legacy_summary(message):
         return True
     text = _content_text_for_contains(message.get("content")).strip()
     return text in {
@@ -595,7 +596,7 @@ def _is_synthetic_compression_user_turn(message: Any) -> bool:
     ))
 
 
-def _is_context_summary_message(message: Any) -> bool:
+def _legacy_summary(message: Any) -> bool:
     """Return True for summary handoff messages by metadata or content."""
     if not isinstance(message, dict):
         return False
@@ -618,7 +619,7 @@ def _is_blank_user_turn(message: Any) -> bool:
     """Return whether *message* is an empty, non-summary user-role echo."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
-    if _is_context_summary_message(message):
+    if _legacy_summary(message):
         return False
     content = message.get("content")
     if content is None or (isinstance(content, str) and not content.strip()):
@@ -636,7 +637,7 @@ def _is_blank_user_turn(message: Any) -> bool:
     return all(map(_blank_part, content))
 
 
-def _is_actionable_user_turn(message: Any) -> bool:
+def _legacy_actionable(message: Any) -> bool:
     """Return whether *message* contains user input worth anchoring."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
@@ -644,18 +645,18 @@ def _is_actionable_user_turn(message: Any) -> bool:
     # and must not anchor the tail or seed auto-focus. Mirrors is_user_originated_turn.
     # A /steer row is typed for the renderer and the alternation repair, but it IS human input.
     display_kind = message.get("display_kind")
-    if (display_kind and display_kind != STEER_DISPLAY_KIND) or _is_context_summary_message(message):
+    if (display_kind and display_kind != STEER_DISPLAY_KIND) or _legacy_summary(message):
         return False
     return not _is_blank_user_turn(message)
 
 
-def _strip_context_summary_handoff_message(message: dict[str, Any]) -> Optional[dict[str, Any]]:
+def _legacy_strip(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Drop stale handoff data while preserving merged prior-tail content.
     Returns a copy for non-handoff rows, the unwrapped prior-tail content for merged handoffs
     (delimiter form, or legacy end-marker form), and ``None`` for standalone ones."""
     if not isinstance(message, dict):
         return message
-    if not _is_context_summary_message(message):
+    if not _legacy_summary(message):
         return message.copy()
     content = message.get("content")
 
@@ -712,14 +713,14 @@ def _strip_context_summary_handoff_message(message: dict[str, Any]) -> Optional[
     return None
 
 
-def _is_real_user_turn(message: dict[str, Any]) -> bool:
+def _legacy_real(message: dict[str, Any]) -> bool:
     """Actionable user turn that is not synthetic scaffolding — the row test both index scans share.
 
     Weaker than ``agent.conversation_compression._is_real_user_message``, which also rejects
     metadata-flagged scaffolding this pair cannot see; use that one when the question is
     "is this a genuine inbound user message".
     """
-    return _is_actionable_user_turn(message) and not _is_synthetic_compression_user_turn(message)
+    return _legacy_actionable(message) and not _is_synthetic_compression_user_turn(message)
 
 
 def is_compaction_summary_message(message: Any) -> bool:
@@ -768,16 +769,16 @@ def _handoff_only_content(content: Any) -> Any:
     return projected
 
 
-def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def _split_turn(message: Any, facts=None) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """Split a user row into ``(handoff_only, live_view)``; either may be None; fresh dicts."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return None, None
 
-    is_summary = is_compaction_summary_message(message)
+    is_summary = facts.summary is not None if facts else _legacy_summary(message)
     handoff: Optional[dict[str, Any]] = None
     if is_summary:
         handoff = {
-            "role": "user", "content": _handoff_only_content(message.get("content")),
+            "role": "user", "content": facts.summary if facts else _handoff_only_content(message.get("content")),
             COMPRESSED_SUMMARY_METADATA_KEY: True, "display_kind": "hidden",
         }
         if COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in message:
@@ -790,7 +791,9 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
         # Hidden is the legacy compaction wrapper and doesn't hide an unwrapped human payload; other
         # kinds are synthetic.
         display_kind = message.get("display_kind")
-        candidate = None if display_kind and display_kind != "hidden" else _strip_context_summary_handoff_message(message)
+        if display_kind and display_kind != "hidden":
+            return handoff, None
+        candidate = message.copy() if facts else _legacy_strip(message)
         if candidate is None:
             return handoff, None
     elif message.get("display_kind") and message.get("display_kind") != STEER_DISPLAY_KIND:
@@ -798,6 +801,12 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
     else:
         candidate = message.copy()  # includes a typed /steer row: full user authority
 
+    if facts:
+        from session_rules import origin
+        candidate["content"] = facts.content
+        candidate.pop(ORIGIN, None)
+        if facts.human and not facts.kinds.isdisjoint(origin.HUMAN):
+            origin.stamp(candidate, "steer" if "steer" in facts.kinds else "human")
     for key in (
         COMPRESSED_SUMMARY_METADATA_KEY, COMPRESSED_SUMMARY_HAS_USER_TURN_KEY, MICRO_COMPACT_MARKER_KEY,
         _DB_PERSISTED_MARKER, *(("_row_id",) if is_summary else ()), "display_kind", "display_metadata",
@@ -811,9 +820,68 @@ def split_user_originated_turn(message: Any) -> tuple[Optional[dict[str, Any]], 
         if durable_metadata:
             candidate["display_metadata"] = durable_metadata
     drop_stale_api_content(candidate)
-    if not _is_real_user_turn(candidate):
+    if not (_authored_turn(message, facts) if facts else _legacy_real(candidate)):
         return handoff, None
     return handoff, candidate
+
+
+def _authored_turn(message, facts):
+    kind = message.get("display_kind")
+    return (facts.human and (not kind or kind == STEER_DISPLAY_KIND or (kind == "hidden" and facts.summary is not None))
+            and not _is_blank_user_turn({"role": "user", "content": facts.content}))
+
+
+def _is_context_summary_message(message):
+    from session_rules import origin
+    facts = origin.reader(message)
+    old = _legacy_summary(message)
+    return facts.choose(message, "summary", old, facts.summary is not None) if facts else old
+
+
+def _is_actionable_user_turn(message):
+    from session_rules import origin
+    facts = origin.reader(message)
+    old = _legacy_actionable(message)
+    return facts.choose(message, "actionable", old, _authored_turn(message, facts)) if facts else old
+
+
+def _is_real_user_turn(message):
+    from session_rules import origin
+    facts = origin.reader(message)
+    old = _legacy_real(message)
+    return facts.choose(message, "real", old, _authored_turn(message, facts)) if facts else old
+
+
+def _strip_context_summary_handoff_message(message):
+    from session_rules import origin
+    facts = origin.reader(message)
+    if not facts or facts.mode != "on":
+        return _legacy_strip(message)
+    if facts.summary is None:
+        return message.copy()
+    if not facts.human:
+        return None
+    view = {**message, "content": facts.content}
+    view.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
+    drop_stale_api_content(view)
+    return view
+
+
+def split_user_originated_turn(message):
+    from session_rules import origin
+    facts = origin.reader(message)
+    if not facts:
+        return _split_turn(message)
+    new = _split_turn(message, facts)
+    if facts.mode == "on":
+        return new
+    old = _split_turn(message)
+
+    def shape(pair):
+        return tuple(None if x is None else len(flatten_message_text(x.get("content"))) for x in pair)
+
+    facts.choose(message, "split", shape(old), shape(new))
+    return old
 
 
 def user_originated_turn_view(message: Any) -> Optional[dict[str, Any]]:
@@ -977,11 +1045,14 @@ def shown_without_replay_frame(message: Any, shown: dict[str, Any]) -> dict[str,
 def is_compression_continuation_marker(message: Any) -> bool:
     """A user row that is only the compactor's continuation marker, in either wording: written for the
     model and typed by nobody, so no transcript shows it."""
-    return (
+    from session_rules import origin
+    old = (
         isinstance(message, Mapping) and message.get("role") == "user"
         and _content_text_for_contains(message.get("content")).strip()
         in (COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT)
     )
+    facts = origin.reader(message) if old else None
+    return facts.choose(message, "marker", old, not facts.human) if facts else old
 
 
 def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -993,6 +1064,16 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     reasoning while preserving any real prior-tail content or live user ask
     embedded in the carrier.
     """
+    from session_rules import origin
+    facts = origin.reader(message)
+    if facts:
+        if facts.mode == "shadow":
+            old = _legacy_strip(message) if not is_compression_continuation_marker(message) else None
+            facts.choose(message, "display", old is not None, facts.human)
+        elif not facts.human:
+            return None
+        elif facts.summary is None:
+            return shown_without_replay_frame(message, {**message, "content": facts.content})
     if not isinstance(message, dict) or is_compression_continuation_marker(message):
         return None
     if not is_compaction_summary_message(message):
@@ -1093,6 +1174,8 @@ def record_absorbed_message(
         drop_typed_ask(survivor)
         if survivor.get(ORIGIN) != dropped.get(ORIGIN):
             survivor.pop(ORIGIN, None)
+    if shared_mark(dropped):
+        mark_shared(survivor)
     survivor_uid = message_uid_or_none(survivor)
     dropped_uid = message_uid_or_none(dropped)
     own = uid_list(survivor.get(ABSORBED_MESSAGE_UIDS))
@@ -1968,10 +2051,6 @@ STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 HISTORY_CHANGED = "session history changed before the rewind could be persisted"
 
 
-def user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    return [i for i, m in enumerate(messages) if user_originated_turn_view(m) is not None]
-
-
 def comparison_content(message: dict[str, Any]) -> Any:
     """Project content the way the durable row stores it (flush projection, then the read-side sanitize) so a
     warm row and its durable twin compare equal."""
@@ -1992,4 +2071,3 @@ def is_interrupted_fragment(row) -> bool:
         except ValueError:
             metadata = None
     return row.get("finish_reason") == "interrupted" or (isinstance(metadata, dict) and metadata.get("interrupted") is True)
-

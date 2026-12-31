@@ -236,9 +236,12 @@ async def _write_or_hand_to_owner(profile: Optional[str], fn: Callable, owner_pa
 
 
 def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
-    """Open the profile's storage interface handle, run ``fn(store)``, always close."""
+    """Open the profile's storage interface handle, run ``fn(store)``, always close. The store's readers follow
+    that profile's ``records.message_origin``, not the server's."""
+    from session_rules import origin
+
     def run():
-        with _profile_store(profile, read_only=read_only) as store:
+        with _profile_store(profile, read_only=read_only) as store, origin.reader_batch(_history_profile_home(profile)):
             return fn(store)
     if read_only:
         return run()
@@ -945,7 +948,10 @@ def _is_untyped_scaffold_notice(message) -> bool:
     if not isinstance(message, dict) or message.get("role") != "user" or message.get("display_kind"):
         return False
     content = message.get("content")
-    return isinstance(content, str) and content.lstrip().startswith("[System:")
+    from session_rules import origin
+    old = isinstance(content, str) and content.lstrip().startswith("[System:")
+    facts = origin.reader(message)
+    return facts.choose(message, "web", old, not facts.human and facts.summary is None) if facts else old
 
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:
@@ -960,7 +966,14 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     every retry (``refusing truncation without fallback``). Hide them the same way the
     Desktop collapses other display-only rows; typed notices stay for the timeline.
     """
+    from session_rules import origin
     from agent.compaction_display import project_compaction_message_for_display
+
+    with origin.reader_batch(home):
+        return _project_rows(messages, home, inline_images, project_compaction_message_for_display)
+
+
+def _project_rows(messages, home, inline_images, project_compaction_message_for_display):
     from session_rules.turns import (
         is_compaction_summary_message, is_compression_continuation_marker, steer_display_text, withheld_prompt_text,
     )
