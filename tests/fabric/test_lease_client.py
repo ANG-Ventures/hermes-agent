@@ -296,6 +296,21 @@ def test_only_sessions_the_gateway_confirmed_in_the_last_15_s_are_renewed(world,
     assert sent == [{"host": "ace-ai", "progress_ms": {"alive": progress}}] * 4
 
 
+def test_a_pull_that_hangs_is_renewed_for_ten_minutes_and_then_another_computer_gets_the_session(world, coordinator):
+    """ead0ca28c1c5: nothing ends a pull that waits for a lock, and its renewals kept the session here for good."""
+    a, b = Computer("ace-ai", world, coordinator), Computer("ace-media", world, coordinator)
+    granted = None
+    with a.client.arriving(coordinator.grant("s1", "ace-ai"), a.client.now()):
+        while granted is None and world.real < 900:
+            world.real += 1.0
+            a.second()
+            granted = b.ask("s1", holder_quiet_s=world.real)
+    assert granted and world.real == 600 + 75
+    assert not a.client.may_work("s1") and b.client.may_work("s1")      # the pull came to an end after all
+    a.client.renew_once()
+    assert a.client.sessions() == {}
+
+
 def test_a_gateway_that_confirms_nothing_sends_no_renewal(world, coordinator):
     a = Computer("ace-ai", world, coordinator)
     a.ask("s1")

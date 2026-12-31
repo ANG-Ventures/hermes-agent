@@ -435,10 +435,11 @@ class SessionHost:
             sent_at = self.lease.now() - float(message.get("grant_age_s") or 0.0)
             # Before the grant is adopted: until then the grants file names the grant this computer held the session
             # under last, and the loop sends the rows it still has here under that one. The pull waits for them.
-            pulled = arrive(self.home, session_id, grant["epoch"],
-                            lambda sid: self._pull(sid, bool(message.get("has_history"))), profile_name=self.profile,
-                            replaces=lambda count: self._tell_replaced(session_id, count))
-            self.lease.adopt(grant, sent_at)
+            # It is renewed meanwhile: a chat of 4,000 messages takes a minute to put in.
+            with self.lease.arriving(grant, sent_at):
+                pulled = arrive(self.home, session_id, grant["epoch"],
+                                lambda sid: self._pull(sid, bool(message.get("has_history"))),
+                                profile_name=self.profile, replaces=lambda count: self._tell_replaced(session_id, count))
             # Before the turn spends anything: the holder refuses a frame of a session that showed it no grant, and
             # a short turn ends before the serving loop's next hold. A hold the holder does not take ends it here.
             shown = self.show_holds()
