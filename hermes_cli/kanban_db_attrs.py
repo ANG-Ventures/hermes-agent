@@ -103,10 +103,10 @@ def is_repo(value: str) -> bool:
 
 
 def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool, bool]]:
-    """``(line, top, bullet)`` for each line of a card that can declare something: not one in a code block (fenced or indented),
-    an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item. ``top``: it
-    stands in no list item and is not indented like code. ``bullet``: a list item begins on it. CommonMark says where a block ends, so nothing begun inside a
-    container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
+    """``(line, top, bullet)`` for each line of a card that can declare something: not one in a code block (fenced or
+    indented), an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item.
+    ``top``: it stands in no list item and is not indented like code. ``bullet``: a list item begins on it, and it is
+    no heading. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
     fails: a caller must not take that for a card that declares nothing."""
     lines = (body or "").splitlines()
     if not any(rule.match(line) for line in lines for rule in declarations):
@@ -122,20 +122,22 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str
             hidden.update(range(*token.map))
         elif token.type == "blockquote_open":
             # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
-            hidden.update(i for i in range(*token.map) if indent[i] > 1 or lines[i].lstrip().startswith(">"))
+            hidden.update(i for i in range(*token.map) if indent[i] or lines[i].lstrip().startswith(">"))
             items.append([])   # a heading in the quote says nothing about the item around it
         elif token.type == "list_item_open":
             first, end = token.map
-            items.append([i for i in range(first, end) if i == first or indent[i] > 1])   # so was this one
+            items.append([i for i in range(first, end) if i == first or indent[i]])   # so was this one
             nested.update(items[-1])
             bullets.add(first)
         elif token.type in ("list_item_close", "blockquote_close"):
             items.pop()
-        elif token.type == "heading_open" and items:
-            # underlining makes the item's own line a heading too, but `- src/a.py` over `---` still names a path
-            held = items[-1] if token.markup.startswith("#") else items[-1][1:]
-            hidden.update(i for i in held if i >= token.map[0])
-            items[-1] = []   # hidden to its end: a second heading in it has nothing to add
+        elif token.type == "heading_open" and items and items[-1]:
+            own, start = items[-1][0], token.map[0]
+            # underlining makes the item's own line a heading too: `- src/a.py` over `---` still names a path, but
+            # `- any` there is no bullet that lifts the limit
+            hidden.update(i for i in items[-1] if i >= start and (i != own or token.markup.startswith("#")))
+            if start == own:
+                bullets.discard(own)
     return [(line, i not in nested and indent[i] < 4, i in bullets) for i, line in enumerate(lines) if i not in hidden]
 
 

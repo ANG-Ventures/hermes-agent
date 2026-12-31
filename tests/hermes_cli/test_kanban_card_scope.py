@@ -373,6 +373,8 @@ def test_containers_do_not_change_the_scope():
     "- src/a.py\n\n  Example\n  -------\n  - any\n",   # Prism fa90e56b1454
     "- src/a.py\n\n  Example\n  =======\n  - any\n",
     "- src/a.py\n  ---\n  - any\n",   # the item's own line is the heading
+    "- src/a.py\n  - any options\n    ===========\n",
+    "- src/a.py\n any\n",   # Prism 4f625f16da08
 ])
 def test_an_example_under_a_scope_bullet_is_no_entry(item):
     assert kb.card_declared_scope("## Declared file scope\n" + item) == (["src/a.py"], "heading")
@@ -421,7 +423,11 @@ def fuzzed_layouts(seed, rounds):
         lead = ["## Example"] if outer == "item" and (inner == "item" or rng.random() < .5) else []
         if outer != "item" or lead:
             held = [*lead, *some(), *held, *some()]
+        elif rng.random() < .5:
+            held = ["- any options", "  ===", *held]
         held = _hold(rng, outer, held, "src/item.py", "  " if where == "inside" else "")
+        if outer == "item" and rng.random() < .5:
+            held.insert(1, " any")   # goes on with the item's own line
         kept = held[:1] if outer == "item" and where in ("inside", "nested") else []
         if where == "nested":
             held, kept = (["  " + line for line in [*lines, "", "- src/c.py"]] for lines in (held, kept))
