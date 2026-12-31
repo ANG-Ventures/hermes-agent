@@ -23339,9 +23339,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
-_ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
-_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23361,37 +23359,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
-    entries: list[str] = []
-    nested = False   # below a sub-heading, also one inside a bullet
-    for ln, top, bullet, example, underlined in lines[start + 1:]:
-        nested = nested or example
-        if example and not top:
-            continue
-        if _ANY_HEADING_RE.match(ln):
-            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
-                break
-            nested = True
-            continue  # a nested sub-heading (``### repo``) stays inside the section
-        tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
-        if not tokens:
-            continue
-        # a heading too, but ``---`` right under a path was meant as a rule: the path stays an entry
-        if underlined == 1 or underlined and not any(map(_normalize_dispatch_file_path, tokens)):
-            if underlined <= level:
-                break
-            nested = True
-            continue
-        if tokens[0].endswith(":"):
-            # A label (``owner/repo:`` / ``Files:``). Paths on the same line
-            # are still entries; dropping them emptied the scope, and an empty
-            # scope is unrestricted (Prism 994ce9334b80).
-            entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
-            continue
-        if tokens[0].lower() == "any":
-            if (bullet or top and not (nested or underlined)) and _SCOPE_ENTRY_TEXT_RE.match(ln):
-                return [], "any"
-            continue   # text inside a bullet or below a sub-heading, or a flag (`-any`): too little to lift the limit
-        entries.append(tokens[0])
+    entries = _attrs.scope_entries(lines[start + 1:], level, _normalize_dispatch_file_path)
+    if entries is None:
+        return [], "any"
     if not entries:
         # A declaration that names nothing must not widen the scope to
         # unrestricted: fall back to the explicit-path inference it replaced

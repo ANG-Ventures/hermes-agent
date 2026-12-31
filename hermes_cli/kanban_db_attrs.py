@@ -19,7 +19,7 @@ import sqlite3
 import textwrap
 import time
 from dataclasses import dataclass, field, replace
-from typing import Iterable, NamedTuple, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as records, record_switch
 
@@ -149,6 +149,47 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[CardLine]
             underlined.update(dict.fromkeys(range(*token.map), int(token.tag[1:])))
     return [CardLine(line, i not in nested and indent[i] < 4, i in bullets, i in examples, underlined.get(i, 0))
             for i, line in enumerate(lines) if i not in hidden]
+
+
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
+_ENTRY_TEXT = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
+
+
+def scope_entries(lines: Iterable[CardLine], level: int, is_path: Callable[[str], object]) -> Optional[list[str]]:
+    """The entries of the ``## Declared file scope`` section that ``lines`` begin with, or None when ``any`` lifts the
+    limit. ``level``: of the section's own heading."""
+    entries: list[str] = []
+    nested = False   # below a sub-heading, also one inside a bullet
+    for ln, top, bullet, example, underlined in lines:
+        nested = nested or example
+        if example and not top:
+            continue
+        if _HEADING.match(ln):
+            if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
+                break
+            nested = True
+            continue  # a nested sub-heading (``### repo``) stays inside the section
+        tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
+        if not tokens:
+            continue
+        # a heading too, but ``---`` right under a path was meant as a rule: the path stays an entry
+        if underlined == 1 or underlined and not any(map(is_path, tokens)):
+            if underlined <= level:
+                break
+            nested = True
+            continue
+        if tokens[0].endswith(":"):
+            # A label (``owner/repo:`` / ``Files:``). Paths on the same line
+            # are still entries; dropping them emptied the scope, and an empty
+            # scope is unrestricted (Prism 994ce9334b80).
+            entries.extend(t for t in tokens[1:] if is_path(t))
+            continue
+        if tokens[0].lower() == "any":
+            if (bullet or top and not (nested or underlined)) and _ENTRY_TEXT.match(ln):
+                return None
+            continue   # text inside a bullet or below a sub-heading, or a flag (`-any`): too little to lift the limit
+        entries.append(tokens[0])
+    return entries
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
