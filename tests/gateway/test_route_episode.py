@@ -338,7 +338,7 @@ BACKUP, CLAUDE = "openrouter/backup", "claude/claude-opus-4-6"
 def test_a_sign_in_fallback_keeps_its_own_line_and_its_return_survives_an_alias(monkeypatch, tmp_path):
     """The config says ``claude``; the agent that is back runs ``anthropic``: the same route."""
     chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"))
-    assert chat.turn() == [f"⚠️ Provider fallback: {CLAUDE} unavailable; using {BACKUP} for this response."]
+    assert chat.turn() == [f"⚠️ Provider fallback: {CLAUDE} unavailable (login failed); using {BACKUP} for this response."]
     chat.error = None
     assert chat.turn() == [f"✅ back on {CLAUDE}"]
 
@@ -378,7 +378,7 @@ def test_a_sign_in_line_the_chat_never_got_is_told_by_the_episode(monkeypatch, t
     """A return line never stands alone: when the pre-turn line did not reach the chat, the episode's does."""
     chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"),
                          suppress=suppress, fail=fail)
-    assert chat.turn() == [f"⚠️ replying on {BACKUP}, not {CLAUDE} — no usable credentials; back when it is available"]
+    assert chat.turn() == [f"⚠️ replying on {BACKUP}, not {CLAUDE} — login failed; back when it is available"]
     chat.error = None
     assert chat.turn() == [f"✅ back on {CLAUDE}"]
 

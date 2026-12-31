@@ -2355,7 +2355,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default", runtime.get(AWAY_KEY))}
+                    fallback_entry.get("model") or "default", runtime[AWAY_KEY])}
 
     capabilities = runtime.get("capabilities")
     capabilities = (
