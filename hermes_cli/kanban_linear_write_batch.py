@@ -86,15 +86,18 @@ class WriteBatch:
 
     def _record_taken(self: Any, iid: str, meta: dict) -> None:
         """t_2390def5: Linear accepted the record ``meta``. When it is the one just sent for the card, the card waits for it
-        from now on, so also when no read-back tells (:meth:`awaited`). A comment of a later batch writes it again: no wait."""
-        if not self.large and not self.person_edits and self.record_sent.get(iid) == self._record_digest(meta):
+        from now on, so also when no read-back tells (:meth:`awaited`). Not when only a comment or link of the card is sent: its
+        record is then the one from before, or the first."""
+        if not self.large and not self.person_edits and self.record_sent.get(iid) == self._record_digest(meta) and (
+                "card", self._sent("card", key=meta["task_id"])) in self._expect:
             with lo._txn(self.conn):
                 li.await_record(self.conn, iid, self.record_sent[iid])
 
     def _record_behind(self: Any, iid: str, meta: dict) -> bool:
-        """The issue waits for a record of ours, and ``meta`` is another one: it says nothing of whose the state is."""
+        """The issue waits for a record of ours, and ``meta`` is another one: it says nothing of whose the state is. Not for the
+        read-back of the send itself (``record_sent``), which ``lo._own_write_unseen`` judges."""
         record, waits = li.awaited_record(self.conn, iid)
-        return waits and record != self._record_digest(meta)
+        return waits and iid not in self.record_sent and record != self._record_digest(meta)
 
     def awaited(self: Any, rev: lo.Revision, remote: Optional[dict], comments: Any) -> Optional[tuple[str, str]]:
         """t_e67f0ca8: the decision on a card that waits for Linear to show our last write. Until it does nothing is sent: a

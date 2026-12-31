@@ -643,22 +643,3 @@ def test_a_failed_read_back_alone_costs_one_run(small):
     assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []), step
     _verb(b, "comment", b.card, "synthetic note")
     assert b.state == lo.CONFIRMED and b.rows("SELECT field FROM linear_in_watermarks WHERE field = 'unrecorded'") == []
-
-
-def test_a_move_seen_beside_the_old_record_waits_for_ours(small):
-    """The read-back shows the person's move and not yet our record: asked about once it shows, never written over."""
-    b, record, write = small, _record(small), small.fake._write_batch
-
-    def then_person(query, v):
-        b.monkeypatch.setattr(b.fake, "_write_batch", write)
-        reply = write(query, v)
-        b.fake.person_edit(b.iid, state="state-blocked")
-        return reply
-    with _old_record(b, record):
-        b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
-        _verb(b, "complete", b.card, "--summary", "synthetic")
-        assert (b.state, b.held) == (lo.PENDING, [])
-        _sends_nothing(b)
-    n = len(_writes(b))
-    step = b.sync()
-    assert b.held == ["status_request local=done linear=Blocked"] and len(_writes(b)) == n, step

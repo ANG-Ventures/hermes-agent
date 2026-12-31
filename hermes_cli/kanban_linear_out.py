@@ -713,19 +713,22 @@ def _incomplete_record(remote: dict, sent: dict) -> bool:
         remote["record_priority"] != sent["state"]["priority"]))
 
 
-def _own_write_unseen(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: dict) -> bool:
-    """t_e67f0ca8: the read-back ``remote`` of the accepted send ``rev`` differs from it and is from before the write, or does not
-    show our record, which no person writes, yet: whose the difference is, is not known, and the card goes on waiting
-    (``WriteBatch.awaited``). One that shows it ends the wait. Not on a large board, whose receipt says so, nor on a
-    ``person_edits`` one."""
+def _own_write_unseen(conn: sqlite3.Connection, transport: Any, rev: Revision, remote: dict, loose: Any) -> bool:
+    """t_e67f0ca8: the read-back ``remote`` of the accepted send ``rev`` differs from it only by lagging it: it is from before
+    the write, or the issue shows all of it and only our record, which no person writes, does not yet. The card then goes on
+    waiting (``WriteBatch.awaited``); any other read-back ends the wait and is judged as it is. Not on a large board, whose
+    receipt says so, nor on a ``person_edits`` one."""
     from hermes_cli import kanban_linear_in as li
-    seen = getattr(remote, "record_seen", None)
-    if not seen or transport.large or transport.person_edits or not (record := transport.record_sent.get(seen[0])):
+    seen, sent = getattr(remote, "record_seen", None), rev.payload["state"]
+    if not seen or transport.large or transport.person_edits:
         return False
-    behind = seen[1] != record or transport.read_late(rev, remote)
+    live = {**{k: v for k, v in remote.items() if k not in ("record_stale", "record_priority", "status_request", "record_lost")},
+            "state": {**remote["state"], "status": sent["status"]}}
+    lags = transport.read_late(rev, remote) or (
+        remote["state"]["status"] in (sent["status"], f"linear:{str(sent['status']).capitalize()}") and _matches(live, rev.payload, loose))
     with _txn(conn):
-        li.await_record(conn, seen[0], record) if behind else li.end_wait(conn, seen[0])
-    return behind
+        li.await_record(conn, seen[0], transport.record_sent[seen[0]]) if lags else li.end_wait(conn, seen[0])
+    return lags
 
 
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
@@ -1025,7 +1028,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     reason = "send_uncertain" if raised else "readback_absent"
     from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     if rev.kind == "card" and remote and not raised and not _matches(remote, rev.payload, _loose(conn, rev)) and (
-            _own_write_unseen(conn, transport, rev, remote)):
+            _own_write_unseen(conn, transport, rev, remote, _loose(conn, rev))):
         return PENDING, person.BEHIND
     if rev.kind == "card" and remote and remote.get("status_request"):
         if not raised:   # the one write over the person's state went out: a state still off is a new request
