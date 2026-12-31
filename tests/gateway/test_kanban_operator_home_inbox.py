@@ -158,6 +158,18 @@ def test_an_item_the_inbox_did_not_take_is_filed_on_a_later_tick(env, inbox, mon
     assert len(_items(inbox)) == 1 and ow.runner_state(env["runner"]).pending == {}
 
 
+def test_the_operators_own_handback_is_filed_while_its_pr_cannot_be_read(env, inbox):  # health: allow F811 -- a pytest fixture
+    """The wake of such a handback asks GitHub about the PR and gives the row up after ``ROW_RETRY_LIMIT`` ticks."""
+    tid = _card()
+    _happens(tid, "review_requested", {"summary": "ANG-Ventures/hermes-agent#987654"})
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET actor_profile = 'apollo' WHERE task_id = ? AND kind = 'review_requested'", (tid,))
+    for _ in range(ow.ROW_RETRY_LIMIT + 1):
+        asyncio.run(ow.tick(env["runner"], pr_health=lambda repo, n: None))
+    [item] = _items(inbox)
+    assert item["sends"] == 1 and tid in item["text"]
+
+
 def test_an_event_held_for_a_board_that_is_away_is_not_tried_for_ever(env, inbox):  # health: allow F811 -- a pytest fixture
     """``held_away`` exempts an event from the age limit; the hour then counts from its first try."""
     _happens(_card(), "blocked", {"kind": "needs_input", "reason": "Need: A or B"})

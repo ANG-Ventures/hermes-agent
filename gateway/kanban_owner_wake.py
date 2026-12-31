@@ -1146,6 +1146,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 if waits and not passed:
                     continue
                 try:
+                    _oph.hold_for_inbox(state, slug, r, now)    # first: it needs no PR verdict
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
                             else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
                     queued += _queue_row(state, slug, r, item, now)
@@ -1179,7 +1180,6 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
 def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: float) -> int:
     """Hold one classified event for its card's owner. Returns events queued (0 or 1). Raises, with nothing held,
     when what it would hold cannot be written as JSON: one BLOB in there and no state is saved."""
-    _oph.hold_for_inbox(state, slug, r, now)
     if item is None:
         return 0
     rkey = routed_recipient(item)
