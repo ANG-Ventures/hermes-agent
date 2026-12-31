@@ -454,6 +454,29 @@ def test_prune_sweeps_the_pinned_root_not_ambient(tmp_path, monkeypatch):
     assert stale_ambient.exists(), "ambient root is not this dispatch's root"
 
 
+def test_stale_dirs_are_swept_once_an_hour_not_at_every_start(tmp_path, monkeypatch):
+    """t_a915cd39: 18,810 folders were checked before every helper start, about 12 s each time."""
+    import agent.subagents.live_log as dll
+
+    now = [1000.0]
+    monkeypatch.setattr(dll.time, "monotonic", lambda: now[0])
+    swept = []
+    prune = dll.prune_stale_live_dirs
+    monkeypatch.setattr(dll, "prune_stale_live_dirs", lambda *a, **kw: swept.append(kw["root"]) or prune(*a, **kw))
+    roots = [dll.live_transcript_root(tmp_path), dll.results_folder.root(tmp_path)]
+
+    create_live_transcripts([{"goal": "first"}], home=tmp_path)
+    now[0] += 3599
+    create_live_transcripts([{"goal": "second"}], home=tmp_path)
+    assert swept == roots, "the second start inside the hour swept again"
+
+    create_live_transcripts([{"goal": "another profile"}], home=tmp_path / "other")
+    assert len(swept) == 4, "each home has its own hour"
+    now[0] += 1
+    create_live_transcripts([{"goal": "third"}], home=tmp_path)
+    assert swept[4:] == roots
+
+
 def test_manifest_includes_model_and_provider():
     """The manifest.json should record the model and provider used for the delegation."""
     delegation_id, _writers, _paths = create_live_transcripts(

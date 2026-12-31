@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli.backup import _collect_external_entries, _write_full_zip_backup
+from hermes_cli.backup_leave_out import UNDO_MANIFEST as _PROFILES_MANIFEST
 from hermes_cli.default_soul import DEFAULT_SOUL_MD
 from hermes_constants import PROFILE_ID_RE, _PROFILE_IDENTITY_MARKERS, named_profile_has_identity
 from utils import atomic_write_text, fsync_directory, mkstemp_beside
@@ -23,8 +24,6 @@ logger = logging.getLogger(__name__)
 
 _UNDO_PREFIX = "pre-transfer-"
 _UNDO_KEEP = 3
-# In an undo point: the profiles the agent had and those introduced by this transfer.
-_PROFILES_MANIFEST = ".keep-host-profiles.json"
 
 
 class KeepHostRefused(RuntimeError):

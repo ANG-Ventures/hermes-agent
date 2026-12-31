@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Callable, Optional
 
 from agent.memory_provider import spawn_context_thread
@@ -73,10 +74,21 @@ class StoredRouteUnread(WakeRefused):
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 
 
-def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str]) -> None:
+# While a session's item is open, another card in the same busy queue adds nothing to it for this long.
+SUPPRESSION_REFILE_S = 24 * 3600
+
+
+def _filed_lately(lib: Any, inbox: Any, text: str) -> bool:
+    """The item *text* would go to is still open and was sent within SUPPRESSION_REFILE_S."""
+    item = inbox.get(lib.item_id(WAKE_REFUSAL_PRODUCER, lib.family_key(text))) or {}
+    return (item.get("state") not in (None, "resolved")
+            and time.time() - float(item.get("counted_ts") or 0) < SUPPRESSION_REFILE_S)
+
+
+def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str], *, once: bool = False) -> None:
     """File one agent-inbox item, on its own thread: the callers run on the event loop, and the library is loaded and
     the inbox read and written with plain file I/O (over 20 s on 2026-12-31, t_ab37987a). *build_text* gets the
-    library. Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate does; no fleet
+    library. *once*: nothing is sent while its item is open (``_filed_lately``). Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate does; no fleet
     root or any error only logs (fail open)."""
     def _file() -> None:
         try:
@@ -88,7 +100,11 @@ def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str]) -> None:
             if lib is None:
                 logger.warning("%s not filed: no agent inbox library", what)
                 return
-            item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", build_text(lib))
+            inbox, text = lib.Inbox(lib.inbox_dir(root)), build_text(lib)
+            if once and _filed_lately(lib, inbox, text):
+                logger.info("%s: the session's agent inbox item is already open", what)
+                return
+            item = inbox.record(WAKE_REFUSAL_PRODUCER, "warn", text)
             logger.warning("%s: agent inbox item %s", what, item.get("id"))
         except Exception as exc:
             logger.warning("%s not filed in the agent inbox: %r", what, exc)
@@ -112,16 +128,18 @@ def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> N
 
 
 def record_deadman_suppression(session_key: str, card: str) -> None:
-    """File ONE agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
-    wake is still waiting, unread, in the session's queue (t_fae510f4): the card has waited past
-    tier 2 and the session has taken no turn for it. The caller latches it per episode (the queued
-    slot); the fault key makes it one item per session and card."""
+    """File ONE agent-inbox item per busy session when a review-deadman tier-2 page is suppressed because the card's
+    wake is still waiting, unread, in the session's queue (t_fae510f4). The caller latches it per card (the queued
+    slot); the fault is the session, so the other cards waiting there join its open item (t_181fc8cd: one busy thread
+    filed six in a day). A session that is still, or again, not reading is filed again after SUPPRESSION_REFILE_S;
+    each card is one line in gateway.log."""
     _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", lambda lib: (
-        f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
-        "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
-        "The page was not queued again (it would only repeat that wake); the session is the fault: "
-        "its running turn has not drained the queue.\n"
-        f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued"))
+        f"gateway: session {session_key} has not read its card wakes past review deadman tier 2\n"
+        f"First card: {card}. Nothing is lost: the card's handback waits in this session's queue and is read when the "
+        "running turn ends. Until then nobody has read it, so a card that cannot wait needs its owner to act on it "
+        "directly. The session is the fault, not the card. Other cards waiting there: "
+        "grep 'deadman tier 2' gateway.log.\n"
+        f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:deadman-suppressed-queued"), once=True)
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
@@ -185,6 +203,8 @@ async def offer(adapter: Any, event: Any) -> bool:
             runner._session_key_for_source(event.source), event, None)
         if not event._gateway_accepted:
             raise WakeRefused("gateway is draining and could not store the wake", reason="runtime_draining")
+    if event._gateway_accepted is True:
+        kanban_wake_window.note_direct(adapter, event)
     return event._gateway_accepted is True
 
 

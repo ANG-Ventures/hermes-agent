@@ -34,7 +34,7 @@ from hermes_cli.backup_atomic import (
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_leave_out import left_out_record, manifest_record, names_to_leave_out, print_left_out, say_left_alone
+from hermes_cli.backup_leave_out import UNDO_MANIFEST, archive_comment, left_out_record, manifest_record, names_to_leave_out, print_left_out, refuse_incomplete, say_left_alone
 from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
@@ -305,7 +305,7 @@ _DIRTY_ONLY_WORKTREE_ROOTS = ("wt", "worktrees")
 # rollback points written by sweeps and repair recipes, not state: the DB itself is in the archive (sqlite backup)
 # and kanban.db has its own hourly tier. 2026-10-18: 68 of them at the root, 4.7 GB. Root-only, so a profile's own
 # files are untouched; fnmatch on the basename.
-_EXCLUDED_ROOT_FILE_GLOBS = ("*.db.bak*", "*.db.*.bak", "*.sqlite.bak*",
+_EXCLUDED_ROOT_FILE_GLOBS = (UNDO_MANIFEST, "*.db.bak*", "*.db.*.bak", "*.sqlite.bak*",
                              # t_7da95544: same class, other spellings (lcm.db.pre-replay-dedup-20260925 6.2 GB,
                              # state.db.broken-20260919-171433 3.7 GB + its -wal)
                              "*.db.pre-*", "*.db.broken-*")
@@ -1066,7 +1066,7 @@ def run_backup(args) -> bool:
     """Create a zip backup of the Hermes home directory.
 
     True when every selected file landed in the archive (or there was nothing to back up); False
-    when the zip was written but is incomplete — it is kept so the rest can still be restored, and
+    when the zip was written but is incomplete — it is kept, marked, so the rest can still be restored, and
     the caller turns False into exit status 1 so a cron/systemd timer never publishes a "successful"
     archive that is missing state.db. Hard failures keep raising ``SystemExit``.
     """
@@ -1131,7 +1131,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     files_to_add, cron_homes = _split_cron_pairs(files_to_add)
     with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.comment = left_out = left_out_record(hermes_root)
         # ``--routines-paused``: the names of the jobs paused in the archive's copies (None: archive them as they are).
         paused_names: Optional[list[str]] = [] if getattr(args, "routines_paused", False) else None
         total_bytes = _write_zip_entries(
@@ -1198,6 +1197,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             finally:
                 tmp_bundle.unlink(missing_ok=True)
         errors += linked_while_copied(hermes_root, profiles=True)
+        zf.comment = archive_comment(left_out := left_out_record(hermes_root), errors)
 
     elapsed = time.monotonic() - t0
     zip_size = out_path.stat().st_size
@@ -1339,6 +1339,7 @@ def run_import(args) -> Optional[int]:
         # A name archived twice (a provider declaring a folder and a file in it) restores once, from its last copy.
         listed = list(dict.fromkeys(reversed(members)))[::-1]
         members = external.restorable(listed)  # judged before any member lands; the writer reports the rest
+        refuse_incomplete(args, zf.comment)
         # Refuse damaged archives before writing any user files; members the restore skips cannot block it.
         print("\nChecking archive integrity ...")
         live_records = _records_of_live_profiles(members, prefix, hermes_root)
@@ -1532,7 +1533,6 @@ def _import_members_exclusive(
     db_shrunk: _ShrunkDbs = []
     kanban_shrunk: _ShrunkDbs = []
     from cron import store_pair
-    from cron.store_pair import pair_home
     cron_pairs: dict[tuple[str, ...], dict[str, str]] = {}
     # Resolved once: every member is published via a temp file, and mkstemp
     # would otherwise create newly restored files as 0600.
@@ -1564,16 +1564,16 @@ def _import_members_exclusive(
             continue
 
         # Match integrity preflight, also checking the resolved destination and keep-host policy.
-        if _import_skipped(rel, hermes_root) or (keep_host is not None and keep_host.skips(parts)) or (
+        if _import_skipped(rel, hermes_root) or parts == (UNDO_MANIFEST,) or (keep_host is not None and keep_host.skips(parts)) or (
                 archived_tombstone_name(parts) in live_here):
             skipped_runtime.extend(() if is_profile_staging(parts) else (rel,))  # left out, not this host's
             continue
 
         # I4 (t_82c613d9): a cron store pair is restored as ONE unit after the loop, under
-        # that store's lock. A stray ``runtime_state.db.*`` copy is never installed.
-        store_home = pair_home(parts)
+        # that store's lock. A stray ``runtime_state.db.*`` copy is never installed, nor the source's runtime mirror.
+        store_home = store_pair.import_home(parts)
         if store_home is not None:
-            if parts[-1] in (store_pair.JOBS_NAME, store_pair.DB_NAME):
+            if parts[-1] in store_pair.IMPORT_NAMES:
                 cron_pairs.setdefault(store_home, {})[parts[-1]] = member
             else:
                 skipped_runtime.append(rel)
@@ -2831,7 +2831,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
     try:
         with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
                 archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            zf.comment = left_out_record(hermes_root)
             _write_zip_entries(
                 zf, plain_files, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
@@ -2843,6 +2842,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
                 print(f"  ✗ Backup: {error}.")
                 linked.append(error)
                 errors.append(error)
+            zf.comment = archive_comment(left_out_record(hermes_root), errors)
     except (OSError, _SQLiteSnapshotError) as exc:
         # The hidden partial is already gone; ``out_path`` may be a previous valid backup: keep it.
         logger.warning("Full-zip backup: zip write failed: %s", exc)

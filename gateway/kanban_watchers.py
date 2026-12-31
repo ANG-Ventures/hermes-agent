@@ -4505,7 +4505,7 @@ class GatewayKanbanWatchersMixin:
                                     slug, summary,
                                 )
                                 last_workspace_refusal_warn[slug] = (summary, now_s)
-                        _log_dispatch_tick(logger, slug, res)
+                        await service(_log_dispatch_tick, logger, slug, res)  # resolves routes: file reads
                         # Stranded subtrees: children held in ``todo`` behind a
                         # parent only a human can clear. This CANNOT reach the
                         # stall detector below — that gate requires a non-empty

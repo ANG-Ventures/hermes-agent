@@ -222,17 +222,20 @@ def test_slot_leaves_a_seat_reserved_for_fable_for_its_alias_lane(reserved_seat)
     _write_aliases(opus="claude-alr/opus")
     for _wake in range(3):
         assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == "claude-alr"
-    assert len(reserved_seat) == 1   # one relay read, not one per wake
-    assert wcr.resolve_route("fable", _SEAT, source="global")["provider"] == _SEAT   # the seat serves Fable
-    assert wcr.resolve_route("opus", "claude-alx-26", source="global")["provider"] == "claude-alx-26"
+    assert reserved_seat == []   # another model's pin: the relay is not even asked about the seat
+    assert wcr.resolve_route("fable", _SEAT, source="global", parent=_parent(_SEAT))["provider"] == _SEAT   # serves Fable
+
+
+@pytest.mark.parametrize("value", ["opus", "claude-opus-5-5"])
+def test_with_no_alias_a_wake_leaves_a_reserved_seat_for_its_family_pool(reserved_seat, value):
+    """t_afe3da49, owner ruling 2026-12-19: as if the seat was in the pool."""
+    assert wcr.resolve_route(value, _SEAT, source="global", parent=_parent(_SEAT))["provider"] == "claude-alr"
 
 
 @pytest.mark.parametrize("value, parent_lane, wc, alias", [
-    ("opus", _SEAT, {}, {}),                                          # no other lane named
     ("opus", "claude-duet", {}, {"opus": f"{_SEAT}/opus"}),           # the alias names the reserved seat
     ("opus", "claude-alr", {"provider": _SEAT}, {"opus": "claude-alr/opus"}),   # so does wake_child.provider
     (f"{_SEAT}/claude-opus-5-5", "claude-alr", {}, {}),
-    ("claude-opus-5-5", _SEAT, {}, {}),
 ])
 def test_no_override_form_starts_on_a_reserved_seat(reserved_seat, value, parent_lane, wc, alias):
     _write_aliases(**alias)
@@ -242,7 +245,7 @@ def test_no_override_form_starts_on_a_reserved_seat(reserved_seat, value, parent
 
 def test_reserved_seat_is_named_as_the_reason(reserved_seat):
     with pytest.raises(wcr.Unusable, match=f"fable_reserved: claude-opus-5-5 on {_SEAT}"):
-        wcr.resolve_route("opus", _SEAT, source="global")
+        wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")
 
 
 def test_reserved_alias_lane_is_the_one_named_in_the_reason(reserved_seat):
@@ -270,10 +273,10 @@ def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, 
     assert ph.seat_fable_reserved(_SEAT, "claude-opus-5-5")
     monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": []})
     now[0] += ph._SEAT_TABLE_TTL_S
-    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+    assert wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")["provider"] == _SEAT
     monkeypatch.setattr(ph, "_fetch", lambda *_a: None)
     now[0] += ph._SEAT_TABLE_TTL_S
-    assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
+    assert wcr.resolve_route(f"{_SEAT}/opus", "claude-alr", source="global")["provider"] == _SEAT
 
 
 def _write_model_config(**model):

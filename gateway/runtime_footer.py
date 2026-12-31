@@ -9,7 +9,8 @@ prefix dropped, ``claude-opus-4-8``), ``provider_model`` (``provider/model``), `
 the default set so an unset ``fields`` renders exactly as before), ``served_model`` (opt-in,
 ``alias → served``: the deployment a routing proxy reported via ``x-litellm-model-id`` /
 ``x-litellm-model-api-base``, or Hermes' own fallback route; skipped when the served model is the
-requested one), ``cwd`` (home-relative). ``gateway/run.py`` appends the footer to the final response
+requested one; a Claude Duet turn that another model answered shows it without the field too, on the
+model: ``claude-duet/fable-t → claude-opus-5-6``), ``cwd`` (home-relative). ``gateway/run.py`` appends the footer to the final response
 only (never to tool-progress or streaming partials); when streaming already delivered the text, it
 goes out as a trailing message via ``send_trailing_footer()``.
 
@@ -26,6 +27,8 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import quote
+
+from agent.duet_receipt import is_duet_provider
 
 _DEFAULT_FIELDS: tuple[str, ...] = ("provider_model", "context_full", "reasoning", "cwd")
 _SEP = " \u00b7 "
@@ -225,6 +228,15 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
         "latency": lambda: _format_latency(turn_seconds) if turn_seconds is not None and turn_seconds >= 0 else "",
         "cwd": lambda: _home_relative_cwd(cwd or _env_cwd()),
     }
+    fields = list(fields)
+    if (is_duet_provider(provider) and "served_model" not in fields
+            and served_model and served_model not in (model, _model_short(model))):
+        named = next((f for f in fields if f in ("provider_model", "model")), None)
+        if named is None:
+            fields.insert(0, "served_model")
+        else:
+            asked = renderers[named]()
+            renderers[named] = lambda: f"{asked} → {served_model}"
     return _SEP.join(v for field in fields if (render := renderers.get(field)) and (v := render()))
 
 

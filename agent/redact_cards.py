@@ -34,6 +34,7 @@ parts of a message (``mask_said_content``, t_867b410c).
 from __future__ import annotations
 
 import bisect
+import itertools
 import json
 import logging
 import os
@@ -503,6 +504,25 @@ def shown_numbers(text: str) -> set[str]:
     return {number for t in (text, _MENTION.sub("", text)) for number in card_numbers(t, strict=False, said=True)}
 
 
+def told_numbers(text: str) -> set[str]:
+    """The ``shown_numbers`` of *text* that a masked one in it tells of, by its last four digits: the name of the file
+    sent with these words was masked before they were."""
+    last = {_ascii_digits(m[0])[-4:] for t in (text, text.replace("_", "\n")) for m in _MASKED_CARD.finditer(t)}   # as ``masked_name`` reads
+    if not last:
+        return set()
+    told = {number for number in shown_numbers(text) if number[-4:] in last}
+    typed = _MASKED_CARD.sub(" ", text)
+    for said in (typed, _MENTION.sub("", typed)):   # words may stand between its groups: whole groups that make a card
+        groups = [_ascii_digits(m[0]) for m in re.finditer(r"\d+", said)]
+        digits, at = "".join(groups), 0
+        edges = {0, *itertools.accumulate(map(len, groups))}
+        for group in groups:
+            told |= {number for end in (at + 15, at + 16) if end in edges and (number := digits[at:end])[-4:] in last
+                     and has_network_prefix(number) and luhn(number)}
+            at += len(group)
+    return told
+
+
 def _cut_value_start(text: str, *, card_next: bool = False) -> int:
     """Where a CVC/expiry still arriving at the end of *text* starts (``CVC: 41``, ``Expiry: 30 Sep``), else
     ``len(text)``: a few more characters would make it one the mask finds."""
@@ -878,7 +898,7 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     number is hidden wherever *content* or the words *beside* it show one, also split over two parts, and marks a CVC or
     expiry; so does one that was masked before. *numbers*: those known from elsewhere."""
     words = said_words(beside, content)
-    numbers = card_numbers(words, said=True).union(numbers)
+    numbers = card_numbers(words, said=True).union(numbers, told_numbers(words))
     every = marks_every_value(words, numbers)
     typed: List[str] = []
     mask_card_numbers_in_content(content, lambda text: typed.append(text) or text)
