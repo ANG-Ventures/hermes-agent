@@ -5,9 +5,11 @@ the deployment it really routed to in a response header (``x-litellm-model-id``,
 upstream ``x-litellm-model-api-base``). The OpenAI SDK's parsed objects drop headers, so the
 capture rides an ``httpx`` response hook on the client Hermes builds for the agent; it stores
 the header onto ``agent.last_served_model`` (``None`` when the response carried none, so a
-value never outlives the request that produced it). Consumers: ``agent/turn_finalizer.py``
-(result ``served_model`` / ``requested_model``) and the opt-in gateway footer field
-``served_model`` (``gateway/runtime_footer.py``). Fail-open everywhere.
+value never outlives the request that produced it). Claude Duet names the model that answered in the
+completion's body instead (``agent.duet_receipt.served_model``); ``note_duet_served_model`` stores that
+one on the same attribute. Consumers: ``agent/turn_finalizer.py``
+(result ``served_model`` / ``requested_model``) and the gateway footer (``gateway/runtime_footer.py``:
+opt-in field ``served_model``; always shown for Duet). Fail-open everywhere.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 
+from agent import duet_receipt
 from agent.only_model_endpoint import admit_model_client
 
 if TYPE_CHECKING:
@@ -106,9 +109,24 @@ def install_served_model_capture(agent: Any, client: Any) -> None:
         logger.debug("served-model hook install skipped", exc_info=True)
 
 
+def forget_duet_served_model(agent: Any) -> None:
+    """A call is about to go out: the model an earlier Duet call named did not answer this one, whatever its route.
+    A header-reported value is left to the response hook."""
+    if getattr(agent, "_served_model_from_duet", False):
+        agent.last_served_model = None
+        agent._served_model_from_duet = False
+
+
+def note_duet_served_model(agent: Any, response: Any, provider: Any) -> None:
+    """Record the model a completed Duet call says answered it."""
+    if duet_receipt.is_duet_provider(provider) and (served := duet_receipt.served_model(response)):
+        agent.last_served_model = served
+        agent._served_model_from_duet = True
+
+
 def result_model_fields(agent: Any) -> dict[str, Optional[str]]:
-    """``requested_model`` / ``served_model`` for the turn result: the proxy header when the
-    last response carried one, else Hermes' own fallback route (primary → active model)."""
+    """``requested_model`` / ``served_model`` for the turn result: what the proxy (header) or
+    Duet (body) named for the last response, else Hermes' own fallback route (primary → active model)."""
     served = getattr(agent, "last_served_model", None)
     requested = agent.model
     if not served and getattr(agent, "_fallback_activated", False):
