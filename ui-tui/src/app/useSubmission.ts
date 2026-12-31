@@ -63,7 +63,7 @@ export const queuedCommandEdit = (typed: string, label: string, row?: QueueItem)
     return 'edit'
   }
 
-  return row.inFlight ? undefined : 'rerun'
+  return 'rerun'
 }
 
 /**
@@ -75,12 +75,13 @@ const readQueueEdit = (typed: string, unbound: boolean, refs: ComposerRefs, acti
   const row = editIdx === null ? undefined : refs.queueRef.current[editIdx]
   const isSlash = looksLikeSlashCommand(typed)
   const edit = isSlash && !unbound && editIdx !== null ? queuedCommandEdit(typed, actions.queueDraft(editIdx), row) : undefined
+  const locked = Boolean(row?.inFlight)
 
   return {
     editIdx,
-    locked: Boolean(row?.inFlight),
+    locked,
     replaced: edit === 'rerun' ? row : undefined,
-    runsCommand: isSlash && edit !== 'edit'
+    runsCommand: isSlash && edit !== 'edit' && !(edit === 'rerun' && locked)
   }
 }
 
@@ -90,7 +91,8 @@ const slashSubmission = (
   tokens: ComposerToken[],
   replaced: QueueItem | undefined,
   refs: ComposerRefs,
-  actions: ComposerActions
+  actions: ComposerActions,
+  restore: (error: Error) => boolean
 ): SlashSubmission => ({
   attachments: [...(replaced?.attachments ?? []), ...attachments],
   expand: expandTokens(tokens),
@@ -100,6 +102,13 @@ const slashSubmission = (
 
     if (at >= 0) {
       actions.removeQueue(at)
+    }
+  },
+  unsaved: error => {
+    const at = restore(error) && replaced ? refs.queueRef.current.indexOf(replaced) : -1
+
+    if (at >= 0) {
+      actions.setQueueEdit(at)
     }
   }
 })
@@ -311,16 +320,20 @@ export function useSubmission(opts: UseSubmissionOptions) {
         return send(text, true, item.display, value => value, { destination, queueItem: item, skipDetectDrop: true })
       }
 
-      if (text.startsWith('!')) {
-        return shellExec(text.slice(1).trim(), destination, item)
+      // A paste added by a queue edit is data, as in a fresh submit: only the typed text is read for markers.
+      const typed = item?.typed?.text ?? text
+      const expand = item?.typed?.expand ?? ((value: string) => value)
+
+      if (typed.startsWith('!')) {
+        return shellExec(typed.slice(1).trim(), destination, item)
       }
 
-      if (hasInterpolation(text)) {
+      if (hasInterpolation(typed)) {
         patchUiState({ busy: true })
 
         return interpolate(
-          text,
-          result => send(result, true, undefined, value => value, { destination, queueItem: item }),
+          typed,
+          result => send(expand(result), true, undefined, value => value, { destination, queueItem: item }),
           destination,
           item
         )
@@ -495,7 +508,16 @@ export function useSubmission(opts: UseSubmissionOptions) {
           // expander ride along so a skill/alias send still carries the image.
           slashRef.current(
             slash.command,
-            slashSubmission(submission.attachments, submissionTokens, replaced, composerRefs, composerActions)
+            slashSubmission(submission.attachments, submissionTokens, replaced, composerRefs, composerActions, error => {
+              // Another row picked while the command ran owns the composer now.
+              const kept =
+                composerRefs.queueEditRef.current === null && composerActions.restoreDraft(full, submissionTokens, destination)
+
+              sys(kept ? t('canonical.queue.notSavedDraftKept', error.message) : `error: ${error.message}`)
+              patchUiState({ status: t('canonical.queue.statusInputNotSaved') })
+
+              return kept
+            })
           )
         }
 

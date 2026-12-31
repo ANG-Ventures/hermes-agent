@@ -212,7 +212,13 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
         const shown = display?.trim()
 
         if (submission) {
-          send(message, true, shown || undefined, submission.expand, { attachments: submission.attachments })
+          try {
+            send(message, true, shown || undefined, submission.expand, { attachments: submission.attachments })
+          } catch (error) {
+            if (!submission.unsaved) { throw error }
+
+            return submission.unsaved(error as Error)
+          }
 
           return submission.saved?.()
         }

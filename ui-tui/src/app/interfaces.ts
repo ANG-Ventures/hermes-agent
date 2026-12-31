@@ -602,6 +602,8 @@ export interface SlashSubmission {
   expand: (text: string) => string
   /** The command's prompt is saved: the queued row it replaces can go. */
   saved?: () => void
+  /** The prompt could not be saved, so nothing was sent: put the draft back. */
+  unsaved?: (error: Error) => void
 }
 
 /** `typed` is false for programmatic calls (a picker re-issuing `/model <x>`, the backend's alias

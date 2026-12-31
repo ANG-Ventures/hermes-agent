@@ -38,6 +38,8 @@ export interface QueueItem {
   preparedText?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
+  /** In memory only: an edit's text before `expand` fills in the pastes it added. */
+  typed?: { expand: (value: string) => string; text: string }
 }
 
 export const queueItem = (text: string, display = text): QueueItem => ({ display, text })
@@ -69,7 +71,9 @@ export function takeQueueItem(
   const body = resolved ?? item.text
   // The row's text stands in as NUL while the new chips expand, so a chip label inside it stays put.
   const text = expandTokens(tokens)(editedDisplay.replace(item.display, '\0')).replace('\0', () => body)
-  const added = imageAttachments(editedDisplay.replace(item.display, ''), tokens)
+  const rest = editedDisplay.replace(item.display, '')
+  const added = imageAttachments(rest, tokens)
+  const pasted = resolved === undefined && tokens.some(token => token.kind === 'paste' && rest.includes(token.label))
 
   if (text === body && !added.length) {
     return { ...item, display: editedDisplay }
@@ -84,6 +88,7 @@ export function takeQueueItem(
     preparedText: _p,
     settle: _s,
     submissionId: _id,
+    typed: _t,
     ...kept
   } = item
 
@@ -91,6 +96,9 @@ export function takeQueueItem(
     ...kept,
     ...(added.length ? { attachments: [...(item.attachments ?? []), ...added] } : {}),
     ...(resolved === undefined ? {} : { preparedText: text }),
+    ...(pasted
+      ? { typed: { expand: (value: string) => expandTokens(tokens)(value), text: editedDisplay.replace(item.display, () => body) } }
+      : {}),
     display: editedDisplay,
     text
   }
@@ -113,6 +121,19 @@ interface PendingQueue {
   destination?: SubmissionDestination
   edit: number | null
   items: QueueItem[]
+}
+
+/** Drop row `i`; the row being edited stays the one being edited, or none when it is the one dropped. */
+function dropRow(queue: PendingQueue, i: number): void {
+  if (i < 0 || i >= queue.items.length) {
+    return
+  }
+
+  removeAtInPlace(queue.items, i)
+
+  if (queue.edit !== null && queue.edit >= i) {
+    queue.edit = queue.edit === i ? null : queue.edit - 1
+  }
 }
 
 // Restored and migrated queues order by `createdAt`; one process-wide clock keeps it strictly
@@ -418,10 +439,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
           }
 
           for (const pending of queues.current.values()) {
-            removeAtInPlace(pending.items, pending.items.indexOf(item))
+            dropRow(pending, pending.items.indexOf(item))
           }
 
-          removeAtInPlace(queue.items, queue.items.indexOf(item))
+          dropRow(queue, queue.items.indexOf(item))
         } else {
           savePendingInput(item)
         }
@@ -456,7 +477,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         item.settle(true)
       } else {
         removePendingInput(item)
-        removeAtInPlace(queue.items, queue.items.indexOf(item))
+        dropRow(queue, queue.items.indexOf(item))
         syncQueue()
       }
     }
@@ -600,10 +621,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         removePendingInput(item)
       }
 
-      removeAtInPlace(queueRef.current, i)
+      dropRow(getQueue(), i)
       syncQueue()
     },
-    [queueRef, syncQueue, cancelServerRow, serverRowAt]
+    [getQueue, queueRef, syncQueue, cancelServerRow, serverRowAt]
   )
 
   return {
