@@ -6,6 +6,7 @@ message. The pool computer had it and answered it with the next one; once the ch
 the transcript from the start of the turn (the agent writes it); a turn sent to a pool computer had it only when the
 turn's result came back."""
 import asyncio
+import os
 
 import pytest
 
@@ -383,7 +384,11 @@ def test_the_coordinator_is_sent_the_token_of_the_file_the_profile_names(tmp_pat
         monkeypatch.setenv(fabric_turn.TOKEN_NAME, "of-the-profile")
         assert fabric_turn.coordinator_token(rig.config) == "of-the-profile"
         monkeypatch.delenv(fabric_turn.TOKEN_NAME)
+        minted.write_text("of-the-minted-file\nand a second line\n")     # Prism 221d45466d29: not one token
+        assert fabric_turn.coordinator_token(rig.config) == ""
         minted.unlink()
+        assert fabric_turn.coordinator_token(rig.config) == ""
+        os.mkfifo(minted)       # no writer: a read of it would hold the turn with nothing said
         assert fabric_turn.coordinator_token(rig.config) == ""
     chat(tmp_path, monkeypatch, steps)
 
