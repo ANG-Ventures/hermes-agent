@@ -357,3 +357,37 @@ def test_dispatch_json_carries_an_overdue_card(board, capsys):
     assert [row['task_id'] for row in doc['unwoken_scheduled']] == [stranded]
     row, = doc['overdue_scheduled']
     assert (row['task_id'], row['waits']) == (held, 'pr_merged:o/r#1') and row['overdue_seconds'] >= 90000
+
+
+def test_early_exit_does_not_hold_a_deployed_pr_past_the_date(board):
+    c, _ = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.block_task(c, tid, kind='deferred', until=now + 60, reason='unblock_when: event:q',
+                         wait=['pr_deployed:ANG-Ventures/hermes-agent#1'])
+    tick(c, live=True)
+    assert {w.kind for w in waits.open_waits(c, tid)} == {'event', 'pr_deployed'}   # not due: a deployment can roll back
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
+    gate.clear_cache()
+    tick(c, live=True)
+    assert kb.wake_due_scheduled(c) == [tid]
+
+
+@pytest.mark.parametrize('fault', [False, True])
+def test_due_card_waits_for_its_declared_wait_after_an_undo(board, monkeypatch, fault):
+    c, home = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.schedule_task(c, tid, wake_at=now + 60, wait=['pr_merged:o/r#1'])
+    rec.switch(home, waits='off')
+    assert kanban_wait_backfill.main(['--undo', '--all']) == 0
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
+    rec.switch(home, waits='on')
+    if fault:
+        monkeypatch.setattr(waits, 'reconcile', lambda *a, **k: 1 / 0)
+    assert kb.wake_due_scheduled(c) == []
+    assert kb.get_task(c, tid).status == 'scheduled'
+    if not fault:
+        assert [(w.target, w.source) for w in waits.open_waits(c, tid) if w.kind != 'time'] == [('o/r#1', 'declared')]
+        tick(c)
+        assert kb.wake_due_scheduled(c) == [tid]

@@ -18216,8 +18216,9 @@ def unblock_task(
                 return False
             if _kwaits.mode() == 'on':
                 # next_eligible_at is the timer. What the board read from text is an early exit, never an extra gate.
-                if any(w.source == 'declared' and w.kind != 'time'
-                       for w in _kwaits.open_waits(conn, task_id, scope='park')):
+                # Its rows can be gone (undone while the switch was off): repair them before they answer.
+                if not _kwaits.recheck(conn, [task_id]) or any(
+                        w.source == 'declared' and w.kind != 'time' for w in _kwaits.open_waits(conn, task_id, scope='park')):
                     return False
         if expect_host_wait is not None:
             if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':

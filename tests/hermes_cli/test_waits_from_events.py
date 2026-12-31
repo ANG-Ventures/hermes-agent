@@ -452,6 +452,8 @@ def test_reads_what_the_sweep_reads(c, text, spec, row):
 
 @pytest.mark.parametrize('reason', [
     'For example:\n> unblock_when: pr_merged:o/r#9', '```\nunblock_when: pr_merged:o/r#9\n```',
+    'Example only:\n\n    unblock_when: pr_merged:o/r#9', '- ```\n  unblock_when: pr_merged:o/r#9\n  ```',
+    '1. see\n\n       unblock_when: pr_merged:o/r#9', '- > unblock_when: pr_merged:o/r#9',
     'add an unblock_when: line', 'unblock_when: pr_merged:', PR + '\nunblock_when:', 'unblock_when: nonsense:x',
     'Wait. unblock_when: episode_closed:pager:key.'])
 def test_unread_line_stays_unknown(c, reason):
@@ -557,9 +559,12 @@ def test_body_event_leaves_a_dated_park_alone(c, recover):
     ('unblock_when: pr_merged:o/r#1\n\nunblock_when: pr_merged:o/r#2', ['o/r#1', 'o/r#2']),
     ('unblock_when: pr_merged:o/r#1\nthe words after it', ['o/r#1']),
     ('```notes```\nunblock_when: pr_merged:o/r#42', ['o/r#42']),
+    ('Wait for\n    unblock_when: pr_merged:o/r#42', ['o/r#42']),
+    ('- the gate:\n\n    unblock_when: pr_merged:o/r#42', ['o/r#42']),
+    ('- ```\n  unblock_when: pr_merged:o/r#1\n  ```\nunblock_when: pr_merged:o/r#2', ['o/r#2']),
     ('```text\nunblock_when: pr_merged:o/r#1\n```\nunblock_when: pr_merged:o/r#2', ['o/r#2'])])
 def test_lines_in_force(c, reason, targets):
-    assert kb.block_task(c, card(c), reason=reason)
+    assert kb.block_task(c, card(c), kind='capability', reason=reason)
     assert [target for _, target, _ in rows(c)] == targets
 
 
@@ -580,3 +585,26 @@ def test_repair_names_who_is_asked_on_an_old_row(c, recover):
     recover()
     assert [tuple(r) for r in c.execute("SELECT kind,on_actor FROM task_waits WHERE state='open'")] == [
         ('card_done', 'operator')]
+
+
+@pytest.mark.parametrize('where', ['reason', 'body'])
+def test_new_date_keeps_the_early_exit_beside_a_declared_wait(c, recover, where):
+    line = 'unblock_when: card_done:t_0123abcd'
+    due = int(time.time()) + 86400
+    t = card(c, body=line if where == 'body' else None)
+    assert kb.block_task(c, t, kind='deferred', until=due, reason='later' if where == 'body' else line,
+                         wait=['pr_merged:o/r#1'])
+    query = "SELECT kind,source FROM task_waits WHERE state='open' ORDER BY kind"
+    want = [('card_done', 'event'), ('pr_merged', 'declared')]
+    for later in (60, 120):
+        assert kb.set_schedule_wake(c, t, wake_at=due + later, actor='test') == (True, None)
+        assert [tuple(r) for r in c.execute(query) if r[0] != 'time'] == want
+    recover()
+    assert [tuple(r) for r in c.execute(query) if r[0] != 'time'] == want
+
+
+def test_declaring_what_the_text_already_says_is_a_declaration(c):
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    wid, = kb.card_records('waits', ['open', t, 'pr_merged:o/r#1'], conn=c)
+    assert [tuple(r) for r in c.execute("SELECT id,source FROM task_waits WHERE state='open'")] == [(wid, 'declared')]

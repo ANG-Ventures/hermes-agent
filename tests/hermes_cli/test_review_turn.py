@@ -1,5 +1,6 @@
 """Review waits follow the board, never route it."""
 import json
+import time
 
 import pytest
 
@@ -272,7 +273,7 @@ def test_reassigned_while_parked_resumes_on_the_new_reviewer(c):
     tid = review(c, reviewer="human:one")
     waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#1", on_actor="human:one", source="declared")
     waits.supersede_projected(c, tid, waits.open_waits(c, tid, scope="review")[-1].id)
-    assert kb.block_task(c, tid, kind="deferred", until=int(__import__("time").time()) + 600, reason="later")
+    assert kb.block_task(c, tid, kind="deferred", until=int(time.time()) + 600, reason="later")
     assert kb.assign_task(c, tid, "human:two")
     assert kb.unblock_task(c, tid)
     assert kb.get_task(c, tid).status == "review"
@@ -296,3 +297,35 @@ def test_operator_prose_takes_the_turn_back_from_land(c, monkeypatch):
     monkeypatch.setattr(rec_mod, "comment_proof", lambda *a, **k: proof)
     kb.add_comment(c, tid, "apollo", "CHANGES REQUESTED: please fix the tests")
     turn(c, tid, "verdict", "human:one")
+
+
+@pytest.mark.parametrize("projected", [True, False])
+def test_declared_verdict_ends_with_an_archived_review_claim(c, home, projected):
+    tid = review(c)
+    declare(c, tid, "human:one")
+    assert kb.claim_review_task(c, tid)
+    if not projected:
+        rec.switch(home, waits="off", reviews="on", prs="shadow")
+    assert kb.archive_task(c, tid)
+    rec.switch(home, waits="on", reviews="on", prs="shadow")
+    kb.recompute_ready(c, repair_waits=True)
+    assert waits.card_turn(c, tid) is None
+
+
+@pytest.mark.parametrize("to, turn_on, state", [("human:one", "human:two", "open"), ("human:three", "human:three", "withdrawn")])
+def test_only_a_real_handover_of_a_parked_review_replaces_the_declared_verdict(c, to, turn_on, state):
+    tid = review(c)
+    wid = declare(c, tid, "human:two")
+    assert kb.block_task(c, tid, kind="deferred", until=int(time.time()) + 600, reason="later")
+    assert kb.assign_task(c, tid, to)
+    assert c.execute("SELECT state FROM task_waits WHERE id=?", (wid,)).fetchone()[0] == state
+    assert kb.unblock_task(c, tid)
+    turn(c, tid, "verdict", turn_on)
+
+
+def test_declaring_the_projected_verdict_makes_it_the_operators(c):
+    tid = review(c, pr_url="https://github.com/o/r/pull/1")
+    wid = turn(c, tid, "verdict", "human:one")
+    c.execute("UPDATE task_waits SET target='o/r#1' WHERE id=?", (wid,))
+    assert kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one") == (wid,)
+    assert [(w.id, w.source) for w in waits.open_waits(c, tid, scope="review")] == [(wid, "declared")]

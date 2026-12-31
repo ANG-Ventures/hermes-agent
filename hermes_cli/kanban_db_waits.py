@@ -219,9 +219,12 @@ def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, 
          opened_by, int(time.time()), task_id, scope, kind, target, due_at, on_actor))
     if cur.rowcount:
         return cur.lastrowid
-    return conn.execute("SELECT id FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
-                        "AND kind=? AND target IS ? AND due_at IS ? AND on_actor IS ?",
-                        (task_id, scope, kind, target, due_at, on_actor)).fetchone()[0]
+    wid = conn.execute("SELECT id FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
+                       "AND kind=? AND target IS ? AND due_at IS ? AND on_actor IS ?",
+                       (task_id, scope, kind, target, due_at, on_actor)).fetchone()[0]
+    if source == 'declared':   # the board had read the same wait from an event: from now on it is the caller's
+        conn.execute("UPDATE task_waits SET source='declared' WHERE id=? AND source IN ('event','backfill')", (wid,))
+    return wid
 
 
 def close_waits(conn: sqlite3.Connection, task_id: str, *, state: str, closed_by: Optional[str] = None,
@@ -337,6 +340,9 @@ def _specs(kind, data, body, at):
         return _triage_specs(kind, data, at)
     if data.get('waits'):
         given, read = _given(data), _given(data, 'text_waits')
+        if kind == 'schedule_wake_set' and data.get('kind') == 'deferred':
+            # The event carries the declared waits only. The reason of the deferral stays in force beside them.
+            return list(dict.fromkeys([*given, *_early_exits(at, data.get('reason'), body)]))
         # A park without a date follows the event line of its body, as the sweep does, also after an edit.
         event = body_event(body) if kind == 'scheduled' and read and type(data.get('until')) is not int else None
         return [('event', event, None), *(spec for spec in given if spec not in read)] if event else given
@@ -366,6 +372,7 @@ def _specs(kind, data, body, at):
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
 # find it. Those two act on the last marker of a block reason, wherever it stands on its line.
 _FENCE = re.compile(r'\s*(`{3,}(?=[^`]*$)|~{3,})')   # a backtick after the opening run makes it inline code
+_ITEM = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])\s+')
 # Kinds whose trailing punctuation may belong to the target: the sweep refuses such a token, so nobody acts on it.
 _FREEFORM = ('episode_closed', 'router_health')
 
@@ -375,17 +382,31 @@ def _markers(text):
     line of other words, which ends a list."""
     from hermes_cli.kanban_pr_gate import _LINE_LEAD, _PREDICATE_RE, _UNBLOCK_WHEN_RE
 
-    fence = None
-    for line in (text or '').splitlines():
+    fence, item, opens = None, 0, True   # item: where the text of the open list item starts; opens: code may start here
+    for line in (text or '').expandtabs(4).splitlines():
         mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
                 fence = None
             continue
+        if not line.strip():
+            opens = True
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent < item:
+            item = 0
+        if opens and indent >= item + 4:
+            continue
+        opens = False
+        bullet = _ITEM.match(line)
+        if bullet:
+            item = bullet.end()
+        inner = line[bullet.end():] if bullet else line
+        mark = _FENCE.match(inner)
         if mark:
             fence = mark[1]
             continue
-        if line.lstrip().startswith('>'):
+        if inner.lstrip().startswith('>'):
             continue
         found = False
         for m in _UNBLOCK_WHEN_RE.finditer(line):
@@ -393,7 +414,7 @@ def _markers(text):
             if starts or _PREDICATE_RE.fullmatch(m[1]):
                 found = True
                 yield m[1], line[m.start(1):].strip(), starts
-        if line.strip() and not found:
+        if not found:
             yield None
 
 
@@ -596,10 +617,14 @@ def _declared_turn(current, spec, reroute):
 
 
 def _was_reviewed(conn, task_id, since):
-    """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
-    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=? AND old_status='review' AND changed_at>=? "
-                        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') LIMIT 1",
-                        (task_id, since)).fetchone() is not None
+    """Whether the review a wait was declared for has ended: the card left review, or a reviewer's claim of it, for work
+    or for good. A park keeps it."""
+    return conn.execute(
+        "SELECT 1 FROM task_status_audit a WHERE task_id=? AND changed_at>=? "
+        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
+        "AND (old_status='review' OR old_status='running' AND (SELECT old_status FROM task_status_audit "
+        "WHERE task_id=a.task_id AND id<a.id AND new_status='running' AND old_status IS NOT 'running' "
+        "ORDER BY id DESC LIMIT 1)='review') LIMIT 1", (task_id, since)).fetchone() is not None
 
 
 def supersede_projected(conn, task_id, declared_id):
@@ -618,8 +643,12 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
         if status is not None:
             # A review parked for a while resumes on whoever the card is handed to meanwhile.
             handed = reroute and status in PARKED and kb._resume_status_from_events(conn, task_id) == 'review'
+            if handed and apply:
+                close_waits(conn, task_id, ids=[w.id for w in current if w.source == 'declared'], state='withdrawn',
+                            evidence='superseded: the parked review was handed over')
             current = [w for w in current if w.source != 'declared' or handed or (
-                status not in (*PARKED, 'todo', 'triage') and _was_reviewed(conn, task_id, w.opened_at))]
+                status in ('done', 'archived') or status not in (*PARKED, 'todo', 'triage')
+                and _was_reviewed(conn, task_id, w.opened_at))]
         if not current:
             return False
         if apply:
@@ -658,7 +687,7 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
 def _repair_reviews(conn, candidates, apply):
     board = candidates is None
     if board:
-        candidates = {w.task_id for w in find_open(conn, scope='review') if w.source != 'declared'}
+        candidates = {w.task_id for w in find_open(conn, scope='review')}
     cards = conn.execute("SELECT id,status,assignee FROM tasks WHERE id IN (SELECT value FROM json_each(?)) "
                          "OR (? AND status IN ('review','running')) ORDER BY id",
                          (json.dumps(list(candidates)), board)).fetchall()
@@ -824,7 +853,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     if kind != 'commented' or _can_move_turn(conn, data.get('comment_id')):
         _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
-                reroute=kind in ('assigned', 'review_requested') or (kind == 'completion_routed_to_review' and mode() != 'on'),
+                reroute=(kind == 'assigned' and data.get('assignee') != data.get('from')) or kind == 'review_requested' or (
+                    kind == 'completion_routed_to_review' and mode() != 'on'),
                 event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
@@ -1087,9 +1117,10 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
 
     task = kb.get_task(conn, tid)
     if task is not None and task.status == 'scheduled':
-        # A deployment can roll back before the card wakes: it counts once the timer and every other wait are through.
+        # A deployment can roll back before the card wakes: it counts once the timer and every other declared wait are
+        # through. What the board read from text is an early exit and holds nothing back.
         last = (task.next_eligible_at or float('inf')) <= time.time() and all(
-            w.id in satisfied or w.kind == 'time' for w in open_waits(conn, tid, scope='park'))
+            w.id in satisfied or w.source != 'declared' or w.kind == 'time' for w in open_waits(conn, tid, scope='park'))
         done = [row.id for row in rows if row.id in satisfied and (row.kind == 'pr_merged' or last)]
         if done and apply:
             with kb.write_txn(conn):
