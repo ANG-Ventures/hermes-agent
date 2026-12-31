@@ -311,7 +311,8 @@ def eligible(conn: sqlite3.Connection, before: int, cards: Optional[list[str]] =
 
 def _in_linear(conn: sqlite3.Connection, before: int, cards: Optional[list[str]]) -> list[str]:
     """Those of which Linear holds every comment on the board, by a read-back that equals its text now. A whole card or
-    nothing of it: none with anything unsent or in conflict, the deletion of a comment too, with a comment in a further part of its issue
+    nothing of it: none with anything unsent or in conflict, the deletion of a comment or a link its issue carries too, with
+    a comment in a further part of its issue
     (:mod:`hermes_cli.kanban_linear_parts`), one that a person wrote in Linear, or one sent masked."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
     from hermes_cli.kanban_linear_parts import PLACED
@@ -345,6 +346,13 @@ def _in_linear(conn: sqlite3.Connection, before: int, cards: Optional[list[str]]
         f"WHERE t.status IN ({closed}) AND typeof(t.completed_at) = 'integer' AND t.completed_at < ? "
         "AND EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = t.id)"
         + "".join(f" AND NOT EXISTS ({one})" for one in never) + only, (before, *params)) if r[0] not in out]
+    # A link goes to its child's issue, by the sender's own rule: one with an end out of scope waits there for good.
+    unsent = {key.partition(">")[2] for key, in conn.execute(
+        "SELECT d.key FROM kanban_capture_dirty d LEFT JOIN kanban_linear_out_confirmed c USING (kind, key) "
+        "WHERE d.kind = 'link' AND (c.generation IS NULL OR c.generation < d.generation) "
+        "AND substr(d.key, instr(d.key, '>') + 1) IN (SELECT value FROM json_each(?))", (json.dumps(todo),)).fetchall()
+        if lo.link_scope(conn, key, excluded=out if cards is None else None, allow_removed=True) != lo.LINK_WITHHELD}
+    todo = [card for card in todo if card not in unsent]
     good = []
     for i in range(0, len(todo), BATCH):
         rows = [dict(zip(("id", "task_id", "author", "body", "created_at"), tuple(r))) for r in conn.execute(

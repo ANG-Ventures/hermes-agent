@@ -18635,7 +18635,7 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
     comment records an explicit close decision (``CLOSED: REJECTED|ABANDONED|THROWAWAY|STALE|
     DUPLICATE-OF``, the line the close-reason contract says to copy onto the card). Unreadable refuses.
     """
-    from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_archive_read as _kar, kanban_open_pr as _open_pr
     task = get_task(conn, task_id)
     if task is None or task.status == "archived":
         return
@@ -18649,7 +18649,12 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_comments'").fetchone():
         external = {r[0] for r in conn.execute(
             "SELECT local_id FROM linear_in_comments WHERE task_id = ? AND external = 1", (task_id,))}
-    comments = [c.body for c in list_comments(conn, task_id) if c.id not in external]
+    unread = ""   # a decision that was moved off the board counts (t_89ff1ee3); without the archive the live ones decide
+    try:
+        said = _kar.comments_with_archive(conn, task_id)
+    except _kar.ArchiveUnreadable as exc:
+        said, unread = list_comments(conn, task_id), str(exc)
+    comments = [c.body for c in said if c.id not in external]
     # Prism a3069816b211: archive accepted a SHA superseder on ancestry alone. The same content gate as
     # complete_task runs over every SHA token the closed-unmerged gate below would accept.
     _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=texts)
@@ -18665,6 +18670,8 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
                 conn, task_id, "archive_blocked_closed_unmerged_pr",
                 {"prs": closed_err.closed, "unverified": closed_err.unverified},
             )
+        if unread:
+            closed_err.args = (f"{closed_err} Its archived comments could not be read, so a decision there does not count: {unread}.",)
         raise
 
 

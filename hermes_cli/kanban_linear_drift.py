@@ -249,9 +249,10 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
         return not {known.get(card, ("", 0))[0], _code(nodes.get(tr._card_iid(card)), tr.team_id)} & {ARCHIVED, TRASHED}
 
     doubt = {iid for iid in w.issues.values() if _code(nodes.get(iid), tr.team_id) in (DELETED, MOVED)}
-    lost = {key: card for key, cid in w.comments.items() if (cid not in there or there[cid])
-            and (card := (cap._state(conn, "comment", key) or {}).get("task_id") or cap.linear_moved_card(conn, key))
-            and gone(key, card)}
+    absent = {key: (cap._state(conn, "comment", key) or {}).get("task_id") for key, cid in w.comments.items()
+              if cid not in there or there[cid]}
+    absent |= cap.linear_moved_cards(conn, [key for key, card in absent.items() if not card])
+    lost = {key: card for key, card in absent.items() if card and gone(key, card)}
     doubt |= {iid for card in lost.values() if (iid := tr._card_iid(card))}
     if tr.comment_parts:
         doubt |= {iid for key, card in lost.items() if (iid := tr._comment_home(card, key)[1])}

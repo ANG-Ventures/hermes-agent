@@ -712,13 +712,22 @@ _SPENT = re.compile(rf"(?:{PROOF}|{REMOVALS})_[0-9a-f]{{32}}|kanban_linear_out_u
 def drop_spent(conn):
     """Drop what no code reads of the earlier enrollments once this one is active: their exact proofs, of which
     :func:`prepare` took the removals it could prove in the transaction that activated this one, and their exclusions,
-    which each enrollment works out anew. Caller holds the write lock. Returns the names."""
+    which each enrollment works out anew. Of a proof the receipts of sent comments this enrollment has not read back yet
+    stay (t_89ff1ee3): after a roll back only they say whose such a comment is (:func:`proven_before`). Not the whole
+    table: a comment that is refused for good never gets a receipt. Caller holds the write lock. Returns the names."""
     if not _present(conn):   # an unenrolled board: the next activation reads the newest ones
         return []
     spent = sorted(name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if _SPENT.fullmatch(name))
+    needed = ("kind = 'comment' AND EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'comment' AND s.key = old.key) "
+              f"AND NOT EXISTS (SELECT 1 FROM {PROOF} p WHERE p.kind = 'comment' AND p.key = old.key)")
+    dropped = []
     for name in spent:
-        conn.execute(f'DROP TABLE "{name}"')
-    return spent
+        if name.startswith(f"{PROOF}_") and conn.execute(f'SELECT 1 FROM "{name}" AS old WHERE {needed} LIMIT 1').fetchone():
+            conn.execute(f'DELETE FROM "{name}" AS old WHERE NOT ({needed})')
+        else:
+            conn.execute(f'DROP TABLE "{name}"')
+            dropped.append(name)
+    return dropped
 
 
 def invalidate(conn):
