@@ -13,7 +13,7 @@ from typing import Any, Iterable, Optional
 
 from gateway import wake_kind as wakes
 from session_rules.automation import automation_descriptor
-from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, known_origin, parts_of, request_parts, span_list
+from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, join_parts, known_origin, parts_of, request_parts, span_list
 
 _AUTHOR_ORIGINS = {"wake": "wake", "plugin": "wake", "goal": "continuation", "resume": "continuation", "cron": "cron",
                    "api": "client"}
@@ -98,6 +98,22 @@ def fitted(event: Any) -> tuple[Optional[str], Optional[list[Part]]]:
         return None, None
     origins = {part.origin for part in found}
     return (origins.pop(), None) if len(origins) == 1 else (None, found)
+
+
+def masked(held: Iterable[Part], text: Any, hidden: Any) -> tuple:
+    """The parts *held* of *text* as they stand in *hidden*, the same text with card numbers masked: cut from it, so they
+    show nothing it hides. ``()`` when they do not tile *text*, or the mask put JSON quotes in a text of several."""
+    found = fit_parts(text, held) or []
+    if len(found) < 2:
+        return tuple(part._replace(text=hidden) for part in found)
+    if len(hidden) != len(text):
+        return ()
+    out, at = [], 0
+    for part in found:
+        at += part.gap if out else 0
+        out.append(part._replace(text=hidden[at:at + len(part.text)]))
+        at += len(part.text)
+    return tuple(out)
 
 
 def envelope_spans(event: Any) -> Optional[list]:
