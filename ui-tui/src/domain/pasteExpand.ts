@@ -65,7 +65,7 @@ export function shiftSpan(prev: string, next: string, span: PasteSpan): null | P
  * Every token's `[[ … ]]` chip in `value`, in text order. Same-label tokens
  * claim successive occurrences in list order, the order `expandTokens` reads.
  */
-const tokenChips = (value: string, tokens: ComposerToken[]) => {
+export const tokenChips = (value: string, tokens: ComposerToken[]) => {
   const seen = new Map<string, number>()
   const chips: { at: number; token: ComposerToken }[] = []
 
@@ -115,9 +115,7 @@ export const insideSpan = (span: null | PasteSpan, cursor: number) => Boolean(sp
 
 /**
  * Fold the expanded span back into a chip whose payload is the span's current
- * text. The new token takes its place among same-label tokens by position, so
- * `expandTokens` still pairs every chip with its own body. A span that holds
- * another live chip (an image attached at its end) is not folded (null): the
+ * text. A span that holds another live chip (an image attached at its end) is not folded (null): the
  * outer payload would carry that chip's label, not its content.
  */
 export function collapsePasteSpan(value: string, span: PasteSpan, tokens: ComposerToken[]) {
@@ -126,23 +124,12 @@ export function collapsePasteSpan(value: string, span: PasteSpan, tokens: Compos
   }
 
   const text = value.slice(span.start, span.end)
-  const label = pasteTokenLabel(text, text.split('\n').length)
+  const label = pasteTokenLabel(text.split('\n').length, tokens)
   const token: ComposerToken = { kind: 'paste', label, text }
-  const before = value.slice(0, span.start).split(label).length - 1
-  let seen = 0
-  let at = tokens.length
-
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i]!.label === label && seen++ === before) {
-      at = i
-
-      break
-    }
-  }
 
   return {
     cursor: span.start + label.length,
-    tokens: [...tokens.slice(0, at), token, ...tokens.slice(at)],
+    tokens: [...tokens, token],
     value: value.slice(0, span.start) + label + value.slice(span.end)
   }
 }

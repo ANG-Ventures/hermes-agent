@@ -56,11 +56,12 @@ def housekeeping_settled_results() -> None:
     session delete, here or in a CLI, could not do or died before. A read each and no write when nothing is due."""
     from gateway.run import _housekeeping_chore
     from persistence_assembly import live_stores
-    from session_retention import finish_deletes
+    from session_retention import finish_deletes, weekly_context_cleanup
     with live_stores() as stores:
         for store in stores:
             _housekeeping_chore("Settled result compaction", store.maintenance.compact_settled_results)
             _housekeeping_chore("state.db WAL scrub", lambda store=store: finish_deletes(store))
+            _housekeeping_chore("Context engine cleanup", lambda store=store: weekly_context_cleanup(store))
 
 
 def housekeeping_scratch_prune(runner) -> None:

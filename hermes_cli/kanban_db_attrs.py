@@ -3,7 +3,7 @@
 In particular, started_by may also have source=body. Never retire it here.
 
 Before a reader decides on rows: code without this module leaves a card it creates with no rows and one it edits with
-stale rows, and no reader can tell. Code with an older :func:`outside_fences` reads examples as declarations. So every
+stale rows, and no reader can tell. Code with an older :func:`card_lines` reads examples as declarations. So every
 gateway and CLI that writes the board must run this version of the module, and
 ``python -m hermes_cli.kanban_attr_backfill --check`` must say ``different=0`` on each board, again at the cutover.
 
@@ -31,6 +31,7 @@ SOURCES = ("flag", "body", "inherited", "skill", "reroute", "operator", "backfil
 STRENGTHS = ("hard", "soft")
 PLACEMENT = ("host", "requires", "reach")
 PLACEMENT_DIFFS_PER_DAY = 4   # per card; a pair holds host lists that move with the pool
+BY_HAND = "removed by hand"   # ``set_by`` of a closed row a person took out; a row the code closes carries no mark
 STUDIO_NOTE = "auto: card names "   # kanban_studio_pin.prepare_body's reason: the word was generated, nobody wrote it
 
 
@@ -101,47 +102,41 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-_LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
-_FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
+def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool]]:
+    """``(line, top)`` for each line of a card that can declare something: not one in a fenced code block, an HTML
+    comment or a block quote. ``top``: it stands in no list item and is not indented like code. CommonMark says where a
+    block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``."""
+    lines = (body or "").splitlines()
+    if not any(rule.match(line) for line in lines for rule in declarations):
+        return []
+    from markdown_it import MarkdownIt   # slow to import, and few bodies get here
 
-
-def outside_fences(body: Optional[str]) -> list[str]:
-    """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
-    closes on its own marker, at least as long and with no info string, or where the list item it stands in ends.
-    Both markers may be indented at most 3 columns from the text of that item (CommonMark)."""
-    out: list[str] = []
-    fence, items = "", [0]   # the columns where the text of the open list items starts
-    for line in (body or "").splitlines():
-        text = line.expandtabs(4).rstrip()
-        indent = len(text) - len(text.lstrip())
-        while text and indent < items[-1]:
-            items.pop()
-            fence = ""
-        if fence:
-            mark = text.strip()
-            if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
-                fence = ""
-            continue
-        while m := _LIST_MARKER.match(text, items[-1]):
-            spaces = len(text[m.end():]) - len(text[m.end():].lstrip())
-            items.append(m.end() + (spaces if 1 <= spaces <= 4 else 1))   # from 5 spaces on, the item starts with code
-        if m := _FENCE_OPEN.match(text, items[-1]):
-            fence = m[1]
-        else:
-            out.append(line)
-    return out
+    indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
+    markdown, tokens = MarkdownIt("commonmark"), []
+    markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
+    hidden, nested = set(), set()
+    for token in tokens:
+        if token.type == "fence" or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
+            hidden.update(range(*token.map))
+        elif token.type == "blockquote_open":
+            # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
+            hidden.update(i for i in range(*token.map) if indent[i] > 1 or lines[i].lstrip().startswith(">"))
+        elif token.type == "list_item_open":
+            first, end = token.map
+            nested.update(i for i in range(first, end) if i == first or indent[i] > 1)   # so was this one
+    return [(line, i not in nested and indent[i] < 4) for i, line in enumerate(lines) if i not in hidden]
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    for line in outside_fences(body):
+    for line, _top in card_lines(body, _NO_PR):
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None
 
 
 def says_no_pr(rows: Iterable[Attr], body: Optional[str]) -> bool:
-    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`outside_fences`
+    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`card_lines`
     writes one for an example too. A row somebody set needs nothing."""
     return any(row.source != "body" or declared_no_pr(body) for row in rows)
 
@@ -323,7 +318,7 @@ def set_attr(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, s
         if source == "body" and any(row.value == value and row.source != "body"
                                     for row in read_attrs(conn, task_id, name)):
             return
-        remove_attr(conn, task_id, name, value)
+        _close(conn, task_id, name, value)
         _insert(conn, task_id, name, value, strength, source, reason)
 
 
@@ -333,10 +328,15 @@ def _insert(conn, task_id, name, value, strength, source, reason):
 
 
 def remove_attr(conn: sqlite3.Connection, task_id: str, name: str, value: Optional[str] = None) -> int:
+    """A person takes the row out: it stays out while the text keeps its line (:func:`removed_by_hand`)."""
+    return _close(conn, task_id, name, value, BY_HAND)
+
+
+def _close(conn, task_id, name, value=None, mark=None):
     if name not in NAMES:
         raise AttrRefused("unknown card attribute")
-    sql = "UPDATE task_attrs SET removed_at=? WHERE task_id=? AND name=? AND removed_at IS NULL"
-    args = (int(time.time()), task_id, name)
+    sql = "UPDATE task_attrs SET removed_at=?, set_by=COALESCE(?,set_by) WHERE task_id=? AND name=? AND removed_at IS NULL"
+    args = (int(time.time()), mark, task_id, name)
     if value is not None:
         sql += " AND value=?"
         args += (_check(name, value),)
@@ -362,6 +362,15 @@ def replace_body(conn, task_id, wanted):
         _insert(conn, task_id, name, value, strength, "body", None)
 
 
+def archive_stub(body) -> bool:
+    """Whether ``body`` is the stub retention leaves, not a text that quotes one; ``get_task`` returns one only when the
+    original cannot be read."""
+    from hermes_cli.kanban_archive_read import ARCHIVE_NAME
+
+    return re.search(rf"^\[retention-stub: \d+ chars moved to {re.escape(ARCHIVE_NAME)} \([a-z]+\); [^\n]*\]"
+                     r"(?:\nrefs: [^\n]*)?\Z", body or "", re.M) is not None
+
+
 def body_before(conn, task_id) -> Optional[str]:
     """The stored text, read in the edit's own transaction ahead of its UPDATE. None: nothing records it."""
     if record_switch.mode("attrs") == "off":
@@ -370,6 +379,14 @@ def body_before(conn, task_id) -> Optional[str]:
 
     task = kb.get_task(conn, task_id)
     return (task.body if task else None) or ""
+
+
+def removed_by_hand(conn, task_id) -> set:
+    """The placement pairs whose newest row a person took out. A pair no row ever recorded is not among them, nor one
+    an edit closed: with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
+    return {(name, value) for name, value, mark, _ in conn.execute(
+        "SELECT name, value, set_by, MAX(id) FROM task_attrs WHERE task_id=? AND name IN (?,?,?) GROUP BY name, value",
+        (task_id, *PLACEMENT)) if mark == BY_HAND}
 
 
 def before_edit(conn, task_id, body, studio):
@@ -391,8 +408,28 @@ def _reason_removed_by_hand(conn, task_id, old, before, note):
 
     return (("host", "studio") in before and ("requires", "studio-state") not in before and studio_note(old) == note
             and conn.execute("SELECT 1 FROM task_attrs WHERE task_id=? AND name='requires' AND value='studio-state' "
-                             "AND source='reroute' AND reason=? AND removed_at IS NOT NULL LIMIT 1",
-                             (task_id, note)).fetchone() is not None)
+                             "AND source='reroute' AND reason=? AND set_by=? AND removed_at IS NOT NULL LIMIT 1",
+                             (task_id, note, BY_HAND)).fetchone() is not None)
+
+
+def generated(conn, task_id, pairs) -> bool:
+    """Whether the dispatcher wrote every live row of ``pairs``: taking those out gives back what stood before them, a
+    bare Studio pin too (the undo a re-route names)."""
+    return all(r.source == "reroute" for r in read_attrs(conn, task_id) if (r.name, r.value) in pairs)
+
+
+def _generated(row):
+    return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
+
+
+def _resolved(rows):
+    """Each row with its ``(name, value)``, a host by the name the router resolves: a pin by alias is the same pin."""
+    from hermes_cli import kanban_worker_pool as pool
+
+    registry = pin_registry()[1:] if any(r.name == "host" and r.source != "body" for r in rows) else ((), {})
+    for row in rows:
+        host = pool._resolve_pin_words((row.value,), *registry)[0] if row.name == "host" else None
+        yield row, (row.name, host or row.value)
 
 
 def _retired(rows, before, after, body):
@@ -401,41 +438,45 @@ def _retired(rows, before, after, body):
     from hermes_cli.kanban_studio_pin import studio_note
 
     pins = {value for name, value in after - before if name == "host"}
-    for row in rows:
-        pair = (row.name, row.value)
-        generated = row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
+    for row, pair in _resolved(rows):
         hardened = pair in after - before and row.strength == "soft"
         if row.source == "flag" and hardened or row.source not in ("body", "operator", "flag") and (
-                hardened or pair in before - after or row.name == "host" and pins and row.value not in pins
-                or generated and pair not in after and (("host", "studio") not in after or not studio_note(body))):
+                hardened or pair in before - after or row.name == "host" and pins and pair[1] not in pins
+                or _generated(row) and pair not in after and (("host", "studio") not in after or not studio_note(body))):
             yield row
 
 
-def after_edit(rows, old, body):
-    """The rows an edit will leave, for a check that runs before it. A generated Studio reason is not among them."""
+def after_edit(rows, old, body, by_hand=frozenset()):
+    """The rows an edit will leave, for a check that runs before it. A generated Studio reason is not among them.
+    ``by_hand``: :func:`removed_by_hand`."""
     before, after = _placement_pairs(old), _placement_pairs(body)
     gone = set(_retired(rows, before, after, body))
     kept = [r for r in rows if r.source != "body" and r not in gone]
-    owned, live = {(r.name, r.value) for r in kept}, {(r.name, r.value) for r in rows}
-    return kept + [r for r in board_attrs(body) if (r.name, r.value) not in owned
-                   and ((r.name, r.value) in live or (r.name, r.value) not in before)]
+    out = {(r.name, r.value) for r in kept} | before & after & by_hand
+    return kept + [r for r in board_attrs(body) if (r.name, r.value) not in out]
 
 
 def _apply_edit(conn, task_id, old, body, studio):
     """Retire what the edit outranks; what it left alone keeps its row, or keeps having none. Returns the
     declarations of the second kind: their row was removed by hand."""
+    from hermes_cli.kanban_studio_pin import studio_note
+
     before, after = _placement_pairs(old), _placement_pairs(body)
     for row in _retired(read_attrs(conn, task_id, *PLACEMENT), before, after, body):
-        remove_attr(conn, task_id, row.name, row.value)
+        _close(conn, task_id, row.name, row.value)
+    for row in read_attrs(conn, task_id, "requires"):   # the reason follows the work: a removal is remembered by it
+        if _generated(row) and ("host", "studio") in after and ("requires", row.value) not in after \
+                and (note := studio_note(body)) not in ("", row.reason):
+            set_attr(conn, task_id, "requires", row.value, source="reroute", reason=note)
     if studio and ("requires", "studio-state") not in after and not any(
             r.value == "studio-state" and (r.source in ("operator", "flag") or r.source != "body" and r.strength == "hard")
             for r in read_attrs(conn, task_id, "requires")
     ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
-    live = {(r.name, r.value) for r in read_attrs(conn, task_id, *PLACEMENT)}
-    ever = {tuple(r) for r in conn.execute(
-        "SELECT DISTINCT name, value FROM task_attrs WHERE task_id=? AND name IN (?,?,?)", (task_id, *PLACEMENT))}
-    return (before & after & ever) - live
+    for pair in before - after:   # the line is gone, and with it what a person said about it
+        conn.execute("UPDATE task_attrs SET set_by=NULL WHERE task_id=? AND name=? AND value=? AND set_by=?",
+                     (task_id, *pair, BY_HAND))
+    return before & after & removed_by_hand(conn, task_id)
 
 
 def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,
@@ -463,4 +504,5 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: 
 def sync_reopened(conn, task_id):
     """A closed card is outside the backfill: bring its rows level with its text as it goes back to work."""
     body = body_before(conn, task_id)
-    sync_body(conn, task_id, body, body)
+    if not archive_stub(body):   # the original cannot be read: its rows may be right, and nothing here can tell
+        sync_body(conn, task_id, body, body)

@@ -32,7 +32,9 @@ from persistence.sqlite.conversation._store.compression import (
     _CHAIN_CAP, _UNSET_CREATED_SQL, get_compression_chain, get_compression_tip,
 )
 from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE, _delete_unreferenced_system_prompts, _session_row_dict, without_unrouted_address
-from persistence.sqlite.conversation._store.deleted_rows import leave_rows_behind, owe_hooks
+from persistence.sqlite.conversation._store.deleted_rows import (
+    drop_rows_set_aside, leave_rows_behind, owe_hooks, set_rows_aside,
+)
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
@@ -1951,18 +1953,22 @@ def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_ro
     """Abort a row this same flow just created and nobody has been admitted against (seed-copy
     compensation): remove it WITHOUT the retirement fence so the id can be lazily recreated.
     A row with any admission or worker receipt is a real session and takes the fenced
-    :meth:`delete_session` path instead."""
+    :meth:`delete_session` path instead. The files its messages name stay: they are the source chat's."""
     def _do(conn):
         if conn.execute(
             "SELECT 1 FROM session_admissions WHERE target_session_id=? UNION ALL "
             "SELECT 1 FROM worker_executions WHERE session_id=? LIMIT 1", (session_id, session_id)).fetchone():
             return None
-        conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-        cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        return (session_id,) if cur.rowcount > 0 else ()
-    result = holder._execute_write(_do)
+        if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            return ()
+        set_rows_aside(conn, session_id, copied=True)
+        leave_rows_behind(conn, [session_id])
+        return (session_id,)
+    result = holder._execute_write(_do, foreign_keys=False)
     if result is None:
         return delete_session(holder, session_id, media_root=media_root)
+    if result:
+        drop_rows_set_aside(holder)
     return result
 
 

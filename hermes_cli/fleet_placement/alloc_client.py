@@ -1054,7 +1054,10 @@ def renew(reservation_id: str, *, ttl_s: float, consumer: str, timeout: float = 
     False means the row is GONE (allocd 410) EXCEPT when the renew was NOT RUN at all (allocd unreachable or slow):
     by default that is also False ("the row stands until its TTL"). A lease loop that must tell the two apart passes
     ``strict=True``: the not-run case then raises ``Unreachable`` so the caller retries instead of giving the lease
-    up (Prism 8a88d52a0e47)."""
+    up (Prism 8a88d52a0e47).
+
+    For the row of a job only. Renew the router's lock with POST /lease: while allocd cannot read its lock file, this
+    is False for the id of a live lock too (Prism 00899b2366cd, by design)."""
     t0 = time.monotonic()
     rid = _current(reservation_id, root=root)
     owner = _owner(rid, consumer, root=root)

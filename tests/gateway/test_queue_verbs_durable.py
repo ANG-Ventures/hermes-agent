@@ -1,5 +1,6 @@
 """Replay busy chat commands against the native Discord callback and SQLite."""
 import asyncio
+import re
 from contextlib import asynccontextmanager
 
 import pytest
@@ -580,22 +581,113 @@ READ = 'handback\n\nline 1 of the child\'s read\nline 2 of it'
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('digest', [False, True])
-async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest):
-    """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read."""
+@pytest.mark.parametrize('sub', ['boomerang', 'deadman'])
+async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, sub):
+    """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read.
+    43f019f2464f: the read of a deadman page shows that page's sub-kind. c698d7787586: it stays a result."""
+    child = {'wake_sub': sub, 'wake_child_read': True}
     async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
-        await wake(send, READ, 't_00000009', wake_sub='boomerang', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, READ, 't_00000009', **child, gateway_session_key=key, gateway_session_id=owner)
         # A stale notice is dropped whole at its turn: not one that carries the read.
         await wake(send, 'notice', 't_00000009', kanban_wake_cards=[{'task_id': 't_00000009'}])
         await wake(send, 'page', 't_00000009', **PAGE)
-        await wake(send, 'newest', 't_00000009')
+        await wake(send, 'newest', 't_00000009', notification_category='diagnostic')
         row = saved_wakes(authority, owner)[-1]
+        assert category(row) == 'result'
         assert row.payload['text'].count(READ) == 1 and 'newest' in row.payload['text']
         assert 'kanban_wake_cards' not in row.payload.get('wake_freshness', {})
-        await wake(send, 'second read', 't_00000009', wake_sub='boomerang')
+        await wake(send, 'line 1 of', 't_00000009', **child)   # 91febcf433c4: quoted by the first, still its own read
+        await wake(send, 'last', 't_00000009')
         text = saved_wakes(authority, owner)[-1].payload['text']
-        assert text.count(READ) == 1 and 'second read' in text
+        assert text.count(READ) == 1 and text.endswith(READ + '\n\nline 1 of')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+@pytest.mark.parametrize('waiting', [[], ['notice']], ids=['the-read', 'a-notice-over-it'])
+async def test_a_read_saved_before_the_list_shape_stays_whole(monkeypatch, digest, waiting):
+    """t_649f0706: the code before it saved a card's reads as ONE text, and no ``wake_child_read``. A gateway start
+    reads those rows: the text is one read, never its characters."""
+    from gateway import saved_wakes as sw
+
+    merge, old_code = sw._merge_wake, False
+
+    def merge_wake(event, payload, previous, **kw):
+        payload = merge(event, payload, previous, **kw)
+        if old_code:
+            payload.pop('wake_child_read', None)
+            for held, name in ((payload, 'wake_reads'), *((line, 'full') for line in
+                               payload.get('wake_digest', {}).get('cards', {}).values())):
+                if name in held:
+                    held[name] = '\n\n'.join(held[name])
+        return payload
+
+    monkeypatch.setattr(sw, '_merge_wake', merge_wake)
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        sent = [(READ, {'wake_sub': 'boomerang', 'wake_child_read': True}), *((text, {}) for text in waiting)]
+        for n, (text, meta) in enumerate(sent, 1):
+            old_code = n == len(sent)
+            await wake(send, text, 't_00000009', **meta)
+        old_code = False
+        saved = saved_wakes(authority, owner)[-1].payload
+        assert 'wake_child_read' not in saved
+        if digest or waiting:
+            assert (saved['wake_digest']['cards']['t_00000009']['full'] if digest else saved['wake_reads']) == READ
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await wake(send, 'newest', 't_00000009')
+        await wake(send, 'second read', 't_00000009', wake_sub='boomerang', wake_child_read=True)
+        await wake(send, 'last', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert text.endswith(f"--- t_00000009, the child's read:\n{READ}\n\nsecond read"), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_saved_card_keeps_its_newest_eight_reads_and_says_what_went(monkeypatch, digest):
+    """Prism 6497b094383b: the in-process queue's bound (test_wake_digest_keeps_child_read), in a saved row."""
+    child = {'wake_sub': 'boomerang', 'wake_child_read': True}
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for n in range(1, 10):
+            await wake(send, f'report {n}.', 't_00000009', **child)
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert sorted(set(re.findall(r'report (\d)\.', text))) == list('23456789')
+        assert text.count('1 earlier report of this card was dropped') == 1
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert re.findall(r'report (\d)\.', text) == list('23456789')
+        assert text.count('1 earlier report of this card was dropped') == 1
+        await wake(send, 'report 2.', 't_00000009', **child)   # again: now the newest (Prism 5d3b7d45f25e)
+        await wake(send, 'report 1.', 't_00000009', **child)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert re.findall(r'report (\d)\.', text) == list('45678921')
+        assert text.count('1 earlier report of this card was dropped') == 1   # 3; 1 is back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_folded_wake_the_other_queue_spooled_is_known_by_its_bare_text(monkeypatch, digest):
+    """Prism 834aafa0f49a: the restart that turns the saved queue on brings back slots the in-process queue folded."""
+    child = {'wake_sub': 'boomerang', 'wake_child_read': True}
+    folded = ("second read\n\n[2 earlier notices for this card: boomerang, handback]\n\n"
+              "--- t_00000009, the child's read:\nfirst read")
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, folded, 't_00000009', **child, wake_kept_reads=['first read'], wake_folded=2,
+                   wake_folded_kinds=['boomerang', 'handback'])
+        await wake(send, 'second read', 't_00000009', **child)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert text.endswith("--- t_00000009, the child's read:\nfirst read\n\nsecond read"), text
+        assert digest or '[4 earlier notices for this card: boomerang, handback, boomerang, boomerang]' in text
 
 
 @pytest.mark.asyncio

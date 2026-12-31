@@ -256,8 +256,11 @@ def record_retirement(state: dict[str, Any], session_id: SessionId, *, expires: 
     marker = state["retired"].setdefault(session_id, {})
     if expires and not marker:
         marker["expires"] = True
+    if not deleted and marker.get("deleted"):  # it had come back
+        marker["pruned_since"] = True
     if deleted:
         marker["deleted"] = True
+        marker.pop("pruned_since", None)
         marker["context_forget"] = uuid.uuid4().hex
 
 

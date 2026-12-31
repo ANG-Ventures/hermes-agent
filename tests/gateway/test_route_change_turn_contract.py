@@ -444,7 +444,13 @@ def test_cross_session_pin_mismatch_announces_on_emitted_turn(monkeypatch, tmp_p
     asyncio.run(scenario())
 
 
-def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch, tmp_path):
+@pytest.mark.parametrize("event, tail", [
+    (None, "on fallback from pinned openrouter/user-pinned/model"),
+    # t_30f51ad8: the relay refused the pin; the reason reaches the chat, not only the ledger.
+    ({"old_provider": "openrouter", "head_label": "pinned seat unavailable", "pin_rider": "pinned seat drained"},
+     "pinned seat drained; back to openrouter/user-pinned/model when it is available"),
+])
+def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch, tmp_path, event, tail):
     """t_40a9186f: the pinned session replying on its own fallback read "emitting
     session uses a different route", on every reply. Mutation: pass
     own_fallback=False from _announce_chat_pin_mismatch -> RED (wording + count)."""
@@ -453,6 +459,7 @@ def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch
     from gateway.session import SessionStore
 
     agent = make_agent(monkeypatch)
+    agent._last_fallback_event = event
     monkeypatch.setattr(agent, "_interruptible_api_call", lambda *a, **kw: response())
     monkeypatch.setattr(agent, "_interruptible_streaming_api_call", lambda *a, **kw: response())
     owner = make_turn_owner(agent, None)
@@ -470,8 +477,7 @@ def test_pinned_session_on_its_own_fallback_says_so_once_per_episode(monkeypatch
         await run_turn(owner, agent, adapter)
         notices = [text for _, text, _ in adapter.messages if "⚠️ replying on" in text]
         assert len(notices) == 1, notices
-        assert notices[0] == ("⚠️ replying on openrouter/primary/model — on fallback from "
-                              "pinned openrouter/user-pinned/model"), notices[0]
+        assert notices[0] == f"⚠️ replying on openrouter/primary/model — {tail}", notices[0]
         assert "different route" not in notices[0]
 
     asyncio.run(scenario())

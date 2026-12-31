@@ -408,6 +408,16 @@ def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
     return read_attrs(conn, task_id, "requires", "host", "reach")
 
 
+def placement_edit_view(conn: sqlite3.Connection, task_id: str):
+    """``(rows, pairs taken out by hand)`` for a check that runs before a body edit, or None in legacy body mode."""
+    rows = placement_attrs_for_edit(conn, task_id)
+    if rows is None:
+        return None
+    from hermes_cli.kanban_db_attrs import removed_by_hand
+    with _reading("task_attrs"):
+        return rows, removed_by_hand(conn, task_id)
+
+
 def ready_requirements(conn: sqlite3.Connection) -> dict:
     """Every claimable card's placement, without loading the cards: the gate asks on each tick."""
     from hermes_cli.kanban_db_attrs import batch_requirements
