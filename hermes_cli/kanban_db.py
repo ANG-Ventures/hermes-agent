@@ -5066,27 +5066,19 @@ def home_ruling_msg_id(
         return max((int(row.source_msg) for row in _trusted_decisions(conn, task_id, "ruling", "home")
                     if row.comment_id in ids and row.source_msg is not None and row.value == "cited"), default=None)
 
-    event_msg = None
-    for r in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? "
-        "AND kind = 'operator_override'",
-        (task_id,),
-    ):
-        try:
-            p = json.loads(r["payload"] or "{}")
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if not isinstance(p, dict) or not (set(p.get("by_sessions") or ()) & sids):
-            continue
-        mid = ruling_msg_id(str(p.get("reason") or ""))
-        if mid is not None and (event_msg is None or mid > event_msg):
-            event_msg = mid
+    def overrides():
+        best: Optional[int] = None
+        for r in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'operator_override'", (task_id,)):
+            mid, by = _krd.override_citation(r["payload"])
+            if mid is not None and by & sids and (best is None or mid > best):
+                best = mid
+        return best
 
-    def newest(msg):
-        return max((mid for mid in (msg, event_msg) if mid is not None), default=None)
+    def newest(*msgs):
+        return max((mid for mid in msgs if mid is not None), default=None)
 
-    return _krec.answer("decisions", task_id, "home_ruling_msg_id",
-                        lambda: newest(legacy()), lambda: newest(recorded()))
+    return _krec.answer("decisions", task_id, "home_ruling_msg_id", lambda: newest(legacy(), overrides()),
+                        lambda: newest(recorded(), _krd.newest_override(conn, task_id, sids)))
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
@@ -10226,6 +10218,8 @@ def _append_event(
          boot[0] if boot else None, boot[1] if boot else None, line_id),
     )
     _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
+    if kind == "operator_override":
+        _krd.record_override(conn, task_id, _json_or_null(payload), int(now), by_actor=actor_profile)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
