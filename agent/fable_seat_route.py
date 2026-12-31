@@ -89,6 +89,13 @@ def on_another_endpoint(agent: Any, lane: str) -> bool:
     return bool(live and own) and live != own  # no endpoint to compare with: take the name at its word
 
 
+def wake_lane(session: Any) -> str:
+    """The lane a wake override is read against: :func:`session_lane`, but the bare ``custom`` of a chat whose
+    ``providers:`` name is only a label on another endpoint."""
+    provider, lane = str(session.provider or ""), session_lane(session)
+    return provider if lane != provider and on_another_endpoint(session, lane) else lane
+
+
 def _seat_reserved(provider: str, model: str) -> bool:
     """:func:`seat_fable_reserved` of a lane under either of its names: ``custom:<lane>`` is the same entry."""
     from hermes_cli.kanban_provider_health import seat_fable_reserved

@@ -649,8 +649,10 @@ def _resolver_kept_endpoint(named: dict, configured_url: str) -> bool:
 
 def _lane_off_parent_pin(parent_agent, model: str) -> Optional[str]:
     """The lane for a child given ``model`` but no provider when the parent's one-seat pin is for another model
-    (``lane_for_child``), else None: the child inherits the parent's lane."""
-    if not isinstance(getattr(parent_agent, "provider", None), str):
+    (``lane_for_child``), else None: the child inherits the parent's lane. So does one of a parent with routing
+    filters: a provider of its own would drop them (``_resolve_child_runtime``), and nobody asked for one."""
+    if (not isinstance(getattr(parent_agent, "provider", None), str)
+            or any(getattr(parent_agent, name, None) for name, _default in _ROUTING_FILTER_DEFAULTS)):
         return None
     from agent import fable_seat_route as seat  # health: allow PLC0415 -- keep model_tools startup lazy
     lane = seat.session_lane(parent_agent)

@@ -43,9 +43,10 @@ from __future__ import annotations
 import contextvars
 import logging
 import re
+from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 
-from agent.fable_seat_route import lane_for_child
+from agent.fable_seat_route import lane_for_child, on_another_endpoint
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES, describe_subagent_failure
 
 logger = logging.getLogger(__name__)
@@ -416,9 +417,14 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
     home_lane = lane_of(runtime)
     lane = lane_for_child(home_lane, model, model_id)
+    # A chat on its own endpoint is on no seat, whatever its lane is called: it stays there.
+    elsewhere = lane != home_lane and on_another_endpoint(
+        SimpleNamespace(base_url=runtime.get("base_url"), api_mode=runtime.get("api_mode"), model=model), home_lane)
+    if elsewhere:
+        lane = home_lane
     # Another vendor's lane is never asked for its model list: that can be a network read.
     own = resolve(lane, model_id, resolve_aliases=False) if same_vendor else None
-    usable = own is not None and own.ok and not _reserved(own)
+    usable = own is not None and own.ok and (elsewhere or not _reserved(own))
     if not usable or lane != home_lane:
         try:
             _refuse_if_filtered(None, live_routing)

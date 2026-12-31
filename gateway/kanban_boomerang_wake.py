@@ -35,6 +35,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from agent.fable_seat_route import wake_lane
 from gateway import kanban_wake_queue as wake_queue, wake_digest
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
@@ -3468,7 +3469,8 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_route, refusal = (runtime.get("provider"), model), None   # the lane an override is read against, its model
+    session = SimpleNamespace(**{"provider": None, "base_url": None, "api_mode": None, **runtime, "model": model})
+    home_route, refusal = (wake_lane(session), model), None   # the lane an override is read against, its model
     chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
@@ -4021,7 +4023,7 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     out: dict = {}
     notes = []
     label = _wcr.shown(entry["wake_model"]) if entry.get("wake_model") else "config"
-    lane = getattr(parent, "_wake_home_provider", None) or getattr(parent, "provider", None)
+    lane = getattr(parent, "_wake_home_provider", None) or wake_lane(parent)
     bad = None
     try:
         value, source = _wcr.requested(entry.get("wake_model"), sids)

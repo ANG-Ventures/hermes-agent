@@ -163,6 +163,13 @@ def test_the_subagent_failed_line_says_why_the_relay_refused_the_pin(why):
 
 
 @pytest.mark.parametrize("state", sorted(RELAY_CREDIT_STATES))
+def test_the_subagent_failed_line_says_why_the_credit_key_was_refused(state):
+    line = subagent_line(FailoverReason.pin_refused, f"HTTP 503: pinned credit key sub-vps-1 unavailable: {state}; a pinned "
+                                                     "request is never re-routed")
+    assert f": pinned credit key {route_reasons.CREDIT_PIN_PHRASES[state]}. Details" in line and "sub-vps" not in line
+
+
+@pytest.mark.parametrize("state", sorted(RELAY_CREDIT_STATES))
 def test_the_chat_line_and_the_models_note_say_why_the_credit_key_was_refused(state):
     message = f"pinned credit key sub-vps-1 unavailable: {state}; a pinned request is never re-routed"
     agent = left("claude-elr", FailoverReason.billing, {"error": {"type": "credit_lane_exhausted", "message": message}})

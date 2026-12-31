@@ -96,6 +96,48 @@ def test_a_chat_on_its_own_endpoint_is_on_no_seat_whatever_its_lane_is_called(mo
     for url, moved_to in (("http://127.0.0.1:1/seat", "claude-alr"), ("http://127.0.0.1:2/mine", None)):
         parent = _parent(SEAT, base_url=url)
         assert child_config._resolve_delegation_credentials({"model": OPUS}, parent)["provider"] == moved_to
+        runtime = {"provider": SEAT, "requested_provider": SEAT, "base_url": url, "api_mode": "anthropic_messages"}
+        ran_on = wcr.cold_route(FABLE, runtime, None)[1]
+        assert ran_on == ({"provider": moved_to} if moved_to else runtime)
+
+
+@pytest.mark.parametrize("filters", [{"provider_data_collection": "deny"}, {"providers_allowed": ["Anthropic"]}])
+def test_a_child_nobody_gave_a_provider_never_loses_its_parents_routing_filters(filters):
+    creds = child_config._resolve_delegation_credentials({"model": OPUS}, _parent(SEAT, **filters))
+    assert creds["provider"] is None   # a provider of its own would reset them
+
+
+@pytest.mark.parametrize("own_endpoint", [False, True])
+@pytest.mark.parametrize("cold", [False, True])
+def test_a_wake_override_reads_the_seat_of_a_providers_entry(monkeypatch, _home, cold, own_endpoint):
+    """Such an entry resolves to ``provider="custom"``; the seat's name is only in ``requested_provider``."""
+    _home.clear()
+    monkeypatch.setattr("agent.fable_seat_route._lane_endpoint", lambda *_a: "http://127.0.0.1:1/seat/v1")
+    monkeypatch.setattr(wcr, "wake_child_cfg", lambda *_a: {"model": "opus"})
+    monkeypatch.setattr(wcr, "resolve_route", lambda _value, lane, **_kw: {"provider": lane})
+    url = "http://127.0.0.1:2/mine" if own_endpoint else "http://127.0.0.1:1/seat"
+    parent = _parent("custom", requested_provider=SEAT, base_url=url)
+    if cold:
+        runtime = {k: getattr(parent, k) for k in ("provider", "requested_provider", "base_url", "api_mode")}
+        monkeypatch.setattr("run_agent.AIAgent", lambda **kw: SimpleNamespace(**kw))
+        monkeypatch.setattr("gateway.channel_pin.fallback_chain_for_source", lambda *_a: None)
+        runner = SimpleNamespace(_resolve_session_agent_runtime=lambda **_kw: (FABLE, runtime))
+        parent = wake._db_parent(runner, SimpleNamespace(origin=None, session_key="k", session_id="home"))
+        assert parent.session_id == "home"
+    assert wake._wake_route({}, parent)["provider"] == ("custom" if own_endpoint else SEAT)
+
+
+def test_a_model_only_delegation_is_checked_on_the_lane_it_will_run_on(monkeypatch):
+    """The seat lists Fable only: the check must not refuse a model the child's own lane serves."""
+    from agent.subagents import spawn
+    from hermes_cli import model_registry
+
+    checked = []
+    monkeypatch.setattr(child_config, "_load_config", dict)
+    monkeypatch.setattr(model_registry, "unpinned_lane_refusal", lambda _model, lane: checked.append(lane) or "stop here")
+    for lane in (SEAT, "claude-dtlr"):
+        assert "stop here" in spawn._delegate_task_impl(goal="read the card", model=OPUS, parent_agent=_parent(lane))
+    assert checked == ["claude-alr", "claude-dtlr"]
 
 
 # --- the chat line ---------------------------------------------------------------------------------
