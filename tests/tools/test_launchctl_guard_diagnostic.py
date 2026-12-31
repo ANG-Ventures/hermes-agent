@@ -264,6 +264,22 @@ def test_a_script_without_a_secret_is_quoted_in_full(refusal, ways_to_run, monke
         assert f"`{call}`" in refusal(command), command
 
 
+@pytest.mark.parametrize("name", [".bashrc", ".env", "sync.sh"])
+def test_a_password_assignment_is_not_quoted_whatever_the_file_is_called(refusal, job, tmp_path, monkeypatch, name):
+    """`cat .bashrc` masks an assignment that `cat sync.sh` prints: the refusal follows the stricter one."""
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
+    script = tmp_path / name
+    line = f"launchctl submit -l com.example.sync -- /usr/bin/env DB_PASSWORD={UPPERCASE_PASSWORD} /bin/sync"
+    script.write_text(f"{line}\n")
+    for command in (
+        f"bash {script}",
+        f"launchctl bootstrap gui/501 {job('inline', program=('/bin/sh', '-c', line))}",
+        f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
+    ):
+        error = refusal(command)
+        assert UPPERCASE_PASSWORD not in error and NOT_QUOTED in error, command
+
+
 def test_a_failure_to_mask_the_quote_still_refuses(refusal, tmp_path, monkeypatch):
     def broken(_text):
         raise ValueError("masking failed")
