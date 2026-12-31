@@ -6631,47 +6631,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
             self._dm_topics[cache_key] = int(thread_id)
             logger.info("[%s] Cached DM topic from message: %s -> thread_id=%s", self.name, cache_key, thread_id)
 
-    def _resolve_topic_binding(self, message: Message, chat_type: str, thread_id_str: Optional[str]) -> tuple:
-        """Return ``(chat_topic, topic_skill)`` for a DM topic or bound forum topic (else Nones)."""
-        chat = message.chat
-        chat_topic = None
-        topic_skill = None
-        if chat_type == "dm" and thread_id_str:
-            topic_info = self._get_dm_topic_info(str(chat.id), thread_id_str)
-            if topic_info:
-                chat_topic = topic_info.get("name")
-                topic_skill = topic_info.get("skill")
-            # forum_topic_created service messages also reveal topic names
-            if hasattr(message, "forum_topic_created") and message.forum_topic_created:
-                created_name = message.forum_topic_created.name
-                if created_name:
-                    self._cache_dm_topic_from_message(str(chat.id), thread_id_str, created_name)
-                    if not chat_topic:
-                        chat_topic = created_name
-        elif chat_type == "group" and thread_id_str:
-            # Forum topic skill binding via config.extra['group_topics']; accepts both
-            # [{"chat_id": ..., "topics": [...]}] and legacy {"-100...": [{"thread_id": 12}]}.
-            group_topics_config = self.config.extra.get("group_topics", [])
-            if isinstance(group_topics_config, dict):
-                group_topics_iter = [{"chat_id": cfg_chat_id, "topics": topics} for cfg_chat_id, topics in group_topics_config.items()]
-            elif isinstance(group_topics_config, list):
-                group_topics_iter = [entry for entry in group_topics_config if isinstance(entry, dict)]
-            else:
-                group_topics_iter = []
-            for chat_entry in group_topics_iter:
-                if str(chat_entry.get("chat_id", "")) != str(chat.id):
-                    continue
-                topics = chat_entry.get("topics", [])
-                for topic in (topics if isinstance(topics, list) else []):
-                    if not isinstance(topic, dict):
-                        continue
-                    tid = topic.get("thread_id")
-                    if tid is not None and str(tid) == thread_id_str:
-                        chat_topic = topic.get("name")
-                        topic_skill = topic.get("skill")
-                        break
-                break
-        return chat_topic, topic_skill
+    def _cache_created_topic(self, message: Message, chat_type: str, thread_id_str: Optional[str]) -> Optional[str]:
+        """The topic name a DM's ``forum_topic_created`` service message reveals (cached), else None."""
+        created = getattr(message, "forum_topic_created", None)
+        if chat_type != "dm" or not thread_id_str or not created or not created.name:
+            return None
+        self._cache_dm_topic_from_message(str(message.chat.id), thread_id_str, created.name)
+        return created.name
 
     def _reply_context(self, message: Message) -> tuple:
         """``(reply_to_id, reply_to_text)`` for the replied-to message: Telegram's native partial quote
@@ -6726,7 +6692,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         # creation it follows is then the only source of the topic id. Adopt it before anything downstream
         # (gating, batching, session routing, topic recovery) reads the event source.
         thread_id_str = self._adopt_created_topic_thread(message, chat_type, thread_id_str)
-        chat_topic, topic_skill = self._resolve_topic_binding(message, chat_type, thread_id_str)
+        from plugins.platforms.telegram.telegram_context import channel_inputs, group_reply_expected
+        chat_topic, topic_skill, channel_prompt = channel_inputs(self, str(chat.id), chat_type, thread_id_str)
+        created_topic = self._cache_created_topic(message, chat_type, thread_id_str)
         has_full_name = hasattr(chat, "full_name")
         if user:
             user_name = user.full_name
@@ -6737,7 +6705,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         source = self.build_source(
             chat_id=str(chat.id), chat_name=chat.title or (chat.full_name if has_full_name else None), chat_type=chat_type,
             user_id=(str(user.id) if user else (str(chat.id) if chat_type in {"dm", "channel"} else None)),
-            user_name=user_name, thread_id=thread_id_str, chat_topic=chat_topic, message_id=str(message.message_id),
+            user_name=user_name, thread_id=thread_id_str, chat_topic=chat_topic or created_topic, message_id=str(message.message_id),
             is_bot=bool(getattr(user, "is_bot", False)) if user else False)
         reply_to_id, reply_to_text = self._reply_context(message)
         # Platform-verified authorship of the replied-to message: text is
@@ -6748,10 +6716,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         if _ref_from is not None and getattr(_ref_from, "id", None) is not None:
             reply_to_author_id = str(_ref_from.id)
             reply_to_is_own = self._is_own_message(message.reply_to_message)
-        from gateway.platforms.base import resolve_channel_prompt  # per-channel/topic ephemeral prompt
-        from plugins.platforms.telegram.telegram_context import group_identity_prompt, group_reply_expected
-        _chat_id_str = str(chat.id)
-        channel_prompt = resolve_channel_prompt(self.config.extra, thread_id_str or _chat_id_str, _chat_id_str if thread_id_str else None)
         event = MessageEvent(
             text=expand_link_entities(message), message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.message_id), platform_update_id=update_id,
@@ -6759,7 +6723,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, native_reply=bool(reply_to_id) or None,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
             auto_skill=topic_skill,
-            channel_prompt=group_identity_prompt(self, message, channel_prompt),
+            channel_prompt=channel_prompt,
             reply_expected=group_reply_expected(self, message, chat_type),
             edit_revision=self._edit_revision(message, update_id),
             # t_118d31b1: who sent THIS message, from the update itself (persisted on the user row)

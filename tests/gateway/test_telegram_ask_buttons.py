@@ -148,6 +148,28 @@ async def test_a_tap_in_a_topic_or_group_goes_to_the_session_that_asked(source):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat_id, topic", [(OWNER, None), (GROUP, None), (GROUP, 17), (OWNER, 17)])
+async def test_a_tap_brings_the_same_channel_inputs_as_a_typed_answer(chat_id, topic):
+    """They become the session's pinned prompt, so a difference would change the agent's instructions and cache."""
+    adapter = _adapter(
+        channel_prompts={chat_id: "House rules."},
+        group_topics=[{"chat_id": GROUP, "topics": [{"name": "Sales", "thread_id": 17, "skill": "sales"}]}])
+    adapter._dm_topics_config = [{"chat_id": OWNER, "topics": [{"name": "Sales", "thread_id": 17, "skill": "sales"}]}]
+    adapter._dm_topics = {f"{OWNER}:Sales": 17}
+    typed = _reply(adapter, to=None, chat_id=int(chat_id), topic=topic)
+    await _ask(adapter, _question(), source=typed.source)
+    await _press(adapter, _tap(_buttons(_posts(adapter)[0])[0]))
+    tapped = adapter.handle_message.await_args.args[0]
+
+    def inputs(event):
+        return event.channel_prompt, event.auto_skill, event.source.chat_topic, adapter._event_session_key(event)
+
+    assert inputs(tapped) == inputs(typed)
+    assert tapped.channel_prompt.startswith("House rules.") and ("@hermes_bot" in tapped.channel_prompt) == (chat_id == GROUP)
+    assert (tapped.auto_skill, tapped.source.chat_topic) == (("sales", "Sales") if topic else (None, None))
+
+
+@pytest.mark.asyncio
 async def test_only_the_person_asked_can_tap_while_he_and_the_chat_are_allowed():
     group = _source(chat_id=GROUP, chat_type="group")
     adapter = _adapter()
@@ -229,14 +251,14 @@ async def test_a_question_telegram_refuses_is_typed():
 
 # ── answered in words: the buttons go ─────────────────────────────────────────────────────────
 
-def _reply(adapter, *, kind=MessageType.TEXT, to=9001, chat_id=int(OWNER), user_id=int(OWNER)):
-    chat = SimpleNamespace(id=chat_id, type="private" if chat_id > 0 else "group", title=None, full_name="u", is_forum=False)
+def _reply(adapter, *, kind=MessageType.TEXT, to=9001, chat_id=int(OWNER), user_id=int(OWNER), topic=None):
+    chat = SimpleNamespace(id=chat_id, type="private" if chat_id > 0 else "group", title=None, full_name="u", is_forum=topic is not None)
     question = SimpleNamespace(message_id=to, text="Q1?", caption=None, entities=[], caption_entities=[],
                                from_user=SimpleNamespace(id=1, is_bot=True), chat=chat) if to else None
     message = SimpleNamespace(
         chat=chat, chat_id=chat_id, from_user=SimpleNamespace(id=user_id, full_name="u", first_name="u", username=None, is_bot=False),
         text="yes" if kind is MessageType.TEXT else None, caption=None, entities=[], caption_entities=[], message_id=7001,
-        message_thread_id=None, is_topic_message=False, reply_to_message=question, quote=None,
+        message_thread_id=topic, is_topic_message=topic is not None, reply_to_message=question, quote=None,
         date=datetime(2026, 12, 31, tzinfo=timezone.utc), edit_date=None, sender_chat=None)
     adapter._is_own_message = lambda _message: True
     return adapter._build_message_event(message, kind)

@@ -22,13 +22,14 @@ from agent.i18n import t
 from gateway import ask_store, ask_taps
 from gateway.platforms.base import ConversationStoreUnavailable, MessageEvent, MessageType, SendResult, unauthorized_action_notice
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT, answer_or_note
+from plugins.platforms.telegram.telegram_context import channel_inputs
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
 
 logger = logging.getLogger(__name__)
 
 MESSAGE_IDS_PER_CHAT = True  # every chat counts its messages from 1
 _CALLBACK_DATA = re.compile(r"ask:([0-9a-f]{32}):(\d)")
-_CHAT_FIELDS = ("chat_id", "chat_name", "chat_type", "thread_id", "chat_topic")
+_CHAT_FIELDS = ("chat_id", "chat_name", "chat_type", "thread_id")
 
 
 def _html(record: dict) -> str:
@@ -43,14 +44,10 @@ def _keyboard(record: dict) -> Any:
         for c, choice in enumerate(record["questions"][0]["choices"])])
 
 
-def _tap_source(adapter, chat: dict, user_id: str, user_name: Optional[str] = None) -> Any:
-    return adapter.build_source(**chat, user_id=user_id, user_name=user_name)
-
-
 def _same_session(adapter, source, chat: dict, owner: str) -> bool:
     """Whether a tap would answer the session that asks; a group can be keyed by more than is saved here."""
     try:
-        return (adapter._source_session_key(_tap_source(adapter, chat, owner))
+        return (adapter._source_session_key(adapter.build_source(**chat, user_id=owner))
                 == adapter._source_session_key(source))
     except ConversationStoreUnavailable:
         return False
@@ -113,7 +110,8 @@ async def handle_tap(adapter, query, data: str, _cb: dict[str, Any]) -> None:
         await _tell(adapter, query, t("gateway.clarify.hint_single"))
         return
     ask_id, c, chat, user = match[1], int(match[2]), record["chat"], query.from_user
-    source = _tap_source(adapter, chat, str(user.id), user.full_name)
+    topic, skill, channel_prompt = channel_inputs(adapter, str(chat["chat_id"]), chat["chat_type"], chat["thread_id"])
+    source = adapter.build_source(**chat, chat_topic=topic, user_id=str(user.id), user_name=user.full_name)
     # The same chat and user rules as a typed message, as they are now, not as they were at the ask.
     refusal = unauthorized_action_notice(adapter.platform)[:TOAST_LIMIT]
     if not await adapter._callback_authorized(query, {**chat, "user_name": user.first_name}, refusal):
@@ -129,7 +127,8 @@ async def handle_tap(adapter, query, data: str, _cb: dict[str, Any]) -> None:
     message_id = str(record.get("message_id") or getattr(query.message, "message_id", None) or "")
     # No ``message_id``: the owner sent no message a later check could look up. The answer still goes under the question.
     event = MessageEvent(text=ask_taps.tap_text(question, c), message_type=MessageType.TEXT, source=source,
-                         user_id=source.user_id, user_name=source.user_name, reply_to_message_id=message_id or None)
+                         user_id=source.user_id, user_name=source.user_name, reply_to_message_id=message_id or None,
+                         auto_skill=skill, channel_prompt=channel_prompt)
     undelivered = await ask_taps.deliver(adapter, event, record, 0, ask_store.Tap(
         platform="telegram", ref=ask_store.question_ref(record, 0), ask_id=ask_id, question_number=1,
         question=question["question"], choice=question["choices"][c], choice_index=c, tapped_by=str(user.id),
