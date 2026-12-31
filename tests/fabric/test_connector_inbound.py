@@ -5,6 +5,7 @@ gave each. Only ids and kinds were read, and the ids were replaced, so no text o
 """
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -45,7 +46,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platform_registry import platform_registry
 from gateway.relay import register_relay_adapter
-from gateway.relay.auth import make_token, make_upgrade_token
+from gateway.relay.auth import link_proof, make_token, make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION as GATEWAY_CONTRACT_VERSION
 from gateway.relay.holder_switch import Holder as HolderSettings
 from gateway.relay.ws_transport import _event_from_wire
@@ -84,6 +85,13 @@ def message(channel, *, id=5000, user=42, text="synthetic text", kind="default",
         "id": id, "content": text, "channel": channel, "guild": channel.guild, "author": author, "mentions": [],
         "attachments": [], "reference": None, "created_at": datetime.now(UTC), "webhook_id": None,
         "type": getattr(discord_platform.discord.MessageType, kind), **fields})
+
+
+async def prove(ws, secret=SECRET):
+    """Answer the holder's challenge on a link dialled by hand, as the gateway's transport does."""
+    challenge = json.loads(await ws.receive_str())
+    assert challenge["type"] == "link_challenge"
+    await ws.send_str(json.dumps({"type": "link_proof", "proof": link_proof(challenge["nonce"], secret)}) + "\n")
 
 
 @pytest.fixture(autouse=True)
@@ -333,6 +341,7 @@ async def gateway_link(url, expect, ack=(), fail=()):
     async with aiohttp.ClientSession() as http:
         ws = await http.ws_connect(f"{url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
+        await prove(ws)
         await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
         await asyncio.wait_for(read(ws, lambda: len(offered) >= expect), 10)
         for text in fail:
@@ -1006,3 +1015,136 @@ def test_a_holder_file_that_is_damaged_or_empty_is_said_and_the_damaged_one_set_
     else:
         assert aside == [] and "was there and empty" in again.lost
     assert open_buffer(tmp_path, "999").lost == ""               # said once: the new file is whole
+
+
+@pytest.mark.asyncio
+async def test_a_caught_bearer_opens_no_link_and_does_not_take_the_gateways(server, session_host, monkeypatch):
+    """M7. The gateway dials whoever listens on its port, and a bearer is good for 300 s and any number of
+    uses: a process that caught one opened a link at the real holder and posted with it."""
+    monkeypatch.setattr("fabric.connector.core.server.PROOF_WAIT_S", 0.5)
+    host, connected = await session_host()
+    assert connected
+    real = server.link_for(HOST)
+    caught = {"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"}
+    async with aiohttp.ClientSession() as http:
+        for answer in (None, link_proof("0" * 32, SECRET), link_proof("{nonce}", "wrong" * 13)):
+            async with http.ws_connect(f"{server.public_url}/relay", headers=caught) as ws:
+                challenge = json.loads(await ws.receive_str())
+                await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
+                if answer is not None:
+                    await ws.send_str(json.dumps({"type": "link_proof", "proof": answer}) + "\n")
+                refused = await asyncio.wait_for(ws.receive(), 15)
+                # None in time is no wrong secret: 4401 would switch a slow gateway's Discord off for good.
+                assert challenge["type"] == "link_challenge" and ws.close_code == (4408 if answer is None else 4401), refused
+    assert server.link_for(HOST) is real and not real.ws.closed
+
+
+def _twin_alarm(adapter, monkeypatch, tmp_path):
+    """A holder on a clock of the test's own; the keys it pages for."""
+    from fabric.connector import holder
+
+    pages, now = [], [1000.0]
+    monkeypatch.setattr(holder, "_page_until_taken", lambda key, _text: pages.append(key) or asyncio.sleep(0))
+    monkeypatch.setattr(holder, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    made = DiscordHolder(adapter(), HolderSettings("http://127.0.0.1:1", "999", HOST), SECRET,
+                         Buffer(path=tmp_path / "holder-999.db"))
+    link = SimpleNamespace(name="a link")
+    return pages, now, lambda: made._on_link_replaced(link, link)
+
+
+@pytest.mark.asyncio
+async def test_two_gateways_with_one_identity_are_paged_for_each_hour_at_the_slowest_they_redial(
+        adapter, monkeypatch, tmp_path):
+    """Each twin dials again only after the other took its link, and waits up to ``HOLDER_REDIAL_MAX_S``. The
+    alarm's count fits its window when every one of those waits is the longest there is."""
+    from gateway.relay.holder_switch import HOLDER_REDIAL_MAX_S
+
+    pages, now, taken_over = _twin_alarm(adapter, monkeypatch, tmp_path)
+    while now[0] < 1000.0 + 3 * 3600:
+        taken_over()
+        now[0] += HOLDER_REDIAL_MAX_S
+        await asyncio.sleep(0)  # the page is made
+        if now[0] == 1060.0:
+            assert len(pages) == 1
+    assert len(set(pages)) >= 3
+
+
+@pytest.mark.asyncio
+async def test_one_gateway_whose_link_stalls_again_and_again_is_not_paged_for(adapter, monkeypatch, tmp_path):
+    pages, now, taken_over = _twin_alarm(adapter, monkeypatch, tmp_path)
+    for _ in range(100):  # it dials over a link the holder has open still, every 20 s
+        taken_over()
+        now[0] += 20
+        await asyncio.sleep(0)
+    assert pages == []
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_whose_proof_is_late_twice_running_links_again(server, session_host, monkeypatch):
+    """The second reader's N2: the holder closed 4401, which a gateway takes for a revoked secret: at the second
+    one it switched its Discord off until a restart."""
+    host, connected = await session_host()
+    assert connected
+    transport, late = host._transport, [1, 2]
+    monkeypatch.setattr("fabric.connector.core.server.PROOF_WAIT_S", 0.2)
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    prove_link = transport._FRAME_HANDLERS["link_challenge"]
+
+    async def slow(self, frame):
+        if late:
+            await asyncio.wait_for(self._ws.wait_closed(), 10)  # the holder gave up waiting
+            late.pop()
+        await prove_link(self, frame)
+    monkeypatch.setitem(transport._FRAME_HANDLERS, "link_challenge", slow)
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not late and server.link_for(HOST) is not None
+                           and transport.is_platform_ready("discord"), what="the link after two late proofs")
+    assert not transport.auth_revoked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asks", [True, False])
+async def test_a_holder_that_asks_for_no_proof_is_said_once(server, session_host, monkeypatch, caplog, asks):
+    """An older holder links as before, with none of the protection of the challenge: nothing said so."""
+    monkeypatch.setattr("gateway.relay.ws_transport.discord_holder", lambda: object())  # this host is behind a holder
+    if not asks:
+        monkeypatch.setattr(server, "_proven", AsyncMock(return_value=[]))
+    host, connected = await session_host()
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    assert connected
+    first = server.link_for(HOST)
+    await first.ws.close()
+    await async_wait_until(lambda: server.link_for(HOST) not in (None, first)
+                           and host._transport.is_platform_ready("discord"), what="the next link")
+    assert caplog.text.count("asked for no proof") == (0 if asks else 1)
+
+
+def test_a_link_proof_is_no_bearer():
+    """Whoever listens on the gateway's port picks the nonce: the proof of it must sign no ``gateway:expiry``."""
+    for nonce in ("0", str(2**40)):
+        forged = f"link:{nonce}:{link_proof(nonce, SECRET)}".encode()
+        with pytest.raises(LinkRefused):
+            verify_token("Bearer " + base64.urlsafe_b64encode(forged).decode(), lambda _id: [SECRET])
+
+
+def test_the_full_file_drops_its_oldest_in_the_write_of_the_new_one(tmp_path):
+    """Prism d97b8555bb52: the oldest was deleted after the new one was committed. A file locked between the two
+    raised from ``add``, whose caller took the new one for not kept and wrote it a second time."""
+    import sqlite3
+
+    buffer = Buffer(max_entries=2, path=tmp_path / "holder.db")
+    chat = ("discord", "1", "13")
+    for number in (1, 2):
+        buffer.add(chat, {"message_id": str(number), "source": {"chat_id": "13"}})
+    other = sqlite3.connect(tmp_path / "holder.db", timeout=0, isolation_level=None)
+
+    def lock_before_the_delete(statement):
+        if statement.startswith("DELETE FROM entry"):
+            with contextlib.suppress(sqlite3.OperationalError):  # the file is this buffer's: one write, no gap
+                other.execute("BEGIN IMMEDIATE")
+    buffer._db.set_trace_callback(lock_before_the_delete)
+    buffer.add(chat, {"message_id": "3", "source": {"chat_id": "13"}})
+    other.close()
+    assert [entry.event["message_id"] for entry in buffer.dropped] == ["1"]
+    kept = Buffer(max_entries=2, path=tmp_path / "holder.db")
+    assert [entry.event["message_id"] for entry in kept.unacked({chat})] == ["2", "3"]

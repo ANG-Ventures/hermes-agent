@@ -48,6 +48,7 @@ _BOARD_NAMES = frozenset(NAMES)
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
+_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, or a bad ``records``
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
 RECHECK_S = 0.1
@@ -87,7 +88,7 @@ def _parse(section: Any) -> Mapping[str, Mode]:
         return _OFF
     if not isinstance(section, dict):
         _log.warning("records is not a mapping; every record switch reads off")
-        return _OFF
+        return _UNREAD
     out = dict(_OFF)
     for name, value in section.items():
         if value is False:   # a bare off
@@ -114,10 +115,10 @@ def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False)
     try:
         sig = file_signature(os.stat(path))
     except FileNotFoundError:
-        _CACHE[path] = (now, None, _OFF)
-        return _OFF
+        _CACHE[path] = (now, None, _UNREAD)
+        return _UNREAD
     except OSError:
-        return _OFF
+        return _UNREAD
     if cached is not None and cached[1] == sig:
         _CACHE[path] = (now, sig, cached[2])
         return cached[2]
@@ -129,7 +130,7 @@ def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False)
         if _WARNED.get(path) != sig:
             _WARNED[path] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)
-        return _OFF
+        return _UNREAD
     _CACHE[path] = (now, sig, out)
     return out
 
@@ -147,6 +148,13 @@ def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
         raise KeyError(f"unknown record switch {name!r}")
     path = _board_config() if home is None else os.path.join(home, "config.yaml")
     return _read(path, _board_owner_config, fresh=fresh)[name]
+
+
+def mode_if_read(name: str) -> Mode | None:
+    """:func:`mode` of a board record, or None where that is off only because no switch could be read. One read answers
+    both: a second one could find the config back."""
+    found = _read(_board_config(), _board_owner_config)
+    return None if found is _UNREAD else found[name]
 
 
 def profile_mode(name: str, home: Path) -> Mode:

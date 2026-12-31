@@ -68,7 +68,8 @@ def test_a_stopped_file_reports_its_time_and_the_limit_that_stopped_it(
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     out = _run(tmp_path, first_run, *limits)
     # The run stays green, so the run page has to name the file (t_c066af23).
-    assert re.findall(r"^::warning title=SLOW test file::\S+ stopped after [\d.]+s \((.*?)\)", out, re.M) == [cause], out
+    named = re.findall(r"^::warning title=SLOW test file::(.+?) stopped after [\d.]+s \((.*?)\)", out, re.M)
+    assert named == [(str(tmp_path / "test_probe.py"), cause)], out
     stops = re.findall(r"stopped after ([\d.]+)s \((.*?)\) in the pool(; retried in isolation|, [\d.]+s alone)", out)
     assert [(why, then.split()[-1]) for _, why, then in stops] == [(cause, "isolation"), (cause, "alone")], out
     assert all(least <= float(secs) < 60 for secs, _, _ in stops), out

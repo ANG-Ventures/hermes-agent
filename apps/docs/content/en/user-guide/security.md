@@ -134,17 +134,19 @@ are unaffected. The guard is active under every generated launcher — systemd u
 launchd plist, s6 run script and the Windows Scheduled Task — via the
 `HERMES_SUPERVISED_CHILD` marker they export.
 
-On macOS, executed `launchctl submit` and `launchctl bootstrap` commands are
-restricted **regardless of the job label**. This is a conservative registration
-restriction intended to catch indirect restart helpers with neutral labels, not
-an inspection of the target plist. It also rejects independent scheduled jobs
-with `RunAtLoad=false` and no `KeepAlive` key; rejection does **not** establish that
-the job uses KeepAlive or controls Hermes.
+On macOS, an executed `launchctl submit` is refused **regardless of the job label**:
+the label is whatever the command says, so it proves nothing about the job.
+`launchctl bootstrap` passes when the guard can read the job it loads:
 
-For authorized LaunchAgent maintenance, use a separate shell outside the running
-gateway. Some independent `load`/`unload` commands currently pass the label-based
-checks, but that is not a target-verified exemption or a supported way to evade a
-`bootstrap` rejection. Read-only `launchctl print` is not a lifecycle operation.
+- the uid and the full plist path are written out, with no variable and no command substitution;
+- the plist is already on disk, from an earlier call; and
+- it is not a gateway job: neither its `Label` nor its program is a Hermes gateway, and its
+  program holds no gateway lifecycle command.
+
+For example: `launchctl bootstrap gui/501 /Users/me/Library/LaunchAgents/com.example.job.plist`.
+A refused `bootstrap` names the condition that failed. For authorized maintenance of a job that
+is refused, use a separate shell outside the running gateway. Read-only `launchctl print` is not a
+lifecycle operation.
 After external maintenance, distinguish the on-disk plist from the loaded job:
 validate the plist and read back the loaded schedule before reporting activation.
 

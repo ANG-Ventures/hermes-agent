@@ -37,6 +37,7 @@ own events (``edited``, ``reprioritized``, ``commented``) on an existing card, n
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -67,6 +68,7 @@ RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
 WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
+UNRECORDED = "unrecorded"     # likewise: "<since when> <digest>" of the record :func:`await_record` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
 BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
@@ -283,6 +285,26 @@ def written_at(conn, iid: str) -> str:
         return _watermark(conn, iid, WRITTEN)
     except sqlite3.OperationalError:   # no poll and no dated write yet
         return ""
+
+
+def await_record(conn, iid: str, record: str) -> None:
+    """t_e67f0ca8: Linear took our write and does not show it, or its ``record``, yet: nothing is sent to the issue until it does."""
+    conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+    _mark(conn, iid, [UNRECORDED], f"{lq.now()} {record}")
+
+
+def awaited_record(conn, iid: str) -> tuple[str, bool]:
+    """The record the issue waits for ('': none), and whether that is for less than :data:`BEHIND_WITHIN` so far."""
+    try:
+        since, _, record = _watermark(conn, iid, UNRECORDED).partition(" ")
+    except sqlite3.OperationalError:   # no poll and no dated write yet
+        return "", False
+    return record, bool(record) and lq.now() - float(since) < BEHIND_WITHIN
+
+
+def end_wait(conn, iid: str) -> None:
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNRECORDED))
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:

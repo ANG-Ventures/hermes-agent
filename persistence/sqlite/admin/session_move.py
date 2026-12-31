@@ -170,9 +170,32 @@ def keep_aside(path: Path, home: Path) -> Path:
     may hold the only copy of its turns, so ``.trash/`` is made when the home has none."""
     trash = home / "sessions" / ".trash"
     os.makedirs(trash, mode=0o700, exist_ok=True)
-    kept = trash / f"{path.name}.{time.time_ns()}{REPLACED}"
+    kept = session_file.trash_name(trash, path.name, REPLACED)
     os.replace(path, kept)
     return kept
+
+
+def why_not_a_copy(path: Path, home: Path) -> str:
+    """Why the session's own file at ``path`` (taken out of an archive, named for its session, at no session's
+    place) is not shown to be a copy of what ``home`` holds: "" only when ``home``'s ``state.db`` or the session's
+    live file holds its every message and tool attempt alike, by ``purge``'s own compare (``_why_kept``, after
+    its look for a delete of the session that is under way: those rows are leaving), here as one read of
+    ``state.db`` that takes no write lock. A ``state.db`` that is not there is a reason too. One that
+    cannot be read now (a lock that outlasts the wait) is ``SessionFileRefused``, whose text says so: that is not
+    the same as holding none of it, and it is the answer for every other file of that home, without a second wait."""
+    store = home / "state.db"
+    if session_file.look(store) is None:
+        return f"{store} is not there"
+    try:
+        def asked(conn: sqlite3.Connection) -> str:  # one read: the mark of a delete under way, then the compare
+            if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + path.stem,)).fetchone():
+                return f"session {path.stem} was deleted, and the messages {store} still holds of it are on their way out"
+            return _why_kept(lambda step: step(conn), home, path, path.stem)
+
+        with AdminFile(store)._reader() as holder:
+            return holder._read_retrying_ioerr(asked)
+    except (sqlite3.Error, PersistenceError, OSError) as exc:
+        raise SessionFileRefused("unknown", f"whether {store} holds its turns could not be told ({exc})") from exc
 
 
 def _prompt_hashes(session: sqlite3.Row) -> list[str]:

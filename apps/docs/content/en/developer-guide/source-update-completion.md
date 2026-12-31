@@ -117,6 +117,9 @@ A gateway that is down, or on the old code with nothing to restart it, fails the
 the one command that repairs it. The follow-ups and obligations above stay armed as well. A gateway that is
 still busy restarts itself once idle: the run prints one line, records a `gateway_restart` follow-up and exits 0.
 If the loaded job has `KeepAlive` off, nothing would start it again, so that run exits 1.
+A launchd gateway that an earlier update left down stays on the host obligation when a newer commit is pulled, so
+every later update names it until it runs the checkout, is stopped with `hermes gateway stop` or uninstalled, or its
+profile is deleted. Another gateway that serves the same profile does not vouch for a gateway of its own.
 
 Before the update boots a gateway job out it loads a guard job (`update_launchd_guard`) that launchd runs:
 when the updater is gone and the gateway job is not loaded, the guard bootstraps it, within 2 minutes, and

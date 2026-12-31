@@ -146,6 +146,11 @@ def _prestamped(messages: Sequence[NewMessage]) -> list[NewMessage]:
     return [_stamp_tool_call_uids(message, index) for message in messages]
 
 
+#: What a replacement that preserves the archive may change in a row beside its identity, which then is written anew.
+_REPLAYED = ("api_content", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items",
+             "display_kind", "display_metadata", "effect_disposition", "tool_name", "compressed_summary")
+
+
 class MessageWritesMixin(MessageBase):
     """Appends, detached results, replace, row edits, reactions and the cooldown."""
 
@@ -311,17 +316,23 @@ class MessageWritesMixin(MessageBase):
             kept: list[_StoredRow] = []
             if mode is ReplaceMode.DESTRUCTIVE:
                 transcript.rows = []
-            elif mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE:
-                transcript.rows = [r for r in transcript.rows if r.visibility is not RowVisibility.ACTIVE]
             else:
                 live = transcript.active()
                 for row, message in zip(live, messages):
                     m = row.message
                     if row_identity(m.role, m.content, m.tool_call_id, m.tool_calls) != row_identity(message.role, message.content, message.tool_call_id, message.tool_calls):
                         break
+                    if mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE and any(
+                            getattr(message, name) != getattr(m, name)
+                            for name in (*_REPLAYED, *(("timestamp",) if message.timestamp is not None else ()))):
+                        break
                     kept.append(row)
-                for row in live[len(kept):]:
-                    row.visibility = RowVisibility.REWOUND
+                if mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE:
+                    dropped = {id(row) for row in live[len(kept):]}
+                    transcript.rows = [r for r in transcript.rows if id(r) not in dropped]
+                else:
+                    for row in live[len(kept):]:
+                        row.visibility = RowVisibility.REWOUND
             inserted = insert_rows(self._ns(scope), transcript, messages[len(kept):])
         # A kept row is stamped with only its stored id and uid: its stamp has no snapshot.
         return ReplaceResult(rows=(*(replace(row_stamp(row), db_row_snapshot=None) for row in kept), *(row_stamp(row) for row in inserted)))

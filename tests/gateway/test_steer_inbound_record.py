@@ -146,11 +146,10 @@ async def test_a_leftover_steer_carries_the_record_into_the_next_turn():
 
 
 def test_a_merged_leftover_steer_carries_no_platform_message_id():
-    from gateway.run_turn import _leftover_steer_message_id
     rec = {"message_id": "4242", "from_id": "571820863"}
-    assert _leftover_steer_message_id({inbound_record.KEY: rec}) == "4242"
-    assert _leftover_steer_message_id({inbound_record.KEY: {**rec, "merged": True}}) is None
-    assert _leftover_steer_message_id({}) is None
+    assert inbound_record.leftover_message_id({inbound_record.KEY: rec}) == "4242"
+    assert inbound_record.leftover_message_id({inbound_record.KEY: {**rec, "merged": True}}) is None
+    assert inbound_record.leftover_message_id({}) is None
 
 
 def test_an_internal_or_unrecorded_steer_row_has_no_record():

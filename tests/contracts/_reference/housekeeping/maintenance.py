@@ -486,6 +486,10 @@ class InMemoryMaintenance:
     def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
         """It notes no delete."""
 
+    def while_gone(self, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+        if gone := [sid for sid in session_ids if self._backend.sessions.get(sid) is None]:
+            remove(gone)
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Its deletes take every message with them."""
         return None

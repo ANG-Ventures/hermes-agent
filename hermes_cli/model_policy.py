@@ -660,7 +660,8 @@ def pinned_sub_provider_error(
     ``pin_sub_reason`` is that opt-in (t_957ca870, Ace 2026-09-27): with a non-empty
     reason the pin (any N, sub 0 included) is allowed when
     :func:`sub_pin_admission_error` admits it. Every pre-rename alias stays
-    refused even with the flag -- name the real provider. ``reason_arg`` is how
+    refused even with the flag -- name the real provider. So is a pin name with
+    no seat (``claude-apx``, :func:`seatless_pin_error`). ``reason_arg`` is how
     this caller's user states the reason.
     """
     reason = (pin_sub_reason or "").strip()
@@ -679,6 +680,9 @@ def pinned_sub_provider_error(
             return text
         lane = _seat_pin(name)
         if lane is None:
+            seatless = seatless_pin_error(name)
+            if seatless:
+                return seatless
             continue
         if not reason:
             return (
@@ -697,8 +701,8 @@ def pinned_sub_provider_error(
 _SEATLESS_PIN_RE = re.compile(r"(claude-[a-e][thsa]?[pl])x([fs]?)")
 
 
-def _seatless_pin_error(name: str) -> Optional[str]:
-    """Why no job may be stored on ``claude-apx``: it names a pin but no seat, so it is no lane, and no
+def seatless_pin_error(name: str) -> Optional[str]:
+    """Why no job or card may be stored on ``claude-apx``: it names a pin but no seat, so it is no lane, and no
     provider serves it. A home that gives the name an endpoint of its own in config.yaml keeps it."""
     m = _SEATLESS_PIN_RE.fullmatch(name)
     if m is None or lane_of(name) is not None:
@@ -752,7 +756,6 @@ def pinned_job_route_error(
             model, provider, pin_sub_reason=reason,
             reason_arg='pin_sub_reason="<why>" on the cronjob_manage call or --pin-sub "<reason>" on hermes cron')
         error = error or personal_seat_pin_reason_error(model, provider, reason)
-        error = error or next(filter(None, map(_seatless_pin_error, _route_provider_names(model, provider))), None)
         if error:
             return error
     return None

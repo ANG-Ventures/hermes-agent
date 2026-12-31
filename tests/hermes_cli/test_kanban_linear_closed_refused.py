@@ -11,6 +11,7 @@ import pytest
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import (  # noqa: F401  (unswitched: the fixture)
     KEYED, _link, _switch, _witness, unswitched)
+from tests.hermes_cli.test_kanban_linear_masked_texts import NOTE, _config
 from tests.hermes_cli.test_kanban_linear_secret_release import (  # noqa: F401  (board: the fixture)
     BODY, OPAQUE, _card, _comment, _edit, _refused, _release, _state, _vault, board)
 from tests.hermes_cli.test_kanban_linear_w5 import cli
@@ -151,3 +152,70 @@ def test_a_dry_run_says_the_same_and_changes_nothing():
     assert step["exit"] == 0 and _line(card, GONE) in step["stdout"], step
     with contextlib.closing(kb.connect()) as conn:
         assert lo.included(conn, card)
+
+
+@pytest.mark.usefixtures("board")
+def test_a_comment_that_linear_rejected_keeps_the_card_pending(request):
+    """t_6ad89d5c: its issue is there, so the comment is work of its own; only the refused text is let go."""
+    fake, card = request.getfixturevalue("board"), _card("sent", "plain")
+    _sync(0)
+    _comment(card, "a comment to send")
+    _edit(card, body=BODY)
+    _set_status(card, "archived")
+    for tries in (1, 2):
+        fake.fail_alias["CommentCreate"] = "synthetic"
+        out = _sync(3)
+        assert _refused(card) in out and "closed: " not in out
+        assert fake.ops().count("CommentCreate") == tries and not fake.comments
+    assert _line(card, "its issue in Linear stays as last sent") in _sync(0)   # sent: the refused text alone is left
+    assert [c["body"] for c in fake.comments.values()] == ["a comment to send"]
+
+
+@pytest.mark.parametrize("newer", [False, True])   # newer than the refused body: the flush stops before it is ever tried
+@pytest.mark.usefixtures("board")
+def test_a_comment_the_send_filter_withholds_does_not_keep_the_card_pending(newer):
+    card = _card("sent", "plain")
+    _sync(0)
+    if not newer:
+        _comment(card, BODY)
+    _edit(card, body=BODY)
+    _set_status(card, "archived")
+    if newer:
+        _comment(card, BODY)
+    for _ in range(2):
+        out = _sync(0)
+        assert _line(card, "its issue in Linear stays as last sent") in out and f"pending {card}" not in out
+
+
+@pytest.mark.usefixtures("unswitched")
+def test_a_comment_that_would_be_sent_masked_keeps_the_card_pending():
+    """The remembered refusal of the body stops the flush before a mask is made for the newer comment."""
+    _config("withheld_texts: true", "masked_texts: true")
+    card = _card("sent", "plain")
+    _sync(0)
+    _vault(OPAQUE)
+    _edit(card, body=f"the box password is {OPAQUE}")
+    assert _refused(card) in _sync(3)
+    _set_status(card, "archived")
+    _comment(card, NOTE)
+    for _ in range(2):
+        out = _sync(3)
+        assert _refused(card) in out and "closed: " not in out
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("chars", [62_600, 64_000, 200_000])   # within the cap without room for a mark; over it
+@pytest.mark.usefixtures("unswitched")
+def test_a_dry_run_says_the_same_of_a_card_with_a_long_comment(chars, masked):
+    """t_a92327a8: a comment near the cap made the dry run's scratch copy read as a board that needs repair."""
+    if masked:
+        _config("withheld_texts: true", "masked_texts: true")
+    card = _card("sent", "plain")
+    _sync(0)
+    _edit(card, body=BODY)
+    _set_status(card, "archived")
+    _comment(card, "w " * (chars // 2))
+    dry, real = cli("linear-sync", "--dry-run"), cli("linear-sync")
+    assert (dry["exit"], dry["stderr"]) == (real["exit"], real["stderr"]), dry
+    lets_go = _line(card, "its issue in Linear stays as last sent")
+    assert (lets_go in dry["stdout"]) == (lets_go in real["stdout"]) == (chars > 62_616), dry

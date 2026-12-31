@@ -3,12 +3,18 @@
 The snapshot's manifest names it under ``left_out_on_request``, apart from ``failed_dbs`` (a database that should be in
 the snapshot and is not) and ``left_out`` (an unreadable old copy beside a database). The key is absent when nothing
 was left out this way. A restore leaves the home's own file as it is, and says so.
+
+A full backup leaves out the conversation stores of named profiles: ``left_out_record`` and ``print_left_out`` say so.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
+
+from agent.redact_approval_display import sanitize_command_for_display
+from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES
 
 _KEY = "left_out_on_request"
 # One store in two files: a snapshot with jobs.json alone would clear the live rows of the other at restore.
@@ -41,3 +47,32 @@ def say_left_alone(meta: dict[str, Any]) -> None:
     """At a restore: name each file the snapshot was asked to leave out."""
     for name in left_out_on_request(meta):
         print(f"  Snapshot restore: {name} was left out of this snapshot on request; the home's own was not changed")
+
+
+_LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
+
+
+def left_out_record(hermes_root: Path) -> bytes:
+    """The conversation stores a full backup of *hermes_root* leaves out, as the archive's zip comment; ``b""`` for
+    none. A comment, not a member: every release's import would write a member into the restored home.
+
+    Unprintable characters are escaped: raw ``PK\\x05\\x06`` in a comment reads as the zip's end record, and the
+    whole archive is then refused."""
+    stores = sorted(path.relative_to(hermes_root).as_posix() for name in PROFILE_HISTORY_STORES
+                    for path in hermes_root.glob(f"profiles/[!.]*/{name}") if path.is_file())
+    lines = ("".join(c if c.isprintable() else ascii(c)[1:-1] for c in store) for store in stores)
+    return "\n".join((_LEFT_OUT_HEADER, *lines)).encode() if stores else b""
+
+
+def print_left_out(record: bytes, limit: int | None = 10) -> None:
+    """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
+    named before the list points at the archive; None names them all, for an archive the user will not have."""
+    header, *stores = record.decode("utf-8", "replace").split("\n")
+    if header != _LEFT_OUT_HEADER:
+        return
+    print(f"\n  {header} ({len(stores)} file(s)):")
+    for store in stores[:limit]:
+        print(f"    {sanitize_command_for_display(store)}")
+    if limit is not None and len(stores) > limit:
+        print(f"    ... and {len(stores) - limit} more (full list: unzip -z <archive>)")
+    print("  Copy a profile's chats on the source machine with: hermes -p <name> backup --quick")

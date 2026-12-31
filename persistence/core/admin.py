@@ -15,7 +15,7 @@ from .errors import PermanentStoreError, PersistenceError, SessionFileRefused
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
-    "SessionFileFetch", "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyWhole", "SessionFilesAside", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionFileFetch", "SessionFileFolded", "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyWhole", "SessionFilesAside", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -144,6 +144,15 @@ class SessionCopyWhole:
 
     sessions: tuple[str, ...]
     rows: int
+    files: tuple["SessionFileFolded", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFileFolded:
+    """One file ``StoreAdmin.make_whole`` folded into a copy, by the file's own word: its ``record`` (session, block, heat) and every ``(version, mark)`` it still keeps of the versions it went through, the one it was folded at among them. A file of the same record that is at one of these is that file, as it is or as it was earlier, and the copy holds what it holds (``StoreAdmin.session_file_held_in``)."""
+
+    record: SessionFileRecord
+    marks: frozenset[tuple[int, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,8 +429,8 @@ class StoreAdmin(Protocol):
         """Fold into this file, a COPY of a store with no live store behind it in a folder of its own, every session it says is in a file of its own, so that it holds every message and names no file: what a backup, a snapshot or an import does with a copy before it keeps it or puts it into a home. The copy's own registry says which sessions (``sessions.file_state``), never a directory listing or a config file. ``fetch`` puts each named file beside the copy (``SessionFileFetch``); a folder (a home, a snapshot) stands for copying the file from its place under it with the backup API, which only reads it. Every named file is fetched before the first is folded, and what was fetched is taken away again. A copy that names none is only read, in one statement, and nothing is left beside it: one with no ``sessions.file_state`` column or no ``sessions`` table, and a file no schema can be read from. ``CopyNotWhole`` when the copy cannot be made whole, and then it must not be kept: ``session_id`` and ``reason`` say why, and ``retry`` that the home went on between the two copies (the file is not at its place, or is another heat's or an older one), so a fresh copy of the store may do. Once the registry column is seen, a registry that cannot be read is that error too (``registry``), never "names none"."""
         ...
 
-    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False) -> list[str]:
-        """The sessions this file says are in files of their own, in one statement on a read-only connection: what an import, a snapshot restore or the update guard asks a copy it is about to put into a home, and with ``live`` the store it is about to replace. Nothing is left beside a copy; beside a live store the ``-wal`` and ``-shm`` of the read stay, as any reader's do (another process may hold them by then). None for a file with no ``sessions.file_state`` column or no ``sessions`` table and for one no schema can be read from. With ``strict`` a file no schema can be read from is ``CopyNotWhole`` (``unread``) instead: for a snapshot whose manifest does not record its session files, so that this file is the only word on them. ``CopyNotWhole`` (``registry``) for every other failure: a caller holding a COPY does not publish it; a caller asking the store it is about to replace takes the error for "names none"."""
+    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False, alone: bool = False) -> list[str]:
+        """The sessions this file says are in files of their own, in one statement on a read-only connection: what an import, a snapshot restore or the update guard asks a copy it is about to put into a home, and with ``live`` the store it is about to replace. Nothing is left beside a copy; beside a live store the ``-wal`` and ``-shm`` of the read stay, as any reader's do (another process may hold them by then). With ``alone`` a live store that has no ``-wal``, ``-shm`` or ``-journal`` beside it (no connection is open on it) is read as that one file, and nothing is made beside it. None for a file with no ``sessions.file_state`` column or no ``sessions`` table and for one no schema can be read from. With ``strict`` a file no schema can be read from is ``CopyNotWhole`` (``unread``) instead: for a snapshot whose manifest does not record its session files, so that this file is the only word on them. ``CopyNotWhole`` (``registry``) for every other failure: a caller holding a COPY does not publish it; a caller asking the store it is about to replace takes the error for "names none"."""
         ...
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
@@ -430,6 +439,14 @@ class StoreAdmin(Protocol):
 
     def keep_aside(self, home: Path) -> Path:
         """Move this file, a session's own file that lies at no session's place and that no registry names (an import took it out of an archive, a restore copied it out of a snapshot), into ``sessions/.trash`` of ``home`` as ``*.replaced`` and say where it is: it may hold the only copy of its turns, so it is carried, never dropped, and never put at a session's place, where the registry of the home does not name it. ``sessions/.trash`` is made when the home has none. Nothing deletes it but ``hermes sessions purge``. ``OSError`` when it cannot be moved; the file is then as it was."""
+        ...
+
+    def why_not_a_copy(self, home: Path) -> str:
+        """Why this file, a session's own file taken out of an archive that lies at no session's place, is not shown to be a copy of what ``home`` holds: "" only when the store of ``home`` or the session's live file holds its every message and tool attempt alike (the compare ``purge_session_files`` deletes on), read without a write lock. Otherwise the reason (no store there among them). ``SessionFileRefused`` when it could not be told (a store locked or unreadable now), with the reason as its text: an import then keeps the file (``keep_aside``), never says its turns are in no store, and does not ask that home again."""
+        ...
+
+    def session_file_held_in(self, folded: SessionFileFolded, *, live: bool = False) -> bool:
+        """Whether this file is the one ``folded`` names, as it was folded into a copy or as it was at an earlier version: the same session, block and heat by this file's own word, at a version and mark the folded file went through. Then the copy holds every message this file holds, and a copy-out that keeps the copy may leave this file out. False for every other file and for one that cannot show it (another heat's, a later version, an older copy written again since, damaged, in use, not a session's file): that file may hold turns the copy lacks and is carried. A read. With ``live`` the file lies in a home and the ``-wal`` and ``-shm`` of the read stay beside it, as any reader's do; beside any other file nothing is left."""
         ...
 
     def is_session_file(self) -> bool:

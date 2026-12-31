@@ -1752,9 +1752,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
             ],
         },
     )
-    event._gateway_accepted = False
-    await adapter.handle_message(event)
-    return event._gateway_accepted is True
+    from gateway.wake import offer
+    return await offer(adapter, event)
 
 
 def _scan_inputs(mode, state, now, pr_health, default_health, runner):

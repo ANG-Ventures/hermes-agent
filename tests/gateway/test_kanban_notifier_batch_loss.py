@@ -509,3 +509,43 @@ def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch, raises
     monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
     _run_ticks(monkeypatch, Chat(fail=fail), 1)
     assert seen == [None]
+
+
+@pytest.mark.parametrize("record", ["off", "shadow", "on"])
+@pytest.mark.parametrize("mode", ["wake", "notify+wake"])
+def test_a_wake_the_chats_queue_refuses_is_kept(one_board, monkeypatch, mode, record):
+    """t_2ee46d84, Prism 7dbfc34c9e47: the chat is alive and its saved queue refuses the wake for longer than the
+    notifier's 12 strikes. The wake arrives once the queue takes it, and the line beside it is posted once."""
+    from persistence.core.errors import AuthorityRefusal
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"records": {"owed_wakes": record}}), encoding="utf-8")
+    _card(("timed_out", {"limit_seconds": 60}), mode=mode)
+    refusals = [1] * 13
+
+    class Refusing(Chat):
+        async def handle_message(self, event):
+            if refusals:
+                refusals.pop()
+                raise AuthorityRefusal("stale_epoch")
+            await super().handle_message(event)
+
+    chat = Refusing()
+    _run_ticks(monkeypatch, chat, 16)
+    assert not refusals
+    assert len(chat.wakes) == 1
+    assert len(chat.lines) == (mode == "notify+wake")
+
+
+@pytest.mark.parametrize("record", ["off", "on"])
+def test_a_chat_that_never_accepts_is_not_asked_forever(one_board, monkeypatch, record):
+    """No refusal is named: that is a failed delivery, and the notifier's 12 strikes bound it."""
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"records": {"owed_wakes": record}}), encoding="utf-8")
+    _card(("timed_out", {"limit_seconds": 60}), mode="wake")
+    asked = []
+
+    class Deaf(Chat):
+        async def handle_message(self, event):
+            asked.append(1)
+
+    _run_ticks(monkeypatch, Deaf(), 16)
+    assert len(asked) == 12

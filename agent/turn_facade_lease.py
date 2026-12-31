@@ -647,7 +647,7 @@ def admit_durable_turn_lease(
                 expected_uids=tuple(message_uid_or_none(row) for row in adoption),
             ):
                 lease.release()
-                admission.early_result = {
+                admission.early_result = {  # steer-exit: exempt -- no turn started: a buffered steer joins the one that runs next
                     "messages": reloaded, "api_calls": 0, "completed": False, "failed": True,
                     "final_response": "The conversation changed before the retry. No message was sent.",
                     "error": "stale_turn_retry", "failure_reason": "stale_turn_retry", "failure_retryable": False,
@@ -715,7 +715,7 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
         hard_interrupted = bool(
             callable(getattr(hard_event, "is_set", None)) and hard_event.is_set()
         )
-        result = {
+        result = {  # steer-exit: exempt -- no turn started: a buffered steer joins the one that runs next
             "final_response": (
                 "Stopped waiting for another Hermes process on this session. "
                 "Your message was not processed."
@@ -746,7 +746,7 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
     except Exception:
         logger.debug("Failed to emit session turn lease timeout warning", exc_info=True)
     # Stamped so Desktop/TUI show "session busy, send again" instead of code="unknown".
-    return {
+    return {  # steer-exit: exempt -- no turn started: a buffered steer joins the one that runs next
         "final_response": timeout_msg,
         **base,
         "failed": True,

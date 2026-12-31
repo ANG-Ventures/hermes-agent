@@ -735,6 +735,14 @@ def _is_provider_name(name: str) -> bool:
     return name in _KNOWN_PROVIDER_NAMES or name in _VENDOR_PREFIXES.values()
 
 
+def _is_slash_provider(name: str) -> bool:
+    """``name`` before a slash is a provider: a registered one, or a fleet lane (``cpa``, ``claude-apr``) also in a
+    home without that lane's plugin, where the row must ban all the same."""
+    from hermes_cli.model_ref import _split_lane
+
+    return _is_provider_name(name) or _split_lane(f"{name}/", None)[0] is not None
+
+
 def _is_lane_prefix(name: str, base: str) -> bool:
     """``name/`` before the bare id ``base`` is the provider that serves it, not its vendor. ``anthropic/`` and the like
     are both, and stay the vendor. ``nvidia/`` serves other vendors' models too: it is the vendor of its own only,
@@ -743,7 +751,7 @@ def _is_lane_prefix(name: str, base: str) -> bool:
 
     if name == "nvidia":
         return "nemotron" not in base
-    return _is_provider_name(name) and name not in _VENDOR_PREFIXES.values()
+    return _is_slash_provider(name) and name not in _VENDOR_PREFIXES.values()
 
 
 def _undotted(name: str) -> str:
@@ -754,13 +762,15 @@ def _undotted(name: str) -> str:
 
 def _answers_for(new: str, old: str) -> bool:
     """Row key ``new`` names the model of row key ``old``: a shared bare name, and the same vendor, none in ``new``,
-    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``."""
+    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``.
+    ``nvidia/`` left on by :func:`_row_model` is a Nemotron's vendor, which no provider's rule adds to
+    ``llama-3.1-nemotron-70b-instruct``."""
     (vendor, bares), (old_vendor, old_bares) = _row_model(new), _row_model(old)
     shared = bares & old_bares
     if not shared or vendor in ("", old_vendor):
         return bool(shared)
-    return not old_vendor and any(
-        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None))
+    return not old_vendor and (vendor == "nvidia/" or any(
+        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None)))
 
 
 def _row_model(key: str) -> tuple[str, frozenset[str]]:
@@ -780,7 +790,7 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
         key = parse_model_input(key, "")[1]
     vendor, slash, base = key.rpartition("/")
     vendor = vendor.rpartition(":")[2]
-    while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
+    while "/" in vendor and _is_slash_provider(vendor.partition("/")[0]):
         vendor = vendor.partition("/")[2]
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]

@@ -557,3 +557,17 @@ def test_case_variant_state_db_entry_is_discovered(tmp_path, monkeypatch):
     assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
     assert items[str(db / "ok.md")]["status"] == "bundled" and len(blobs) == 1
     assert _PRIVATE_MARK not in json.dumps(manifest)
+
+
+def test_the_message_of_a_deleted_chat_is_not_read(tmp_path, monkeypatch):
+    """A delete removes the chat at once and its message rows after it."""
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    monkeypatch.setattr(eb, "_hermes_root", lambda: tmp_path)
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession(session_id="s", source="cli"))
+        store.messages.append("s", NewMessage(role="user", content="the text", platform_message_id="m"))
+        assert eb.state_db_lookup("s", "m") == "the text"
+        store.sessions.delete("s", media_root=str(tmp_path / "media"))
+        assert store.maintenance.owed_deletes() and eb.state_db_lookup("s", "m") is None

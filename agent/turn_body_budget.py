@@ -18,6 +18,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
+
 logger = logging.getLogger("agent.conversation_loop")
 
 
@@ -42,12 +44,12 @@ def body_budget_failure(
     agent._flush_status_buffer()
     agent._vprint(f"{agent.log_prefix}❌ {error_message}", force=True)
     logger.error("%s%s", agent.log_prefix, error_message)
-    agent._persist_session(messages, conversation_history)
-    return {
+    save_unfinalized_turn(agent, messages, conversation_history)
+    return unfinalized_result(agent, messages, {
         "final_response": error_message, "messages": messages, "completed": False,
         "api_calls": api_call_count, "error": error_message, "partial": True, "failed": True,
         "body_too_large": True,
-    }
+    })
 
 
 def preflight_request_body(agent: Any, api_kwargs: Any) -> Tuple[Any, Optional[str]]:

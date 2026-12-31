@@ -20,7 +20,7 @@ from contextlib import closing, suppress
 from pathlib import Path
 
 from hermes_cli.sqlite_safe_read import connect_tracked, has_live_connection
-from persistence.core.admin import SessionCopyWhole, SessionFileFetch
+from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFileFolded, SessionFileRecord
 from persistence.core.errors import (
     CopyNotWhole, PersistenceError, SessionFileDamaged, SessionFileMissing, SessionFileRefused)
 from sqlite_support import read_only_db_uri
@@ -57,7 +57,7 @@ def fetch_from(root: Path) -> SessionFileFetch:
     return fetch
 
 
-def named_in(db_path: Path, *, live: bool = False, strict: bool = False) -> list[str]:
+def named_in(db_path: Path, *, live: bool = False, strict: bool = False, alone: bool = False) -> list[str]:
     """The sessions the copy at ``db_path`` says are in files of their own, in one statement on a read-only
     connection; the ``-wal`` and ``-shm`` that connection made beside the copy are taken away again. With ``live``
     the file is a home's own store, not a copy: another process may have opened it meanwhile, so what the read
@@ -69,11 +69,14 @@ def named_in(db_path: Path, *, live: bool = False, strict: bool = False) -> list
     sessions are in files is not one that names none. Its reason is ``registry`` once the column is seen, and
     ``unread`` when the copy could not be read that far (locked, a rollback journal it would have to play back,
     a folder that takes no ``-shm``): the caller of a copy it took byte for byte may then keep it with every
-    session file beside it, as it did before."""
+    session file beside it, as it did before. With ``alone`` (and ``live``) a store that has no ``-wal``, ``-shm``
+    or ``-journal`` beside it, so that no connection is open on it and the file is whole by itself, is read as
+    that one file (``immutable``): the read makes nothing beside a store nobody has open."""
     made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{db_path}{side}")]
+    alone = alone and live and not any(os.path.lexists(f"{db_path}{side}") for side in (*_SIDES, "-journal"))
     seen = False
     try:
-        with closing(connect_tracked(read_only_db_uri(db_path), uri=True, tracking_path=db_path,
+        with closing(connect_tracked(read_only_db_uri(db_path) + ("&immutable=1" if alone else ""), uri=True, tracking_path=db_path,
                                      connect_fn=sqlite3.connect)) as conn:
             seen = "file_state" in {row[1] for row in conn.execute("PRAGMA table_info('sessions')")}
             return [row[0] for row in conn.execute(_NAMED)] if seen else []
@@ -122,6 +125,10 @@ class _Fetched:
                 with suppress(FileExistsError):
                     os.mkdir(directory, 0o700)
                     self.directories.append(directory)
+                if os.path.islink(directory):  # it leads out of the copy's folder, to a home: nothing is put or removed there
+                    raise CopyNotWhole(session_id, "staging", (
+                        f"{directory} is a link, so it is not a folder of the copy's own and the file of session "
+                        f"{session_id!r} was not fetched through it"))
             if os.path.lexists(dest):  # not a folder of the copy's own: a home's file is never folded from here
                 raise CopyNotWhole(session_id, "staging", f"{dest} is already there, so the file of session "
                                                           f"{session_id!r} was not fetched to it")
@@ -201,6 +208,46 @@ def _sealed(db_path: Path) -> None:
                 os.unlink(f"{db_path}{side}")
 
 
+_Word = tuple[SessionFileRecord, frozenset[tuple[int, int]], tuple[int, int]]
+
+
+def _own_word(path: Path, session_id: str) -> _Word:
+    """``(which file is at path, every (version, mark) it keeps, the one it is at)``, in one read snapshot of it."""
+    with closing(session_file.open_reader(path, session_id)) as reader:
+        reader.execute("BEGIN")
+        record = SessionFileRecord(session_id, session_file.block_of(reader), session_file.heat_of(reader))
+        marks = dict(map(tuple, reader.execute("SELECT version, mark FROM session_copy_marks")))
+        version = reader.execute("SELECT version FROM session_copy_clock").fetchone()[0]
+        return record, frozenset(marks.items()), (version, marks[version])
+
+
+def _folded(path: Path, session_id: str) -> SessionFileFolded:
+    """What was folded, by the fetched file's own word. One that cannot say it is held to be no file's: every file
+    of the session is then carried beside the copy."""
+    try:
+        record, marks, _at = _own_word(path, session_id)
+    except (sqlite3.Error, PersistenceError, LookupError, TypeError, ValueError):
+        return SessionFileFolded(SessionFileRecord(session_id, None, None), frozenset())
+    return SessionFileFolded(record, marks)
+
+
+def held_in(path: Path, folded: SessionFileFolded, *, live: bool = False) -> bool:
+    """Whether the file at ``path`` is the one ``folded`` names, at a version the folded file went through: the copy
+    it was folded into then holds what this file holds. False for any other file and for one that cannot show it.
+    With ``live`` the file lies in a home, where another process may have opened it meanwhile: what the read left
+    beside it stays, as any reader's does; beside any other file it is taken away again."""
+    made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{path}{side}")]
+    try:
+        record, _marks, at = _own_word(path, folded.record.session_id)
+        return record.generation is not None and record == folded.record and at in folded.marks
+    except (sqlite3.Error, PersistenceError, LookupError, TypeError, ValueError, OSError):
+        return False
+    finally:
+        for side in made:
+            with suppress(OSError):
+                os.unlink(f"{path}{side}")
+
+
 def make_whole_file(db_path: Path, fetch: SessionFileFetch) -> SessionCopyWhole:
     """``make_whole`` for the copy at ``db_path``, whatever its name: the folder it lies in is the copy's own."""
     db_path = Path(db_path)
@@ -215,10 +262,11 @@ def make_whole_file(db_path: Path, fetch: SessionFileFetch) -> SessionCopyWhole:
         for session_id in named:
             fetched.take(session_id, fetch)
         rows = _fold_each(AdminFile(db_path, read_only=False), named)
+        files = tuple(map(_folded, fetched.files, named))
     finally:
         fetched.remove()
     _sealed(db_path)
-    return SessionCopyWhole(tuple(named), rows)
+    return SessionCopyWhole(tuple(named), rows, files)
 
 
 def make_whole(copy_dir: Path, fetch: SessionFileFetch) -> SessionCopyWhole:

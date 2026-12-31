@@ -5937,7 +5937,8 @@ class GatewayRunner(
     ) -> Optional[dict[str, Any]]:
         """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
         ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
-        from gateway.drain_notice import spool_time
+        from gateway import inbound_record
+        from gateway.drain_notice import spool_time, update_ids
         from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
@@ -5995,7 +5996,8 @@ class GatewayRunner(
             "text": text,
             "source": src_dict,
             "reason": reason or self._status_action_label(),
-            "event": fields,
+            # Masked by the call that writes it: a cancel between the two would lose the follow-up.
+            "event": lambda text: inbound_record.spooled(self, fields, src, text),
             # Adapter-granted admission (is_bot / role_authorized /
             # relay) that SessionSource.to_dict never serialises;
             # MAC-bound so a forged record cannot assert it (t_43e058b7).
@@ -6007,6 +6009,7 @@ class GatewayRunner(
             "now": spool_time(self, session_key, pending_event, kept),
             "kept": kept,
             "replaces": getattr(pending_event, "_followup_files", ()),
+            "updates": update_ids(pending_event),
         }
 
     def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
@@ -6229,14 +6232,11 @@ class GatewayRunner(
         except Exception:
             return False
         # Platform gate: only Telegram populates platform_update_id.
-        source = getattr(event, "source", None)
-        platform = getattr(source, "platform", None)
-        try:
-            platform_value = platform.value
-        except Exception:
+        if getattr(getattr(getattr(event, "source", None), "platform", None), "value", None) != "telegram":
             return False
-        if platform_value != "telegram":
-            return False
+        from gateway.update_files import answered_meanwhile, offered_again as left_on_disk
+        if left_on_disk(event):  # not Telegram's copy: a dead process left it, and the transcript showed no answer
+            return answered_meanwhile(self, event)
         # Config gate (default on). config.yaml telegram.redelivery_guard.
         try:
             from hermes_cli.config import load_config as _load_full_config
@@ -6276,8 +6276,8 @@ class GatewayRunner(
 
         seconds_since_boot = time.time() - getattr(self, "_startup_time", 0.0)
         # One ``drain_notice.load_kept`` offers again is no re-delivery: it found no answer to it.
-        from gateway.drain_notice import restart_notices_off
-        offered_again = getattr(event, "_maybe_answered", False) and restart_notices_off(self, event.source)
+        from gateway.drain_notice import stays_until_answered
+        offered_again = getattr(event, "_maybe_answered", False) and stays_until_answered(self, event)
         in_scope = not offered_again and _tgr.in_redelivery_scope(
             update_id, self._tg_redelivery_boot_hwm,
             seconds_since_boot=seconds_since_boot,

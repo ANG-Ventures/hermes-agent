@@ -618,7 +618,7 @@ def _emit_aux_api_call_record(
     api_mode: str,
     route_id: Optional[str] = None,
     pool_headers: Optional[dict[str, str]] = None,
-    base_url: Optional[str] = None,
+    base_url: Optional[str] = None, wire_sub_key: Optional[str] = None,
 ) -> None:
     """Ledger one auxiliary-model call under the turn that made it.
 
@@ -628,16 +628,16 @@ def _emit_aux_api_call_record(
     lane but excluded from the turn's main-lane cache statistics. ``sub_key``
     follows the main-lane rules (t_f2fc31f6): the relay's ``x-pool-served-by``
     on the served response, else the pinned key of a single-account provider,
-    else NULL. A Codex / xAI account is never read off the agent here: the aux
-    client does not run on the agent's credential. Fail-open.
+    else NULL. A Codex / xAI account is ``wire_sub_key``, read from the sent
+    request: the aux client does not run on the agent's credential. Fail-open.
     """
     try:
         if not turn_id:
             return
-        sub_key, _ = _route_identity(
+        sub_key = wire_sub_key or _route_identity(   # wire_sub_key: set only for a sign-in lane, alias or not
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
             codex_from_agent=False, base_url=base_url,
-        )
+        )[0]
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
 
