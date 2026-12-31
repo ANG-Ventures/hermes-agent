@@ -474,14 +474,17 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
 
 def _wake_mode(runner: Any) -> tuple[str, bool]:
     """``(mode, known)`` of ``records.owed_wakes`` where the board is. Not known: the board is away and its home has
-    not answered since this gateway started, so the mode is only this computer's."""
+    not answered since this gateway started, or the pointer to it cannot be read."""
     from gateway.kanban_home_link import home_link
     from hermes_cli import kanban_coordinator, record_switch
 
     here = record_switch.mode("owed_wakes")
-    if kanban_coordinator.away() is None:
-        return here, True
     mode = home_link(runner).wake_mode
+    try:
+        if kanban_coordinator.away() is None:
+            return here, True
+    except (OSError, ValueError):
+        return mode or here, False
     return mode or here, mode is not None
 
 
