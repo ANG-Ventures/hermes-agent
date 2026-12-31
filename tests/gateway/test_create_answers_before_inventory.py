@@ -57,11 +57,18 @@ async def test_a_finite_run_builds_no_inventory(tmp_path, monkeypatch, held_buil
 async def test_a_chat_opens_without_its_banner_when_the_build_is_slow_and_the_next_open_has_it(
         tmp_path, monkeypatch, held_build):
     release, builds = held_build
-    monkeypatch.setattr(session_local_inventory, "_INVENTORY_ANSWER_S", 0.05)
     store, conn = await _connection(tmp_path, monkeypatch)
+    folder = tmp_path / "folder"
+    folder.mkdir()
     try:
+        # A process's first build registers tools, and a build during which the tools change is not kept.
+        release.set()
+        await _rpc(conn, "session.create", request_id="first", source="tui", cwd=str(tmp_path))
+        release.clear()
+        builds.clear()
+        monkeypatch.setattr(session_local_inventory, "_INVENTORY_ANSWER_S", 0.05)
         created = await asyncio.wait_for(
-            _rpc(conn, "session.create", request_id="chat", source="tui", cwd=str(tmp_path)), ANSWER_S)
+            _rpc(conn, "session.create", request_id="chat", source="tui", cwd=str(folder)), ANSWER_S)
         CANONICAL_METHODS["session.create"].result.model_validate(created)
         assert "tools" not in created["info"] and created["info"]["model"] == "gpt-5.4"
         release.set()  # the build the create started goes on, and answers the next read
