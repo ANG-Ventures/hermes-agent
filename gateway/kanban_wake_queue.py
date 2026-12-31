@@ -219,6 +219,54 @@ def restart_successors(claims: dict) -> dict:
     return {k.rpartition("#restart")[0]: k for _n, k in found}
 
 
+def started_as(key: str) -> Optional[str]:
+    """The key under which the helper now running for the claim *key* was started, or None when none runs. The files
+    call a retried claim ``<key>#restartN`` and the rows call it *key*: with ``records.owed_wakes`` switched on while
+    that helper runs, its task keeps the name of the files."""
+    from gateway import kanban_boomerang_wake as ah
+
+    task = ah._INFLIGHT.get(key)
+    if task is not None and not task.done():
+        return key
+    return next((k for k, t in list(ah._INFLIGHT.items())
+                 if k.startswith(key + "#") and not k.endswith("#cancel") and not t.done()), None)
+
+
+def keep_started_names(data: dict) -> None:
+    """The other way round, for that helper's own reads and writes, which go on through the state it was started with:
+    its claim, which the import stored under *key*, is ``<key>#restartN`` to it again."""
+    from gateway import kanban_boomerang_wake as ah
+
+    claims = data.get("claims")
+    if not isinstance(claims, dict):
+        return
+    for name, task in list(ah._INFLIGHT.items()):
+        key, renamed, _ = name.partition("#")
+        if not renamed or name.endswith("#cancel") or name in claims or key not in claims or task.done():
+            continue
+        claim = claims[key]
+        claims[name] = dict(claim, key=name)
+        if claim.get("state") != ah.STATE_TERMINAL:   # as the files say it of the claim that was cut
+            claims[key] = dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart", redispatched_as=name)
+        for did, row in ah.BoomerangWakeState._handbacks_of(data).items():
+            if row.get("claim_key") == key:
+                data["handbacks"][did] = dict(row, claim_key=name)
+
+
+#: State files last written by a state that does not mirror to the shadow rows: one made before the switch went to
+#: shadow, which its helper or its reconcile pass still uses. The next read in shadow records what differs.
+UNMIRRORED: set[Path] = set()
+
+
+def mark_write(state: Any, data: dict) -> None:
+    """What a write of the state file says of its writer, for the states of the other modes."""
+    mode = getattr(state, "mode", None)
+    if mode != "on":
+        data.pop("rows", None)   # kanban_wake_rows.ROWS_MARK
+    if mode != "shadow":
+        UNMIRRORED.add(state.path)
+
+
 def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     """event id -> the outcome so far of the claim that owns the event's wake; no entry without a claim (blocking)."""
     from gateway import kanban_boomerang_wake as ah
