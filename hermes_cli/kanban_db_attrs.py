@@ -412,6 +412,12 @@ def _reason_removed_by_hand(conn, task_id, old, before, note):
                              (task_id, note, BY_HAND)).fetchone() is not None)
 
 
+def generated(conn, task_id, pairs) -> bool:
+    """Whether the dispatcher wrote every live row of ``pairs``: taking those out gives back what stood before them, a
+    bare Studio pin too (the undo a re-route names)."""
+    return all(r.source == "reroute" for r in read_attrs(conn, task_id) if (r.name, r.value) in pairs)
+
+
 def _generated(row):
     return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
 

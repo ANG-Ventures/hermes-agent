@@ -6802,7 +6802,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
     from hermes_cli import kanban_studio_capability, kanban_host_capabilities
 
     title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
-    undo = remove and all(r.source == 'reroute' for r in attrs.read_attrs(conn, task_id) if (r.name, r.value) in {f[:2] for f in flags})
+    undo = remove and attrs.generated(conn, task_id, {(name, value) for name, value, _ in flags})
     for name, value, reason in flags:
         if remove:
             if not attrs.remove_attr(conn, task_id, name, value):
@@ -6823,8 +6823,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
     view = '\n'.join([attrs.placement_lines(req), body or '', *(
         f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
         if a.name in ('work_kind', 'repo'))])
-    # Create validates the whole card. Edits check new words/slugs only, but a pin and its justification together
-    # across all rows. Taking out a generated row gives back what stood before it, a bare pin too.
+    # Create validates the whole card. Edits check new words/slugs only, but a pin with its justification.
     changed = {name for name, *_ in flags}
     added = '\n'.join(f'{name}: {value}' for name, value, _ in flags if not remove)
     placement = creating or not undo and bool(changed & {'host', 'requires'})
