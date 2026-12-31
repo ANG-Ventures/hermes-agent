@@ -80,6 +80,7 @@ import type {
   ManagedFileWriteResponse,
 } from "./api-files";
 import { dashboardServingProfile } from "./profile-bootstrap";
+import { signOut } from "./sign-out";
 import { PROFILE_SCOPED_PREFIXES, sameOriginRequestUrl as resolveSameOrigin } from "./api-request-scope";
 import { readBasePath } from "./launch-session";
 
@@ -409,17 +410,7 @@ export const api = {
     fetchJSON<AuthMeResponse>("/api/auth/me", undefined, {
       allowUnauthorized: true,
     }),
-  logout: () =>
-    fetch(`${BASE}/auth/logout`, {
-      method: "POST",
-      credentials: "include",
-    }).then((r) => {
-      // /auth/logout returns 302 → /login. Follow that with a full-page
-      // navigation rather than letting fetch() opaquely consume the
-      // redirect — the SPA needs to leave the protected area.
-      window.location.assign(`${BASE}/login`);
-      return r;
-    }),
+  logout: () => signOut(BASE),
   getSessions: (
     limit = 20,
     offset = 0,

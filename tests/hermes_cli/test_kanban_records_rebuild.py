@@ -1622,6 +1622,51 @@ def test_a_stack_line_whose_pr_merged_gives_no_later_pr_a_wait(board, monkeypatc
     assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
 
 
+@pytest.mark.parametrize('repo', ['', PR[:-3]])
+def test_a_stack_line_counts_for_a_pr_the_card_got_before_its_first_pr_merged(board, monkeypatch, repo):
+    """#12 came while #11 was open, so it waits as on the live path; #20 came after the merge."""
+    c, tid = board
+    merged(monkeypatch, 11, 15)
+    for at, number in (1, 11), (12, 12), (30, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: {repo}#7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+def gone(c, number, at):
+    c.execute("UPDATE card_prs SET ended_at=?,end_reason='reassigned' WHERE number=?", (at, number))
+
+
+def test_a_rebuilt_replacement_counts_from_its_hand_back(board, monkeypatch):
+    """#12's run began before #11 was corrected off and handed back after it: the open #12 has the line, not #13."""
+    c, tid = board
+    merged(monkeypatch, 13, 40)
+    linked(c, tid, 11)
+    gone(c, 11, 20)
+    ran(c, tid, 15, own_prs=[f'{PR[:-3]}#12'])
+    c.execute('UPDATE task_runs SET ended_at=30')
+    for at, number in (35, 13), (50, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7), (20, 7)]
+
+
+def test_two_corrected_prs_share_the_next_one(board, monkeypatch):
+    """#13 replaced #11 and #12, and its merge spent the line for both."""
+    c, tid = board
+    merged(monkeypatch, 13, 40)
+    for number, at in (11, 20), (12, 21):
+        linked(c, tid, number)
+        gone(c, number, at)
+    for at, number in (30, 13), (50, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: #7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert not c.execute('SELECT * FROM pr_links').fetchall()
+
+
 def test_the_pr_of_the_run_that_wrote_the_line_counts_before_a_later_one(board, monkeypatch):
     """2eb1bd3d0609: a PR recorded before that run's hand-back made the line's repo unclear."""
     c, tid = board

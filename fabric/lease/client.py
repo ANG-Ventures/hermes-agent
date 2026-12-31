@@ -14,6 +14,10 @@ The rules (spec 4.3, and the model check of it on card t_32033cf3):
 * **Frozen**: while the chat's holder says the coordinator is unreachable for it too, a session that has not
   stopped keeps working past 45 s. It stays frozen until its own renewal is answered or the holder is lost.
 * **Moved**: the coordinator answered that the session is held under a later epoch. It stops and is dropped.
+* **Arriving**: a pull can outlast the 45 s, so the grant of a session whose conversation is still being pulled is
+  renewed too (``arriving``). The session is not held here meanwhile: ``grant``, ``sessions`` and the grants file do
+  not name the new grant until the pull is done. A pull that is not done after ``ARRIVE_WITHIN_S`` is renewed no
+  more: the lease runs out, and another computer can take the session.
 * **Release** is sent only for a session whose loop has ended (``ended``).
 * **The grants are readable**: ``grant`` gives a held session's grant as last renewed, and with ``grants_file`` every
   change of them is written to that file, for the sync loop, which is another process (``fabric.sync.granted``). The
@@ -35,7 +39,7 @@ import threading
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from fabric.contracts import wire
 
@@ -47,6 +51,7 @@ RENEW_EVERY_S = 15.0
 STOP_AFTER_S = 45.0
 ORPHAN_GRACE_S = 10.0
 CONFIRM_WITHIN_S = 15.0
+ARRIVE_WITHIN_S = 600.0     # a pull still running then is stuck; one takes about a minute per 4,000 messages
 LEFT_KEPT = 256             # sessions that left whose last grant the grants file still names
 RENEW_PATH, RELEASE_PATH, PROGRESS_PATH = "/session/renew", "/session/release", "/session/progress"
 
@@ -96,6 +101,7 @@ class LeaseClient:
         self.host, self._post, self._clock = host, post, clock or sleep_counting_clock()
         self._holder_word, self._on_stop, self._keys, self._grants_file = holder_word, on_stop, keys, grants_file
         self._held: dict[str, _Held] = {}
+        self._arriving: dict[str, _Held] = {}   # renewed, and not held yet
         self._left: dict[str, dict] = {}    # the last grant of a session no longer held, newest last
         if grants_file is not None:         # what the process before this one held: its unpushed rows go under them
             with contextlib.suppress(OSError, ValueError):
@@ -109,11 +115,28 @@ class LeaseClient:
 
     def adopt(self, grant: Mapping[str, Any], sent_at: float) -> None:
         """Hold the session of *grant*, which the coordinator gave in answer to a request sent at *sent_at*."""
+        with self.arriving(grant, sent_at):
+            pass
+
+    @contextlib.contextmanager
+    def arriving(self, grant: Mapping[str, Any], sent_at: float) -> Iterator[None]:
+        """Renew *grant* while the block pulls its session, and hold the session, as last renewed, once it is done. A
+        block that raises holds nothing. A session that moved meanwhile is held stopped, until its next renewal."""
         if grant["host"] != self.host:
             raise ValueError(f"the grant is for {grant['host']}, not {self.host}")
+        session_id, held = grant["session_id"], _Held(dict(grant), sent_at, self._clock())
         with self._lock:
-            self._held[grant["session_id"]] = _Held(dict(grant), sent_at, self._clock())
-            self._left.pop(grant["session_id"], None)
+            self._arriving[session_id] = held
+        try:
+            yield
+        except BaseException:
+            with self._lock:
+                del self._arriving[session_id]
+            raise
+        with self._lock:
+            del self._arriving[session_id]
+            held.confirmed_at, self._held[session_id] = self._clock(), held
+            self._left.pop(session_id, None)
         self._publish()
 
     def grant(self, session_id: str) -> Optional[dict]:
@@ -233,7 +256,9 @@ class LeaseClient:
         with self._lock:
             shown = {sid: h.grant for sid, h in self._held.items()
                      if not h.ended and sent - h.confirmed_at <= CONFIRM_WITHIN_S}
-            progress = {sid: self._held[sid].progress_at_ms for sid in shown if self._held[sid].progress_at_ms}
+            # Nothing confirms these: ``confirmed_at`` is when the pull began.
+            shown.update({sid: h.grant for sid, h in self._arriving.items() if sent - h.confirmed_at <= ARRIVE_WITHIN_S})
+            progress = {sid: h.progress_at_ms for sid, h in self._held.items() if sid in shown and h.progress_at_ms}
         if not shown:
             return
         try:
@@ -248,11 +273,14 @@ class LeaseClient:
         moved = []
         with self._lock:
             for item in answer["answers"]:
-                held = self._held.get(item["session_id"])
+                arriving = self._arriving.get(item["session_id"])
+                held = arriving or self._held.get(item["session_id"])
                 if held is None or held.grant is not shown.get(item["session_id"]):
                     continue
                 held.frozen = False
-                if item["result"] == "moved":
+                if item["result"] == "moved" and arriving:
+                    held.stopped = "lease"
+                elif item["result"] == "moved":
                     moved.append(item["session_id"])
                     self._leave(item["session_id"], self._held.pop(item["session_id"]).grant)
                 elif item["result"] == "renewed" and self._is_mine(item["grant"], held.grant):

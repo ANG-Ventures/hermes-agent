@@ -230,6 +230,12 @@
    "placement:Place"
   ]
  },
+ "lease method: arriving": {
+  "actions": [
+   "placement:Place",
+   "placement:Tick"
+  ]
+ },
  "lease method: confirm": {
   "actions": [
    "placement:Tick"

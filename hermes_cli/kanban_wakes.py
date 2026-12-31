@@ -18,6 +18,9 @@ _log = logging.getLogger(__name__)
 
 OPEN_STATES = ("owed", "deferred", "claimed")
 SETTLED_STATES = ("delivered", "handled", "dropped", "dead")
+#: Outcome of a delivered wake of the notifier that went to the card's home instead of the subscriber: the claim is an
+#: owner's, the turn is the notifier's.
+MOVED = "moved_to_home"
 
 
 @dataclass(frozen=True)
@@ -209,7 +212,8 @@ def gateway_op(action, board=None, **args):
             return
         if action == "finish":
             for wid, gen, _ in args["refs"]:
-                settle(conn, wid, expected_gen=gen, state=args["state"], outcome=args["state"])
+                settle(conn, wid, expected_gen=gen, state=args["state"],
+                       outcome=args.get("outcome", args["state"]))
             return
         raise ValueError(action)
 
@@ -219,12 +223,14 @@ def _same_deferral(row, generation):
     return any(wid == row.id and gen == generation for wid, gen, _ in pending.get("wake_refs", ()))
 
 
-def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=()):
-    for event_id in protected:
-        # The notifier took these for an echo and admitted no turn: they are the owner's still.
+def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(), protected=(), red=()):
+    # The notifier took the protected ones for an echo and admitted no turn: they are the owner's still. Its wake for a
+    # red one did not say that the PR cannot land; the owner's own turn, once delivered, does.
+    for event_id, settled in [*((i, "state='dropped'") for i in protected),
+                              *((i, f"state='delivered' AND (holder='notifier' OR outcome='{MOVED}')") for i in red)]:
         conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
                      "claim_expires=NULL, outcome=NULL WHERE task_id=? AND cause_event_id=? AND recipient=? "
-                     "AND state='dropped'", (task_id, event_id, recipient))
+                     f"AND {settled}", (task_id, event_id, recipient))
     # Never split a coalesced payload between two deliveries. A live lease holds the batch.
     ids = {i for i, _ in events}
     wanted = {wid: gen for wid, gen, _ in refs}

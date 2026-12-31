@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterable, Optional
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
 from hermes_cli import kanban_close_on_main, kanban_linear_parts as pt, kanban_ruling_citation, kanban_studio_pin
 from hermes_cli import kanban_backend_setting as settings, kanban_linear_secret_release as sr
-from hermes_cli import linear_client as lc
+from hermes_cli import kanban_comment_archive as ca, linear_client as lc
 from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card, or its issue, changed while a person's edit was being taken
@@ -895,6 +895,7 @@ def put_back(conn: sqlite3.Connection, card: str, ours: tuple) -> None:
     refused = {(e.payload["comment_id"], e.payload["found"]) for e in kb.list_events(conn, card)
                if e.kind == REFUSED and e.payload}
     with kb.write_txn(conn):
+        ca.bring_back(conn, [card], required=False)   # their text may have left the board
         for key, found in ours:
             if (int(key), found) in refused or not _confirmed_once(conn, key) \
                     or conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'comment' AND key = ?", (key,)).fetchone():

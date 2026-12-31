@@ -763,11 +763,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         return bool(getattr(self, "_drop_delayed_deliveries", False))
 
     def _notification_kwargs(self, metadata: Optional[dict[str, Any]]) -> dict[str, Any]:
-        """In "important" mode return disable_notification=True unless ``notify`` or ``is_approval_prompt`` (#132516)."""
-        if getattr(self, "_notifications_mode", "important") != "important" or (metadata or {}).get("notify") \
-                or (metadata or {}).get("is_approval_prompt"):
-            return {}
-        return {"disable_notification": True}
+        """disable_notification=True for ``silent``, and in "important" mode unless ``notify`` or ``is_approval_prompt`` (#132516)."""
+        asked = metadata or {}
+        pings = getattr(self, "_notifications_mode", "important") != "important" or asked.get("notify") or asked.get("is_approval_prompt")
+        return {} if pings and not asked.get("silent") else {"disable_notification": True}
 
     @staticmethod
     def _normalize_chat_type(chat_type: Any, *, is_forum: bool) -> str:
@@ -4050,10 +4049,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         """Send a control-style message (prompt/picker) with topic routing + thread fallback."""
         reply_to_id = self._reply_to_message_id_for_send(None, metadata, reply_to_mode=reply_to_mode)
         kwargs: dict[str, Any] = {
-            "chat_id": normalize_telegram_chat_id(chat_id), "text": text, "parse_mode": parse_mode, **self._link_preview_kwargs()}
+            "chat_id": normalize_telegram_chat_id(chat_id), "text": text, "parse_mode": parse_mode, "reply_to_message_id": reply_to_id,
+            **self._link_preview_kwargs(), **({"disable_notification": True} if (metadata or {}).get("silent") else {})}
         if reply_markup is not None:
             kwargs["reply_markup"] = reply_markup
-        kwargs["reply_to_message_id"] = reply_to_id
         kwargs.update(self._thread_kwargs_for_send(
             chat_id, thread_id, metadata, reply_to_message_id=reply_to_id, reply_to_mode=reply_to_mode))
         return await self._send_message_with_thread_fallback(**kwargs)

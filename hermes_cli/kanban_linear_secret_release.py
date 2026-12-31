@@ -271,7 +271,7 @@ def triage(copy: sqlite3.Connection, *, keep_sent: bool = False) -> list[dict]:
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
             copy.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)")
-            cap.seed_linear_exclusions(copy, keep_sent=keep_sent and _has(copy, "kanban_linear_out_sent"))
+            cap.seed_linear_exclusions(copy, keep_sent=keep_sent and _has(copy, "kanban_linear_out_sent"), whole=False)
         if not _has(copy, "kanban_capture_retained"):
             copy.execute(next(s for s in cap._SCHEMA if "kanban_capture_retained" in s))
         source, excluded = cap.checkpoint_projection(copy), lo.excluded_cards(copy)

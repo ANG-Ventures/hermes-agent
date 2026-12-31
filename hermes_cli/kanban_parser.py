@@ -1307,8 +1307,8 @@ _SPECS = [
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
     _cmd("comment-archive", setup=_comment_archive_setup,
-         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
-              "restore them"),
+         help="Linear backend: move the comments of old closed cards to kanban-archive.db (those Linear holds only on a "
+              "checkpoint_as_of board), or restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

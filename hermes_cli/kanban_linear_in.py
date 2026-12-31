@@ -51,6 +51,7 @@ from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_mask as km
 from hermes_cli import kanban_linear_quota as lq
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
+from hermes_cli.kanban_comment_archive import CommentsNotMoved
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
@@ -355,13 +356,14 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
         return
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
-    changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
+    held = {"title": lo.title_form(task.title), "body": task.body, "priority": task.priority}   # Linear's form of our title is no edit
+    changes = {k: v for k, v in given.items() if held[k] != v or (it.native_record and k == "priority")}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):
             raise _Pending()
         return
     try:
-        metadata_only = it.native_record and all(getattr(task, k) == v for k, v in changes.items())
+        metadata_only = it.native_record and all(held[k] == v for k, v in changes.items())
         with kb.event_actor(f"linear:{it.actor}"):
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
@@ -757,8 +759,8 @@ def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) ->
         for it in page.issues:
             try:
                 held = _apply_issue(conn, enrollment, it, report, transport) or held
-            except sqlite3.Error:
-                raise          # the board itself failed: stop, the page replays
+            except (sqlite3.Error, CommentsNotMoved):
+                raise          # the board itself failed, or the archive of its moved comments: stop, the page replays
             except ValueError as exc:   # a local rule refused this card: report it, keep going
                 report.rejected.append((it.task_id or it.issue_id, f"refused:{type(exc).__name__}"))
             except Exception as exc:    # unexpected: nothing consumed for this card, hold the cursor, retry later
