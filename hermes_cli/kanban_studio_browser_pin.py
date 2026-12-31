@@ -111,8 +111,9 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
-def edit_preflight(body, override, read_old, read_rows) -> tuple[Optional[str], bool]:
-    """Return the refusal or whether to record an override. Read only for body edits."""
+def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], bool]:
+    """Return the refusal or whether to record an override. Read only for body edits.
+    ``read_view``: ``kanban_records.placement_edit_view``."""
     from hermes_cli.kanban_records import RecordsUnreadable
 
     if body is None or not enabled():
@@ -121,7 +122,8 @@ def edit_preflight(body, override, read_old, read_rows) -> tuple[Optional[str], 
     if old is None:
         return None, False
     try:
-        reason = edit_refusal(read_rows(), body, old.body)
+        rows, by_hand = read_view() or (None, frozenset())
+        reason = edit_refusal(rows, body, old.body, by_hand)
     except RecordsUnreadable:
         return "attrs_unreadable", False
     if reason and override:
@@ -129,13 +131,12 @@ def edit_preflight(body, override, read_old, read_rows) -> tuple[Optional[str], 
     return reason, False
 
 
-def edit_refusal(rows, body, old_body):
+def edit_refusal(rows, body, old_body, by_hand=frozenset()):
     """Judge the rows the edit will leave (``kanban_db_attrs.after_edit``), or the text when there are none to read."""
     from hermes_cli import kanban_db_attrs as attrs
     old = proposed = None
     if rows is not None:
-        old = attrs.from_attrs(rows)
-        proposed = attrs.from_attrs(attrs.after_edit(rows, old_body, body))
+        old, proposed = (attrs.from_attrs(attrs.after_edit(rows, old_body, text, by_hand)) for text in (old_body, body))
     if verdict(old_body, requirements=old) is not None:
         return None
     return refusal(body, requirements=proposed)

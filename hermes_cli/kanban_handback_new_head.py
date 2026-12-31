@@ -29,7 +29,8 @@ abbreviation the reader could not resolve to a full sha (Prism c804beeb6820: a n
 commit's 7-char prefix is not the reviewed commit). A ``merge_only`` head also routes when the pending send-back
 asked for that merge (``request-changes --merge-main``, t_ad65d464); an unchanged head still bounces. Either
 no-op routes when the send-back accepts an answer (``--answer-ok``, t_f410ff4a) and the worker commented after it,
-or when the worker answered every open Prism key at the head with a ``prism-verdict:`` card line (t_7c869e93).
+or when the worker answered every open Prism key at the head with a ``prism-verdict:`` card line (t_7c869e93), at
+least one of them on a finding of the card's own PR (t_d9a2ed30).
 Inside pytest there is no default reader; tests pass a stub.
 """
 from __future__ import annotations
@@ -295,14 +296,22 @@ def answered(conn: sqlite3.Connection, task_id: str, send_back: dict, refs: Iter
     """True when the worker's comments answer ``send_back``: any comment if it was sent with ``--answer-ok``, else
     a ``prism-verdict:`` line for every P0/P1 open at each PR's head (t_992cdb65: a false P1 has no commit to push).
 
-    An unreadable Prism round answers nothing, so the bounce stands.
+    The round applies the card's own comments, so it can come back with no key open; the verdict must then still name
+    a finding of one of these PRs (Prism c2b1c05f7d53). The head it was raised at does not matter: a rebase discards
+    that head and the finding stays open (t_6654f479). The checks go cheapest first (Prism fe7684ade21f).
+    An unreadable finding or Prism round answers nothing, so the bounce stands.
     """
-    from gateway.kanban_prism_answers import all_answered
+    from gateway.kanban_prism_answers import all_answered, answered_idents, names_finding
 
     texts = _worker_comments(conn, task_id, send_back)
     if not texts or send_back.get("answer_ok") is True:
         return bool(texts)
-    return all(all_answered(r.repo, r.number, heads[f"{r.repo}#{r.number}"], task_id, texts) is True for r in refs)
+    idents = answered_idents(texts)
+    if not idents:
+        return False
+    at = [(r, heads[f"{r.repo}#{r.number}"]) for r in refs]
+    return (any(names_finding(r.repo, r.number, idents) for r in refs)
+            and all(all_answered(r.repo, r.number, head, task_id, texts) is True for r, head in at))
 
 
 def bounces_since(conn: sqlite3.Connection, task_id: str, event_id: int) -> int:

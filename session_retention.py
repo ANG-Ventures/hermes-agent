@@ -389,8 +389,8 @@ def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
 def _tell(store, store_home, ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
           sessions_dir: Optional[Path] = None, settles: Optional[Sequence[str]] = None) -> bool:
     """All that is outside the store and still holds a deleted chat, before the chat's rows go, which can take minutes:
-    the plugin hook and the context engine, the transcript files under *sessions_dir*, the chat's own SQLite file and
-    its delegation snapshots. The id may be in use again by now, so files go only while the store keeps it free. Then the store is told that it is done -> ``emit_session_deleted``."""
+    the plugin hook and the context engine, the transcript files under *sessions_dir*, the chat's own SQLite file,
+    its delegation snapshots, and the archives and media only its messages still point at. The id may be in use again by now, so files go only while the store keeps it free. Then the store is told that it is done -> ``emit_session_deleted``."""
     forgotten = emit_session_deleted(store_home, ids, reason=reason, primary=primary, sessions_dir=sessions_dir, store=store)
 
     if ids:
@@ -399,6 +399,8 @@ def _tell(store, store_home, ids: Sequence[str], *, reason: str, primary: Option
             store.maintenance.while_gone(ids, lambda gone: remove_session_files(sessions_dir, gone))
             if reason == "delete":
                 _remove_spawn_trees(store, store_home, [SessionId(sid) for sid in ids])
+            if store.maintenance.retire_archives(ids):
+                collect_retired_media(store, store_home)
         except Exception as exc:  # health: allow BLE001 -- the delete has committed, and its note stays for the next tick
             logger.warning("the files of %d deleted session(s) were not all removed: %s", len(ids), exc)
             return forgotten

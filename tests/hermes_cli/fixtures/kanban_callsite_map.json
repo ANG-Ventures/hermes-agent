@@ -123,15 +123,15 @@
    "hermes_cli.kanban_db.resolve_signature",
    "hermes_cli.kanban_handback_new_head.bounce_receipt",
    "hermes_cli.kanban_handback_new_head.bounced_note",
-   "hermes_cli.kanban_lifecycle_guards.has_event_gate",
    "hermes_cli.kanban_linear_out.linear_settings",
    "hermes_cli.kanban_linear_switch.still_enrolled",
    "hermes_cli.kanban_live_comments.handback_refusal",
    "hermes_cli.kanban_live_comments.poster_receipt",
    "hermes_cli.kanban_live_comments.record_context",
    "hermes_cli.kanban_parser.live_band_default",
-   "hermes_cli.kanban_records.placement_attrs_for_edit",
+   "hermes_cli.kanban_records.placement_edit_view",
    "hermes_cli.kanban_requires_inherit.not_inherited_note",
+   "hermes_cli.kanban_requires_words.edit_preflight",
    "hermes_cli.kanban_verb_input.build_coverage",
    "hermes_cli.kanban_verb_input.why_report"
   ],
@@ -341,7 +341,6 @@
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
-  "hermes_cli.kanban_lifecycle_guards.has_event_gate": "local_policy",
   "hermes_cli.kanban_linear_checkpoint._present": "admin",
   "hermes_cli.kanban_linear_checkpoint.bootstrap": "admin",
   "hermes_cli.kanban_linear_checkpoint.confirm": "admin",
@@ -398,11 +397,12 @@
   "hermes_cli.kanban_placement_view.task_block": "admin",
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
-  "hermes_cli.kanban_records.placement_attrs_for_edit": "local_policy",
+  "hermes_cli.kanban_records.placement_edit_view": "local_policy",
   "hermes_cli.kanban_records_schema.card_origin": "local_only",
   "hermes_cli.kanban_records_schema.card_origins": "local_only",
   "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
   "hermes_cli.kanban_requires_inherit.not_inherited_note": "local_policy",
+  "hermes_cli.kanban_requires_words.edit_preflight": "local_policy",
   "hermes_cli.kanban_requires_words.record_override": "local_only",
   "hermes_cli.kanban_resources.kanban_run_resource": "local_only",
   "hermes_cli.kanban_resources.list_resources": "local_only",
@@ -1008,7 +1008,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_records.placement_attrs_for_edit",
+     "callee": "hermes_cli.kanban_records.placement_edit_view",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1021,6 +1021,12 @@
     },
     {
      "callee": "hermes_cli.kanban_records_schema.edit_card_origin",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_requires_words.edit_preflight",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -1801,12 +1807,6 @@
      "count": 1,
      "kind": "handle",
      "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_lifecycle_guards.has_event_gate",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional_1"
     },
     {
      "callee": "hermes_cli.kanban_db.connect_closing",

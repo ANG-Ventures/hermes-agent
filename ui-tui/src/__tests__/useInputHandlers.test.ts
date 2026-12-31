@@ -9,7 +9,6 @@ import {
   handleIdleHotkeyExit,
   resolveCtrlCComposerAction,
   resolveDoubleEscAction,
-  shouldDetachEditedHistoryInput,
   shouldFallThroughForScroll
 } from '../app/useInputHandlers.js'
 
@@ -59,22 +58,6 @@ describe('composerHasDraft — Ctrl+D exits only from an empty composer (#116443
     expect(composerHasDraft({ input: 'hi', inputBuf: [], tokens: [] })).toBe(true)
     expect(composerHasDraft({ input: '', inputBuf: ['line 1'], tokens: [] })).toBe(true)
     expect(composerHasDraft({ input: '', inputBuf: [], tokens: [{ kind: 'image' }] })).toBe(true)
-  })
-})
-
-describe('shouldDetachEditedHistoryInput', () => {
-  const history = ['older message', 'line one\nline two']
-
-  it('detaches a recalled entry as soon as the user edits it', () => {
-    expect(shouldDetachEditedHistoryInput(1, history, 'line one edited\nline two')).toBe(true)
-  })
-
-  it('keeps unchanged recalled entries in history navigation', () => {
-    expect(shouldDetachEditedHistoryInput(1, history, 'line one\nline two')).toBe(false)
-  })
-
-  it('does not detach an ordinary current draft', () => {
-    expect(shouldDetachEditedHistoryInput(null, history, 'new draft')).toBe(false)
   })
 })
 
