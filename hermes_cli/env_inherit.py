@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 from hermes_cli.profile_env import is_global_env
-from hermes_constants import hermes_home_key
+from hermes_constants import profile_layout_root, hermes_home_key
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,20 @@ def inherit_patterns(section: object, home: Path) -> tuple[str, ...]:
         warn_once(f"{home / 'config.yaml'}: secrets.inherit_env takes a list of env var name patterns that "
                   f"each name something (a bare * is refused); ignored {len(entries) - len(accepted)}")
     return accepted
+
+
+def listed_patterns(home: Path, elsewhere: bool | None = None) -> tuple[str, ...]:
+    """The patterns *home*'s config lists: none for the root profile, for a home a plugin runs elsewhere (*elsewhere*
+    is a caller's answer to that; None asks) or for a config that cannot be read (the load's own read reports it)."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.env_loader import _home_runs_elsewhere, _load_secrets_config
+
+    if profile_layout_root(home) == home or (_home_runs_elsewhere(home) if elsewhere is None else elsewhere):
+        return ()
+    try:
+        return inherit_patterns(_load_secrets_config(home), home)
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the load's own config read reports it
+        return ()
 
 
 def _plugin_dirs_stamp(home: Path) -> tuple:

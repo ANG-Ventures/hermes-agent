@@ -377,6 +377,88 @@ def test_the_provider_resolver_takes_a_source_value_equal_to_the_inherited_one(r
     assert _getenv("AZURE_ANTHROPIC_KEY") == "shared"
 
 
+@pytest.mark.parametrize("own, pinned", [
+    ("", ["OPENROUTER_API_KEY"]), ("OPENROUTER_API_KEY=local\n", ["OPENROUTER_API_KEY"]),
+    ("XAI_API_KEY=local\n", ["OPENROUTER_API_KEY", "XAI_API_KEY"])])  # the last is pinned beside a listed name
+def test_reload_applies_the_managed_file_last_whatever_the_root_file_has(root, monkeypatch, tmp_path, own, pinned):
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]", own)
+    _managed_env(tmp_path, monkeypatch, "".join(f"{name}=managed\n" for name in pinned))
+    env = _load(home, monkeypatch)
+    for root_env in (ROOT_ENV, ROOT_ENV, "", ""):
+        (root / ".env").write_text(root_env)
+        reload_env()
+        assert [env.get(name) for name in pinned] == ["managed"] * len(pinned)
+
+
+@pytest.mark.parametrize("pin, revoked", [("new", True), ("old", False), ("${PART}d", False)])
+def test_a_managed_pin_stands_for_an_inherited_value_only_when_it_has_that_value(
+        root, monkeypatch, tmp_path, pin, revoked):
+    (root / ".env").write_text("OPENROUTER_API_KEY=old\n")
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]")
+    _load(home, monkeypatch)
+    (root / ".env").write_text("")
+    _managed_env(tmp_path, monkeypatch, f"PART=ol\nOPENROUTER_API_KEY={pin}\n")
+    assert env_loader.dotenv_value_revoked(home / ".env", "OPENROUTER_API_KEY", "old") is revoked
+
+
+@pytest.mark.parametrize("reload_with_the_line", [False, True])
+def test_reload_keeps_the_shell_value_given_back_after_a_move_to_inheritance(root, monkeypatch, reload_with_the_line):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shell")
+    monkeypatch.setattr(env_loader, "_PROCESS_START_ENV", {"OPENROUTER_API_KEY": "shell"})
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]", "OPENROUTER_API_KEY=local\n")
+    env = _load(home, monkeypatch)
+    if reload_with_the_line:
+        reload_env()
+    (home / ".env").write_text("")
+    reload_env()
+    assert env["OPENROUTER_API_KEY"] == "root-or"
+    (root / ".env").write_text("")
+    for _reload_number in range(2):
+        reload_env()
+        assert env.get("OPENROUTER_API_KEY") == "shell"
+    (home / ".env").write_text("OPENROUTER_API_KEY=shell\n")  # the profile's own line again, so deleting it drops it
+    reload_env()
+    (home / ".env").write_text("")
+    reload_env()
+    assert "OPENROUTER_API_KEY" not in env
+
+
+@pytest.mark.parametrize("launch", ["local", None])  # a parent's load of the same line, or none and /reload read it
+def test_reload_never_gives_back_a_line_deleted_from_the_profiles_own_file(root, monkeypatch, launch):
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]", "OPENROUTER_API_KEY=local\n" if launch else "")
+    if launch:
+        monkeypatch.setenv("OPENROUTER_API_KEY", launch)
+    env = _load(home, monkeypatch)
+    (home / ".env").write_text("OPENROUTER_API_KEY=local\n")
+    reload_env()
+    (home / ".env").write_text("")
+    reload_env()
+    assert env["OPENROUTER_API_KEY"] == "root-or"
+    (root / ".env").write_text("")
+    reload_env()
+    assert "OPENROUTER_API_KEY" not in env
+
+
+def test_a_failed_refresh_keeps_a_source_value_equal_to_the_inherited_one_in_the_launch_scope(root, monkeypatch):
+    from agent.secret_sources import registry
+
+    (root / ".env").write_text("OPENROUTER_API_KEY=shared\n")
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]" + FAKE_ON)
+    _fill_only_source(monkeypatch, {"OPENROUTER_API_KEY": "shared"})
+    frozen = dict(_load(home, monkeypatch))
+
+    def launch():
+        return build_profile_secret_snapshot(home, process_home=True, launch_env=frozen).values.get("OPENROUTER_API_KEY")
+
+    assert launch() == "shared"
+    monkeypatch.setattr(registry, "_fetch_with_timeout", lambda *_a: FetchResult(error="down"))
+    _reset_source_and_load(home)
+    assert os.environ["OPENROUTER_API_KEY"] == "shared" == launch()
+    (home / "config.yaml").write_text("{}\n")  # the source is gone: nothing backs the value any more
+    _reset_source_and_load(home)
+    assert launch() is None
+
+
 def test_process_names_are_refused_in_any_letter_case(root, monkeypatch):
     # os.environ upper-cases names on Windows, so each of these would set the real one there.
     denied = ["Path", "Terminal_Env", "hermes_config_backend", "Hermes_Dashboard_Session_Token", "Hermes_Kanban_Db"]

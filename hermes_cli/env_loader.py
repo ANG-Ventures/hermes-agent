@@ -32,7 +32,7 @@ from hermes_cli.left_core_migration import profile_env_names
 from pm.environments import remember_inherited_path
 from utils import atomic_replace, mkstemp_beside
 from hermes_cli.config_env_refs import process_env_key, refs_read_from
-from hermes_cli.env_inherit import inherit_patterns, never_inherited, warn_once
+from hermes_cli.env_inherit import listed_patterns, never_inherited, warn_once
 from agent.delegation_context import given_with_the_card
 from hermes_cli.profile_env import global_env_snapshot, is_global_env, is_process_home, load_env_file
 
@@ -761,6 +761,17 @@ def disown_launch_value(name: str) -> None:
             _LAUNCH_ENVIRON.pop(name, None)
 
 
+def _give_launch_value_back(home: Path, name: str, value: str) -> None:
+    """Set *name* to the *value* it held before *home* inherited it, and undo :func:`disown_launch_value` when this
+    process was started with it: ``.env`` no longer names it. Never for a value *home*'s own ``.env`` carried."""
+    os.environ[name] = value
+    launch = (_LAUNCH_ENVIRON or {}).get(name, _PROCESS_START_ENV.get(name))
+    if (_LAUNCH_ENVIRON is not None and launch is not None and value in (launch, cleaned_credential(name, launch))
+            and value.strip() not in _DOTENV_SEEN.get((_env_path_key(home / ".env"), name), ())):
+        _LOADED_DOTENV_KEYS.discard(name)
+        _LAUNCH_ENVIRON[name] = value
+
+
 def launch_supplied(name: str) -> bool:
     """Whether ``os.environ[name]`` still holds the value this process was launched with (before its first
     dotenv load; credential cleanup by ``_sanitize_loaded_credentials`` included). A value set or replaced
@@ -918,9 +929,8 @@ def _retained_source_writes(home: Path) -> set[str]:
 def _supplied_above_inherited(home: Path, name: str, value: str) -> bool:
     """Whether *value*, once inherited by *home* as *name*, now comes from somewhere else: a secret source, the
     managed ``.env``, or anything else that put it in the process's own environment."""
-    from hermes_cli.managed_scope import is_env_managed
-
-    if (get_secret_source_values(home).get(name) or "").strip() == value or is_env_managed(name):
+    managed = resolve_home_dotenv_layers(home)[1].get(name, "")
+    if value in ((get_secret_source_values(home).get(name) or "").strip(), cleaned_credential(name, managed).strip()):
         return True
     return name not in _INHERITED_LIVE and (os.environ.get(name) or "").strip() == value and is_process_home(home)
 
@@ -951,15 +961,7 @@ def inherited_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str
 def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str]:
     """The root ``.env`` values *home*'s ``secrets.inherit_env`` lists and may take, whoever else sets the name,
     under the names ``os.environ`` uses for them (upper case on Windows)."""
-    root = profile_layout_root(home)
-    if root == home or (_home_runs_elsewhere(home) if elsewhere is None else elsewhere):
-        return {}
-    from hermes_cli.config_backend import ConfigBackendUnavailable
-
-    try:
-        patterns = inherit_patterns(_load_secrets_config(home), home)
-    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the load's own config read reports it
-        return {}
+    root, patterns = profile_layout_root(home), listed_patterns(home, elsewhere)
     if not patterns:
         return {}
     own_files = (home / ".env", home / ".op.env")
@@ -1003,7 +1005,7 @@ def publish_inherited_env(home: Path, *, load_pass: int | None = None, elsewhere
                 if before is None:
                     del os.environ[name]
                 else:
-                    os.environ[name] = before
+                    _give_launch_value_back(Path(home), name, before)
         for name, value in values.items():
             if only is not None and name not in only:
                 continue
@@ -1019,25 +1021,27 @@ def publish_inherited_env(home: Path, *, load_pass: int | None = None, elsewhere
 
 def reload_inherited_env(home: Path) -> tuple[set[str], set[str]]:
     """``/reload``'s :func:`publish_inherited_env`: the names it set, and the listed names a secret source's write
-    still holds. ``/reload`` runs no managed load, so one is run here when the managed ``.env`` pins a listed name
-    (counted with the names set), or the key would keep an older value until the next full load."""
+    still holds. ``/reload`` runs no managed load, so for a profile that lists any name one is run here, and every
+    name it pins is counted with the names set: the caller neither drops it nor puts the profile's own line over it."""
     from hermes_cli.managed_scope import load_managed_env
 
     published = set(publish_inherited_env(home))
-    listed = _listed_root_env(home).keys()
-    managed = listed & set(map(process_env_key, load_managed_env()))
+    managed = set(map(process_env_key, load_managed_env())) if listed_patterns(home) else set()
     if managed:
         _apply_managed_env()
-    return published | managed, listed & _retained_source_writes(home)
+    return published | managed, _listed_root_env(home).keys() & _retained_source_writes(home)
 
 
-def without_inherited(env: Mapping[str, str], *, frozen: bool = False) -> dict[str, str]:
+def without_inherited(env: Mapping[str, str], *, frozen_for: Path | None = None) -> dict[str, str]:
     """*env*, a copy of this process's environment, with each inherited value taken back out (the name gets what it
-    held before, or goes): the live ones, or for a *frozen* copy every one this process ever published."""
+    held before, or goes): the live ones, or for the frozen copy of the home *frozen_for* every one this process ever
+    published, except where a secret source of that home wrote the same value and ``os.environ`` still holds it."""
     env = dict(env)
+    held = {name: os.environ.get(name) for name in _retained_source_writes(frozen_for)} if frozen_for else {}
     with _DOTENV_LOCK:
         for name, (values, before) in _INHERITED_SEEN.items():
-            if name in env and (env[name] in values if frozen else env[name] == _INHERITED_LIVE.get(name)):
+            if name in env and (env[name] in values - {held.get(name)} if frozen_for
+                                else env[name] == _INHERITED_LIVE.get(name)):
                 del env[name]
                 if before is not None:
                     env[name] = before
@@ -1486,10 +1490,6 @@ def load_hermes_dotenv(
     bootstrap_deployment(home_path, project_env_path, home_elsewhere=elsewhere)
     get_config_backend().boot(home_path)
 
-    # External sources are skipped for the updater (dotenv + managed env still load): ``update`` must not
-    # import optional secret-manager libs (Bitwarden → cryptography → _rust.pyd) into the process replacing
-    # that env on Windows, and a fresh retry after a deferred dependency install would otherwise make the
-    # self-lock preflight exit 2 again.
     from hermes_cli import _early_recovery
 
     # External secret sources are skipped in two updater situations: 1. ``load_external_secrets=False`` —

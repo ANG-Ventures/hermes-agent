@@ -2550,7 +2550,7 @@ def reload_env() -> int:
     staged = {key: value for key, value in os.environ.items() if key not in dropped}
     for key in (k for k in env_vars if not is_launch_only_env_key(k) and not loader.given_with_the_card(k)):  # #135200
         loader.disown_launch_value(key)  # .env names it, even at the launch value: deleting the line drops it
-        staged[key] = env_vars[key]
+        staged[key] = os.environ.get(key, env_vars[key]) if key in inherited else env_vars[key]  # a managed pin wins
     # config.yaml owns terminal.*: settled before publishing, no lookup sees a stale backend. No-op for a routed home.
     loader._reapply_terminal_config_bridge(get_hermes_home(), env=staged)
     return loader.publish_env_changes(before, staged, env_vars.keys() | inherited)  # net changes, config.yaml terminal settings included
