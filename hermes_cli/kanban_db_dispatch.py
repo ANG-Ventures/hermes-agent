@@ -6526,8 +6526,8 @@ def _unplanned_routes(conn, ready_rows, pins) -> dict:
     row_route.update((tid, wait) for tid, wait in pins.items() if wait is not None)
     # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
     # never runs on the Studio's stale copy, whatever the host_preference switch says.
-    for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
-        _r = next(r for r in ready_rows if r["id"] == _rid)
+    for _r in ready_rows:
+        _rid = _r["id"]
         if (_r["workspace_kind"] or "scratch") == "scratch" \
                 and _kb._kwh.carried_host(conn, _rid, _r["workspace_path"]):
             row_route.setdefault(_rid, ("wait", "pool_unavailable"))
