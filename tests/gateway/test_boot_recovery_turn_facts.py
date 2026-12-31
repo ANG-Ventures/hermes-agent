@@ -17,7 +17,7 @@ async def _boot(home, phase):
     from gateway.run_runtime import recover_profile_native_sessions, release_unknown_turn_markers
     from gateway.session_authority import initialize_session_authority
     from gateway.session_ingress_context import native_callback
-    from gateway.session_results import claimed_turn, execution_result
+    from gateway.session_results import claimed_turn, execution_result, stored_question
     from persistence.authority.vocabulary import ADMISSION_WAKE_MAX
     from persistence.conversation.messages import NewMessage
     from tests.gateway.test_command_bypass_active_session import _StubAdapter
@@ -54,8 +54,14 @@ async def _boot(home, phase):
             sid = turn.session_id
             if phase == 'unasked':
                 os.kill(os.getpid(), signal.SIGKILL)
-            user = db.messages.append(sid, NewMessage(role='user', content=event.text,
+            if phase in ('compacted', 'rotated'):
+                _compact(runner, db, sid, rotate=phase == 'rotated')
+                os.kill(os.getpid(), signal.SIGKILL)
+            # A continued question is stored as the empty row the turn runner writes for it.
+            user = db.messages.append(sid, NewMessage(role='user', content='' if stored_question.get() else event.text,
                                                       platform_message_id=event.message_id))
+            if phase in ('asked_compacted', 'absorbed_compacted'):
+                _compact(runner, db, sid, absorb=phase == 'absorbed_compacted')
             if phase == 'silent':
                 key = runner.session_store.get_or_create_session(event.source).session_key
                 assert runner.session_store.mark_turn_active(key)
@@ -122,11 +128,31 @@ async def _boot(home, phase):
                                  platform_update_id=101 + update if (home / 'redelivery').exists() else None)
             with native_callback(runner, event, home):
                 receipt = await owner.admit_native(event)
+        if 'compacted' in phase or phase == 'rotated':
+            for role, content in (('user', 'old question'), ('assistant', 'old answer')):
+                db.messages.append(receipt.ref.session_id, NewMessage(role=role, content=content))
         owner._schedule = schedule
         schedule(receipt.ref)
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
     await asyncio.gather(*getattr(owner, 'lost_turn_notices', ()))
     runner.session_store.close_all_db_handles()
+
+
+def _compact(runner, db, sid, rotate=False, absorb=False):
+    """Compact as a turn does: a summary, then the kept messages written again as new rows."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    rows = [NewMessage(role='user', content='summary', compressed_summary=True),
+            *map(NewMessage.from_live, runner.session_store.load_transcript(sid))]
+    if absorb:  # the summary holds the question it was merged with, under that message's id
+        rows = [NewMessage(role='user', content='question', compressed_summary=True, platform_message_id='question'),
+                *rows[1:-1]]
+    if rotate:
+        rows.append(NewMessage(role='user', content='[Your active task list]', origin='context_note'))
+        db.lineage.publish_compression_child(sid, CompressionChild(session_id=sid + '-2', source='telegram'), rows,
+                                             require_compression_lease=False)
+    else:
+        db.messages.compact(sid, rows)
 
 
 def _model_input(runner, event, session_id):
@@ -256,16 +282,18 @@ def test_recovery_refused_at_the_claim_tells_the_chat_once(tmp_path):
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize('phase', ['cut', 'unasked'])
+@pytest.mark.parametrize('phase', ['cut', 'unasked', 'compacted', 'rotated', 'asked_compacted', 'absorbed_compacted'])
 def test_resumed_turn_model_input(tmp_path, phase):
-    """A question the transcript holds is continued, not asked again; one it never stored is asked."""
+    """A question the transcript holds is continued, not asked again; one it never stored is asked, also when
+    a compaction before it wrote the earlier turns again as new rows (their answer is not this turn's)."""
     import json
     events = _recovered(tmp_path, phase, 'model')
     sent = json.loads(next(line for line in events if line.startswith('model ')).removeprefix('model '))
-    if phase == 'unasked':
-        assert (sent['message'], sent['history']) == ('question', [])
+    assert _runs(events) == ['question', 'question', 'next'] and 'old answer' not in events
+    if phase in ('unasked', 'compacted', 'rotated'):
+        assert sent['message'] == 'question' and 'question' not in sent['history']
     else:
-        assert sent['history'][0] == 'question' and sent['stored'] == ''
+        assert 'question' in sent['history'] and sent['stored'] == ''
         assert 'question' not in sent['message'] and 'NEW message' not in sent['message']
         assert 'continue your interrupted work' in sent['message'] and 'read_file' in sent['message']
 

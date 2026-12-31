@@ -256,6 +256,25 @@ def _asked(message) -> bool:
     return message.get('role') == 'user' and not message.get('observed')
 
 
+def _turn_rows(store, target, mark, group):
+    """What the cut turn itself wrote. A compaction after the claim writes the messages it keeps again above *mark*,
+    under new row ids but their own uid: they are earlier turns', not this question or its answer. The summary and the
+    notes it adds are nobody's, unless they absorbed this question."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    from session_rules.origin import origin_of
+    rows = [row.as_wire_row() for row in store.messages.read_transcript(
+        target, TranscriptRead(after_id=mark, preserve_unparseable_tool_calls=True))]
+    if not any(m.get('_compressed_summary') for m in rows):
+        return rows
+    asked = {member['payload']['native_text_v1']['event'].get('message_id') for member in group} - {None}
+    earlier = {row.message_uid for sid in store.lineage.lineage(target)
+               for row in store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ALL))
+               if row.id <= mark} - {None}
+    return [m for m in rows if m['platform_message_id'] in asked or not (
+        m.get('_compressed_summary') or m['message_uid'] in earlier
+        or m['role'] == 'user' and origin_of(m) in ('summary', 'context_note', 'continuation'))]
+
+
 def _stored_reply(runner, route, source, history):
     """``_crash_left_reply`` for this turn's rows. The claim's watermark bounds them, not a wall clock, and chatter
     observed after the final must not hide it. Boot already cleared the turn's marker, so the silence decision
@@ -284,7 +303,6 @@ def _handoff(authority, store, ref, row, group):
     from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
     from gateway.session_envelope import restore_native_source
     from persistence.authority.admissions import AdmissionFacts
-    from persistence.conversation.messages import TranscriptRead
     from persistence.core.errors import AuthorityRefusal
 
     found = _execution(store, row, authority.epoch)
@@ -301,8 +319,7 @@ def _handoff(authority, store, ref, row, group):
     if mark is None:
         raise AuthorityRefusal('unknown_execution')
     target = store.lineage.tip(authority.physical_target(ref))
-    history = [m.as_wire_row() for m in store.messages.read_transcript(
-        target, TranscriptRead(after_id=mark, preserve_unparseable_tool_calls=True))]
+    history = _turn_rows(store, target, mark, group)
     if turn.reply_row is not None:
         history = [m for m in history if m['id'] <= turn.reply_row]
         if not history or history[-1]['id'] != turn.reply_row:
@@ -322,10 +339,12 @@ def _handoff(authority, store, ref, row, group):
                                     routing_metadata=adapter and adapter._final_delivery_metadata(source, {}))
         return 'reply'
     cap = _auto_resume_max_attempts()
+    # A continued turn opens with an empty user row, which the assessment reads as a resume of rows before it.
+    work = [m for m in history if m['role'] != 'user' or m['content'] != '']
     if (turn.reply_row is not None or turn.stop_cause not in (None, 'crash', 'restart')
             or (cap and turn.attempt > cap)
             or turn.attempt > turn_resume_limit('always')
-            or not assess_interrupted_turn(history, before_first_call=True).auto_eligible):
+            or not assess_interrupted_turn(work, before_first_call=True).auto_eligible):
         return 'legacy'
     # Redirect is the store's priority, non-batching lane. The old unknown still fences claims. The digest key
     # keeps it out of the wake limit: a full queue behind the barrier must not refuse what lifts the barrier.
