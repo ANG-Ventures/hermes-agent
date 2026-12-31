@@ -3329,10 +3329,12 @@ def _retire_folded(folded: dict[str, str], stored: dict[str, list[tuple]], shown
             assert conn is not None  # create=True
             if not occurrence_store.holds_slots(conn):
                 return []
-    with _runtime_txn() as conn:
-        changed = _retire_runtime_rows(conn, folded) + _rs.delete_records_if_unchanged(conn, stored, shown)
-        if stays and not changed:
-            occurrence_store.hand_back(conn)
+    changed: list[str] = []
+    if _destructive_ok():  # compare-and-delete the folded rows only
+        with _runtime_txn() as conn:
+            changed = _retire_runtime_rows(conn, folded) + _rs.delete_records_if_unchanged(conn, stored, shown)
+            if stays and not changed:
+                occurrence_store.hand_back(conn)
     return changed
 
 
@@ -3440,7 +3442,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         if applied or gone or not stays:
             _write_definitions_file(merged, authoritative_rows=rows, removed_ids=gone)
         changed: list[str] = []
-        if retire and _destructive_ok():  # compare-and-delete the folded rows only
+        if retire:
             changed = _retire_folded({j: text for j, text in texts.items() if j not in kept}, stored,
                                      file_ids - records.standing if keep_orphans else None, stays)
         if retire and changed:
