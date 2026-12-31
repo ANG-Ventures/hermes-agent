@@ -2136,6 +2136,11 @@ class SessionStore(
         with self._lock:
             return self._entries.get(session_key)
 
+    def routes_unread(self) -> bool:
+        """state.db's routing index was not read yet, so a key that is missing here may still be a chat."""
+        with self._lock:
+            return self._state.awaits_db_reconcile and not self._routing_file_is_only_copy
+
     def peek_session_id(self, session_key: str) -> Optional[str]:
         """Lock-held accessor for the key -> session_id mapping (None if unknown)."""
         if not session_key:

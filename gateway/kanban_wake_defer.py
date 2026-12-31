@@ -470,12 +470,24 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
         conn.close()
 
 
+def _wake_mode(runner: Any) -> tuple[str, bool]:
+    """``(mode, known)`` of ``records.owed_wakes`` where the board is. Not known: the board is away and its home has
+    not answered since this gateway started, so the mode is only this computer's."""
+    from gateway.kanban_home_link import home_link
+    from hermes_cli import kanban_coordinator, record_switch
+
+    here = record_switch.mode("owed_wakes")
+    if kanban_coordinator.away() is None:
+        return here, True
+    mode = home_link(runner).wake_mode
+    return mode or here, mode is not None
+
+
 def prepare(runner: Any) -> None:
     """Import this profile's legacy mirror before either watcher can claim its events."""
-    from hermes_cli import record_switch
     from gateway.kanban_owner_wake import _active_profile
 
-    if record_switch.mode("owed_wakes") != "on":
+    if _wake_mode(runner)[0] != "on":
         state = getattr(runner, "_kanban_pending_wakes", None)
         if state is not None:
             state.prepared = False
@@ -550,7 +562,7 @@ async def record(runner: Any, **fields: Any) -> dict:
         fields["wake_refs"] = [[w, gen + 1, n] for w, gen, n in refs]
     row = state.add(**fields)
     try:
-        from hermes_cli import kanban_wakes, record_switch
+        from hermes_cli import kanban_wakes
         from gateway.kanban_owner_wake import _active_profile
 
         if refs:
@@ -559,7 +571,7 @@ async def record(runner: Any, **fields: Any) -> dict:
         try:
             await asyncio.to_thread(state.write)
         except OSError:
-            if not refs or record_switch.mode("owed_wakes") != "on":
+            if not refs or _wake_mode(runner)[0] != "on":
                 raise
             # Already durable on the board. Keep it in the tick and retry the mirror.
             state.unsaved = True
@@ -634,10 +646,11 @@ def _at_address(row, sub):
 
 async def _wake_route(runner, plat, adapter, row, sub, profile, on):
     """``(sub, session key, source)`` a push wake goes out as. A stored key that names no chat any more gives way to
-    the key its conversation has now, then to the subscription's address; in *on* a wake that never had that route
-    raises."""
+    the key its conversation has now, then to the subscription's address. In *on* a wake that never had that route
+    raises, and so does one whose chat could not be looked up: a store that cannot be read says nothing about it."""
     import asyncio
     from gateway.routing_identity import StoredRouteGone
+    from gateway.wake import StoredRouteUnread
     from hermes_cli import conversations
 
     async def build(sub, key):
@@ -649,13 +662,16 @@ async def _wake_route(runner, plat, adapter, row, sub, profile, on):
         return await build(sub, row.get("session_key") or "")
     except StoredRouteGone:
         pass
+    except StoredRouteUnread:
+        if on:
+            raise
     try:
         chat = await asyncio.to_thread(conversations.get, sub["conversation_id"])
         if not chat or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("stored wake route unavailable")
         return await build({**sub, "_wake_key": chat.session_key}, chat.session_key)
-    except (StoredRouteGone, conversations.ConversationStoreUnavailable) as exc:
-        if on and not _has_own_route(row):
+    except (StoredRouteGone, StoredRouteUnread, conversations.ConversationStoreUnavailable) as exc:
+        if on and not (isinstance(exc, StoredRouteGone) and _has_own_route(row)):
             raise
         logger.warning("kanban wake deferred: %s for %s; sent to the subscription's address", exc, row["task_id"])
         return await build(*_at_address(row, sub))
@@ -713,9 +729,13 @@ def _ended_in_rows(state, key, row, on, drop) -> bool:
                     row["task_id"], row["platform"], row["chat_id"])
         state.rows.pop(key, None)
     elif not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
-        logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from the "
-                       "file", key, row["wake_refs"])
+        _not_in_rows(key, row["wake_refs"])
     return on
+
+
+def _not_in_rows(key, refs) -> None:
+    logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from the file",
+                   key, refs)
 
 
 async def tick(runner: Any, *, now: Optional[float] = None,
@@ -730,11 +750,11 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     from gateway.config import Platform as _Platform
     from gateway.kanban_watchers_common import _to_thread_process_service, _wake_downgrade_reason
     from gateway.kanban_watchers_notifier import _adapter_for_subscription, finish_pending
-    from hermes_cli import kanban_wakes, record_switch
+    from hermes_cli import kanban_wakes
     from gateway.kanban_watchers_notifier import claimant_id
 
-    on = record_switch.mode("owed_wakes") == "on"
     try:
+        mode, known = await asyncio.to_thread(_wake_mode, runner)
         await asyncio.to_thread(prepare, runner)
     except Exception as exc:
         logger.exception("kanban deferred import unavailable (%s); retrying", exc)
@@ -742,11 +762,15 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     state = _state(runner)
     if not state.rows and not state.unsaved:
         return 0
+    on = mode == "on"
     now = time.time() if now is None else now
     ceiling = ceiling_seconds()
     fired = 0
     dirty = False
     for key, row in state.ready(on):
+        filed = row.get("wake_refs") or []
+        if filed and not known:
+            continue    # what may end a recorded wake is the home's to say
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         sub = dict(row.get("sub") or {})
         sub.setdefault("task_id", task_id)
@@ -795,6 +819,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.rows.pop(key, None)
             dirty = True
             continue
+        if not recorded and (lost := [ref for ref in filed if ref not in row["wake_refs"]]):
+            _not_in_rows(key, lost)
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"

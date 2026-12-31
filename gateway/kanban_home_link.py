@@ -66,6 +66,7 @@ class HomeLink:
         self.boards: dict[str, _Silence] = {}       # the boards the home leaves out of its answers
         self.scans: dict[str, _Silence] = {}        # the boards its owner-wake scan leaves out; "": all of them
         self.move: Optional[_Silence] = None
+        self.wake_mode: Optional[str] = None        # ``records.owed_wakes`` of the home, as it last answered
         self.held = ""      # the owner wakes this gateway holds for the board, as its last owner-wake tick counted
 
     def missed(self, pointer: Any, exc: Exception) -> None:

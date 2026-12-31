@@ -646,8 +646,8 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
     """On the board's home: ``items``, the subscriptions of ``profiles`` that have unseen events (``news``) or a claim
     nobody settled, as ``{board, sub, news}``, and ``left_out``, ``{board: why}`` for each board that could not be
     listed. Nothing is claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the
-    stale-sub sweep."""
-    from hermes_cli import kanban_db as kb
+    stale-sub sweep. ``owed_wakes``: this home's switch, for the wakes the asking gateway has deferred."""
+    from hermes_cli import kanban_db as kb, record_switch
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
         slugs = list(_board_slugs_once(kb))
@@ -666,7 +666,7 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
                             item = {"board": slug, "sub": sub, "news": news, "wake_mode": mode, "candidates": candidates}
                             json.dumps(item)    # a value that cannot be sent is this subscription's fault, found here
                             out.append(item)
-    return {"items": out, "left_out": boards.left_out}
+    return {"items": out, "left_out": boards.left_out, "owed_wakes": record_switch.mode("owed_wakes")}
 
 
 def _note_old_caller(profile: str) -> None:
@@ -1141,6 +1141,7 @@ class _Collector:
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
         from gateway.kanban_home_link import home_link
+        from hermes_cli import record_switch
         from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
         _HomeQuiet.since.clear()
@@ -1149,9 +1150,11 @@ class _Collector:
             return self.deliveries
         left_out: dict = {}
         try:
-            pending = _home_answer(at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
-                                           include_unowned=self.include_unowned,
-                                           gc_days=self.gc_retention_days if self.gc_due else 0), "items", left_out)
+            listed = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                             include_unowned=self.include_unowned, gc_days=self.gc_retention_days if self.gc_due else 0)
+            pending = _home_answer(listed, "items", left_out)
+            # A home on older code does not say: this gateway's own config is what is left.
+            link.wake_mode = listed.get("owed_wakes") or record_switch.mode("owed_wakes")
             from hermes_cli.conversations import ConversationStoreUnavailable
             requests, wanted = [], []
             for item in self._wanted(pending):

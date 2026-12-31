@@ -30,6 +30,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import weakref
 from pathlib import Path
 
@@ -667,6 +668,9 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # 4. Deterministic locale / timezone / hashseed. CI runs in UTC with
     #    C.UTF-8 locale; local dev often doesn't. Pin everything.
     monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time, "tzset"):
+        # This process keeps the host's zone until it is told: a child would print UTC and the test local time.
+        time.tzset()
     monkeypatch.setenv("LANG", "C.UTF-8")
     monkeypatch.setenv("LC_ALL", "C.UTF-8")
     monkeypatch.setenv("PYTHONHASHSEED", "0")
