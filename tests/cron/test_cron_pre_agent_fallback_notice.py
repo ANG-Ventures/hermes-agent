@@ -11,7 +11,7 @@ _JOB = {"id": "fb-test", "name": "fb test", "prompt": "hello", "model": None, "p
         "provider_snapshot": None, "base_url": None}
 
 
-def _run(tmp_path, *, response: str, primary_fails: bool):
+def _run(tmp_path, *, response: str, primary_fails: bool, event=None):
     (tmp_path / "config.yaml").write_text(
         "model:\n  default: gpt-5.6-sol\n  provider: openai-codex\n"
         "fallback_providers:\n  - provider: anthropic\n    model: claude-sonnet-5\n    api_key: fb-key\n")
@@ -35,6 +35,9 @@ def _run(tmp_path, *, response: str, primary_fails: bool):
          patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=_resolve), \
          patch("run_agent.AIAgent") as agent_cls:
         agent_cls.return_value.run_conversation.return_value = {"final_response": response}
+        if event:
+            agent_cls.return_value._last_fallback_event = event
+            agent_cls.return_value.provider, agent_cls.return_value.model = event["new_provider"], event["new_model"]
         # Cron turns execute inside the gateway owner: drive the production owner bridge.
         success, _output, final, error = _run_owned_job(dict(_JOB), tmp_path, fake_db)
     return success, final, error, agent_cls.call_args.kwargs
@@ -56,3 +59,15 @@ def test_primary_run_and_silent_fallback_run_are_untouched(tmp_path):
     # [SILENT] keeps its whole-response contract so the delivery stays suppressed.
     _s, final, _e, _k = _run(tmp_path, response="[SILENT]", primary_fails=True)
     assert final == "[SILENT]"
+
+
+def test_switch_before_and_during_the_run_is_one_line_naming_the_jobs_own_route(tmp_path):
+    event = {"old_provider": "anthropic", "old_model": "claude-sonnet-5", "new_provider": "xai", "new_model": "grok-4.7",
+             "reason_label": "rate limit"}
+    with patch("cron.scheduler._deliver_result", return_value=None) as deliver:
+        _s, final, _e, _k = _run(tmp_path, response="Brief.", primary_fails=True, event=event)
+        assert final == ("⚠️ xai/grok-4.7 answered instead of openai-codex/gpt-5.6-sol. Reason: login failed."
+                         "\n\nBrief.")
+        assert "`openai-codex/gpt-5.6-sol` → `xai/grok-4.7` (reason: **login failed**)" in deliver.call_args.args[1]
+        _s, final, _e, _k = _run(tmp_path, response="[SILENT]", primary_fails=False, event=event)
+        assert final == "[SILENT]"

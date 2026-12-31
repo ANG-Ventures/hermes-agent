@@ -451,6 +451,14 @@ def _emit(agent: Any, msg: str) -> None:
         logger.warning("route-change announce has no _emit_status sink; message dropped: %s", msg)
 
 
+def first_hop(prev: Any, old_provider: Optional[str], old_model: str, reason_label: Optional[str]) -> Dict[str, Any]:
+    """The route a walk began on and why it was left (t_e2018056): carried over from the previous
+    ``_last_fallback_event`` when this hop leaves the route that one landed on, else this hop."""
+    if isinstance(prev, dict) and (prev.get("new_provider"), prev.get("new_model")) == (old_provider, old_model):
+        return prev.get("first_hop") or {k: prev.get(k) for k in ("old_provider", "old_model", "reason_label")}
+    return {"old_provider": old_provider, "old_model": old_model, "reason_label": reason_label}
+
+
 # ── the ⚠️ own-fallback line of a refused pin (t_30f51ad8) ───────────────
 
 def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
@@ -462,7 +470,7 @@ def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
         return {}
     out: Dict[str, Any] = {"pin_rider": pin_refusal_rider(row)}
     bench = row.get("same_err_backoff_s")  # fallback_wiring.same_error_on_failover
-    if bench:
+    if bench and row.get("pin_refusal") != "fable_reserved":  # lifts at the weekly reset, not after a bench
         # The restore waits for the later of the bench and the sticky cooldown (restore_allowed).
         out["pin_retry_at"] = hermes_time.deadline_clock() + max(float(bench), float(row.get("cooldown_s") or 0))
     return out
