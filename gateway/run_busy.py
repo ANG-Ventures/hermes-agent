@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
+from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
@@ -33,7 +33,7 @@ from gateway.platforms.helpers import note_inbound_settled
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
-from gateway.wake_kind import DEADMAN_WAKE_NAME
+from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -112,11 +112,10 @@ def _is_pinned(event: Any) -> bool:
 
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
-    from gateway.wake_kind import DIGEST
     meta = getattr(event, "metadata", None) or {}
     digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
                           allow_gateway_control=False, wake_kind=DIGEST,
-                          metadata={"notification_category": "result",
+                          metadata={"notification_category": "result", **kanban_wake_freshness.digest_id(),
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
     digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
@@ -125,8 +124,7 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    from gateway.wake_kind import CARD_ID_KEY
-    state = digest._wake_digest
+    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
@@ -173,6 +171,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest = digests[binding] = _new_wake_digest(e)
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
+            kanban_wake_freshness.carry_cards(digest, e)
             for card, line in e._wake_digest["cards"].items():
                 wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
             digest._wake_digest["other"].extend(e._wake_digest["other"])
@@ -1533,7 +1532,6 @@ class GatewayBusySessionMixin:
         Other earlier text is dropped, not merged: the slot runs under the newest wake's own security
         context, and with a read under the read's session pin. A slot that absorbed a person's input,
         and plugin injections, are never touched. User messages are never coalesced."""
-        from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
         card = meta.get(CARD_ID_KEY)
         if not (getattr(event, "internal", False) and card) or _is_plugin_wake(event):
@@ -1568,6 +1566,7 @@ class GatewayBusySessionMixin:
             event.text = wake_digest.with_reads(_with_folded_note(base, kinds), card, reads)
             store[idx] = event
             event._gateway_accepted = True
+            kanban_wake_freshness.log_replaced(old, event)
             logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
                         _wake_notice_kind(event), card, session_key, len(kinds), ", ".join(kinds))
             return True
@@ -1589,6 +1588,7 @@ class GatewayBusySessionMixin:
         queued.text = wake_digest.with_reads(
             _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True
+        kanban_wake_freshness.log_replaced(page, queued, kanban_wake_freshness.REPEATED)
         inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
 
     @staticmethod
