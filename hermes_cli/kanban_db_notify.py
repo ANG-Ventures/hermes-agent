@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -769,12 +769,21 @@ def resubscribe_home(conn: sqlite3.Connection, task_id: str, *, seen: Optional[i
         if conn.execute("UPDATE kanban_notify_subs SET made = lower(hex(randomblob(8))) WHERE task_id = ?",
                         (task_id,)).rowcount:
             return
+        from agent.runtime_scope import bind_profile_scope
         from tools.kanban_tools import _redirect_excluded_chat, routable_home_target
+        from hermes_cli.profiles import get_profile_dir, profile_matches_home
 
         session_id, boomerang = conn.execute("SELECT session_id, boomerang_wake FROM tasks WHERE id = ?",
                                              (task_id,)).fetchone()
         target = routable_home_target(session_id, wake=True if boomerang else None)
-        target = _redirect_excluded_chat(task_id, target) if target else None
+        if target is None:
+            return
+        # The excluded chats are those of the home's profile, whichever profile reopens the card. Bound only for another
+        # profile: the first bind of a process takes 0.5 s, and the board is locked here.
+        owner = target["notifier_profile"]
+        with (nullcontext() if profile_matches_home(owner)
+              else bind_profile_scope(get_profile_dir(owner), hydrate_secrets=False)):
+            target = _redirect_excluded_chat(task_id, target)
         if target is None:
             return
         add_notify_sub(conn, task_id=task_id, **target)

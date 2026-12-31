@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from agent.runtime_scope import bind_profile_scope
 from hermes_constants import get_hermes_home
 from hermes_cli import kanban_db as kb, kanban_db_notify as kbn, kanban_status_move as ksm
 from tests.hermes_cli.test_kanban_auto_subscribe_redirect_chats import _cfg
@@ -91,6 +92,20 @@ def test_redirected_home_chat_stays_redirected():
         before = _close(conn, tid)
         assert [s["chat_id"] for s in before] == ["chat-dest"]
         assert _reopen(conn, tid) == (True, None)
+        assert _rows(conn, tid) == before
+
+
+def test_reopen_from_another_profile_keeps_the_home_profiles_redirect():
+    """Only the home's profile lists the excluded chat; the profile that reopens the card does not."""
+    _cfg(get_hermes_home(), "    chat-home: chat-dest\n")
+    ops = get_hermes_home() / "profiles" / "ops"
+    ops.mkdir(parents=True)
+    tid = _cli_create(f"--session {HOME_SID}")
+    with kb.connect_closing() as conn:
+        before = _close(conn, tid)
+        with bind_profile_scope(ops, hydrate_secrets=False):
+            assert _reopen(conn, tid) == (True, None)
+        assert [s["chat_id"] for s in before] == ["chat-dest"]
         assert _rows(conn, tid) == before
 
 
