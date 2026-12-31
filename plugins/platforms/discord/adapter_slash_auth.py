@@ -10,6 +10,7 @@ except ImportError:  # the adapter does not start without discord.py
 
 
 class DiscordSlashAuthMixin:
+    _client: Any
     _get_parent_channel_id: Callable[[Any], Optional[str]]
     _discord_channel_keys_from_channel: Callable[..., set]
     _get_allowed_channels: Callable[[], set]
@@ -103,7 +104,8 @@ class DiscordSlashAuthMixin:
 
     async def direct_chat_id(self, user_id: str) -> str:
         """The bot's direct chat with ``user_id``, opened when there is none; raises when Discord refuses."""
-        return str((await self._client.create_dm(discord.Object(id=int(user_id)))).id)
+        user = discord.Object(id=int(user_id))  # ty: ignore[missing-attribute]  # no adapter runs without discord.py
+        return str((await self._client.create_dm(user)).id)
 
     def _slash_role_grant(self, interaction: discord.Interaction) -> bool:
         """``role_authorized`` for an event built from ``interaction``, with the message path's
