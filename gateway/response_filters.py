@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -447,21 +448,21 @@ def _producer_card(event: Any) -> dict:
     return {}
 
 
-def display_metadata_for_event(event: Any) -> dict:
+def display_metadata_for_event(event: Any, runner: Any = None) -> dict:
     """``{"display_text": ...}`` for an internal event whose producer named an async-result card, plus the
-    ``title_preview`` (titler-only) a canonical admission committed for this exact event."""
-    from gateway.session_display import admission_display
-    display = admission_display(event)
-    preview = display.get("title_preview")
-    return {**_producer_card(event), **({"title_preview": preview} if preview else {}),
-            **({"reply_to": display["reply_to"]} if display.get("reply_to") else {})}
+    ``title_preview`` (titler-only) and quote a canonical admission committed for this exact event. Card numbers in
+    them are masked as in the row's content; a caller outside the turn's profile scope names the *runner*."""
+    from gateway.inbound_record import event_words
+    from gateway.session_display import admission_display, row_display
+    hide = partial(event_words, event=event, runner=runner)
+    return {**{name: hide(text) for name, text in _producer_card(event).items()}, **row_display(admission_display(event), hide)}
 
 
-def persisted_user_metadata_for_event(event: Any) -> dict:
+def persisted_user_metadata_for_event(event: Any, runner: Any = None) -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
     ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event), **admission_submission(event)}
+    return {**display_metadata_for_event(event, runner), **admission_submission(event)}
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:

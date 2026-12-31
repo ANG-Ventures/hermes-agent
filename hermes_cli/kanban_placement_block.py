@@ -310,9 +310,9 @@ def _write_reroute_rows(conn, row, rows_only, text, host: str, words, reason, no
             written.append((previous, conn.execute(
                 "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
                 (tid, name, value)).fetchone()[0]))
-        if rows_only:
+        if rows_only and changes:
             note += " Undo with " + " and ".join(
-                f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
+                f"`hermes kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
     return written, note
 
 

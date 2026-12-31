@@ -174,8 +174,9 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                 reason = f"re-routed after {token} on {host or 'a pool host'}"
                 rows_only = record_switch.mode("placement") == "on"
                 body = row["body"] if rows_only else _with_requires_line(row["body"], cap, reason)
+                added = False
                 if rows_only or record_switch.mode("attrs") != "off":
-                    if cap not in attrs.requirements(conn, task_id).hard:
+                    if added := cap not in attrs.requirements(conn, task_id).hard:
                         attrs.set_attr(conn, task_id, "requires", cap, source="reroute", reason=reason)
                 # A reviewer run goes back to the review queue, never to ready (#1963 Prism).
                 back_to = kb._retry_status_for_run(conn, task_id, int(run_id))
@@ -192,9 +193,10 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                                   "to": back_to,
                                   **({"cause": absent_cause(message)} if absent_cause(message) else {})},
                                  run_id=int(run_id))
-                undo = (f"undo with `kanban attr rm {task_id} requires {cap}`." if rows_only else
-                        f'I added a "requires: {cap} (...)" line to the body. Delete that line to undo.')
-                kb.add_comment(conn, task_id, "dispatcher", f"re-routed: {cap}, ran on {host}; {undo}")
+                undo = ("" if rows_only and not added else
+                        f"; undo with `hermes kanban attr rm {task_id} requires {cap}`." if rows_only else
+                        f'; I added a "requires: {cap} (...)" line to the body. Delete that line to undo.')
+                kb.add_comment(conn, task_id, "dispatcher", f"re-routed: {cap}, ran on {host}{undo}")
                 decided = "rerouted"
         if decided:
             return decided

@@ -212,3 +212,53 @@ def test_profiles_without_model_listing_never_hit_the_network():
         for profile in flagged:
             assert profile.fetch_models(api_key="k", base_url=profile.base_url) is None, profile.name
     opener.assert_not_called()
+
+
+class _AnthropicFaceHandler(BaseHTTPRequestHandler):
+    """A relay's native-Anthropic face: the list is at /anthropic/v1/models, /anthropic/models is 404."""
+
+    def do_GET(self):
+        ok = self.path.rstrip("/") in ("/anthropic/v1/models", "/v1/models")
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"data": [{"id": "claude-lane-model"}]} if ok else {"error": "not found"}).encode())
+
+    def log_message(self, format, *args):
+        pass
+
+
+class TestAnthropicModeListEndpoint:
+    """A lane in anthropic_messages mode is asked for its list at <base>/v1/models."""
+
+    def _serve(self):
+        server = HTTPServer(("127.0.0.1", 0), _AnthropicFaceHandler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        return server, server.server_address[1]
+
+    def test_anthropic_face_base_reads_v1_models(self):
+        server, port = self._serve()
+        try:
+            base = f"http://127.0.0.1:{port}/anthropic"
+            profile = ProviderProfile(name="test", base_url=base, api_mode="anthropic_messages")
+            assert profile.fetch_models(base_url=base) == ["claude-lane-model"]
+            assert profile.fetch_models() == ["claude-lane-model"]
+        finally:
+            server.shutdown()
+
+    def test_versioned_anthropic_base_is_not_doubled(self):
+        server, port = self._serve()
+        try:
+            base = f"http://127.0.0.1:{port}/v1"
+            profile = ProviderProfile(name="test", base_url=base, api_mode="anthropic_messages")
+            assert profile.fetch_models(base_url=base) == ["claude-lane-model"]
+        finally:
+            server.shutdown()
+
+    def test_chat_completions_base_still_reads_models(self):
+        server, port = _start_server([{"id": "plain"}])
+        try:
+            base = f"http://127.0.0.1:{port}"
+            assert ProviderProfile(name="test", base_url=base).fetch_models(base_url=base) == ["plain"]
+        finally:
+            server.shutdown()

@@ -250,12 +250,14 @@ def ingress_fingerprint(payload, raw=None):
 _ARRIVAL_EVENT_FIELDS = ('channel_context',)
 
 
-def _committed_arrival_context(payload, retained):
+def _committed_arrival_context(payload, retained, masks):
     """Keep committed arrival context and native Slack's re-fetched sender display name."""
     envelope = payload['native_text_v1']
     event = {key: value for key, value in envelope.get('event', {}).items()
              if key not in _ARRIVAL_EVENT_FIELDS}
     committed = retained['native_text_v1'].get('event', {})
+    # The card mask reads that context too, so it may have hidden more, or less, of the same words this time.
+    event = _as_committed(event, committed, masks)
     event.update({key: committed[key] for key in _ARRIVAL_EVENT_FIELDS if key in committed})
     envelope = {**envelope, 'event': event}
     source = envelope.get('source', {})
@@ -269,10 +271,23 @@ def _committed_arrival_context(payload, retained):
         if 'user_name' in prior:
             source['user_name'] = prior['user_name']
         envelope['source'] = source
-    return {**payload, 'native_text_v1': envelope}
+    return {**payload, 'text': _as_committed(payload.get('text'), retained.get('text'), masks), 'native_text_v1': envelope}
 
 
-def reconcile_native_retry(store, *, principal_id, session_id, request_id, payload, raw=None):
+def _as_committed(fresh, committed, masks):
+    """*fresh* (JSON) with *committed*'s copy of each string that differs only in what the card mask hid. *masks*:
+    whether the chat's profile masks at all; where it does not, an X is what the sender typed."""
+    if isinstance(fresh, str) and isinstance(committed, str):
+        from agent.redact_cards import same_but_masked
+        return committed if fresh != committed and same_but_masked(fresh, committed) and masks() else fresh
+    if isinstance(fresh, dict) and isinstance(committed, dict):
+        return {key: _as_committed(value, committed.get(key), masks) for key, value in fresh.items()}
+    if isinstance(fresh, list) and isinstance(committed, list) and len(fresh) == len(committed):
+        return [_as_committed(*pair, masks) for pair in zip(fresh, committed)]
+    return fresh
+
+
+def reconcile_native_retry(store, *, principal_id, session_id, request_id, payload, raw=None, masks=lambda: False):
     """A redelivered native message (lost provider ACK, Relay buffer replay) re-downloads its media
     under a fresh disposable staging name, so its captured path differs from the committed one.
     Retry identity is the committed bytes, not that name: when this exact identity already holds
@@ -289,7 +304,8 @@ def reconcile_native_retry(store, *, principal_id, session_id, request_id, paylo
     process (Slack's ``channel_context``, after a restart): the committed row's stands in (or its
     absence does), so a provider's redelivery of the message is the admission it already is.
     Native Slack also re-fetches the sender's display name: with the same user id, the committed
-    source's ``user_name`` stands in. Sender IDs and relay-sealed sources are never substituted."""
+    source's ``user_name`` stands in. Sender IDs and relay-sealed sources are never substituted.
+    *masks*: whether the owning profile's card mask is on (``_as_committed``)."""
     fresh = payload.get('native_text_v1', {}).get('media') or []
     row = store.admissions.find(principal_id=principal_id, session_id=session_id, request_id=request_id)
     retained = row.payload if row is not None else {}
@@ -297,7 +313,7 @@ def reconcile_native_retry(store, *, principal_id, session_id, request_id, paylo
         payload = {**payload, 'native_text_v1': {**payload['native_text_v1'],
                                                  'timestamp': retained['native_text_v1']['timestamp']}}
     if row is not None and 'native_text_v1' in retained and 'native_text_v1' in payload:
-        payload = _committed_arrival_context(payload, retained)
+        payload = _committed_arrival_context(payload, retained, masks)
     recorded = retained.get('native_text_v1', {}).get('ingress_sha256')
     if recorded is not None and recorded == ingress_fingerprint(payload, raw):
         resolved = retained
@@ -459,7 +475,8 @@ def short_media_path(path, *, publish=False):
         return None
 
 
-def capture_native_media(paths):
+def capture_native_media(paths, names=None):
+    """Retained copies of the files at *paths*, under their own names or *names* (one with a card number masked)."""
     from gateway.platforms.base import get_inbound_media_max_bytes, validate_inbound_media_size
     references = []
     limit = max(0, get_inbound_media_max_bytes())
@@ -470,8 +487,8 @@ def capture_native_media(paths):
     # can be reused by another capture before either admission is committed.
     staged = []
     try:
-        for value in paths:
-            _capture_file(Path(value), limit, total, references, staged)
+        for value, name in zip(paths, names or [Path(value).name for value in paths], strict=True):
+            _capture_file(Path(value), name, limit, total, references, staged)
             total = sum(reference['size'] for reference in references)
         for temporary, reference in zip(staged, references):
             target = Path(reference['path'])
@@ -499,7 +516,7 @@ def capture_native_media(paths):
     return references
 
 
-def _capture_file(path, limit, total, references, staged):
+def _capture_file(path, kept_name, limit, total, references, staged):
     from gateway.platforms.base import validate_inbound_media_size
     try:
         source = _open_regular(path)
@@ -525,7 +542,7 @@ def _capture_file(path, limit, total, references, staged):
                 output.write(chunk)
             output.flush()
             os.fsync(output.fileno())
-        target = root / digest.hexdigest() / path.name
+        target = root / digest.hexdigest() / kept_name
         if target.parent.resolve() != target.parent:
             raise AuthorityRefusal('invalid_params')
         reference = {'path': str(target), 'sha256': digest.hexdigest(), 'size': size}

@@ -391,3 +391,35 @@ def test_due_card_waits_for_its_declared_wait_after_an_undo(board, monkeypatch, 
         assert [(w.target, w.source) for w in waits.open_waits(c, tid) if w.kind != 'time'] == [('o/r#1', 'declared')]
         tick(c)
         assert kb.wake_due_scheduled(c) == [tid]
+
+
+def test_new_date_during_the_gate_keeps_the_deployment_wait(board, monkeypatch):
+    c, _ = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.schedule_task(c, tid, wake_at=now + 60, wait=['pr_deployed:ANG-Ventures/hermes-agent#1'])
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
+    write_txn, moved = kb.write_txn, []
+
+    def late(conn, *args, **kwargs):
+        if not moved:
+            moved.append(1)
+            with kb.connect_closing() as other:
+                assert kb.set_schedule_wake(other, tid, wake_at=now + 600, actor='test') == (True, None)
+        return write_txn(conn, *args, **kwargs)
+
+    snap = gate.prefetch_pr_gate_states(c, query_fn=merged, deploy_fn=lambda tree, sha: True)
+    monkeypatch.setattr(kb, 'write_txn', late)
+    gate.reevaluate_pr_gates(c, prefetched=snap)
+    assert moved and [w.kind for w in waits.open_waits(c, tid) if w.kind != 'time'] == ['pr_deployed']
+
+
+@pytest.mark.parametrize('tail, action', [('Correction: unblock_when:', None), ('The `unblock_when:` line stays.', 'unblocked'),
+    ('See `add unblock_when:`', 'unblocked'), ('See ``add unblock_when:``', 'unblocked'), ('The `key`: unblock_when:', None),
+    ('Correction (see ``a`b``): unblock_when:', None), ('A stray ` here: unblock_when:', None), ('See ``a`b unblock_when:``', 'unblocked')])
+def test_text_gate_reads_an_empty_correction(board, tail, action):
+    c, home = board
+    rec.switch(home, waits='off')
+    tid = block(c, 'unblock_when: pr_merged:o/r#1\n' + tail)
+    assert [o.action for o in tick(c)] == ([action] if action else [])
+    assert kb.get_task(c, tid).status == ('ready' if action else 'blocked')

@@ -8,6 +8,7 @@ was admitted, and bound to that admission's own event, never to a later turn on 
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 
 from persistence.core.errors import AuthorityRefusal
 
@@ -100,12 +101,25 @@ def admission_display(event):
     return bound[1]
 
 
-def worker_display_kwargs():
-    """``run_conversation`` persistence kwargs of the managed child's single admitted turn."""
+def display_words(committed):
+    """The words of a committed ``display_v1`` that a user row shows beside its content."""
+    return f"{committed.get('title_preview') or ''}\n\n{(committed.get('reply_to') or {}).get('excerpt', '')}"
+
+
+def row_display(committed, hide, text=''):
+    """What the user row keeps of a committed ``display_v1``; *hide* masks its words as the row's own are
+    (``inbound_record.row_content``). *text*: the admitted prompt, where *hide* does not know it."""
+    preview, reply = committed.get('title_preview') or '', committed.get('reply_to') or {}
+    hide = partial(hide, turn=f"{text}\n\n{display_words(committed)}")
+    return {**({'title_preview': hide(preview)} if preview else {}),
+            **({'reply_to': {**reply, 'excerpt': hide(reply['excerpt'])}} if reply else {})}
+
+
+def worker_display_kwargs(text):
+    """``run_conversation`` persistence kwargs of the managed child's single admitted turn, whose prompt is *text*."""
+    from gateway.inbound_record import row_content
     bound = _display_turn.get()
     committed = bound[1] if bound is not None else {}
+    kept = row_display(committed, row_content, text)
     return {**({'persist_user_display_kind': HIDDEN} if committed.get('kind') == HIDDEN else {}),
-            **({'persist_user_display_metadata': {
-                **({'title_preview': committed['title_preview']} if committed.get('title_preview') else {}),
-                **({'reply_to': committed['reply_to']} if committed.get('reply_to') else {}),
-            }} if committed.get('title_preview') or committed.get('reply_to') else {})}
+            **({'persist_user_display_metadata': kept} if kept else {})}
