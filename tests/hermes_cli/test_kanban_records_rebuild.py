@@ -1552,16 +1552,24 @@ def test_a_recorded_reviewer_stands_when_the_first_choice_during_a_block_is_prun
                                         'JOIN review_assignments a ON a.cycle_id=c.id')] == [('reviewer-a', 0)]
 
 
-def test_a_reopen_that_names_nobody_keeps_a_pruned_block_s_choice(board, tmp_path):
+@pytest.mark.parametrize('removed', [False, True])
+def test_a_reopen_that_names_nobody_keeps_a_pruned_block_s_choice(board, tmp_path, removed):
+    """Prism f822b0986d5d: with the scratch directory gone, the reopen writes ``workspace_reset`` after its hand-off."""
     c, _ = board
     boards.switch(tmp_path / '.hermes', reviews='off')
     tid = _park(c, 'needs_input')
     assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
     c.execute("DELETE FROM task_events WHERE kind='blocked'")
     assert kb.complete_task(c, tid, summary='done')
+    if removed:
+        c.execute("UPDATE tasks SET workspace_kind='scratch',workspace_path=? WHERE id=?", (str(tmp_path / 'gone'), tid))
     assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert bool(c.execute("SELECT 1 FROM task_events WHERE kind='workspace_reset'").fetchone()) == removed
     assert rebuild('--open-cards', '--apply') == 0
     assert c.execute('SELECT in_review FROM review_assignments').fetchone()[0] == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
 
 
 def test_a_hand_off_before_a_pruned_block_is_no_wake(board, tmp_path):

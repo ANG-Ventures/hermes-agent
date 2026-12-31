@@ -283,14 +283,16 @@ def _handed(c, tid, recorded=None):
             said = kb._json_dict(payload)
             if said.get('to_status') == 'review' and said.get('assignee'):   # it named the reviewer itself
                 break
-            reopened = True
+            reopened = said.get('to_status') == 'review'
             continue
         if kind == 'review_requested':
             # The wake of a review assigns nobody. The trigger or a reopen writes it; any other hand-off is a real one, also
-            # when the block between it and an unblock is pruned.
-            if (outside is None and (reopened or kb._json_dict(payload).get('source') == 'lifecycle_entry_repair')
-                    and reviews.brought_back(c, tid, event)):
-                back = True
+            # when the block between it and an unblock is pruned. Only a reopen writes ``provenance``, and other events of
+            # its own can come before ``reopened``.
+            said = kb._json_dict(payload)
+            if outside is None and (reopened and 'provenance' in said or said.get('source') == 'lifecycle_entry_repair'
+                                    and reviews.brought_back(c, tid, event)):
+                back, reopened = True, False
                 continue
             break
         status = kanban_event_status.status_after(payload)
