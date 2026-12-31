@@ -306,6 +306,46 @@ def test_resumed_turn_model_input(tmp_path, phase):
         assert 'continue your interrupted work' in sent['message'] and 'read_file' in sent['message']
 
 
+@pytest.mark.parametrize('case, kept', [('carrier_again', []), ('original_present', []), ('edit_stored', ['edit']),
+                                        ('edit_absorbed', ['carrier2'])])
+def test_turn_rows_of_a_telegram_edit(tmp_path, monkeypatch, case, kept):
+    """The claimed question edits message 42, which an earlier summary absorbed. Only a row holding a uid from
+    after the claim is the edit, and a row with malformed absorbed uids names none and stops nothing."""
+    import sqlite3
+    from contextlib import closing
+
+    from gateway.session_unattended_unknown import _turn_rows
+    from persistence.conversation.messages import NewMessage
+    from tests.gateway.test_session_authority_cancel_settlement import _authority
+
+    db, owner = _authority(tmp_path, monkeypatch)
+
+    def carrier(uid, *absorbed):
+        return NewMessage(role='user', content='summary', compressed_summary=True, origin='summary',
+                          platform_message_id='42', message_uid=uid, absorbed_message_uids=absorbed)
+    before = [NewMessage(role='assistant', content='bad', message_uid='bad-before'), carrier('carrier', 'original')]
+    if case == 'original_present':
+        before.insert(0, NewMessage(role='user', content='q', platform_message_id='42', message_uid='original'))
+    after = [carrier('carrier', 'original'),
+             NewMessage(role='user', content='bad', message_uid='bad-after', origin='context_note')]
+    if case == 'edit_stored':
+        after.append(NewMessage(role='user', content='edited', platform_message_id='42', message_uid='edit'))
+    if case == 'edit_absorbed':
+        after.append(carrier('carrier2', 'original', 'edit'))
+    with db:
+        messages = owner.persistence.messages
+        messages.append_batch('s', before)  # ``append`` stores no absorbed uids
+        with closing(sqlite3.connect(tmp_path / 'state.db')) as raw, raw:
+            mark, = raw.execute('SELECT max(id) FROM messages').fetchone()
+        messages.append_batch('s', after)
+        group = [{'payload': {'native_text_v1': {'event': {'message_id': '42'}}}}]
+        for malformed in (None, 'not json', '{"original": 1}', '7', '[["original"], null]'):
+            with closing(sqlite3.connect(tmp_path / 'state.db')) as raw, raw:
+                assert raw.execute("UPDATE messages SET absorbed_message_uids=? WHERE message_uid LIKE 'bad-%' "
+                                   "OR message_uid='edit'", (malformed,)).rowcount == 2 + (case == 'edit_stored')
+            assert [row['message_uid'] for row in _turn_rows(owner.persistence, 's', mark, group)] == kept, malformed
+
+
 @pytest.mark.platforms("posix")
 def test_resumed_turn_is_no_telegram_redelivery(tmp_path):
     events = _recovered(tmp_path, 'cut', 'redelivery')
