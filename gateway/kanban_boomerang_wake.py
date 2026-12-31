@@ -3468,7 +3468,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_route, refusal = (runtime.get("provider"), model), None
+    home_route, refusal = (runtime.get("provider"), model), None   # the lane an override is read against, its model
     chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
@@ -3483,7 +3483,6 @@ def _db_parent(runner: Any, home: Any) -> Any:
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
-    # The lane an override's bare model is read against, and the model that lane was picked for.
     agent._wake_home_provider, agent._wake_home_model = home_route  # ty: ignore[missing-attribute]
     agent._cold_refusal = refusal
     return agent

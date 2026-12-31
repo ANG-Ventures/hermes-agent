@@ -1323,6 +1323,8 @@ With `delegation.boomerang.wake_child.model` set, a child runs on that model ins
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
 `model.aliases` names for the slot (an alias written without a provider names none).
+A chat pinned to one seat keeps that seat for its own model: a child on another model runs
+on the provider `model.aliases` names for it, else on the seat's pool.
 Write a provider name in `wake_child.provider`, not `auto`. A one-seat provider whose seat is
 reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
@@ -1339,7 +1341,8 @@ Each entry is a slot name, a model id or `provider/model`. After the model's own
 fails, the entries are tried in order; an entry equal to the route that just failed is
 passed over. An entry that cannot be used (unknown name, a provider that does not list
 the model, provider routing filters configured) or that names a flagship model is
-skipped with one warning in the log. A `model` that cannot be used starts on the first
+skipped with one warning in the log. A child that failed posts no "Subagent failed" notice in
+the chat, because the event is run again or reported there. A `model` that cannot be used starts on the first
 usable entry. When every entry has failed, the event runs on the chat's model only if
 that is not a flagship; for a flagship chat no further child runs, and the original wake
 goes to the chat with a line naming the routes tried. `fallback: []` means no other

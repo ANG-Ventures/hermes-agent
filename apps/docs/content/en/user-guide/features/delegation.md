@@ -497,8 +497,8 @@ provider from a runaway), and `timeout_phase`
 
 A subagent that fails — non-retryable provider error (404/400), timeout, crash, or no usable output — is never silent:
 
-- **CLI**: the delegation tree prints a one-line reason: `⚠️ Subagent failed — "your goal" after 12s: <reason>. Details: /agents, or ask me to retry with a smaller task.` A timeout prints `⚠️ Subagent timed out — "your goal" after 12s without finishing.` with the same kind of next step. Batch runs append the reason to the per-task `✗` completion line.
-- **Gateway platforms** (Telegram, Discord, Slack, ...): the same clean line is delivered as a standalone chat notice, **even when `tool_progress` is off** for that platform.
+- **CLI**: the delegation tree prints a one-line reason: `⚠️ Subagent failed — "your goal" after 12s: <reason>. Details: /agents.` The line adds `or ask me to retry with a smaller task` unless the reason is a provider failure that a smaller task cannot cure. A timeout prints `⚠️ Subagent timed out — "your goal" after 12s without finishing.` with the same kind of next step. Batch runs append the reason to the per-task `✗` completion line.
+- **Gateway platforms** (Telegram, Discord, Slack, ...): the same clean line is delivered as a standalone chat notice, **even when `tool_progress` is off** for that platform. The child of a Kanban board wake posts none: its event is run again or reported in the chat.
 - **Parent agent**: the tool result entry carries `status` `"failed"`, `"error"` (a crash) or `"timeout"` plus the full `error` text, so the model can react (retry, re-route, report).
 
 Error text is reduced to the single most informative line (the exception message, not a traceback wall) and capped in length.
