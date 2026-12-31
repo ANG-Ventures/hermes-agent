@@ -1442,9 +1442,9 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, protected=()):
-    """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
-    that are news to the owner even where the notifier dropped them as its own echo."""
+def take_owner(runner, entry, board, task_id, events, **news):
+    """Use the actual destination, including deadman reroutes and #alerts redirects. ``news``: of
+    ``kanban_notify_suppress.news_after_notifier``."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli import conversations, kanban_wakes
 
@@ -1452,7 +1452,7 @@ def take_owner(runner, entry, board, task_id, events, protected=()):
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), protected=list(protected))
+                                   events=events, boot_id=claimant_id(), **news)
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1817,7 +1817,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         try:
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
-                                           [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS])
+                                           **_ns.news_after_notifier(items, state.red_seen))
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
@@ -1832,13 +1832,13 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
             if not items:
                 state.pending.pop(key, None)
                 return None
-        elif len(held or {}) != len(items):
-            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
         refs = list((held or {}).values())
     if items:
         before = items
         items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        if mode == "shadow" and any(str(i["event_id"]) not in (held or {}) for i in items):
+            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)   # of what is left to send
         if refs:
             keep = {str(i["event_id"]) for i in items}
             handled = [ref for eid, ref in held.items() if eid not in keep]
