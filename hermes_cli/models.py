@@ -2600,10 +2600,10 @@ def _credential_fingerprint(provider: str) -> str:
 
     # Azure Foundry deployments are per-resource and the wizard writes only model.base_url, so a
     # resource switch under the same key must not serve the previous resource's catalog (#27989).
-    if provider == "azure-foundry":
+    if provider in ("azure-foundry", "gmi", "stepfun"):  # the last two list model.base_url in their own fetchers
         try:
             from hermes_cli.runtime_provider import _config_base_url_for_provider
-            parts.append(f"effective_base={_config_base_url_for_provider(_get_model_config_dict(), 'azure-foundry')}")
+            parts.append(f"effective_base={_config_base_url_for_provider(_get_model_config_dict(), provider)}")
         except Exception:
             pass
 

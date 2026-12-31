@@ -36,11 +36,12 @@ def resolve_provider_base_url(provider_id: str, api_key: str, default: str, env_
     return default_api_key_base_url(api_key, default, env_url)
 
 
-# A pooled key of these stays on its row's URL. ``anthropic`` and ``azure-foundry`` have rules of their own, and
-# ``OPENAI_BASE_URL`` often names another vendor's server. The model lists of the rest never send a pooled key to an
-# override, so there is no second host to agree with.
+# A pooled key of these stays on its row's URL. ``anthropic`` and ``azure-foundry`` have rules of their own.
+# ``OPENAI_BASE_URL`` and ``OLLAMA_BASE_URL`` often name somebody else's server, not a place for the vendor's key.
+# The model lists of the rest never send a pooled key to an override, so there is no second host to agree with.
 POOLED_KEY_STAYS_ON_ROW = frozenset({
-    "anthropic", "azure-foundry", "deepinfra", "lmstudio", "openai-api", "tencent-tokenhub", "tencent-tokenplan"})
+    "anthropic", "azure-foundry", "deepinfra", "lmstudio", "ollama-cloud", "openai-api", "tencent-tokenhub",
+    "tencent-tokenplan"})
 
 
 def pooled_key_base_url(provider_id: str, row_url: Any, api_key: str) -> str:
@@ -59,10 +60,14 @@ def pooled_key_base_url(provider_id: str, row_url: Any, api_key: str) -> str:
     if row.rstrip("/") not in ("", default):
         return row
     from hermes_cli.runtime_provider import _config_base_url_for_provider, _get_model_config
+    from hermes_cli.runtime_provider_custom import owned_config_url_credential
 
-    configured = _config_base_url_for_provider(_get_model_config(), provider_id)
+    model_cfg = _get_model_config()
+    configured = _config_base_url_for_provider(model_cfg, provider_id)
     if configured and configured != default:
-        return configured
+        # A relay whose ``providers:`` entry has its own key takes that key, so this one keeps its row's URL.
+        owned, _key = owned_config_url_credential(configured, model_cfg, provider_id, declaration_only=True)
+        return row if owned else configured
     env_url = provider_env_base_url(pconfig)
     if provider_id == "zai" and not env_url:
         from hermes_cli.auth_zai_kimi import detected_zai_endpoint

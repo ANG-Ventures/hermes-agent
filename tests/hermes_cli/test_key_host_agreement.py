@@ -107,11 +107,75 @@ def test_a_rotated_key_stays_on_the_configured_relay():
     assert [e.runtime_base_url for e in load_pool("deepseek").entries()] == [RELAY, RELAY]
 
 
-def test_openai_base_url_does_not_move_a_pooled_openai_key(monkeypatch):
-    """That variable often names another vendor's server."""
+@pytest.mark.parametrize("provider, key_var, url_var, own", [
+    ("openai-api", "OPENAI_API_KEY", "OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    ("ollama-cloud", "OLLAMA_API_KEY", "OLLAMA_BASE_URL", "https://ollama.com/v1")])
+def test_a_variable_that_names_other_servers_does_not_move_a_pooled_key(monkeypatch, provider, key_var, url_var, own):
     from agent.credential_pool import load_pool
     from hermes_cli.auth_commands import auth_add_command
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    auth_add_command(SimpleNamespace(provider="openai-api", auth_type="api-key", api_key=PLATFORM_KEY, label="t"))
-    monkeypatch.setenv("OPENAI_BASE_URL", RELAY)
-    assert [e.runtime_base_url for e in load_pool("openai-api").entries()] == ["https://api.openai.com/v1"]
+    monkeypatch.delenv(key_var, raising=False)
+    auth_add_command(SimpleNamespace(provider=provider, auth_type="api-key", api_key=PLATFORM_KEY, label="t"))
+    monkeypatch.setenv(url_var, RELAY)
+    assert [e.runtime_base_url for e in load_pool(provider).entries()] == [own]
+
+
+def _setup(config, provider, *keys):
+    from hermes_cli.auth_commands import auth_add_command
+    from hermes_cli.config import atomic_config_write
+    from hermes_constants import get_hermes_home
+    atomic_config_write(get_hermes_home() / "config.yaml", config)
+    for key in keys:
+        auth_add_command(SimpleNamespace(provider=provider, auth_type="api-key", api_key=key, label=key))
+
+
+def test_a_rotated_key_does_not_go_to_a_relay_with_its_own_key():
+    from agent.credential_pool import load_pool
+    _setup({"model": {"provider": "deepseek", "base_url": RELAY},
+            "providers": {"my-relay": {"base_url": RELAY, "api_key": "test-relay-key"}}}, "deepseek", "test-key-one", "test-key-two")
+    assert RELAY not in {e.runtime_base_url for e in load_pool("deepseek").entries()}
+
+
+def test_the_list_uses_the_key_a_turn_picks(monkeypatch):
+    """The pool's first row, not the key in ``.env``, when each has its own endpoint."""
+    from hermes_cli import models
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    _setup({"model": {"provider": "deepseek", "default": "m", "base_url": RELAY}}, "deepseek", "test-pool-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-env-key")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://env.example/v1")
+    turn = resolve_runtime_provider(requested="deepseek")
+    assert models._api_key_credentials("deepseek") == (turn["api_key"], turn["base_url"]) == ("test-pool-key", RELAY)
+
+
+def test_a_key_named_by_the_model_block_stays_on_the_url_beside_it(monkeypatch):
+    from hermes_cli import models
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    vendor = "https://api.deepseek.com/v1"
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("DIRECT_DEEPSEEK_KEY", "test-direct-key")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", RELAY)
+    _setup({"model": {"provider": "deepseek", "default": "m", "base_url": vendor, "key_env": "DIRECT_DEEPSEEK_KEY"}}, "deepseek")
+    turn = resolve_runtime_provider(requested="deepseek")
+    assert models._api_key_credentials("deepseek") == (turn["api_key"], turn["base_url"]) == ("test-direct-key", vendor)
+
+
+def test_a_cache_check_does_not_probe_for_a_key_on_a_relay(monkeypatch):
+    from hermes_cli import models
+    for var in ("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY", "GLM_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    _setup({"model": {"provider": "zai", "default": "m", "base_url": RELAY}}, "zai", PLATFORM_KEY)
+    probes = []
+    monkeypatch.setattr("hermes_cli.auth.detect_zai_endpoint", lambda key, timeout=8.0: probes.append(key))
+    models._credential_fingerprint("zai")
+    assert probes == []
+
+
+def test_a_new_relay_is_not_served_the_old_relays_models():
+    from hermes_cli import models
+    from hermes_cli.config import atomic_config_write
+    from hermes_constants import get_hermes_home
+    config = {"model": {"provider": "gmi", "default": "m", "base_url": RELAY}}
+    _setup(config, "gmi", PLATFORM_KEY)
+    before = models._credential_fingerprint("gmi")
+    config["model"]["base_url"] = "https://other-relay.example/v1"
+    atomic_config_write(get_hermes_home() / "config.yaml", config)
+    assert models._credential_fingerprint("gmi") != before
