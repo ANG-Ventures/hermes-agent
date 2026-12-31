@@ -2541,8 +2541,8 @@ def save_env_value_secure(key: str, value: str) -> dict[str, Any]:
 def reload_env() -> int:
     """Re-read .env into os.environ (returns the change count); drop a removed var Hermes knows, unless unreadable."""
     from hermes_cli.config_env_routing import loaded_plugin_env
-    from hermes_cli import env_loader as loader
-    before, (inherited, source_held) = dict(os.environ), loader.reload_inherited_env(get_hermes_home())
+    from hermes_cli import env_inherit, env_loader as loader
+    before, (inherited, source_held) = dict(os.environ), env_inherit.reload_inherited_env(get_hermes_home())
     env_vars = {process_env_key(key): value for key, value in load_env().items()}
     known = set() if loader.dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS | loaded_plugin_env()
     dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited - source_held  # keep launch-*
