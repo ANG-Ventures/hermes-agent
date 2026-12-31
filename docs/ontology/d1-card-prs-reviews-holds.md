@@ -569,7 +569,7 @@ reports closed unmerged. A parent can still close later: a reader asks GitHub fo
 closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. `records link-end <pr> <pr>` ends one
 link by hand: an operator any, the PR's implementing run one that only a worker declared. A line without its child is about the one PR the card had then, or the
 one that replaced it; once that PR has merged, no later one takes up its wait. A `stacked-on:` line also counts for PRs the card gets later, until each PR it
-was about has merged; a PR corrected off the card is no merge. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
+was about has merged; for a PR that left the card without a merge, the next one it got counts. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
 in a PR body and names the verb, so a dependency is not lost silently.
 
 **Readers to convert.** `kanban-review-merge-pass.py`, `lib/landable.py`, `restack-onto-main.py`.

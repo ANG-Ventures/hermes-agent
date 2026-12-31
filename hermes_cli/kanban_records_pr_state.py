@@ -406,14 +406,20 @@ def _child(rows, at, sources):
 
 
 def _spent(rows, at, target):
-    """The PRs that the card got after each PR a ``stacked-on:`` line of ``at`` was about had merged. Only a merge spends
-    the line: a PR given to another card, or corrected off this one, does not."""
-    then = {row.pr for row in _had([row for row in rows if row.pr != target and row.pr[0] == target[0]], at)}
+    """The PRs that the card got after each PR a ``stacked-on:`` line of ``at`` is about had merged. Only a merge spends
+    the line: when a PR left the card without one, the line is about the next PR the card got."""
+    rows = [row for row in rows if row.ended is None or row.ended >= at]
+    others = [row for row in rows if row.pr != target and row.pr[0] == target[0]]
     merged = {row.pr: row.ended for row in rows if row.reason == 'merged'}
-    if not then or not then <= merged.keys():
-        return set()
-    last = max(merged[pr] for pr in then)
-    return {row.pr for row in rows} - {row.pr for row in rows if row.since <= last}
+    about = _had(others, at)
+    for row in about:   # grows
+        if row.pr not in merged:
+            later = [r for r in others if r not in about and row.ended is not None and r.given >= row.ended]
+            if not later:
+                return set()
+            about.append(min(later, key=lambda r: r.given))
+    last = max((merged[row.pr] for row in about if row.pr in merged), default=None)
+    return set() if last is None else {row.pr for row in rows} - {row.pr for row in rows if row.since <= last}
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):

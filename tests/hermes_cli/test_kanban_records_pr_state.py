@@ -956,6 +956,33 @@ def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeyp
         assert cli('pr-link', card, PR, '--role', role) == 0
         _give(tid, 12)
         assert _live(c) == [(11, 7), (12, 7)]
+        for table in 'card_prs', 'task_comments':
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.execute("UPDATE card_prs SET ended_at=ended_at-10 WHERE ended_at IS NOT NULL")
+        c.execute("UPDATE card_prs SET ended_at=created_at+5,end_reason='merged' WHERE number=12")
+        c.commit()
+        _give(tid, 20)   # #12 took the line up, and its merge spent it
+        assert _live(c) == [(11, 7), (12, 7)]
+
+
+@pytest.mark.parametrize('case', ['raised after the merge', 'gone before the line'])
+def test_a_pr_the_card_did_not_implement_before_the_merge_gets_no_wait(home, monkeypatch, case):
+    """#11 is the line's PR and merged. The card had #12 before that, but not as its own while the line counted."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        if case == 'raised after the merge':
+            assert cli('pr-link', tid, f'{REPO}#12', '--role', 'works_on') == 0
+            c.execute('UPDATE card_prs SET created_at=created_at-15 WHERE number=12')
+        else:
+            c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) SELECT "
+                      "task_id,repo,12,role,source,created_at-50,created_at-40,'reassigned' FROM card_prs WHERE number=11")
+        c.execute('UPDATE task_comments SET created_at=created_at-20')
+        c.execute("UPDATE card_prs SET created_at=created_at-30,ended_at=created_at-10,end_reason='merged' WHERE number=11")
+        c.commit()
+        assert cli('pr-link', tid, f'{REPO}#12', '--role', 'implements') == 0
+        assert _live(c) == [(11, 7)]
 
 
 @pytest.mark.parametrize('rebuilt', [False, True])
