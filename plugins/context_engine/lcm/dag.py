@@ -295,12 +295,12 @@ class SummaryDAG:
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
         """The other homes that use the file. One that two homes used is still theirs where it was moved or copied to; one
-        that a single home used is not. A home that was renamed is itself, also while a link has its old name."""
+        that a single home used is not."""
         path = os.path.realpath(db_path)
         homes_at: dict[str, set[str]] = {}
         for noted, at in conn.execute("SELECT home, store_path FROM lcm_homes"):
             homes_at.setdefault(at, set()).add(noted)
-        others = {os.path.realpath(home) for at, homes in homes_at.items() if at == path or len(homes) > 1 for home in homes}
+        others = {home for at, homes in homes_at.items() if at == path or len(homes) > 1 for home in homes}
         return sorted(others - {os.path.realpath(hermes_home)})
 
     # -- Write --------------------------------------------------------------
