@@ -224,6 +224,24 @@ def _execution_live(job_id: str) -> bool:
         return True
 
 
+def _unstarted_slot(job, owner):
+    """A builtin attempt still before mark_execution_running, never an unknown run.
+    Called only after both owner checks, before boot settles abandoned executions."""
+    from cron import jobs, executions
+
+    if jobs._occurrence_mode() != 'on' or (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
+        return None
+    for row in jobs.deciding_rows(str(job['id'])):
+        if row.state != 'claimed' or row.owner != owner or row.cause != 'schedule' or not row.execution_id:
+            continue
+        attempt = executions.get_execution(row.execution_id)
+        if (attempt and attempt['job_id'] == row.job_id and attempt['source'] == 'builtin'
+                and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
+                and not attempt.get('handoff_pending') and not attempt.get('started_at')):
+            return row.due_at
+    return None
+
+
 def release_orphaned_claims() -> List[str]:
     """Boot pass BEFORE execution recovery: release hard-kill claims and page once each.
 
@@ -248,11 +266,16 @@ def release_orphaned_claims() -> List[str]:
             name = job.get("name") or job_id
             claim = job.get("fire_claim") or job.get("run_claim") or {}
             owner = claim.get("by")
+            unstarted = _unstarted_slot(job, owner)
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
             job.pop("pending_slot", None)
             released.append(job_id)
+            if unstarted:
+                job["next_run_at"] = unstarted
+                logger.warning("cron.shutdown_replay.unstarted job=%s restored slot=%s", job_id, unstarted)
+                continue
             logger.warning(
                 "cron.shutdown_replay.orphaned_claim job='%s' id=%s owner=%s: claim owner is "
                 "gone and left no replay marker (hard kill); released, not replayed",

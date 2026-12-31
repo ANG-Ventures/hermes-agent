@@ -1,0 +1,83 @@
+"""On-mode scans take dispatch slots and expression identity from occurrences."""
+import json
+from datetime import timedelta
+
+import pytest
+
+from cron import executions, jobs, shutdown_replay
+from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
+from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
+
+
+def clean(home):
+    for fields, in _sql(home, 'SELECT fields FROM job_runtime'):
+        assert not {'next_run_expr', 'quota_hold_cron_expr'} & json.loads(fields).keys()
+
+
+def test_edit(home, clock, monkeypatch):
+    _switch(home, 'on')
+    jid = _job()
+    jobs.get_due_jobs()
+    path = home / 'cron/jobs.json'
+    path.write_text(path.read_text().replace('0 9 * * *', '30 10 * * *'))
+    monkeypatch.setattr(jobs, '_reanchor_changed_cron_expr', lambda *_: pytest.fail('field repair'))
+    assert not jobs.get_due_jobs()
+    assert jobs.get_job(jid)['next_run_at'] == '2026-12-28T10:30:00+00:00'
+    assert _sql(home, "SELECT schedule_key FROM occurrences WHERE state='due'") == [('30 10 * * *',)]
+    clean(home)
+
+
+def test_dispatch_gap(home, clock, monkeypatch):
+    _switch(home, 'on')
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    monkeypatch.setattr(jobs, '_restore_unclaimed_slot', lambda *_: pytest.fail('field repair'))
+    monkeypatch.setattr(jobs, '_job_running_in_this_process', lambda *_: True)
+    assert not jobs.get_due_jobs()
+    monkeypatch.setattr(jobs, '_job_running_in_this_process', lambda *_: False)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert not jobs.get_due_jobs()
+    clean(home)
+
+
+@pytest.mark.parametrize('started', [False, True])
+def test_boot_after_claim(home, clock, monkeypatch, started):
+    _switch(home, 'on')
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    attempt = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())
+    assert jobs.claim_job_for_fire(jid, execution_id=attempt['id'])
+    if started:
+        executions.mark_execution_running(attempt['id'])
+    monkeypatch.setattr(jobs, '_claim_owner_is_dead', lambda *_: True)
+    monkeypatch.setattr(executions, '_owner_is_live', lambda *_: False)
+    monkeypatch.setattr(shutdown_replay, 'page_alerts', lambda *_: None)
+    assert shutdown_replay.release_orphaned_claims() == [jid]
+    assert shutdown_replay.release_orphaned_claims() == []
+    assert _dispatch() == ([] if started else [jid])
+    if not started:
+        assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert not jobs.get_due_jobs()
+    clean(home)
+
+
+def test_manual_hold_restart(home, clock):
+    _switch(home, 'on')
+    jid = _job()
+    jobs.trigger_job(jid, extra_prompt='one fire')
+    assert _dispatch() == [jid]
+    claim = jobs.claim_job_for_fire(jid, return_job=True)
+    assert claim['manual_run_prompt'] == 'one fire'
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=claim['fire_claim']['by'])
+    clean(home)
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
+    assert not jobs.get_due_jobs()
+    clean(home)
+    assert jobs.request_restart_requeue(jid, 'restart')
+    jobs.get_due_jobs()
+    clean(home)
