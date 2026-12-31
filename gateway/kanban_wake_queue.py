@@ -604,21 +604,14 @@ def _later_wake(state: Any, handback: dict) -> Optional[dict]:
     """A claim of the same card made after ``handback``'s own that was delivered, was handled, or is still open
     (blocking). An open one runs or says itself that it was lost, so the card is not lost with this wake."""
     from gateway import kanban_boomerang_wake as ah
-    from hermes_cli import kanban_db as kb
 
     key = handback.get("claim_key") or ""
     mine = state.get_claim(key)
     if not mine:
         return None
     card, claims = key.rpartition("|")[0] + "|", state.claims()
-    if ah._row_mode(state):   # ``claims`` has the open ones only; the closed ones are read by event
-        conn = ah._readonly(kb, handback.get("board"))
-        try:
-            later = conn.execute("SELECT id FROM task_events WHERE task_id = ? AND id > ?",
-                                 (handback["task_id"], int(mine["event_id"]))).fetchall()
-        finally:
-            conn.close()
-        claims.update(state.claims_of([f"{card}{row[0]}" for row in later]))
+    if ah._row_mode(state):   # ``claims`` has the open ones only
+        claims.update(state.claims_after(key))
     return next((c for k, c in claims.items() if k != key and k.startswith(card)
                  and ah._claimed_at(c) > ah._claimed_at(mine)
                  and (c.get("state") in ah.OPEN_STATES or c.get("resurface_delivered")
