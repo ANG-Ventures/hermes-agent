@@ -298,10 +298,11 @@ def test_hung_child_seconds_config(fleet_home, monkeypatch, cfg, want):
 
 
 class _Clock:
-    """``spawn``'s ``time`` with a hand-moved ``monotonic``."""
+    """``spawn``'s ``time`` with a hand-moved ``monotonic``; it stands still until the child is stuck."""
 
     def __init__(self):
         self.now = 1000.0
+        self.stuck = threading.Event()
 
     def monotonic(self):
         return self.now
@@ -320,7 +321,8 @@ class _ClockedFuture:
         try:
             return self._inner.result(timeout=0.002)
         except TimeoutError:
-            self._clock.now += timeout
+            if self._clock.stuck.is_set():
+                self._clock.now += timeout
             raise
 
     def __getattr__(self, name):
@@ -329,14 +331,34 @@ class _ClockedFuture:
 
 def _stuck_before_first_call(agent):
     agent._touch_activity("starting new turn")
+    agent.stuck.set()
     agent.interrupt_seen.wait(HANG_BOUND)
     return {"final_response": "late", "completed": True, "api_calls": 0}
 
 
-def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home, monkeypatch):
-    """Default config: 600 s without a first call is an error, also after the iteration counter moved (it moves
-    before the request goes out); a child whose request went out keeps the 900 s hang ceiling."""
+def _stuck_building_the_client(agent):
+    """Past the loop's dispatch edge, in the real non-streaming transport, before anything is sent."""
+    return _stuck_in_transport(agent, make_client=lambda _reason: _stuck_before_first_call(agent))
+
+
+def _stuck_in_the_send(agent):
+    create = lambda **_kw: _stuck_before_first_call(agent)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    return _stuck_in_transport(agent, make_client=lambda _reason: client)
+
+
+def _stuck_in_transport(agent, make_client):
+    from agent.chat_completion_helpers import _dispatch_nonstreaming_api_request
     from agent.interrupt_control import note_model_dispatch
+
+    agent.api_mode, agent.provider = "chat_completions", "test"
+    note_model_dispatch(agent)
+    return _dispatch_nonstreaming_api_request(agent, {"messages": []}, make_client=make_client)
+
+
+def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home, monkeypatch):
+    """Default config: 600 s without a first call is an error, also after the iteration counter moved or while the
+    request's client is built; a child whose request went out keeps the 900 s hang ceiling."""
     from agent.subagents import spawn as delegate_tool
 
     clock, submit = _Clock(), delegate_tool._submit_turn
@@ -347,28 +369,57 @@ def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home,
 
     notices = []
 
-    def _run(calls, dispatched=False):
-        child = _Child(f"sa-{calls}-{dispatched}", parent=parent, behavior=_stuck_before_first_call)
+    def _run(calls, behavior):
+        child = _Child(f"sa-{calls}-{behavior.__name__}", parent=parent, behavior=behavior)
         child._api_call_count = calls
+        clock.stuck.clear()
+        child.stuck = clock.stuck
         child.tool_progress_callback = lambda event, *a, **k: notices.append((event, k.get("preview")))
-        if dispatched:
-            note_model_dispatch(child)
         entry = delegate_tool._run_single_child(0, "stuck goal", child, parent)
         assert child.interrupt_seen.is_set()
         return entry
 
     step = "'starting new turn', in _stuck_before_first_call (tests/tools/"
-    for calls in (0, 1):
-        entry = _run(calls)
+    for calls, behavior in ((0, _stuck_before_first_call), (1, _stuck_before_first_call), (1, _stuck_building_the_client)):
+        entry = _run(calls, behavior)
         assert entry["status"] == entry["exit_reason"] == "error", entry
         assert 600 <= entry["duration_seconds"] < 620, entry
         assert entry["timeout_phase"] == "before_first_llm_call" and entry["api_calls"] == 0, entry
         assert step in entry["error"], entry
         assert notices[-1][0] == "subagent.complete" and step in notices[-1][1], notices
 
-    entry = _run(1, dispatched=True)
+    entry = _run(1, _stuck_in_the_send)
     assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
     assert 900 <= entry["duration_seconds"] < 920, entry
+
+
+@pytest.mark.parametrize("api_mode", ["chat_completions", "anthropic_messages", "codex_responses"])
+def test_streaming_wires_start_the_call_at_the_send(monkeypatch, api_mode):
+    """Building the request client is still "no call"; the SDK send is the call."""
+    from agent.subagents.hang import started_no_call
+    from run_agent import AIAgent
+
+    agent = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="test/model",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True)
+    agent.api_mode, seen = api_mode, []
+
+    def send(*_a, **_kw):
+        seen.append(("send", started_no_call(agent)))
+        raise ValueError("stop here")
+
+    def build(*_a, **_kw):
+        seen.append(("build", started_no_call(agent)))
+        return SimpleNamespace(
+            base_url="https://example.com/v1", responses=SimpleNamespace(create=send),
+            chat=SimpleNamespace(completions=SimpleNamespace(create=send)),
+            messages=SimpleNamespace(stream=lambda **_kw: SimpleNamespace(__enter__=send)))
+
+    for wire in ("openai", "anthropic"):
+        monkeypatch.setattr(agent, f"_create_request_{wire}_client", build)
+        monkeypatch.setattr(agent, f"_close_request_{wire}_client", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="stop here"):
+        agent._interruptible_streaming_api_call({"model": "test/model", "messages": [], "input": []})
+    assert seen[:2] == [("build", True), ("send", False)]
 
 
 def test_codex_app_server_turn_counts_as_a_started_call(monkeypatch):
