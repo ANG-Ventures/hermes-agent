@@ -826,6 +826,8 @@ def add_session_file_home(conn: sqlite3.Connection, *, guards: bool = True) -> N
 # up in a new session of the same id, so the id stays taken until they are gone.
 #: ``state_meta`` key prefix, one per deleted session whose messages are still there.
 DELETED_ROWS_PREFIX = "delete.rows.v1:"
+#: The ids given to messages taken from a chat that lives on start with this; no session has such an id.
+SET_ASIDE_PREFIX = "delete.aside.v1:"
 #: The messages of deleted sessions that are still there, which no count of the store's messages is to include.
 DELETED_ROWS_COUNT_SQL = (f"SELECT COUNT(*) FROM messages WHERE session_id IN (SELECT substr(key, {len(DELETED_ROWS_PREFIX) + 1}) "
                           f"FROM state_meta WHERE key >= '{DELETED_ROWS_PREFIX}' AND key < '{DELETED_ROWS_PREFIX[:-1]};')")

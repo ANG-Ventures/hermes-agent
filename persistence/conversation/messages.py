@@ -167,7 +167,7 @@ class TranscriptView(Enum):
 class ReplaceMode(Enum):
     """How ``replace_transcript`` treats the rows it replaces.
 
-    ``DESTRUCTIVE`` deletes every stored row first; ``PRESERVE_EXISTING_ARCHIVE`` deletes only the live rows; ``ARCHIVE_DROPPED`` keeps the leading live rows the replacement repeats in place and marks the rest of the live rows rewound instead of deleting them.
+    ``DESTRUCTIVE`` deletes every stored row first; ``PRESERVE_EXISTING_ARCHIVE`` deletes only live rows; ``ARCHIVE_DROPPED`` marks them rewound instead. Both keep in place the leading live rows the replacement repeats, ``ARCHIVE_DROPPED`` by role, content and tool call, the other only when nothing else in the row would change.
     """
 
     DESTRUCTIVE = "destructive"

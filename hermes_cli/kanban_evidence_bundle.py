@@ -166,7 +166,8 @@ def state_db_lookup(session_id: str, message_id: str) -> Optional[str]:
             try:
                 row = conn.execute(
                     "SELECT content FROM messages WHERE session_id = ? AND platform_message_id = ? "
-                    "AND role = 'user' ORDER BY id LIMIT 1", (session_id, message_id)).fetchone()
+                    "AND role = 'user' AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id) "  # not of a deleted chat
+                    "ORDER BY id LIMIT 1", (session_id, message_id)).fetchone()
             finally:
                 conn.close()
         except sqlite3.Error as exc:

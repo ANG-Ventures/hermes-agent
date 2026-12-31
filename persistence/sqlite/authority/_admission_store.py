@@ -19,7 +19,7 @@ from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input,
     unnamed_input)
 from persistence.authority.admissions import (
-    QueuedRow, SteerEvidence, SteerTransfers, TurnRows, batch_after, before_admission, budget_depth, check_batch,
+    ActiveReplace, QueuedRow, SteerEvidence, SteerTransfers, TurnRows, batch_after, before_admission, budget_depth, check_batch,
     check_facts, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, stand_in, stopped_result, wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 
@@ -185,7 +185,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             hold_result.held, hold_result.kept = request_id in held_requests(conn, session_id), kept
             hold_result.coalesced = coalesced
         return _row(_admission(conn, admission_id)), True
-    return holder._execute_write(write)
+    return holder._execute_write(write, foreign_keys=not isinstance(rewrite, ActiveReplace))  # that one sets rows aside
 
 
 def _leave_queue(conn, admission_id, principal_id, session_id, request_id):
