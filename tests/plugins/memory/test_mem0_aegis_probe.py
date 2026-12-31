@@ -5,6 +5,7 @@ import pytest
 
 from plugins.memory.mem0 import aegis_probe
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
+from tests.plugins.memory.test_mem0_hindsight_atomic_batch import LINKED
 from tests.plugins.memory.test_mem0_hindsight_atomic_delete import RETIRE, ROUTE
 
 stores, make = backend.stores, backend.make
@@ -137,3 +138,148 @@ def test_a_lost_save_leaves_its_ids_and_its_step(profile, edit, capsys):
     after = capsys.readouterr().out
     assert f"Error at step: save the {'first text' if edit else 'turn'}" in after and "quoted" not in after
     assert hs.docs[doc]["content"] not in before[0] + after
+
+
+@pytest.fixture
+def chained(profile, monkeypatch):
+    """The keyed store, its links read from the reasons that the corrections left. ``hs.fault`` may answer a request first."""
+    hs, home = profile
+    conf = home / "mem0.json"
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), "supersedes_retires": True}))
+    handle, hs.receipts, hs.fault = hs.handle, {}, lambda *request: None
+
+    def replaced(doc):
+        old = {f["document_id"] for f in hs.facts.values() if str(f["invalidation_reason"]).endswith(f"superseded_by:{doc}")}
+        return [i for o in old for i in (*replaced(o), o)]
+
+    def keyed(body):
+        mid, action, key = body["id"], body["action"], body.get("operation_key")
+        rows = [f for f in hs.facts.values() if f["document_id"] == mid]
+        if action == "inspect":
+            return 200, dict(document_id=mid, generation="v1", hard=False, stored=mid in hs.docs, queued=0,
+                             facts=len(rows), live=sum(f["state"] == "valid" for f in rows))
+        if action == "receipt":
+            return 200, hs.receipts.get(key, {})
+        assert action == "erase"
+        code, said = hs.memory_delete(mid, body.get("version"), body.get("linked", False))
+        if code != 200:
+            return code, said
+        hs.receipts[key] = dict(action=action, generation="v1", operation_key=key, stored=True, erased=True, facts=len(rows), queued_dropped=0)
+        return 200, hs.receipts[key]
+
+    def serve(method, path, body, params):
+        if (answer := hs.fault(method, path, body)) is not None:
+            return answer
+        if path == ROUTE:
+            return keyed(body)
+        if path == LINKED:
+            hs.links = {body["id"]: {"ids": replaced(body["id"])}}
+        return handle(method, path, body, params)
+    monkeypatch.setattr(hs, "handle", serve)
+    monkeypatch.setattr(aegis_probe, "_LATE_S", 0)
+    hs.retain({"document_id": "real", "content": "the NAS is at .10", "tags": ["agent_id:aegis"]})
+    return hs, home
+
+
+def _probe_chain(hs, capsys):
+    """(exit code, the PASS/FAIL words, the whole output). No made-up text may be printed or kept, and nothing real may go."""
+    rc = aegis_probe.main(["--apply-aegis", "--chain"])
+    said = capsys.readouterr()
+    assert "observatory" not in said.out + said.err and "ferry" not in said.out + said.err and "quoted" not in said.out + said.err
+    assert hs.live("real") == ["the NAS is at .10"]
+    lines = said.out.splitlines()
+    assert lines[-1] == f"PROBE={'fail' if rc else 'ok'}"
+    return rc, [w for w in (line.split()[0] for line in lines) if w in ("PASS", "FAIL")], said.out
+
+
+def test_a_chain_is_previewed_confirmed_and_erased(chained, capsys):
+    hs, home = chained
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 0 and steps == ["PASS"] * 9 and set(hs.docs) == {"real"}
+    erased = [b for _, path, b, *_ in hs.calls if path == ROUTE and b["action"] == "erase"]
+    ids = out.split("probe_documents=")[1].split()[0].split(",")
+    assert [(b["id"], b.get("linked", False), "version" in b) for b in erased] == [
+        (ids[0], True, True), (ids[1], True, True), (ids[2], False, True), (out.split("unrelated=")[1].split()[0], False, False)]
+    assert not (home / "state" / "background-review-mem0.jsonl").exists()
+
+
+@pytest.mark.parametrize("fault,failed", [
+    ("preview_erases", "FAIL the preview"), ("live_link", "FAIL the delete with the token"), ("other_goes_too", "FAIL the unrelated memory"),
+    ("not_retired", "FAIL correction 2"), ("lost_save", "FAIL save"), ("lost_correction", "FAIL correction 1"), ("lying_erase", "FAIL all three")])
+def test_a_failed_chain_leaves_nothing_behind(chained, capsys, fault, failed):
+    hs, _ = chained
+    saves, before = [], hs.handle
+
+    def answer(method, path, body):
+        made_up = [d for d in hs.docs if d != "real"]
+        if path.endswith("/memories") and method == "POST":
+            saves.append(body["items"][0])
+            if (fault, len(saves)) in (("lost_save", 2), ("lost_correction", 3)):
+                hs.retain(saves[-1])
+                return 500, {"detail": "quoted: " + saves[-1]["content"]}
+        if fault == "not_retired" and method == "PATCH" and len(saves) == 4:
+            return 500, {"detail": "quoted"}
+        if path == LINKED and fault == "preview_erases":
+            hs.fault = lambda *request: None
+            said = before(method, path, body, {})
+            hs.memory_delete(made_up[0])
+            return said
+        if path == ROUTE and body["action"] == "erase" and body.get("version"):
+            if fault == "live_link":
+                return 409, {"detail": "not applied: this memory is live", "reason": "live"}
+            if fault == "other_goes_too" and saves[1]["document_id"] in hs.docs:
+                hs.memory_delete(saves[1]["document_id"])
+            if fault == "lying_erase":
+                key = body["operation_key"]
+                return 200, dict(action="erase", generation="v1", operation_key=key, stored=True, erased=True, facts=1, queued_dropped=0)
+        return None
+    hs.fault = answer
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and failed in out and steps.count("FAIL") == 1 and out.splitlines()[-2].startswith("PASS erase the rest")
+    assert set(hs.docs) == {"real"}
+
+
+def test_a_save_that_lands_after_its_lost_answer_is_erased_too(chained, monkeypatch, capsys):
+    hs, _ = chained
+    late = []
+
+    def answer(method, path, body):
+        if path.endswith("/memories") and method == "POST":
+            late.append(body["items"][0])
+            return 504, {"detail": "quoted"}
+        if path == ROUTE and len(late) == 1:
+            late.append("asked once: not there yet")
+        elif path == ROUTE and len(late) == 2:
+            late.append(hs.retain(late[0]))
+        return None
+    hs.fault = answer
+    monkeypatch.setattr(aegis_probe, "_LATE_S", 60)
+    monkeypatch.setattr(aegis_probe.time, "sleep", lambda s: None)
+    rc, steps, _ = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["PASS", "FAIL", "PASS"] and len(late) == 3 and set(hs.docs) == {"real"}
+
+
+def test_a_chain_that_cannot_be_cleaned_up_names_what_is_left(chained, capsys):
+    hs, _ = chained
+    hs.fault = lambda method, path, body: (403, {"detail": "quoted"}) if path == ROUTE and body["action"] == "erase" else None
+    rc, _, out = _probe_chain(hs, capsys)
+    left = next(line for line in out.splitlines() if "LEFT BEHIND" in line)
+    assert rc == 1 and set(left.split("LEFT BEHIND ")[1].split()) == set(hs.docs) - {"real"}
+
+
+@pytest.mark.parametrize("change", [{"supersedes_retires": False}, {"hindsight_atomic_delete": False}, {"pin_user_id": False},
+                                    {"max_delete_per_hour": 6}, {"agent_id": "apollo"}])
+def test_a_chain_is_refused_before_anything_is_sent(chained, capsys, change):
+    hs, home = chained
+    conf = home / "mem0.json"
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), **change}))
+    rc, steps, _ = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["FAIL"] and not hs.calls
+
+
+def test_a_chain_needs_the_aegis_home_and_the_apply_flag(chained, monkeypatch, capsys):
+    hs, home = chained
+    assert aegis_probe.main(["--chain"]) == 0 and "OFF" in capsys.readouterr().out
+    monkeypatch.setenv("HERMES_HOME", str(home.parent))
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["FAIL"] and "not the Aegis home" in out and not hs.calls
