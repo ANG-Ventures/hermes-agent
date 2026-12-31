@@ -446,16 +446,22 @@ def same_but_masked(one: str, other: str) -> bool:
     return hidden[0] == hidden[1]
 
 
-def behind_card_mask(path: Path) -> Path:
-    """The file *path* names once the card mask hid a number in it: the one entry of its folder whose name differs only in
-    what the mask hides. *path* when there is none, or two."""
+def all_behind_card_mask(path: Path) -> List[Path]:
+    """The other entries of its folder that *path* may name once the card mask hid a number in it: their names differ only
+    in what the mask hides."""
     if "XXXX" not in path.name:
-        return path
+        return []
     try:
-        found = [entry for entry in os.listdir(path.parent) if entry != path.name and same_but_masked(entry, path.name)]
+        return [path.parent / entry for entry in os.listdir(path.parent)
+                if entry != path.name and same_but_masked(entry, path.name)]
     except OSError:
-        return path
-    return path.parent / found[0] if len(found) == 1 else path
+        return []
+
+
+def behind_card_mask(path: Path) -> Path:
+    """The file *path* names once the card mask hid a number in it. *path* when there is none, or two."""
+    found = all_behind_card_mask(path)
+    return found[0] if len(found) == 1 else path
 
 
 def shown_numbers(text: str) -> set[str]:
