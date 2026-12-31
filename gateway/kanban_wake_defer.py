@@ -155,8 +155,10 @@ class PendingWakes:
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
 
-    def ready(self, on: bool) -> list[tuple[str, dict]]:
-        return [(k, row) for k, row in self.rows.items() if not on or k not in self.unimported]
+    def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
+        """``known`` False: the board's home has not said its mode, and what may end a recorded wake is its to say."""
+        return [(k, row) for k, row in self.rows.items()
+                if (not on or k not in self.unimported) and (known or not row.get("wake_refs"))]
 
     def write(self) -> None:
         """Blocking (fsync + rename): call via ``asyncio.to_thread`` from the loop.
@@ -729,13 +731,18 @@ def _ended_in_rows(state, key, row, on, drop) -> bool:
                     row["task_id"], row["platform"], row["chat_id"])
         state.rows.pop(key, None)
     elif not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
-        _not_in_rows(key, row["wake_refs"])
+        _report_lost(key, False, row, {})
     return on
 
 
-def _not_in_rows(key, refs) -> None:
-    logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from the file",
-                   key, refs)
+def _report_lost(key, recorded, filed, held) -> None:
+    """Name the references of the file's row *filed* that *held*, what the rows still have of it, lacks. ``recorded``:
+    the wake was taken on the board, and :func:`_ended_in_rows` has judged it."""
+    refs = held.get("wake_refs") or ()
+    lost = [ref for ref in filed.get("wake_refs") or () if ref not in refs]
+    if lost and not recorded:
+        logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; sent from "
+                       "the file", key, lost)
 
 
 async def tick(runner: Any, *, now: Optional[float] = None,
@@ -767,10 +774,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     ceiling = ceiling_seconds()
     fired = 0
     dirty = False
-    for key, row in state.ready(on):
-        filed = row.get("wake_refs") or []
-        if filed and not known:
-            continue    # what may end a recorded wake is the home's to say
+    for key, row in state.ready(on, known):
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         sub = dict(row.get("sub") or {})
         sub.setdefault("task_id", task_id)
@@ -819,8 +823,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.rows.pop(key, None)
             dirty = True
             continue
-        if not recorded and (lost := [ref for ref in filed if ref not in row["wake_refs"]]):
-            _not_in_rows(key, lost)
+        _report_lost(key, recorded, state.rows[key], row)
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"

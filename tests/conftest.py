@@ -30,7 +30,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import time
 import weakref
 from pathlib import Path
 
@@ -251,6 +250,7 @@ import hermes_constants
 # The hourly scratch prune runs in a detached child process. An import-time boot hook during
 # collection must not start one: mark every scratch root as pruned by this process. Tests that
 # reload hermes_constants reset that gate, so the per-test fixture below stubs the spawn itself.
+from tests._fixtures import deterministic_runtime
 from tests._fixtures.pooled_state_reset import EVERY_SCRATCH_ROOT_PRUNED
 
 hermes_constants._scratch_pruned_roots = EVERY_SCRATCH_ROOT_PRUNED
@@ -667,13 +667,7 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 
     # 4. Deterministic locale / timezone / hashseed. CI runs in UTC with
     #    C.UTF-8 locale; local dev often doesn't. Pin everything.
-    monkeypatch.setenv("TZ", "UTC")
-    if hasattr(time, "tzset"):
-        # This process keeps the host's zone until it is told: a child would print UTC and the test local time.
-        time.tzset()
-    monkeypatch.setenv("LANG", "C.UTF-8")
-    monkeypatch.setenv("LC_ALL", "C.UTF-8")
-    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    deterministic_runtime.pin(monkeypatch)
 
     # 4b. Disable AWS IMDS lookups. Without this, any test that ends up
     #     calling has_aws_credentials() / resolve_aws_auth_env_var()

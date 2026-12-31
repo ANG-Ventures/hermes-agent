@@ -148,6 +148,11 @@ class SessionLifecycleMixin(SessionStoreHost):
         @property
         def _routing_file_is_only_copy(self) -> bool: ...
 
+    def routes_unread(self) -> bool:
+        """state.db's routing index was not read yet, so a key that is missing here may still be a chat."""
+        with self._lock:
+            return self._state.awaits_db_reconcile and not self._routing_file_is_only_copy
+
     def _is_session_ended_in_db(self, session_id: str, session_key: Optional[str] = None) -> bool:
         """True iff state.db says the session is gone: ended (non-null end_reason), hard-deleted
         (no row in a readable owning DB), or a delegate subagent's row (never a chat's route). No DB or a DB error -> False (same failure mode as
