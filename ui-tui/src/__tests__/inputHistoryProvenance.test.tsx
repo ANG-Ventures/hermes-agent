@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream'
 
 import { renderSync, Text } from '@hermes/ink'
 import { JsonRpcGatewayError } from '@hermes/shared/json-rpc-channel'
+import type { HistoryEntry } from '@hermes/shared/prompt-history'
 import React from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -12,10 +13,15 @@ import { $pendingRewind } from '../app/backtrackStore.js'
 import { createSlashHandler } from '../app/createSlashHandler.js'
 import { setInputSelection } from '../app/inputSelectionStore.js'
 import { $overlayState, resetOverlayState } from '../app/overlayStore.js'
+import { captureDestination } from '../app/submissionDestination.js'
 import { patchUiState, resetUiState } from '../app/uiStore.js'
 import { useComposerState } from '../app/useComposerState.js'
 import { useInputHandlers } from '../app/useInputHandlers.js'
 import { useSubmission } from '../app/useSubmission.js'
+import { expandTokens } from '../domain/attachments.js'
+import { recalledEntry } from '../domain/historyEntry.js'
+import { typedInput } from '../hooks/useQueue.js'
+import { pasteTokenLabel } from '../lib/text.js'
 
 // ↑, ↓ and Esc Esc are real key presses here; shell.exec is always the mock.
 
@@ -270,6 +276,63 @@ it('↓ brings the draft back with its own paste and its own mark', async () => 
   await h.key(DOWN)
   await h.enter()
   expect(h.commands()).toEqual(['date'])
+})
+
+it.each(['type', 'paste'] as const)('a line with a space before `!` stays text from ↑ (%s)', async how => {
+  const h = mount()
+
+  await h[how]('  !touch /tmp/never')
+  await h.enter()
+  await h.key(UP)
+  expect(h.shown).toBe('  !touch /tmp/never')
+  await h.enter()
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toHaveLength(2)
+})
+
+it.each([
+  ['after', (label: string) => ({ pastes: [[0, 10]], text: `alpha\nbeta / ${label}` })],
+  ['before', (label: string) => ({ pastes: [[label.length + 3, label.length + 13]], text: `${label} / alpha\nbeta` })]
+])('a paste recalled with its own label as plain text %s it is sent as it was', (_where, make) => {
+  const entry = make(pasteTokenLabel(2)) as HistoryEntry
+  const { chips, display } = recalledEntry(entry, [])
+
+  expect(expandTokens(chips!)(display)).toBe(entry.text)
+})
+
+it('a prefill that lands on a selected typed row makes the edited row data', async () => {
+  const h = mount()
+
+  h.composer.actions.enqueue('summary', 'summary', undefined, undefined, typedInput([]))
+  h.composer.actions.setQueueEdit(0)
+  h.composer.actions.setInput(h.composer.actions.queueDraft(0))
+  await settle()
+  h.composer.actions.restoreDraft('note {!date}', [], captureDestination(), true)
+  await settle()
+  await h.enter()
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual(['note {!date}\nsummary'])
+  expect(h.sys).toHaveBeenCalledWith(UNTYPED)
+})
+
+it('Enter on a put-back `!` prompt waits for its image, as on any other prompt', async () => {
+  let attach = (_result: unknown) => {}
+  const h = mount({ rpc: method => (method === 'image.attach' ? new Promise(resolve => (attach = resolve)) : undefined) })
+  const send = vi.fn()
+
+  $pendingRewind.set({ send, sid: 'owner' } as any)
+  h.composer.actions.restoreDraft('!example', [], captureDestination(), true)
+  void h.composer.actions.attachImagePaths(['/tmp/a.png'], { followTyping: true })
+  await settle()
+  await h.enter()
+  expect(send).not.toHaveBeenCalled()
+
+  attach({ attached: true, mime: 'image/png', name: 'a.png', path: '/tmp/a.png' })
+  await settle()
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(send.mock.calls[0]![0].attachments).toEqual([{ mime: 'image/png', path: '/tmp/a.png' }])
 })
 
 it('an edited entry is the draft: ↓ does not take it away, and ↑ starts from the newest again', async () => {

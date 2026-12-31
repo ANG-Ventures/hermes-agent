@@ -462,7 +462,8 @@ export interface ComposerActions {
   /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
    *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
-  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[]) => QueueItem | Promise<QueueItem | undefined> | undefined
+  /** `data`: the edited text is not all typed, so the row is no longer read for shell. */
+  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[], data?: boolean) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
   syncTokens: (value: string) => void
   /** Fold an expanded paste back into its chip; returns the composer text after the fold. */

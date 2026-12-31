@@ -69,6 +69,9 @@ export function cancelPendingRewind(sys?: (text: string) => void): boolean {
   return true
 }
 
+/** A command is no edit of the picked prompt; in text the user did not type (`data`) a leading `!` is only text. */
+export const disarmsRewind = (text: string, data = false) => (data ? /^\// : /^[/!]/).test(text.trimStart())
+
 /** Submit while an edit is armed: a non-empty, non-slash, non-shell message for the same session
  *  goes to `rewindAndSend`; anything else disarms it (and is handled normally by the caller).
  *  True when the text was consumed. */
@@ -83,7 +86,7 @@ export function sendPendingRewind(submission: RewindSubmission, sid: null | stri
 
   const typed = submission.display
 
-  if (pending.sid !== sid || !typed.trim() || (submission.data ? /^\// : /^[/!]/).test(typed.trimStart())) {
+  if (pending.sid !== sid || !typed.trim() || disarmsRewind(typed, submission.data)) {
     return false
   }
 

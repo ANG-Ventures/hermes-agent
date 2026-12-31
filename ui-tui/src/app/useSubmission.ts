@@ -13,7 +13,7 @@ import { t } from '../i18n/runtime.js'
 import { asRpcResult } from '../lib/rpc.js'
 import type { Msg } from '../types.js'
 
-import { cancelPendingRewind, sendPendingRewind } from './backtrackStore.js'
+import { cancelPendingRewind, disarmsRewind, sendPendingRewind } from './backtrackStore.js'
 import { reportSlashCommand } from './createSlashHandler.js'
 import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler } from './interfaces.js'
 import { stagePastes } from './pasteStore.js'
@@ -577,7 +577,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         }
 
         // The selection goes with the draft (clearIn): a failed write keeps both, so Enter edits the row again.
-        const picked = journaled(() => composerActions.takeQueue(editIdx, full, submissionTokens))?.value
+        const picked = journaled(() => composerActions.takeQueue(editIdx, full, submissionTokens, !typed))?.value
 
         if (!picked) {
           return
@@ -733,7 +733,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       const full = [...composerState.inputBuf, value].join('\n')
 
-      if (!/^[/!]/.test(full.trimStart()) && composerRefs.deferRestoreSubmit?.current?.(value)) {
+      if (!disarmsRewind(full, composerActions.isRowData(full)) && composerRefs.deferRestoreSubmit?.current?.(value)) {
         return
       }
 

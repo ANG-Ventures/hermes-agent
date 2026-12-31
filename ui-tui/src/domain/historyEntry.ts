@@ -12,7 +12,8 @@ import { tokenChips } from './pasteExpand.js'
  * text around it can read as another command, so such a draft is kept as text the user did not type.
  */
 export function historyEntry(draft: string, tokens: ComposerToken[], typed: boolean): HistoryEntry {
-  const display = draft.trim()
+  // Leading space stays: ` !x` went out as text, and `!x` would run.
+  const display = draft.trimEnd()
   const chips = tokenChips(display, tokens)
 
   if (!typed || chips.some(({ token }) => token.kind !== 'paste')) {
@@ -49,7 +50,15 @@ export function recalledEntry({ pastes, text }: HistoryEntry, taken: readonly Co
 
   for (const [start, end] of pastes) {
     const paste = text.slice(start, end)
-    const label = pasteTokenLabel(paste.split('\n').length, [...taken, ...chips])
+    const used: { label: string }[] = [...taken, ...chips]
+    let label = pasteTokenLabel(paste.split('\n').length, used)
+
+    // The entry can hold a label as plain text: that one must not stand for the paste.
+    while (text.includes(label)) {
+      used.push({ label })
+      label = pasteTokenLabel(paste.split('\n').length, used)
+    }
+
     chips.push({ kind: 'paste', label, text: paste })
     display += text.slice(from, start) + label
     from = end
