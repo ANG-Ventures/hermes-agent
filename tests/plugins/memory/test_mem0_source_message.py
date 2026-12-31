@@ -5,15 +5,19 @@ The capture half runs real gateway turns (the ``documents`` rig: only the model 
 
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from gateway import session_queue_batch
 from gateway.config import Platform
 from gateway.inbound_record import mark_merged, turn_message
 from gateway.platforms.base import MessageEvent
 from gateway.session import SessionSource
 from gateway.session_context import _SESSION_TURN_EVENT
-from gateway.session_envelope import _CONTEXT_FIELDS
+from gateway.session_envelope import restore_native
+from gateway.session_ingress_media import ingress_fingerprint
+from persistence.authority.vocabulary import retry_input
 from plugins.memory.mem0 import owner_rule, source_message
 from tests.gateway import test_captured_turn_names_each_sender as rig
 from tests.gateway.test_captured_turn_names_each_sender import DANA, _event
@@ -88,11 +92,37 @@ def test_the_ids_of_a_batch_survive_a_restart_or_are_said_to_be_lost():
     source = SessionSource(platform=Platform.DISCORD, chat_id="1", chat_type="thread", user_id="U1")
     first, second = (MessageEvent(text="words", source=source, message_id=DISCORD[:-1] + n) for n in "67")
     mark_merged(first, second)
-    assert "_messages" in _CONTEXT_FIELDS   # what a durable admission commits
-    replayed = dataclasses.replace(first, _messages=json.loads(json.dumps(first._messages)))
+    row = {"text": "words", "native_text_v1": json.loads(json.dumps({
+        "source": {**source.to_dict(), "is_bot": False}, "timestamp": first.timestamp.isoformat(),
+        "event": {"message_id": first.message_id}, "messages": first._messages}))}
+    replayed = restore_native(row)
     assert source_message.metadata(_turn(replayed, first.message_id)) == source_message.metadata(_turn(first, first.message_id))
     lost = source_message.metadata(_turn(dataclasses.replace(first, _messages=None), first.message_id))
     assert (lost["source_message_id"], lost["source_message_rule"]) == (first.message_id, "one_of_several")
+
+
+def _row(text, message_id, **native):
+    return {"admission_id": message_id, "request_id": message_id, "seq": int(message_id), "principal_id": "U1",
+            "payload": {"text": text, "native_text_v1": {"event": {"message_id": message_id}, "source": {}, **native}}}
+
+
+def test_the_ids_change_neither_the_retry_identity_nor_the_queue_batch(monkeypatch):
+    monkeypatch.setattr("gateway.platforms.base._reply_anchor_for_event", lambda _event: "topic")
+    live = SimpleNamespace(source=SessionSource(platform=Platform.TELEGRAM, chat_id="7"))
+    plain, joined = _row("a", "501"), _row("a", "501", messages=[["500", True], ["501", True]])
+    assert retry_input(plain["payload"]) == retry_input(joined["payload"])
+    assert ingress_fingerprint(plain["payload"]) == ingress_fingerprint(joined["payload"])
+    assert session_queue_batch._native_key(live, plain) == session_queue_batch._native_key(live, joined) is not None
+
+
+def test_queued_messages_that_run_as_one_turn_are_all_named():
+    rows = [_row("a", "501"), _row("b\nc", "503", messages=[["502", True], ["503", True]])]
+    claim = session_queue_batch.compile_claim(rows[0], rows)
+    said = claim["payload"]["native_text_v1"]["messages"]
+    assert source_message.metadata({"platform": "telegram", "chat_id": "7", "messages": said}) == {
+        "source_platform": "telegram", "source_chat_id": "7", "source_message_id": "501",
+        "source_message_rule": "first", "source_message_ids": "501, 502, 503"}
+    assert "messages" not in rows[0]["payload"]["native_text_v1"]   # the committed row stays as it was
 
 
 def test_only_this_turns_own_chat_message_counts():

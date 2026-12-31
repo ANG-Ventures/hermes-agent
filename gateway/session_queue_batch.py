@@ -43,7 +43,7 @@ def _native_key(live, row):
     from types import SimpleNamespace
     from gateway.platforms.base import _reply_anchor_for_event
     anchor = _reply_anchor_for_event(SimpleNamespace(source=live.source, **native['event']))
-    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written')}
+    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written', 'messages')}
     event = {k: v for k, v in native['event'].items() if k not in ('message_id', 'platform_update_id')}
     return row['principal_id'], anchor, context, event
 
@@ -139,6 +139,13 @@ def claimed_goal_reply(row) -> tuple[tuple[int, str], ...]:
     return ((row['seq'], row['payload']['text']),)
 
 
+def _batch_messages(rows):
+    """``MessageEvent._messages`` of the turn these native rows run as: its event is the head's, its text everybody's."""
+    natives = [(r['payload']['native_text_v1'], r['payload']['text']) for r in rows]
+    return [message for native, text in natives
+            for message in native.get('messages') or [[native['event'].get('message_id'), bool(text.strip())]]]
+
+
 def compile_claim(claim, batch):
     if not claim or not batch:
         return claim
@@ -148,6 +155,8 @@ def compile_claim(claim, batch):
     if prompts:
         if any('api_text' in r['payload'].get('cli_turn_v1', {}) for r in prompts):
             payload.setdefault('cli_turn_v1', {})['api_text'] = _join(batch, api=True)
+        if all('native_text_v1' in r['payload'] for r in prompts):
+            payload['native_text_v1']['messages'] = _batch_messages(prompts)
         attachments = [r['payload']['attachments_v1'] for r in prompts if 'attachments_v1' in r['payload']]
         if attachments:
             payload['attachments_v1'] = {key: [part for item in attachments for part in item[key]]

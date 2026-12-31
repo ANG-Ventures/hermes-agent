@@ -28,7 +28,7 @@ _EVENT_FIELDS = (
 )
 # ``reply_anchor_override`` = '' is Telegram topic transfer's "do not quote the root DM" (#139136).
 _CONTEXT_FIELDS = ('auto_skill', 'channel_prompt', 'channel_context', 'reply_expected', 'reply_anchor_override',
-                   'edit_revision', 'native_reply', '_messages')
+                   'edit_revision', 'native_reply')
 # Closed metadata contract: only the keys the Baileys adapter stamps on ordinary inbound
 # (``WhatsAppAdapter._build_message_event``) cross native admission; any other key refuses.
 _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'whatsapp_from_owner'})
@@ -329,6 +329,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             envelope['event']['media_filenames'] = list(event.media_filenames)
     if spans := written.envelope_spans(event):  # not part of the retry identity (``vocabulary.retry_input``)
         envelope['written'] = spans
+    if event._messages:  # nor is this
+        envelope['messages'] = [list(message) for message in event._messages]
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}
@@ -343,6 +345,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
             legacy['native_text_v1'].pop('written', None)
+            legacy['native_text_v1'].pop('messages', None)
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
                 if row.request_id == event.message_id and row.payload == legacy:
                     return legacy
@@ -379,6 +382,8 @@ def restore_native(payload, runner=None):
                         **deepcopy(envelope['event']))
     if 'written' in envelope:
         event._written = written.from_spans(event.text, envelope['written'])
+    if 'messages' in envelope:
+        event._messages = tuple(map(tuple, envelope['messages']))
     from gateway.session_moa_turn import restore_moa_turn
     restore_moa_turn(envelope, event)
     if 'webhook_delivery' in envelope:
