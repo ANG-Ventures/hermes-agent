@@ -3,6 +3,7 @@
 real notifier tick."""
 import asyncio
 
+import pytest
 import yaml
 
 from gateway.config import Platform
@@ -310,6 +311,32 @@ def test_digest_grouped_ids_mark_repeats_and_fit():  # r142 C
     assert text.count("t_0000abcd") == 1
     huge = render([f"✔ [default] @human:apollo Kanban t_{i:08x} done{title}" for i in range(400)])
     assert len(huge) <= MAX_MESSAGE_CHARS and "✔ done 400:" in huge and " more" in huge
+
+
+@pytest.mark.parametrize("below", ["", "\nhome: session s1", "\nhome: session s1\n(notify: host load 40)"])
+@pytest.mark.parametrize("cards, titled", [(2, True), (12, True), (80, False), (400, False)])
+def test_digest_keeps_the_line_naming_the_model_that_ran(cards, titled, below):  # t_ac8c514d
+    """Every tier of a multi-card batch says which card ran on another model, in one post."""
+    from gateway.kanban_lifecycle_digest import MAX_MESSAGE_CHARS, render
+
+    title = " — " + "a long card title " * 10
+    lines = [f"✔ [default] @w Kanban t_{i:08x} done{title}\nRan on 3 hosts" for i in range(cards)]
+    ran_on = "Ran on gpt-6.2-sol instead of claude-opus-5-6 from 14:07: rate limit"
+    lines[1] += f"\n{ran_on}{below}"
+    text = render(lines)
+    assert len(text) <= MAX_MESSAGE_CHARS and "3 hosts" not in text and "home:" not in text
+    [at] = [i for i, row in enumerate(text.splitlines()) if row.endswith(ran_on)]
+    assert "t_00000001" in text.splitlines()[at - 1 if titled else at]
+
+
+def test_digest_of_an_outage_counts_the_model_lines_that_do_not_fit():  # t_ac8c514d
+    from gateway.kanban_lifecycle_digest import MAX_MESSAGE_CHARS, render
+
+    text = render([f"✔ [default] @w Kanban t_{i:08x} done — title"
+                   "\nRan on gpt-6.2-sol instead of claude-opus-5-6 from 14:07: rate limit" for i in range(60)])
+    named = text.count("Ran on gpt-6.2-sol")
+    assert named and f"+{60 - named} more ran on another model" in text
+    assert len(text) <= MAX_MESSAGE_CHARS and "t_0000003b" in text
 
 
 def _second_sub(conn, tid, chat):

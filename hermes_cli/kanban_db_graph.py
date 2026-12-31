@@ -342,6 +342,12 @@ def running_host_loops(conn: sqlite3.Connection) -> int:
         "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
 
 
+def run_events(conn: sqlite3.Connection, run_id: int, kind: str) -> "list[_kb.Event]":
+    """One run's events of one ``kind``, oldest first (``idx_events_run``: the card's other runs are not read)."""
+    return [_kb.Event.from_row(r) for r in conn.execute(
+        "SELECT * FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id", (run_id, kind))]
+
+
 def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
     return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
 

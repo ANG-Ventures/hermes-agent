@@ -549,3 +549,12 @@ def test_a_chat_that_never_accepts_is_not_asked_forever(one_board, monkeypatch, 
 
     _run_ticks(monkeypatch, Deaf(), 16)
     assert len(asked) == 12
+
+
+@pytest.mark.parametrize("kind", ["completed", "review_requested"])
+def test_the_chat_notice_names_the_model_that_really_ran(one_board, monkeypatch, kind):
+    line = "Ran on gpt-6.2-sol instead of claude-opus-5-6 from 14:07: rate limit"
+    _card((kind, {"summary": "shipped", "ran_on": line}))
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert chat.count(f"\nshipped\n{line}") == 1

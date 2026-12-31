@@ -13785,6 +13785,7 @@ def complete_task(
             have = {str(pr).lower() for pr in routed_abandon["prs"]}
             routed_abandon = dict(routed_abandon, prs=list(routed_abandon["prs"])
                                   + [pr for pr in routed_own if pr.lower() not in have])
+    from hermes_cli import kanban_ran_on as _kro   # before the write lock
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors,
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
@@ -13874,12 +13875,10 @@ def complete_task(
             )
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
+        run_summary, ran_on = _kro.add_to_handback(
+            conn, _current_run_id(conn, task_id), summary if summary is not None else result)
         run_id = _end_run(
-            conn, task_id,
-            outcome=run_outcome, status="done",
-            summary=summary if summary is not None else result,
-            metadata=metadata,
-        )
+            conn, task_id, outcome=run_outcome, status="done", summary=run_summary, metadata=metadata)
         # If complete_task was called on a never-claimed task (ready or
         # blocked → done with no run in flight), synthesize a
         # zero-duration run so the handoff fields are persisted in
@@ -13912,7 +13911,7 @@ def complete_task(
         ev_summary = _ev_lines[0][:400] if _ev_lines else ""
         completed_payload: dict = {
             "result_len": len(result) if result else 0,
-            "summary": ev_summary or None,
+            "summary": ev_summary or None, **ran_on,
         }
         if survivor:
             completed_payload["survivor"] = survivor
@@ -16613,7 +16612,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback). ``negative_result`` ({policy, match})
     is recorded in the same txn so a failed audit write rolls the transition back instead of orphaning it."""
     # _end_run needs these: loaded here, so that their import does not run under the board's write lock.
-    from hermes_cli import kanban_headroom, kanban_worker_hosts  # noqa: F401
+    from hermes_cli import kanban_headroom, kanban_ran_on, kanban_worker_hosts  # noqa: F401
     with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
@@ -16720,14 +16719,13 @@ def _request_review_txn(
             staged_copies.extend(_stage_completion_artifacts(
                 conn, task_id, metadata, now, uploaded_by="kanban_request_review",
             ))
+        run_summary, ran_on = kanban_ran_on.add_to_handback(conn, _current_run_id(conn, task_id), summary)
         run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="review_requested", status="review",
-            summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-            profile=implementer,
-        )
+            conn, task_id, outcome="review_requested", status="review", summary=run_summary,
+            metadata=metadata, synthesize=bool(summary or metadata), profile=implementer)
         _krp.record_handback(conn, task_id, metadata, run_id=run_id)
         payload: dict = {
-            "summary": _first_line(summary, 400) or None,
+            "summary": _first_line(summary, 400) or None, **ran_on,
             "implementer": implementer,
             "reviewer": reviewer,
             **(
