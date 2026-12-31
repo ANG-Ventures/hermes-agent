@@ -1319,7 +1319,9 @@ place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
-of the chat's own. If it fails, the event is run once more on the chat's model. Set
+of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
+else on the chat's provider when it lists the model, else on the provider
+`model.aliases` names for the slot. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
 
 ```yaml

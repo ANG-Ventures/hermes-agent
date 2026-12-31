@@ -415,6 +415,7 @@ def enforce_handoff(
     scope: Sequence[str],
     created_at: Optional[float],
     metadata: Optional[dict] = None,
+    scope_unread: Optional[str] = None,
 ) -> Optional[dict]:
     """Check every checkout in a worker's workspace; raise on a stale base.
 
@@ -422,7 +423,8 @@ def enforce_handoff(
     ``scratch`` and ``worktree`` workspaces are inspected: a ``dir:``
     workspace is a shared long-lived tree whose commits are not the card's.
     ``behind`` alone never refuses here -- the handoff freshness gate
-    updates a merely-behind PR on GitHub.
+    updates a merely-behind PR on GitHub. ``scope_unread``: why the card's
+    scope could not be read; every checkout measured then fails.
     """
     if not enabled() or not workspace_path or workspace_kind not in ("scratch", "worktree"):
         return None
@@ -434,6 +436,10 @@ def enforce_handoff(
     checked = [r for r in reports if not r.skipped]
     if not checked:
         return None
+    if scope_unread:
+        for r in checked:
+            r.failures.append(f"the card's declared scope cannot be read here ({scope_unread}), so these files were "
+                              "not checked against it; repair this Python environment (markdown-it-py)")
     failed = [r for r in checked if not r.ok]
     summary = {
         "checked": [
@@ -471,7 +477,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--json", action="store_true")
 
 
-def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
+def _task_scope(task_id: str, given: Sequence[str] = ()) -> tuple[list[str], Optional[float]]:
+    """Raises when the card's text cannot be read: an empty scope would say that nothing is out of it.
+    ``given``: the scope the caller named instead, so the text is not read."""
+    recorded = None
     mode = record_switch.mode("attrs")
     try:
         from hermes_cli import kanban_db as kb
@@ -489,8 +498,7 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
                     scope = [] if paths == ["any"] else paths
                     if mode == "on":
                         return scope, task.created_at
-                    if set(scope) != set(kb.card_declared_scope(task.body)[0]):
-                        attrs.differs("scope_path", task_id)
+                    recorded = set(scope)
         finally:
             conn.close()
     except Exception as exc:  # board unreachable: measure without card context
@@ -500,13 +508,18 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
         return [], None
     if task is None:
         return [], None
-    return kb.card_declared_scope(task.body)[0], task.created_at
+    if given:
+        return list(given), task.created_at
+    scope = kb.card_declared_scope(task.body)[0]
+    if recorded is not None and recorded != set(scope):
+        attrs.differs("scope_path", task_id)
+    return scope, task.created_at
 
 
 def run(args: argparse.Namespace) -> int:
     scope, since = list(args.scope), None
     if args.task:
-        task_scope, since = _task_scope(args.task)
+        task_scope, since = _task_scope(args.task, scope)
         scope = scope or task_scope
     root = Path(args.path).resolve()
     repos = [root] if (root / ".git").exists() else workspace_checkouts(root)
