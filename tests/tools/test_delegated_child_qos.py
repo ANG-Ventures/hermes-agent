@@ -162,7 +162,7 @@ NORMAL = ["/bin/bash", "-c", "echo hi"]
 CARD_EVENT, SESSION_ASK = {"event_id": 7, "task_id": "t_1"}, {"asker_sid": "s1", "task_id": ""}
 
 
-@pytest.mark.parametrize("value", [None, False, "off", ["on"]])
+@pytest.mark.parametrize("value", [None, False, "off", ""])
 def test_key_off_leaves_a_helpers_command_line_as_it_was(darwin, wake_path, helper_key, monkeypatch, tmp_path, value):
     helper_key(value)
     assert _started_by(CARD_EVENT, lambda: _bash_argv(monkeypatch, tmp_path)) == BACKGROUND
