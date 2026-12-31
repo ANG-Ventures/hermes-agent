@@ -357,11 +357,11 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     runs: a second /undo or /yolo does harm, so a command is run at most once."""
     if (storing := getattr(event, "_hermes_storing", None)) is not None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
-    if getattr(event, "_hermes_missed", False):
-        return await tell_missed(runner, adapter, event)
     if not stays_until_answered(runner, event):
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
         return await adapter.handle_message(event)
+    if getattr(event, "_hermes_missed", False):
+        return await tell_missed(runner, adapter, event)
     state = kept(runner)
     if event.get_command():
         from gateway.fork_ext.restart_followups import acknowledge_followup

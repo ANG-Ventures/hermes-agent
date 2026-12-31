@@ -433,6 +433,8 @@ def _write(final: Path, content: Any) -> Optional[Path]:
         return final
     except Exception:
         logger.debug("restart follow-up spool write failed", exc_info=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
         return None
 
 

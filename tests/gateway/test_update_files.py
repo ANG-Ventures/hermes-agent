@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.drain_notice import SETTLE_POLL_S, kept, nobody_was_told
+from gateway.drain_notice import SETTLE_POLL_S, _InWork, hand_over, kept, nobody_was_told
 from gateway.fork_ext import restart_followups as rf
 from gateway.inbound_record import mark_merged
 from gateway.platforms.base import MessageEvent
@@ -291,6 +291,23 @@ async def test_a_refusal_the_chat_did_not_get_leaves_the_file(home, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("told", ["queued", "refused", "a bot is told nothing"])
+async def test_only_a_refusal_the_chat_got_counts_as_a_reply(home, monkeypatch, told):
+    """A replayed message that is told "queued" still waits for its turn: its file must outlive this process."""
+    life = await _life(home, notices=True)
+    life.drain()
+    event = MessageEvent(text="hello", source=_source(), message_id="hello")
+    work = kept(life.runner).in_work["stored"] = _InWork(event, life.adapter, set())
+    event._followup_files = ("stored",)
+    event.source.is_bot = told == "a bot is told nothing"
+    monkeypatch.setattr("gateway.run_busy.queues_in_drain", lambda *a: told == "queued")
+    await life.runner._send_busy_drain_notice(event, life.runner._session_key_for_source(event.source), "queue")
+    assert len(life.sent) == (0 if event.source.is_bot else 1)
+    assert work.replied is (told == "refused")
+    kept(life.runner).in_work.clear()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("killed", [False, True], ids=["stored", "killed-between-the-writes"])
 async def test_a_message_the_spool_took_over_is_answered_once(home, killed):
     first = await _life(home, notices=False)
@@ -379,6 +396,17 @@ async def test_a_possible_answer_to_an_open_question_is_not_replayed(home, monke
     await life.receive(1, "long")
     assert _on_disk(home) == []
     life.hold.set()
+
+
+@pytest.mark.asyncio
+async def test_a_missed_message_that_was_no_update_goes_to_the_adapter_where_notices_are_on(home):
+    """As without the switch: only a chat with restart notices off, or an update's message, gets ``MISSED``."""
+    life = await _life(home, notices=True)
+    event = MessageEvent(text="hello", source=_source(), message_id="hello")
+    event._hermes_missed, event._followup_files = True, (str(home / "gone.json"),)
+    await hand_over(life.runner, life.adapter, event)
+    await life.answered("hello")
+    assert life.sent == ["answer to hello"]
 
 
 # ---- limits ----

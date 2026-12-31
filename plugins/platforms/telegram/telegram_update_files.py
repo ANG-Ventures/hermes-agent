@@ -47,9 +47,13 @@ class TelegramUpdateFilesMixin:
         files = self._update_files = UpdateFiles(runner, self, self._update_receipt_dir, bot_id, self._held_update_files)
         fed: set[int] = set()
         for work, data, late in await files.leftovers():
-            update = Update.de_json(data, self._bot)
-            if late:
-                await files.too_late(work, self._leftover_event(update, told=True))
+            try:
+                update = Update.de_json(data, self._bot)
+                if late:
+                    await files.too_late(work, self._leftover_event(update, told=True))
+                    continue
+            except Exception:  # health: allow BLE001 -- one bad file must not keep the bot offline
+                await files.unusable(work)
                 continue
             # Received while a gateway polled: only a command is too old to run, as after any other start.
             self._fetch_cutoffs[update.update_id] = time.time()
@@ -116,7 +120,11 @@ class TelegramUpdateFilesMixin:
         return leftover, False
 
     async def _leftover_answered(self: Any, files: UpdateFiles, work: OpenUpdate, update: Update) -> bool:
-        event = self._leftover_event(update)
+        try:
+            event = self._leftover_event(update)
+        except Exception:  # health: allow BLE001 -- nobody can tell, so it is offered
+            logger.warning("[%s] No look for the answer to update %s", self.name, update.update_id, exc_info=True)
+            return False
         return event is not None and await files.answered(work, event)
 
     def _leftover_event(self: Any, update: Update, *, told: bool = False) -> Any:

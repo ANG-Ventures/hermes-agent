@@ -203,7 +203,18 @@ class UpdateFiles:
 
     async def answered(self, work: OpenUpdate, event: Any) -> bool:
         """The model took the message up before the other process died: it was answered, or the resume does it."""
-        return await asyncio.to_thread(_taken, self.runner, work.path, {self._route(event)}, event)
+        work.entering += 1  # it is in no lane yet, and a long transcript takes longer than two looks of the sweep
+        try:
+            return await asyncio.to_thread(_taken, self.runner, work.path, {self._route(event)}, event)
+        finally:
+            work.entering -= 1
+
+    async def unusable(self, work: OpenUpdate) -> None:
+        """It cannot be made a message of: set aside, or it would fail every start."""
+        logger.warning("unanswered update %s could not be taken up; set aside", Path(work.path).name, exc_info=True)
+        self.state.updates.pop(work.path, None)
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(spool.set_aside, work.path, ".bad")
 
     async def too_late(self, work: OpenUpdate, event: Optional[Any]) -> None:
         """Set aside, and the chat is told once (``drain_notice.tell_missed``); *event* is
@@ -232,14 +243,20 @@ def _park(state: Any, path: str) -> None:
 
 
 async def forget(state: Any, path: str) -> None:
-    if state.updates.pop(path, None) is not None:
+    if path in state.updates:
         await asyncio.to_thread(spool.acknowledge_followup, path)
+        state.updates.pop(path, None)
 
 
 def _taken(runner: Any, path: str, routes: set[str], event: Any) -> bool:
+    """The transcript shows that the model took the message up. One that cannot be read shows nothing."""
     # An edit has the id of the message it changes: only the file's own id tells the two apart.
     message_id = None if getattr(event, "edit_revision", None) else getattr(event, "message_id", None)
-    return any(drain_notice._taken_up(runner, r, drain_notice.followup_id(path), message_id) for r in routes)
+    try:
+        return any(drain_notice._taken_up(runner, r, drain_notice.followup_id(path), message_id) for r in routes)
+    except Exception:  # health: allow BLE001 -- whatever failed: answered twice, and marked so, beats lost
+        logger.warning("no look into the transcript for %s; it counts as unanswered", Path(path).name, exc_info=True)
+        return False
 
 
 def offered_again(event: Any) -> bool:

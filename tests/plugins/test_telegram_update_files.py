@@ -3,6 +3,7 @@ what is dispatched again after a kill, and that no buffer of the adapter is take
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -199,3 +200,60 @@ async def test_a_preparation_that_fails_leaves_the_file(monkeypatch):
         await _fetch(adapter, _raw(1))
         await app.process_update(update(app.bot, 1))
         assert not delivered and list(files.state.parked) and _on_disk(adapter) == [1]
+
+
+async def _killed_with(monkeypatch, *raw):
+    """A process fetched these and died before it dispatched one."""
+    async with connected(monkeypatch, extra=SWITCH) as (adapter, _app, _delivered):
+        await _open(adapter)
+        await _fetch(adapter, *raw)
+        kept(adapter.gateway_runner).sweeping.cancel()
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_leaves_a_leftover_whose_answer_is_still_looked_for(monkeypatch):
+    await _killed_with(monkeypatch, _raw(1))
+
+    def _long_transcript(*args):
+        time.sleep(SETTLE_POLL_S * 4)  # health: allow HX013 -- in a thread, over several looks of the sweep
+        return False
+
+    monkeypatch.setattr("gateway.drain_notice._taken_up", _long_transcript)
+    async with connected(monkeypatch, extra=SWITCH) as (adapter, _app, delivered):
+        await _open(adapter)
+        assert [(len(e._update_files), e._maybe_answered) for e in delivered] == [(1, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["gateway.drain_notice._taken_up", "the event"])
+async def test_a_leftover_that_cannot_be_looked_up_is_offered(monkeypatch, broken):
+    await _killed_with(monkeypatch, _raw(1))
+
+    def _fail(*args, **kw):
+        raise RuntimeError("database is locked")
+
+    if broken != "the event":
+        monkeypatch.setattr(broken, _fail)
+    async with connected(monkeypatch, extra=SWITCH) as (adapter, _app, delivered):
+        if broken == "the event":
+            monkeypatch.setattr(adapter, "_leftover_event", _fail)
+        await _open(adapter)
+        assert [(e.text, len(e._update_files), e._maybe_answered) for e in delivered] == [("hello", 1, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_a_leftover_the_library_cannot_parse_does_not_stop_the_start(monkeypatch, caplog, late):
+    broken = _raw(1)
+    del broken["message"]["date"]
+    await _killed_with(monkeypatch, broken, _raw(2))
+    async with connected(monkeypatch, extra=SWITCH) as (adapter, _app, delivered):
+        if late:
+            monkeypatch.setattr("gateway.fork_ext.restart_followups.MAX_REPLAY_AGE_S", -1)
+            monkeypatch.setattr("gateway.update_files.UpdateFiles.too_late", AsyncMock())
+        files = await _open(adapter)
+        assert [e.text for e in delivered] == ([] if late else ["hello"])
+        assert [p.name.split("-")[2] for p in files.directory.glob("*.bad")] == ["1.bad"]
+        assert caplog.text.count("could not be taken up") == 1
+        if not late:
+            assert await files.leftovers() == []  # a reconnect does not meet it again

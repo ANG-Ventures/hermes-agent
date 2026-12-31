@@ -2284,9 +2284,9 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
-        if (notice := drain_notice(self, event, "drain_queued" if queued else "drain_rejected")) and (
-                (sent := await self._send_busy_reply(event, adapter, notice.text)) is None or sent.success):
-            replied(self, event)
+        notice = drain_notice(self, event, "drain_queued" if queued else "drain_rejected")
+        if notice and (sent := await self._send_busy_reply(event, adapter, notice.text)) and sent.success and not queued:
+            replied(self, event)  # not a bot's message: that one is told nothing (None)
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
     # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.
