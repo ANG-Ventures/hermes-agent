@@ -170,6 +170,32 @@ def test_deadman_suppressions_are_one_item_per_session_naming_its_cards(tmp_path
     assert CARDS[3] in text and CARDS[0] not in text
 
 
+def test_a_stuck_deadman_filing_does_not_hold_a_wake_refusal(tmp_path, monkeypatch):
+    home = _fake_fleet_root(tmp_path)
+    lib = home.parents[1] / "scripts" / "lib" / "agent_inbox.py"
+    lib.write_text(lib.read_text() + (
+        "import threading\n_get = Inbox.get\n"
+        "def _stuck(self, iid):\n    threading.inbox_read.set()\n    threading.inbox_free.wait(10)\n"
+        "    return _get(self, iid)\n"
+        "Inbox.get = _stuck\n"))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    reading, free = threading.Event(), threading.Event()
+    monkeypatch.setattr(threading, "inbox_read", reading, raising=False)
+    monkeypatch.setattr(threading, "inbox_free", free, raising=False)
+    record_deadman_suppression("agent:main:x", CARDS[0])
+    try:
+        assert reading.wait(10)
+        before = set(threading.enumerate())
+        record_wake_refusal("agent:main:y", 3, 3, MessageEvent(text="wake"))
+        for thread in set(threading.enumerate()) - before:
+            thread.join(5)
+        calls = home.parents[1] / "state" / "agent-inbox" / "calls.jsonl"
+        assert calls.exists() and "cannot take wakes" in calls.read_text()
+    finally:
+        free.set()
+    assert len(_inbox_calls(home)) == 2
+
+
 @pytest.mark.asyncio
 async def test_cap_refusal_files_one_inbox_item_per_episode(tmp_path, monkeypatch):
     """t_fae510f4: a full PERSON queue no longer refuses wakes (they have their own budget), and past

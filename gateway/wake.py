@@ -12,6 +12,7 @@ on transient errors) so callers can rewind cursors / retry instead of silently l
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 from typing import Any, Callable, Optional
@@ -73,14 +74,15 @@ class StoredRouteUnread(WakeRefused):
 
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 _SUPPRESSED_CARDS = "Cards held back since this item opened: "
-_inbox_filing = threading.Lock()   # a text that adds to its open item: read and record are one step
+_suppression_filing = threading.Lock()   # its text adds to the open item: read and record are one step
 
 
-def _file_in_agent_inbox(what: str, build_text: Callable[[Any, Any], str]) -> None:
+def _file_in_agent_inbox(what: str, build_text: Callable[[Any, Any], str],
+                         lock: contextlib.AbstractContextManager = contextlib.nullcontext()) -> None:
     """File one agent-inbox item, on its own thread: the callers run on the event loop, and the library is loaded and
     the inbox read and written with plain file I/O (over 20 s on 2026-12-31, t_ab37987a). *build_text* gets the
-    library and the inbox. Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate
-    does; no fleet root or any error only logs (fail open)."""
+    library and the inbox; *lock* is held over it and the record. Loads ``scripts/lib/agent_inbox.py`` from the
+    fleet root the way the cron #alerts gate does; no fleet root or any error only logs (fail open)."""
     def _file() -> None:
         try:
             from pathlib import Path
@@ -92,7 +94,7 @@ def _file_in_agent_inbox(what: str, build_text: Callable[[Any, Any], str]) -> No
                 logger.warning("%s not filed: no agent inbox library", what)
                 return
             inbox = lib.Inbox(lib.inbox_dir(root))
-            with _inbox_filing:
+            with lock:
                 item = inbox.record(WAKE_REFUSAL_PRODUCER, "warn", build_text(lib, inbox))
             logger.warning("%s: agent inbox item %s", what, item.get("id"))
         except Exception as exc:
@@ -138,7 +140,7 @@ def record_deadman_suppression(session_key: str, card: str) -> None:
                       if line.startswith(_SUPPRESSED_CARDS)), [])
         return render(list(dict.fromkeys([*named, card])))
 
-    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", _text)
+    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", _text, _suppression_filing)
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
