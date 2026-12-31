@@ -229,9 +229,20 @@ def test_a_row_moved_from_a_held_session_stays_held_where_it_is_admitted(backend
     assert move(wake)[1] and left() == ["other"]
     assert move(other)[1] and left() == []  # a request id the source's hold does not name is not held
     assert store.admissions.get(admission_id=wake.admission_id).outcome == "cancelled"
-    # CONTRACT: a row no longer queued does not move, and nothing is admitted for it.
+    # CONTRACT: a row no longer queued does not move.
     with pytest.raises(AuthorityRefusal, match="^stale_generation$"):
-        move(replace(other, request_id="again"))
+        move(other)
+    # CONTRACT: ``moves`` cancels only this principal's same request on another session; nothing is admitted otherwise.
+    mine = _admit(store, epoch, "mine")
+    theirs, _ = store.admissions.admit(epoch=epoch, principal_id="someone-else", session_id=SESSION, request_id="theirs",
+                                       payload={"text": "theirs"})
+    for row in (replace(mine, request_id="again"), theirs):
+        with pytest.raises(AuthorityRefusal, match="^admission_conflict$"):
+            move(row)
+    with pytest.raises(AuthorityRefusal, match="^admission_conflict$"):
+        store.admissions.admit(epoch=epoch, principal_id=PRINCIPAL, session_id=SESSION, request_id="mine",
+                               payload={"text": "mine"}, moves=mine.admission_id)
+    assert left() == ["mine", "theirs"]
     assert store.admissions.queue_hold(session_id="sess-hold-new") == frozenset({"wake"})
     assert [row.request_id for row in store.admissions.list(session_id="sess-hold-new")] == ["wake", "other"]
     with pytest.raises(AuthorityRefusal, match="^queue_held$"):

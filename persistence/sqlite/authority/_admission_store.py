@@ -124,7 +124,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 check_replaced_input(conn, replaces.admission_id,
                                      replacement_binding(principal_id, session_id, request_id))
             if moves is not None:
-                _leave_queue(conn, moves)
+                _leave_queue(conn, moves, principal_id, session_id, request_id)
             return _row(old), False
         queue = queued_rows(conn, session_id)
         queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
@@ -151,7 +151,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         for previous in (*named, *coalesced):
             inherit_hold(conn, session_id, previous, request_id)
         conn.executemany(_CANCEL_QUEUED, [(previous,) for previous in coalesced])
-        if moves is not None and request_id in held_requests(conn, _leave_queue(conn, moves)):
+        if moves is not None and request_id in held_requests(
+                conn, _leave_queue(conn, moves, principal_id, session_id, request_id)):
             add_held(conn, session_id, (request_id,))
         kept = resumes_hold and resume_hold(conn, session_id)
         admission_id = uuid.uuid4().hex
@@ -176,9 +177,12 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     return holder._execute_write(write)
 
 
-def _leave_queue(conn, admission_id):
-    """Cancel the queued row that moves to another session in this write; the session it leaves."""
+def _leave_queue(conn, admission_id, principal_id, session_id, request_id):
+    """Cancel the queued row that moves to *session_id* in this write; the session it leaves. Only the same principal's
+    same request moves, and only from another session: any other row is not this input's to cancel."""
     row = _admission(conn, admission_id)
+    if (row['principal_id'], row['request_id']) != (principal_id, request_id) or row['target_session_id'] == session_id:
+        raise AuthorityRefusal('admission_conflict')
     if row['status'] != 'queued':
         raise AuthorityRefusal('stale_generation')
     conn.execute(_CANCEL_QUEUED, (admission_id,))

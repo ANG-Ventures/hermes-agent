@@ -43,9 +43,11 @@ def best_effort(conn, what, write):
 #: Queue reads that ran without ``admission_facts``; the first is logged as a warning.
 read_failures = 0
 
-#: What stands in for ``admission_facts`` while it cannot be read: no row has facts, as with the switch off.
-_NO_FACTS = """(SELECT NULL AS admission_id, NULL AS author_kind, NULL AS wake_kind, NULL AS coalesce_key, NULL AS rank
-                WHERE 0)"""
+#: What every queue read joins. All name the same columns, so a lost one fails them all and they agree on the order: a
+#: claim checks the head and the batch in separate reads, and two orders would refuse the same batch forever.
+_FACTS = "(SELECT admission_id, author_kind, coalesce_key, rank FROM admission_facts)"
+#: What stands in for it while it cannot be read: no row has facts, as with the switch off.
+_NO_FACTS = "(SELECT NULL AS admission_id, NULL AS author_kind, NULL AS coalesce_key, NULL AS rank WHERE 0)"
 
 
 def with_facts(read):
@@ -54,7 +56,7 @@ def with_facts(read):
     A damaged page is the file's problem, not this table's: it is raised, and the store halts its writes on it."""
     global read_failures
     try:
-        return read("admission_facts")
+        return read(_FACTS)
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:  # that is "no such table" or "no such column"
             raise

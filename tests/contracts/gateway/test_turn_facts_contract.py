@@ -5,6 +5,7 @@ import re
 import pytest
 
 from persistence import SessionId
+from persistence.authority.admissions import claim_order
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import PersistenceError
 
@@ -340,8 +341,9 @@ def test_an_unreadable_record_table_costs_the_record_not_the_turn(backend, scope
     assert _settle(store, epoch, claim).status == "terminal"
 
 
-@pytest.mark.parametrize("damage", ["DROP TABLE admission_facts", "ALTER TABLE admission_facts DROP COLUMN rank"],
-                         ids=["lost", "misshapen"])
+@pytest.mark.parametrize("damage", ["DROP TABLE admission_facts", "ALTER TABLE admission_facts DROP COLUMN rank",
+                                    "ALTER TABLE admission_facts RENAME COLUMN coalesce_key TO gone"],
+                         ids=["lost", "no-rank", "no-key"])
 def test_an_unreadable_author_table_costs_the_order_not_the_queue(backend, scope_a, damage):
     """Without who wrote what, the queue runs in admission order."""
     store = backend.open(scope_a)
@@ -356,6 +358,14 @@ def test_an_unreadable_author_table_costs_the_order_not_the_queue(backend, scope
     store.holder()._execute_write(lambda conn: conn.execute(damage))
     assert [row.author_kind for row in store.admissions.list(session_id="s")] == [None, None]
     _admit(store, epoch, "later", "person")
+    # The head and the batch are checked in separate reads: unless they agree on the order, a batch is refused forever.
+    rows = sorted(store.admissions.list(session_id="s"), key=lambda row: claim_order(
+        intent=row.intent, author_kind=row.author_kind, rank=row.rank, seq=row.seq))
+    claim = store.admissions.claim(epoch=epoch, session_id="s", head=rows[0].admission_id, batch=(rows[1].admission_id,))
+    assert claim and [claim.request_id, claim.batch[0].request_id] == ["wake", "hello"]
+    store.admissions.return_claim(epoch=epoch, admission_id=claim.admission_id, generation=claim.generation,
+                                  queued_owner_epoch=claim.queued_owner_epoch,
+                                  batch={row.admission_id: row.queued_owner_epoch for row in claim.batch})
     ran = []
     while claim := store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person"):
         ran.append(claim.request_id)

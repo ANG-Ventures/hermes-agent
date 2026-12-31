@@ -446,12 +446,12 @@ async def test_a_full_queue_of_wakes_moves_whole_beside_a_new_one(tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('switch', ['off', 'on'])
-@pytest.mark.parametrize('refusal', ['drain', 'store'])
+@pytest.mark.parametrize('refusal', ['drain', 'store', 'busy'])
 async def test_a_wake_whose_move_meets_a_refusal_is_not_lost(tmp_path, monkeypatch, switch, refusal):
     """A restart that begins during ``/new`` does not strand the queued wakes on the closed conversation, where no drain
-    runs them; a move the store refuses leaves its wake queued and does not stop the next one."""
+    runs them; a move the store refuses or fails leaves its wake queued and does not stop the next one."""
     from gateway.session_automation import move_route_wakes
-    from persistence.core.errors import AuthorityRefusal
+    from persistence.core.errors import AuthorityRefusal, TransientStoreError
     db, authority = _authority(tmp_path, monkeypatch)
     seed_session(authority.persistence, 's2', 'test')
     _switch(tmp_path, switch)
@@ -470,7 +470,8 @@ async def test_a_wake_whose_move_meets_a_refusal_is_not_lost(tmp_path, monkeypat
 
             def refuse_the_first(**kwargs):
                 if kwargs['request_id'] == wakes[0]:
-                    raise AuthorityRefusal('admission_conflict')
+                    raise (AuthorityRefusal('admission_conflict') if refusal == 'store'
+                           else TransientStoreError('the store stayed busy', reason='busy'))
                 return admit(**kwargs)
             monkeypatch.setattr(admissions, 'admit', refuse_the_first)
         await move_route_wakes(_route_runner(authority), 'route', 's')

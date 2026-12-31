@@ -110,7 +110,7 @@ class AdmitMixin:
                     if saved is None or json.loads(saved) != replaces.admission_id:
                         raise AuthorityRefusal("admission_conflict")
                 if moves is not None:
-                    self._leave_queue(authority, moves)
+                    self._leave_queue(authority, moves, principal_id, session_id, request_id)
                 return rows.record(old), False
             queue = turn_facts.queued_rows(self._tables(), authority, session_id)
             depth = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
@@ -126,7 +126,7 @@ class AdmitMixin:
             for previous in (*named, *coalesced):
                 if rows.admission(authority, previous)["request_id"] in held:
                     rows.add_held(authority, session_id, (request_id,))
-            if moves is not None and request_id in rows.held_requests(authority, self._leave_queue(authority, moves)):
+            if moves is not None and request_id in rows.held_requests(authority, self._leave_queue(authority, moves, principal_id, session_id, request_id)):
                 rows.add_held(authority, session_id, (request_id,))
             for previous in coalesced:
                 authority["admissions"][previous].update(status="terminal", outcome="cancelled")
@@ -155,9 +155,11 @@ class AdmitMixin:
             return rows.record(row), True
 
     @staticmethod
-    def _leave_queue(authority: dict[str, Any], admission_id: str) -> str:
+    def _leave_queue(authority: dict[str, Any], admission_id: str, principal_id: str, session_id: str, request_id: str) -> str:
         """Cancel the queued row that moves to another session; the session it leaves."""
         row = rows.admission(authority, admission_id)
+        if (row["principal_id"], row["request_id"]) != (principal_id, request_id) or row["target_session_id"] == session_id:
+            raise AuthorityRefusal("admission_conflict")
         if row["status"] != "queued":
             raise rows.stale("admission", admission_id)
         row.update(status="terminal", outcome="cancelled")

@@ -16,7 +16,7 @@ from gateway import session_queue_hold
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import AdmissionHold, GateRefusal
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, PersistenceError
 from session_rules.automation import admits_identity, automation_descriptor as _descriptor, encode_completion_identity
 
 logger = logging.getLogger(__name__)
@@ -914,10 +914,10 @@ async def move_route_wakes(runner, session_key, old_session_id):
         try:
             await tracked_write(authority, readmit, then=readmitted, ordered=True,
                                 after=partial(authority._schedule_admitted, new))
-        except AuthorityRefusal as exc:
-            if exc.reason != 'stale_generation':  # claimed meanwhile: it runs where it is
-                logger.warning('Wake %s stays queued on the closed session %s: its move to %s was refused (%s)',
-                               row.request_id, old.session_id, new.session_id, exc.reason)
+        except PersistenceError as exc:  # a refusal, or a store that failed: the reset and the next wake go on
+            if not (isinstance(exc, AuthorityRefusal) and exc.reason == 'stale_generation'):  # that one runs where it is
+                logger.warning('Wake %s stays queued on the closed session %s: its move to %s failed (%r)',
+                               row.request_id, old.session_id, new.session_id, exc)
 
 
 def _local_owner(authority, session_key):
