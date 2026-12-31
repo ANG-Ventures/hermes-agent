@@ -69,7 +69,8 @@ class _Copy:
                            and (row.get("model_config") or {}).get("_delegate_from") is None)
         self.written = 0
         self.claim: Optional[str] = None
-        self.parents_place: dict[str, Any] = {}  # as the last step that found the parent read it
+        # The caller's, until a step finds the parent and reads its own.
+        self.parents_place = {key: row.pop(key, None) for key in ("cwd", "git_repo_root")} if row.get("parent_session_id") else {}
 
     def step(self, conn) -> tuple[int, Optional[str]]:
         """Write messages for ``STEP_S`` seconds, and the session after the last one -> what the commit makes true."""

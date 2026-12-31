@@ -446,6 +446,8 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         if parent not in self._table(self._backend.scope) and parent in authority_state(self._backend, self._backend.scope).snapshot["retired"]:
             marker = {name: parent for name in [_MARKER_BY_KIND.get(spec.lineage_kind)] if name}
             spec = replace(spec, parent_session_id=None, lineage_kind=SessionLineageKind.NONE, model_config={**(spec.model_config or {}), **marker})
+        elif parent:
+            spec = replace(spec, cwd=None, git_repo_root=None)
         self.create(spec)
         self._backend.messages.replace_transcript(spec.session_id, messages, ReplaceMode.DESTRUCTIVE)
         return SessionId(spec.session_id)

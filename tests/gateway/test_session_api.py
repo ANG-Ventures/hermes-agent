@@ -18,7 +18,7 @@ from gateway.platforms.api_server import APIServerAdapter
 from gateway.session_ingress_media import native_inputs_root
 from hermes_constants import get_hermes_home
 from persistence.conversation.messages import NewMessage, ReplaceMode
-from persistence.conversation.sessions import RuntimeLock
+from persistence.conversation.sessions import NewSession, RuntimeLock
 from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
 from session_retention import collect_retired_media
@@ -361,20 +361,28 @@ async def test_a_source_deleted_while_its_fork_is_written_leaves_the_fork_whole(
 
 
 @pytest.mark.asyncio
-async def test_a_source_deleted_before_its_messages_are_read_is_not_found(adapter, session_db, monkeypatch):
-    seed_session(session_db, "src", "api_server")
+@pytest.mark.parametrize("before_the_read", [True, False])
+async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session_db, monkeypatch, before_the_read):
+    session_db.sessions.create(NewSession(session_id="src", source="api_server", cwd="/work/heron/sub", git_repo_root="/work/heron"))
     session_db.messages.append("src", NewMessage(role="user", content="hello"))
     messages = api_server_store.adapter_persistence(adapter).messages
     read = messages.read_transcript
 
-    def deleted_first(session_id, *args):
+    def read_and_deleted(session_id, *args):
+        rows = None if before_the_read else read(session_id, *args)
         session_db.sessions.delete(session_id, media_root=str(get_hermes_home() / "media"))
-        return read(session_id, *args)
-    monkeypatch.setattr(messages, "read_transcript", deleted_first)
-    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
-        resp = await cli.post("/api/sessions/src/fork", json={"id": "fk"})
-        assert (resp.status, (await resp.json())["error"]["code"]) == (404, "session_not_found")
-    assert session_db.sessions.get("fk") is None
+        return read(session_id, *args) if rows is None else rows
+    with monkeypatch.context() as patched:
+        patched.setattr(messages, "read_transcript", read_and_deleted)
+        async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+            resp = await cli.post("/api/sessions/src/fork", json={"id": "fk"})
+            answer = await resp.json()
+    fork = session_db.sessions.get("fk")
+    if before_the_read:
+        assert (resp.status, answer["error"]["code"], fork) == (404, "session_not_found", None)
+        return
+    assert (resp.status, fork.parent_session_id, fork.cwd, fork.git_repo_root) == (201, None, "/work/heron/sub", "/work/heron")
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == ["hello"]
 
 
 @pytest.mark.asyncio

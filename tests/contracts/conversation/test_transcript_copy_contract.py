@@ -319,17 +319,19 @@ def test_a_create_with_a_transcript_refuses_a_taken_or_retired_id(backend, scope
 
 
 def test_a_fork_of_a_parent_deleted_since_it_was_read_equals_one_made_before_the_delete(backend, scope_a):
-    _create(backend, scope_a, SOURCE)
     store = backend.open(scope_a)
+    store.sessions.create(NewSession(session_id=SOURCE, source="cli", cwd="/moved/to", git_repo_root="/moved"))
     said = [msg("carry", 0), msg("reply", 1, role="assistant")]
 
     def forked(name: str) -> SessionId:
         return store.sessions.create_with_transcript(NewSession(
-            session_id=SessionId(name), source="cli", parent_session_id=SOURCE, lineage_kind=SessionLineageKind.BRANCH), said)
+            session_id=SessionId(name), source="cli", parent_session_id=SOURCE, lineage_kind=SessionLineageKind.BRANCH,
+            cwd="/read/first", git_repo_root="/read"), said)
     before = forked("copy-before")
     store.sessions.delete(SOURCE, media_root=MEDIA_ROOT)
     after = forked("copy-after")
 
     rows = [store.sessions.get(sid) for sid in (before, after)]
     assert [(row.parent_session_id, row.lineage_kind, row.branched_from) for row in rows] == [(None, SessionLineageKind.BRANCH, SOURCE)] * 2
+    assert [(row.cwd, row.git_repo_root) for row in rows] == [("/moved/to", "/moved"), ("/read/first", "/read")]
     assert [r.content for r in _all(backend, scope_a, after)] == ["carry", "reply"]
