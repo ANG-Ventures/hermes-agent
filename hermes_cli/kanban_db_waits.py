@@ -405,7 +405,25 @@ MARKER_RE = re.compile(
 )
 _PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
 _LINE_LEAD = " \t`*>-"
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")   # closed by a run of the same length
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)   # closed by a run of the same length
+
+
+def _joined(above: str, below: str) -> bool:
+    """Whether two lines are of one paragraph. A code span can run on from one to the other, never past that."""
+    if any(not line.strip() or _FENCE.match(line) or _OWN_BLOCK.fullmatch(line.rstrip()) for line in (above, below)):
+        return False
+    return not _ITEM.match(below) and above.lstrip().startswith(">") == below.lstrip().startswith(">")
+
+
+def _in_code_span(text: str, at: int) -> bool:
+    lines = text.split("\n")
+    first = last = text.count("\n", 0, at)
+    while first and _joined(lines[first - 1], lines[first]):
+        first -= 1
+    while last + 1 < len(lines) and _joined(lines[last], lines[last + 1]):
+        last += 1
+    at -= sum(len(line) + 1 for line in lines[:first])
+    return any(span.start() < at < span.end() for span in _CODE_SPAN.finditer("\n".join(lines[first:last + 1])))
 
 
 def declares(m: re.Match) -> bool:
@@ -416,7 +434,7 @@ def declares(m: re.Match) -> bool:
         return True
     if m[1] or tail.strip(" \t\r*_"):
         return False
-    return not any(span.start() < len(head) < span.end() for span in _CODE_SPAN.finditer(head + m[0]))
+    return not _in_code_span(m.string, m.start())
 
 
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
@@ -441,7 +459,10 @@ def _markers(text):
     """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks, and None for a
     line of other words, which ends a list."""
     fence, item, opens = None, 0, True   # item: where the text of the open list item starts; opens: code may start here
-    for line in textwrap.dedent((text or '').expandtabs(4)).splitlines():
+    lines = textwrap.dedent((text or '').expandtabs(4)).splitlines()
+    text, end = '\n'.join(lines), -1
+    for line in lines:
+        start, end = end + 1, end + 1 + len(line)   # where the line stands in ``text``
         mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
@@ -467,12 +488,12 @@ def _markers(text):
         if inner.lstrip().startswith('>'):
             continue
         found = False
-        for m in MARKER_RE.finditer(line):
+        for m in MARKER_RE.finditer(text, start, end):
             if declares(m):
                 found = True
-                before = line[bullet.end() if bullet else 0:m.start(1)]
-                yield (_unwrap(m[1], before), _unwrap(line[m.start(1):].strip(), before),
-                       not line[:m.start()].strip(_LINE_LEAD))
+                before = text[start + (bullet.end() if bullet else 0):m.start(1)]
+                yield (_unwrap(m[1], before), _unwrap(text[m.start(1):end].strip(), before),
+                       not text[start:m.start()].strip(_LINE_LEAD))
         if not found:
             yield None
 
@@ -678,13 +699,14 @@ def _declared_turn(current, spec, reroute):
 def _was_reviewed(conn, task_id, since):
     """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
     # A changes request leaves from the reviewer's run: only its event says that the review ended. A send-back also
-    # reaches a card that no review has let go: one in flight, or one still waiting for its first review.
-    return conn.execute("WITH said AS (SELECT kind,json_extract(payload,'$.delivery') AS delivery FROM task_events "
+    # reaches a card that no review has let go: one in flight, or one still waiting for its first review. It ends only
+    # a review that the card had left by then.
+    return conn.execute("WITH said AS (SELECT kind,created_at,json_extract(payload,'$.delivery') AS delivery FROM task_events "
                         "WHERE task_id=?1 AND kind IN ('changes_requested','sendback') AND created_at>?2) "
                         "SELECT 1 FROM said WHERE kind='changes_requested' UNION ALL "
                         "SELECT 1 FROM task_status_audit WHERE task_id=?1 AND old_status='review' AND changed_at>=?2 "
                         "AND (new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
-                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued')) LIMIT 1",
+                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued' AND created_at>=changed_at)) LIMIT 1",
                         (task_id, since)).fetchone() is not None
 
 
