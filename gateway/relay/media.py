@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 # Mirrors the connector's MEDIA_MAX_BYTES (mediaStore.ts): fail fast here
 # instead of round-tripping to a connector 413.
 MEDIA_MAX_BYTES = 25 * 1024 * 1024
+_MAX_FILENAME_BYTES = 255
+_MAX_EXTENSION_BYTES = 64
 
 _REQUEST_TIMEOUT_S = 30.0
 
@@ -304,13 +306,16 @@ def filename_from_header(value: Optional[str]) -> str:
     """The name in an ``X-Media-Filename`` header as aiohttp hands it over; ``""`` if none is usable.
 
     aiohttp reads headers as UTF-8 and leaves a latin-1 name's bytes as lone surrogates, which macOS refuses
-    in a path (Errno 92)."""
+    in a path (Errno 92). It fits a file system's 255 bytes, its extension kept: the connectors store the file by it."""
     raw = (value or "").encode("utf-8", "surrogateescape")
     try:
         name = raw.decode("utf-8")
     except UnicodeDecodeError:
         name = raw.decode("latin-1")
-    return clean_attachment_filename(name)
+    stem, ext = os.path.splitext(clean_attachment_filename(name))
+    if len(ext.encode()) > _MAX_EXTENSION_BYTES:
+        stem, ext = stem + ext, ""
+    return stem.encode()[:_MAX_FILENAME_BYTES - len(ext.encode())].decode("utf-8", "ignore") + ext
 
 
 def _content_disposition_filename(header: str) -> str:
