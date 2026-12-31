@@ -206,6 +206,46 @@ def test_a_comment_without_answer_ok_is_not_a_handback(sent_back, monkeypatch):
     assert note.startswith("NOT handed back") and "answer" not in note
 
 
+K1, K2 = "c4faf4eaaf2c", "a3f3e6e300d9"
+GATE = '''
+import re
+VERDICT_LINE = re.compile(r"^prism-verdict: ([0-9a-f]{12}) (not-a-bug|false|by-design)\\b", re.M)
+FIXED_LINE = re.compile(r"^prism-verdict: ([0-9a-f]{12}) fixed ([0-9a-f]{7,40})\\b", re.M)
+if __name__ == "__main__":
+    print("""%s""")
+'''
+
+
+@pytest.mark.parametrize("keys,state,by,expected", [
+    ((K1, K2), "HOLD", "builder", "review"),
+    ((K1,), "HOLD", "builder", "ready"),          # K2 is still open
+    ((), "HOLD", "builder", "ready"),             # a comment with no verdict line
+    ((K1, K2), "WAIT", "builder", "ready"),       # no final Prism round to answer
+    ((K1, K2), "HOLD", "other_card", "ready"),    # not this card's worker
+])
+def test_a_verdict_on_every_open_prism_key_reaches_the_operator(sent_back, monkeypatch, keys, state, by, expected):
+    """t_992cdb65: the P1 was false, so there was no commit to push; the bounce closed the run and looped the card."""
+    from hermes_constants import get_default_hermes_root
+
+    scripts = get_default_hermes_root() / "scripts"
+    scripts.mkdir()
+    (scripts / "prism_soft_gate.py").write_text(GATE % "\n".join(
+        [f"unanswered: {k} P1 app.py:1 title" for k in (K1, K2)] + [f"round=1 held=1 unanswered=2 state={state}"]))
+    monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["unchanged"])
+    with kb.connect() as conn:
+        run = kb.claim_task(conn, sent_back).current_run_id
+        other = kb.claim_task(conn, kb.create_task(conn, title="other", assignee="builder")).current_run_id
+        kb.add_comment(conn, sent_back, "builder", "\n".join(
+            ["nothing to change", *(f"prism-verdict: {k} not-a-bug no caller" for k in keys)]),
+            run_id={"builder": run, "other_card": other}[by])
+        assert kb.request_review(conn, sent_back, summary=f"answered; {PR}", expected_run_id=run)
+        card = kb.get_task(conn, sent_back)
+    assert card.status == expected
+    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+
+
 def test_a_comment_before_the_send_back_does_not_answer_it(sent_back, monkeypatch):
     monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["new_commit"])
     with kb.connect() as conn:

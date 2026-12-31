@@ -311,7 +311,7 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
             acknowledge_followup(record["_spool_path"])
         again = [r for r in records if r.get("_offered")]
         done = [r for r in again if _taken_up(runner, r["session_key"], followup_id(r["_spool_path"]),
-                                               (r.get("event") or {}).get("message_id"))]
+                                               _own_message_id(r.get("event")))]
         for record in done:
             acknowledge_followup(record["_spool_path"])
         if again:
@@ -512,6 +512,16 @@ def _own_rows(runner: Any, route: str, own_id: str, message_id: Any) -> tuple[Op
     return (rows, -1) if present else (None, 0)
 
 
+def _own_message_id(message: Any) -> Any:
+    """The message id by which a transcript row answers for all of *message*, an event or the fields a file holds
+    of one. None for a joined one, which has the id of only one of its messages, and for an edit, which has that
+    of the message it changes: there only a row that names the file (``followup_metadata``) tells."""
+    merged, edited, message_id = (
+        message.get(name) if isinstance(message, dict) else getattr(message, name, None)
+        for name in ("inbound_merged", "edit_revision", "message_id"))
+    return None if merged or edited else message_id
+
+
 def _taken_up(runner: Any, route: str, own_id: str, message_id: Any) -> bool:
     """The message is in its chat's transcript and the model began to answer it: it was answered, or a restart
     resumes the turn. A turn cut before that is not resumed when anything else waits in the chat."""
@@ -522,7 +532,7 @@ def _taken_up(runner: Any, route: str, own_id: str, message_id: Any) -> bool:
 
 
 def _model_got(runner: Any, path: str, work: _InWork) -> bool:
-    message_id = getattr(work.event, "message_id", None)
+    message_id = _own_message_id(work.event)
     return any(_taken_up(runner, r, followup_id(path), message_id) for r in work.routes)
 
 

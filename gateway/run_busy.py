@@ -1601,7 +1601,7 @@ class GatewayBusySessionMixin:
         """Once per episode (*episode*: the queued slot's metadata, or the card's digest line): one log
         line, and for a tier-2 (FAILSAFE) page one agent-inbox item."""
         first = not episode.get("deadman_suppressed")
-        tier2 = "FAILSAFE" in (page.text or "")
+        tier2 = _is_failsafe(page)
         filed = episode.get("deadman_suppressed") == "tier2"
         episode["deadman_suppressed"] = "tier2" if (tier2 or filed) else "tier1"
         if first:

@@ -15,6 +15,7 @@ describe('editing the text of a local queued item', () => {
         display: 'look at this',
         executionGeneration: 4,
         failed: true,
+        goalResume: 'resume-token',
         ownerDestination: destination,
         preparedText: 'look at this [image]',
         submissionId: 'sub-1',
