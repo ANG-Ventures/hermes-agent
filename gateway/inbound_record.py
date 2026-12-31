@@ -27,7 +27,8 @@ import os
 import re
 from contextvars import copy_context
 from functools import partial
-from typing import Any, NamedTuple
+from types import SimpleNamespace
+from typing import Any, Callable, NamedTuple, TypeVar
 
 from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.memory_manager import group_capture_off
@@ -36,7 +37,9 @@ from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
 from gateway.session_authorities import all_authorities
-from gateway.session_identity import counted_alone, replace_source
+from gateway.session_identity import counted_alone, refresh_shared, replace_source
+
+_T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +136,8 @@ def mark_merged(target: Any, *others: Any) -> None:
     event keeps its own record."""
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged = True
+        target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
+        target._followup_files = tuple(dict.fromkeys(f for e in (target, *others) for f in getattr(e, "_followup_files", ())))
         parts = [getattr(e, "_said", None) for e in (target, *others)]
         if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none
             who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
@@ -171,15 +176,19 @@ def _share_merged(target: Any, others: tuple) -> None:
 
 
 def recounted(live: Any, source: Any) -> None:
-    """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
-    at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
+    """A person's message whose chat's members could be counted ends the failed count *live* opened with; else the newest
+    count wins, as on the stored route (``refresh_shared``), and is remembered also when it says the same, so an older
+    one that answers late changes nothing: text a client sends into that session goes by *live*'s source. Only for a
     message a person sent (``_admit_native``): a wake counts nobody, nor does a relay frame without ``shared_session``."""
     was, counted = getattr(live, "source", None), source.members_counted_at
-    if was is None or not was.shared_session or counted is None:
+    if was is None or counted is None or source.shared_unproven:
         return
-    if not source.shared_unproven if was.shared_unproven else (
-            counted_alone(source) and (was.members_counted_at is None or counted > was.members_counted_at)):
+    if was.shared_unproven:
         live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False, members_counted_at=counted)
+        return
+    route: Any = SimpleNamespace(origin=was)
+    refresh_shared(route, source, counted_alone(source))
+    live.source = route.origin
 
 
 def steer_handed_back(runner: Any, session_key: str, meta: Any) -> None:
@@ -306,6 +315,25 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     return source
 
 
+async def off_loop(runner: Any, work: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """``work(...)``, which looks a chat up in *runner*'s session store: at once while the routing index is in memory, else
+    in a thread. Loading the index, or the write it still owes, waits for whoever holds state.db, and the event loop
+    never does."""
+    state = getattr(getattr(runner, "session_store", None), "_state", None)
+    if state is None or state.in_memory():
+        return work(*args, **kwargs)
+    return await asyncio.to_thread(work, *args, **kwargs)
+
+
+async def client_source(runner: Any, live: Any) -> Any:
+    """*live*'s source for the turn of a text a client sends, ``share_as_stored``: the session may have opened before its
+    chat was known to be shared (a wake came first, somebody joined). A count that arrives during the look-up replaces
+    that source, so it is asked again."""
+    while (source := await off_loop(runner, share_as_stored, runner, live.source)) is not live.source:
+        pass
+    return source
+
+
 def _save_noted(store: Any, session_key: str) -> None:
     try:
         store._save_entry(session_key)
@@ -324,7 +352,7 @@ async def keep_last_count(runner: Any, source: Any) -> None:
         return
     note = partial(share_as_stored, runner, source) if uncounted else partial(store.note_shared, source)
     try:
-        changed = note() if store._state.in_memory() else await asyncio.to_thread(note)
+        changed = await off_loop(runner, note)
         if not uncounted and changed:
             asyncio.get_running_loop().run_in_executor(
                 None, copy_context().run, _save_noted, store, store._generate_session_key(source))
@@ -510,7 +538,13 @@ def redirect_display_metadata(text: Any, parts: Any) -> dict:
 
 def display_metadata(event: Any) -> dict:
     """``{"inbound_record": {...}}`` for a human turn whose adapter recorded one, else ``{}``. A record
-    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged."""
+    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged.
+    Any turn on a stored restart follow-up names it too (``drain_notice.followup_metadata``)."""
+    from gateway.drain_notice import followup_metadata
+    return {**followup_metadata(event), **_record_metadata(event)}
+
+
+def _record_metadata(event: Any) -> dict:
     if getattr(event, "internal", False):
         return {}
     meta = getattr(event, "metadata", None)

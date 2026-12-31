@@ -120,7 +120,7 @@ async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS", befo
         runner.session_store.close_all_db_handles()
 
 
-async def _viewer_writes(authority, monkeypatch, ref, text="DESKTOP WORDS"):
+async def _viewer_writes(authority, monkeypatch, ref, text="DESKTOP WORDS", request_id="v"):
     from gateway.session_ingress import execute_admission
     seen = []
 
@@ -128,7 +128,7 @@ async def _viewer_writes(authority, monkeypatch, ref, text="DESKTOP WORDS"):
         seen.append(event)
     monkeypatch.setattr(authority.runner, "_handle_message", handle)
     actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
-    receipt = await authority.submit(actor, Submission(request_id="v", ref=ref, payload={"text": text}, intent="queue"))
+    receipt = await authority.submit(actor, Submission(request_id=request_id, ref=ref, payload={"text": text}, intent="queue"))
     admissions, claim = authority.persistence.admissions, dict(epoch=authority.epoch, session_id=ref.session_id)
     while (claimed := admissions.claim(**claim)).admission_id != receipt.admission_id:   # the people's messages
         admissions.settle(epoch=authority.epoch, admission_id=claimed.admission_id, generation=claimed.generation,

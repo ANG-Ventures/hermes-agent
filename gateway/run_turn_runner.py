@@ -834,11 +834,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Bind policy synchronously before accepting steering; the async slot tracker
         # may still hold the previous context when this cached agent is reused.
         agent._gateway_receiving_turn_context = ctx
-        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6); a steer
-        # that arrives now belongs to this turn, so reopen before the agent becomes reachable.
-        _open_steer = getattr(agent, "_open_steer", None)
-        if callable(_open_steer):
-            _open_steer()
+        # A cached agent is still closed to steers from its previous turn (t_2b16f0e6), and may carry
+        # a late message's interrupt of it: reopen and drop that before the agent becomes reachable.
+        _open = getattr(agent, "_open_for_next_turn", None)
+        if callable(_open) and _open():
+            logger.warning("an interrupt of the ended turn was dropped for %s", ctx.session_key)
         ctx.agent_holder[0] = agent  # interrupt support
         if self._approval_owner is not None:
             authority, owner_id, generation = self._approval_owner

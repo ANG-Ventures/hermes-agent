@@ -540,6 +540,13 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
 
 
+def is_default_board(conn: sqlite3.Connection) -> bool:
+    """The one board no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other board nothing
+    lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no source board."""
+    row = conn.execute("SELECT slug FROM board_identity").fetchone()
+    return row is not None and row[0] == "default"
+
+
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,
                 message: Optional[str] = None, by: Optional[str] = None) -> None:
     now = int(time.time())

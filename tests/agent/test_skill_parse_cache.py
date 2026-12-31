@@ -10,11 +10,11 @@ import os
 
 import pytest
 
-from agent import prompt_builder as pb
+from agent import prompt_builder as pb, skill_parse_cache
 
 
 def _drop_parse_cache():
-    getattr(pb, "_SKILL_PARSE_CACHE", {}).clear()
+    skill_parse_cache._SKILL_PARSE_CACHE.clear()
 
 
 def _skill(root, rel, name, desc):
@@ -47,13 +47,13 @@ def _build(home, promoted=None):
 
 def _count_parses(monkeypatch):
     calls = []
-    real = pb.parse_frontmatter
+    real = skill_parse_cache.parse_frontmatter
 
     def counting(content):
         calls.append(1)
         return real(content)
 
-    monkeypatch.setattr(pb, "parse_frontmatter", counting)
+    monkeypatch.setattr(skill_parse_cache, "parse_frontmatter", counting)
     return calls
 
 
@@ -120,9 +120,9 @@ def test_cache_failure_falls_back_to_direct_parse(home, monkeypatch):
         raise RuntimeError("signature exploded")
 
     monkeypatch.setattr(pb, "_build_skills_manifest", lambda _dir: {})  # it reads the same signature
-    monkeypatch.setattr(pb, "file_signature", broken)
+    monkeypatch.setattr(skill_parse_cache, "file_signature", broken)
     assert _build(h) == expected
-    assert not getattr(pb, "_SKILL_PARSE_CACHE", None), "a failed signature must not store an entry"
+    assert not skill_parse_cache._SKILL_PARSE_CACHE, "a failed signature must not store an entry"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="symlink + '..' resolution is POSIX")

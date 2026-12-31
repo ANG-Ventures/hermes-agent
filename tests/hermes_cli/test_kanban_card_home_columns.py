@@ -1,8 +1,11 @@
 """``records.card_homes`` (ontology D3, slice D3-09): a card names its chat and its creator, not only a session."""
 from __future__ import annotations
 
+import os
 import runpy
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -221,6 +224,18 @@ def test_a_session_of_no_known_chat_is_a_home_without_a_conversation(conn, caplo
     assert home_of(conn, card(conn, "s-lost")) == ("conversation", None, None)
     assert home_of(conn, card(conn, "s-unheard-of", title="b")) == ("conversation", None, None)
     assert not warnings(caplog)
+
+
+def test_a_fill_loads_neither_the_agent_nor_a_persistence_reader(home):
+    """A ``hermes kanban create`` is a new process: those imports were 0.4 s of it, for a chat the store knows too."""
+    a = chat("A", "s1")
+    stored("s-old", session_key=key("A"))
+    code = ("import sys; from hermes_cli import kanban_db_notify as kbn\n"
+            "print(*[kbn.home_of(s).conversation_id for s in ('s1', 's-old', 's-unheard-of')])\n"
+            "print([m for m in ('gateway.session', 'persistence_assembly') if m in sys.modules])")
+    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": str(Path(kbn.__file__).parents[1])}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert out.stdout.splitlines() == [f"{a} {a} None", "[]"], out.stderr
 
 
 def test_a_terminal_session_gets_one_conversation_when_it_first_homes_a_card(conn):
@@ -520,6 +535,20 @@ def test_backfill_without_a_conversation_store_says_so(home, conn, monkeypatch, 
     card(conn, "s1")
     code, said = _backfill(monkeypatch, capsys)
     assert code == 1 and "records.conversations" in said
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_backfill_writes_nothing_while_conversations_is_off(home, conn, monkeypatch, capsys, store):
+    """Nobody keeps the store then: a session it does not know would be recorded as one without a chat."""
+    if store:
+        chat("A", "s-old")
+    rec.switch(home, card_homes="off")
+    card(conn, "s1")
+    rec.switch(home, card_homes="shadow")
+    before = list(conn.iterdump())
+    code, said = _backfill(monkeypatch, capsys, "--apply")
+    assert code == 2 and "records.conversations is off" in said and len(said.splitlines()) == 1
+    assert list(conn.iterdump()) == before
 
 
 def test_a_card_rebuilt_from_linear_has_no_home(home, tmp_path, monkeypatch):

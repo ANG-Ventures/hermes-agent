@@ -19,6 +19,7 @@ from agent.turn_overflow import _Recovery
 def _recovery():
     agent = SimpleNamespace(
         model="gpt-5", log_prefix="", _interrupt_requested=False, context_compressor=None,
+        _fallback_chain=[], _context_refusal_route=None,
         _flush_status_buffer=lambda: None, _vprint=lambda *a, **k: None,
         _persist_session=lambda *a, **k: None,
     )
@@ -107,7 +108,7 @@ def test_loopback_relay_context_rejection_compresses_once(provider, caplog):
         155_618, window=1_000_000, base_url="http://127.0.0.1:18816/v1/", provider=provider, error=error,
     )
     assert compressed and verdict.action == "break"
-    assert verdict.provider_overflow_recovery_pending
+    assert not verdict.provider_overflow_recovery_pending  # that gate can end the turn with a session reset
     assert "155618" in caplog.text and "observed_rejected_request_tokens" in caplog.text
     verdict, compressed = _context_rejection(
         155_618, window=1_000_000, base_url="http://127.0.0.1:18816/v1/", provider=provider,
@@ -132,7 +133,7 @@ def _assert_session_kept(result):
     assert "compression_exhausted" not in result
     assert result["failure_retryable"] is True and result["failure_reason"] != "context_overflow"
     text = result["final_response"]
-    assert "/compress" in text and "/retry" in text and "/new" not in text
+    assert "/compress" in text and "/model" in text and "/retry" not in text and "/new" not in text
     assert is_context_overflow_failure_result(result, history_len=3_000) is False
 
 
