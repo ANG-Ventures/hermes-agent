@@ -386,6 +386,10 @@ def test_the_next_boot_is_the_restart_his_word_was_already_spent_for(tmp_path, m
     assert len(gate_file.spends()) == 1  # the boot only looked
 
 
+_BROKEN_GATES = {"dead": "raise SystemExit(1)", "empty": "print('{}')",
+                 "odd": """print('{"approved": false, "records": [null]}')"""}
+
+
 @pytest.mark.parametrize("gate_after,logged", [
     ("unspent", "shows no spend of record.json"),
     ("another request's", "shows no spend of record.json"),
@@ -403,12 +407,8 @@ def test_the_next_boot_drops_a_held_request_the_gate_shows_no_spend_for(tmp_path
         record = json.loads(gate_file.record.read_text(encoding="utf-8"))
         record["by"]["caller"] = "gateway_restart:another"
         gate_file.record.write_text(json.dumps(record), encoding="utf-8")
-    elif gate_after == "dead":
-        script.write_text("raise SystemExit(1)", encoding="utf-8")
-    elif gate_after == "empty":
-        script.write_text("print('{}')", encoding="utf-8")
-    elif gate_after == "odd":
-        script.write_text("""print('{"approved": false, "records": [null]}')""", encoding="utf-8")
+    elif gate_after in _BROKEN_GATES:
+        script.write_text(_BROKEN_GATES[gate_after], encoding="utf-8")
     elif gate_after == "gone":
         script.unlink()
     entry = _next_boot(chat)

@@ -656,6 +656,7 @@ def _boot_gate_check() -> Callable[[DeferredRestartRequest], str | None]:
             if was_spent(request.approval_record, request.request_id, timeout=deadline - time.monotonic()):
                 return None
         except Exception as exc:
+            logger.warning("The restart gate gave a boot no usable answer", exc_info=True)
             silent = f"the restart gate's answer could not be used ({type(exc).__name__}: {exc})"
             return silent
         return f"the restart gate shows no spend of {request.approval_record} for it"
