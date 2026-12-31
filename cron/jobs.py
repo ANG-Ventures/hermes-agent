@@ -7624,10 +7624,7 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     is left to the normal due handling (it fires); so is a parked instant. Only a slot off the
     current lattice, or a future slot that is not the current expr's next one (monthly -> daily),
     is re-anchored from now. A record with no stamp keeps a future on-lattice slot (first deploy)."""
-    stamped = d.job.get(NEXT_RUN_EXPR_KEY)
-    if stamped is None and getattr(_jobs_lock_state, "occ_unavailable", False):
-        return False  # the row has the expression and cannot be read: nothing to compare, and nothing to save
-    return _check_cron_schedule(d, stamped)
+    return _check_cron_schedule(d, d.job.get(NEXT_RUN_EXPR_KEY))
 
 
 def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
