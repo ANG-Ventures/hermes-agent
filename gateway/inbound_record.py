@@ -36,7 +36,7 @@ from typing import Any, Callable, NamedTuple, TypeVar
 from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.memory_manager import group_capture_off
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
-from gateway import written
+from gateway import wake_digest, written
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
@@ -253,10 +253,11 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     beside = {name: value for name, value in (("whatsapp_native", meta.get("whatsapp_native")),
                                               ("media_filenames", held.get("media_filenames")),
                                               (_KEPT_NAMES, held.get(_KEPT_NAMES))) if value}
+    kept = wake_digest.as_reads(meta.get(wake_digest.KEPT_READS_KEY))
     names: list[str] = []
     _each(beside, names.append)
     turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
-    copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names)
+    copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
     # The merge joins his messages with a line break, so the text does not show a number split over two of them.
     numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers))) | _numbers_across(said)
     masked_before = holds_masked_card(turn_text)
@@ -267,13 +268,16 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
         out["metadata"] = meta
     if not (numbers or masked_before) or not masking_on(runner, source):
         return text, None if fields is None else out
-    masked = mask_alike(text, turn_text, numbers=numbers, all_values=masked_before, json_quoting=True)
+    masked = mask_alike(text, turn_text, numbers=numbers, all_values=masked_before,
+                        json_quoting=not kept)   # the kept reads are cut from it: same length
     hide = partial(mask_alike, turn=turn_text, numbers=numbers, all_values=masked_before)
     out.update({name: hide(held[name], json_quoting=True) for name in ("channel_context", "reply_to_text")
                 if isinstance(held.get(name), str)})
     if "whatsapp_native" in beside:
         out["metadata"] = {**meta, "whatsapp_native": _each(beside["whatsapp_native"], hide)}
     out.update({name: _each(beside[name], hide) for name in ("media_filenames", _KEPT_NAMES) if name in beside})
+    if kept:
+        out["metadata"] = {**out["metadata"], wake_digest.KEPT_READS_KEY: wake_digest.masked_reads(meta, text, masked, hide)}
     if held.get("_said"):
         out["_said"] = _masked_said(held["_said"], turn_text, numbers, masked_before)
     if prompt:   # it stays the start of the text, so an ended goal can still cut it

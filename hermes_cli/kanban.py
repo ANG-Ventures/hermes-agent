@@ -40,6 +40,7 @@ from hermes_cli.kanban_output import (
 # ``_fmt_task_line`` / ``_task_to_dict`` are defined below, not imported: the fork
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
 # fields the handlers here render (FOLLOWUP: port into kanban_output, then import).
+from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
@@ -61,7 +62,7 @@ from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -3497,6 +3498,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
     return 0
 
 
+@ask_once()     # the label's check and the comment's proof ask the same
 def _cmd_comment(args: argparse.Namespace) -> int:
     """Append a comment, attributed to the session that invoked this CLI.
 
@@ -3540,8 +3542,6 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    from hermes_cli.kanban_identity import is_operator_label
-
     if claimed is not None and is_operator_label(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
@@ -3580,7 +3580,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
         from hermes_cli.kanban_live_comments import poster_receipt
 
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else ""))
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
     return 0
 
 

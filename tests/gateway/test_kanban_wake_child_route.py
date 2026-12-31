@@ -123,6 +123,77 @@ def test_global_provider_names_the_lane():
     assert route["provider"] == "claude-alr"
 
 
+# --- t_e9167996: a slot carries the lane ``model.aliases`` names for it --------------------------
+
+
+def _write_aliases(**aliases):
+    """A real config.yaml in the test home: the alias table is read by the real loader."""
+    import yaml
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"model": {"aliases": aliases}}))
+
+
+def _lists(monkeypatch, **lanes):
+    from hermes_cli import model_registry
+
+    table = {k.replace("_", "-"): v for k, v in lanes.items()}
+    monkeypatch.setattr(model_registry, "catalog_for", lambda p, **_k: table.get(p, ()))
+
+
+_OPUS_LIST = ("claude-opus-5-5",)
+_DUET_LIST = ("duet", "opus-t", "fable-t", "sonnet-t")
+
+
+@pytest.mark.parametrize("source", ["card", "session", "global"])
+def test_slot_the_parent_lane_does_not_list_runs_on_its_alias_lane(monkeypatch, source):
+    """The 12-31 wakes: a claude-duet home, ``wake_child.model: opus``, ``opus: claude-alr/opus``."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    route = wcr.resolve_route("opus", "claude-duet", source=source)
+    assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-alr")
+
+
+def test_slot_on_its_alias_lane_runs_while_the_list_cannot_be_read(monkeypatch):
+    """The other 12-31 form: ``unverifiable: claude-opus-5-6 on claude-alr``, a lane serving Opus."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch)
+    for parent_lane in ("claude-alr", "claude-duet"):
+        assert wcr.resolve_route("opus", parent_lane, source="global")["provider"] == "claude-alr"
+    # wake_child.provider is a lane the config names too, and the alias never replaces it
+    cfg = _cfg(provider="claude-dtlr")
+    assert wcr.resolve_route("opus", "claude-duet", delegation_cfg=cfg)["provider"] == "claude-dtlr"
+
+
+def test_alias_lane_never_overrides_a_listing_parent_or_wake_child_provider(monkeypatch):
+    _write_aliases(opus="claude-alr/opus")
+    assert wcr.resolve_route("opus", "claude-elr", source="card")["provider"] == "claude-elr"
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    with pytest.raises(wcr.Unusable, match="unknown: claude-opus-5-5 on claude-duet"):
+        wcr.resolve_route("opus", "claude-alr", delegation_cfg=_cfg(provider="claude-duet"))
+
+
+@pytest.mark.parametrize("aliases, reason", [
+    ({}, "unverifiable"),                                                          # no lane named
+    ({"opus": {"model": "opus", "base_url": "http://127.0.0.1:9/v1"}}, "unverifiable"),   # an endpoint
+    ({"opus": "claude-dtlr/opus"}, "unverifiable"),                                # a lane that refuses it
+])
+def test_slot_with_no_usable_configured_lane_stays_unusable(monkeypatch, aliases, reason):
+    _write_aliases(**aliases)
+    _lists(monkeypatch, claude_dtlr=("claude-fable-5-2",))
+    with pytest.raises(wcr.Unusable, match=f"{reason}: claude-opus-5-5 on local-lane"):
+        wcr.resolve_route("opus", "local-lane", source="global")
+
+
+def test_alias_lane_only_applies_to_a_slot_and_keeps_the_filter_rule(monkeypatch):
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    with pytest.raises(wcr.Unusable, match="unknown"):   # a bare id names no slot
+        wcr.resolve_route("claude-opus-5-5", "claude-duet", source="global")
+    with pytest.raises(wcr.Unusable, match="routing filters"):
+        wcr.resolve_route("opus", "claude-duet", source="global", live_routing={"data_collection": "deny"})
+
+
 def test_provider_slash_model():
     route = wcr.resolve_route("claude-dtlr/claude-opus-5-5", "claude-elr")
     assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-dtlr")
@@ -1058,3 +1129,135 @@ def test_failed_note_write_keeps_the_reason_on_a_complete_verdict(env):
     _surfaced(turns, f"child completed {tid}")
     _surfaced(turns, "wake-model opus failed (lane down), ran on parent claude-elr/claude-fable-5-2")
     assert "model claude-elr/claude-opus-5-5" not in turns[0].split("\n")[0]   # it did not run there
+
+
+# --- t_406e8f48: the override's own fallback chain, and never a rerun on a flagship parent ------------------
+# Ace, Discord 1588147975824351354: Opus on alr, then dtlr, then elr, then cpa Sol; not Fable.
+
+_CHAIN = ["claude-alr/opus", "claude-dtlr/opus", "claude-elr/opus", "cpa/sol"]
+_OPUS = "claude-opus-5-5"
+
+
+@pytest.fixture
+def chain_run(request, monkeypatch):
+    """``run(wake_child_cfg, fake, **kw)``: one real wake under that config -> (entry, home turns)."""
+    wake_env = request.getfixturevalue("env")
+    monkeypatch.setitem(SLOTS, "sol", "gpt-6.2-sol")
+    monkeypatch.setitem(CATALOG, "cpa", ("gpt-6.2-sol",))
+
+    def run(wc, fake, **kw):
+        monkeypatch.setattr(wcr, "_delegation_cfg", lambda: _cfg(**wc))
+        return _run_entry_with(wake_env, "x", fake, **kw)
+    return run
+
+
+def _lanes(calls, *, ok=None, result=None):
+    """A delegate_task that records ``(provider, model)`` (None, None = the parent's route) and fails on
+    every lane but ``ok``."""
+    def fake(**kw):
+        calls.append((kw.get("provider"), kw.get("model")))
+        if ok is not None and kw.get("provider") == ok[0]:
+            assert kw["context"] == ah.FRESH_BRIEF and "inherit_mode" not in kw
+            return json.dumps({"results": [{"status": "completed", "summary": "no verdict"}]})
+        return json.dumps({"results": [result or {"status": "failed", "error": "lane down"}]})
+    return fake
+
+
+def test_chain_order_is_honoured_and_a_flagship_parent_is_never_rerun(chain_run):
+    calls = []
+    entry, turns = chain_run(dict(model="opus", fallback=_CHAIN), _lanes(calls), parent=_parent("claude-alr"))
+    # the override's own route is the chain's first entry here: a route that just failed is not tried twice
+    assert calls == [("claude-alr", _OPUS), ("claude-dtlr", _OPUS), ("claude-elr", _OPUS), ("cpa", "gpt-6.2-sol")]
+    _surfaced(turns, f"wake-model claude-alr/{_OPUS} failed (lane down), claude-dtlr/{_OPUS} failed (lane down), "
+                     f"claude-elr/{_OPUS} failed (lane down), cpa/gpt-6.2-sol failed (lane down); "
+                     "not run on flagship parent claude-alr/claude-fable-5-2")
+    assert len(turns) == 1 and "ran on fallback" not in turns[0]
+    assert ah.BoomerangWakeState().get_claim(entry["key"])["state"] == ah.STATE_TERMINAL
+
+
+def test_chain_stops_at_the_first_route_that_answers_and_the_home_hears_which(chain_run):
+    calls = []
+    _, turns = chain_run(dict(model="opus", fallback=_CHAIN), _lanes(calls, ok=("claude-elr",)), parent=_parent("claude-alr"))
+    assert [c[0] for c in calls] == ["claude-alr", "claude-dtlr", "claude-elr"]
+    _surfaced(turns, f"claude-dtlr/{_OPUS} failed (lane down), ran on fallback claude-elr/{_OPUS}")
+
+
+def test_spent_chain_still_reruns_on_a_parent_that_is_not_a_flagship(chain_run):
+    calls = []
+    _, turns = chain_run(dict(model="opus", fallback=["cpa/sol"]), _lanes(calls), parent=_parent("claude-elr", _OPUS))
+    assert calls == [("claude-elr", _OPUS), ("cpa", "gpt-6.2-sol"), (None, None)]
+    _surfaced(turns, f"cpa/gpt-6.2-sol failed (lane down), ran on parent claude-elr/{_OPUS}")
+
+
+def test_absent_fallback_key_is_todays_rerun_on_the_parent(chain_run):
+    calls = []
+    _, turns = chain_run(dict(model="opus"), _lanes(calls))
+    assert calls == [("claude-elr", _OPUS), (None, None)]
+    _surfaced(turns, "wake-model opus failed (lane down), ran on parent claude-elr/claude-fable-5-2")
+
+
+@pytest.mark.parametrize("bad, why", [
+    ("cpa/opsu", "unknown"), ("claude-dtlr/sol", "gpt-6.2-sol on claude-dtlr"), (7, "unreadable"), ("inherit", "names no model"),
+    ("claude-dtlr/fable", "flagship"), ("fable", "flagship"),
+])
+def test_unusable_or_flagship_entry_is_skipped_with_one_warning(chain_run, caplog, bad, why):
+    calls = []
+    with caplog.at_level(logging.WARNING, logger=wcr.logger.name):
+        chain_run(dict(model="opus", fallback=[bad, "cpa/sol"]), _lanes(calls, ok=("cpa",)))
+    assert calls == [("claude-elr", _OPUS), ("cpa", "gpt-6.2-sol")]
+    [line] = [r.getMessage() for r in caplog.records if r.name == wcr.logger.name]
+    assert why in line and (str(bad) in line or bad == 7)
+
+
+@pytest.mark.parametrize("fallback", [[], "cpa/sol", ["fable"]])
+def test_a_set_key_with_no_usable_entry_still_keeps_the_flagship_out(chain_run, fallback):
+    calls = []
+    _, turns = chain_run(dict(model="opus", fallback=fallback), _lanes(calls))
+    assert calls == [("claude-elr", _OPUS)]
+    _surfaced(turns, "not run on flagship parent claude-elr/claude-fable-5-2")
+
+
+def test_unusable_override_starts_on_the_chain_not_on_the_flagship_parent(chain_run):
+    calls = []
+    _, turns = chain_run(dict(model="opsu", fallback=["cpa/sol"]), _lanes(calls, ok=("cpa",)))
+    assert calls == [("cpa", "gpt-6.2-sol")]
+    _surfaced(turns, "wake-model opsu not usable (")
+    _surfaced(turns, "ran on fallback cpa/gpt-6.2-sol")
+
+
+def test_unusable_override_and_chain_are_surfaced_without_a_child(chain_run):
+    """A provider routing filter makes every model override unusable: no child, and the home hears it."""
+    calls = []
+    _, turns = chain_run(dict(model="opus", fallback=_CHAIN), _lanes(calls), routing={"data_collection": "deny"})
+    assert calls == []
+    _surfaced(turns, f"wake-model opus not usable ({_FILTERED}); not run on flagship parent claude-elr/claude-fable-5-2")
+
+
+def test_an_effort_override_that_fails_walks_the_chain_too(chain_run):
+    calls = []
+    chain_run(dict(effort="low", fallback=["cpa/sol"]), _lanes(calls))
+    assert calls == [(None, None), ("cpa", "gpt-6.2-sol")]
+
+
+def test_an_interrupted_chain_is_not_walked_a_second_time(chain_run):
+    calls = []
+    chain_run(dict(model="opus", fallback=["cpa/sol"]), _lanes(calls, result={"status": "interrupted", "interrupt_message": "watchdog"}))
+    assert [c[0] for c in calls] == ["claude-elr", "cpa"]
+
+
+def test_an_operator_stop_ends_the_child_with_no_fallback(chain_run):
+    from gateway.run import _INTERRUPT_REASON_STOP
+
+    calls = []
+    chain_run(dict(model="opus", fallback=_CHAIN), _lanes(calls, result={"status": "interrupted", "interrupt_message": _INTERRUPT_REASON_STOP}))
+    assert len(calls) == 1
+
+
+def test_citation_retry_runs_on_the_chain_route_that_answered(chain_run, monkeypatch):
+    """The retry of a refused verdict stays on the fallback that gave it, never on the flagship parent."""
+    results = iter([{"citation_refused": "cite it"}])
+    real = ah.execute_verdict
+    monkeypatch.setattr(ah, "execute_verdict", lambda *a, **k: next(results, None) or real(*a, **k))
+    calls = []
+    chain_run(dict(model="opus", fallback=["cpa/sol"]), _lanes(calls, ok=("cpa",)))
+    assert [c[0] for c in calls] == ["claude-elr", "cpa", "cpa"]

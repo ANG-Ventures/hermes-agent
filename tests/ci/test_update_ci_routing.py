@@ -863,15 +863,21 @@ def test_run_tests_forwards_the_strict_switch():
 
 def test_os_unit_lanes_are_path_gated_on_prs_and_always_run_on_push_and_release():
     """Fork: the OS runners are the scarce ones, so a PR starts them only for a path that needs them."""
-    def os_tests(files, event_name, inputs=None):
+    def os_tests(files, event_name, inputs=None, job="os-tests"):
         run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs or {}, event_name=event_name,
                             detect=_detect_outputs(cc.classify(files), event_name, inputs))
-        return _reached(run, "tests-os", "os-tests")
+        return _reached(run, "tests-os", job)
 
     assert os_tests(["agent/x.py"], "pull_request") is None
     assert os_tests(["hermes_platform/processes.py"], "pull_request") is not None
     assert os_tests([], "push") is not None
     assert os_tests(["agent/x.py"], "workflow_dispatch", {"release": True}) is not None
+    # The macOS slices: main and releases always, a PR only for a diff that names macOS.
+    assert os_tests(["hermes_platform/processes.py"], "pull_request", job="macos-tests") is None
+    assert os_tests(["gateway/launchd_unit.py"], "pull_request", job="macos-tests") is not None
+    assert os_tests(["agent/x.py"], "workflow_dispatch", {"release": True}, job="macos-tests") is not None
+    main = os_tests([], "push", job="macos-tests")
+    assert [c["slice"] for c in main["body"]["strategy"]["matrix"]["include"]] == ["1/3", "2/3", "3/3"]
 
 
 @pytest.mark.platforms("linux")

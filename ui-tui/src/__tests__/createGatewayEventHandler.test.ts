@@ -451,6 +451,20 @@ describe('createGatewayEventHandler', () => {
     }
   })
 
+  it.each([
+    ['route_change', '🔄 Model fallback (provider overloaded): lane-a/model-a → lane-b/model-b', true],
+    ['route_change', '⚠️ replying on lane-b/model-b — on fallback from pinned lane-a/model-a', true],
+    ['route_change', '🔄 Model recovery (restore): lane-b/model-b → lane-a/model-a', true],
+    ['fallback', '⚠️ Provider fallback: lane-a/model-a unavailable; using lane-b/model-b for this response.', true],
+    ['lifecycle', '⏳ Retrying in 5.0s (attempt 1/3)...', false]
+  ])('%s line in the transcript: %s (%s)', (kind, text, shown) => {
+    const ctx = buildCtx([])
+
+    createGatewayEventHandler(ctx)({ payload: { kind, text }, type: 'status.update' } as any)
+
+    expect(vi.mocked(ctx.system.sys).mock.calls).toEqual(shown ? [[text]] : [])
+  })
+
   it('keeps goal verdict text in transcript but shows a brief idle status (#goal statusbar)', () => {
     const appended: Msg[] = []
     const ctx = buildCtx(appended)
