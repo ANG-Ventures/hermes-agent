@@ -163,8 +163,8 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     if not message:
         return None
     persist = persist or {}
-    content = inbound_record.row_content(message if persist.get("message") is None else persist["message"], turn=message)
-    message = inbound_record.row_content(message)
+    shown = message if persist.get("message") is None else persist["message"]
+    content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     owner = "placed-" + (hashlib.sha256(f"{session_id}\n{inbound_message_id}".encode()).hexdigest()[:32]
                          if inbound_message_id else uuid.uuid4().hex)
     row = {"role": "user", "content": content,

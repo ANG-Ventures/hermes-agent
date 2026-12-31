@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import subprocess
+from functools import partial
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -362,6 +363,12 @@ def holds_masked_card(text: str) -> bool:
     return bool(_MASKED_CARD.search(text))
 
 
+def same_but_masked(one: str, other: str) -> bool:
+    """Whether one of two texts is the other with every number and labelled CVC/expiry in it hidden."""
+    hidden = [mask_alike(t, "", numbers=shown_numbers(t), all_values=True, json_quoting=True) for t in (one, other)]
+    return hidden[0] == hidden[1] and hidden[0] in (one, other)
+
+
 def shown_numbers(text: str) -> set[str]:
     """Every number in *text* that may be a card's, also one the mask leaves: glued to a letter, or split by a mention."""
     return {number for t in (text, _MENTION.sub("", text)) for number in card_numbers(t, strict=False)}
@@ -519,7 +526,10 @@ def _json_quoted(text: str, masked: set, values: List[Tuple[int, int]]) -> str:
             continue
         tok = m.group()
         if "e" in tok or "E" in tok:
-            continue  # exponent form: the digit run is not a card
+            # Exponent form: its digits touch the letter, so they are no card here; only ``mask_alike`` asks for them.
+            if whole := re.match(r"-?(\d+)[eE]", tok):
+                numbers[(s + whole.start(1), s + whole.end(1))] = (s, e)
+            continue
         # The integer digits of the token, mapped to the whole token (leading minus, fraction part), so the
         # quotes go around all of it (item 8, t_110f649d).
         ds = s + (tok[0] == "-")
@@ -713,6 +723,12 @@ def mask_user_message_content(content: Any) -> Any:
     """Inbound user-message entry point (``security.mask_card_numbers_user_messages``, default off)."""
     if content is None or not card_knob("mask_card_numbers_user_messages"):
         return content
+    # An admission masks the card in a voice note's caption before the note is transcribed: that card still marks a CVC.
+    texts = [content] if isinstance(content, str) else [
+        part["text"] for part in (content if isinstance(content, list) else ())
+        if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    if any(map(holds_masked_card, texts)):
+        return mask_card_numbers_in_content(content, partial(mask_alike, turn="", all_values=True, json_quoting=True))
     return mask_card_numbers_in_content(content)
 
 

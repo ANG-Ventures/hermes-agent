@@ -205,7 +205,7 @@ def snapshot_native(runner, event):
     provenance = capture_provenance(runner, event)
     event = _adapter_event(event)
     encoded_source = _validate_native(runner, event, provenance)
-    return _snapshot_native(runner, inbound_record.admitted(runner, event), provenance, encoded_source)
+    return _snapshot_native(runner, inbound_record.admitted(runner, event), provenance, encoded_source=encoded_source)
 
 
 def _prefetched_authorization_scopes(runner, source, provenance, *, fresh: bool = False):
@@ -255,7 +255,7 @@ async def prepare_native(runner, event):
         from gateway.session_ingress_media import _lease_scope, abandon_capture, release_abandoned_capture
         from gateway.session_runtime_workers import track_mutation
         scope = _lease_scope.get()
-        work = asyncio.to_thread(capture_native_media, frozen.media_urls)
+        work = asyncio.to_thread(capture_native_media, *_kept_media(frozen))
         capture = (track_mutation(scope.authority, work) if scope is not None and scope.authority is not None
                    else asyncio.create_task(work))
         try:
@@ -274,10 +274,18 @@ async def prepare_native(runner, event):
         except BaseException:
             await abandon_capture(scope)
             raise
-    return _snapshot_native(runner, frozen, provenance, encoded_source, media)
+    return _snapshot_native(runner, frozen, provenance, fresh_roles, encoded_source, media)
 
 
-def _snapshot_native(runner, event, provenance, encoded_source, media=None):
+def _kept_media(event):
+    """``capture_native_media``'s arguments: the files, and the names of their copies where the mask changed one."""
+    names = inbound_record.kept_names(event)
+    return (event.media_urls,) if names is None else (event.media_urls, names)
+
+
+def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_source=None, media=None):
+    if encoded_source is None:
+        encoded_source = _validate_native(runner, event, provenance, fresh_roles)
     envelope = {'source': encoded_source,
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
@@ -314,7 +322,7 @@ def _snapshot_native(runner, event, provenance, encoded_source, media=None):
     if event.message_type not in (MessageType.TEXT, MessageType.COMMAND):
         envelope['message_type'] = event.message_type.value
     if event.media_urls:
-        envelope['media'] = media if media is not None else capture_native_media(event.media_urls)
+        envelope['media'] = media if media is not None else capture_native_media(*_kept_media(event))
         envelope['event'].update(media_types=list(event.media_types),
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint

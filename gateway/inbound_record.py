@@ -139,7 +139,9 @@ def _without_words(rec: dict) -> dict:
 
 def _turn_words(*words: Any) -> str:
     """The *words* a turn's text is joined from. One message's card number marks the CVC in the next."""
-    return "\n\n".join(w for w in words if isinstance(w, str) and w)
+    said = [part.get("text") if isinstance(part, dict) else part
+            for one in words for part in (one if isinstance(one, list) else [one])]   # a content's text parts too
+    return "\n\n".join(w for w in said if isinstance(w, str) and w)
 
 
 def _hides(words: str, numbers: set[str], masked_before: bool) -> bool:
@@ -235,12 +237,14 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     rec = meta[KEY] if isinstance(meta.get(KEY), dict) else {}
     # What the platform says of the message beside its text: a poll's question, a contact, a file's name.
     beside = {name: value for name, value in (("whatsapp_native", meta.get("whatsapp_native")),
-                                              ("media_filenames", held.get("media_filenames"))) if value}
+                                              ("media_filenames", held.get("media_filenames")),
+                                              (_KEPT_NAMES, held.get(_KEPT_NAMES))) if value}
     names: list[str] = []
     _each(beside, names.append)
     turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
     copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names)
-    numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers)))
+    # A number may begin in one of his messages and end in the next: the merge joins them with a line break.
+    numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers), " ".join(said)))
     masked_before = holds_masked_card(text)
     if masked_before:
         numbers |= shown_numbers(_turn_words(copies, *around, " ".join(said)))
@@ -255,8 +259,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
                 if isinstance(held.get(name), str)})
     if "whatsapp_native" in beside:
         out["metadata"] = {**meta, "whatsapp_native": _each(beside["whatsapp_native"], hide)}
-    if "media_filenames" in beside:
-        out["media_filenames"] = _each(beside["media_filenames"], hide)
+    out.update({name: _each(beside[name], hide) for name in ("media_filenames", _KEPT_NAMES) if name in beside})
     if held.get("_said"):
         out["_said"] = _masked_said(held["_said"], turn_text, numbers, masked_before)
     if prompt:   # it stays the start of the text, so an ended goal can still cut it
@@ -270,19 +273,28 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     return masked, None if fields is None else out
 
 
+# Not an event field: the file names in ``media_urls``, which the admission's retained copies would keep.
+_KEPT_NAMES = "_kept_names"
+
 # The event fields a durable admission commits beside the text (``session_envelope``), and the two that tell of a number.
 _ADMITTED = ("reply_to_text", "channel_context", "media_filenames", "metadata", "_said", "_written")
 
 
+def _admitted_fields(event: Any) -> dict:
+    return {**{name: getattr(event, name) for name in _ADMITTED},
+            _KEPT_NAMES: [os.path.basename(path) for path in event.media_urls or ()]}
+
+
 def may_hold_card(event: Any) -> bool:
     """Whether ``admitted`` could change *event*: a cheap look, so a message without a number costs no thread."""
-    words = repr([event.text, *(getattr(event, name) for name in _ADMITTED)])
+    words = repr([event.text, _admitted_fields(event)])
     return sum(ch == "X" or ch.isdecimal() for ch in words) >= 15   # the shortest card number, masked or not
 
 
 def admitted(runner: Any, event: Any) -> Any:
-    """*event* as a durable admission may hold it (``spooled``); *event* itself when nothing in it is masked."""
-    fields = {name: getattr(event, name) for name in _ADMITTED}
+    """*event* as a durable admission may hold it (``spooled``); *event* itself when nothing in it is masked. Its files
+    stay where they are: ``kept_names`` are those their retained copies get."""
+    fields = _admitted_fields(event)
     text, masked = spooled(runner, fields, event.source, event.text)
     if text == event.text and masked == fields:
         return event
@@ -292,14 +304,19 @@ def admitted(runner: Any, event: Any) -> Any:
     return out
 
 
+def kept_names(event: Any) -> list | None:
+    """The file names the retained copies of an ``admitted`` *event*'s media get; None = their own."""
+    return getattr(event, _KEPT_NAMES, None)
+
+
 def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any = "") -> Any:
     """The *content* of a user row the gateway writes itself, masked as the agent masks the one it writes. *turn*: the
     text the turn runs with. A number it or *content* shows is hidden in *content* also where it is glued to a letter,
-    and marks a CVC or expiry there."""
-    from agent.redact_cards import card_numbers, mask_alike, mask_card_numbers_in_content
+    and marks a CVC or expiry there; so does one that was masked before (at the admission)."""
+    from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, mask_card_numbers_in_content
     turn = _turn_words(turn, content)
-    masked = mask_card_numbers_in_content(
-        content, partial(mask_alike, turn=turn, numbers=card_numbers(turn), json_quoting=True))
+    masked = mask_card_numbers_in_content(content, partial(
+        mask_alike, turn=turn, numbers=card_numbers(turn), all_values=holds_masked_card(turn), json_quoting=True))
     return masked if masked != content and _masking_on(runner, source) else content
 
 
@@ -765,8 +782,11 @@ def _record_metadata(event: Any, runner: Any) -> dict:
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if not isinstance(rec, dict):
         return {}
-    rec = _stored(rec, getattr(event, "text", None), runner, getattr(event, "source", None),
-                  (getattr(event, "channel_context", None), getattr(event, "reply_to_text", None)))
+    from agent.redact_cards import holds_masked_card
+    text = getattr(event, "text", None)
+    rec = _stored(rec, text, runner, getattr(event, "source", None),
+                  (getattr(event, "channel_context", None), getattr(event, "reply_to_text", None)),
+                  masked_before=isinstance(text, str) and holds_masked_card(text))
     event_id = getattr(event, "message_id", None)
     if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
         rec["merged"] = True

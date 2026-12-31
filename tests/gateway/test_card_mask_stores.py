@@ -7,10 +7,12 @@ the restart spool.
 import asyncio
 import json
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent.redact_cards import mask_user_message_content
 from gateway import fabric_turn, inbound_record, written
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.fork_ext import restart_followups
@@ -20,6 +22,7 @@ from gateway.session import SessionSource, SessionStore
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from gateway.session_display import admit_display, display_turn_scope, worker_display_kwargs
 from gateway.session_envelope import restore_native, snapshot_native
+from persistence.core.errors import AuthorityRefusal
 from persistence_assembly import close_stores_under
 from tests.agent.test_redact_cards import VISA, _cfg
 from tests.fabric.test_placed_turn_record import chat, sent_to
@@ -97,6 +100,62 @@ async def test_an_admission_without_a_number_is_the_same_with_the_setting_on(tmp
             assert snapshot_native(runner, event) == on
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+async def test_the_copy_an_admission_keeps_of_a_file_has_no_number_in_its_name(tmp_path, monkeypatch):
+    """Prism 8908058c354e: the adapter's cached file has the document's name, and the retained copy took it."""
+    from gateway.platforms.base import cache_document_from_bytes
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+
+        def document():   # each delivery downloads it anew
+            return message("the bill", media_urls=[cache_document_from_bytes(b"%PDF-1.4", f"{VISA}.pdf")],
+                           media_types=["application/pdf"], media_filenames=[f"{VISA}.pdf"])
+        try:
+            with _setting(True):
+                receipt = await authority.admit_native(document())
+                again = await authority.admit_native(document())
+            [row] = authority.persistence.admissions.list(session_id=receipt.ref.session_id, pending_only=False)
+            [kept] = restore_native(row.payload).media_urls
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+    assert VISA not in json.dumps(row.payload) and kept.endswith(f"XXXXXXXXXXXX{LAST}.pdf")
+    assert Path(kept).read_bytes() == b"%PDF-1.4"
+    assert again.admission_id == receipt.admission_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+@pytest.mark.parametrize("text", ["CVC: 817", f"ref {GLUED}", '{"cvc":817}'])
+@pytest.mark.parametrize("contexts", [(f"Card: {VISA}", None), (None, f"Card: {VISA}")], ids=["gone", "new"])
+async def test_a_redelivery_with_another_thread_context_is_the_same_message(tmp_path, monkeypatch, text, contexts):
+    """Prism 8d872d602297: Slack fetches a thread's history anew, and the mask reads it."""
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+        try:
+            with _setting(True):
+                first, again = [await authority.admit_native(message(text, channel_context=one)) for one in contexts]
+                with pytest.raises(AuthorityRefusal):   # other words are another message
+                    await authority.admit_native(message(f"{text} now", channel_context=contexts[1]))
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+    assert again.admission_id == first.admission_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+async def test_with_the_setting_off_a_changed_cvc_is_another_message(tmp_path, monkeypatch):
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+        try:
+            with _setting(False):
+                await authority.admit_native(message(f"{VISA}, CVC: 817"))
+                with pytest.raises(AuthorityRefusal):
+                    await authority.admit_native(message(f"{VISA}, CVC: 818"))
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+
+
 @pytest.mark.parametrize("text", [SAID, MASKED, "-".join("X" * 12 + LAST), "378" + "0" * 12])
 def test_the_quick_look_lets_no_card_number_past(text):
     assert inbound_record.may_hold_card(MessageEvent(text=text))
@@ -137,6 +196,16 @@ def test_the_row_of_a_placed_turn_hides_a_cvc_only_the_sent_text_marks():
     assert VISA not in json.dumps(glued)
 
 
+@pytest.mark.parametrize("sent, shown", [
+    (GLUED, VISA), (VISA, GLUED),
+    ([{"type": "text", "text": VISA}, {"type": "text", "text": GLUED}], None),
+], ids=["07beb8aaa40e", "the other way", "9a6c4ce68768"])
+def test_a_number_one_copy_of_a_placed_turn_shows_is_hidden_in_all(sent, shown):
+    with _setting(True):
+        entry = fabric_turn._entry("s", sent, "m", {"message": shown})
+    assert VISA not in json.dumps(entry) and LAST in json.dumps(entry)
+
+
 # -- a voice note stopped while it is transcribed -----------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -156,6 +225,27 @@ async def test_the_row_of_a_stopped_voice_note_holds_no_number(tmp_path, masking
     assert "yes " in row["content"] and LAST in row["content"]
 
 
+@pytest.mark.asyncio
+async def test_a_cvc_heard_beside_an_already_masked_card_is_hidden(tmp_path):
+    """Prism 2ef3190e7326: the admission masks the card in the caption before the note is transcribed."""
+    runner, started = voice._runner(tmp_path), voice._Started()
+    note = voice._voice()
+    note.text = f"Card: {VISA}"
+    note.metadata = {inbound_record.KEY: {"kind": "voice", "text": note.text}}
+    with _setting(True):
+        note = inbound_record.admitted(runner, note)
+        with patch(voice._STT, side_effect=voice._slow_stt(started, {"/cache/audio/long.ogg": "CVC: 817"})):
+            await voice._cancel_once_started(voice._start_turn(runner, note), started, runner)
+        inbound_record.attach_transcript(note, note.media_urls, [{"path": note.media_urls[0], "transcript": "CVC: 817"}])
+        record = inbound_record.display_metadata(note)
+        turn = mask_user_message_content(f"CVC: 817\n\n{note.text}")   # what the agent opens the turn with
+    [row] = voice._rows(runner)
+    assert "CVC: XXX" in row["content"] and turn.startswith("CVC: XXX")
+    assert "817" not in json.dumps([row["content"], record, turn])
+    with _setting(False):
+        assert mask_user_message_content(f"CVC: 817\n\n{note.text}") == f"CVC: 817\n\n{note.text}"
+
+
 # -- a failed Desktop turn ----------------------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -173,11 +263,19 @@ async def test_the_row_of_a_failed_desktop_turn_holds_no_number_beside_its_text(
                                "reply_to": {"author": "user", "excerpt": SAID, "row_id": 7}}).values()
     with _setting(masking), display_turn_scope("a1", display):
         await runner._hmwa_agent_error_reply(RuntimeError("boom"), event, event.source, entry, entry.session_key, prepared)
-        worker = worker_display_kwargs()["persist_user_display_metadata"]   # the same turn in a managed worker
+        worker = worker_display_kwargs(event.text)["persist_user_display_metadata"]   # the same turn in a managed worker
     [row] = [r for r in store.load_transcript_rows(entry.session_id) if r["role"] == "user"]
     for meta in (row["display_metadata"], worker):
         assert meta["title_preview"] == (f"Card: XXXXXXXXXXXX{LAST}, CVC: XXX" if masking else f"Card: {VISA}, CVC: 817")
         assert meta["reply_to"] == {"author": "user", "excerpt": MASKED if masking else SAID, "row_id": 7}
+
+
+def test_a_managed_worker_hides_in_the_preview_a_number_its_prompt_shows():
+    """Prism 8b899bba6401."""
+    [display] = admit_display({"title_preview": GLUED, "reply_to": {"author": "user", "excerpt": GLUED, "row_id": 7}}).values()
+    with _setting(True), display_turn_scope("a1", display):
+        kept = worker_display_kwargs(f"pay with {VISA}")
+    assert VISA not in json.dumps(kept) and LAST in json.dumps(kept)
 
 
 # -- the restart spool --------------------------------------------------------------------------------------------
@@ -215,11 +313,30 @@ async def test_the_restart_spool_holds_no_number(monkeypatch, tmp_path, text, fi
 
 
 @pytest.mark.asyncio
+async def test_the_restart_spool_hides_a_number_split_over_two_merged_messages(monkeypatch, tmp_path):
+    """Prism 5ed4a4879681: the text debounce joins them with a line break."""
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1")
+    first, second = (MessageEvent(text=text, source=source) for text in (f"pay {HALVES[0]}", HALVES[1]))
+    for event in (first, second):
+        event.record_said(event.text)
+    first.absorb_debounced_text(second)
+    inbound_record.mark_merged(first, second)
+    with _setting(True):
+        record, turn = await _spool(_runner(), first, None)
+    assert not [half for half in HALVES if half in json.dumps(record)]
+    assert turn.text == f"pay XXXX XXXX\nXXXX {LAST}"
+    assert inbound_record.sender_words(turn) == ("pay XXXX XXXX", f"XXXX {LAST}")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("text, fields, want", [
     ('{"cvc":817}', {"reply_to_text": f"Card: {VISA}"}, {"cvc": "XXX"}),
     ('{"a":[817],"cvc": 817, "exp_year":2029}', {"channel_context": VISA}, {"a": [817], "cvc": "XXX", "exp_year": "XXXX"}),
     (f'{{"id":{VISA}00}}', {"reply_to_text": f"Card: {VISA}"}, {"id": f"XXXXXXXXXXXX{LAST}00"}),
-], ids=["cvc", "cvc and year", "inside a longer number"])
+    (f'{{"id":{VISA}e0, "n":[-{VISA}E1]}}', {"reply_to_text": f"Card: {VISA}"},
+     {"id": f"XXXXXXXXXXXX{LAST}e0", "n": [f"-XXXXXXXXXXXX{LAST}E1"]}),
+], ids=["cvc", "cvc and year", "inside a longer number", "3395be314cb8"])
 async def test_a_json_prompt_stays_json_when_only_the_quote_marks_its_cvc(monkeypatch, tmp_path, text, fields, want):
     """Prism 9544a66dcfc5."""
     monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
