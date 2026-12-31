@@ -1318,6 +1318,29 @@ order. A waiting wake is a persisted claim: a gateway restart puts it back in it
 place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
+With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
+of the chat's own. If it fails, the event is run once more on the chat's model. Set
+`delegation.boomerang.wake_child.fallback` to give these children their own chain:
+
+```yaml
+delegation:
+  boomerang:
+    wake_child:
+      model: opus
+      fallback: [claude-alr/opus, claude-dtlr/opus, cpa/sol]
+```
+
+Each entry is a slot name, a model id or `provider/model`. After the model's own route
+fails, the entries are tried in order; an entry equal to the route that just failed is
+passed over. An entry that cannot be used (unknown name, a provider that does not list
+the model, provider routing filters configured) or that names a flagship model is
+skipped with one warning in the log. A `model` that cannot be used starts on the first
+usable entry. When every entry has failed, the event runs on the chat's model only if
+that is not a flagship; for a flagship chat no further child runs, and the original wake
+goes to the chat with a line naming the routes tried. `fallback: []` means no other
+route, and still none on a flagship. An operator stop ends the child with no fallback.
+The chain shares the wake's 45-minute limit.
+
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
 read again. With the stop present, or when a child may no longer handle the card
