@@ -33,10 +33,11 @@ const text = (n) => (n == null ? "" : Array.isArray(n) ? n.map(text).join("") : 
 const spend = P.NeedsYouRow({ number: 1, row: row({ irreversible: true, options: [{ text: "Yes, pay it", say: "Yes", recommended: false }], link: { url: "https://x.test/a.png", image: true },
   chat: { name: "Lab", url: "https://discord.com/channels/9/5" } }) });
 assert(!flat(spend).some((n) => n.tag === "button"));
-assert(text(spend).includes("cannot be undone") && text(spend).includes("say “Yes”"));
+assert(text(spend).includes("A. Yes, pay it") && text(spend).includes("cannot be undone") && text(spend).includes("say “Yes”"));
 assert(flat(spend).some((n) => n.tag === "img" && n.props.src === "https://x.test/a.png"));
 assert(flat(spend).some((n) => n.props.href === "https://discord.com/channels/9/5"));
 const card = P.NeedsYouRow({ number: 2, row: row({ card: { id: "t_1", board: "ops" } }) });
+assert(!text(card).includes("A. "));
 assert(flat(card).some((n) => n.props.href === "/kanban?task=t_1&board=ops"));  // no ``view``: it would reopen the list
 // The page says how many questions it leaves out, and why.
 const page = (data) => {

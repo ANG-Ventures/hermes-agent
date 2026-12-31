@@ -883,10 +883,12 @@ gateway:
   picker:
     page_info: " ({start}–{end} sur {total})"
   clarify:
-    hint_single: "Répondez avec le numéro, le texte de l'option ou votre propre réponse."
-    hint_several: 'Répondez avec le numéro de la question et la lettre de l''option, plusieurs à la fois si vous voulez (p. ex. "1a, 2b"), ou avec vos propres mots.'
+    hint_single: "Répondez avec la lettre, le texte de l'option ou votre propre réponse."
+    hint_several: 'Répondez avec le numéro de la question et la lettre de l''option, plusieurs à la fois si vous voulez (p. ex. "1A, 2B"), ou avec vos propres mots.'
     hint_multi: "Plusieurs choix possibles — répondez avec les numéros séparés par des virgules ou des espaces (ex. \"1, 3\"), le texte de l'option ou votre propre réponse."
     option_line: "  {index}. {choice}"
+    problem: "❓ {number}Problème : {question}"
+    rec: "Recommandation : {choice}"
     question: "❓ {question}"
     answered: "✅ réponse : {response}"
     cancelled: "↩️ Clarification annulée — votre message sera traité comme une suite de la conversation."
@@ -1431,6 +1433,7 @@ platform:
       clarify_skipped: "Question passée par {user}"
       clarify_already_answered: "Cette demande a déjà reçu une réponse~"
       clarify_not_delivered: "Votre réponse n'a pas été transmise. Appuyez à nouveau dans un instant."
+      clarify_confirm: "Confirmer {choice}"
       answered_by: "Réponse de {user} : {choice}"
       awaiting_typed: "En attente de la réponse saisie par {user}…"
     picker:

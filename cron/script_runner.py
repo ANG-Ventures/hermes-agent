@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from cron import lanes
+from hermes_cli.cron_runner_parent import ParentLink, take_link
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,8 @@ def note_start() -> None:
             prev = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             prev = None
-        if isinstance(prev, dict) and prev.get("exit") is None and prev.get("pid") != os.getpid():
+        if (isinstance(prev, dict) and prev.get("exit") is None and prev.get("pid") != os.getpid()
+                and not lanes.runner_pid_alive(prev.get("pid"), prev.get("pid_start"))):
             logger.warning("cron script runner exit: reason=unrecorded code=? pid %s (started %s; "
                            "no exit line: SIGKILL, launchd exit timeout or a hard crash)",
                            prev.get("pid"), prev.get("started_at"))
@@ -98,6 +100,7 @@ def note_start() -> None:
 
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps({"pid": os.getpid(), "started_at": _now_iso(),
+                                            "pid_start": ScriptRunner._own_start_time(),
                                             "exit": None}) + "\n",
                           tmp_prefix=".script_runner_exit_", mode=0o600)
     except Exception:
@@ -121,6 +124,8 @@ def note_exit(reason: str, code) -> None:
         except (OSError, ValueError):
             record = None
         if not isinstance(record, dict) or record.get("pid") != os.getpid():
+            if isinstance(record, dict) and lanes.runner_pid_alive(record.get("pid"), record.get("pid_start")):
+                return  # the next runner's record: a drained runner must not close it
             record = {"pid": os.getpid(), "started_at": None}
         record["exit"] = {"at": _now_iso(), "reason": reason, "code": code}
         atomic_write_text(path, json.dumps(record) + "\n", tmp_prefix=".script_runner_exit_",
@@ -375,7 +380,7 @@ class ScriptRunner:
 
     def __init__(self, *, profile_homes: Optional[Callable[[], list]] = None,
                  interval: Optional[float] = None, exit_fn: Callable[[int], Any] = os._exit,
-                 root: Optional[Path] = None):
+                 root: Optional[Path] = None, link: Optional[ParentLink] = None):
         if profile_homes is None:
             from cron.scheduler_ownership import cron_tick_profile_homes
 
@@ -384,6 +389,7 @@ class ScriptRunner:
         self.interval = float(interval if interval is not None else lanes.RUNNER_CYCLE_S)
         self._exit_fn = exit_fn
         self._root = root
+        self._link = link
         self._stop: Optional[threading.Event] = None
         self.exit_code = 0
         self.host_failing: List[lanes.GatewayEntry] = []
@@ -486,7 +492,8 @@ class ScriptRunner:
             # A trip seen by this process opens a new episode: the next ADMITTED tick closes it
             # again even if the marker goes away off the self-rearm path (Prism ce116ff61d38).
             self._episode_cleared = False
-            self._maybe_self_rearm()
+            if not self.draining:  # the marker is the next runner's: only it can post the receipt
+                self._maybe_self_rearm()
         if self.tripped:
             self._warn_hourly("tripped", True, "script runner standby: watchdog tripped (%s); "
                               "self re-arm pending, or run 'hermes cron runner rearm'",
@@ -612,6 +619,8 @@ class ScriptRunner:
             logger.warning("script runner draining: code skew; exiting 0 once %d in-flight script(s) "
                            "end (at most %.0f s, then terminate + re-queue)", _inflight_count(),
                            self._skew_drain_max_s)
+            if self._link is not None:
+                self._link.draining()
         if not self.draining:
             return
         if _inflight_count() == 0:
@@ -820,14 +829,25 @@ class ScriptRunner:
 
     def _write(self, home, state: str, reason: Optional[str] = None, outcome=None) -> None:
         key = str(home)
-        lanes.write_runner_heartbeat(home, {
+        payload = {
             "at": _now_iso(), "pid": self._pid, "pid_start": self._pid_start, "state": state,
             "standby_reason": reason if state == "standby" else None,
             "draining_since": self.draining_since if state == "draining" else None,
             "tick_started_at": self._tick_started.get(key),
             "last_ok_at": self._last_ok.get(key), "last_outcome": outcome,
             "code_sha": self._code_sha,
-        })
+        }
+        if state == "draining":
+            lanes.write_runner_heartbeat(home, payload, draining_pid=self._pid)
+            owner = lanes.read_runner_heartbeat(home) or {}
+            if owner.get("pid") != self._pid and lanes.runner_pid_alive(owner.get("pid"),
+                                                                        owner.get("pid_start")):
+                return  # the next runner owns the lane; its ``active`` keeps the gateway off it
+        lanes.write_runner_heartbeat(home, payload)
+
+    def clear_draining_heartbeats(self) -> None:
+        for _name, home in self._last_homes:
+            lanes.clear_draining_heartbeat(home, self._pid)
 
     def on_home_cycle(self, name: str, home, gated_in: bool, outcome) -> None:
         """Once per existing home per cycle. ``last_ok_at`` advances only on a non-raising tick
@@ -1380,7 +1400,8 @@ def _setup_logging() -> None:
 
 
 def main(argv: Optional[list] = None) -> int:
-    """``hermes cron runner``. Exit 78: config refusal; 70: watchdog trip; 0: SIGTERM or skew.
+    """One script runner, a child of ``hermes cron runner`` (hermes_cli/cron_runner_parent.py) or
+    started alone. Exit 78: config refusal; 70: watchdog trip; 0: SIGTERM or skew.
     Every exit path logs one ``cron script runner exit: reason=...`` line (t_2ddabbc4)."""
     _setup_logging()
     note_start()
@@ -1400,6 +1421,7 @@ def main(argv: Optional[list] = None) -> int:
 def _run(exit_info: Dict[str, Any]) -> int:
     from cron.scheduler_provider import InProcessCronScheduler, resolve_cron_scheduler
 
+    link = take_link()
     _bootstrap_env()
     for key in _REFUSED_ENV:
         if key in os.environ:
@@ -1416,7 +1438,7 @@ def _run(exit_info: Dict[str, Any]) -> int:
         from gateway.code_skew import record_boot_fingerprint
 
         record_boot_fingerprint()
-    runner = ScriptRunner()
+    runner = ScriptRunner(link=link)
     with contextlib.suppress(Exception):
         # Jobs a watchdog trip killed get their one re-fire now, from a process whose locks are
         # fresh (the tripped one could not take ``_jobs_lock``; t_302ab1e8).
@@ -1452,6 +1474,10 @@ def _run(exit_info: Dict[str, Any]) -> int:
                 exit_info["reason"] = "ticker thread exited"
                 runner.end_land_hold()
                 return 1
+            if link is not None and not link.alive():
+                # Its service is gone; launchd's next one would run beside this runner.
+                runner.request_shutdown("runner parent gone")
+                break
             runner.poll_skew_bound()
         runner.end_land_hold()
         exit_info["reason"] = runner.exit_reason or "stop requested"
@@ -1462,6 +1488,7 @@ def _run(exit_info: Dict[str, Any]) -> int:
     finally:
         # Last step, after shutdown() terminated the scripts (t_3c08d829 round 2).
         runner.release_land_hold()
+        runner.clear_draining_heartbeats()
 
 
 if __name__ == "__main__":
