@@ -637,16 +637,25 @@ def _wake_needle(handback: dict) -> str:
     return mask_user_message_content(str(handback.get("turn") or "").strip())
 
 
-def _turn_ran(runner: Any, handback: dict) -> bool:
-    """The transcript of the chat that took the turn has a user row with the wake's whole text (blocking)."""
+def _turn_seen(runner: Any, handback: dict) -> Literal["ran", "saved", "no"]:
+    """What the store of the chat that took the turn has of it (blocking). ``ran``: a user row with the wake's whole
+    text; another wake's row with the same text counts, the session has read it then. ``saved``: a row of the chat's
+    saved queue (``gateway.chat_queue_in_process: false``), which a /stop can hold for hours."""
+    from gateway.admitted_completion_sweep import _needle_terminated_in
     from gateway import kanban_owner_wake as ow
     from persistence_assembly import open_persistence_reader, profile_scope
 
-    taken = handback["taken"]
+    taken, needle = handback["taken"], _wake_needle(handback)
     home = ow._owner_home(runner, None, taken["profile"]) or profile_scope().profile_dir
     with open_persistence_reader(home) as store:
-        return store.fork.user_message_contains([taken["session_id"]], _wake_needle(handback), since=taken["at"] - 5.0,
-                                                session_key=taken["session_key"])
+        # The queue before the transcript, as in ``_taken_fate``. Its rows are under the first session of the lineage.
+        owner = (store.lineage.lineage(taken["session_id"]) or [taken["session_id"]])[0]
+        saved = any(row.status in ("queued", "started") and _needle_terminated_in(str(row.payload.get("text") or ""), needle)
+                    for row in store.admissions.list(session_id=owner))
+        if store.fork.user_message_contains([taken["session_id"]], needle, since=taken["at"] - 5.0,
+                                            session_key=taken["session_key"]):
+            return "ran"
+    return "saved" if saved else "no"
 
 
 async def _taken_fate(runner: Any, handback: dict) -> tuple[str, str]:
@@ -660,8 +669,10 @@ async def _taken_fate(runner: Any, handback: dict) -> tuple[str, str]:
     # The queue before the transcript: a turn that starts in between is in the transcript then.
     parked = _parked_in_memory(runner, taken["session_key"], _wake_needle(handback))
     try:
-        if await asyncio.to_thread(_turn_ran, runner, handback):
+        seen = await asyncio.to_thread(_turn_seen, runner, handback)
+        if seen == "ran":
             return "none", "its turn ran"
+        parked = parked or seen == "saved"
     except Exception as exc:  # health: allow BLE001 -- unread is not lost: the line stays owed and this is asked again
         logger.warning("kanban boomerang-wake: transcript of %s not read for its line: %s", handback["task_id"], exc)
         parked = True
@@ -678,6 +689,8 @@ async def _line_fate(runner: Any, state: Any, handback: dict, *, arrived: bool, 
     because the turn can still run, or is still retried while a later wake has the card. Else ``post``."""
     if arrived:
         fate, why = await _taken_fate(runner, handback)
+        if fate == "post" and handback.get("claim_key"):   # it must not hold an earlier wake's line any more
+            await asyncio.to_thread(state.update_claim, handback["claim_key"], resurface_delivered=False)
     else:
         later = None
         if turn_owed:

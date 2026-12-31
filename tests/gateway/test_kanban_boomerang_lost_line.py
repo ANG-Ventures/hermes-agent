@@ -12,6 +12,8 @@ from gateway import kanban_home_route as hr
 from gateway.config import Platform
 from gateway.session import SessionSource
 from hermes_cli import kanban_db as kb
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
 
 env = boom.env   # the fixture
@@ -347,6 +349,41 @@ def test_an_unread_transcript_keeps_the_line_owed(env, monkeypatch):
         raise OSError("locked")
 
     with monkeypatch.context() as m:
-        m.setattr(ah.wake_queue, "_turn_ran", unread)
+        m.setattr(ah.wake_queue, "_turn_seen", unread)
         assert _drain(env, state) == [] and len(state.handbacks()) == 1
     assert _drain(env, state) == _never_ran(tid)
+
+
+@pytest.mark.parametrize("then", ["claimed", "cancelled"])
+def test_a_wake_in_the_saved_queue_keeps_its_line_owed(env, then):
+    """``gateway.chat_queue_in_process: false``: the wake waits as a row of the store, for as long as a /stop holds it."""
+    tid, state = _taken(env)
+    group, turn = env["group"], env["adapter"].handled[0]
+    with open_persistence(profile_scope()) as db:
+        if db.sessions.get(group.session_id) is None:
+            db.sessions.create(NewSession(session_id=group.session_id, source="discord"))
+        epoch = db.runtime.begin_epoch(instance_id="test")
+        row, _ = db.admissions.admit(epoch=epoch, principal_id="automation:" + group.session_key,
+                                     session_id=group.session_id, request_id="wake", payload={"text": turn.text})
+        assert _drain(env, state) == [] and len(state.handbacks()) == 1
+        if then == "claimed":   # started, its user row not written yet
+            assert db.admissions.claim(epoch=epoch, session_id=group.session_id)
+            assert _drain(env, state) == [] and len(state.handbacks()) == 1
+        else:
+            db.admissions.cancel(epoch=epoch, admission_id=row.admission_id)
+            assert _drain(env, state) == _never_ran(tid)
+
+
+def test_a_later_wake_whose_turn_never_ran_stops_holding_the_line(env):
+    """The later wake was taken, then dropped from the queue. Its own line says so; the earlier one waits no longer."""
+    tid, first, second = _two_wakes(env)
+    state = ah.BoomerangWakeState()
+    asyncio.run(ah._lost(env["runner"], second, "timeout", state))
+    env["adapter"].fail_turns = 99
+    asyncio.run(ah._lost(env["runner"], first, "timeout", state))
+    assert env["adapter"].sent == []
+    did, row = next((d, r) for d, r in state.handbacks().items() if r.get("taken"))
+    state.update_handback(did, taken={**row["taken"], "at": row["taken"]["at"] - 600.0})
+    _drain(env, state)
+    line = f"⚠️ boomerang-wake lost {tid} (reason: timeout)"
+    assert sorted(_drain(env, state)) == [line, f"{line}; the session took the wake but no turn ran with it"]
