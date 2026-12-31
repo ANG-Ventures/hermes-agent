@@ -17,7 +17,7 @@ worker on a pool host) copies those bytes into the card's attachment store, whic
 Never bundled (``refused``): ``.env`` files, key material by name or by a PEM private-key header, credential
 directories, Hermes session data of the root and every profile home (``sessions/`` indexes and transcripts,
 ``state.db*``; by path, by resolved alias and by the resolved target of a relocated store, before any read,
-with a fixed reason), home credential and
+with a fixed reason), sealed files (``_SEALED_PATHS``, reason ``sealed``), home credential and
 agent-state stores (``_HOME_CREDENTIAL_PATHS``: Claude / Codex homes, gh and 1Password CLI config, ...), the trust-root names the Prism key custody scanner lists (hermes-home
 ``scripts/lib/prism_custody.py`` ``TRUST_ROOT_PATTERNS`` / ``TRUST_ROOT_PATH_PATTERNS``), and any text the secret
 scanner (:func:`agent.redact.redact_sensitive_text`, forced) would change.
@@ -85,6 +85,9 @@ _HOME_CREDENTIAL_PATHS = (
 # ... and wherever they sit (a profile's sandbox home, a backup copy): agent-state dirs and store names.
 _AGENT_STATE_DIRS = {".claude", ".codex"}
 _AGENT_STATE_NAMES = (".claude.json*", ".credentials.json", "*op-service*token*", "*service-account-token*")
+# Files no model may read, relative to a hermes home: a copy on a card is readable by every worker. The blind recall
+# set was attached to four cards on 2026-12-30 because their bodies named it, to say "never read it" (t_5caf7634).
+_SEALED_PATHS = ("state/recall-blind.json",)
 _PEM_PRIVATE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 
 
@@ -195,6 +198,19 @@ def _name_refusal(path: Path) -> Optional[str]:
     hit = _AGENT_STATE_DIRS.intersection(part.lower() for part in path.parts[:-1])
     if hit:
         return f"inside an agent-state directory ({sorted(hit)[0]})"
+    return None
+
+
+def _sealed_refusal(path: Path, roots: tuple[Path, ...]) -> Optional[str]:
+    """``path`` is a :data:`_SEALED_PATHS` file of one of ``roots``. Compared by file identity, so a ``./`` form, a
+    link or a case alias counts; only stats, reads nothing."""
+    for root in roots:
+        for sub in _SEALED_PATHS:
+            try:
+                if os.path.samefile(path, root / sub):
+                    return "sealed"
+            except OSError:  # one of the two does not exist: nothing to bundle, or not this file
+                continue
     return None
 
 
@@ -316,6 +332,18 @@ def _read_guard_refusal(path: Path) -> Optional[str]:
     return None
 
 
+def _path_refusal(expanded: Path, real: Path, homes: tuple[Path, ...],
+                  sessions: tuple[tuple[Path, ...], tuple[Path, ...], frozenset]) -> Optional[str]:
+    """The first refusal that needs no read of the file, for the path as written and as resolved."""
+    roots, session_dirs, session_files = sessions
+    return (_sealed_refusal(real, roots)
+            or _session_store_refusal(expanded, roots)
+            or _session_store_refusal(real, roots, session_dirs, session_files)
+            or _home_refusal(expanded, homes) or _home_refusal(real, homes)
+            or _name_refusal(expanded) or _name_refusal(real)
+            or _read_guard_refusal(expanded) or _read_guard_refusal(real))
+
+
 def _hash_file(path: Path) -> tuple[int, str]:
     h = hashlib.sha256()
     size = 0
@@ -356,7 +384,7 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
     candidates += [("body", p, None) for p in named_paths(body, home) if p not in {c[1] for c in candidates}]
     candidates += [("body", rel, hermes_root / rel) for rel in root_relative_files(body, hermes_root)]
     home_real = Path(os.path.realpath(home))
-    session_roots, session_dirs, session_files = _session_locations(
+    sessions = _session_locations(
         tuple(dict.fromkeys(Path(b) for b in (hermes_root, home / ".hermes") if b is not None)))
     items: list[dict] = []
     blobs: list[tuple[str, bytes]] = []
@@ -375,11 +403,7 @@ def build_bundle(body: str, *, session_id: Optional[str], home: Path,
             item.update({k: v for k, v in first.items() if k not in ("origin", "path")}, duplicate_of=first["path"])
             continue
         seen[real] = item
-        refusal = (_session_store_refusal(expanded, session_roots)
-                   or _session_store_refusal(real, session_roots, session_dirs, session_files)
-                   or _home_refusal(expanded, (home, home_real)) or _home_refusal(real, (home, home_real))
-                   or _name_refusal(expanded) or (_name_refusal(real) if real != expanded else None)
-                   or _read_guard_refusal(expanded) or (_read_guard_refusal(real) if real != expanded else None))
+        refusal = _path_refusal(expanded, real, (home, home_real), sessions)
         if refusal:
             item.update(status="refused", reason=refusal)
             continue

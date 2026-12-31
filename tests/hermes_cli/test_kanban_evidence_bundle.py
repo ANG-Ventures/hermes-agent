@@ -119,6 +119,33 @@ def test_root_relative_studio_path_is_bundled_and_custody_path_refused(board):
     assert items["state/github-app/private-key.pem"]["status"] == "refused"
 
 
+@pytest.mark.parametrize("spelling", ["state/{n}", "state/./{n}", "~/.hermes/state/{n}", "~/.hermes/./state/{n}",
+                                      "{vhome}/state/{n}", "{vhome}/var/../state/{n}", "{vhome}/var/link.json"])
+def test_sealed_blind_recall_set_named_in_a_body_is_refused_unread(board, monkeypatch, spelling):
+    """t_5caf7634: a body that said "never read it" attached the sealed set to the card."""
+    _set_policy(board, "on")
+    name = "recall-blind.json"
+    sealed = board["vhome"] / "state" / name
+    sealed.parent.mkdir(exist_ok=True)
+    sealed.write_text('{"q": "sealed question"}', encoding="utf-8")
+    (board["vhome"] / "var" / "link.json").symlink_to(sealed)
+    read = Path.read_bytes
+    reads: list[Path] = []
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self) or read(self))
+    written = spelling.format(n=name, vhome=board["vhome"])
+    tid, task = _card(board, f"Never read {written}. The spec is {board['spec']}.")
+    conn = board["kbc"].connect()
+    try:
+        eb.attach_bundle(conn, task, host="ace-ai", hermes_root=board["vhome"], message_lookup=lambda *a: None)
+    finally:
+        conn.close()
+    items = {i["path"]: i for i in _manifest(board, tid)["items"]}
+    assert items[written] == {"origin": "body", "path": written, "status": "refused", "reason": "sealed"}
+    assert items[str(board["spec"])]["status"] == "bundled"
+    assert sorted(_attachments(board, tid)) == ["evidence-01-M1-result.md", eb.MANIFEST_NAME]
+    assert sealed not in reads
+
+
 def test_secret_like_file_is_refused_with_a_manifest_line(board):
     _set_policy(board, "on")
     env = board["vhome"] / ".env"
