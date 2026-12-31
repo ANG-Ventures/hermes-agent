@@ -282,7 +282,7 @@ async def test_a_queued_forward_or_batch_still_approves_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_unread_steer_a_restart_spools_keeps_the_record(monkeypatch, tmp_path):
+async def test_an_unread_steer_a_restart_spools_keeps_the_record():
     """Nothing else is queued, so the draining gateway spools the leftover as bare text, not as an event."""
     from types import SimpleNamespace
     from gateway.fork_ext import restart_followups
@@ -293,16 +293,13 @@ async def test_an_unread_steer_a_restart_spools_keeps_the_record(monkeypatch, tm
     leftover = agent._drain_pending_steer()
     result = {"final_response": "ok", "pending_steer": leftover,
               "_pending_steer_display_metadata": leftover_steer_display_metadata(agent, leftover)}
-    spooled = []
-    monkeypatch.setattr(restart_followups, "spool_followup",
-                        lambda key, text, source, **kw: spooled.append((text, kw["event"])) or tmp_path)
     adapter = SimpleNamespace(_pending_messages={}, get_pending_message=lambda key: None)
     runner._draining = True
     assert await runner._run_agent_drain_pending(result, adapter, ev.source, "key") == (None, None)
-    [(text, fields)] = spooled
-    replayed = restart_followups.event_kwargs(fields or {})
+    [record] = restart_followups.take_followups()[0]  # the real spool: what the next boot reads
+    replayed = restart_followups.event_kwargs(record["event"])
     from gateway.platforms.event import MessageEvent
-    turn = MessageEvent(text=text, source=ev.source, **replayed)
+    turn = MessageEvent(text=record["text"], source=ev.source, **replayed)
     assert _gate_reads({"display_metadata": inbound_record.display_metadata(turn)}) == "place it"
     assert turn.message_id == "4242"
 

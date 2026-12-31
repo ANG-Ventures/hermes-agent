@@ -478,3 +478,40 @@ def test_response_crossing_second_redirect_still_marks_first_correction_consumed
     finally:
         _DURING_TOOL.clear()
         db.close()
+
+
+@pytest.mark.parametrize("end", ["summary-cooldown", "attempts-spent"])
+def test_a_provider_overflow_that_ends_the_turn_unsent_takes_the_steer_back(tmp_path, end):
+    """Both preflight exits return without the finalizer: the staged steer must leave the transcript
+    before it is saved, or its ticket reads as sent although no model saw it (t_0cf6bd42)."""
+    from agent.interrupt_control import reconcile_steer_tickets
+    from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
+    from agent.voice_turn_route import spoken_steer_row
+
+    db = SessionDB(tmp_path / "state.db")
+    agent = _agent(db)
+    try:
+        agent._pinned_route_refused, agent._context_refusal_route = False, None  # as run_conversation sets them
+        agent.steer(TRANSFER, ticket="adm-overflow")
+        messages = [{"role": "user", "content": "start"},
+                    spoken_steer_row(agent, agent._drain_pending_steer())]
+        verdict = PreflightGateVerdict(
+            action="", pending_moa_prepared_request=None, messages=messages, active_system_prompt="sys",
+            conversation_history=[], api_call_count=1, compression_attempts=3, final_response=None, failed=False,
+            _turn_exit_reason=None, _compression_timeout_exhausted=False, _preflight_compression_blocked=False,
+            _provider_overflow_recovery_pending=True, _last_preflight_pressure=None)
+        cooldown = {"remaining_seconds": 60.0} if end == "summary-cooldown" else None
+        with patch.object(agent.context_compressor, "get_active_compression_failure_cooldown", return_value=cooldown):
+            run_preflight_compression(
+                agent, verdict, compressor=agent.context_compressor, request_pressure_tokens=300_000,
+                provider_overflow_preflight=True, defer_preflight=lambda _tokens: False, moa_prepared_request=None,
+                system_message="sys", user_message="start", max_compression_attempts=3, effective_task_id="t")
+        assert verdict.action == "return"
+        flag = "compression_deferred" if end == "summary-cooldown" else "compression_exhausted"
+        assert verdict.result[flag] is True
+        assert [m["content"] for m in verdict.result["messages"]] == ["start"]
+        assert [r["content"] for r in db.get_messages(agent.session_id)] == ["start"]
+        assert reconcile_steer_tickets(agent) == {"adm-overflow": "pending"}
+        assert agent.withdraw_steer("adm-overflow") is True
+    finally:
+        db.close()
