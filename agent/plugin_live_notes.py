@@ -12,11 +12,12 @@ cached byte moves. When no tool runs again this turn, the next user message carr
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from session_rules.turns import flatten_message_text
 
 _QUEUED = "_plugin_live_notes"
+_TURN_NOTES = "_running_turn_notes"   # (the turn's token, its notes)
 _IN_BATCH = "_plugin_notes_in_tool_batch"
 # The install RPC thread queues while the agent thread delivers.
 _LOCK = threading.Lock()
@@ -46,11 +47,38 @@ def pop_plugin_notices(agent: Any) -> str:
     return redact_secret_source_values("\n\n".join(notes.values()))
 
 
+def begin_turn_notes(agent: Any) -> Callable[[str], None]:
+    """A new turn: drop the notes no tool result of the turn before carried, and return this turn's way in. What it
+    is given, from any thread, rides the turn's next tool result, and nothing once another turn began. Unlike a
+    plugin notice such a note never rides a later user message: memory recalled for one message does not answer
+    another."""
+    token = object()
+
+    def put(note: str) -> None:
+        with _LOCK:
+            current, notes = getattr(agent, _TURN_NOTES)
+            if note and current is token:
+                setattr(agent, _TURN_NOTES, (token, (*notes, note)))
+
+    with _LOCK:
+        setattr(agent, _TURN_NOTES, (token, ()))
+    return put
+
+
+def _pop_turn_notes(agent: Any) -> str:
+    with _LOCK:
+        held = getattr(agent, _TURN_NOTES, None)
+        if not isinstance(held, tuple) or not held[1]:
+            return ""
+        setattr(agent, _TURN_NOTES, (held[0], ()))
+    return "\n\n".join(held[1])
+
+
 def attach_to_tool_message(agent: Any, message: dict) -> str:
-    """Append every queued notice to ``message``, the tool result about to be appended and flushed, and
+    """Append every queued notice and turn note to ``message``, the tool result about to be appended and flushed, and
     return them. It goes after the content, so a result wrapped as untrusted data keeps the notice outside
     the wrapper."""
-    notes = pop_plugin_notices(agent)
+    notes = "\n\n".join(part for part in (pop_plugin_notices(agent), _pop_turn_notes(agent)) if part)
     if not notes:
         return ""
     append_notices(message, notes)

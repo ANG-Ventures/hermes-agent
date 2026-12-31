@@ -544,6 +544,20 @@ class MemoryManager:
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
+    def follow_late_recall(self, turn_handles: dict[Any, Any], deliver: Callable[[str], None], *,
+                           session_id: str = "") -> None:
+        """After prefetch_all(): a handle with ``on_late(deliver)`` may still hand over, once and from its own
+        thread, what its search found after the turn had stopped waiting."""
+        if self._fork_turn_hooks_suppressed() or not turn_handles or not self._owner_allows("prefetch"):
+            return
+
+        def _follow(p: MemoryProvider) -> None:
+            on_late = getattr(turn_handles.get(id(p)), "on_late", None)
+            if callable(on_late):
+                on_late(lambda text: deliver(build_memory_context_block(self._spill_prefetch(p, text, session_id))))
+
+        self._each_provider("late recall failed (non-fatal)", _follow)
+
     def _prefetch_provider(self, provider: MemoryProvider, query: str, *, session_id: str = "",
                            turn_handle: Any = None) -> str:
         """Run one provider's prefetch; external providers are bounded by a timeout. A stuck external

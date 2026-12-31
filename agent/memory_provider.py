@@ -251,7 +251,10 @@ class MemoryProvider(ABC):
         compaction later merged with another turn.
 
         A provider whose prefetch() declares ``turn_handle`` may return a non-None handle here; the turn hands
-        that same object back to its prefetch() as ``turn_handle`` (MemoryManager.prefetch_all(turn_handles=))."""
+        that same object back to its prefetch() as ``turn_handle`` (MemoryManager.prefetch_all(turn_handles=)).
+        A handle with ``on_late(deliver)`` is given, after that prefetch(), a callable it may call once from any
+        thread with memory text that came too late for it: the turn's next tool result carries the text to the
+        model, and a turn that has ended drops it."""
 
     def identity_signature(self) -> dict[str, Any]:
         """Identity-mapping values that must bust a cached gateway agent when they change (writer identity, alias

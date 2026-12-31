@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent.memory_manager import MemoryManager
+from agent.memory_provider import MemoryProvider
 from agent.plugin_live_notes import attach_to_tool_message, pop_plugin_notices, queue_plugin_notice
 from agent.redact_secret_sources import publish_secret_source_values
 from agent.tool_dispatch_helpers import make_tool_result_message
@@ -164,3 +166,58 @@ def test_secret_source_value_in_deferred_note_is_redacted_on_model_egress(tmp_pa
     finally:
         publish_secret_source_values(tmp_path, {})
         reset_hermes_home_override(token)
+
+
+class _LateMemory(MemoryProvider):
+    """A provider whose search is still running when the turn goes on; ``offers`` holds each turn's way in."""
+    name = "late"
+
+    def __init__(self, agent):
+        self.offers = []
+        agent._memory_manager = MemoryManager()
+        agent._memory_manager.add_provider(self)
+
+    def is_available(self):
+        return True
+
+    def initialize(self, session_id, **kwargs):
+        pass
+
+    def get_tool_schemas(self):
+        return []
+
+    def on_turn_start(self, turn_number, message, **kwargs):
+        return SimpleNamespace(on_late=self.offers.append)
+
+    def prefetch(self, query, *, session_id="", turn_handle=None):
+        return ""
+
+
+def test_memory_that_comes_after_the_turn_began_joins_it_at_the_next_tool_result():
+    agent = _agent()
+    memory = _LateMemory(agent)
+    requests = _script(agent, _response(tool_call_id="c1"), _response("done"))
+
+    _run(agent, "where is the backup schedule", tool_result=lambda: (memory.offers[0]("- nightly at two"), TOOL_OUTPUT)[-1])
+
+    assert "nightly at two" not in json.dumps(requests[0])
+    row = next(m for m in requests[1] if m.get("role") == "tool")["content"]
+    assert row.index("</untrusted_tool_result>") < row.index("<memory-context>") < row.index("- nightly at two")
+    assert requests[1][:len(requests[0])] == requests[0]  # nothing already sent has changed
+
+
+def test_late_memory_never_reaches_a_turn_it_was_not_recalled_for():
+    agent = _agent()
+    memory = _LateMemory(agent)
+    requests = _script(agent, _response("hi"), _response(tool_call_id="c1"), _response("done"))
+
+    first = _run(agent, "where is the backup schedule")
+    memory.offers[0]("- queued before the next turn")
+
+    def tool():
+        memory.offers[0]("- came during the next turn")
+        return TOOL_OUTPUT
+    _run(agent, "something else", history=first["messages"], tool_result=tool)
+
+    assert len(requests) == 3
+    assert "the next turn" not in json.dumps(requests)

@@ -31,7 +31,7 @@ from session_rules.turns import (
 )
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
-from agent.plugin_live_notes import pop_plugin_notices
+from agent.plugin_live_notes import begin_turn_notes, pop_plugin_notices
 from agent.skills_index_delta import stage_skills_index_note
 from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
@@ -1501,17 +1501,17 @@ def _memory_turn_start(
 def _memory_prefetch(agent: Any, _query: str, turn_handles: Optional[dict[Any, Any]] = None) -> str:
     """Prefetch external memory once before the tool loop (skipped on trivial prompts with no
     semantic signal). ``turn_handles`` are THIS turn's, from _memory_turn_start(): a provider that
-    searched at turn start serves only the search its handle names. Returns the prefetch text
-    (``""`` when nothing was injected)."""
+    searched at turn start serves only the search its handle names. Returns the prefetch text (``""`` = nothing)."""
     if not agent._memory_manager:
         return ""
+    late = begin_turn_notes(agent)
     ext_prefetch_cache = ""
     with suppress(Exception):
         if not is_trivial_prompt(_query):
             ext_prefetch_cache = agent._memory_manager.prefetch_all(
                 _query, session_id=agent.session_id, turn_handles=turn_handles) or ""
-    # Deterministic recall indicator via _emit_status so the model can't silently
-    # drop injected memory.
+            agent._memory_manager.follow_late_recall(turn_handles or {}, late, session_id=agent.session_id)
+    # Deterministic recall indicator via _emit_status so the model can't silently drop injected memory.
     if ext_prefetch_cache:
         with suppress(Exception):
             _recall_indicator = agent._memory_manager.describe_recall()

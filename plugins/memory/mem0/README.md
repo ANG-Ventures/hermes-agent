@@ -666,7 +666,10 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
 is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
 stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
-`prefetch_wait_s`. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
+`prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
+timeout, an error or an answer from keywords (`late=keywords`): the turn's next tool result carries it, without the lines the turn
+already has, and a turn that ended first drops it. It costs no wait and at most four more searches per such turn, and writes
+one `mem0.prefetch_late outcome=handed_over|none` line (handed over = given to the turn, not read by the model). `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
