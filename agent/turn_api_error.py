@@ -23,7 +23,9 @@ from agent.route_verdicts import count_failed_route_attempt, route_visit
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
-from agent.turn_interrupt_exit import end_turn_on_interrupt, interruptible_backoff_sleep, is_interrupt_requested
+from agent.turn_interrupt_exit import (
+    end_turn_on_interrupt, interruptible_backoff_sleep, is_interrupt_requested, unfinalized_result,
+)
 from agent.turn_recovery import (
     compute_error_backoff, free_tier_cooldown_ends_turn,
     log_api_error_attempt,
@@ -161,11 +163,11 @@ def handle_api_error(
             agent.log_prefix, api_call_count, api_error,
         )
         _shutdown_summary = "Turn abandoned: the process was shutting down before the model call could complete."
-        return _verdict("return", {
+        return _verdict("return", unfinalized_result(agent, messages, {
             "final_response": _shutdown_summary, "messages": messages, "api_calls": api_call_count,
             "completed": False, "failed": True, "error": _shutdown_summary,
             "failure_reason": "interpreter_shutdown", "failure_retryable": False,
-        })
+        }))
 
     _compressor = getattr(agent, "context_compressor", None)
     _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000

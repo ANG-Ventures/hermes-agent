@@ -20,6 +20,7 @@ from agent.provider_outage_budget import note_model_response
 from agent.transports.chat_completions import is_metered_empty_completion
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
 from agent.turn_usage import record_response_usage
@@ -467,7 +468,7 @@ def retry_invalid_response(
         _attempts = retry_count if _ir_relay_gave_up else max_retries
         agent._emit_diagnostic_status(f"❌ Max retries ({_attempts}) exceeded for invalid responses. Giving up.")
         logger.error("%sInvalid API response after %d retries.", agent.log_prefix, _attempts)
-        agent._persist_session(messages, conversation_history)
+        save_unfinalized_turn(agent, messages, conversation_history)
         # "model=<id>" is describe_invalid_response's OpenRouter fallback, not a provider name.
         _label = (
             provider_label_for(agent.provider)
@@ -477,14 +478,14 @@ def retry_invalid_response(
         _final_response = site_copy(
             "invalid_response", label=_label, attempts=_attempts, detail=_failure_hint,
         )
-        return _verdict("return", stamp_failure({
+        return _verdict("return", unfinalized_result(agent, messages, stamp_failure({
             "final_response": _final_response,
             "messages": messages,
             "completed": False,
             "api_calls": api_call_count,
             "error": f"Invalid API response after {_attempts} retries: {_failure_hint}",
             "failed": True,
-        }, invalid_response_failure_reason(response), True))
+        }, invalid_response_failure_reason(response), True)))
 
     wait_time = jittered_backoff(retry_count, base_delay=5.0, max_delay=120.0)
     agent._buffer_vprint(f"⏳ Retrying in {wait_time:.1f}s ({_failure_hint})...")

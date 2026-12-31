@@ -19,6 +19,7 @@ from agent.reasoning_carriers import typed_block_reasoning
 from agent.reasoning_promotion import is_signed_thinking_block
 from agent.think_scrubber import THINK_TAG_NAMES
 from agent.trajectory import has_incomplete_scratchpad
+from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_truncation import (
     CODEX_FALLBACK_ACTIVATED, continue_codex_incomplete, normalize_response_for_agent, partial_result,
 )
@@ -52,9 +53,10 @@ def end_turn_on_expired_deadline(
     if not agent.quiet_mode:
         agent._vprint(f"{agent.log_prefix}{PERSISTENT_DEADLINE_EXPIRED_NOTICE}", force=True)
     agent._cleanup_task_resources(effective_task_id)
-    agent._persist_session(messages, conversation_history)
+    save_unfinalized_turn(agent, messages, conversation_history)
     final = f"{partial_text}\n\n{PERSISTENT_DEADLINE_EXPIRED_NOTICE}" if partial_text else PERSISTENT_DEADLINE_EXPIRED_NOTICE
-    return partial_result(messages, api_call_count, final, error=REASONING_DEADLINE_EXCEEDED)
+    return unfinalized_result(
+        agent, messages, partial_result(messages, api_call_count, final, error=REASONING_DEADLINE_EXCEEDED))
 
 # One alternation over the shared tag list so this path tracks every tag the scrubber hides
 # (the old 3-of-9 list leaked <thinking>/<思考>/... previews), case-insensitive like the scrubber.
@@ -306,10 +308,10 @@ def normalize_model_response(
         agent._incomplete_scratchpad_retries = 0
         rolled_back_messages = agent._get_messages_up_to_last_assistant(messages)
         agent._cleanup_task_resources(effective_task_id)
-        agent._persist_session(messages, conversation_history)
-        return _verdict("return", partial_result(
+        save_unfinalized_turn(agent, messages, conversation_history)
+        return _verdict("return", unfinalized_result(agent, messages, partial_result(
             rolled_back_messages, api_call_count, "Incomplete REASONING_SCRATCHPAD after 2 retries"
-        ))
+        )))
     agent._incomplete_scratchpad_retries = 0
 
     if agent.api_mode == "codex_responses" and finish_reason == REASONING_DEADLINE_EXCEEDED:
