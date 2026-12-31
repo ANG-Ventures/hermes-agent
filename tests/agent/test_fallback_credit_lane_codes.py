@@ -286,8 +286,8 @@ def test_upload_failed_body_renders_the_target_banner(_home, monkeypatch):
     ("credit_lane_exhausted", 503, "no eligible credit key (exhausted); tried ['sub-vps-1:exhausted']",
      "no credit key", "no eligible credit key at the relay (exhausted)"),
     ("credit_lane_off", 503, "credit lane disabled (credit-lane.json enabled:false)",
-     "credit lane off", "credit lane disabled at the relay (credit-lane.json)"),
-    ("credit_lane_cc_body", 400, None, "lane refused request",
+     "credits switched off", "credit lane disabled at the relay (credit-lane.json)"),
+    ("credit_lane_cc_body", 400, None, "credits refused request",
      "credit lane does not serve Claude Code requests (ours, not Anthropic)"),
     ("credit_lane_fable_off", 400, None, "Fable disabled",
      "credit lane has Fable switched off (ours, not Anthropic)"),
@@ -338,7 +338,7 @@ CREDIT_BALANCE_BODY = {"type": "error", "error": {
                 "Plans & Billing to upgrade or purchase credits.")},
     "request_id": "req_011ChEuD3eFkSKHmStLpcuDY"}
 CREDIT_BALANCE_EXPECTED = (
-    "🔄 Model fallback (credit exhausted): claude-elr/claude-fable-5-2 → "
+    "🔄 Model fallback (credit or quota exhausted): claude-elr/claude-fable-5-2 → "
     "claude-dtlr/claude-fable-5-2 — out of credits (Anthropic in-stream error) via "
     "credit:sub-vps-13 proxy, 21:28:36")
 
@@ -383,16 +383,16 @@ def test_http_400_credit_refusal_with_req_id_keeps_hop_empty(_home, monkeypatch)
 
 
 def test_credit_balance_message_is_one_cause_class():
-    # Label (FailoverReason.billing -> "credit exhausted") and detail must name
-    # the same cause class for the recorded shape.
-    from agent.chat_completion_helpers import _FALLBACK_ANNOUNCE_LABELS
+    # Label (FailoverReason.billing) and detail must name the same cause class for the recorded shape.
+    from agent.chat_completion_helpers import _fallback_reason_label
+    from agent.error_classifier import FailoverReason
 
     row = {"trigger_class": "unclassified", "class_source": "text", "from_provider": "claude-elr",
            "seat": "credit:sub-vps-13", "hop": "proxy→anthropic", "http_status": 200, "ts": TS,
            "err_head": CREDIT_BALANCE_BODY["error"]["message"]}
     detail = fp.format_cause_rider(row, tz=UTC)
     assert detail.startswith(fp.CREDITS_CAUSE), detail
-    assert "credit" in _FALLBACK_ANNOUNCE_LABELS["billing"]
+    assert "credit" in _fallback_reason_label(FailoverReason.billing)
 
 
 # ── the dry lane arms the sticky episode (t_0acbfa66) ─────────────────────

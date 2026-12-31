@@ -55,6 +55,7 @@ def teardown_runner(tmp_path, monkeypatch):
     """A runner wired so stop() can run its teardown with orthogonal subsystems
     neutralized but the stuck-loop accounting path fully real.
     """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(run_mod, "_hermes_home", tmp_path)
     runner, adapter = make_restart_runner()
     # Real session store so pre-drain marking (→ _pre_drain_keys) is faithful.

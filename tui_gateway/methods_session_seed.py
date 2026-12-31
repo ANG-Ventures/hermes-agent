@@ -9,6 +9,15 @@ import contextlib
 from .method_ctx import bind_module
 
 
+def _typed_title(title, profile_home=None):
+    """A title a person typed, as the store of the profile at *profile_home* may keep it (``redact_cards.mask_title``)."""
+    from agent.redact_cards import mask_title
+    if not title or not profile_home:
+        return mask_title(title)
+    with _session_profile_runtime_scope({"profile_home": str(profile_home)}, hydrate_secrets=False):  # ty: ignore[unresolved-reference]
+        return mask_title(title)
+
+
 def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list, *, source, cwd, profile_name,
                     model: str, copy_fields=(), compensate: bool = False, title_source: str = "user",
                     user_id: str | None = None) -> None:

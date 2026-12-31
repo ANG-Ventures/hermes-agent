@@ -239,7 +239,7 @@ def test_announce_end_to_end_after_bound_spent():
                side_effect=lambda ts, _tz: _dt.datetime.fromtimestamp(float(ts), tz)):
         out = _announce(FailoverReason.relay_draining, row)
     assert out == [
-        "🔄 Model fallback (relay deploying): claude-bpr/claude-fable-5-1 → "
+        "🔄 Model fallback (our own servers were restarting): claude-bpr/claude-fable-5-1 → "
         "openai-codex/gpt-6-sol — relay draining for deploy (at the relay), 20:03:33"
     ]
     for bad in ("hop unknown", "sub unknown", "provider overloaded", "unclassified"):
@@ -251,4 +251,4 @@ def test_head_label_even_when_relay_states_pool_pressure():
     row = _drain_ledger_row()
     row["class_source"] = "relay_header"
     row["hop"] = "relay"
-    assert fp.head_label_override(row) == "relay deploying"
+    assert fp.head_label_override(row) == "our own servers were restarting"

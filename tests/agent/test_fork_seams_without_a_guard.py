@@ -13,9 +13,9 @@ _BAD_BYTE = r"printf '\377' >&2"  # not UTF-8: a strict decode raises
 
 
 @pytest.mark.parametrize("reason, words", [
-    (FailoverReason.lane_incapable, "lane cannot serve the request shape"),
-    (FailoverReason.session_busy, "bridge session busy"),
-    (FailoverReason.relay_door_down, "relays down"),
+    (FailoverReason.lane_incapable, "this route cannot serve this request"),
+    (FailoverReason.session_busy, "previous turn was still running"),
+    (FailoverReason.relay_door_down, "our own servers were not answering"),
 ])
 def test_fork_failover_reasons_have_their_own_label(reason, words):
     from agent.fallback_notice import fallback_reason_text

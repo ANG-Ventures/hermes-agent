@@ -907,7 +907,7 @@
   ],
   "finding": "Card t_0147a99f: a `/merge` fold, a pending message a restart recovers and a group message an adapter only observed are written as a delivery is, marker first. The models have one such writer (`Mirror`); skill verify-session-placement still lists these three as writers with no marker."
  },
- "placed write: gateway/shutdown_flush.py:_recover_one_payload -> host_pin.append_outside_a_turn(target, session_id, NewMessage(role='user', content=text, timestamp=payload....": {
+ "placed write: gateway/shutdown_flush.py:_recover_one_payload -> host_pin.append_outside_a_turn(target, session_id, NewMessage(role='user', content=row_content(text, owner)...": {
   "actions": [
    "placement:Mirror",
    "placement:MirrorPlaced"
