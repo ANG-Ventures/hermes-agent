@@ -158,18 +158,25 @@ def _judge_restart(restart, fleet_rows: list, plan, *, gateway_owed: bool) -> No
         return
     # What is owed can be the pending restart alone. Any other gateway must then be on the new code.
     covered = {planned.get(pid) for pid in pending}
+    current = set()
     for row in fleet_rows:
         if row.get("state") == "current" or row.get("pid") in pending:
-            covered.update([row.get("profile"), *(row.get("served_profiles") or [])])
+            serves = {row.get("profile"), *(row.get("served_profiles") or [])}
+            covered |= serves
+            if row.get("state") == "current":
+                current |= serves
     missing = _owed_profiles() - covered
     for name in sorted(missing - {profiles[label][0] for label in labels if label in profiles}):
         found = [label for label, (profile, _home) in profiles.items() if profile == name]
         if found and not any(_live_pid(label, profiles) for label in found):
             _down(found[0], profiles)
-    others = any(pid not in pending and profile not in covered for pid, profile in planned.items())
+    # A gateway of its own needs its own evidence: that a busy one also serves its profile proves nothing.
+    others = {profile for pid, profile in planned.items() if pid not in pending and (pid in old or profile not in current)}
     if not _lines and (missing or others or not pending):
+        label = next((label for label, (profile, _home) in profiles.items() if profile in others), None)
+        command = _command(label, "restart", profiles) if label else "hermes gateway restart"
         _add("gateway_restart", "a gateway that ran before the update is not confirmed on the new code. "
-             "Restart it with `hermes gateway restart`.")
+             f"Restart it with `{command}`.")
 
 
 def settle_paused(token: dict | None) -> None:

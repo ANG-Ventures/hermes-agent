@@ -245,6 +245,7 @@ from plugins.platforms.telegram.telegram_dm_topic_send import dead_topic_may_rer
 from plugins.platforms.telegram.telegram_entities import (
     addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_filter, rich_message_text, typed_text)
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
+from plugins.platforms.telegram.telegram_update_files import TelegramUpdateFilesMixin
 from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
 from plugins.platforms.telegram.telegram_polling_probe import TelegramPendingProbeMixin
@@ -460,7 +461,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramIntakeHealthMixin, BasePlatformAdapter):
+class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUpdateFilesMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, TelegramIntakeHealthMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -1687,7 +1688,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def _observe_polling_request_result(self, request, generation, result, asked=None):
         """Record getUpdates progress from an observed do_request result (purely observational: PTB still
-        parses the untouched payload and owns any resulting exception)."""
+        parses the untouched payload and owns any resulting exception). Returns what the answer brought, if any."""
         status_code, payload = result
         if generation is None or not (200 <= status_code < 300):
             return
@@ -1700,6 +1701,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             if self._record_polling_progress(generation):
                 self._updates_read_at = asked
                 self._record_updates_received(envelope.get("result"))
+            return envelope["result"]
 
     def _record_updates_received(self, result) -> None:
         """Count updates Telegram handed us on the getUpdates wire (#102260). Only reached for the
@@ -1754,11 +1756,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         except (TypeError, ValueError):
             return
 
+        # One a dead process fetched says nothing about what this session got: its neighbours may be answered.
+        leftover = update_id in self._leftover_update_ids
         previous = self._intake_last_update_id
         # Telegram can redeliver an update (retry after a failed confirm) and
         # PTB may dispatch out of order across queue drains; only a forward
         # jump proves loss, so ignore duplicates/regressions.
-        if previous is not None and update_id > previous + 1:
+        if not leftover and previous is not None and update_id > previous + 1:
             missing_count = update_id - previous - 1
             logger.warning(
                 "[%s] Telegram intake gap: %d update(s) consumed but never "
@@ -1771,7 +1775,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 previous,
                 update_id,
             )
-        if previous is None or update_id > previous:
+        if not leftover and (previous is None or update_id > previous):
             self._intake_last_update_id = update_id
 
         chat = getattr(update, "effective_chat", None)
@@ -1884,7 +1888,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             async def do_request(self, *args, **kwargs):
                 generation, asked = _POLLING_GENERATION_CONTEXT.get(), time.monotonic()
                 result = await super().do_request(*args, **kwargs)
-                adapter._observe_polling_request_result(self, generation, result, asked)
+                await adapter._keep_fetched(adapter._observe_polling_request_result(self, generation, result, asked))
                 return result
 
         request.__class__ = _InstrumentedPollingRequest
@@ -2963,8 +2967,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def handle_message(self, event: MessageEvent) -> None:
         self._accept_update()
-        await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
-        await super().handle_message(event)
+        async with self._update_files.handing_over(event) if self._update_files is not None else contextlib.nullcontext():
+            await apply_root_dm_topic_transfer(self, event)  # opt-in dm_topic_auto_transfer (#139136)
+            await super().handle_message(event)
 
     def set_topic_transfer_fn(self, fn: Optional[TopicTransferFn]) -> None:
         """Install the runner's root-DM topic-transfer hook (``dm_topic_auto_transfer``); None clears."""
@@ -3192,6 +3197,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
         self._polling_error_callback_ref = _polling_error_callback  # reused by _handle_polling_conflict
         drop_pending = self._cold_boot_drop_pending(is_reconnect=is_reconnect)
+        await self._open_update_files()
         polling_started = await self._start_polling_resilient(
             drop_pending_updates=drop_pending, error_callback=_polling_error_callback, require_progress=not is_reconnect)
         if not polling_started:
@@ -6759,6 +6765,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             metadata={inbound_record.KEY: (record := inbound_record.telegram_record(message))},
             timestamp=message.date)
         event.record_said(lambda: typed_text(message), forwarded=record["forwarded"])
+        if self._update_files is not None:
+            self._update_files.attach(event, update_id)
         return event
 
     @staticmethod

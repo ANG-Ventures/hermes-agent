@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto'
 
+import { looksLikeSlashCommand } from '@hermes/shared/slash'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
+import type { ComposerToken } from '../app/interfaces.js'
 import { isServerQueued } from '../app/pendingBubbles.js'
 import { captureDestination, type SubmissionDestination } from '../app/submissionDestination.js'
 import { $uiState, getUiState, patchUiState } from '../app/uiStore.js'
+import { expandTokens, imageAttachments } from '../domain/attachments.js'
 import { t } from '../i18n/runtime.js'
 import {
   isPendingInputUnsaved,
@@ -35,6 +38,8 @@ export interface QueueItem {
   preparedText?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
+  /** In memory only: an edit's text before `expand` fills in the pastes it added. */
+  typed?: { expand: (value: string) => string; text: string }
 }
 
 export const queueItem = (text: string, display = text): QueueItem => ({ display, text })
@@ -43,7 +48,13 @@ export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
 
-export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?: string): QueueItem | undefined {
+/** `tokens`: the chips the edit added; the row's own label already stands for its expanded text. */
+export function takeQueueItem(
+  queue: QueueItem[],
+  index: number,
+  editedDisplay?: string,
+  tokens: ComposerToken[] = []
+): QueueItem | undefined {
   if (index < 0 || index >= queue.length) {
     return undefined
   }
@@ -54,9 +65,17 @@ export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?:
     return item
   }
 
-  const text = editedDisplay.includes(item.display) ? editedDisplay.replace(item.display, item.text) : editedDisplay
+  // A sent slash command's expansion is resolved text: an edit must not scan it for `{!cmd}` again.
+  const keepsRow = editedDisplay.includes(item.display)
+  const resolved = keepsRow && looksLikeSlashCommand(item.display) ? item.preparedText : undefined
+  const body = resolved ?? item.text
+  // The row's text stands in as NUL while the new chips expand, so a chip label inside it stays put.
+  const text = expandTokens(tokens)(editedDisplay.replace(item.display, '\0')).replace('\0', () => body)
+  const rest = editedDisplay.replace(item.display, '')
+  const added = imageAttachments(rest, tokens)
+  const pasted = resolved === undefined && tokens.some(token => token.kind === 'paste' && rest.includes(token.label))
 
-  if (text === item.text) {
+  if (text === body && !added.length) {
     return { ...item, display: editedDisplay }
   }
 
@@ -69,10 +88,20 @@ export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?:
     preparedText: _p,
     settle: _s,
     submissionId: _id,
+    typed: _t,
     ...kept
   } = item
 
-  return { ...kept, display: editedDisplay, text }
+  return {
+    ...kept,
+    ...(added.length ? { attachments: [...(item.attachments ?? []), ...added] } : {}),
+    ...(resolved === undefined ? {} : { preparedText: text }),
+    ...(pasted
+      ? { typed: { expand: (value: string) => expandTokens(tokens)(value), text: editedDisplay.replace(item.display, () => body) } }
+      : {}),
+    display: editedDisplay,
+    text
+  }
 }
 
 // Mutates `arr` in place; returned reference is the same input array, kept
@@ -92,6 +121,19 @@ interface PendingQueue {
   destination?: SubmissionDestination
   edit: number | null
   items: QueueItem[]
+}
+
+/** Drop row `i`; the row being edited stays the one being edited, or none when it is the one dropped. */
+function dropRow(queue: PendingQueue, i: number): void {
+  if (i < 0 || i >= queue.items.length) {
+    return
+  }
+
+  removeAtInPlace(queue.items, i)
+
+  if (queue.edit !== null && queue.edit >= i) {
+    queue.edit = queue.edit === i ? null : queue.edit - 1
+  }
 }
 
 // Restored and migrated queues order by `createdAt`; one process-wide clock keeps it strictly
@@ -397,10 +439,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
           }
 
           for (const pending of queues.current.values()) {
-            removeAtInPlace(pending.items, pending.items.indexOf(item))
+            dropRow(pending, pending.items.indexOf(item))
           }
 
-          removeAtInPlace(queue.items, queue.items.indexOf(item))
+          dropRow(queue, queue.items.indexOf(item))
         } else {
           savePendingInput(item)
         }
@@ -435,7 +477,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         item.settle(true)
       } else {
         removePendingInput(item)
-        removeAtInPlace(queue.items, queue.items.indexOf(item))
+        dropRow(queue, queue.items.indexOf(item))
         syncQueue()
       }
     }
@@ -478,7 +520,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const takeQ = useCallback(
-    (i: number, editedDisplay?: string) => {
+    (i: number, editedDisplay?: string, tokens?: ComposerToken[]) => {
       const queue = getQueue()
       const server = serverRowAt(i)
 
@@ -517,7 +559,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
       }
 
       const previous = queue.items[i]
-      const item = takeQueueItem(queue.items, i, editedDisplay)
+      const item = takeQueueItem(queue.items, i, editedDisplay, tokens)
 
       if (!item) {
         return undefined
@@ -579,10 +621,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         removePendingInput(item)
       }
 
-      removeAtInPlace(queueRef.current, i)
+      dropRow(getQueue(), i)
       syncQueue()
     },
-    [queueRef, syncQueue, cancelServerRow, serverRowAt]
+    [getQueue, queueRef, syncQueue, cancelServerRow, serverRowAt]
   )
 
   return {

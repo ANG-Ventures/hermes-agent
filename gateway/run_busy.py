@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -104,6 +104,11 @@ def _wake_binding(event: Any) -> tuple:
     return where + tuple(str(meta.get(k) or "") for k in _BINDING_META_KEYS)
 
 
+def _is_pinned(event: Any) -> bool:
+    """The wake names the conversation it is for: it follows a compression, never a /new."""
+    return bool((getattr(event, "metadata", None) or {}).get("gateway_session_id"))
+
+
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
     from gateway.wake_kind import DIGEST
@@ -112,7 +117,7 @@ def _new_wake_digest(event: Any) -> MessageEvent:
                           allow_gateway_control=False, wake_kind=DIGEST,
                           metadata={"notification_category": "result",
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
-    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event)}
+    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
 
 
@@ -126,8 +131,10 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
         if not line["text"] or not _is_deadman_wake(event):
+            # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
+            line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
+            line["full"] = wake_digest.join_reads(line.get("full", ""), (event.text or "") if _keeps_full_text(event) else "")
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -187,93 +194,6 @@ def _keeps_full_text(event: Any) -> bool:
 def _with_folded_note(text: str, kinds: list[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
-
-
-def _merge_wake(event, payload, previous, *, digest):
-    # The store calls this under its writer lock with ONLY a still-queued predecessor.
-    if digest:
-        payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
-        item = _new_wake_digest(event)
-        if previous:
-            item._wake_digest = previous['wake_digest']
-        _add_to_wake_digest(item, event)
-        payload.update(text=item.text, wake_digest=item._wake_digest)
-    else:
-        kind = _wake_notice_kind(event)
-        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
-        if previous:
-            old = previous['notice_kind']
-            page = _is_deadman_wake(event)
-            kinds = [*previous['wake_kinds'], kind if page else old]
-            if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
-                payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
-                               wake_freshness=previous.get('wake_freshness', {}))
-            payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
-    return payload
-
-
-async def admit_busy_wake(authority, key, event, adapter):
-    from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
-    from gateway import session_queue_hold
-    from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
-    from gateway.session_authority import admission_row
-    from gateway.session_contract import SessionRef
-    from gateway.session_runtime_workers import tracked_write
-    from persistence.authority.admissions import AdmissionFacts, AdmissionHold
-    from persistence.core.errors import AuthorityRefusal
-
-    runner = authority.runner
-    authority._require_admission_open()
-    meta = event.metadata or {}
-    identity = route_wake_identity(runner, event.source, 'kanban-wake')
-    event.text = mask_user_message_content(event.text)
-    route = {k: meta[k] for k in ('gateway_session_key', 'gateway_session_id', 'notification_category',
-                                 'requester_user_id') if k in meta}
-    route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
-    snapshot = dataclasses.replace(event, metadata=route)
-    payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
-    markers = {k: meta[k] for k in ('kanban_wake_cards', 'kanban_wake_obligations') if k in meta}
-    if markers:
-        payload['wake_freshness'] = mask_card_numbers_deep(markers)
-    ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
-    if (entry.session_key != key or ref.session_id not in authority.sessions
-            or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
-        raise AuthorityRefusal('admission_conflict')
-    decision = AdmissionHold()
-    import hashlib
-    binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
-    card = meta.get('card_id')
-
-    def write():
-        def admit(digest):
-            name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
-            facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
-            def select(lookup):
-                nonlocal digest
-                saved = lookup('digest:' + binding) if card else None
-                digest = bool(saved and card in saved['wake_digest']['cards'])
-                return AdmissionFacts('wake', 'digest', 'digest:' + binding) if digest else facts
-
-            row, _ = authority.persistence.admissions.admit_wake(
-                epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
-                request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
-                hold_result=decision, select=None if digest else select,
-                merge=lambda incoming, old: _merge_wake(event, incoming, old, digest=digest))
-            return admission_row(row)
-        try:
-            return admit(False)
-        except AuthorityRefusal as exc:
-            if exc.reason != 'queue_full':
-                raise
-            return admit(True)
-
-    async def committed(row):
-        session_queue_hold.inherit_stored(authority, ref, identity, decision.held)
-        await _settle_coalesced(authority, ref, decision.coalesced)
-        return authority._admitted(ref, event, row)
-
-    await tracked_write(authority, write, then=committed, ordered=True,
-                        after=functools.partial(authority._schedule_admitted, ref))
 
 
 def _render_wake_digest(state: dict) -> str:
@@ -733,15 +653,15 @@ class GatewayBusySessionMixin:
         input folded into that turn. Built from the source alone it would run as the turn opener.
         It is the person's literal text (``allow_gateway_control=False``): a steer of ``/help`` or
         ``1`` is never run as a command or taken as a prompt reply when the drain replays it.
-        *meta* (``leftover_steer_display_metadata``): a steer whose chat was shared, or could not be counted, keeps
-        that and its writers in the turn it becomes, also when the turn it was meant for was a private one.
-        """
+        *meta* (``leftover_steer_display_metadata``): the steer keeps its inbound record and message id. One whose chat
+        was shared, or could not be counted, keeps that and its writers, also when it was meant for a private turn."""
         own = inbound_record.leftover_source(meta, source)
         writers = {} if own is source else inbound_record.leftover_writers(meta, own)
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
         return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
+                            metadata=dict(meta or {}), message_id=inbound_record.leftover_message_id(meta),
                             user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None), **writers)
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
@@ -2262,15 +2182,14 @@ class GatewayBusySessionMixin:
             return reply_anchor if event.source.chat_type == "dm" else None
         return None if getattr(event, "internal", False) else event.message_id
 
-    async def _send_busy_reply(self, event: MessageEvent, adapter, content: str, *, plain_anchor: bool = False) -> None:
+    async def _send_busy_reply(self, event: MessageEvent, adapter, content: str, *, plain_anchor: bool = False):
         """Send a busy-path reply anchored to the event (thread metadata included). Never to a bot:
         an ack, redirect or drain notice is a new inbound message for its turn loop (#137027)."""
         from gateway.bot_peer_notices import automatic_notices_allowed
         if not automatic_notices_allowed(event.source):
-            logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
-            return
+            return logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
         reply_anchor = self._reply_anchor_for_event(event)
-        await adapter._send_with_retry(
+        return await adapter._send_with_retry(
             chat_id=event.source.chat_id, content=content,
             reply_to=reply_anchor if plain_anchor else self._busy_reply_to(event, reply_anchor),
             metadata=self._thread_metadata_for_source(event.source, reply_anchor),
@@ -2285,8 +2204,9 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
-        if notice := drain_notice(self, event, "drain_queued" if queued else "drain_rejected"):
-            await self._send_busy_reply(event, adapter, notice.text)
+        notice = drain_notice(self, event, "drain_queued" if queued else "drain_rejected")
+        if notice and (sent := await self._send_busy_reply(event, adapter, notice.text)) and sent.success and not queued:
+            replied(self, event)  # not a bot's message: that one is told nothing (None)
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
     # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.

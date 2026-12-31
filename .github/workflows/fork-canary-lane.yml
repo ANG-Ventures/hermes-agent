@@ -25,9 +25,10 @@ on:
 permissions:
   contents: read
 
-# main keeps one run per push; a newer push to a PR or a sync branch replaces the running one.
+# main is one group, like ci.yaml: the running run finishes, and a newer push replaces the waiting one. The next run
+# tests a tree holding every replaced commit (t_7247019e). A newer push to a PR or a sync branch replaces the running one.
 concurrency:
-  group: fork-canary-lane-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id || github.ref) }}
+  group: fork-canary-lane-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:

@@ -138,6 +138,62 @@ def test_a_busy_gateway_covers_only_itself_in_an_older_obligation(monkeypatch, t
     assert len(lines) == len(says) and all(want in line for want, line in zip(says, lines))
 
 
+def _judge_busy_default(monkeypatch, tmp_path, planned, rows):
+    """The verdict for a busy default gateway (its restart pending) beside the job of the profile ``work``."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(update_launchd_verdict, "_profile_homes_by_label", lambda: {
+        LABEL: ("default", tmp_path), f"{LABEL}-work": ("work", tmp_path / "work")})
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: None)
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", {LABEL: OLD_PID, f"{LABEL}-work": planned.get("work")}.get)
+    monkeypatch.setattr(gw, "_is_pid_ancestor_of_current_process", lambda p: False)
+    monkeypatch.setattr(gw, "_locate_launchd_gateway_service", lambda label: (None, None))
+    plan = UpdatePlan(runtimes=[RuntimeRecord(kind="gateway", profile=name, pid=pid, supervisor="launchd")
+                                for name, pid in planned.items()])
+    restart = SimpleNamespace(failed_or_stale_units=[], restarted_services=[], self_restart_pending_pids={OLD_PID})
+    update_launchd_verdict.settle_restart(restart, rows, plan, gateway_owed=True)
+    return update_launchd_verdict.report()
+
+
+def test_a_gateway_left_down_by_the_update_before_still_fails_one_to_a_newer_commit(monkeypatch, tmp_path, capsys):
+    from hermes_constants import get_default_hermes_root
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    work = get_default_hermes_root() / "profiles" / "work"
+    work.mkdir(parents=True)
+    (work / "config.yaml").write_text("{}\n", encoding="utf-8")
+    update_cmd_fleet._write_fleet_restart_pending_marker(expected_sha="a" * 40, runtimes=[
+        {"kind": "gateway", "profile": name, "pid": 8, "supervisor": "launchd"} for name in ("default", "work")])
+    update_cmd_fleet._write_fleet_restart_pending_marker(expected_sha="b" * 40, owner="the next update")
+    rows = [{"profile": "default", "pid": OLD_PID, "state": "restart_pending"}]
+    assert _judge_busy_default(monkeypatch, tmp_path, {"default": OLD_PID}, rows) is True
+    assert _verdict(capsys) == [f"✗ Update not finished: the gateway {LABEL}-work is down. "
+                                "Start it with `hermes -p work gateway start`."]
+
+
+def test_a_healthy_gateway_does_not_settle_what_the_update_before_owes_another_one(run, monkeypatch, tmp_path, capsys):
+    from hermes_constants import get_default_hermes_root
+    work = get_default_hermes_root() / "profiles" / "work"
+    work.mkdir(parents=True)
+    (work / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setattr(update_receipt, "_profile_homes", lambda: [("default", tmp_path), ("work", work)])
+    row = {"kind": "gateway", "profile": "work", "pid": 8, "supervisor": "launchd"}
+    update_cmd_fleet._write_fleet_restart_pending_marker(expected_sha="a" * 40, runtimes=[row])
+    update_cmd_fleet._write_fleet_restart_pending_marker(expected_sha="b" * 40, owner="the next update")
+    code, receipt = run(pid=NEW_PID, restarted=[LABEL])
+    assert (code, receipt["outcome"]) == (1, "partial")
+    assert "-work is down. Start it with `hermes -p work gateway start`." in _verdict(capsys)[0]
+    assert update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+@pytest.mark.parametrize("server", ["restart_pending", "current"])
+def test_a_profile_that_another_gateway_serves_does_not_excuse_its_own_gateway_on_the_old_code(
+        monkeypatch, tmp_path, capsys, server):
+    rows = [{"profile": "default", "pid": OLD_PID, "state": server, "served_profiles": ["default", "work"]},
+            {"profile": "work", "pid": 8, "state": "stale"}]
+    assert _judge_busy_default(monkeypatch, tmp_path, {"default": OLD_PID, "work": 8}, rows) is True
+    assert len(lines := _verdict(capsys)) == 1 and "Restart it with `hermes -p work gateway restart`." in lines[0]
+
+
 # As `launchctl print` shows them on macOS 26, cut to the lines that differ.
 _PRINTED = {
     "SuccessfulExit false": "\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n\tproperties = runatload | inferred program\n",

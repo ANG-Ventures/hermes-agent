@@ -346,7 +346,10 @@ class TelegramApplication(Application):
         del self.adapter._inflight_update_ids[claim.key]
         if claim.accepted or (claim.completed and not claim.failed):
             _record_receipt(self.adapter, claim.key)
-        elif not claim.failed:
+        elif claim.failed:
+            if self.adapter._update_files is not None:
+                self.adapter._update_files.failed(claim.update.update_id)
+        else:
             # No receipt, so a redelivery is not suppressed. Names only: no content or ids.
             logger.info("[Telegram] Update %s matched no core handler; not receipted (fields: %s)",
                         claim.update.update_id, _field_names(claim.update))
@@ -367,8 +370,12 @@ class TelegramApplication(Application):
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
         _load_receipts(self.adapter, bot_id)
+        leftover, answered = await self.adapter._claim_update_file(update)
+        if answered:
+            _record_receipt(self.adapter, key)
+            return
         # Dispatch happened even when preparation fails before the group-99 observer.
-        self.adapter._updates_dispatched_total += 1
+        self.adapter._updates_dispatched_total += not leftover  # that one was fetched by another process
         # Offline backlog policy, before PTB dispatches to ANY handler group (core, plugin, native). It also
         # consumes the update's fetch-time cutoff, repeats included. Kept ahead of the lookup below so
         # the lookup and the claim stay free of any await.
@@ -377,7 +384,7 @@ class TelegramApplication(Application):
             return
         seen = self.adapter._seen_update_ids
         pending = self.adapter._inflight_update_ids
-        if key in seen or key in pending:
+        if (key in seen and not leftover) or key in pending:  # a receipt does not say that a leftover was answered
             return
         claim = _Claim(key, asyncio.current_task(), update)
         # Atomic on PTB's event loop: no await between lookup and claim. Dispatch and its

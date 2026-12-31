@@ -375,6 +375,22 @@ def test_the_workflow_runs_every_part():
     assert sorted(set(lanes) - {f"files {part}" for part in parts}) == ["dir", "ptb"]
 
 
+@pytest.mark.parametrize("event, ref, cancels", [
+    ("push", "refs/heads/main", False),  # t_7247019e: one run at a time, never cut off once it started
+    ("push", "refs/heads/sync/upstream-parity-20261222", True),
+    ("pull_request", "refs/pull/7/merge", True),
+])
+def test_a_newer_push_replaces_the_waiting_main_run_and_never_the_running_one(event, ref, cancels):
+    block = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["concurrency"]
+
+    def render(key, run_id):
+        return gha.render(block[key], {"github": {"event_name": event, "ref": ref, "run_id": run_id,
+                                                  "event": {"pull_request": {"number": "7"}}}})
+
+    assert render("group", "1") == render("group", "2")
+    assert gha.truthy(render("cancel-in-progress", "1")) is cancels
+
+
 @pytest.mark.platforms("posix")
 def test_a_pull_request_with_an_unlisted_manifest_fails_and_names_the_line(tmp_path):
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]

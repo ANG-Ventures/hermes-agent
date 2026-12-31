@@ -591,3 +591,36 @@ def test_without_facts_a_move_into_a_stopped_session_keeps_the_admission_order(q
     # CONTRACT: as before facts, the older moved row runs and the held one stays.
     assert queue.store.admissions.queue_hold(session_id=NEXT) == {"waiting"}
     assert queue.claim(NEXT).request_id == "moved"
+
+
+def test_a_wake_whose_merge_fails_leaves_the_waiting_one_queued(queue):
+    def admit(request_id, merge):
+        return queue.store.admissions.admit_wake(
+            epoch=queue.epoch, principal_id=PRINCIPAL, session_id=SESSION, request_id=request_id,
+            payload={"text": request_id}, facts=_card("card:K"), gate=None, hold_result=AdmissionHold(), merge=merge)
+
+    admit("b", lambda payload, previous: payload)
+    before = queue.pending()
+    with pytest.raises(ZeroDivisionError):
+        admit("c", lambda payload, previous: 1 / 0)
+    assert queue.pending() == before
+    # CONTRACT: the retry is a new admission, so it merges.
+    row, created = admit("c", lambda payload, previous: {"text": previous["text"] + payload["text"]})
+    assert created and row.payload == {"text": "bc"}
+    assert [r.request_id for r in queue.pending()] == ["c"]
+
+
+def test_a_moved_wake_can_keep_its_key(queue):
+    def admit(session_id, request_id, **extras):
+        return queue.store.admissions.admit_wake(
+            epoch=queue.epoch, principal_id=PRINCIPAL, session_id=session_id, request_id=request_id,
+            payload={"text": request_id}, facts=_card("card:K"), gate=None, hold_result=AdmissionHold(),
+            merge=lambda payload, previous: {"text": (previous or {"text": ""})["text"] + payload["text"]}, **extras)
+
+    queue.store.sessions.create(NewSession(session_id="sess-fresh", source="contract"))
+    old, _ = admit(SESSION, "b")
+    admit("sess-fresh", "b", moves=old.admission_id)
+    assert queue.pending() == []
+    # CONTRACT: the card's next wake finds the moved one.
+    admit("sess-fresh", "c")
+    assert [r.payload["text"] for r in queue.pending("sess-fresh")] == ["bc"]

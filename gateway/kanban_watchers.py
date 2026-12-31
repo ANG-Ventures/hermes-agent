@@ -63,6 +63,7 @@ from gateway.routing_identity import (
     effective_routing_lane,
     routing_key_carries_identity,
 )
+from gateway.wake import WakeRefused
 
 
 class _WakeRoutingIdentity(NamedTuple):
@@ -3377,10 +3378,10 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
-                            except _alh.HomeLeased:
-                                from hermes_cli import kanban_wakes
-                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
-                                                        refs=list(d["held"].values()), unattempted=True)
+                            except (_alh.HomeLeased, WakeRefused) as _refused:
+                                # Nothing was sent and the chat is alive (another delivery owns its home, its
+                                # queue refused the wake): the next tick asks again, no strike on the subscription.
+                                await _settle.refund_wake(d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:
@@ -3393,21 +3394,8 @@ class GatewayKanbanWatchersMixin:
                             # delivery; the wake injection stays best-effort.
                             # Before the batch is settled: a gateway killed in
                             # between delivers it again, wake included.
-                            try:
-                                await _push_wake()
-                            # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
-                            except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
-                                if recorded:
-                                    # The passive delivery succeeded. Retry just the debt;
-                                    # do not rewind its line or count against the subscription.
-                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
-                                    await finish_wakes(d, "dead", dead)
-                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
-                                await finish_wakes(d, "retry")
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
+                            if not await _settle.wake_beside_line(self, d, _push_wake, recorded):
+                                continue
                         # Delivery complete: the batch is settled and not
                         # delivered again.
                         await finish_wakes(d, "delivered" if _wake_kinds else "dropped")
