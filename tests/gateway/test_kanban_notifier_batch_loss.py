@@ -312,7 +312,7 @@ def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_boar
 def _board_away(monkeypatch, timed_out=()):
     """The board's home is played by this process: every question to it runs its reader here, through JSON. The ssh
     call of each reader named in ``timed_out`` gets no answer in time, once."""
-    away = [SimpleNamespace(home="b", ssh="b", state="live", line=lambda: "the board is on b")]
+    away = [kco.Pointer(kco.AWAY, "b", "b")]
     timed_out = list(timed_out)
     monkeypatch.setattr(kco, "away", lambda: away[0])
 
