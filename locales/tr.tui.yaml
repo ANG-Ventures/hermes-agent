@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[duraklatıldı: yeniden başlatmada kayboldu · ↑ s
 canonical.queue.statusInputNotSaved: "girdi kaydedilmedi"
 canonical.queue.unconfirmedPrefix: "[doğrulanmadı · Alt+K yeniden dene] "
 canonical.queue.unknownExecution: "bilinmeyen yürütme — yeniden denemeden önce atmak için Ctrl+X"
+canonical.queue.untypedNotRun: "metin olarak gönderildi, çalıştırılmadı: burada yazılmamış metin içeriyor — çalıştırmak için girişi boşaltıp komutu yazın"
 canonical.submit.admissionNotConfirmed: "kabul doğrulanmadı — girdi korundu; aynı kimlikle yeniden denemek için Alt+K"
 canonical.submit.busyTextOnly: "meşgulken düzeltmeler yalnızca metin kabul eder — görsel girdi korundu; /queue ile gönderin"
 canonical.submit.correction: "düzeltme {0}"

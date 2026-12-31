@@ -31,6 +31,7 @@ from .db_bootstrap import (
     ensure_external_content_fts,
     integrity_flagged,
 )
+from .index_pass import mark_index_scrub_due
 from .migrate_once import Opening, index_wants_a_look, migrate_once
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
@@ -405,6 +406,7 @@ class SummaryDAG:
         if store_ids:
             conn.executemany("INSERT OR IGNORE INTO lcm_deleted_messages(store_id) VALUES(?)", ((i,) for i in store_ids))
             SummaryDAG._set_number(conn, _IDS_NOTED_AT, time.time())
+            mark_index_scrub_due(conn)
 
     @staticmethod
     def _number(conn: sqlite3.Connection, key: str) -> float:
@@ -570,6 +572,8 @@ class SummaryDAG:
         node_ids = [int(row[0]) for row in rows]
         if node_ids:
             id_placeholders = ",".join("?" for _ in node_ids)
+            if users_delete:
+                mark_index_scrub_due(conn)
             if users_delete or (min_depth is not None and conn.execute(
                     f"SELECT 1 FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope JOIN summary_nodes AS n "
                     "ON n.session_id = scope.session_id WHERE n.depth >= ? LIMIT 1", (int(min_depth),)).fetchone()):

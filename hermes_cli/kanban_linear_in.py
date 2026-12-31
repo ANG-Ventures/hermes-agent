@@ -287,19 +287,21 @@ def written_at(conn, iid: str) -> str:
         return ""
 
 
-def await_record(conn, iid: str, record: str) -> None:
-    """t_e67f0ca8: Linear took our write and does not show it, or its ``record``, yet: nothing is sent to the issue until it does."""
+def await_record(conn, iid: str, record: str, seen: str = "") -> None:
+    """t_e67f0ca8: Linear took our write and does not show it, or its ``record``, yet: nothing is sent to the issue until it does.
+    ``seen``: ``unread`` while no read-back told so, and then nothing says yet that the issue took all we sent (t_2390def5)."""
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
-    _mark(conn, iid, [UNRECORDED], f"{lq.now()} {record}")
+    _mark(conn, iid, [UNRECORDED], f"{lq.now()} {record} {seen}")
 
 
-def awaited_record(conn, iid: str) -> tuple[str, bool]:
-    """The record the issue waits for ('': none), and whether that is for less than :data:`BEHIND_WITHIN` so far."""
+def awaited_record(conn, iid: str) -> tuple[str, bool, bool]:
+    """The record the issue waits for ('': none), whether that is for less than :data:`BEHIND_WITHIN` so far, and whether no
+    read-back came yet."""
     try:
-        since, _, record = _watermark(conn, iid, UNRECORDED).partition(" ")
+        since, record, seen, *_ = [*_watermark(conn, iid, UNRECORDED).split(" "), "", ""]
     except sqlite3.OperationalError:   # no poll and no dated write yet
-        return "", False
-    return record, bool(record) and lq.now() - float(since) < BEHIND_WITHIN
+        return "", False, False
+    return record, bool(record) and lq.now() - float(since) < BEHIND_WITHIN, seen == "unread"
 
 
 def end_wait(conn, iid: str) -> None:

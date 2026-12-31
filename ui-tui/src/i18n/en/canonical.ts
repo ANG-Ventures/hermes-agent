@@ -58,6 +58,8 @@ export const canonicalEn = {
       expansionNotEditable: 'this queued row cannot be edited — Ctrl+X removes it, then type it again',
       // A `!cmd` line or a `{!cmd}` marker with a paste or attachment chip inside it.
       pasteNotRun: 'sent as text, not run: a shell command cannot hold a paste or an attachment',
+      // A `!cmd` line or a `{!cmd}` marker in text the user did not type (from ↑, /undo, /rewind or a queued row).
+      untypedNotRun: 'sent as text, not run: it holds text that was not typed here — empty the input and type the command to run it',
       unknownExecution: 'unknown execution — Ctrl+X to discard before retrying',
       invalidRecord: (name: string) => `Invalid pending input record: ${name}`,
       clipboardImageFailed: (message: string) => `clipboard image failed: ${message}`,

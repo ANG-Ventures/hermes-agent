@@ -531,14 +531,34 @@ def reattach_undispatched_steer_rows(messages: list, detached: list[dict]) -> li
     return messages
 
 
-def note_model_dispatch(agent) -> None:
+def _unowned_steer_prefix(staged: list, messages: list) -> list:
+    """``messages`` up to the first staged row with a ticket, when an unpersisted staged row without one is
+    in there; else empty."""
+    ticketed = {sid: any(part.ticket is not None for part in parts) for sid, _row, parts in staged}
+    unsaved = False
+    for index, msg in enumerate(messages):
+        stage_id = msg.get(_STEER_STAGE_KEY) if isinstance(msg, dict) else None
+        if ticketed.get(stage_id):
+            return messages[:index] if unsaved else []
+        unsaved = unsaved or (stage_id in ticketed and _is_row_unpersisted(msg))
+    return messages[:] if unsaved else []
+
+
+def note_model_dispatch(agent, messages: Optional[list] = None, conversation_history: Optional[list] = None) -> None:
     """The dispatch boundary: a model request carrying every staged steer row is going out, so none of
-    them may be handed back (re-running one would duplicate a correction the model may have read)."""
+    them may be handed back (re-running one would duplicate a correction the model may have read).
+
+    With *messages*, the plain steers among them are saved before this returns: nobody else holds their text, so
+    a process killed during the request would lose it. A ticketed row, and what follows it, waits for the turn's
+    next save: its owner still has the text."""
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
+        unsaved = _unowned_steer_prefix(staged, messages or [])
         for _stage_id, row, _parts in staged:
             row.pop(_STEER_STAGE_KEY, None)
         staged.clear()
+    if unsaved:  # not _persist_session: it drops the scaffolding this request carries from the live list
+        agent._flush_messages_to_session_db(unsaved, conversation_history)
 
 
 def take_back_undispatched_steers(agent, messages: list) -> int:

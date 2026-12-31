@@ -150,15 +150,28 @@ def _cached(path, stamp) -> Optional[Registry]:
         return None
 
 
+def current_registry(root=None) -> Registry:
+    """The board owner's registry, parsed once per version of the file; RegistryError when there is no usable one."""
+    from hermes_cli.kanban_db import kanban_home
+
+    path = (root or kanban_home()) / "config" / "actors.json"
+    try:
+        st = path.stat()
+    except OSError as e:
+        raise RegistryError(f"cannot read the actor registry: {e}") from e
+    registry = _cached(path, (st.st_mtime_ns, st.st_size, st.st_ino))
+    if registry is None:
+        raise RegistryError(f"the actor registry {path} is malformed")
+    return registry
+
+
 def resolve(label) -> Actor:
     from hermes_cli.kanban_db import kanban_home
 
     root = kanban_home()
-    path = root / "config" / "actors.json"
     try:
-        st = path.stat()
-        registry = _cached(path, (st.st_mtime_ns, st.st_size, st.st_ino))
-    except (OSError, RegistryError):
+        registry = current_registry(root)
+    except RegistryError:
         registry = None
     bare, authority = _split(label)
     actor = registry.by_label.get(bare) if registry else None
@@ -193,7 +206,9 @@ def _kept(question, look, seconds):
 
 
 def _worker_ancestor():
-    """Each look walks the process tree and opens every board, under the write lock. Who is under a worker stays so.
+    """Each look walks the process tree and opens every board. Kept only for a comment written inside a transaction its
+    caller opened: :func:`look_ahead` cannot ask before that lock. 60 s stands there: nearly all are the kernel's own
+    notes, and a late answer only names a proof this process held within the minute. Who is under a worker stays so.
     "No worker" is asked again: a worker can write before the dispatcher has recorded its pid."""
     from hermes_cli import kanban_identity as ident
 
@@ -209,6 +224,35 @@ def _under_gateway(author):
                  lambda yes: _KEEP_S if yes else 0.0)
 
 
+class Ahead(NamedTuple):
+    """What :func:`look_ahead` found out before the write lock."""
+    worker: Optional[str]
+    gateway: bool   # False also when a good token made the question needless: a token gone since then proves nothing
+
+
+def look_ahead(conn, task_id, author, *, run_id=None, session_ref=None, journaled=False) -> Optional[Ahead]:
+    """Ask who this process runs under BEFORE the write lock, for the comment about to be written. Always a fresh look.
+    None when the stamp will not ask, or when the caller already holds the lock. ``journaled``: the journal's line
+    keeps an operator's proof, also with the switch off."""
+    from hermes_cli import kanban_db as kb, kanban_identity as ident
+
+    label = author.strip().lower()
+    operator_label = ident.is_operator_label(label)
+    if conn.in_transaction or label.endswith(_SUBAGENT) or (
+            record_switch.mode("actors") == "off" and not (journaled and operator_label)):
+        return None
+    try:
+        if (run_id is not None and kb.review_claim_run_for_session(conn, task_id, session_ref) != run_id
+                or _typed_in_chat()):
+            return None
+        worker = ident.worker_ancestor_profile()
+        asks_gateway = operator_label and not worker and kb._operator_token_state() != "ok"
+        return Ahead(worker, asks_gateway and ident._runs_under_operator_gateway(author.strip()))
+    except Exception as exc:  # health: allow BLE001 -- the stamp asks again, and decides there what a failure costs
+        records.failed("actors", exc)
+        return None
+
+
 def _typed_in_chat():
     """A person typed this command in a gateway chat or the browser. The process that runs it holds the operator's
     proof, not the sender; the chat's admin list says who may run a verb, not who is the operator."""
@@ -220,7 +264,15 @@ def _typed_in_chat():
     return kb.HAND_TYPED_SLASH.get() and (kb.asked_from_gateway() or slash_surface() is not None)
 
 
-def _proof(author, actor, run_id, grant_id, cron_job):
+def chat_comment_note() -> str:
+    """What ``comment`` adds to its reply when a person typed it in a chat: such a comment proves no sender."""
+    if not _typed_in_chat():
+        return ""
+    return ("\nThis does not count as a ruling: the board cannot tell who typed it in a chat. To rule on the card, "
+            "tell the agent, or run `hermes kanban comment` in a terminal with the operator token.")
+
+
+def _proof(author, actor, run_id, grant_id, cron_job, ahead=None):
     from hermes_cli import kanban_db as kb, kanban_identity as ident
 
     if cron_job:
@@ -229,7 +281,7 @@ def _proof(author, actor, run_id, grant_id, cron_job):
         return "grant"
     if author.lower().endswith(_SUBAGENT):
         return "run" if run_id else "none"
-    if run_id is not None or _worker_ancestor():
+    if run_id is not None or (ahead.worker if ahead else _worker_ancestor()):
         return "run"
     if author.lower().startswith(_UNVERIFIED) or _GRANT.match(author.lower()):
         return "none"
@@ -239,7 +291,7 @@ def _proof(author, actor, run_id, grant_id, cron_job):
     operator_label = ident.is_operator_label(author)
     if (operator_label or actor.operator) and kb._operator_token_state() == "ok":
         return "token"
-    if operator_label and _under_gateway(author):
+    if operator_label and (ahead.gateway if ahead else _under_gateway(author)):
         return "gateway"
     return "none"
 
@@ -279,7 +331,7 @@ def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref
 
 
 def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_job=None, proof=None,
-                  task_id=None, session_ref=None, send_back=False, held_run=None):
+                  task_id=None, session_ref=None, send_back=False, held_run=None, ahead=None):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
 
     An explicit 'none' is written also while the switch cannot be read: with no stamp the comment would later count as
@@ -303,7 +355,7 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
                 run_id = None
         if proof is None and _typed_in_chat():
             proof = "none"
-        fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job))
+        fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job, ahead))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
         if mode == "on" or not conn.in_transaction:

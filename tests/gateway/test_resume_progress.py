@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from agent.prompt_builder import steer_user_row
 from agent.tool_dispatch_helpers import _maybe_wrap_untrusted
 
 from gateway.auto_resume import assess_interrupted_turn, describe_inflight_tool_calls
@@ -26,6 +27,34 @@ def test_unknown_write_is_never_credited_or_hidden(content):
     decision = assess_interrupted_turn(history)
     assert not decision.auto_eligible and decision.turn_rowid == 1
     assert "check its effect" in (describe_inflight_tool_calls(history) or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "always"])
+async def test_a_saved_steer_does_not_stop_the_turn_it_landed_in_from_resuming(tmp_path, monkeypatch, mode):
+    """Killed while the model answers a /steer: the steer is the last row, after a finished tool batch."""
+    monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", mode)
+    runner, _, db = _runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    _seed_session(db, entry, [{"role": "user", "content": "finish my games"}])
+    db.append_message(entry.session_id, "assistant", "", tool_calls=[_tool_call("read_file", "step")])
+    db.append_message(entry.session_id, "tool", "read receipt", tool_call_id="step")
+    steer = steer_user_row("use the other file", agent=None)
+    db.append_message(entry.session_id, "user", steer["content"], display_kind=steer["display_kind"])
+    _mark_pending(runner, entry, "shutdown_timeout")
+    assert await runner._prepare_auto_resume_decisions() == 1
+    assert runner._schedule_resume_pending_sessions() == 1
+    assert runner._startup_resume_modes[entry.session_key]["mode"] == "auto"
+    await asyncio.gather(*runner._background_tasks)
+
+
+def test_work_done_after_a_steer_in_a_resumed_turn_is_progress():
+    steer = {"id": 3, **steer_user_row("use the other file", agent=None)}
+    history = [{"id": 1, "role": "assistant", "finish_reason": "interrupt_close"},
+               {"id": 2, "role": "user", "content": ""}, steer,
+               {"id": 4, "role": "assistant", "tool_calls": [_tool_call("read_file", "step")]},
+               {"id": 5, "role": "tool", "tool_call_id": "step", "content": "read receipt"}]
+    assert assess_interrupted_turn(history).turn_rowid == 4
 
 
 @pytest.mark.asyncio

@@ -1566,7 +1566,7 @@ def cron_runner(args) -> int:
         return getattr(cron_runner_plist, action)()
     from hermes_cli import cron_runner_parent
 
-    if action is None and cron_runner_parent.LINK_ENV not in os.environ:
+    if action is None and cron_runner_parent.LINK_ENV not in os.environ and cron_runner_parent.enabled():
         return cron_runner_parent.main()
     from cron import script_runner
 

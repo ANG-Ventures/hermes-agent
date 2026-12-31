@@ -54,6 +54,7 @@ DEFAULT = {
     "bootstrap": True,
     "desktop_updater": True,
     "os_tests": True,
+    "macos_tests": True,
     "windows_arm64": True,
     "rust": True,
     "mcp_catalog": False,
@@ -66,7 +67,7 @@ DEFAULT = {
 SLOW_LANES = {"docker", "nix", "e2e", "e2e_upgrade", "windows_install", "e2e_desktop_core", "e2e_desktop_update"}
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, rust=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, desktop=False, os_tests=False, windows_arm64=False, remote_backends=False, catalog=False, windows_install=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, rust=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, desktop=False, os_tests=False, windows_arm64=False, remote_backends=False, catalog=False, windows_install=False, macos_tests=False) -> dict[str, bool]:
     # python_prod tracks python except for tests-only diffs; default it to
     # python so the majority of cases don't need to spell it out.
     #
@@ -95,6 +96,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_
         "bootstrap": bootstrap,
         "desktop_updater": desktop_updater,
         "os_tests": os_tests,
+        "macos_tests": macos_tests,
         "windows_arm64": windows_arm64,
         "rust": rust,
         "mcp_catalog": mcp_catalog,
@@ -431,11 +433,11 @@ CASES = {
         [".oxfmtrc.json"],
         _lanes(python=True, ci_review=True),
     ),
-    # An unrelated workflow still fails open on every lane except e2e_upgrade and
-    # windows_install, which keep their own path lists on a PR (t_4897b522, t_aca4466c).
+    # An unrelated workflow still fails open on every lane except e2e_upgrade, windows_install
+    # and macos_tests, which keep their own path lists on a PR (t_4897b522, t_aca4466c, t_dd31f307).
     "workflow yml → ci_review (also fail-open all)": (
         [".github/workflows/typecheck.yml"],
-        {**DEFAULT, "e2e_upgrade": False, "windows_install": False},
+        {**DEFAULT, "e2e_upgrade": False, "windows_install": False, "macos_tests": False},
     ),
     # The bootstrap installer lane: shell installer, dev-checkout wrapper,
     # and the Tauri app's non-Rust sources.
@@ -450,7 +452,7 @@ CASES = {
     # The upgrade shards run through the retry action, so this one keeps e2e_upgrade.
     "composite action → ci_review (also fail-open all)": (
         [".github/actions/retry/action.yml"],
-        {**DEFAULT, "windows_install": False},
+        {**DEFAULT, "windows_install": False, "macos_tests": False},
     ),
     # Normal desktop source doesn't trigger ci_review.
     "desktop src → no ci_review": (
@@ -590,12 +592,12 @@ CASES = {
         _lanes(python=True, scan=True, catalog=True),
     ),
     # Fail open: CI-config / empty / blank diffs run everything.
-    ".github change → all": ([".github/workflows/tests.yml"], {**DEFAULT, "windows_install": False}),
-    "action change → all": ([".github/actions/detect-changes/action.yml"], {**DEFAULT, "windows_install": False}),
+    ".github change → all": ([".github/workflows/tests.yml"], {**DEFAULT, "windows_install": False, "macos_tests": False}),
+    "action change → all": ([".github/actions/detect-changes/action.yml"], {**DEFAULT, "windows_install": False, "macos_tests": False}),
     # Workflows call just recipes, so the recipes are CI config too.
     # Fork: every lane but e2e_upgrade, whose shards call run_tests.sh directly (t_4897b522).
-    "justfile change → all": (["justfile"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False}),
-    "recipe python wrapper → all": (["scripts/hermes-python"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False}),
+    "justfile change → all": (["justfile"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False, "macos_tests": False}),
+    "recipe python wrapper → all": (["scripts/hermes-python"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False, "macos_tests": False}),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }
@@ -612,9 +614,10 @@ def test_run_e2e_label_turns_every_slow_lane_on_and_nothing_else(files):
     assert {lane for lane in SLOW_LANES if labelled[lane]} == SLOW_LANES
     unlabelled = classify(files)
     # `desktop` follows the desktop E2E lanes, so the label turns it on too.
-    derived = SLOW_LANES | {"desktop", "os_tests"}
+    derived = SLOW_LANES | {"desktop", "os_tests", "macos_tests"}
     assert labelled["desktop"]
     assert labelled["os_tests"]
+    assert labelled["macos_tests"]
     assert {k: v for k, v in labelled.items() if k not in derived} == \
         {k: v for k, v in unlabelled.items() if k not in derived}
 
@@ -1050,6 +1053,18 @@ def test_host_os_surface_starts_os_tests(path):
     assert classify([path])["os_tests"]
 
 
+@pytest.mark.parametrize(
+    "path,expected",
+    [("tools/environments/macos_sandbox.py", True), ("gateway/launchd_unit.py", True),
+     (".github/workflows/tests-os.yml", True), ("scripts/ci/list_os_marked_tests.py", True),
+     ("hermes_platform/processes.py", False), ("hermes_cli/windows_console.py", False),
+     (".github/workflows/lint.yml", False), ("tests/tools/builtin/files/test_cwd.py", False)],
+)
+def test_a_pull_request_starts_the_macos_jobs_only_when_its_diff_names_macos(path, expected):
+    """Five macOS jobs run at once for the whole org, and main needs three (t_dd31f307)."""
+    assert classify([path], root=_REPO)["macos_tests"] is expected
+
+
 def _gate_lanes_script(rel: str) -> str:
     step = next(
         s for s in _yaml(rel)["jobs"]["detect"]["steps"] if s.get("id") == "gate-lanes"
@@ -1089,6 +1104,8 @@ def test_gate_lanes_never_skips_os_tests_outside_a_pull_request(
     subprocess.run([sys.executable, "-c", _gate_lanes_script(orchestrator)], env=env, check=True)
     lanes = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
     assert lanes["os_tests"] == expected
+    # `classified` has no macos_tests, as from a base older than the lane: off on a PR only.
+    assert lanes["macos_tests"] == ("false" if event == "pull_request" and not toggle else "true")
 
 
 @pytest.mark.parametrize("orchestrator", [".github/workflows/ci.yaml", ".github/workflows/ci-local.yaml"])
@@ -1171,11 +1188,14 @@ def test_os_tests_lane_reaches_the_os_unit_jobs():
     """detect.os_tests must be what tests-os.yml's os-tests job gates on, in both orchestrators."""
     tests_os = _yaml(".github/workflows/tests-os.yml")
     assert tests_os["jobs"]["os-tests"]["if"] == "inputs.os_tests"
-    assert "os_tests" in (tests_os.get("on") or tests_os.get(True))["workflow_call"]["inputs"]
+    assert tests_os["jobs"]["macos-tests"]["if"] == "inputs.macos_tests"
+    assert {"os_tests", "macos_tests"} <= set((tests_os.get("on") or tests_os.get(True))["workflow_call"]["inputs"])
     for rel in (".github/workflows/ci.yaml", ".github/workflows/ci-local.yaml"):
         ci = _yaml(rel)
         assert "os_tests" in ci["jobs"]["detect"]["outputs"]
         assert "needs.detect.outputs.os_tests" in ci["jobs"]["tests-os"]["with"]["os_tests"]
+        assert "macos_tests" in ci["jobs"]["detect"]["outputs"]
+        assert "needs.detect.outputs.macos_tests" in ci["jobs"]["tests-os"]["with"]["macos_tests"]
 
 
 # ── e2e_upgrade: main-only unless the PR touches the upgrade path (t_4897b522) ──

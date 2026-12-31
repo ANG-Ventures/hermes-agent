@@ -345,6 +345,31 @@ it('`/queue` with an image journals its attachment in the first durable write', 
   } finally { save.mockRestore(); h.close() }
 })
 
+it.each([
+  ['/queue', 'shot.png', '[[ Image 1 ]]', 'image/png'],
+  ['/queue add', 'shot.png', '[[ Image 1 ]]', 'image/png'],
+  ['/queue', 'beep.wav', '[[ Audio: beep.wav ]]', 'audio/wav']
+])('`%s` with only the chip of %s queues it with its attachment, and the drain sends that', async (command, file, chip, mime) => {
+  const h = mount(true)
+  vi.stubEnv('HERMES_TUI_GATEWAY_URL', '')
+  const path = join(h.home, file)
+  writeFileSync(path, Buffer.from(file.endsWith('.png')
+    ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nL8AAAAASUVORK5CYII='
+    : 'UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=', 'base64'))
+
+  try {
+    await h.submit(`/image ${path}`)
+    await vi.waitFor(() => expect(h.composer.state.input).toContain(chip))
+    patchUiState({ busy: true })
+    await h.submit(`${command} ${chip}`)
+    expect(h.composer.refs.queueRef.current).toMatchObject([{ attachments: [{ mime }], display: chip }])
+
+    patchUiState({ busy: false })
+    h.sendQueued(h.composer.actions.dequeue(true)!)
+    await vi.waitFor(() => expect(sent(h, 'prompt.submit')).toMatchObject([{ attachments: [{ mime }] }]))
+  } finally { h.close() }
+})
+
 const queuedText = (h: ReturnType<typeof mount>) => h.composer.refs.queueRef.current.map(item => item.text)
 
 const lastNotice = (h: ReturnType<typeof mount>) => h.sys.mock.calls.at(-1)?.[0]

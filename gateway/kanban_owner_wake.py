@@ -1707,9 +1707,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                        cards: Optional[list[dict]] = None) -> bool:
     """Enqueue one handoff turn into ``entry``'s session. Raises on no route.
 
-    Header: ``kanban wake · <sub> · <card>``; the sub-kind comes from the cards' item kinds/triggers
-    (``gateway.wake_kind.kanban_wake_sub``: a boomerang re-surface trigger reads ``boomerang``), the
-    card only when the turn carries exactly one.
+    Header: ``kanban wake · <sub> · <card>``: the sub-kind from the items' kinds/triggers
+    (``gateway.wake_kind.kanban_wake_sub``), the card only when the turn carries exactly one.
 
     Returns the adapter's admission receipt (``event._gateway_accepted is True``): False when the
     turn was not taken, e.g. a busy session whose queue is at ``_BUSY_QUEUE_MAX_PENDING``."""
@@ -1749,6 +1748,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
             ),
             "kanban_owner_wake": True,
             **(wake_digest.mechanical_line_meta(_items, describe) if one else {}),
+            **wake_digest.child_read_meta(_items),
             # t_fae510f4 (Prism 9f4bb886b423): a turn made ONLY of review-deadman pages may be folded into
             # the card's queued wake; a mixed batch (or a boomerang re-surface of a deadman row) never is.
             **({"wake_deadman_only": True} if _items and all(

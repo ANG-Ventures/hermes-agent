@@ -31,6 +31,7 @@ SOURCES = ("flag", "body", "inherited", "skill", "reroute", "operator", "backfil
 STRENGTHS = ("hard", "soft")
 PLACEMENT = ("host", "requires", "reach")
 PLACEMENT_DIFFS_PER_DAY = 4   # per card; a pair holds host lists that move with the pool
+BY_HAND = "removed by hand"   # ``set_by`` of a closed row a person took out; a row the code closes carries no mark
 STUDIO_NOTE = "auto: card names "   # kanban_studio_pin.prepare_body's reason: the word was generated, nobody wrote it
 
 
@@ -317,7 +318,7 @@ def set_attr(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, s
         if source == "body" and any(row.value == value and row.source != "body"
                                     for row in read_attrs(conn, task_id, name)):
             return
-        remove_attr(conn, task_id, name, value)
+        _close(conn, task_id, name, value)
         _insert(conn, task_id, name, value, strength, source, reason)
 
 
@@ -327,10 +328,15 @@ def _insert(conn, task_id, name, value, strength, source, reason):
 
 
 def remove_attr(conn: sqlite3.Connection, task_id: str, name: str, value: Optional[str] = None) -> int:
+    """A person takes the row out: it stays out while the text keeps its line (:func:`removed_by_hand`)."""
+    return _close(conn, task_id, name, value, BY_HAND)
+
+
+def _close(conn, task_id, name, value=None, mark=None):
     if name not in NAMES:
         raise AttrRefused("unknown card attribute")
-    sql = "UPDATE task_attrs SET removed_at=? WHERE task_id=? AND name=? AND removed_at IS NULL"
-    args = (int(time.time()), task_id, name)
+    sql = "UPDATE task_attrs SET removed_at=?, set_by=COALESCE(?,set_by) WHERE task_id=? AND name=? AND removed_at IS NULL"
+    args = (int(time.time()), mark, task_id, name)
     if value is not None:
         sql += " AND value=?"
         args += (_check(name, value),)
@@ -356,6 +362,15 @@ def replace_body(conn, task_id, wanted):
         _insert(conn, task_id, name, value, strength, "body", None)
 
 
+def archive_stub(body) -> bool:
+    """Whether ``body`` is the stub retention leaves, not a text that quotes one; ``get_task`` returns one only when the
+    original cannot be read."""
+    from hermes_cli.kanban_archive_read import ARCHIVE_NAME
+
+    return re.search(rf"^\[retention-stub: \d+ chars moved to {re.escape(ARCHIVE_NAME)} \([a-z]+\); [^\n]*\]"
+                     r"(?:\nrefs: [^\n]*)?\Z", body or "", re.M) is not None
+
+
 def body_before(conn, task_id) -> Optional[str]:
     """The stored text, read in the edit's own transaction ahead of its UPDATE. None: nothing records it."""
     if record_switch.mode("attrs") == "off":
@@ -364,6 +379,30 @@ def body_before(conn, task_id) -> Optional[str]:
 
     task = kb.get_task(conn, task_id)
     return (task.body if task else None) or ""
+
+
+def _marked(conn, task_id) -> dict:
+    """``{placement pair: (ids of its rows marked BY_HAND, whether a person took the pair out)}``. Taken out: the newest
+    row of the text's own line has the mark, whatever became of a flag beside it; or no row is left, and the newest has
+    it. A host is one pair under all its names, however each row stored it."""
+    rows = conn.execute("SELECT id, name, value, source, set_by, removed_at FROM task_attrs WHERE task_id=? "
+                        "AND name IN (?,?,?) ORDER BY id", (task_id, *PLACEMENT)).fetchall()
+    if not any(mark == BY_HAND for *_, mark, _ in rows):
+        return {}   # nearly every card: no need to read the registry
+    pairs, registry = {}, pin_registry()[1:]
+    for rid, name, value, source, mark, removed_at in rows:
+        pair = name, _host_id(value, registry) if name == "host" else value
+        pairs.setdefault(pair, []).append((rid, source == "body", mark == BY_HAND, removed_at is None))
+    return {pair: ([rid for rid, _, by_hand, _ in found if by_hand],
+                   [by_hand for _, line, by_hand, _ in found if line][-1:] == [True]
+                   or found[-1][2] and not any(live for *_, live in found))
+            for pair, found in pairs.items()}
+
+
+def removed_by_hand(conn, task_id) -> set:
+    """The placement pairs a person took out. A pair no row ever recorded is not among them, nor one an edit closed:
+    with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
+    return {pair for pair, (_, taken_out) in _marked(conn, task_id).items() if taken_out}
 
 
 def before_edit(conn, task_id, body, studio):
@@ -385,8 +424,37 @@ def _reason_removed_by_hand(conn, task_id, old, before, note):
 
     return (("host", "studio") in before and ("requires", "studio-state") not in before and studio_note(old) == note
             and conn.execute("SELECT 1 FROM task_attrs WHERE task_id=? AND name='requires' AND value='studio-state' "
-                             "AND source='reroute' AND reason=? AND removed_at IS NOT NULL LIMIT 1",
-                             (task_id, note)).fetchone() is not None)
+                             "AND source='reroute' AND reason=? AND set_by=? AND removed_at IS NOT NULL LIMIT 1",
+                             (task_id, note, BY_HAND)).fetchone() is not None)
+
+
+def generated(conn, task_id, pairs) -> bool:
+    """Whether the dispatcher wrote every live row of ``pairs``: taking those out gives back what stood before them, a
+    bare Studio pin too (the undo a re-route names)."""
+    return all(r.source == "reroute" for r in read_attrs(conn, task_id) if (r.name, r.value) in pairs)
+
+
+def pinned_by_hand(rows) -> bool:
+    """Whether a person set the pin that counts. Such a pin was never taken without a reason, so no undo leaves it bare."""
+    return [r.source in ("flag", "operator") for r in rows if r.name == "host" and r.source != "body"][-1:] == [True]
+
+
+def _generated(row):
+    return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
+
+
+def _host_id(value, registry):
+    """The name the router resolves a host to: a pin by alias is the same pin."""
+    from hermes_cli import kanban_worker_pool as pool
+
+    return pool._resolve_pin_words((value,), *registry)[0] or value
+
+
+def _resolved(rows):
+    """Each row with its ``(name, value)``, a host by :func:`_host_id`."""
+    registry = pin_registry()[1:] if any(r.name == "host" and r.source != "body" for r in rows) else ((), {})
+    for row in rows:
+        yield row, (row.name, _host_id(row.value, registry) if row.name == "host" else row.value)
 
 
 def _retired(rows, before, after, body):
@@ -395,41 +463,45 @@ def _retired(rows, before, after, body):
     from hermes_cli.kanban_studio_pin import studio_note
 
     pins = {value for name, value in after - before if name == "host"}
-    for row in rows:
-        pair = (row.name, row.value)
-        generated = row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
+    for row, pair in _resolved(rows):
         hardened = pair in after - before and row.strength == "soft"
         if row.source == "flag" and hardened or row.source not in ("body", "operator", "flag") and (
-                hardened or pair in before - after or row.name == "host" and pins and row.value not in pins
-                or generated and pair not in after and (("host", "studio") not in after or not studio_note(body))):
+                hardened or pair in before - after or row.name == "host" and pins and pair[1] not in pins
+                or _generated(row) and pair not in after and (("host", "studio") not in after or not studio_note(body))):
             yield row
 
 
-def after_edit(rows, old, body):
-    """The rows an edit will leave, for a check that runs before it. A generated Studio reason is not among them."""
+def after_edit(rows, old, body, by_hand=frozenset()):
+    """The rows an edit will leave, for a check that runs before it. A generated Studio reason is not among them.
+    ``by_hand``: :func:`removed_by_hand`."""
     before, after = _placement_pairs(old), _placement_pairs(body)
     gone = set(_retired(rows, before, after, body))
     kept = [r for r in rows if r.source != "body" and r not in gone]
-    owned, live = {(r.name, r.value) for r in kept}, {(r.name, r.value) for r in rows}
-    return kept + [r for r in board_attrs(body) if (r.name, r.value) not in owned
-                   and ((r.name, r.value) in live or (r.name, r.value) not in before)]
+    out = {(r.name, r.value) for r in kept} | before & after & by_hand
+    return kept + [r for r in board_attrs(body) if (r.name, r.value) not in out]
 
 
 def _apply_edit(conn, task_id, old, body, studio):
     """Retire what the edit outranks; what it left alone keeps its row, or keeps having none. Returns the
     declarations of the second kind: their row was removed by hand."""
+    from hermes_cli.kanban_studio_pin import studio_note
+
     before, after = _placement_pairs(old), _placement_pairs(body)
     for row in _retired(read_attrs(conn, task_id, *PLACEMENT), before, after, body):
-        remove_attr(conn, task_id, row.name, row.value)
+        _close(conn, task_id, row.name, row.value)
+    for row in read_attrs(conn, task_id, "requires"):   # the reason follows the work: a removal is remembered by it
+        if _generated(row) and ("host", "studio") in after and ("requires", row.value) not in after \
+                and (note := studio_note(body)) not in ("", row.reason):
+            set_attr(conn, task_id, "requires", row.value, source="reroute", reason=note)
     if studio and ("requires", "studio-state") not in after and not any(
             r.value == "studio-state" and (r.source in ("operator", "flag") or r.source != "body" and r.strength == "hard")
             for r in read_attrs(conn, task_id, "requires")
     ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
-    live = {(r.name, r.value) for r in read_attrs(conn, task_id, *PLACEMENT)}
-    ever = {tuple(r) for r in conn.execute(
-        "SELECT DISTINCT name, value FROM task_attrs WHERE task_id=? AND name IN (?,?,?)", (task_id, *PLACEMENT))}
-    return (before & after & ever) - live
+    marked = _marked(conn, task_id)
+    for pair in (before - after) & marked.keys():   # the line is gone, and with it what a person said about it
+        conn.executemany("UPDATE task_attrs SET set_by=NULL WHERE id=?", [(rid,) for rid in marked[pair][0]])
+    return {pair for pair in before & after & marked.keys() if marked[pair][1]}
 
 
 def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,
@@ -457,4 +529,5 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: 
 def sync_reopened(conn, task_id):
     """A closed card is outside the backfill: bring its rows level with its text as it goes back to work."""
     body = body_before(conn, task_id)
-    sync_body(conn, task_id, body, body)
+    if not archive_stub(body):   # the original cannot be read: its rows may be right, and nothing here can tell
+        sync_body(conn, task_id, body, body)
