@@ -168,13 +168,22 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     Lazy installs are off for the script's process tree: a script importing ``hermes_bootstrap``
     could otherwise complete a source update and ``execv`` itself onto the bare store Python.
     A committed environment built for another Python is skipped when this interpreter is a venv's:
-    the script runs here, on the packages ``activate_dependencies`` kept for this process."""
+    the script runs here, on the packages ``activate_dependencies`` kept for this process.
+    A process outside the supervisor's checkout contract (a hand run from a session) asks the live
+    script runner first, so a hand run and a scheduled run of one job use the same Python."""
     from hermes_cli._launchers import resolve_store_python
-    from pm.environments import _foreign_python, committed_venv, project_python
+    from pm.environments import _checkout_venv, _foreign_python, committed_venv, project_python
 
     repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
+    if _checkout_venv(repo) is None:
+        from cron.lanes import runner_script_python
+
+        shared = runner_script_python(_sched._get_hermes_home(), repo)
+        if shared is not None:
+            return ([str(shared), "-c", _POSIX_SCRIPT_BOOTSTRAP, str(repo), str(script)],
+                    {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
     committed = committed_venv(repo)
     # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
     if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
