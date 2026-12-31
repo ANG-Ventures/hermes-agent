@@ -15,7 +15,9 @@ for can read it, so a cancel can never bleed into the job's next fire.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +26,8 @@ from typing import Any, Dict, Optional, Protocol
 from hermes_constants import get_hermes_home
 
 from cron.executions import cancellable_execution
+
+logger = logging.getLogger(__name__)
 
 # A marker whose run was SIGKILLed before it could clean up is unreadable garbage. Canceling a
 # job is rare, so the prune rides along with the write instead of needing its own sweep.
@@ -242,7 +246,10 @@ def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
             result = None
         if not request.is_set():
             return result
-        scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
+        try:
+            scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
+        except (sqlite3.Error, OSError):  # recovery books the row ``unknown``; the job must not be written for it
+            logger.warning("Job '%s': could not book the cancelled hand run %s", job["id"], execution_id, exc_info=True)
         raise HandRunCancelled(f"Cancelled: {request.reason}")
     finally:
         clear_cancel(execution_id)

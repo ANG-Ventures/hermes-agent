@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -81,6 +82,28 @@ def test_cancel_stops_a_hand_run_script(hermes_env):
     assert not results[0]["success"] and results[0]["error"] == "Cancelled: wrong job"
     assert _schedule(job["id"]) == before  # the scheduled run is still owed
     assert not cancel_requested(row["id"])
+
+
+def test_a_cancel_the_ledger_cannot_book_still_leaves_the_job_alone(hermes_env, monkeypatch):
+    import cron.scheduler as sched
+    from cron.cancellation import request_cancel
+
+    job = _job(hermes_env, "sleep 20\n")
+    before = _schedule(job["id"])
+    real_mark = sched.mark_execution_running
+
+    def running_then_cancelled(execution_id):
+        real_mark(execution_id)
+        request_cancel(execution_id, reason="wrong job")
+
+    def locked(*_a, **_kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sched, "mark_execution_running", running_then_cancelled)
+    monkeypatch.setattr(sched, "finish_execution", locked)
+
+    assert sched.run_job_now(job["id"])["error"] == "Cancelled: wrong job"
+    assert _schedule(job["id"]) == before
 
 
 def test_a_hand_run_killed_before_its_script_leaves_the_one_shot_pending(hermes_env):
