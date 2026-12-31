@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
-from agent.relay_lanes import _lane_table, box_pin, grammar_pattern, unalias
+from agent.relay_lanes import _LANE_RE, _lane_table, box_pin, grammar_pattern, unalias
 from hermes_constants import hermes_home_key
 
 logger = logging.getLogger(__name__)
@@ -308,6 +308,16 @@ def lane_of(provider: Optional[str]) -> Optional[LaneFacts]:
     grammar = _current_grammar(home)
     parsed = _parse(grammar, name) if grammar else None
     return (_published_facts(home, parsed.name) or parsed) if parsed else None
+
+
+def lane_family(provider: Optional[str]) -> Optional[str]:
+    """The family letter of ``provider``. The spelling answers where the record names no lane: a home with
+    no readable lane-names.json, whose ``providers:`` can still serve one."""
+    facts = lane_of(provider)
+    if facts is not None:
+        return facts.family
+    spelled = _LANE_RE.fullmatch(str(provider or "").strip().lower())
+    return spelled[1] if spelled else None
 
 
 def table_is_trusted() -> bool:

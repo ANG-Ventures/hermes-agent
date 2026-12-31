@@ -467,9 +467,10 @@ def test_every_subscription_pin_is_held_like_bpx_when_its_seat_is_out_of_quota(h
                 **_events(conn, cards["claude-bpx-3"], "deferred")[-1], "provider": lane}
 
 
-@pytest.mark.parametrize("on_card", [True, False])
-def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallback(home, apr, bpr, on_card, monkeypatch):
-    """The card named the seat, so it waits like a claude-bpx-3 card; a profile default still falls back."""
+@pytest.mark.parametrize("on_card, reason_stored", [(True, True), (True, False), (False, False)])
+def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallback(home, apr, bpr, on_card, reason_stored, monkeypatch):
+    """The card named the seat, so it waits like a claude-bpx-3 card; a profile default still falls back.
+    A card stored before the pin rule holds no reason and waits all the same."""
     _lane_table(home)
     apr.exhausted = ["sub-vps-3"]
     _config(home, pool_health_urls=_urls(apr.url, bpr.url))
@@ -485,6 +486,9 @@ def test_card_pinned_to_a_spent_seat_waits_instead_of_taking_the_profile_fallbac
         tid = kb.create_task(conn, title="x", assignee="fb", model_override="m",
                              provider_override="claude-alx-3" if on_card else None,
                              pin_sub_reason="this test names the seat" if on_card else None)
+        if not reason_stored:
+            conn.execute("UPDATE tasks SET pin_sub_reason = NULL WHERE id = ?", (tid,))
+            conn.commit()
         seen: list = []
         res = kbd.dispatch_once(conn, spawn_fn=_spawner(seen))
         assert seen == ([] if on_card else [tid])

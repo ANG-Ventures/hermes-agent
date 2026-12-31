@@ -6,6 +6,7 @@ the frozen table in tests/agent/fixtures/lane_answers.json.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_provider_health as ph
 from hermes_cli import model_policy as mp
 from hermes_cli import model_switch, model_switch_providers
+from hermes_cli.cron import cron_command
+from hermes_cli.subcommands.cron import build_cron_parser
 
 pytestmark = pytest.mark.usefixtures("lane_names")
 
@@ -152,8 +155,8 @@ def test_a_pin_of_no_pool_waits_when_asked_to_fall_back():
 # ── pickers ───────────────────────────────────────────────────────────────
 
 
-def _picker(monkeypatch, current):
-    rows = [{"slug": n, "name": n, "models": ["m"]} for n in _FACTS]
+def _picker(monkeypatch, current, names=tuple(_FACTS)):
+    rows = [{"slug": n, "name": n, "models": ["m"]} for n in names]
     monkeypatch.setattr(model_switch, "list_authenticated_providers", lambda **kw: rows)
     monkeypatch.setattr(model_switch_providers, "_with_local_runtime_row", lambda rows, *a, **kw: rows)
     monkeypatch.setattr(model_switch, "_apply_picker_preferences", lambda rows, **kw: rows)
@@ -168,6 +171,16 @@ def test_the_pickers_hide_every_pin_but_the_current_one(monkeypatch, registry):
     assert _picker(monkeypatch, "claude-alx-7") == [shown, shown]
 
 
+@pytest.mark.parametrize("table", [True, False])
+@pytest.mark.parametrize("alias", ["claude-bridge", "claude-api-proxy"])
+def test_the_pickers_hide_a_pre_rename_alias_like_the_pin_it_is(monkeypatch, registry, alias, table):
+    if not table:
+        monkeypatch.setattr(lane_facts, "_lane_table", lambda: None)
+    names = ("claude-alr", "claude-bridge", "claude-api-proxy")
+    assert _picker(monkeypatch, "claude-alr", names) == [["claude-alr"]] * 2
+    assert _picker(monkeypatch, alias, names) == [sorted(["claude-alr", alias])] * 2
+
+
 # ── scheduled jobs ────────────────────────────────────────────────────────
 
 
@@ -180,6 +193,61 @@ def test_job_on_a_pin_needs_a_reason_and_keeps_it(cron_store, pin):
     assert _tool(**spec, pin_sub_reason="seat 7 only")["success"]
     (job,) = jobs.load_jobs()
     assert (job["provider"], job["model_repin_reason"]) == (pin, "seat 7 only")
+
+
+@pytest.mark.parametrize("alias", ["claude-bridge", "claude-api-proxy"])
+def test_a_job_on_a_pre_rename_alias_is_refused_with_or_without_a_reason(cron_store, alias):
+    for reason in ({}, {"pin_sub_reason": "why"}):
+        assert "pre-rename alias" in _tool(action="create", model={"model": OPUS, "provider": alias}, **reason)["error"]
+    assert jobs.load_jobs() == []
+
+
+def _cron_cli(*argv):
+    parser = argparse.ArgumentParser(prog="hermes")
+    build_cron_parser(parser.add_subparsers(dest="command"), cmd_cron=cron_command)
+    return cron_command(parser.parse_args(["cron", *argv]))
+
+
+def test_the_cron_command_takes_the_reason(cron_store, capsys):
+    route = ["--model", OPUS, "--provider", "claude-alx-7"]
+    assert _cron_cli("create", "every 2h", "Check", *route) == 1
+    assert '--pin-sub "<reason>"' in capsys.readouterr().out
+    assert jobs.load_jobs() == []
+    assert _cron_cli("create", "every 2h", "Check", *route, "--pin-sub", "seat 7 only") == 0
+    (job,) = jobs.load_jobs()
+    assert (job["provider"], job["model_repin_reason"]) == ("claude-alx-7", "seat 7 only")
+    capsys.readouterr()
+    route[-1] = "claude-alx-26"
+    assert _cron_cli("edit", job["id"], *route) == 1
+    assert '--pin-sub "<reason>"' in capsys.readouterr().out
+    assert _cron_cli("edit", job["id"], *route, "--pin-sub", "seat 26 now") == 0
+    (job,) = jobs.load_jobs()
+    assert (job["provider"], job["model_repin_reason"]) == ("claude-alx-26", "seat 26 now")
+
+
+@pytest.mark.parametrize("default", [{"default_model": OPUS, "default_provider": "claude-bpr"}, {"default_model": "auto"}])
+def test_a_provider_named_alone_is_judged_and_kept(cron_store, monkeypatch, default):
+    """cron.default_* fill in the model; they never replace the provider the caller wrote."""
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"cron": default})
+    why = ["--pin-sub", "seat test"]
+    ct.set_current_agent_model("claude-bpr", OPUS)
+    try:
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-bridge", *why) == 1
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-alx-7") == 1
+        assert jobs.load_jobs() == []
+        assert _cron_cli("create", "every 2h", "Check", "--provider", "claude-alx-7", *why) == 0
+        assert _cron_cli("create", "every 2h", "Check") == 0
+    finally:
+        ct.set_current_agent_model(None, None)
+    assert [(j["model"], j["provider"]) for j in jobs.load_jobs()] == [(OPUS, "claude-alx-7"), (OPUS, "claude-bpr")]
+
+
+def test_auto_beside_a_pin_reason_is_refused(cron_store, capsys):
+    """``auto`` drops the provider beside it, so the seat's reason would land on another route."""
+    argv = ["create", "every 2h", "Check", "--model", "auto", "--provider", "claude-alx-7", "--pin-sub", "seat test"]
+    assert _cron_cli(*argv) == 1
+    assert "name the model" in capsys.readouterr().out
+    assert jobs.load_jobs() == []
 
 
 def test_moving_a_job_onto_a_pin_needs_a_reason(cron_store):
@@ -271,6 +339,33 @@ def test_a_colon_route_keeps_its_lane_without_a_lane_table(tmp_path, monkeypatch
         assert _tool(action="create", model={"model": f"claude-btpr:{OPUS}"})["success"]
         assert [(j["provider"], j["model"]) for j in jobs.load_jobs()] == [
             ("claude-dtlx-7", OPUS), ("claude-btpr", OPUS)]
+
+
+@pytest.mark.parametrize("sep", ["/", ":"])
+def test_an_alias_in_front_of_the_model_is_refused_too(tmp_path, monkeypatch, registry, sep):
+    """The store writes ``claude-bridge/<model>`` as claude-bpx-0; the name the caller wrote is judged first."""
+    import providers
+
+    known = providers.get_provider_profile
+    seat = providers.ProviderProfile(name="claude-bpx-0", aliases=("claude-bridge",), base_url="http://127.0.0.1:9/v1")
+    monkeypatch.setattr(providers, "get_provider_profile",
+                        lambda n: seat if n in ("claude-bridge", "claude-bpx-0") else known(n))
+    monkeypatch.setattr(jobs, "_require_known_job_route", lambda *a, **k: None)
+    ct.set_current_agent_model(None, None)
+    alias, real = (["--model", f"{name}{sep}{OPUS}"] for name in ("claude-bridge", "claude-bpx-0"))
+    why = ["--pin-sub", "seat test"]
+    with jobs.use_cron_store(tmp_path / "cron"):
+        assert jobs._resolve_stored_model_pair(alias[1], None) == (OPUS, "claude-bpx-0")
+        assert _cron_cli("create", "every 2h", "Check", *alias, *why) == 1
+        assert jobs.load_jobs() == []
+        assert _cron_cli("create", "every 2h", "Check", "--model", OPUS, "--provider", "claude-alr") == 0
+        (job,) = jobs.load_jobs()
+        assert _cron_cli("edit", job["id"], *alias, *why) == 1
+        assert jobs.get_job(job["id"])["provider"] == "claude-alr"
+        # The seat by its own name, with a reason, is what the refusal asks for.
+        assert _cron_cli("edit", job["id"], *real, *why) == 0
+        assert jobs.get_job(job["id"])["provider"] == "claude-bpx-0"
+        assert _cron_cli("edit", job["id"], *alias, *why) == 1
 
 
 def test_an_auto_job_made_on_a_pin_rides_its_pool(cron_store):
