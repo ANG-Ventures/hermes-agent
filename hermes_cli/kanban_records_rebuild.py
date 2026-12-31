@@ -10,6 +10,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from hermes_cli import kanban_actors, kanban_records as rec, kanban_superseded_open
@@ -424,7 +425,7 @@ def _answers(path):
         try:
             row = json.loads(line)
             if row['state'] == 'MERGED' or row['at'] > time.time() - _RECHECK_S:
-                kept[row['repo'], row['number']] = {'state': row['state']}
+                kept[row['repo'], row['number']] = {'state': row['state'], 'merged_at': row.get('merged_at')}
         except (ValueError, KeyError, TypeError):
             continue
     return kept
@@ -494,7 +495,8 @@ def _states(c, scope, path, rate):
 
         def keep(key, answer):
             states[key] = answer
-            row = dict(repo=key[0], number=key[1], state=answer['state'], at=int(time.time()))
+            row = dict(repo=key[0], number=key[1], state=answer['state'], merged_at=answer.get('merged_at'),
+                       at=int(time.time()))
             file.write(json.dumps(row).encode() + b'\n')
             file.flush()
 
@@ -528,12 +530,10 @@ def _states(c, scope, path, rate):
     return states
 
 
-def _supersede(c, tid):
-    """End the rows of PRs a park of the card replaced. A link set by hand after the park stands. Its event tells when:
-    a correction can change a row that is older than the park."""
+def _parked(c, tid):
+    """When a park of the card replaced each PR. A link set by hand after the park stands."""
     from hermes_cli import kanban_db as kb
 
-    closed = kanban_superseded_open.superseded_prs(c, tid)
     parked = {}
     for kind, payload, at in c.execute("SELECT kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN "
                                        "('routed_pr_superseded','card_pr_linked') ORDER BY id", (tid,)):
@@ -542,6 +542,13 @@ def _supersede(c, tid):
             parked.pop(said.get('pr'), None)
         else:
             parked.update((str(t.get('closed')).lower(), at) for t in said.get('targets') or () if isinstance(t, dict))
+    return parked
+
+
+def _supersede(c, tid):
+    """End the rows of PRs a park of the card replaced. Its event tells when: a correction can change a row that is
+    older than the park."""
+    closed, parked = kanban_superseded_open.superseded_prs(c, tid), _parked(c, tid)
     for row in c.execute('SELECT * FROM card_prs WHERE task_id=? AND ended_at IS NULL', (tid,)).fetchall():
         pr = f"{row['repo']}#{row['number']}"
         if pr in closed and pr in parked:
@@ -553,14 +560,17 @@ def _owner(c, states, copy, item):
     if not _known(c, tid, key):
         if not states.get(key):
             raise ValueError(f'cannot verify merge state of {key[0]}#{key[1]}; retry')
-        reason = None
+        reason, ended = None, int(time.time())
         if states[key]['state'] == 'MERGED':
             reason = 'merged'
+            if merged := states[key].get('merged_at'):   # a comment read again asks which PRs the card had then
+                ended = int(datetime.fromisoformat(merged).timestamp())
         elif f'{key[0]}#{key[1]}' in kanban_superseded_open.superseded_prs(c, tid):
             reason = 'superseded'
+            ended = _parked(c, tid).get(f'{key[0]}#{key[1]}', ended)
         role = prs.WORKS_ON if not reason and prs._implementer(c, *key) else prs.IMPLEMENTS
         values = dict(role=role, source='handback' if copy else 'rebuilt', run_id=run, created_at=at,
-                      ended_at=int(time.time()) if reason else None, end_reason=reason)
+                      ended_at=ended if reason else None, end_reason=reason)
         have = c.execute('SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL',
                          (tid, *key)).fetchone()
         if have:
