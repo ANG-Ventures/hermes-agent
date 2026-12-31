@@ -710,6 +710,14 @@ upgrade. It is an HMAC-SHA256 scheme with a multi-secret rotation verify list
 | Gateway → connector WS upgrade | per-gateway secret | An `Authorization` bearer header on the `/relay` upgrade. The token is `base64url(payload:exp:sig)` where `payload = gatewayId` and `sig = HMAC(payload:exp, secret)`. Connector verifies and rejects the upgrade (**close 4401**) on mismatch/absence/revocation. The authenticated tenant comes from the connector's store, never the `hello` frame. |
 | Connector → gateway inbound (`inbound` / `interrupt_inbound` frames) | — (rides the authenticated WS) | Inbound is pushed down the gateway's already-authenticated outbound socket (§3), so no per-message signature is needed. A **per-tenant delivery key** is still issued at enroll/provision and retained for forward-compat, but is no longer used to sign inbound. |
 
+The in-repo connector (`fabric/connector`, the Discord holder) also asks for proof on the socket: after a good
+upgrade it writes `{"type": "link_challenge", "nonce": …}` and takes the link into use only once the gateway answers
+`{"type": "link_proof", "proof": HMAC("link:" + nonce + ":proof", secret)}` (`gateway/relay/auth.py: link_proof`) within 10 s;
+a wrong proof is closed 4401, and none in time 4408 (`no link_proof in time`), which a gateway retries: it may be slow,
+or of a version from before the challenge. A bearer is good for 300 s and any number of uses, and the gateway shows it to whoever
+listens on the port it dials, so a bearer alone opens no link there. A process that relays the whole socket between
+the gateway and the connector is not stopped by this; that needs TLS on the link.
+
 This is the **channel** authenticator — distinct from platform crypto, which the
 relay path still sheds entirely (§6). The gateway holds zero platform secrets;
 the per-gateway secret authenticates only the connector link. Full threat model +

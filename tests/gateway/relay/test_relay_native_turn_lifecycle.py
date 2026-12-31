@@ -1137,3 +1137,94 @@ async def test_a_cancel_while_the_start_hook_runs_leaks_no_typing():
     await async_wait_until(lambda: not _typing_refreshes(), timeout=2)
     assert authority.producer_turns == {}
 
+
+
+def _hooked(monkeypatch, hook):
+    from hermes_cli.plugins import get_plugin_manager
+    manager = get_plugin_manager()
+    monkeypatch.setattr(manager, '_discovered', True)
+    monkeypatch.setitem(manager._hooks, 'pre_gateway_dispatch', [hook])
+
+
+def _given_up_lines(outgoing):
+    from gateway.relay.inbound_admission import GIVEN_UP_LINE
+    return [frame['action']['chat_id'] for frame in outgoing if frame['type'] == 'outbound'
+            and frame['action']['op'] == 'send' and frame['action']['content'] == GIVEN_UP_LINE]
+
+
+@pytest.mark.asyncio
+async def test_behind_a_holder_an_admission_that_hangs_is_given_up_and_its_chat_told(tmp_path, monkeypatch):
+    """M9 of card t_d639a3d8: a plugin hook that never ended held every later message of its chat for good, and
+    nobody was told. Given up is for good: the message is acknowledged, and a repeat of it does not run."""
+    from gateway.relay import inbound_admission
+    _behind_a_holder(monkeypatch)
+    monkeypatch.setattr(inbound_admission, 'ADMIT_WAIT_S', 1.0)
+    offered = []
+
+    async def hook(event, **_kwargs):
+        offered.append(event.text)
+        if event.text == 'hangs':
+            await asyncio.Event().wait()
+    _hooked(monkeypatch, hook)
+    async with _gateway(tmp_path, 'relay-hung') as (runner, _authority, send, outgoing, _adapter):
+        executed = _stub_model(runner, monkeypatch)
+        await send('1700000000.009000', 'D-h', 'hangs')
+        await send('1700000000.009100', 'D-h', 'next')
+        await async_wait_until(lambda: executed == ['next'], timeout=20, what='the next message')
+        assert _acked(outgoing) == ['buf-1700000000.009000', 'buf-1700000000.009100']
+        assert _given_up_lines(outgoing) == ['D-h']
+        await send('1700000000.009000', 'D-h', 'hangs')  # its ACK was lost: the holder gives it again
+        await async_wait_until(lambda: len(_acked(outgoing)) == 3, timeout=20, what='the ACK of the repeat')
+        assert (offered, executed, _given_up_lines(outgoing)) == (['hangs', 'next'], ['next'], ['D-h'])
+
+
+@pytest.mark.asyncio
+async def test_an_admission_given_up_with_nobody_told_stays_the_holders(tmp_path, monkeypatch):
+    from gateway.relay import inbound_admission
+    _behind_a_holder(monkeypatch)
+    monkeypatch.setattr(inbound_admission, 'ADMIT_WAIT_S', 0.3)
+
+    async def hook(event, **_kwargs):
+        await asyncio.Event().wait()
+    _hooked(monkeypatch, hook)
+    async with _gateway(tmp_path, 'relay-hung-untold', refusing_chats=('D-u',)) as (runner, _a, send, outgoing, _):
+        _stub_model(runner, monkeypatch)
+        await send('1700000000.009500', 'D-u', 'hangs')
+        await async_wait_until(lambda: _failed(outgoing), timeout=30, what='the report')
+        assert _acked(outgoing) == [] and 'could not be told' in _failed(outgoing)[0][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('slow', ['the hook', 'the write'])
+async def test_behind_a_holder_a_slow_admission_keeps_its_place_and_is_not_said_to_be_lost(tmp_path, monkeypatch, slow):
+    """The second reader's N4: after 30 s the chat was told the message "may never be read", the next one went ahead
+    of it, and it was read. A row that is being written cannot be taken back: past the bound it is waited for."""
+    import threading
+    from gateway.relay import inbound_admission
+    _behind_a_holder(monkeypatch)
+    monkeypatch.setattr(inbound_admission, 'ADMIT_WAIT_S', 0.3 if slow == 'the write' else 30.0)
+    go = threading.Event()
+
+    async def hook(event, **_kwargs):
+        if slow == 'the hook' and event.text == 'first':
+            await asyncio.to_thread(go.wait)
+    _hooked(monkeypatch, hook)
+    async with _gateway(tmp_path, 'relay-slow') as (runner, authority, send, outgoing, _adapter):
+        executed = _stub_model(runner, monkeypatch)
+        write = authority._admit_native_write
+
+        def written(**row):
+            if slow == 'the write':
+                go.wait()
+            return write(**row)
+        monkeypatch.setattr(authority, '_admit_native_write', written)
+        try:
+            await send('1700000000.009600', 'D-s', 'first')
+            await send('1700000000.009700', 'D-s', 'second')
+            with pytest.raises(AssertionError, match='any end of it'):  # well past the bound of the write's case
+                await async_wait_until(lambda: _acked(outgoing) or executed or _given_up_lines(outgoing), timeout=1.5,
+                                       what='any end of it')
+        finally:
+            go.set()
+        await async_wait_until(lambda: executed == ['first', 'second'], timeout=20, what='both, in order')
+        assert _given_up_lines(outgoing) == []
