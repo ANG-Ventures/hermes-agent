@@ -1,18 +1,22 @@
 """``gateway_restart``: an agent asks for a restart of the gateway it runs in.
 
 The terminal guard refuses a restart command typed inside the gateway (it would kill its own turn). This is the
-call that refusal names. It asks through the ordinary approval prompt, every time and whatever
-``approvals.mode`` says, and files a deferred request (``gateway/deferred_restart.py``) only on a yes from an
-admin listed for the chat (or the gateway's one owner, in their direct chat), whatever ``approvals.approvers``
-says: a restart cuts every chat on the gateway. The gateway restarts once the calling turn has ended and its reply
-is delivered; the session then resumes.
+call that refusal names. Where the host's restart gate (``fleet/restart-approval.py``) holds an unspent record of the
+owner's own message for this gateway, that is the yes: the call spends the record and asks nobody. Otherwise it asks
+through the ordinary approval prompt, every time and whatever ``approvals.mode`` says, and files a deferred request
+(``gateway/deferred_restart.py``) only on a yes from an admin listed for the chat (or the gateway's one owner, in
+their direct chat), whatever ``approvals.approvers`` says: a restart cuts every chat on the gateway. The gateway
+restarts once the calling turn has ended and its reply is delivered; the session then resumes.
 """
 
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
+from pathlib import Path
+from typing import Any
 
 from agent.delegation_context import is_delegated_child_context
 from agent.turn_facade import detached_fork_origin
@@ -21,15 +25,18 @@ from approval.prompt import request_elicitation_consent
 from gateway import systemd_scope
 from gateway.owner_reach import configured_owner_ids
 from gateway.pairing import _configured_allowlist
-from gateway.session_context import get_session_env
+from gateway.session_context import bridge_session_env, get_session_env
 from gateway.session_identity import identity_of
 from gateway.slash_access import is_private_chat, policy_for_runner_source
+from hermes_constants import get_default_hermes_root, get_hermes_home, get_process_hermes_home, profile_name_for_home
+from terminal_backends.local import served_profile_child_env
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
 
 _FILE_LOCK = threading.Lock()  # parallel calls in one turn file one request
 _MAX_REASON_CHARS = 500
+_GATE_TIMEOUT_S = 90  # the gate reads his message back from the chat, for some chats over ssh (45 s there)
 
 
 def _runner():
@@ -37,8 +44,8 @@ def _runner():
     return ref() if callable(ref) else None
 
 
-def _nobody_to_ask(runner, session_key: str) -> str | None:
-    """Why no person can be asked from this call, or None."""
+def _not_a_chat_turn(runner, session_key: str) -> str | None:
+    """Why this call is not made by a chat turn of this gateway, or None."""
     if is_delegated_child_context() or detached_fork_origin():
         return "a subagent cannot ask the user. Report to the parent that a restart is needed"
     if context._is_cron_approval_context():
@@ -48,6 +55,11 @@ def _nobody_to_ask(runner, session_key: str) -> str | None:
     # Only a turn the gateway itself runs reaches the turn-end step that arms the request.
     if runner is None or not session_key or session_key not in runner._running_agents:
         return "this is not a running gateway chat turn"
+    return None
+
+
+def _nobody_to_ask(session_key: str) -> str | None:
+    """Why no person can be asked from this chat turn, or None."""
     if (context._is_single_query_approval_context() or gate._unattended_platform_without_approver()
             or gate._gateway_notify_cb(session_key) is None or not context.approver_attached()):  # approval-gate-ok: channel lookup, asks nobody
         return "nobody who can approve is connected to this session"
@@ -104,6 +116,39 @@ def _requester() -> str:
     return f"{name} ({who})" if name else who
 
 
+def _gate_check(*args: str) -> tuple[bool, dict[str, Any], str]:
+    """One ``check`` of the host's restart gate for this gateway: ``(approved, its JSON answer, why not)``.
+
+    The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it). It runs with
+    this turn's session identity, the one the agent's own shell recorded the message under."""
+    script = get_default_hermes_root() / "fleet" / "restart-approval.py"
+    scope = profile_name_for_home(get_process_hermes_home())
+    if not scope or not script.is_file():
+        return False, {}, "this host has no restart gate"
+    env = bridge_session_env(served_profile_child_env(target_home=get_hermes_home()))
+    try:
+        done = subprocess.run(
+            [sys.executable, str(script), "check", "--json", "--scope", scope, "--caller", "gateway_restart",
+             "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=_GATE_TIMEOUT_S)
+        answer = json.loads(done.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        logger.warning("The restart gate gave no answer: %s", type(exc).__name__)
+        return False, {}, f"the restart gate gave no answer ({type(exc).__name__})"
+    return done.returncode == 0 and answer.get("approved") is True, answer, done.stderr.strip()
+
+
+def _recorded_word() -> str | None:
+    """The file name of the unspent record of the owner's own message that covers this gateway, or None.
+
+    ``verified`` is on a record only when the gate has read the message back from the chat in this very check. It asks
+    that for the gateway that needs his word; a bare quote or a standing-policy record never has it."""
+    approved, answer, _why = _gate_check("--peek")
+    records = answer.get("records") or []
+    return Path(records[0]["file"]).name if approved and len(records) == 1 and records[0].get("verified") else None
+
+
 def _filed(request, note: str) -> str:
     return json.dumps({"success": True, "status": note, "request_id": request.request_id,
                        "requester": request.requester, "reason": request.reason,
@@ -117,14 +162,30 @@ def gateway_restart_tool(reason: str) -> str:
     if not reason:
         return tool_error("gateway_restart needs a reason. Nothing was filed.")
     runner, session_key = _runner(), context.get_current_session_key("")
-    if refusal := _nobody_to_ask(runner, session_key):
+    if refusal := _not_a_chat_turn(runner, session_key):
+        return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
+    coordinator = runner._get_deferred_restart_coordinator()
+
+    def file_request(approval: str) -> str:
+        request = coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester())
+        logger.warning("PHASE=gateway_restart_filed request=%s session=%s requester=%s approval=%s reason=%s",
+                       request.request_id, session_key, request.requester, approval, reason)
+        return _filed(request, "filed")
+
+    with _FILE_LOCK:
+        if pending := coordinator.pending_for_session(session_key):
+            return _filed(pending, "already filed")
+        if record := _recorded_word():
+            spent, _answer, why = _gate_check("--expect-id", record)
+            if not spent:  # he has answered: the gate's reason goes to the agent, no second question goes to him
+                return tool_error(f"The owner's word is recorded ({record}), but the restart gate did not release it: "
+                                  f"{why} Nothing was filed.")
+            return file_request(record)
+    if refusal := _nobody_to_ask(session_key):
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     who, approvers, refusal = _approvers(runner, session_key)
     if refusal:
         return tool_error(f"gateway_restart needs a yes, and {refusal}. Nothing was filed. The owner can send /restart.")
-    coordinator = runner._get_deferred_restart_coordinator()
-    if pending := coordinator.pending_for_session(session_key):
-        return _filed(pending, "already filed")
     verdict = request_elicitation_consent(  # approval-gate-ok: a restart needs the owner's yes, also with approvals off
         f"Restart the gateway: {reason}",
         f"Only {who} can approve. Restarts the Hermes gateway after this turn ends; every chat on this gateway is "
@@ -138,10 +199,7 @@ def gateway_restart_tool(reason: str) -> str:
     with _FILE_LOCK:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
-        request = coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester())
-    logger.warning("PHASE=gateway_restart_filed request=%s session=%s requester=%s reason=%s",
-                   request.request_id, session_key, request.requester, reason)
-    return _filed(request, "filed")
+        return file_request("prompt")
 
 
 def check_gateway_restart_requirements() -> bool:

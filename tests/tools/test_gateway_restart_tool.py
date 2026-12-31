@@ -7,6 +7,7 @@ Only the supervised-process probe, the session store's location and the final re
 import asyncio
 import contextlib
 import json
+import time
 from dataclasses import replace
 
 import pytest
@@ -62,6 +63,106 @@ class _Chat:
 
     def requests(self):
         return self.runner._get_deferred_restart_coordinator().scan()
+
+
+# The host's restart gate as the tool calls it: one record file, judged and spent as fleet/restart-approval.py (repo
+# hermes-home) does. ``verified`` stands for "the gate read the message back and the owner wrote it".
+_GATE = """import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+with open(os.path.join(here, "calls.jsonl"), "a") as log:
+    log.write(json.dumps({"args": args, "session": os.environ.get("HERMES_SESSION_KEY")}) + "\\n")
+path = os.path.join(here, "record.json")
+rec = json.load(open(path))
+scope = args[args.index("--scope") + 1]
+ok = (scope in rec["scope"] and rec["expires"] > time.time() and scope not in rec["consumed"]
+      and rec["owner"] == os.environ.get("HERMES_SESSION_KEY"))
+if "--peek" not in args:
+    ok = ok and args[args.index("--expect-id") + 1] == "record.json" and not rec.get("held")
+    if ok:
+        rec["consumed"].append(scope)
+        json.dump(rec, open(path, "w"))
+row = {"file": path, **({"verified": {"id": "1"}} if rec["verified"] else {})}
+print(json.dumps({"approved": ok, "records": [row] if ok else []}))
+if not ok:
+    print("RESTART REFUSED: the window is HELD by another executor.", file=sys.stderr)
+sys.exit(0 if ok else 13)
+"""
+
+
+class _Gate:
+    def __init__(self, chat, **record):
+        from hermes_constants import get_default_hermes_root
+
+        self.dir = get_default_hermes_root() / "fleet"
+        self.dir.mkdir(parents=True)
+        (self.dir / "restart-approval.py").write_text(_GATE, encoding="utf-8")
+        (self.dir / "record.json").write_text(json.dumps(
+            {"scope": ["default"], "expires": time.time() + 600, "consumed": [], "owner": chat.key, "verified": True,
+             **record}), encoding="utf-8")
+
+    def consumed(self):
+        return json.loads((self.dir / "record.json").read_text(encoding="utf-8"))["consumed"]
+
+    def spends(self):
+        calls = [json.loads(line)["args"] for line in (self.dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        return [args for args in calls if "--peek" not in args]
+
+
+@pytest.mark.parametrize("chat_args", [
+    {}, {"admins": ()}, {"admins": (), "chat_type": "group"}])  # his recorded word needs no admin list to ask from
+def test_the_owners_recorded_word_restarts_with_no_prompt_and_is_spent_once(tmp_path, monkeypatch, chat_args):
+    chat = _Chat(tmp_path, monkeypatch, answer="deny", **chat_args)
+    gate_file = _Gate(chat)
+    out = chat.call()
+    assert out.get("status") == "filed", out
+    assert chat.prompts == [] and len(chat.requests()) == 1
+    assert gate_file.consumed() == ["default"]
+
+    assert chat.call()["status"] == "already filed" and len(gate_file.spends()) == 1
+    [request] = chat.requests()
+    request.path.unlink()  # that restart is over: the same word gives no second one
+    assert "error" in chat.call()
+    assert chat.requests() == [] and len(gate_file.spends()) == 1
+
+
+@pytest.mark.parametrize("record", [
+    {"scope": ["aegis"]}, {"expires": 1.0}, {"consumed": ["default"]}, {"owner": "another-session"},
+    {"verified": False},  # a quote or a standing policy: the gate read no message of his
+])
+def test_a_record_that_is_not_his_unspent_word_for_this_gateway_changes_nothing(tmp_path, monkeypatch, record):
+    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+    gate_file = _Gate(chat, **record)
+    assert "it was not approved" in chat.call()["error"]
+    assert len(chat.prompts) == 1 and chat.requests() == [] and gate_file.spends() == []
+
+    chat.answer = "once"
+    assert chat.call()["status"] == "filed" and len(chat.prompts) == 2
+
+
+@pytest.mark.parametrize("script", ["import sys; sys.exit(1)", "print('{}')", "raise SystemExit('{')"])
+def test_a_gate_that_gives_no_answer_leaves_the_prompt(tmp_path, monkeypatch, script):
+    chat = _Chat(tmp_path, monkeypatch, answer="deny")
+    (_Gate(chat).dir / "restart-approval.py").write_text(script, encoding="utf-8")
+    assert "it was not approved" in chat.call()["error"]
+    assert len(chat.prompts) == 1 and chat.requests() == []
+
+
+def test_a_recorded_word_the_gate_does_not_release_files_nothing_and_asks_nobody(tmp_path, monkeypatch):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat, held=True)
+    assert "HELD by another executor" in chat.call()["error"]
+    assert chat.prompts == [] and chat.requests() == [] and gate_file.consumed() == []
+
+
+@pytest.mark.parametrize("caller", ["_cron", "_worker", "_subagent"])
+def test_a_recorded_word_is_not_spent_by_a_caller_that_is_no_chat_turn(tmp_path, monkeypatch, caller):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    context, session = globals()[caller](monkeypatch)
+    with context:
+        assert "Nothing was filed" in chat.call(**session)["error"]
+    assert gate_file.consumed() == [] and chat.requests() == []
 
 
 def test_an_approved_call_files_one_request_with_its_requester_and_reason(tmp_path, monkeypatch):
