@@ -254,20 +254,26 @@ def _handed(c, tid, recorded=None):
     records name, who stands when nothing older than such an assignment is left: it may have replaced another builder."""
     from hermes_cli import kanban_db as kb
 
-    outside, back = None, False
+    outside, back, reopened = None, False, False
     for event, kind, payload in c.execute(f"SELECT id,kind,payload {reviews._EVENTS} ('assigned','review_requested','reopened') "
                                           'ORDER BY id DESC', (tid,)):
         if kind == 'reopened':
             said = kb._json_dict(payload)
             if said.get('to_status') == 'review' and said.get('assignee'):   # it named the reviewer itself
                 break
+            reopened = True
             continue
         if kind == 'review_requested':
-            if outside is None and reviews.brought_back(c, tid, event):   # the wake of a review assigns nobody
+            # The wake of a review assigns nobody. The trigger or a reopen writes it; any other hand-off is a real one, also
+            # when the block between it and an unblock is pruned.
+            if (outside is None and (reopened or kb._json_dict(payload).get('source') == 'lifecycle_entry_repair')
+                    and reviews.brought_back(c, tid, event)):
                 back = True
                 continue
             break
-        if kanban_event_status.status_after(payload) not in _WAITS:
+        status = kanban_event_status.status_after(payload)
+        # An assignment with no status (an older version's, or the stamp was off) leaves only the order to go by.
+        if status not in _WAITS and (status or kb._review_cycle_scan(c, tid, event + 1)[1]):
             break
         outside = kb._json_dict(payload)
     else:

@@ -1366,6 +1366,55 @@ def test_a_recorded_reviewer_stands_when_the_first_choice_during_a_block_is_prun
                                         'JOIN review_assignments a ON a.cycle_id=c.id')] == [('reviewer-a', 0)]
 
 
+def test_a_reopen_that_names_nobody_keeps_a_pruned_block_s_choice(board, tmp_path):
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    assert kb.complete_task(c, tid, summary='done')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert rebuild('--open-cards', '--apply') == 0
+    assert c.execute('SELECT in_review FROM review_assignments').fetchone()[0] == 0
+
+
+def test_a_hand_off_before_a_pruned_block_is_no_wake(board, tmp_path):
+    """Prism e84af8c29471: with the block gone the unblock comes right after the builder's hand-off."""
+    from tests.hermes_cli.test_kanban_records_reviews import _review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = kb.create_task(c, title='x', assignee='worker')
+    assert kb.block_task(c, tid, kind='needs_input', reason='x')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    _review(c, tid, reviewer='reviewer-a')
+    kb.link_tasks(c, kb.create_task(c, title='parent', assignee='worker'), tid)
+    assert kb.block_task(c, tid, kind='capability', reason='y')
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'todo'
+    given = c.execute("SELECT max(id) FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,)).fetchone()[0]
+    c.execute("DELETE FROM task_events WHERE task_id=? AND id>? AND kind IN ('blocked','linked')", (tid, given))
+    assert rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED)[0]
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+def test_an_assignment_with_no_status_goes_by_the_order_of_the_events(board, tmp_path, monkeypatch):
+    """Prism f822b0986d5d: builder-a was named during the block too, so he is not the reviewer builder-b replaced."""
+    from hermes_cli import kanban_event_status
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    with monkeypatch.context() as older:
+        older.setattr(kanban_event_status, 'enabled', lambda: False)
+        assert kb.assign_task(c, tid, 'builder-a')
+    assert kb.assign_task(c, tid, 'builder-b')
+    assert rebuild('--open-cards', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT c.reviewer,a.in_review FROM review_cycles c '
+                                        'JOIN review_assignments a ON a.cycle_id=c.id')] == [('reviewer-a', 0)]
+
+
 def test_a_pruned_review_block_with_its_wait_kept_only_needs_an_unblock(board, tmp_path, capsys):
     """Prism 312f2d09741d: with records.waits on the wait row still brings the review back."""
     c, _ = board
