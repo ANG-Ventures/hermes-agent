@@ -41,25 +41,32 @@ def _alias_row(model: str) -> Any:
     return None
 
 
-def _lane_url(lane: str, model: str) -> str:
-    """The lane's own endpoint; "" when it has none."""
+def _endpoint(base_url: Any, api_mode: Any) -> str:
+    """What a client of this wire appends its path to; "" without a URL. Only the Messages client adds ``/v1``
+    itself, so its URL may come without; on the other wires ``/seat`` and ``/seat/v1`` are two endpoints."""
+    from agent.model_metadata import _localhost_to_ipv4
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    url = _localhost_to_ipv4(normalize_route_base_url(str(base_url or "").split("?", 1)[0])).rstrip("/")
+    return url.removesuffix("/v1") + "/v1" if url and api_mode == "anthropic_messages" else url
+
+
+def _lane_endpoint(lane: str, model: str) -> str:
+    """The lane's own :func:`_endpoint`; "" when it has none."""
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     # A lane with no usable key is refused, but still has an address: any key gets it, and this one is never sent.
     for key in (None, "address-only"):
         with suppress(RuntimeError, ValueError):
-            return str(resolve_runtime_provider(requested=lane, explicit_api_key=key, target_model=model).get("base_url") or "")
+            own = resolve_runtime_provider(requested=lane, explicit_api_key=key, target_model=model)
+            return _endpoint(own.get("base_url"), own.get("api_mode"))
     return ""
 
 
 def _elsewhere(agent: Any, lane: str) -> bool:
     """Whether the session runs on another endpoint than its lane's own: the lane's name then pins no seat."""
-    from agent.model_metadata import _localhost_to_ipv4
-    from agent.model_metadata_auth import _same_endpoint  # takes an Anthropic URL without its /v1 as the same
-    from hermes_cli.route_identity import normalize_route_base_url
-
-    live, own = (_localhost_to_ipv4(normalize_route_base_url(url)) for url in (agent.base_url, _lane_url(lane, agent.model)))
-    return bool(live and own) and not _same_endpoint(live, own)  # no endpoint to compare with: take the name at its word
+    live, own = _endpoint(agent.base_url, agent.api_mode), _lane_endpoint(lane, agent.model)
+    return bool(live and own) and live != own  # no endpoint to compare with: take the name at its word
 
 
 def _seat_reserved(provider: str, model: str) -> bool:

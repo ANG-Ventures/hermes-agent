@@ -29,7 +29,7 @@ def relay(monkeypatch):
     """``/seat`` and ``/pool`` record the models asked; ``/health`` names the reserved seats."""
     from hermes_cli import kanban_provider_health as ph
 
-    state = SimpleNamespace(asked=[], keys=[], accounts=[], bodies=[], reserved=["sub-vps-27"], url="")
+    state = SimpleNamespace(asked=[], paths=[], keys=[], accounts=[], bodies=[], reserved=["sub-vps-27"], url="")
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, kind, body):
@@ -47,6 +47,7 @@ def relay(monkeypatch):
             lane = self.path.split("/")[1]
             if "messages" in req:
                 state.asked.append((lane, req["model"]))
+                state.paths.append(self.path)
                 state.keys.append(self.headers.get("Authorization"))
                 state.accounts.append(self.headers.get("X-Account"))
                 state.bodies.append(req)
@@ -73,10 +74,10 @@ def relay(monkeypatch):
 
 
 def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=None, pins=None,
-                base_url=None, **block):
+                base_url=None, api_mode="chat_completions", **block):
     """A session's agent on the seat. ``resolved``: built from what the resolver returns for the ``providers:``
     entry (``provider="custom"``, the lane only in ``requested_provider``), asked for by that name (True: the
-    lane's); else as a plugin's lane, by name. ``base_url``: the session's own endpoint."""
+    lane's); else as a plugin's lane, by name. ``base_url``, ``api_mode``: the session's own."""
     lane = {"api_key": "k", "api_mode": "chat_completions"}
     (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({  # as written: the seat is listed first
         "model": {"provider": "cpa", "aliases": aliases or {}},
@@ -87,7 +88,7 @@ def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=No
     }, sort_keys=False))
     from run_agent import AIAgent
 
-    route = {"provider": SEAT, "api_key": "k", "base_url": base_url or f"{relay.url}/seat/v1", "api_mode": "chat_completions"}
+    route = {"provider": SEAT, "api_key": "k", "base_url": base_url or f"{relay.url}/seat/v1", "api_mode": api_mode}
     if resolved:
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
@@ -152,10 +153,20 @@ def test_a_session_on_another_endpoint_than_its_lane_keeps_its_review(relay, res
     assert relay.asked == [("own", "opus")]
 
 
-def test_the_seats_url_without_its_v1_is_still_the_seat(relay):
-    """As an Anthropic session carries it."""
-    _review(relay, aliases={"opus": f"{POOL}/opus"}, base_url=f"{relay.url}/seat")
+@pytest.mark.parametrize("lane_mode", ["anthropic_messages", "chat_completions"])
+def test_a_messages_session_on_the_seats_url_without_its_v1_is_still_on_the_seat(relay, lane_mode):
+    """The Messages client adds ``/v1`` itself, so such a session carries the URL without it."""
+    seat = {"api_key": "k", "api_mode": lane_mode, "base_url": f"{relay.url}/seat/v1"}
+    _review(relay, aliases={"opus": f"{POOL}/opus"}, providers={SEAT: seat},
+            base_url=f"{relay.url}/seat", api_mode="anthropic_messages")
     assert relay.asked == [("pool", "opus")]
+
+
+@pytest.mark.parametrize("aliases", [{}, {"opus": f"{POOL}/opus"}])
+def test_a_chat_session_on_the_seats_url_without_its_v1_is_on_another_endpoint(relay, aliases):
+    """Chat Completions adds no ``/v1``: ``/seat/chat/completions`` need not be ``/seat/v1/chat/completions``."""
+    _review(relay, aliases=aliases, base_url=f"{relay.url}/seat")
+    assert relay.paths == ["/seat/chat/completions"]
 
 
 def test_the_seats_url_spelled_localhost_is_still_the_seat(relay):
