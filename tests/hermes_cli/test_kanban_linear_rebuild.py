@@ -43,7 +43,7 @@ def dump(path: Path) -> dict:
             cols = [d[0] for d in cur.description]
             rows = [dict(zip(cols, r)) for r in cur]
             if name == "task_events":   # CLOCK_BOOTTIME liveness evidence: the real clock, never pinned
-                rows = [{**r, "boottime": r["boottime"] is not None} for r in rows]
+                rows = [{**r, "boottime": r["boottime"] is not None, "line_id": r["line_id"] is not None} for r in rows]
             out[name] = sorted(json.dumps(r, sort_keys=True, default=str) for r in rows)
         out["<schema>"] = sorted(map(str, conn.execute("SELECT type, name, sql FROM sqlite_master")))
     return out

@@ -807,6 +807,9 @@ class GatewaySlashCommandsMixin(
         run_key = chat_running_key(self, session_key, session_entry)
         reply_stopped = await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
 
+        from gateway import queue_mgmt
+        await queue_mgmt.hold_saved_wakes(self, session_key, source)
+
         async def _stop(key: str, invalidation_reason: str) -> None:
             note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
             await self._interrupt_and_clear_session(
@@ -883,7 +886,6 @@ class GatewaySlashCommandsMixin(
                 return EphemeralReply(t("gateway.stop.stopped"))
 
         # Idle /stop also blocks future automatic arrivals, without double-cancelling children.
-        from gateway import queue_mgmt
         queue_mgmt.reclaim_inflight(self, session_key)   # same as _invalidate_session_run_generation
         # Idle /stop is an explicit invalidation (it can land in the turn-lease flush window, slot
         # released, lease held): record the watermark before the bump so the lease registry reads

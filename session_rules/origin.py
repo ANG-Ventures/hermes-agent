@@ -156,21 +156,24 @@ def is_human(msg: Any) -> bool:
     return origin is None or origin in HUMAN
 
 # Application entry points supply a resolver, never a mode captured from the first profile.
-_mode: Callable[[str], str] | None = None
+_mode: Callable[..., str] | None = None
 _batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
 _seen: set[tuple] = set()
 _lock = threading.Lock()
 
 
-def bind_reader(mode: Callable[[str], str]) -> None:
+def bind_reader(mode: Callable[..., str]) -> None:
     global _mode
     _mode = mode
 
 
 @contextmanager
-def reader_batch():
-    """Snapshot the active profile's switch for one synchronous projection."""
-    token = _batch_mode.set(_mode("message_origin") if _mode else "off")
+def reader_batch(home=None):
+    """Read the switch once for one synchronous pass over many rows: a lookup per row costs more than the row's own
+    work. *home* is the profile whose rows these are; ``None`` keeps the enclosing pass's, else the active one. Also a
+    decorator."""
+    mode = _batch_mode.get() if home is None else None
+    token = _batch_mode.set(mode or (_mode("message_origin", home) if _mode else "off"))
     try:
         yield
     finally:
@@ -252,3 +255,15 @@ def reader(msg: Any) -> Authorship | None:
 def human_answer(msg, name, old):
     facts = reader(msg)
     return facts.choose(msg, name, old, facts.human) if facts else old
+
+
+@reader_batch()
+def human_count(messages, name) -> int:
+    """How many rows a person wrote; reader *name*."""
+    return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
+
+
+@reader_batch()
+def user_indices(messages: list[dict[str, Any]]) -> list[int]:
+    """Indices of the user-originated turns, which undo and rewind count by."""
+    return [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m) is not None]

@@ -2051,10 +2051,6 @@ STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 HISTORY_CHANGED = "session history changed before the rewind could be persisted"
 
 
-def user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    return [i for i, m in enumerate(messages) if user_originated_turn_view(m) is not None]
-
-
 def comparison_content(message: dict[str, Any]) -> Any:
     """Project content the way the durable row stores it (flush projection, then the read-side sanitize) so a
     warm row and its durable twin compare equal."""

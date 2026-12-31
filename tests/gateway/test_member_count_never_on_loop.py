@@ -8,14 +8,22 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from gateway.config import GatewayConfig
-from gateway.inbound_record import keep_last_count
+from gateway import kanban_wake_defer
+from gateway.config import GatewayConfig, Platform
+from gateway.inbound_record import client_source, keep_last_count, recounted
+from gateway.kanban_watchers_notifier import _KanbanNotification
 from gateway.platforms.base import MessageEvent
 from gateway.run import GatewayRunner
+from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.session import SessionStore
+from gateway.session_contract import SessionRef
+from gateway.session_ingress import execute_admission
+from tests.gateway.test_automation_notification_category import _native_owner
+from tests.gateway.test_captured_turn_of_a_restart_or_client import SLACK_GROUP_DM, SUB, _viewer_writes
 from tests.gateway.test_member_count_order import THREE, _counted
 
 HELD_S = 3.0
@@ -123,3 +131,123 @@ async def test_an_index_that_owes_the_store_a_write_is_not_written_on_the_loop(r
     entry = store.lookup_by_session_key(store._generate_session_key(source))
     assert (entry.origin.shared_session, source.shared_session, source.shared_unproven) == (
         (False, False, False) if counted else (True, True, False))
+
+
+# ---- the turns the gateway opens in a stored DM, while the index owes the store a write another process holds up
+
+async def _control_wake(runner):
+    params = {**{k: v for k, v in SUB.items() if isinstance(v, str)}, "text": "done"}
+    assert (await runner._deliver_control_wake(params))["delivered"]
+
+
+async def _deferred_wake(runner):
+    rows = {"k": {"task_id": "t_1", "platform": "slack", "chat_id": SUB["chat_id"], "sub": SUB, "kinds": ["completed"]}}
+    runner._kanban_pending_wakes = SimpleNamespace(
+        rows=rows, unsaved=False, ready=lambda on: list(rows.items()), write=lambda: None)
+    assert await kanban_wake_defer.tick(runner, downgrade=lambda row: None) == 1
+
+
+async def _notifier_wake(runner):
+    unit = _KanbanNotification.__new__(_KanbanNotification)
+    vars(unit).update(runner=runner, sub=SUB, plat=Platform.SLACK, platform_str="slack", sub_profile=None, synth="done",
+                      adapter=runner.adapters[Platform.SLACK], is_push_adapter=True, session_key="k",
+                      wake_diagnostic=False, wake_kinds=["completed"], task_id="t_1")
+    await unit.wake()
+
+
+async def _completion(runner):
+    scope = await completion_event_scope_or_refuse(runner, {"session_key": "", **SUB}, "completion")
+    async with scope:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opens", [_control_wake, _deferred_wake, _notifier_wake, _completion])
+async def test_a_turn_the_gateway_opens_does_not_stop_the_loop_while_the_store_is_locked(
+        runner, tmp_path, monkeypatch, opens):
+    store, woken = runner.session_store, []
+    store.get_or_create_session(SLACK_GROUP_DM)
+
+    async def wake(_adapter, *, source, **_kw):
+        woken.append(source)
+
+    async def evaluated(_state, _key, row, _on):
+        return False, None, row
+    monkeypatch.setattr("gateway.wake.deliver_wake", wake)
+    monkeypatch.setattr("gateway.kanban_watchers._wake_downgrade_reason", lambda *a: None)
+    monkeypatch.setattr(kanban_wake_defer, "prepare", lambda _runner: None)
+    monkeypatch.setattr(kanban_wake_defer, "_evaluate_row", evaluated)
+    runner.adapters = {Platform.SLACK: type("Adapter", (), {})()}
+    monkeypatch.setattr(runner, "_kanban_route_adapter", lambda *a: runner.adapters[Platform.SLACK])
+    monkeypatch.setattr("gateway.kanban_watchers_notifier._adapter_for_subscription",
+                        lambda *a: runner.adapters[Platform.SLACK])
+    await _never_frozen(store, tmp_path, lambda: opens(runner))
+    assert all(source.shared_session for source in woken) and bool(woken) is (opens is not _completion)
+
+
+@pytest.mark.asyncio
+async def test_a_clients_text_does_not_stop_the_loop_while_the_store_is_locked(tmp_path, monkeypatch):
+    dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")
+    runner, authority, _adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1", dm)
+    store = runner.session_store
+    try:
+        ref = SessionRef("default", authority.logical_owner(metadata["gateway_session_id"]))
+        store.get_or_create_session(dataclasses.replace(source, shared_session=True))
+        live, frozen = authority.sessions[ref.session_id], []
+        assert not live.source.shared_session
+
+        async def turn(authority, ref, row):
+            frozen.append(await _frozen_while_locked(store, tmp_path, lambda: execute_admission(authority, ref, row)))
+            authority.persistence.admissions.settle(epoch=authority.epoch, admission_id=row["admission_id"],
+                                                    generation=row["generation"], outcome="completed")
+        monkeypatch.setattr("gateway.session_ingress.execute_admission", turn)
+        for n in range(ATTEMPTS):
+            live.source = dataclasses.replace(live.source, shared_session=False)
+            event = await _viewer_writes(authority, monkeypatch, ref, request_id=f"v{n}")
+            assert event.source.shared_session
+            if frozen[-1] < MAX_FROZEN_S:
+                break
+        assert min(frozen) < MAX_FROZEN_S, frozen
+    finally:
+        store.close_all_db_handles()
+
+
+async def _never_frozen(store, tmp_path, work):
+    frozen = []
+    for _ in range(ATTEMPTS):
+        frozen.append(await _frozen_while_locked(store, tmp_path, work))
+        if frozen[-1] < MAX_FROZEN_S:
+            break
+    assert min(frozen) < MAX_FROZEN_S, frozen
+
+
+async def _frozen_while_locked(store, tmp_path, work):
+    store._state.routing_db_sync_pending, store._state.routing_db_retry_at = True, 0.0
+    thread, released = _hold(tmp_path)
+
+    async def ends():
+        await work()
+        await asyncio.to_thread(thread.join)
+    frozen = await _frozen(ends())
+    assert released.is_set() and not store._state.db_retry_due()   # the write it owed was tried
+    return frozen
+
+
+@pytest.mark.asyncio
+async def test_a_count_that_arrives_during_a_clients_look_up_is_the_one_its_turn_goes_by(runner, monkeypatch):
+    store, loop = runner.session_store, asyncio.get_running_loop()
+    store.get_or_create_session(_counted(2, 1.0))
+    live = SimpleNamespace(source=_counted(2, 1.0))
+    asked = []
+
+    def retry():   # in the look-up's thread: a third member's message is counted meanwhile
+        asked.append(threading.get_ident())
+        done = threading.Event()
+        loop.call_soon_threadsafe(lambda: (recounted(live, _counted(3, 2.0)), done.set()))
+        assert done.wait(10)
+        store._state.routing_db_sync_pending = False
+    monkeypatch.setattr(store, "_retry_routing_db_sync_unlocked", retry)
+    store._state.routing_db_sync_pending, store._state.routing_db_retry_at = True, 0.0
+    source = await client_source(runner, live)
+    assert asked and threading.get_ident() not in asked
+    assert source is live.source and (source.shared_session, source.members_counted_at) == (True, 2.0)

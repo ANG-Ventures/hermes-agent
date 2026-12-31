@@ -176,41 +176,38 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
 
 
 def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_id: Optional[str] = None,
-                     candidates: Iterable[str] = ()) -> set:
+                     candidates: Iterable[str] = (), _legacy: bool = False) -> set:
     """PRs a run of one of ``profiles`` recorded as its own: every such run on ``task_id``, plus any run on the
     board whose metadata names one of ``candidates`` (``owner/repo#N``). That is "the child or its parent run
     authored it": the child runs in its parent's profile, so the parent profile's runs are both."""
     profiles = sorted({str(p).strip() for p in profiles or () if str(p).strip()})
     if not profiles:
         return set()
-    from hermes_cli import record_switch
-    from hermes_cli.kanban_open_pr import compare_prs
+    from hermes_cli.kanban_open_pr import read_prs
 
     candidates = set(candidates or ())
-    mode = record_switch.mode("prs")
-    if mode != "off":
-        typed = _row_authored(conn, profiles, task_id, candidates)
-        if mode == "on":
-            return typed
+    if not _legacy:
+        return read_prs(task_id or sorted(candidates), "authored",
+                        lambda: authored_pr_keys(conn, profiles, task_id=task_id, candidates=candidates, _legacy=True),
+                        lambda: _row_authored(conn, profiles, task_id, candidates))
     marks = ",".join("?" * len(profiles))
     out: set = set()
     if task_id:
         for (meta,) in conn.execute(
                 f"SELECT metadata FROM task_runs WHERE task_id = ? AND profile IN ({marks})", (task_id, *profiles)):
             out |= _run_meta_pr_keys(meta)
-    for key in sorted(set(candidates or ())):
+    for key in sorted(candidates):
         number = key.rsplit("#", 1)[-1]
         for (meta,) in conn.execute(
                 f"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?",
                 (*profiles, f"%{number}%")):
             out |= _run_meta_pr_keys(meta) & {key}
-    if mode == "shadow":
-        compare_prs(task_id or sorted(candidates), "authored", out, typed)
     return out
 
 
 def _row_authored(conn, profiles, task_id, candidates):
     from hermes_cli import kanban_db as kb, kanban_records_prs as prs
+    from hermes_cli.kanban_open_pr import recorded_pr_refs
     from hermes_cli.kanban_pr_gate import parse_pr_refs
 
     rows = prs.prs_for_card(task_id, open_only=False, conn=conn) if task_id else []
@@ -221,10 +218,17 @@ def _row_authored(conn, profiles, task_id, candidates):
     for row in rows:
         # A transfer ends ownership, not authorship. Repeated handbacks do
         # not replace the link's run id, so protect later authors as well.
-        if row.role != prs.IMPLEMENTS or row.end_reason == "mistake":
+        if row.end_reason == "mistake":
             continue
-        if any(run.profile in profiles for run in kb.list_runs(conn, row.task_id)):
-            out.add(f"{row.repo}#{row.number}")
+        key = f"{row.repo}#{row.number}"
+        runs = [run for run in kb.list_runs(conn, row.task_id) if run.profile in profiles]
+        # A card that works on another card's PR pushes to it too, so its worker may not sign for it. Only a link that
+        # an approval made, or that the rebuild may have made from one, says nothing about a push: then a run must
+        # have handed the PR back. Any other source counts, also a correction whose earlier row is gone.
+        if row.role == prs.WORKS_ON and row.source in ("stamp", "rebuilt"):
+            runs = [run for run in runs if key in _pr_keys(recorded_pr_refs(run.metadata))]
+        if runs:
+            out.add(key)
     return out
 
 

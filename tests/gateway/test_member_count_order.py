@@ -94,6 +94,22 @@ def test_a_running_session_goes_by_the_newest_count(shared_at, unproven, count, 
     assert (live.source.shared_session, live.source.shared_unproven) == after
 
 
+@pytest.mark.parametrize("opened, counts, after", [
+    ((3, 1.0), [(3, 3.0), (2, 2.0)], (True, 3.0)),    # the newer count said the same: the older one is still old news
+    ((3, 1.0), [(2, 2.0), (3, 3.0)], (True, 3.0)),
+    ((2, 1.0), [(2, 3.0), (3, 2.0)], (False, 3.0)),
+    ((2, 1.0), [(3, 2.0), (2, 3.0)], (False, 3.0)),
+    ((3, 1.0), [(3, 2.0), (2, 2.0)], (True, 2.0)),    # nobody can tell which is newer: shared
+    ((3, 1.0), [(2, 2.0), (3, 2.0)], (True, 2.0)),
+])
+def test_a_running_session_and_its_route_remember_the_newest_count(shared, opened, counts, after):
+    live = SimpleNamespace(source=_counted(*opened))
+    for count in counts:
+        recounted(live, _counted(*count))
+    assert (live.source.shared_session, live.source.members_counted_at) == after
+    assert shared(*(_counted(*count) for count in (opened, *counts)))[-1] is after[0]
+
+
 # ---- two requests for the member count in flight: message A's was sent first, then B's; C comes while the count is cached
 
 @pytest.mark.asyncio
