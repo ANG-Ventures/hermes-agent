@@ -2542,10 +2542,11 @@ def reload_env() -> int:
     """Re-read .env into os.environ (returns the change count); drop a removed var Hermes knows, unless unreadable."""
     from hermes_cli.config_env_routing import loaded_plugin_env
     from hermes_cli import env_inherit, env_loader as loader
-    before, (inherited, source_held) = dict(os.environ), env_inherit.reload_inherited_env(get_hermes_home())
-    env_vars = {process_env_key(key): value for key, value in load_env().items()}
+    before, (inherited, held) = dict(os.environ), env_inherit.reload_inherited_env(get_hermes_home())
+    env_vars = {process_env_key(key): value for key, value in load_env().items()
+                if process_env_key(key) not in held}  # another layer beats the line, or it has none
     known = set() if loader.dotenv_unreadable(get_env_path()) else set(OPTIONAL_ENV_VARS) | _EXTRA_ENV_KEYS | loaded_plugin_env()
-    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited - source_held  # keep launch-*
+    dropped = {key for key in set(map(process_env_key, known)) - env_vars.keys() - inherited - held  # keep launch-*
                if key in before and not is_launch_only_env_key(key) and not loader.launch_supplied(key)}
     staged = {key: value for key, value in os.environ.items() if key not in dropped}
     for key in (k for k in env_vars if not is_launch_only_env_key(k) and not loader.given_with_the_card(k)):  # #135200

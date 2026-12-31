@@ -75,44 +75,76 @@ def listed_patterns(home: Path, elsewhere: bool | None = None) -> tuple[str, ...
         return ()
 
 
-def managed_values(home: Path, lookup_env: dict[str, str] | None = None) -> dict[str, str]:
+def managed_values(home: Path) -> dict[str, str]:
     """The managed ``.env`` as a load of *home* resolves it: over the home's own file and what its secret sources
-    supplied. *lookup_env* is ``resolve_home_dotenv_layers``'s."""
+    supplied."""
     from hermes_cli.env_loader import get_secret_source_record, resolve_home_dotenv_layers
 
     values, overrides = get_secret_source_record(home)
     values = {name: value for name, value in values.items() if not is_global_env(name)}
     return resolve_home_dotenv_layers(
-        home, lookup_env=lookup_env, source_fill={n: v for n, v in values.items() if n not in overrides},
+        home, source_fill={n: v for n, v in values.items() if n not in overrides},
         source_overrides={n: v for n, v in values.items() if n in overrides})[1]
 
 
-def managed_values_for_reload(home: Path) -> dict[str, str]:
-    """:func:`managed_values` for ``/reload``, which reads only *home*'s ``.env`` and the managed one again: what
-    those two published before is peeled back, what ``.op.env`` or a project ``.env`` published still stands."""
-    from hermes_cli import env_loader as loader
+class _Beside(NamedTuple):
+    """What ``/reload`` does not read again, so what the last load left there stands."""
 
-    own = loader._env_path_key(home / ".env")
-    with loader.dotenv_publication_lock():
-        again = {name: record for name, record in loader.dotenv_publication_record().items()
-                 if name in loader.managed_dotenv_keys() or (own, name) in loader._DOTENV_SEEN}
-        lookup_env = loader.dotenv_lookup_from(dict(os.environ), again)
-    return managed_values(home, lookup_env)
+    files: dict[str, str]  # what .op.env or a project .env set, or was skipped for, where the profile's own file does not name it
+    sources: dict[str, str]  # what a secret source set, where the profile's own file does not beat it
+    under_managed: dict[str, str]  # both as that load's managed file saw them
+
+
+def _beside_own_file(home: Path) -> _Beside:
+    """The :class:`_Beside` of the process's own *home*. A line deleted from its file stands no longer. Caller holds
+    the publication lock."""
+    from hermes_cli import env_loader as loader
+    from hermes_cli.config_env_refs import process_env_key
+    from hermes_cli.profile_env import load_env_file
+
+    load_pass, paths, held = loader._LAST_LOAD.get(hermes_home_key(home), (None, (), {}))
+    own = {process_env_key(name): value for name, value in load_env_file(home / ".env").items()}
+    overrides = loader.get_secret_source_record(home)[1]
+    files, seen = {}, {}
+    for path in paths:  # the later one lies above
+        for name in load_env_file(path).keys() - own.keys():
+            value, published = loader._DOTENV_LAYERS.get(name, {}).get(loader._env_path_key(path), (None, None))
+            launch = (loader._LAUNCH_ENVIRON or {}).get(name)  # this layer was skipped for it
+            if os.environ.get(name) in {loader.cleaned_credential(name, v) for v in (value, launch) if v is not None}:
+                files[name] = os.environ[name]
+            if value is not None and published == load_pass:
+                seen[name] = value
+
+    def above_own(values: dict[str, str]) -> dict[str, str]:
+        return {name: value for name, value in values.items() if name in overrides or not own.get(name)}
+
+    return _Beside(files, above_own({name: os.environ[name] for name in loader._retained_source_writes(home)}),
+                   {**seen, **above_own(held)})
 
 
 def reload_inherited_env(home: Path) -> tuple[set[str], set[str]]:
-    """``/reload``'s ``env_loader.publish_inherited_env``: the names it set, and the listed names a secret source's write
-    still holds. ``/reload`` runs no managed load, so for a profile that lists any name one is run here, and every
-    name it pins is counted with the names set: the caller neither drops it nor puts the profile's own line over it."""
+    """``/reload``'s ``env_loader.publish_inherited_env``: the names it or the managed ``.env`` set, whose value beats
+    the profile's own line, and the names something ``/reload`` does not read again still holds, which it leaves alone.
+
+    For a profile that lists any name every layer of the last load is honoured in its order, so ``/reload`` with no
+    file changed changes nothing. For any other only the listed names' part applies, and there are none."""
     from hermes_cli import env_loader as loader
     from hermes_cli.config_env_refs import process_env_key
     from hermes_cli.managed_scope import load_managed_env
 
-    published = set(loader.publish_inherited_env(home))
-    managed = set(map(process_env_key, load_managed_env())) if listed_patterns(home) else set()
+    if not listed_patterns(home):
+        return set(loader.publish_inherited_env(home)), set()
+    with loader.dotenv_publication_lock():  # not across the reads below: they can run plugin discovery
+        beside = _beside_own_file(home)
+    inherited = loader.inherited_env(home).keys() - beside.files.keys()
+    loader.publish_inherited_env(home, only=inherited)
+    managed = set(map(process_env_key, load_managed_env()))
     if managed:
-        loader._apply_managed_env(resolved=managed_values_for_reload(home))
-    return published | managed, loader._listed_root_env(home).keys() & loader._retained_source_writes(home)
+        with loader.dotenv_publication_lock():
+            lookup_env = loader.dotenv_lookup_from(dict(os.environ), loader.dotenv_publication_record())
+        loader._apply_managed_env(resolved=loader.resolve_home_dotenv_layers(
+            home, lookup_env=lookup_env, source_overrides=beside.under_managed)[1])
+    return inherited | managed, (beside.files.keys() | beside.sources.keys()) - managed
 
 
 def launch_source_writes(home: Path) -> dict[str, str | None]:

@@ -250,6 +250,10 @@ def dotenv_pending() -> bool:
 # One process-wide record (not per home/project scope): the environ is process-wide, so alternating
 # callers (gateway with a project .env, cron without; home A then B) must peel each other's output too.
 _DOTENV_PUBLISHED: dict[str, tuple[str | None, str, int]] = {}
+# The layers under that last value: name -> file -> (what it published, load pass), lowest first; and per home, its last
+# load's pass, the files that load read beside ``.env`` and what its secret sources held below the managed file.
+_DOTENV_LAYERS: dict[str, dict[str, tuple[str, int]]] = {}
+_LAST_LOAD: dict[str, tuple[int, tuple[Path, ...], dict[str, str]]] = {}
 # /reload is a separate publisher. Keep only receipts, not a second secret
 # store; do not change dotenv interpolation, launch ownership or reload policy.
 _RELOAD_RECEIPTS: dict[str, bytes] = {}
@@ -1079,6 +1083,7 @@ def _load_dotenv_with_fallback(
                 remember_inherited_path()  # a new terminal never reads this file; doctor judges that PATH
             os.environ[name] = value
             _DOTENV_PUBLISHED[name] = (baseline, value, load_pass)
+            _DOTENV_LAYERS.setdefault(name, {})[_env_path_key(path)] = (value, load_pass)
             if value.strip():
                 _release_bridge_claim(name)
     # Every key this file defines, for the launch-residue strip: dotenv never unsets, so a key later removed from
@@ -1496,6 +1501,9 @@ def load_hermes_dotenv(
         _apply_external_secret_sources(home_path)
         if released := held - _retained_source_writes(home_path):  # no source supplies these any more
             publish_inherited_env(home_path, load_pass=load_pass, elsewhere=elsewhere, only=released)
+    beside = (() if elsewhere else (op_env,)) + ((project_env_path,) if project_env_path else ())
+    _LAST_LOAD[hermes_home_key(home_path)] = (
+        load_pass, beside, {name: os.environ[name] for name in _retained_source_writes(home_path)})
     _apply_managed_env(load_pass=load_pass)
 
     # config.yaml owns terminal.*, but the override=True loads above let a stale TERMINAL_ENV=docker in
