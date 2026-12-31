@@ -1150,3 +1150,120 @@ async def test_an_archived_threads_receipt_is_posted_only_in_a_chat_of_ours(held
         posted.append(parent.send.await_count)
     assert posted == [0, 1], caplog.text
     assert "no receipt in chat 60" in caplog.text, caplog.text
+
+
+# ---- the reader's findings M1, M2, M4, M5, M6 and M9 (card t_d639a3d8) ---------------------------------------------
+
+def _posts_a_nonce_once(held):
+    """As Discord does: a message whose nonce it has is not posted again, the first one is the answer."""
+    there, by_nonce = held._client.channels[13], {}
+    plain = there.send
+
+    async def send(content=None, *, nonce=None, **rest):
+        if nonce is not None and nonce in by_nonce:
+            return by_nonce[nonce]
+        posted = await plain(content, **rest)
+        if nonce is not None:
+            by_nonce[nonce] = posted
+        return posted
+    there.send = send
+
+
+@pytest.mark.asyncio
+async def test_a_last_edit_made_again_after_the_holder_restarted_posts_no_continuation_twice(held, host, server):
+    """M1. The holder forgot the edit's key with its process, and the continuations carried no nonce."""
+    _posts_a_nonce_once(held)
+    begun = await host.send(CHAT, "the beginning")
+    lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
+    edit = dict(op="edit", message_id=begun.message_id, content="".join(lines), finalize=True, send_key="k" * 32)
+    assert (await _raw(host, **edit))["success"]
+    server.out._sent.clear()  # what a restart of the holder leaves of its memory
+    assert (await _raw(host, **edit))["success"]
+    shown = [m["text"] for m in held._client.shown()]
+    assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), len(shown)
+
+
+@pytest.mark.asyncio
+async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_reply(server, held, host, monkeypatch):
+    """M2. The note was one per chat and tied to the reply by its first 80 characters: another turn's reply with
+    the same opening removed the beginning, and of two cut replies one beginning stayed for good."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    transport, opening = host._transport, "Here is the summary you asked for, with the open points first and the numbers: "
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    first, second = await host.send(CHAT, "beginning of A"), await host.send(CHAT, "beginning of C")
+    transport.hold_redial()
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not transport.is_platform_ready("discord"), what="the link gone")
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    assert not (await _finishing_edit(host, first.message_id, opening + "A")).success
+    assert not (await _finishing_edit(host, second.message_id, opening + "C")).success
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 240.0)
+    transport.release_redial()
+    assert (await host._send_with_retry(CHAT, opening + "B, another turn's")).success
+    assert [m["text"] for m in held._client.shown()][:2] == ["beginning of A", "beginning of C"]
+    assert (await host._send_with_retry(CHAT, opening + "C")).success
+    assert (await host._send_with_retry(CHAT, opening + "A")).success
+    assert [m["text"][len(opening):] for m in held._client.shown()] == ["B, another turn's", "C", "A"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch):
+    """M4. Taken for "no buttons here", the question was asked again as text and the card had dead buttons."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    carry_out, lost = server.outbound, []
+
+    async def answer_lost(link, frame):
+        answer = await carry_out(link, frame)
+        if not lost:
+            lost.append(frame)
+            await link.ws.close()
+        return answer
+    server.outbound = answer_lost
+    asked = await host._send_prompt(CHAT, prompt_kind="clarify", text="Which colour?", prompt_id="owner.1a2b",
+                                    options=[{"id": "c0", "label": "red"}, {"id": "other", "label": "Other"}])
+    assert lost and asked is not None and asked.success
+    cards = [m for m in held._client.channels[13].posted.values() if m.view is not None]
+    assert len(cards) == 1 and asked.message_id == str(cards[0].id)
+
+
+@pytest.mark.asyncio
+async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(held, host, monkeypatch):
+    """M5. The new process took the press for another gateway's and said nothing; behind a holder there is none."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    press = turn()
+    press.prompt_response = {"prompt_id": "elsewhere.1a2b", "option_id": "once", "prompt_message_id": None}
+    assert await host._consume_prompt_response(press)
+    await async_wait_until(lambda: any("no longer waiting" in (m["text"] or "") for m in held._client.shown()),
+                           what="the presser told that the card expired")
+
+
+@pytest.mark.asyncio
+async def test_an_attachment_with_no_answer_from_the_holder_is_not_counted_as_sent(held, host, monkeypatch):
+    """M6. Written into a link that had gone dark, it was lost and reported as sent."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host, "_gated_op", AsyncMock(return_value={
+        "success": False, "ambiguous": True, "error": "relay transport connection lost"}))
+    result = await host.send_image(CHAT, "https://x.test/a.png", caption="the picture")
+    assert not result.success or any("https://x.test/a.png" in (m["text"] or "") for m in held._client.shown())
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_does_not_wait_for_ever_behind_one_that_is_never_admitted(monkeypatch):
+    """M9. One admission that hangs held every later message of its chat, and nobody was told."""
+    from gateway.relay import inbound_admission as admission
+
+    monkeypatch.setattr(admission, "discord_holder", lambda: object())
+    monkeypatch.setattr(admission, "LANE_WAIT_S", 0.05)
+    admitted, said = [], []
+    monkeypatch.setattr(admission, "_admit", AsyncMock(side_effect=lambda _a, _r, event: admitted.append(event)))
+    relay = SimpleNamespace(
+        platform=Platform.RELAY, _admission_lanes=admission.AdmissionLanes(), _prompt_reply_metadata=lambda _e: {},
+        _send_lifecycle_ack=lambda chat_id, line, _metadata: said.append((chat_id, line)))
+    runner = SimpleNamespace(_owning_profile=lambda *_: ("default",))
+    hung = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        await asyncio.wait_for(admission._admit_after(hung, relay, runner, turn(), 0.0), 10)
+    finally:
+        hung.cancel()
+    assert len(admitted) == 1 and said == [(CHAT, admission.STUCK_LINE)]

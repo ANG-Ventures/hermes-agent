@@ -33,6 +33,12 @@ def make_token(payload: str, secret: str, ttl_seconds: int = 0) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def link_proof(nonce: str, secret: str) -> str:
+    """What a gateway answers a connector's ``link_challenge`` with: proof, on that socket, that it has the
+    secret. A bearer alone says nothing of who shows it (it is good for 300 s and any number of uses)."""
+    return sign(f"link:{nonce}", secret)
+
+
 def make_upgrade_token(
     gateway_id: str, secret: str, ttl_seconds: int = _DEFAULT_UPGRADE_TTL_SECONDS
 ) -> str:

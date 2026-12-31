@@ -16,6 +16,12 @@ _REGISTERED_POLL_S = 0.05
 #: drops the link, and the connector gives them again, in order, on the next. A frame with no ``bufferId`` cannot
 #: come again and names no link: it is not given up on, and waits for the registration as long as it takes.
 REGISTERED_WAIT_CONNECTS = 20
+#: Behind a Discord holder: how long a delivery waits for the chat's delivery before it to be admitted. One
+#: admission that never ended (a plugin hook that hangs) held every later message of its chat for good, and
+#: nobody was told. Past it this delivery is admitted ahead of that one, and the chat gets ``STUCK_LINE``.
+LANE_WAIT_S = 30.0
+STUCK_LINE = ("⚠️ An earlier message here is still not taken in after 30 seconds and may never be read. "
+              "This one goes ahead of it. If the earlier one stays unanswered, please send it again.")
 
 
 class AdmissionLanes(dict):
@@ -63,7 +69,13 @@ async def admit_relay_delivery(adapter, runner, event):
 async def _admit_after(previous, adapter, runner, event, registered_by):
     link = getattr(event, '_relay_link', None)  # None: the frame cannot be given again (no bufferId, no WS reader)
     if previous is not None:
-        await asyncio.wait([previous])  # its outcome is its own frame's ACK, not this one's
+        # Its outcome is its own frame's ACK, not this one's.
+        waited, _ = await asyncio.wait([previous], timeout=LANE_WAIT_S if discord_holder() is not None else None)
+        if not waited:
+            logger.error("relay inbound: the delivery before this one in %s chat %s is not admitted after %.0f s; "
+                         "this one goes ahead of it, and the chat is told", event.source.platform.value,
+                         event.source.chat_id, LANE_WAIT_S)
+            adapter._send_lifecycle_ack(str(event.source.chat_id), STUCK_LINE, adapter._prompt_reply_metadata(event))
     # A connector writes what it held as soon as the link is up, and at boot the gateway registers its adapters
     # only once every platform has connected. Until then admission knows no owner for this adapter and would refuse
     # the message for good. An adapter that is never registered is disconnected, which cancels this task: no ACK.

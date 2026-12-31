@@ -113,9 +113,10 @@ class SendOnce:
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        #: chat id -> the message that holds the cut beginning of a streamed reply and how that reply starts,
-        #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``).
-        self._cut_beginnings: dict[str, tuple[str, str]] = {}
+        #: chat id -> {the message that holds the cut beginning of a streamed reply: that reply's whole text},
+        #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``). By message:
+        #: two cut replies in one chat are two notes, and each is spent by its own reply only.
+        self._cut_beginnings: dict[str, dict[str, str]] = {}
 
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
         send = super()._send_with_retry  # ty: ignore[missing-attribute]  # the adapter's, after this mixin
@@ -176,16 +177,23 @@ class SendOnce:
         finally:
             _send_key.reset(token)
         if not result.success and (_not_connected(result.error) or _no_answer(result.error) or _part_shown(result)):
-            self._cut_beginnings[str(chat_id)] = (str(message_id), _start(content))  # the reply is sent whole next
+            noted = self._cut_beginnings.setdefault(str(chat_id), {})  # the reply is sent whole next
+            noted[str(message_id)] = _whole(content)
+            while len(noted) > _CUT_BEGINNINGS_KEPT:
+                del noted[next(iter(noted))]
         return result
 
     def _cut_beginning_of(self, chat_id: Any, content: Any) -> Optional[str]:
         """The noted message the reply *content*, now sent to *chat_id*, takes the place of: its note is spent,
         posted or not. Another reply to that chat (another turn's, a notice) is not that reply and takes none."""
-        message_id, start = self._cut_beginnings.get(str(chat_id), (None, ""))
-        if message_id is None or _start(content) != start:
-            return None
-        del self._cut_beginnings[str(chat_id)]
+        noted, reply = self._cut_beginnings.get(str(chat_id), {}), _whole(content)
+        # The whole text, not how it starts: another turn's reply with the same opening removed this one's
+        # beginning. The reply sent whole may carry a line more at its end than the edit had.
+        message_id = next((one for one, whole in noted.items() if whole and reply.startswith(whole)), None)
+        if message_id is not None:
+            del noted[message_id]
+            if not noted:
+                del self._cut_beginnings[str(chat_id)]
         return message_id
 
     async def _cut_beginning_removed(self, chat_id: Any, cut: Optional[str], result: Any) -> Any:
@@ -209,6 +217,19 @@ class SendOnce:
         return (_send_key.get() is not None and (_no_answer(error) or _not_connected(error))
                 ) or BasePlatformAdapter._is_timeout_error(error)
 
+    async def _again_while_unknown(self, result: Optional[dict], again: Callable[[], Awaitable[Optional[dict]]],
+                                   ) -> Optional[dict]:
+        """*result*, a holder's answer to an action the holder carries out once for its id. While it says
+        the frame was written and no answer came, the action is made *again* each time the link is there,
+        for ``SEND_AGAIN_S``."""
+        until = time.monotonic() + SEND_AGAIN_S
+        while (answer_unknown(result) and time.monotonic() < until
+               and await self._link_again(until - time.monotonic())):
+            result = await again()
+            if result is not None and not result.get("success"):
+                await asyncio.sleep(1.0)  # no answer again, with the link said to be there: no spin
+        return result
+
     async def _link_again(self, wait_s: float) -> bool:
         """Whether Discord has a link on this adapter's transport, waiting at most *wait_s* for one."""
         transport = getattr(self, "_transport", None)
@@ -225,6 +246,12 @@ def _no_answer(error: Optional[str]) -> bool:
     return any(words in said for words in ("timed out", "connection lost", "transport closed"))
 
 
+def answer_unknown(result: Optional[Mapping[str, Any]]) -> bool:
+    """A holder's answer that says the frame was written and no answer came: it may have been carried out."""
+    return result is not None and not result.get("success") and bool(
+        result.get("ambiguous") or _no_answer(result.get("error")))
+
+
 def _not_connected(error: Optional[str]) -> bool:
     """The transport's words for a send with no link: nothing was written."""
     return "relay transport not connected" in str(error or "").lower()
@@ -236,9 +263,13 @@ def _part_shown(result: Any) -> bool:
     return isinstance(raw, Mapping) and bool(raw.get("partial_overflow"))
 
 
-def _start(content: Any) -> str:
-    """How a reply starts: what ties the whole reply being sent to the cut beginning noted for it."""
-    return str(content or "").lstrip()[:80]
+#: Cut beginnings noted for one chat, oldest dropped first.
+_CUT_BEGINNINGS_KEPT = 8
+
+
+def _whole(content: Any) -> str:
+    """A reply's text: what ties the whole reply being sent to the cut beginning noted for it."""
+    return str(content or "").strip()
 
 
 def _no_link(result: Any) -> bool:

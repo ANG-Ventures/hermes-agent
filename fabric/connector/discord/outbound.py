@@ -292,8 +292,11 @@ class DiscordOutbound:
                 return overtaken() or await carried_out()
 
         async def carried_out() -> SendResult:
+            metadata = action.get("metadata")
+            if last and key:  # the adapter posts the continuations under it, once at Discord too
+                metadata = {**(metadata or {}), "send_key": key}
             result = await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
-                                                      finalize=last, metadata=action.get("metadata"))
+                                                      finalize=last, metadata=metadata)
             raw = result.raw_response
             if last and result.success and isinstance(raw, dict) and raw.get("partial_overflow"):
                 # Not all of the reply is shown: the host must not count it delivered. It sends the reply whole.
@@ -497,8 +500,10 @@ class DiscordOutbound:
                     "view": view}, None
 
         self._albums.pop(_target(action), None)
-        return _answer(await self._adapter._send_prompt(action["chat_id"], action.get("metadata"), build,
-                                                        fail_log="relay prompt"))
+        # One card for one prompt id, whatever try of it this is: the host asks again when it never heard the
+        # answer, and a second card would leave the first one's buttons dead.
+        return await self._once(f"prompt:{action['prompt_id']}", lambda: self._adapter._send_prompt(
+            action["chat_id"], action.get("metadata"), build, fail_log="relay prompt"))
 
     async def _prompt_close(self, action: Frame) -> dict[str, Any]:
         """Switch off the buttons of a question its host says is answered, as the adapter's own card does when

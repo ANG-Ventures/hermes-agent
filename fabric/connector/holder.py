@@ -66,6 +66,9 @@ PAGER_TIMEOUT_S = 60.0
 #: Ends a line that a write cut short left with no end. With it the line is not JSON, whatever was written of it.
 _CUT_SHORT = b" (cut short)\n"
 _DISCORD_EPOCH_MS = 1_420_070_400_000
+#: A gateway that dials this often inside ``TWIN_WINDOW_S`` while its earlier link is still open is two gateways
+#: with one identity, each taking the link from the other (one gateway on a bad line redials far less often).
+TWIN_DIALS, TWIN_WINDOW_S = 8, 60.0
 #: The pager scripts this process has said are missing.
 _NO_PAGER_SAID: set[str] = set()
 
@@ -140,6 +143,9 @@ class DiscordHolder:
         self._dead = dead_letter_path(buffer.path, holder.bot_id) if buffer.path is not None else None
         self._to_page, self._full_paged = asyncio.Event(), False
         self._full_page: asyncio.Task[None] | None = None
+        self._taken_over: list[float] = []  # when a gateway dialled while its earlier link was open
+        self._twin_page: asyncio.Task[None] | None = None
+        self.server.on_link_replaced = self._on_link_replaced
         self._to_page.set()  # what the holder before this one wrote and did not page for
         if self._dead is not None:
             with contextlib.suppress(FileNotFoundError):
@@ -174,10 +180,26 @@ class DiscordHolder:
                 await self._adapter.disconnect()
                 await self.server.stop()
             finally:
-                paging = [task for task in (pages, lost, self._full_page) if task is not None]
+                paging = [task for task in (pages, lost, self._full_page, self._twin_page) if task is not None]
                 for task in paging:
                     task.cancel()
                 await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
+
+    def _on_link_replaced(self, older: Any, newer: Any) -> None:
+        """Two gateways with one identity swap the link back and forth, and each gets some of the messages:
+        said once an hour for as long as it goes on. It was not said at all."""
+        now = time.monotonic()
+        self._taken_over = [at for at in self._taken_over if at > now - TWIN_WINDOW_S] + [now]
+        if len(self._taken_over) < TWIN_DIALS or (self._twin_page is not None and not self._twin_page.done()):
+            return
+        text = (f"Discord holder, bot {self._holder.bot_id}: gateway {self._holder.gateway_id} dialled "
+                f"{len(self._taken_over)} times in {TWIN_WINDOW_S:.0f} s while its earlier link was still open "
+                f"(last: {older.name} replaced by {newer.name}). Two gateways are probably running with this one "
+                f"identity: each takes the link from the other, and a message goes to either. Stop one of them.")
+        logger.error("holder: %s", text)
+        self._taken_over = []
+        self._twin_page = asyncio.ensure_future(_page_until_taken(
+            f"twin-{self._holder.bot_id}-{int(time.time() // 3600)}", text))
 
     def _on_fatal_error(self, adapter: Any) -> None:
         if not self._failed.done():

@@ -45,7 +45,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platform_registry import platform_registry
 from gateway.relay import register_relay_adapter
-from gateway.relay.auth import make_token, make_upgrade_token
+from gateway.relay.auth import link_proof, make_token, make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION as GATEWAY_CONTRACT_VERSION
 from gateway.relay.holder_switch import Holder as HolderSettings
 from gateway.relay.ws_transport import _event_from_wire
@@ -84,6 +84,13 @@ def message(channel, *, id=5000, user=42, text="synthetic text", kind="default",
         "id": id, "content": text, "channel": channel, "guild": channel.guild, "author": author, "mentions": [],
         "attachments": [], "reference": None, "created_at": datetime.now(UTC), "webhook_id": None,
         "type": getattr(discord_platform.discord.MessageType, kind), **fields})
+
+
+async def prove(ws, secret=SECRET):
+    """Answer the holder's challenge on a link dialled by hand, as the gateway's transport does."""
+    challenge = json.loads(await ws.receive_str())
+    assert challenge["type"] == "link_challenge"
+    await ws.send_str(json.dumps({"type": "link_proof", "proof": link_proof(challenge["nonce"], secret)}) + "\n")
 
 
 @pytest.fixture(autouse=True)
@@ -333,6 +340,7 @@ async def gateway_link(url, expect, ack=(), fail=()):
     async with aiohttp.ClientSession() as http:
         ws = await http.ws_connect(f"{url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"})
+        await prove(ws)
         await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
         await asyncio.wait_for(read(ws, lambda: len(offered) >= expect), 10)
         for text in fail:
@@ -1006,3 +1014,24 @@ def test_a_holder_file_that_is_damaged_or_empty_is_said_and_the_damaged_one_set_
     else:
         assert aside == [] and "was there and empty" in again.lost
     assert open_buffer(tmp_path, "999").lost == ""               # said once: the new file is whole
+
+
+@pytest.mark.asyncio
+async def test_a_caught_bearer_opens_no_link_and_does_not_take_the_gateways(server, session_host, monkeypatch):
+    """M7. The gateway dials whoever listens on its port, and a bearer is good for 300 s and any number of
+    uses: a process that caught one opened a link at the real holder and posted with it."""
+    monkeypatch.setattr("fabric.connector.core.server.PROOF_WAIT_S", 0.5)
+    host, connected = await session_host()
+    assert connected
+    real = server.link_for(HOST)
+    caught = {"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}"}
+    async with aiohttp.ClientSession() as http:
+        for answer in (None, link_proof("0" * 32, SECRET), link_proof("{nonce}", "wrong" * 13)):
+            async with http.ws_connect(f"{server.public_url}/relay", headers=caught) as ws:
+                challenge = json.loads(await ws.receive_str())
+                await ws.send_str(json.dumps({"type": "hello", "platform": "discord", "botId": "999"}) + "\n")
+                if answer is not None:
+                    await ws.send_str(json.dumps({"type": "link_proof", "proof": answer}) + "\n")
+                refused = await asyncio.wait_for(ws.receive(), 15)
+                assert challenge["type"] == "link_challenge" and ws.close_code == 4401, refused
+    assert server.link_for(HOST) is real and not real.ws.closed

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import ssl
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Optional
@@ -18,7 +19,7 @@ from aiohttp import WSMsgType, web
 from gateway.relay.descriptor import CapabilityDescriptor
 from hermes_cli.urllib_security import require_tls_or_loopback
 
-from .auth import LinkRefused, SecretsFor, verify_token
+from .auth import UNAUTHORIZED, LinkRefused, SecretsFor, proves_link, verify_token
 from .contract import CONTRACT_VERSION, encode_frame
 from .media import MediaShelf
 
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 #: Close code for a link whose secret is wrong, missing or revoked (contract section 6.1).
 UNAUTHORIZED_CLOSE = 4401
 _HEARTBEAT_S = 60.0
+#: How long a caller has to answer the link's challenge, and how many lines it may write before its answer.
+PROOF_WAIT_S, _EARLY_LINES = 10.0, 16
 
 Frame = dict[str, Any]
 
@@ -79,6 +82,8 @@ class ConnectorServer:
         self.media = MediaShelf()
         self.outbound: Optional[OutboundHandler] = None
         self.on_link_ready: Optional[Callable[[Link, str], Awaitable[None]]] = None
+        #: Called with the older and the newer link when a gateway dialled while its earlier link was open.
+        self.on_link_replaced: Optional[Callable[[Link, Link], None]] = None
         #: Also called for a link a newer one replaced; ``link_for`` then already names the newer one.
         self.on_link_down: Optional[Callable[[Link], Awaitable[None]]] = None
         self.handlers: dict[str, FrameHandler] = {"hello": self._on_hello, "outbound": self._on_outbound}
@@ -167,13 +172,26 @@ class ConnectorServer:
             logger.warning("connector: link from %s refused: %s", request.remote, refused)
             await ws.close(code=UNAUTHORIZED_CLOSE, message=str(refused).encode())
             return ws
+        # The bearer says nothing of who shows it: a process that caught it (the gateway dials whoever listens on
+        # its port) opened a link with it. The caller proves on this socket that it has the secret, before the
+        # link counts for anything, the gateway's current link included.
+        early = await self._proven(ws, gateway_id)
+        if early is None:
+            logger.warning("connector: link from %s as %s refused: its bearer was good, and it did not prove on "
+                           "the link that it has the secret", request.remote, gateway_id)
+            await ws.close(code=UNAUTHORIZED_CLOSE, message=UNAUTHORIZED.encode())
+            return ws
         self._accepted += 1
         link = Link(gateway_id, ws, generation=self._accepted, remote=str(request.remote or ""))
         older = self._links.get(gateway_id)
         self._links[gateway_id] = link
         if older is not None:  # the host dialled again; its old socket is dead or about to be
+            if self.on_link_replaced is not None and not older.ws.closed:
+                self.on_link_replaced(older, link)
             self.spawn(older.ws.close(message=b"replaced by a newer link"))
         try:
+            for line in early:  # what it wrote before its proof was read: its hello
+                await self._on_line(link, line)
             async for message in ws:
                 if message.type is WSMsgType.TEXT:
                     for line in filter(str.strip, message.data.split("\n")):
@@ -184,6 +202,32 @@ class ConnectorServer:
             if self.on_link_down is not None:
                 await self.on_link_down(link)
         return ws
+
+    async def _proven(self, ws: web.WebSocketResponse, gateway_id: str) -> Optional[list[str]]:
+        """Challenge the caller. The lines it wrote before its proof, once the proof is good; None when none
+        came in ``PROOF_WAIT_S`` or it was wrong."""
+        nonce, early = secrets.token_hex(16), []
+        try:
+            await ws.send_str(encode_frame({"type": "link_challenge", "nonce": nonce}))
+            async with asyncio.timeout(PROOF_WAIT_S):
+                async for message in ws:
+                    if message.type is not WSMsgType.TEXT:
+                        continue
+                    lines = [line for line in message.data.split("\n") if line.strip()]
+                    for at, line in enumerate(lines):
+                        try:
+                            frame = json.loads(line)
+                        except ValueError:
+                            frame = None
+                        if isinstance(frame, dict) and frame.get("type") == "link_proof":
+                            good = proves_link(gateway_id, nonce, frame.get("proof"), self._secrets_for)
+                            return early + lines[at + 1:] if good else None
+                        if len(early) >= _EARLY_LINES:
+                            return None
+                        early.append(line)
+        except (TimeoutError, ConnectionError):
+            pass
+        return None
 
     # -- frames -------------------------------------------------------------------------------------------------------
     async def _on_line(self, link: Link, line: str) -> None:

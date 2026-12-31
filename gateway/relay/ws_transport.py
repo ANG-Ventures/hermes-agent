@@ -1399,7 +1399,15 @@ class WebSocketRelayTransport:
             with relay_callback(self, fwd):
                 await self._passthrough_handler(fwd, frame.get("bufferId"))
 
+    async def _on_link_challenge(self, frame: dict[str, Any]) -> None:
+        """A connector that asks for proof, on this socket, that the gateway has the secret (a Discord holder)."""
+        if self._upgrade_secret:
+            from gateway.relay.auth import link_proof
+            await self._send({"type": "link_proof", "proof": link_proof(str(frame.get("nonce") or ""),
+                                                                        self._upgrade_secret)})
+
     _FRAME_HANDLERS = {
+        "link_challenge": _on_link_challenge,
         "descriptor": _on_descriptor,
         "inbound": _on_inbound,
         "going_idle_ack": _on_going_idle_ack,

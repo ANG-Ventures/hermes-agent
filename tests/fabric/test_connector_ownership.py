@@ -39,6 +39,7 @@ from gateway.relay.adapter import RelayAdapter
 from gateway.relay.auth import make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
 from gateway.relay.holder_link import HOLDER_LOST_S, HolderLink, holder_link
+from tests.fabric.test_connector_inbound import prove
 from tests.waiting import async_wait_until
 
 A, B, SECRET = "msa2-3", "msa2-4", "s" * 64
@@ -98,6 +99,7 @@ class Host:
         http = aiohttp.ClientSession()
         ws = await http.ws_connect(f"{rig.server.public_url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(host_id, SECRET)}"})
+        await prove(ws)
         host = cls(host_id, http, ws)
         await host._write({"type": "hello", "platform": "discord", "botId": "999"})
         await async_wait_until(lambda: host.described, what="the descriptor")
@@ -1330,3 +1332,14 @@ async def test_a_file_locked_past_the_stated_time_costs_the_message_and_its_send
     with pytest.raises(sqlite3.OperationalError):
         await taking
     assert rig.said == [("13", ownership.NOT_KEPT_LINE)]
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_dials_while_its_link_is_open_is_told_to_whoever_listens(rig, dial):
+    """M8. Two gateways with one identity swap the link back and forth; nothing said so."""
+    replaced = []
+    rig.server.on_link_replaced = lambda older, newer: replaced.append((older.generation, newer.generation))
+    await dial(A)
+    await dial(A)
+    await dial(B)
+    assert replaced == [(1, 2)]
