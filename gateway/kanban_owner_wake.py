@@ -869,12 +869,16 @@ class WakeState:
         previous = kanban_wakes.gateway_op("owner_checkpoint", "default", profile=profile, snapshot=snapshot, seed=True)
         if previous is None:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
-        elif not self.path.exists():
+        elif self._persisted is None or getattr(self, "_row_mirror", False):
             self._restore(json.loads(previous))
+        elif previous != snapshot:
+            # An intervening off/shadow writer owns the new scan position.
+            kanban_wakes.gateway_op("owner_checkpoint", "default", profile=profile, snapshot=snapshot)
         self.checkpoint_profile = profile
 
     def _restore(self, raw):
         if isinstance(raw, dict):
+            self._row_mirror = raw.get("rows") is True
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
             self.last_wake = {str(k): float(v) for k, v in (raw.get("last_wake") or {}).items()}
@@ -925,7 +929,8 @@ class WakeState:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".owner-wake-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(snapshot)
+                fh.write(json.dumps({**json.loads(snapshot), "rows": True}, sort_keys=True)
+                         if self.checkpoint_profile else snapshot)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)

@@ -89,7 +89,7 @@ class RowState(ah.BoomerangWakeState):
             owners.setdefault(task, board)
         grouped = {board: {} for board in self.budgets}
         for name in _BUDGETS:
-            for task, n in (data.get(name) or {}).items():
+            for task, n in self._restart_spent_of(data, name).items():
                 board = owners.get(task, 'default')
                 grouped.setdefault(board, {}).setdefault(name, {})[task] = n
         return grouped
@@ -103,10 +103,18 @@ class RowState(ah.BoomerangWakeState):
             if claim.get('state') == ah.STATE_TERMINAL and not detail['handbacks']:
                 detail['claim'] = {k: v for k, v in claim.items() if k in ah.TERMINAL_FIELDS or k == 'route'}
             batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
+        budgets = self._budgets(data, events) if data is not None else {}
         if importing:
+            budgets.setdefault('default', {})
             for board in {*batches, *self.boards} - {'default'}:
                 changes = batches.pop(board, [])
                 slug = self._op('slug', board)
+                if slug:
+                    budgets.setdefault(slug, {})
+                if board in budgets and board != slug:
+                    counters = budgets.pop(board)
+                    for name, values in counters.items():
+                        budgets.setdefault(slug or 'default', {}).setdefault(name, {}).update(values)
                 if slug is None:   # its reports stay in the file as dead letters: see _read
                     logger.warning('kanban boomerang-wake: board %s is gone, %d event(s) not imported', board,
                                    len(changes))
@@ -114,11 +122,10 @@ class RowState(ah.BoomerangWakeState):
                     batches[slug] = batches.get(slug, []) + changes
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
-        budgets = self._budgets(data, events) if data is not None else {}
+            self.boards.update(board for board, snapshot in budgets.items() if snapshot)
         for board, snapshot in budgets.items():
-            if snapshot != self.budgets.get(board) and (not importing or board in batches or board == 'default'):
+            if snapshot != self.budgets.get(board):
                 batches.setdefault(board, [])
-                self.boards.add(board)
         if importing or not self.boards.issuperset(batches):
             self.boards.update({'default'} if importing else batches)
             batches.setdefault('default', [])
@@ -183,7 +190,7 @@ class RowState(ah.BoomerangWakeState):
             self.refs = {}
             self.boards.update(first[0] if first else ())
             self._commit(_by_event(data), importing=True, again=again, data=data)
-            self._log_import({name: data.get(name) or {} for name in _BUDGETS})
+            self._log_import({name: self._restart_spent_of(data, name) for name in _BUDGETS})
             self._archived = {}
             first = self._op('boom_read', 'default')
             hot, self._disk_sha = wake_queue.read_state(self.path)
@@ -205,7 +212,7 @@ class RowState(ah.BoomerangWakeState):
         data = hot
         if first[2] is None:
             # Upgrade an already imported board without replaying its claims.
-            seed = {name: data[name] for name in _BUDGETS if data.get(name)}
+            seed = {name: self._restart_spent_of(data, name) for name in _BUDGETS}
             self._op('boom_write', 'default', changes=[], boot='', budgets=seed)
             self._log_import(seed)
             self.budgets['default'] = seed
@@ -235,7 +242,8 @@ class RowState(ah.BoomerangWakeState):
         # missing mirror events, never scan the archive or replay a stale send.
         for item in retired:
             report = next(iter(item['handbacks'].values() or item['dead_letters'].values()))
-            self._retire(report['claim_key'], item, data)
+            key = report['claim_key']
+            self._retire(key, item, data, removed_at=item['removed_at'])
         repair = []
         for k, item in mirror.items():
             if k in self.before:
@@ -256,19 +264,20 @@ class RowState(ah.BoomerangWakeState):
         super()._write(hot)
         return data
 
-    def _retire(self, key, item, data):
+    def _retire(self, key, item, data, removed_at=None):
         self.retired.add(key)
         dead = item['dead_letters']
         for did, row in item['handbacks'].items():
             why = {part: 'card or board removed' for part in row.get('parts', [])}
             previous = dead.get(did, {})
-            merged = {**previous, **row, 'dead_at': time.time(),
+            merged = {**previous, **row, 'dead_at': removed_at or time.time(),
                       'reasons': {**previous.get('reasons', {}), **why},
                       'parts': sorted(set(previous.get('parts', [])) | why.keys())}
             if len(previous.get('turn') or '') > len(row.get('turn') or ''):
                 merged['turn'] = previous['turn']
             dead[did] = merged
-            logger.warning('kanban boomerang-wake: retired handback %s for %s', did, key)
+            if not removed_at:
+                logger.warning('kanban boomerang-wake: retired handback %s for %s', did, key)
         data['dead_letters'].update(dead)
         self.before[key] = dict(dead_letters=copy.deepcopy(dead), handbacks={}, attempts=0)
 

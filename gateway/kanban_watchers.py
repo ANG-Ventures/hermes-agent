@@ -1839,6 +1839,7 @@ class GatewayKanbanWatchersMixin:
         *,
         profile: Optional[str] = None,
         creator_session_key: Optional[str] = None,
+        conversation=None,
     ) -> "tuple[Any, _WakeRoutingIdentity]":
         """Build the ``SessionSource`` a push wake is delivered as.
 
@@ -1857,10 +1858,10 @@ class GatewayKanbanWatchersMixin:
         """
         from gateway.session import SessionSource
 
-        if "_wake_key" in sub:
+        if conversation is not None or "_wake_key" in sub:
             from dataclasses import replace
             from gateway.routing_identity import StoredRouteGone
-            key = sub["_wake_key"]
+            key = conversation.session_key if conversation is not None else sub["_wake_key"]
             entry = self.session_store.lookup_by_session_key(key)
             if not entry or not entry.origin or entry.origin.platform != plat:
                 raise StoredRouteGone("stored wake route unavailable")
@@ -1939,15 +1940,24 @@ class GatewayKanbanWatchersMixin:
         key = self.session_store._generate_session_key(source)
         cid = conversations.of_key(key, profile=owner)
         if not cid:
+            from gateway.config import session_isolation_flags
+            group, thread = session_isolation_flags(self.session_store.config, plat)
+            shared = not group or (source.thread_id and not thread)
+            addressed = conversations.by_address(owner, conversations.address_of(source, shared=bool(shared)))
+            if addressed:
+                cid = addressed.conversation_id
+        if not cid:
             # A merge removes the loser's address and key, but its session
             # remains listed under the survivor. Never create a route here.
             old = self.session_store.lookup_by_session_key(key)
             if old:
-                cid = conversations.of_session(old.session_id, profile=owner)
+                candidate = conversations.of_session(old.session_id, profile=owner)
+                if candidate and len(conversations.ids_for(candidate)) > 1:
+                    cid = candidate
         chat = conversations.get(cid) if cid else None
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("no live conversation for control wake")
-        return self._build_wake_source(plat, adapter, {"_wake_key": chat.session_key}, profile=profile)
+        return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)
 
     async def _deliver_control_wake(self, params: dict) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).

@@ -44,12 +44,17 @@ def test_board_copy_does_not_carry_gateway_state(request, tmp_path):
     switch(board.home, owed_wakes="on")
     state = bw.BoomerangWakeState()
     assert state.bump_retry(board.tid) == 1
+    from gateway import kanban_owner_wake as owner
+    scan = owner.runner_state(board.runner())
+    scan.pending[board.tid] = {"text": "probe-pending-chat"}
+    scan.prepare_checkpoint("default")
     archive = kanban_transfer.export_board("default", str(tmp_path / "out"))["archive"]
     with tarfile.open(archive) as bundle:
         member = next(m for m in bundle if m.name.endswith("/kanban.db"))
         snapshot = tmp_path / "snapshot.db"
         snapshot.write_bytes(bundle.extractfile(member).read())
     assert b"probe-private-payload" not in snapshot.read_bytes()
+    assert b"probe-pending-chat" not in snapshot.read_bytes()
     with closing(sqlite3.connect(snapshot)) as conn:
         counts = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                   for name in ("owed_wakes", "boomerang_shadow", "boomerang_imports")}
@@ -61,12 +66,16 @@ def test_control_uses_only_stored_chat(request, monkeypatch):
     board = request.getfixturevalue("rig")
     runner = board.runner()
     params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
-    monkeypatch.setattr(type(runner), "_live_chat_participants", lambda *a: 1 / 0)
+    import pytest
+    monkeypatch.setattr(type(runner), "_live_chat_participants", lambda *a: pytest.fail("guessed"))
     assert asyncio.run(runner._deliver_control_wake(params))["delivered"]
     assert board.adapter.handled[0].source.user_id == "member"
     unknown = asyncio.run(runner._deliver_control_wake(dict(params, chat_id="missing")))
     assert not unknown["delivered"] and "conversation" in unknown["error"]
     assert len(board.adapter.handled) == 1
+    assert board.store.lookup_by_session_key("agent:main:telegram:group:missing:member") is None
+    board.tick()
+    assert board.states() == [("delivered",)] and len(board.adapter.handled) == 2
 
 
 def test_pending_import_counts_once(request, caplog):
@@ -132,3 +141,32 @@ def test_checkpoint_import(request, caplog):
         bw.state_path().unlink(missing_ok=True)
     assert caplog.text.count("owner checkpoint import: pending=1") == 1
     assert caplog.text.count("budget import: cards=1") == 1
+
+
+def test_named_board_retry_is_atomic(request):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    kb.create_board("named")
+    with db.connect_closing(board="named") as conn:
+        tid = kb.create_task(conn, title="named", assignee="worker")
+    claim = dict(entry(board), task_id=tid, board="named", key=f"named|{tid}|1", row="crash_first_occurrence")
+    state = bw.BoomerangWakeState()
+    assert state.claim(claim["key"], claim)
+    state.path.unlink(missing_ok=True)
+    assert bw.BoomerangWakeState().retries(tid) == 1
+
+
+def test_control_follows_merge(request):
+    import asyncio
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    source = replace(board.entry.origin, user_id="survivor")
+    survivor = board.store.get_or_create_session(source)
+    cid = conversations.upsert(source, profile="default", session_key=survivor.session_key, session_id=survivor.session_id)
+    assert conversations.merge(board.cid, cid)
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
+    assert asyncio.run(board.runner()._deliver_control_wake(params))["delivered"]
+    assert board.adapter.handled[0].source.user_id == "survivor"
