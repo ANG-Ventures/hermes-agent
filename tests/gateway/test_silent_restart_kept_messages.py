@@ -496,6 +496,45 @@ async def test_an_answered_message_without_a_row_of_its_own_id_is_not_offered_ag
     await second.stop()
 
 
+async def _joined_and_killed(home, edit):
+    """One stored record of two messages that the intake's text batch joined in a drain, and the event of the
+    process that took it and was killed before its turn wrote anything. ``edit``: the first of the two is an edit
+    of a message answered before, and has that one's id."""
+    first = await _started(home)
+    if edit:
+        first.record(MessageEvent(text="haed", source=_source(), message_id="head"), "done")
+    first.drain()
+    for text in ("head", "tail"):
+        first.adapter._enqueue_text_event(MessageEvent(
+            text=text, source=_source(), message_id=text, edit_revision="u7" if edit and text == "head" else None))
+    await async_wait_until(_spooled, what="the store")
+    await first.stop()
+    (path,) = _spooled()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["text"] == "head\ntail" and record["event"]["message_id"] == "head"
+    second = _Life(home, False)
+    second.adapter.handle_message = lambda event: _note(second.turns, event)
+    await second.start()
+    await async_wait_until(lambda: second.turns, what="the hand-over")
+    # No stop(): the process is killed here.
+    return second, second.turns[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered, again", [("head", True), ("the message the head edits", True), ("both", False)])
+async def test_an_answer_to_the_head_of_a_stored_record_is_none_to_the_message_joined_to_it(home, answered, again):
+    killed, joined = await _joined_and_killed(home, edit=answered.startswith("the message"))
+    if answered == "head":
+        killed.record(MessageEvent(text="head", source=_source(), message_id="head"), "done")
+    elif answered == "both":
+        killed.record(joined, "done")
+    third = await _started(home)
+    await _settled(third)
+    assert [e.text for e in third.turns] == (["head\ntail"] if again else [])
+    await _emptied()
+    await third.stop()
+
+
 @pytest.mark.asyncio
 async def test_a_message_waits_for_the_end_of_an_operators_drain(home):
     rf.spool_followup("k", "hello", _source().to_dict(), event={"message_id": "hello"}, kept=True)
