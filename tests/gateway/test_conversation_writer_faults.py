@@ -677,6 +677,76 @@ def test_a_retry_repairs_a_rename_that_was_undone_with_the_switch_off(home):
     assert conversations.get(cid).profile == "blue"
 
 
+def _renamed(child, old, new, *, killed=False):
+    before = "conversations.record_rename = block\n" if killed else ""
+    child(f"{before}profiles.rename_profile({old!r}, {new!r})", killed=killed)
+
+
+@pytest.mark.parametrize("told_by", ["its former names", "its sessions"])
+def test_a_retry_never_takes_the_rename_before_a_return_for_the_one_that_was_killed(home, child, told_by):
+    """red -> blue on record, back with the switch off, and again until the process ends before the record. A new red
+    has the routes' old name by then, so the retry can neither move them nor say that they have moved."""
+    _create(child, "red")
+    key, session, _ = _chat(home, "C1", "red")
+    _renamed(child, "red", "blue")
+    if told_by == "its sessions":  # it left the name blue on record before, so its former names say nothing new
+        _renamed(child, "blue", "red")
+        _renamed(child, "red", "blue")
+    _restart(home)
+    rec.switch(home, conversations="off")
+    _renamed(child, "blue", "red")
+    rec.switch(home, conversations="shadow")
+    _renamed(child, "red", "blue", killed=True)
+    if told_by == "its former names":
+        with sqlite3.connect(home / "profiles" / "blue" / "state.db") as db:
+            db.execute("UPDATE sessions SET session_key = NULL")
+        db.close()
+    _create(child, "red")
+    later, theirs, other = _chat(home, "C2", "red")
+
+    done, output = _retry(child)
+
+    assert not done and "Nothing was moved" in output and "EXIT 1" in output, output
+    assert _restart(home) == {key: session, later: theirs}
+    assert conversations.get(other).profile == "red"
+
+
+def test_a_rename_that_finished_after_an_unrecorded_return_is_still_finished(home, child):
+    _create(child, "red")
+    key, session, _ = _chat(home, "C1", "red")
+    _renamed(child, "red", "blue")
+    rec.switch(home, conversations="off")
+    _renamed(child, "blue", "red")
+    rec.switch(home, conversations="shadow")
+    _renamed(child, "red", "blue")
+    _create(child, "red")
+    later, theirs, _ = _chat(home, "C2", "red")
+
+    done, output = _retry(child)
+
+    assert done, output
+    assert _restart(home) == {_blue(key): session, later: theirs}
+
+
+def test_a_retry_says_so_when_a_chat_has_a_route_under_both_names(home, child):
+    _create(child, "red")
+    key, session, _ = _chat(home, "C1", "red")
+    _renamed(child, "red", "blue")
+    routes = _restart(home)
+    assert routes == {_blue(key): session}
+    # A gateway that missed the rename gets a message in that chat.
+    store = _open(home, ALL)
+    late = store.get_or_create_session(_discord("C1", profile="red"))
+    assert late.session_key == key
+    store.close_all_db_handles()
+
+    done, output = _retry(child)
+
+    assert not done and "EXIT 1" in output, output
+    assert "profile routing collision" in output and _blue(key) in output
+    assert _restart(home) == {**routes, key: late.session_id}
+
+
 def test_a_retry_repairs_a_route_that_a_stale_gateway_saved_after_the_rename(home):
     """cfb52a881eaa: the rename was finished, and its old key is in state.db again."""
     red = _profile(home, "red")

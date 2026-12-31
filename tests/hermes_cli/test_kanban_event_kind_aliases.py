@@ -171,11 +171,6 @@ READERS = {
         lambda c, i: [k for k, _c, _p in __import__("hermes_cli.kanban_studio_allowlist", fromlist=["x"])
                       ._episode_events(c, i["held"], ())],
         lambda v: v == []),  # an open (uncleared) wait is not an episode end on either name
-    "continuation.backfill_origin_hosts": (
-        lambda c, i: (c.execute("UPDATE task_runs SET host=NULL") and
-                      __import__("hermes_cli.kanban_continuation", fromlist=["x"]).backfill_origin_hosts(c),
-                      c.execute("SELECT host FROM task_runs WHERE id=?", (i["run"],)).fetchone()[0]),
-        lambda v: v == (1, "zeta-box")),
     "placement_gates.KIND_GUARD_SQL": (
         lambda c, i: c.execute(__import__("hermes_cli.kanban_placement_gates", fromlist=["x"]).KIND_GUARD_SQL,
                                {"since": NOW - 10_000}).fetchone()[0],

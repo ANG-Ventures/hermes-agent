@@ -484,7 +484,7 @@ export const coreCommands: SlashCommand[] = [
         // The TUI editor opens with the current composer draft; there is no
         // separate seed arg. Drop any inline text into the composer first so
         // it carries into the editor, matching the CLI's /prompt <text>.
-        ctx.composer.setInput(arg)
+        ctx.draftArgument(arg)
       }
 
       void ctx.composer.openEditor().catch((err: unknown) => {

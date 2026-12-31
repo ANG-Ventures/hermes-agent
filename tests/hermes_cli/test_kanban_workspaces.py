@@ -1,10 +1,12 @@
 """``workspaces`` (ontology D3, slice D3-05): which host holds a card's directory, as a row and not as an event replay."""
 from __future__ import annotations
 
+import itertools
 import runpy
 import sqlite3
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -95,7 +97,8 @@ def test_custody_is_answered_after_the_carry_event_is_gone(home, conn, tmp_path)
     _run(conn, tid, POOL)
     other, _ = _card(conn, tmp_path, "beta")
     _forget(conn, kwh.CARRIED_EVENT, "worker_allocated")
-    assert tid in kwh.carried_ids(conn, [tid])
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert kbd._unplanned_routes(conn, [row], {})[tid] == ("wait", "pool_unavailable")
     assert kwh.carried_host(conn, tid, path) == POOL
     assert kwh.carried_host(conn, tid, "/somewhere/else") is None
     assert kwh.carry_path_shared(conn, other, path)
@@ -928,6 +931,325 @@ def test_a_carry_the_events_do_not_settle_is_listed_and_not_written(home, conn, 
         assert kws.carry_shared(conn, asker, at)
     assert len(_fallbacks(caplog)) == 4   # the newer carry of the third card has its row, so its path is held
     assert kws.backfill(conn, apply=True)["undecided"] == done["undecided"]
+
+
+def _all_rows(conn, *without):
+    return [w for w in kws._select(conn, "ORDER BY id", ()) if w.owner_task_id not in without]
+
+
+def _works_at(conn, tmp_path, path, host, name="beta"):
+    """Another card that has worked in its own directory at the same path on ``host``."""
+    tid, _ = _card(conn, tmp_path, name)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, tid))
+    _run(conn, tid, host)
+    return tid
+
+
+@pytest.mark.parametrize("state", ["live", "held"])
+def test_a_removal_leaves_another_card_s_row_on_another_host(home, conn, tmp_path, state):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    other = _works_at(conn, tmp_path, path, OTHER)
+    kws.set_state(conn, kws._own(conn, other)[0].id, state)
+    rec.switch(home, workspaces="off")
+    _carry(conn, tid, path, OTHER)   # told by its event only
+    rec.switch(home, workspaces="on")
+    before = kws._own(conn, other)
+    kws.removed(conn, tid, POOL, path)
+    assert kws._own(conn, other) == before and before[0].state == state
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "gone")]
+    kws.removed(conn, tid, OTHER, path)   # the row there is of a card that gave it nothing
+    assert kws._own(conn, other) == before
+
+
+@pytest.mark.parametrize("leaves_by", ["drop", "transfer", "update"])
+def test_a_run_after_the_removal_counts_when_the_directory_was_given_away(home, conn, tmp_path, leaves_by):
+    rec.switch(home, workspaces="on")
+    parent, path, _ = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    kws.removed(conn, child, POOL, path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    _run(conn, parent, POOL)   # in its fresh directory: says nothing of the one that was removed
+    assert not kws.carry_shared(conn, asker, path)
+    rec.switch(home, workspaces="off")
+    _run(conn, child, POOL)   # the files are there again
+    if leaves_by == "drop":
+        assert kcont.drop_origin(conn, child, actor="op", files=[])
+    elif leaves_by == "transfer":
+        kb.create_task(conn, title="last", assignee="worker", continues=child)
+    else:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET origin_host = NULL, workspace_path = '/elsewhere' WHERE id = ?", (child,))
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws.carry_shared(conn, asker, path)
+
+
+def test_a_backfill_does_not_bring_back_a_directory_that_was_used_in_off_before_its_removal(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, POOL, path)
+    assert tid in kws.backfill(conn, apply=True)["kept"] and not kws.carry_shared(conn, asker, path)
+
+
+def test_a_giver_opened_again_without_its_directory_still_leads_to_the_taker_s_files(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path, _ = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    kws.removed(conn, child, POOL, path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    ran = _run(conn, child, POOL)
+    assert kcont.drop_origin(conn, child, actor="op", files=[])
+    _close(conn, parent)
+    fresh = Path(kb.get_task(conn, parent).workspace_path)
+    if fresh.exists():
+        fresh.rmdir()
+    assert kb.reopen_task(conn, parent, actor="op", reason="again")[0]
+    assert kb.get_task(conn, parent).workspace_path is None
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path) and kws.last_run_at(conn, parent, path) == (True, ran)
+    kws.backfill(conn, apply=True)
+    assert kws.carry_shared(conn, asker, path)
+
+
+def test_a_removal_leaves_the_giver_s_row_on_another_host(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path = _card(conn, tmp_path)
+    _run(conn, parent, POOL)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    _carry(conn, child, path, OTHER)
+    rec.switch(home, workspaces="on")
+    before = kws._own(conn, parent)
+    kws.removed(conn, child, OTHER, path)
+    assert kws._own(conn, parent) == before and before[0].state == "live"
+    assert _rows(conn, child) == [("studio", path, "moved"), (OTHER, path, "gone")]
+    assert not kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)   # this one goes by the transfer, on every host
+    assert (POOL, path, "live") in _rows(conn, child) and (OTHER, path, "live") not in _rows(conn, child)
+    assert not kws.backfill(conn, apply=True)["repaired"]
+
+
+@pytest.mark.parametrize("dropped_in", ["on", "off"])
+def test_a_backfill_does_not_bring_back_a_dropped_directory_that_was_removed(home, conn, tmp_path, dropped_in):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)
+    rec.switch(home, workspaces=dropped_in)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, POOL, path)
+    for _ in range(2):
+        assert not kws.carry_shared(conn, asker, path)
+        assert not [r for r in _rows(conn, tid) if r[1] == path and r[2] not in ("moved", "gone")]
+        kws.backfill(conn, apply=True)
+
+
+@pytest.mark.parametrize("why", ["taken", "dropped", "given", "older", "broken"])
+def test_the_removal_ends_a_carry_that_the_backfill_lists_as_undecided(home, conn, tmp_path, why):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    remover, other = tid, None
+    if why == "taken":
+        other = _works_at(conn, tmp_path, path, POOL)
+    elif why == "dropped":
+        assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    elif why == "given":
+        remover = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+    elif why == "older":
+        _carry(conn, tid, path, OTHER)
+    else:
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "continues", {"parent": "t_gone"})
+            conn.execute("UPDATE task_runs SET host = ? WHERE task_id = ?", (POOL, tid))
+    rec.switch(home, workspaces="on")
+    if other:
+        kws._seed(conn, kws.replay(conn, other))
+    theirs = kws._own(conn, other)
+
+    def listed():
+        return [x for x in kws.backfill(conn, apply=False)["undecided"] if f"{tid} carried={POOL}" in x]
+    assert listed() and kws.carry_shared(conn, asker, path)
+    kws.removed(conn, remover, POOL, path)
+    assert not listed() and kws._own(conn, other) == theirs
+    assert not [c for c in kws._own_no_row(conn, tid) if c.host == POOL]
+    if other:   # held for as long as that card has its row there
+        assert kws.carry_shared(conn, asker, path)
+        kws.set_state(conn, theirs[0].id, "gone")
+    elif why == "older":   # by the newer carry
+        kws.removed(conn, tid, OTHER, path)
+    assert not kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert not kws.carry_shared(conn, asker, path)
+    if why != "dropped":   # that card works elsewhere now
+        rec.switch(home, workspaces="off")
+        _run(conn, remover, POOL)   # there are files again
+        rec.switch(home, workspaces="on")
+        assert kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("host", [None, POOL])
+def test_a_backfill_does_not_write_the_row_of_a_card_that_shares_the_directory(home, conn, tmp_path, host):
+    rec.switch(home, workspaces="on")
+    tid, path = _card(conn, tmp_path)
+    other = _works_at(conn, tmp_path, path, host)
+    rec.switch(home, workspaces="off")
+    run_id = _run(conn, tid, host)
+    rec.switch(home, workspaces="on")
+    before = kws._own(conn, other)
+    assert len(kws.backfill(conn, apply=True)["written"]) == 1 and kws._own(conn, other) == before
+    assert [(w.state, w.holder_run_id) for w in kws._own(conn, tid)] == [("moved", run_id)]
+    assert kws.differences(conn, tid) == [] and tid in kws.backfill(conn, apply=True)["kept"]
+
+
+def _at_its_path_again(conn, tid, path):
+    """The card was opened again without its fresh directory, and its default scratch path is the one it gave away."""
+    fresh = Path(kb.get_task(conn, tid).workspace_path)
+    if fresh.exists():
+        fresh.rmdir()
+    _close(conn, tid)
+    assert kb.reopen_task(conn, tid, actor="op", reason="again")[0]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, tid))
+
+
+@pytest.mark.parametrize("gives_again", [False, True])
+def test_a_giver_back_at_its_old_path_still_leads_to_the_taker_s_files(home, conn, tmp_path, gives_again):
+    rec.switch(home, workspaces="on")
+    parent, path, ran = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    kws.removed(conn, child, POOL, path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    _run(conn, child, POOL)
+    assert kcont.drop_origin(conn, child, actor="op", files=[])
+    _at_its_path_again(conn, parent, path)
+    assert kws.last_run_at(conn, parent, path) == (True, ran)   # its own, as before
+    if gives_again:
+        kb.create_task(conn, title="second", assignee="worker", continues=parent)
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws.carry_shared(conn, asker, path)
+
+
+def test_a_removal_told_by_its_event_alone_does_not_hide_another_card_s_files(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, POOL, path)
+    assert not kws.carry_shared(conn, asker, path)
+    other = _works_at(conn, tmp_path, path, POOL)
+    assert _rows(conn, other) == [(POOL, path, "live")] and kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert _rows(conn, other) == [(POOL, path, "live")] and kws.carry_shared(conn, asker, path)
+    kws.removed(conn, other, POOL, path)   # and that ends with its own removal
+    assert _rows(conn, other) == [(POOL, path, "gone")] and not kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert not kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("leaves_by", ["drop", "transfer"])
+@pytest.mark.parametrize("before", ["nothing", "a removal"])
+def test_a_backfill_knows_a_removal_that_only_its_event_tells(home, conn, tmp_path, leaves_by, before):
+    rec.switch(home, workspaces="off" if before == "nothing" else "on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    if before == "a removal":
+        kws.removed(conn, tid, POOL, path)
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)
+    if leaves_by == "drop":
+        assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    else:
+        tid = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+        _run(conn, tid, POOL)
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.removed(conn, tid, POOL, path)
+    for _ in range(2):
+        assert not kws.carry_shared(conn, asker, path)
+        assert kws._at(conn, POOL, path) is None and kws.bound_to(conn, tid, path) != POOL
+        kws.backfill(conn, apply=True)
+    rec.switch(home, workspaces="off")   # files that came after the removal are not hidden by it
+    if leaves_by == "transfer":
+        _run(conn, tid, POOL)
+        rec.switch(home, workspaces="on")
+        kws.backfill(conn, apply=True)
+        assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
+
+
+STEPS = ("carry", "transfer", "removal", "run")
+
+
+@pytest.mark.parametrize("order", itertools.permutations(STEPS), ids="-".join)
+def test_the_rows_say_what_is_on_disk_in_every_order(home, conn, tmp_path, monkeypatch, order):
+    """Each order with the switch off for one step. ``near``: all of it on one host. ``far``: the directory removed is
+    the first of two carries, and the second goes to a host where another card works at the same path. The files on
+    disk are never denied. A path is held without files only where nothing recorded the removal (it was in ``off``) or
+    where the backfill lists its carry as undecided, and only there an event must answer. No row is written of a card
+    that did not give its directory away."""
+    wrong, giver, seed = [], {}, kws._seed
+
+    def checked(what, task_id, call):
+        before = _all_rows(conn, task_id, giver.get(task_id))
+        out = call()
+        if _all_rows(conn, task_id, giver.get(task_id)) != before:
+            wrong.append((what, "wrote another card's row"))
+        return out
+    monkeypatch.setattr(kws, "_seed", lambda c, seen, *a: checked(at, seen.task_id, lambda: seed(c, seen, *a)))
+    for at in itertools.product(("near", "far"), STEPS):
+        layout, off = at
+        rec.switch(home, workspaces="on")
+        holder, path = _card(conn, tmp_path, "-".join(at))
+        _run(conn, holder, None)
+        to, disk = POOL, set()   # the carried directories that are there
+        if layout == "far":
+            _works_at(conn, tmp_path, path, OTHER)
+            _carry(conn, holder, path)
+            to, disk = OTHER, {POOL}
+        carried = set(disk)
+        for step in order:
+            rec.switch(home, workspaces="off" if step == off else "on")
+            if step == "carry":
+                _carry(conn, holder, path, to)
+                carried.add(to)
+                disk.add(to)
+            elif step == "transfer":
+                child = kb.create_task(conn, title="child", assignee="worker", continues=holder)
+                giver[child], holder = holder, child
+            elif step == "removal":
+                before = [w for w in _all_rows(conn, holder) if w.host != POOL]
+                checked(at, holder, lambda: kws.removed(conn, holder, POOL, path))
+                if [w for w in _all_rows(conn, holder) if w.host != POOL] != before:
+                    wrong.append((at, "a removal wrote another card's row on another host"))
+                disk.discard(POOL)
+            else:
+                _run(conn, holder, to)
+                disk.add(to)
+        rec.switch(home, workspaces="on")
+        there, asker = bool(disk & carried), _card(conn, tmp_path, "gamma")[0]
+        first = kws.carry_shared(conn, asker, path)
+        undecided = any(f"path={path} " in line for line in kws.backfill(conn, apply=True)["undecided"])
+        for answer in (first, kws.carry_shared(conn, asker, path)):
+            if answer != there and (there or not (off == "removal" or undecided)):
+                wrong.append((at, f"on disk {there}, answer {answer}"))
+        if kws.carried_by_another(conn, asker, path) != answer and not undecided:
+            wrong.append((at, "only an event answers after the backfill"))
+    assert not wrong
 
 
 @pytest.mark.parametrize("backfilled", [False, True])

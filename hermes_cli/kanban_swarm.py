@@ -87,10 +87,7 @@ def _activate_root_inline(
         """
         UPDATE tasks
            SET status       = 'done',
-               completed_at = ?,
-               claim_lock   = NULL,
-               claim_expires= NULL,
-               worker_pid   = NULL
+               completed_at = ?
          WHERE id = ?
            AND status = 'blocked'
         """,

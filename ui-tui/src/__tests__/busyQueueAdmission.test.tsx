@@ -78,7 +78,7 @@ function mount(busyInputMode: 'queue' | 'interrupt' | 'steer' = 'queue', cancel:
       appendMessage: noop,
       composerActions: { ...queue, isRowData: () => false, prependQueue: queue.prependQ, takeQueue: queue.takeQ, removeQueue: queue.removeQ,
         pushHistory: noop, clearIn: noop } as any,
-      composerRefs: { queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
+      composerRefs: { inputBufRef: { current: [] }, queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
       composerState: { input: '', inputBuf: [], completions: [] } as any,
       gw, setLastUserMsg: noop, slashRef: { current: () => true },
       submitRef: { current: noop }, sys: noop
