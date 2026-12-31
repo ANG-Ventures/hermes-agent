@@ -160,9 +160,8 @@ def _session_key_or_err(rid, session, module: str, label: str):
 
 def _user_turn_indices(session):
     """(history, indices of user-originated turns) minus ephemeral scaffolding. Call under history_lock."""
-    is_user = _tools_mod("session_rules.turns").user_originated_turn_view
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    return history, [i for i, m in enumerate(history) if is_user(m) is not None]
+    return history, _tools_mod("session_rules.origin").user_indices(history)
 
 
 def _rewind_prelude(rid, session, cmd: str, empty_msg: str):
@@ -1274,7 +1273,7 @@ def _(rid, params: dict, session) -> dict:
                              safe=not file_path and params.get("all") is not True)
         if result.get("success") and not file_path:
             removed = 0
-            with session["history_lock"]:
+            with session["history_lock"], _tools_mod("session_rules.origin").reader_batch(session.get("profile_home")):
                 history, user_indices = _user_turn_indices(session)
                 # Not a turn /undo kept: only one that made or followed this checkpoint.
                 if _tools_mod("agent.checkpoints.undo_hint").rollback_rewinds_newest_turn(history, user_indices, taken):

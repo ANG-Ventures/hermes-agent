@@ -308,6 +308,9 @@ CASES = {
     "owner reach request list → python + frontend": (
         ["gateway/owner_reach_requests.py"], _lanes(python=True, frontend=True, scan=True),
     ),
+    "Hermes's SSH marker programs → python + frontend": (
+        ["hermes_cli/gateway_connections_ssh_programs.py"], _lanes(python=True, frontend=True, scan=True),
+    ),
     # tests-js/desktop-build-cache-inputs.test.mjs checks the key owner against the Node graph.
     "desktop cache key owner → python + frontend": (
         ["scripts/ci/desktop_build_cache.py"], _lanes(python=True, frontend=True, scan=True),

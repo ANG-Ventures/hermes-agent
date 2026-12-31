@@ -490,7 +490,7 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
                     if mode == "on":
                         return scope, task.created_at
                     if set(scope) != set(kb.card_declared_scope(task.body)[0]):
-                        _log.warning("records.attrs shadow: scope_path differs for %s", task_id)
+                        attrs.differs("scope_path", task_id)
         finally:
             conn.close()
     except Exception as exc:  # board unreachable: measure without card context

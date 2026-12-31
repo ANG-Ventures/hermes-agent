@@ -47,8 +47,8 @@ class RewindOutcome:
 
 
 def _user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    from session_rules.turns import user_originated_turn_view
-    return [i for i, m in enumerate(messages) if user_originated_turn_view(m) is not None]
+    from session_rules.origin import user_indices
+    return user_indices(messages)
 
 
 def _comparison_content(message: dict[str, Any]) -> Any:

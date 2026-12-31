@@ -24,11 +24,10 @@ from typing import Any, Dict, List, Optional
 def _user_turn_indices(history: list) -> list[int]:
     """Indices of *real* user turns: excludes ephemeral scaffolding, display_kind timeline
     rows and compaction handoffs — the same predicate as resume turn counting."""
-    from session_rules.turns import user_originated_turn_view, _is_ephemeral_scaffolding
+    from session_rules.origin import user_indices
+    from session_rules.turns import _is_ephemeral_scaffolding
 
-    return [
-        i for i, m in enumerate(history)
-        if not _is_ephemeral_scaffolding(m) and user_originated_turn_view(m) is not None]
+    return [i for i in user_indices(history) if not _is_ephemeral_scaffolding(history[i])]
 
 
 def _is_gateway_store(store) -> bool:

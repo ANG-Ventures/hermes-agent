@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator, Optional, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar
 
 from hermes_cli import record_switch
 
@@ -411,6 +411,16 @@ def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any
     return dict(row) if row is not None else None
 
 
+def typed(cls: type[T], names: Iterable[str], row: Iterable[Any], **extra: Any) -> T:
+    """One row of a ``SELECT *`` as ``cls``. Builds of different age share a board, and the newest one adds its columns
+    when it opens it: a column ``cls`` does not have is left out."""
+    values = dict(zip(names, row))
+    if dataclasses.is_dataclass(cls):
+        known = {f.name for f in dataclasses.fields(cls)}
+        values = {name: value for name, value in values.items() if name in known}
+    return cls(**values, **extra)
+
+
 def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]:
     """``cls`` rows (the table's columns plus ``board``) from every board. ``tail`` is the SQL after the table name."""
     from hermes_cli import kanban_db as kb
@@ -426,7 +436,7 @@ def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]
                 continue   # an abandoned board directory with no card has no record either
             cur = conn.execute(f"SELECT * FROM {table} {tail}", args)
             names = [c[0] for c in cur.description]
-            out += [cls(**dict(zip(names, row)), board=slug) for row in cur]
+            out += [typed(cls, names, row, board=slug) for row in cur]
     return out
 
 

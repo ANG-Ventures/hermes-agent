@@ -191,6 +191,7 @@ def _run_script(home: Path) -> tuple[list, dict]:
         for row in out["rows"][table]:
             if "boottime" in row:
                 row["boottime"] = row["boottime"] is not None
+            row.pop("line_id", None)                                  # random, one per event
     return out, ids
 
 

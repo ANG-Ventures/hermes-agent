@@ -9,6 +9,7 @@ part of a refused text.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,6 +20,8 @@ from hermes_cli import kanban_db as kb
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
 OVER_CAP, BODY_OVER_CAP = "linear_comment_over_cap", "linear_body_over_cap"
+# A refusal of the card's own title or body that only an edit or a release ends; unreadable secret stores pass by themselves.
+_TEXT_REFUSED = re.compile(r"card \S+: (egress:(?!secret_store_unreadable:)[a-z_]+:(?:title|body))")
 
 
 @dataclass(frozen=True)
@@ -101,12 +104,15 @@ def body_over_cap(conn: sqlite3.Connection, card: str, settings: dict) -> Option
     return (len(form), lt.text_cap("body", *size)) if lt.over_cap("body", form, *size) else None
 
 
-def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
-    """The unsent body of ``card`` is over the cap, and a claim waits for it: the card's own or that of an open child."""
-    if body_over_cap(conn, card, settings) is None:
-        return False
+def claim_waits(conn: sqlite3.Connection, card: str) -> bool:
+    """``card`` may still be claimed, or an open child needs it for its own claim."""
     waiting = [card, *(child for child in kb.child_ids(conn, card) if card in kb.gating_parents(conn, child))]
     return any((task := kb.get_task(conn, tid)) and task.status not in CLOSED for tid in waiting)
+
+
+def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
+    """The unsent body of ``card`` is over the cap, and a claim waits for it: the card's own or that of an open child."""
+    return body_over_cap(conn, card, settings) is not None and claim_waits(conn, card)
 
 
 def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
@@ -276,3 +282,44 @@ class _Reader:
         from hermes_cli.kanban_linear_say import utc
         code, at = linear_last_claim_refusal(self.conn, card)
         return Hold(code, _CLAIM_TEXT[code], f"last claim {utc(at)}") if code in _CLAIM_TEXT else None
+
+
+# --- closed cards ---------------------------------------------------------------------------------------------------
+
+def _refused_now(conn: sqlite3.Connection, transport: Any, card: str, field: str) -> bool:
+    """Egress refuses ``field`` of ``card`` as of now. False while the secret stores cannot be read: the flush repeats a
+    remembered refusal then, also of a text the operator released since."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_transport as lt
+    try:
+        return field in {f for f, *_ in transport.refused_texts("card", card, cap._state(conn, "card", card), True)}
+    except lt.TransportRefused:
+        return False
+
+
+def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
+    """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
+    while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
+    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does; another card that
+    only waited to send links to such a one has no line (''): those links are out of scope too. A card that waits for one
+    still in scope keeps its pending line, which names the link. So does a card whose refusal does not stand now
+    (:func:`_refused_now`): the next sync tries it again."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
+    lines, gone = {}, set()
+    for card, out in outs.items():
+        refused = _TEXT_REFUSED.fullmatch(out.reason) if out.status == lo.PENDING else None
+        if not refused or claim_waits(conn, card):
+            continue
+        with lo.board_sync_lock(conn), sr.one_store_reading():
+            if not _refused_now(conn, transport, card, refused[1].rpartition(":")[2]):
+                continue
+            no_issue = bool(lo._unsent_refusal(conn, transport, card))
+            with lo._txn(conn):
+                left_out = no_issue and not claim_waits(conn, card) and cap.linear_leave_out(conn, card)
+        if left_out:
+            gone.add(card)
+        lines[card] = f"closed: {card} is not sent ({refused[1]}): " + (
+            "it has no issue in Linear and is out of scope now; a reopen takes it back in" if left_out else
+            "it has no issue in Linear" if no_issue else "its issue in Linear stays as last sent") + "\n"
+    behind = [card for card, out in outs.items() if out.status == lo.PENDING and out.reason.startswith("link ") and all(
+        kind == "link" and key.partition(">")[2] in gone for kind, key, _ in lo.unconfirmed(conn, card))] if gone else []
+    return {**lines, **dict.fromkeys(behind, "")}

@@ -77,7 +77,9 @@ async def admit_message(authority, event):
         if exc.reason == 'runtime_draining' and runner._draining:
             # A restart's after-turn wait or a stop refused it before commit: the same notice the
             # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
-            from gateway.drain_notice import drain_notice
+            from gateway.drain_notice import carry_silently, drain_notice
+            if await carry_silently(runner, event, runner._session_key_for_source(event.source)):
+                return None
             return drain_notice(runner, event, 'drain_rejected_new_work')
         if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
             # The provider id is already admitted with other content (a redelivery of the same message
@@ -206,13 +208,16 @@ def require_no_external_drain(authority, ref, first):
 
 def resume_paused_drains(runner):
     """A restart was called off or an external drain lifted, and the other is not on: messages whose drain exited
-    for it are answered now, not at the chat's next message. No-op for a profile that is being retired."""
+    for it, or that were kept without a word meanwhile, are answered now, not at the chat's next message. No-op
+    for a profile that is being retired."""
+    from gateway.drain_notice import replay_carried
     from gateway.session_authorities import serving_authorities
     for authority in serving_authorities(runner):
         paused, authority.paused_by_drain = authority.paused_by_drain, {}
         for session_id, ref in paused.items():
             if session_id in authority.sessions:
                 authority._schedule(ref)
+    replay_carried(runner)
 
 
 def cancel_owed_reply(authority, route):
@@ -442,6 +447,9 @@ def pause_notice(authority, ref, reason):
         runner = getattr(authority, 'runner', None)
         if getattr(runner, '_external_drain_active', False) and not getattr(runner, '_draining', False):
             return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
+        from gateway.drain_notice import restart_notices_off
+        if getattr(runner, '_draining', False) and restart_notices_off(runner, live.source):
+            return None
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
         # Transient: queued behind work already running on this conversation (a worker execution).
@@ -515,8 +523,7 @@ async def _execute_claimed(authority, ref, row):
     else:
         from gateway.session_ingress_media import restore_attachments
         text = row['payload']['text']
-        # The session may have opened before its chat was known to be shared: a wake came first, somebody joined.
-        source = inbound_record.share_as_stored(authority.runner, live.source)
+        source = await inbound_record.client_source(authority.runner, live)
         writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(source, text)
         event = MessageEvent(text=text, source=source, message_id=row['admission_id'],
                              **restore_attachments(row['payload']), **writers)

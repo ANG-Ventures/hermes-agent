@@ -158,6 +158,7 @@ When you want a job to *stay* on a model:
 ```bash
 hermes cron edit <job_id> --pin                                   # lock the current main model onto one job
 hermes cron edit <job_id> --provider <provider> --model <model>   # pin an explicit model
+hermes cron edit <job_id> --provider claude-alx-7 --model <model> --pin-sub "<reason>"   # one Claude seat: say why
 hermes cron edit <job_id> --unpin                                 # follow the main model again
 hermes config set cron.model <model>                              # every unpinned job, without touching chat
 ```

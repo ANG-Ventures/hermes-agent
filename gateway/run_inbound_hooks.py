@@ -20,7 +20,7 @@ import sys
 from typing import Optional, Tuple
 
 from agent.i18n import t
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice
 from gateway.platforms.event import MessageEvent
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
@@ -316,6 +316,8 @@ class GatewayInboundHooksMixin:
                 or self._queue_during_drain_enabled(self._effective_busy_input_mode(source))
             ):
                 await self._preserve_followup_across_restart(route, event, None)
+                return True, None, command
+            if await carry_silently(self, event, route):
                 return True, None, command
             notice = drain_notice(self, event, "drain_rejected_new_work")
             if notice is None:

@@ -305,7 +305,7 @@ _CATEGORY_MERGE: dict[str, str] = {
     "connections": "agent",
     "auth": "security",
     # `fallback.*` knobs (min_switch_reset_seconds, no_first_byte_budget_seconds,
-    # still_waiting_notice_seconds) fold into the agent tab.
+    # still_waiting_notice_seconds, context_rejection_fallback) fold into the agent tab.
     "fallback": "agent",
 }
 

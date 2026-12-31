@@ -393,7 +393,9 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
     gateway/dashboard, and a writer here would take its write lock per RPC. Mirrors
-    hermes_cli.web_routers.profiles._read_profile_db."""
+    hermes_cli.web_routers.profiles._read_profile_db. Its readers follow that profile's
+    ``records.message_origin``."""
+    from session_rules.origin import reader_batch
     profile = (params.get("profile") or "").strip() or None if isinstance(params, dict) else None
     # Launch/own profile → the shared _get_db() handle (left open); another profile → a dedicated
     # handle closed below (app-global remote mode). db is None when unavailable.
@@ -418,7 +420,8 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
             logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
             db, owns = None, False
     try:
-        yield db
+        with reader_batch(profile_home):
+            yield db
     finally:
         if owns and db is not None:
             with contextlib.suppress(Exception):
@@ -921,10 +924,12 @@ def _load_cfg() -> dict:
     canon) minus the DEFAULT_CONFIG merge — callers treat a missing key as "unset", so merging would break
     ``_load_cfg() == {}`` sentinels. Fail-open to ``{}``. Never pass the result to ``_save_cfg`` (use
     ``_load_cfg_raw()``)."""
-    with contextlib.suppress(Exception):
+    from hermes_cli.config_read_errors import FailedConfigRead
+    try:
         from hermes_cli.config_effective import load_user_config_effective
         return load_user_config_effective(_active_config_path())
-    return {}
+    except Exception as exc:  # health: allow BLE001 -- fail-open, marked for a caller that keeps what it read
+        return FailedConfigRead(error=exc)
 
 
 def _save_cfg(cfg: dict):
@@ -3480,15 +3485,15 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
+    from session_rules.origin import reader_batch
     from session_rules.turns import withheld_prompt_text
     from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
     messages = []
     tool_call_args = {}
-    for m in history:
-        if not isinstance(m, dict):
-            continue
-        m = project_compaction_message_for_display(m)
+    with reader_batch(profile_home):
+        shown = [project_compaction_message_for_display(m) for m in history if isinstance(m, dict)]
+    for m in shown:
         if m is None:
             continue
         role = m.get("role")

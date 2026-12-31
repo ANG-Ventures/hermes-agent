@@ -525,7 +525,7 @@ class _Resume:
     to close (handler ``finally``) until handed to the hydration worker or the agent."""
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
-    persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
+    persistence = profile_home = None  # the storage handle beside ``db``, released by the handler unless handed on
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -584,7 +584,7 @@ class _Resume:
 
     def child_history(self, repair: bool) -> list:
         """The child's OWN conversation (no ancestors), row ids included."""
-        return _resume_child_history(self.persistence, self.target, repair=repair)
+        return _resume_child_history(self.persistence, self.target, repair=repair, home=self.profile_home)
 
     def messages(self, display: list) -> list:
         return [] if self.omit_messages else _history_to_messages(
@@ -602,7 +602,7 @@ class _Resume:
         necessary also discarded the busy-queue, so retire never-drained accept rows (#125577)
         here — with #128508 the reopen no longer runs on this path and the marked row would stay
         active and visible until the next send."""
-        return _resume_read_history(self.persistence, self.target, omit_messages=self.omit_messages)
+        return _resume_read_history(self.persistence, self.target, omit_messages=self.omit_messages, home=self.profile_home)
 
 
 def _find_live_unpersisted(needle: str, home) -> str:

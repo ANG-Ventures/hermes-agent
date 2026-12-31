@@ -76,13 +76,11 @@ def test_timeout_row_then_walk(board, monkeypatch, state, sha, expected):
 
 
 def test_no_empty_on_read_failure(board):
-    c, tid, home = board
+    c, tid, _ = board
     c.execute('DROP TABLE card_prs')
     c.commit()
-    for mode in ('on', 'shadow'):
-        boards.switch(home, prs=mode)
-        with pytest.raises(records.RecordsUnreadable):
-            dispatch.timed_out_handback_pr(c, tid, 1)
+    with pytest.raises(records.RecordsUnreadable):
+        dispatch.timed_out_handback_pr(c, tid, 1)
 
 
 def test_row_only_requeue_consumed_once(board):
@@ -160,7 +158,10 @@ def test_parked_successor_guards_bind_without_ownership(board, monkeypatch):
     targets = [{'closed': str(OTHER), 'successor': str(OWN), 'token': 'SUPERSEDED-BY'}]
     assert successors.park(c, tid, targets, own_prs=[str(OTHER)])
     assert prs.implementer_card(REPO, 22).task_id == owner
-    assert kb._routed_own_prs(c, tid) == []
+    assert kb._routed_own_prs(c, tid) == [str(OWN)]
+    with pytest.raises(op.RoutedPrOpenError):   # the card waits for the successor: another merged PR is no way past it
+        kb._enforce_routed_pr_survivor(c, tid, survivor_pr=f'{REPO}#33', survivor_ref=None, abandon_routed_pr=None,
+                                       query_fn=lambda _, n: {'state': 'MERGED' if n == 33 else 'OPEN'})
     monkeypatch.setattr(op, '_default_query', lambda: lambda *_: {'state': 'MERGED'})
     monkeypatch.setattr('hermes_cli.kanban_pr_acceptance_store.collect_acceptance',
                         lambda *_args, **_kwargs: pytest.fail('unrelated PR reached receipt collection'))

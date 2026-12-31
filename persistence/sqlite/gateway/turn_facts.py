@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import sqlite3
 import time
 
 from persistence.authority.admissions import QueuedRow, moved_places, overtakes_hold
@@ -37,6 +38,34 @@ def best_effort(conn, what, write):
                    what, exc, write_failures, exc_info=write_failures == 1)
     conn.execute("RELEASE turn_facts")
     return answer
+
+
+#: Queue reads that ran without ``admission_facts``; the first is logged as a warning.
+read_failures = 0
+
+#: What every queue read joins. All name the same columns, so a lost one fails them all and they agree on the order: a
+#: claim checks the head and the batch in separate reads, and two orders would refuse the same batch forever.
+_FACTS = "(SELECT admission_id, author_kind, coalesce_key, rank FROM admission_facts)"
+#: What stands in for it while it cannot be read: no row has facts, as with the switch off.
+_NO_FACTS = "(SELECT NULL AS admission_id, NULL AS author_kind, NULL AS coalesce_key, NULL AS rank WHERE 0)"
+
+
+def with_facts(read):
+    """``read(facts)``'s answer, *facts* being what a queue read joins for who wrote each row. A lost or misshapen table
+    costs the queue its order (it runs as admitted), never its claims. *read* fetches all it needs before it returns.
+    A damaged page is the file's problem, not this table's: it is raised, and the store halts its writes on it."""
+    global read_failures
+    try:
+        return read(_FACTS)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:  # that is "no such table" or "no such column"
+            raise
+        answer = read(_NO_FACTS)  # raises when the queue itself is what cannot be read
+        read_failures += 1
+        logger.log(logging.WARNING if read_failures == 1 else logging.DEBUG,
+                   "Queue read without who wrote its rows, in admission order: %r; %d since this process started, "
+                   "later ones log at debug", exc, read_failures, exc_info=read_failures == 1)
+        return answer
 
 
 def initialize(conn):
@@ -109,18 +138,24 @@ def prune(conn, cutoff):
 
 
 #: One session's queued rows ``a`` with their facts ``f`` (NULL for a row admitted without any).
-QUEUED = """FROM session_admissions a LEFT JOIN admission_facts f USING(admission_id)
-            WHERE a.status='queued' AND a.target_session_id=?"""
+_QUEUED = """FROM session_admissions a LEFT JOIN {facts} f USING(admission_id)
+             WHERE a.status='queued' AND a.target_session_id=?"""
 #: ``persistence.authority.admissions.claim_order`` in SQL.
-CLAIM_ORDER = """ORDER BY a.intent='redirect' DESC, COALESCE(f.author_kind, 'person')!='person',
+_CLAIM_ORDER = """ORDER BY a.intent='redirect' DESC, COALESCE(f.author_kind, 'person')!='person',
                  COALESCE(f.rank, a.seq), a.seq"""
 
 
 def queued_rows(conn, session_id):
     """The session's queued rows in claim order."""
-    return [QueuedRow(*row) for row in conn.execute(
-        f"SELECT a.admission_id, a.request_id, a.intent, a.seq, f.author_kind, f.coalesce_key, f.rank {QUEUED} {CLAIM_ORDER}",
-        (session_id,))]
+    return with_facts(lambda facts: [QueuedRow(*row) for row in conn.execute(
+        "SELECT a.admission_id, a.request_id, a.intent, a.seq, f.author_kind, f.coalesce_key, f.rank "
+        f"{_QUEUED.format(facts=facts)} {_CLAIM_ORDER}", (session_id,))])
+
+
+def queue_head(conn, session_id):
+    """The whole row a claim takes first, or None."""
+    return with_facts(lambda facts: conn.execute(
+        f"SELECT a.* {_QUEUED.format(facts=facts)} {_CLAIM_ORDER} LIMIT 1", (session_id,)).fetchone())
 
 
 def set_places(conn, places):
@@ -165,9 +200,11 @@ class SQLiteTurnFacts:
         return self._write(lambda conn: _move(conn, admission_id, before))
 
     def queued_with_key(self, *, session_id, coalesce_key):
-        rows = self._read(f'SELECT a.admission_id {QUEUED} AND f.coalesce_key=? {CLAIM_ORDER} LIMIT 1',
-                          (session_id, coalesce_key))
-        return rows[0][0] if rows else None
+        with translated(), self._store.holder(reacquire=False)._read_ctx(reopen=False) as conn:
+            row = with_facts(lambda facts: conn.execute(
+                f'SELECT a.admission_id {_QUEUED.format(facts=facts)} AND f.coalesce_key=? {_CLAIM_ORDER} LIMIT 1',
+                (session_id, coalesce_key)).fetchone())
+        return row[0] if row else None
 
     def stop(self, *, turn_id, cause, restart_id=None):
         return self._write(lambda conn: stop_turn(conn, turn_id=turn_id, cause=cause, restart_id=restart_id))

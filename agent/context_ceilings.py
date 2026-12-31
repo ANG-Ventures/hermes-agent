@@ -10,15 +10,23 @@ the model metadata cache: it is an observation, not the model's window.
 The endpoint is the fallback entry's DECLARED ``base_url`` ("" when it declares none): the walk
 reads it before resolving a client, and entries without one resolve the provider's default
 endpoint in this process, so they share it.
+
+The PINNED route's refusal is kept apart (t_8a1c8709), per conversation: 17 turns in a row on
+claude-duet each paid one refused call and one 30-60 s compression that removed nothing. Once a
+conversation's compression proved futile for its pinned route, its later turns start on the
+fallback until the conversation is compacted or the user picks a model.
 """
 
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from typing import Any, Optional
 
 _LOCK = threading.Lock()
 _CEILINGS: dict = {}
+_REFUSED: OrderedDict[str, set] = OrderedDict()  # conversation -> {(provider, model)}
+_REFUSED_MAX = 1024
 
 
 def _key(provider: Any, model: Any, base_url: Any) -> tuple:
@@ -53,6 +61,33 @@ def request_tokens(agent: Any) -> int:
                int(getattr(agent, "_context_rejected_tokens", 0) or 0))
 
 
+def remember_refusal(conversation: str, provider: Any, model: Any) -> None:
+    """``conversation`` (the compression-lineage root) cannot use this pinned route as it stands."""
+    if not conversation:
+        return
+    with _LOCK:
+        _REFUSED.setdefault(conversation, set()).add(_key(provider, model, None)[:2])
+        _REFUSED.move_to_end(conversation)
+        while len(_REFUSED) > _REFUSED_MAX:
+            _REFUSED.popitem(last=False)
+
+
+def any_refusals() -> bool:
+    """Cheap pre-check, so an ordinary turn never resolves its lineage root for this."""
+    return bool(_REFUSED)
+
+
+def refused(conversation: str, provider: Any, model: Any) -> bool:
+    with _LOCK:
+        return _key(provider, model, None)[:2] in _REFUSED.get(conversation, ())
+
+
+def forget_refusals(conversation: str) -> None:
+    with _LOCK:
+        _REFUSED.pop(conversation, None)
+
+
 def clear() -> None:
     with _LOCK:
         _CEILINGS.clear()
+        _REFUSED.clear()
