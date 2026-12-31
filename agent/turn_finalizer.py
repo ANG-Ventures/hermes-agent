@@ -191,7 +191,7 @@ def _stamp_unsaved(agent, result: dict, saved) -> None:
 
 def _resolve_budget_fallback(
     agent, *, final_response, api_call_count, interrupted, failed, messages, _turn_exit_reason,
-    _pending_verification_response, _pending_verification_response_previewed, logger,
+    _pending_verification_response, _pending_verification_response_previewed, logger, conversation_history=None,
 ) -> tuple[Any, Any, bool, Any]:
     """Iteration-budget exhaustion. Returns ``(final_response, _turn_exit_reason,
     preserved_verification_fallback, interrupted)``."""
@@ -232,7 +232,7 @@ def _resolve_budget_fallback(
                 from agent.interrupt_control import note_model_dispatch, note_model_response
                 # The summary request carries ``messages`` (including any staged steer) directly through
                 # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
-                note_model_dispatch(agent)
+                note_model_dispatch(agent, messages, conversation_history)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
                 for _row in messages[_pre_summary_len:]:
                     if _row.get("role") == "user":  # the summary request
@@ -787,7 +787,7 @@ def finalize_turn(
     agent._empty_response_retry_hint = None
     final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(
         agent, final_response=final_response, api_call_count=api_call_count,
-        interrupted=interrupted, failed=failed, messages=messages,
+        interrupted=interrupted, failed=failed, messages=messages, conversation_history=conversation_history,
         _turn_exit_reason=_turn_exit_reason,
         _pending_verification_response=_pending_verification_response,
         _pending_verification_response_previewed=_pending_verification_response_previewed,
