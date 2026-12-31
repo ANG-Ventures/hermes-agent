@@ -949,7 +949,7 @@ class _DiscordRestartRecoveryState(ConnectionOutageState, SeenChatsState):
                 except (TypeError, ValueError):
                     continue
         self._load_outage(data.get("connection_lost_ts"))
-        self._load_seen(data.get("seen"))
+        self._load_seen(data.get("seen"), time.time())
         raw_shutdown = data.get("shutdown_ts")
         if raw_shutdown is not None:
             try:
@@ -993,8 +993,8 @@ class _DiscordRestartRecoveryState(ConnectionOutageState, SeenChatsState):
             self._bound_locked()
         self._writer.schedule()
 
-    def flush(self, *, shutdown_ts: Optional[float] = None) -> None:
-        """Force a durable write, optionally stamping the shutdown anchor.
+    def flush(self, *, shutdown_ts: Optional[float] = None) -> bool:
+        """Force a durable write, optionally stamping the shutdown anchor. False when it could not be written.
 
         Called on graceful shutdown so the latest map + the shutdown_ts anchor
         are on disk regardless of the coalescing window.  BLOCKING (fsync +
@@ -1007,6 +1007,8 @@ class _DiscordRestartRecoveryState(ConnectionOutageState, SeenChatsState):
             self._writer.flush()
         except Exception:
             logger.debug("[Discord] Failed to persist restart-recovery state", exc_info=True)
+            return False
+        return True
 
     def recent_channels(self, lookback_s: float, *, now: Optional[float] = None) -> list[str]:
         """Channel ids active within ``lookback_s`` of ``now``, newest-first."""
@@ -1640,9 +1642,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
             @self._client.event
             async def on_message(message: DiscordMessage):
-                adapter_self._note_heard(message)
-                await adapter_self._wait_for_resolved_usernames()
-                await adapter_self._dispatch_incoming_message(message)
+                await adapter_self._heard_message(message)
 
             @self._client.event
             async def on_message_edit(before: DiscordMessage, after: DiscordMessage):
@@ -5396,13 +5396,43 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         coerce_plaintext_gateway_command(event)
         return event.get_command()
 
-    def _note_heard(self, message: Any) -> None:
-        """Record a live message for the restart sweep, before any gate."""
-        self._restart_recovery.note_message(message)
-        if self._typed_command(message):
-            # No transcript will say it ran: on disk now, not with the batched write up to 10 s later, or a kill
-            # in between has the next start run it again.
+    def _note_heard(self, message: Any) -> bool:
+        """Record a live message for the restart sweep, before any gate. True when it is held as unfinished from
+        here on: the caller settles it when a gate refuses it. Never raises into the inbound path."""
+        try:
+            if not self._typed_command(message):
+                return self._restart_recovery.note_message(message)
+            # No transcript will say a command ran: on disk now, not with the batched write up to 10 s later, or a
+            # kill in between has the next start run it again.
+            self._restart_recovery.note_message(message, hold=False)
             asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+        except Exception:
+            logger.debug("[%s] could not record a heard message", self.name, exc_info=True)
+        return False
+
+    async def _heard_message(self, message: Any) -> None:
+        """A message Discord delivered live."""
+        held = self._note_heard(message)
+        await self._wait_for_resolved_usernames()
+        if not await self._dispatch_incoming_message(message) and held:
+            self._restart_recovery.settled([message.id])  # a gate refused it: no later start runs it
+
+    def adopt_inbound_memory(self, predecessor: Any) -> None:
+        """Before connecting in place of ``predecessor``: its restart-recovery record of this process carries over."""
+        earlier = getattr(predecessor, "_restart_recovery", None)
+        if isinstance(earlier, SeenChatsState):
+            self._restart_recovery.adopt(earlier)
+
+    def note_inbound_settled(self, event: Any, *, at_once: bool = True) -> None:
+        """The gateway is done with ``event``: intake consumed it with no transcript row (a typed answer to a
+        question, a typed approval), so it is on disk at once and no later start runs it again; or its turn ended
+        (``at_once`` False: the batched write will do, a transcript row says the same)."""
+        try:
+            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())]
+            if self._restart_recovery.settled(ids) and at_once:
+                asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+        except Exception:
+            logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
 
     def _apply_owner_only_visibility(self, tree) -> None:
         """Set default_member_permissions=0 on every registered slash command.

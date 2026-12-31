@@ -454,10 +454,10 @@ class DiscordStandin(StandinServer):
         """Get Channel Messages: an array from newest to oldest. ``after`` gives the ``limit`` messages directly
         AFTER that id (the oldest ones past it), which is what discord.py's forward paging relies on
         (``Messageable.history``: the newest id of a page is the next ``after``); ``before`` and no cursor give
-        the newest ``limit``."""
+        the newest ``limit``. A page holds at most 100."""
         rows = sorted((m for m in self.messages.values() if m["channel_id"] == p["channel_id"]),
                       key=lambda m: int(m["id"]))
-        limit = int(p.get("limit") or 50)
+        limit = min(int(p.get("limit") or 50), 100)
         if p.get("before"):
             rows = [m for m in rows if int(m["id"]) < int(p["before"])]
         if p.get("after"):

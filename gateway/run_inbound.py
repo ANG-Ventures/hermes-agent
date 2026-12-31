@@ -27,6 +27,7 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from gateway.platforms.helpers import note_inbound_settled
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -1448,9 +1449,7 @@ class GatewayInboundMixin(
             logger.debug("Skill command check failed (non-fatal): %s", e)
         return None
 
-    async def _hm_pending_reply_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str
-    ) -> Optional[str]:
+    async def _hm_pending_reply_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
         Only events that may control the gateway (``allow_gateway_control``) can answer them, never
         an admitted turn: it was offered here before its commit, or a slash command queued it."""
@@ -1462,11 +1461,12 @@ class GatewayInboundMixin(
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+        if _reply is not None:
+            note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return _reply
 
-    async def _hm_pre_turn_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
-    ) -> tuple[bool, Optional[str]]:
+    async def _hm_pre_turn_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str,
+                                      is_internal: bool) -> tuple[bool, Optional[str]]:
         """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
         intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
         a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
