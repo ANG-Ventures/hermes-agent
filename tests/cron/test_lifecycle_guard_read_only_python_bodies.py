@@ -44,9 +44,19 @@ def test_command_line_around_a_reading_body(refused, before, owner, after):
     "from pathlib import Path\np = '{f}'\nprint(Path(p).read_text())\n",
     "t = open('{f}').read()\nprint(t[t.index('a'):t.rfind('b')])\n",
     "import collections\nn = collections.Counter(open('{f}').read().split())\nn['x'] = 1\nprint(n.most_common(3))\n",
+    "import os\nprint(open('{f}').read().replace('a', 'b'), os.path.getsize('{f}'))\n",
 ])
 def test_reading_bodies(refused, body):
     assert not refused(_heredoc(body))
+
+
+def test_a_tab_stripped_reading_body(refused):
+    assert not refused("X=$(date); python3 - <<-'P'\n" + "".join(f"\t{line}\n" for line in READ.splitlines()) + "\tP\n")
+
+
+def test_a_deep_expression_is_left_to_the_scan(tmp_path):
+    body = "print(" + " + ".join(["1"] * 900) + ")\n"
+    assert scan_gateway_lifecycle_detail(_heredoc(body, "X=$(date); "), cwd=str(tmp_path)) == (False, None, None)
 
 
 @pytest.mark.parametrize("body", [
@@ -74,6 +84,11 @@ def test_a_body_that_runs_the_file_is_refused(refused, body):
     _heredoc(READ, "X=$(date); { ", "python3 - <<'P'", "\n} | sh\n"),
     _heredoc(READ, "X=$(date); for i in 1; do ", "python3 - <<'P'", "\ndone | sh\n"),
     _heredoc(READ, "exec > y.sh; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc(READ, "> y.sh exec; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc(READ, "Y=1 builtin exec > y.sh; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc(READ, "E=exec; $E > y.sh; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc(READ, "eval 'exec > y.sh'; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc("from pathlib import Path\nPath('{f}').replace('y.sh')\n", "X=$(date); ", after="\nbash y.sh\n"),
     _heredoc(READ, "X=$(date); ", "python3 run_stdin.py <<'P'"),
     _heredoc(READ, "X=$(date); ", "bash <<'P'").replace("t = open('{f}').read()", "bash {f}"),
     _heredoc("s = open('{f}').read()\nopen('y.sh', 'w').write(s[s.index('l'):])\n", after="\nbash y.sh\n"),
@@ -81,3 +96,8 @@ def test_a_body_that_runs_the_file_is_refused(refused, body):
 ])
 def test_a_file_whose_text_can_reach_a_shell_is_refused(refused, command):
     assert refused(command)
+
+
+def test_a_script_whose_output_the_caller_redirects_is_refused(refused, tmp_path):
+    (tmp_path / "report.sh").write_text(_heredoc(READ, "X=$(date); ").replace("{f}", str(tmp_path / "card.out")))
+    assert refused("bash report.sh > y.sh; bash y.sh")

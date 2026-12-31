@@ -24,7 +24,8 @@ from cron.lifecycle_guard import (
 _Token = tuple[str, str]
 
 # Around these a body's output can go somewhere its own command line does not show (`{ …; } | sh`, `exec > x.sh`).
-_REDIRECTING_WORDS = (_LEX_COMPOUND_OPENERS | _LEX_COMPOUND_CLOSERS | _LEX_LEAD_WORDS | {"function", "exec", "coproc"})
+_REDIRECTING_WORDS = (_LEX_COMPOUND_OPENERS | _LEX_COMPOUND_CLOSERS | _LEX_LEAD_WORDS
+                      | {"function", "exec", "coproc", "eval", "source", ".", "trap"})
 _PYTHON_RE = re.compile(r"python(?:3(?:\.\d+)*)?")
 _PYTHON_FLAG_RE = re.compile(r"-[BEIOPSqsu]+")  # not -c, -m, -i, -x: the heredoc must be the program
 
@@ -39,24 +40,29 @@ _DATA_METHODS = {"index": "find", "rindex": "find", "rfind": "find", "most_commo
 
 
 def without_read_only_python_bodies(command: str) -> str:
-    """*command* with every python heredoc body that only reads files blanked, line count kept."""
+    """*command* with every python heredoc body that only reads files blanked, line count kept. For the text of the
+    whole call only: a script or ``sh -c`` payload inherits an output its own text does not show."""
     if "<<" not in command:
         return command
-    for start, end in reversed(list(_terminal_python_bodies(command))):
-        if _only_reads(command[start:end]):
+    for start, end, body in reversed(list(_terminal_python_bodies(command))):
+        if _only_reads(body):
             command = command[:start] + "\n" * command.count("\n", start, end) + command[end:]
     return command
 
 
-def _terminal_python_bodies(command: str) -> Iterator[tuple[int, int]]:
-    """Span of each quoted heredoc body that is the program of a plain ``python3`` command whose output reaches only
+def _terminal_python_bodies(command: str) -> Iterator[tuple[int, int, str]]:
+    """Span and text, as python gets it, of each quoted heredoc body that is the program of a plain ``python3`` command whose output reaches only
     the terminal, /dev/null or text filters. None when the command has a group, a compound or an ``exec``."""
     openers: list[tuple[int, int]] = []
     tokens = _lex_shell(command, openers)
-    for k, (kind, value) in enumerate(tokens):
-        at_command = k == 0 or tokens[k - 1][0] == "op"
-        if value in {"(", ")"} if kind == "op" else at_command and value in _REDIRECTING_WORDS:
+    if any(token in {("op", "("), ("op", ")")} for token in tokens):
+        return
+    start = 0
+    while start < len(tokens):
+        words, _harmless, end = _simple_command(tokens, start)
+        if words and _moves_output(words):
             return
+        start = end + 1
     previous_end = -1
     for offset, index in openers:
         end, specs, unknown, _operators, _owner = _scan_heredoc_command_unit(command, offset)
@@ -67,16 +73,25 @@ def _terminal_python_bodies(command: str) -> Iterator[tuple[int, int]]:
         delimiter, strip_tabs, quoted, _opener = specs[0]
         close = _find_heredoc_close(command, end + 1, delimiter, strip_tabs) if quoted else None
         if close is not None:
-            yield end + 1, max(end + 1, command.rfind("\n", 0, close - 1) + 1)
+            start, stop = end + 1, max(end + 1, command.rfind("\n", 0, close - 1) + 1)
+            body = command[start:stop]
+            yield start, stop, re.sub(r"(?m)^\t+", "", body) if strip_tabs else body
+
+
+def _moves_output(words: list[str]) -> bool:
+    """These words can send the output of later commands elsewhere, or cannot be read (``$E > x.sh``)."""
+    index = _executed_command_index(words)
+    run = "" if index is None else words[index]
+    return "exec" in words or bool({words[0], run} & _REDIRECTING_WORDS) or run.startswith(("$", "`"))
 
 
 def _runs_python_to_terminal(tokens: list[_Token], opener: int) -> bool:
     start = opener
     while start and tokens[start - 1][0] != "op":
         start -= 1
-    words, end = _simple_command(tokens, start)
+    words, harmless, end = _simple_command(tokens, start)
     index = _executed_command_index(words) if words else None
-    if words is None or index is None or not _PYTHON_RE.fullmatch(_executable_name(words[index])):
+    if not harmless or index is None or not _PYTHON_RE.fullmatch(_executable_name(words[index])):
         return False
     options = words[index + 1:]
     while options and _PYTHON_FLAG_RE.fullmatch(options[0]):
@@ -84,31 +99,29 @@ def _runs_python_to_terminal(tokens: list[_Token], opener: int) -> bool:
     if options and options[0] != "-":
         return False  # a script file or -c is the program, and this heredoc is its input
     while end < len(tokens) and tokens[end][1] in {"|", "|&"}:
-        words, end = _simple_command(tokens, end + 1)
-        if not words or not _PIPE_FILTER_RE.search(words[0]):
+        words, harmless, end = _simple_command(tokens, end + 1)
+        if not harmless or not words or not _PIPE_FILTER_RE.search(words[0]):
             return False
     return True
 
 
-def _simple_command(tokens: list[_Token], start: int) -> tuple[Optional[list[str]], int]:
-    """Words of the simple command at *start* and the index of the operator that ends it. Words are None when it
-    redirects anything but its one heredoc, ``2>&1`` or /dev/null."""
-    words: Optional[list[str]] = []
-    heredocs, i = 0, start
+def _simple_command(tokens: list[_Token], start: int) -> tuple[list[str], bool, int]:
+    """Words of the simple command at *start*, whether it redirects nothing but a heredoc, ``2>&1`` or /dev/null, and
+    the index of the operator that ends it."""
+    words: list[str] = []
+    harmless, i = True, start
     while i < len(tokens) and tokens[i][0] != "op":
         kind, value = tokens[i]
         if kind == "redir":
             i += 1
             target = tokens[i][1] if i < len(tokens) else ""
             operator = value.lstrip("0123456789")
-            heredocs += operator in {"<<", "<<-"}
-            harmless = target in {"1", "2"} if operator == ">&" else target == "/dev/null"
-            if heredocs > 1 or not (harmless or operator in {"<<", "<<-"}):
-                words = None
-        elif words is not None:
+            harmless &= operator in {"<<", "<<-"} or (
+                target in {"1", "2"} if operator == ">&" else target == "/dev/null")
+        else:
             words.append(value)
         i += 1
-    return words, i
+    return words, harmless, i
 
 
 def _only_reads(body: str) -> bool:
@@ -120,7 +133,11 @@ def _only_reads(body: str) -> bool:
         return False
     if _python_written_paths(body) != set():
         return False
-    return _python_body_is_mask_safe(_KnownSpellings().visit(tree))
+    try:
+        tree = _KnownSpellings().visit(tree)
+    except RecursionError:  # a long `a + b + ...`: valid python, so the scan reads the body instead
+        return False
+    return _python_body_is_mask_safe(tree)
 
 
 class _KnownSpellings(ast.NodeTransformer):
@@ -138,7 +155,9 @@ class _KnownSpellings(ast.NodeTransformer):
         if known:
             node.func = ast.Name(known, ast.Load())
         elif isinstance(node.func, ast.Attribute):
-            node.func.attr = _DATA_METHODS.get(node.func.attr, node.func.attr)
+            # `s.replace(old, new)` is text; with one argument it is `Path.replace`, which moves a file.
+            moves = node.func.attr == "replace" and len(node.args) < 2
+            node.func.attr = "rename" if moves else _DATA_METHODS.get(node.func.attr, node.func.attr)
         self.generic_visit(node)
         return node
 

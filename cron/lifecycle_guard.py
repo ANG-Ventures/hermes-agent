@@ -4415,7 +4415,7 @@ def _contains_unsafe_gateway_action(
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
     # oversized data file mentioned there otherwise fails closed as a "script".
-    walked = without_read_only_python_bodies(command)
+    walked = without_read_only_python_bodies(command) if depth == 0 else command
     python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
     shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
     masked_bodies = [_mask_read_only_python_paths(body) for body in python_bodies]
