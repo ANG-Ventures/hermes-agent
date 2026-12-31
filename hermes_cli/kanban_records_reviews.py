@@ -442,6 +442,18 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return row[0] if row else None
 
 
+def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:
+    """Who fixes a card sent back while it is in review: the builder an operator named while the review was parked, else
+    the implementer of the hand-off. With no stamp, nobody is known to have been named outside review."""
+    from hermes_cli import kanban_db as kb
+
+    if (kb.is_worker_assignee(assignee) and not kb.is_review_hold_assignee(assignee) and not kb._review_answer(
+            task_id, "assignment", lambda: kb._review_cycle_scan(conn, task_id)[1],
+            lambda: assignment_stamp(conn, task_id) != 0)):
+        return assignee
+    return kb._review_handoff_implementer(conn, task_id)
+
+
 def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[str], reviewer: Optional[str], *,
                   status: str, run_id: Optional[int]) -> None:
     """The card was handed to ``reviewer``. ``status`` and ``run_id`` are the card's before the hand-off: from review,
