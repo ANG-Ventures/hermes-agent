@@ -386,15 +386,29 @@ def _changed_paths(base: str, head: str | None, root: Path, env: dict[str, str] 
 _JSON_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
 
 
+def _ci_job_callers(root: Path) -> list[str]:
+    """What the spawn lint looks for the caller of a ``ci-job`` row in: the workflows, the actions and the scripts beside
+    the row's own. None when the allowlist has no such row, or cannot be read (the lint says so itself)."""
+    try:
+        sites = json.loads((root / "fleet/spawn-allowlist.json").read_text(encoding="utf-8"))["sites"]
+        dirs = {Path(row["path"]).parent for row in sites if row.get("class") == "ci-job"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    beside = [(rel / path.name).as_posix() for rel in dirs for path in (root / rel).glob("*") if path.suffix in (".py", ".sh")]
+    return beside + [path.relative_to(root).as_posix() for part in ("workflows", "actions") if dirs
+                     for path in (root / ".github" / part).rglob("*.y*ml")]
+
+
 def _slice(changed: list[str], base: str, root: Path) -> list[str]:
     """What a ``sliced_unless`` guard reads for this diff: the changed files, the ledgers (fleet/*.json) and every file a
-    ledger names, at the base too when the diff changes it: a deleted row un-lists a file the diff may not touch."""
+    ledger names, at the base too when the diff changes it: a deleted row un-lists a file the diff may not touch. Also
+    where the lint looks for the caller of a ``ci-job`` row."""
     ledgers = [path.relative_to(root).as_posix() for path in (root / "fleet").glob("*.json")]
     texts = [(root / rel).read_text(encoding="utf-8", errors="replace") for rel in ledgers]
     texts += [gitio.git(REPO, "show", f"{base}:{rel}", check=False) for rel in changed if re.fullmatch(r"fleet/[^/]+\.json", rel)]
     named = {json.loads(text) for ledger in texts for text in _JSON_STRING.findall(ledger)}
     # Inside the tree only: _run copies each to the same path under a temp dir.
-    return sorted(rel for rel in {*changed, *ledgers, *named}
+    return sorted(rel for rel in {*changed, *ledgers, *named, *_ci_job_callers(root)}
                   if not Path(rel).anchor and ".." not in Path(rel).parts and os.path.isfile(root / rel))
 
 
