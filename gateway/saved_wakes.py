@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from gateway import wake_digest
 from gateway.run_busy import (
+    WAKE_FOLDED_KINDS,
     _add_to_wake_digest,
     _is_deadman_wake,
     _is_failsafe,
@@ -90,14 +91,17 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
         payload.update(text=item.text, wake_digest=item._wake_digest)
     else:
         kind = _wake_notice_kind(event)
-        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text,
+        # A folded wake that a restart queued again brings its kinds and its reads: not part of its own text.
+        newest, meta = wake_digest.base_text(event), event.metadata or {}
+        folded, own = meta.get(WAKE_FOLDED_KINDS) or [], wake_digest.as_reads(meta.get(wake_digest.KEPT_READS_KEY))
+        payload.update(wake_kinds=folded, notice_kind=kind, wake_base_text=newest, wake_reads=own,
                        wake_pinned=_is_pinned(event), wake_card=card,
-                       wake_child_read=wake_digest.is_child_read(event.metadata or {}))
+                       wake_child_read=wake_digest.is_child_read(meta))
         if previous:
             old, base = previous['notice_kind'], previous.get('wake_base_text', previous['text'])
             reads = wake_digest.as_reads(previous.get('wake_reads'))
-            child_read = previous.get('wake_child_read', old == 'boomerang')  # absent: saved before the marker
-            kinds = [*previous['wake_kinds'], kind if page else old]
+            child_read = wake_digest.is_child_read({'wake_sub': old, **previous})
+            kinds = [*previous['wake_kinds'], kind if page else old, *folded]
             if page:
                 payload['deadman_suppressed'] = previous.get('deadman_suppressed')
                 repeats[:] = _mark_deadman_episode(old, payload, event)
@@ -110,8 +114,8 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
             else:
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
-                reads = wake_digest.join_reads(reads, [base] if child_read else [], head=event.text,
-                                               head_is_read=payload['wake_child_read'])
+                reads = wake_digest.join_reads(own, wake_digest.join_reads(reads, [base] if child_read else []),
+                                               head=newest, head_is_read=payload['wake_child_read'])
             text = _with_folded_note(payload['wake_base_text'], kinds)
             if reads:
                 # As a digest: the notice going stale must not drop the read with it.
@@ -141,6 +145,9 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     meta = event.metadata or {}
     identity = route_wake_identity(runner, event.source, 'kanban-wake')
     event.text = mask_user_message_content(event.text)
+    if wake_digest.KEPT_READS_KEY in meta:   # the text holds them too, and is masked alike
+        meta[wake_digest.KEPT_READS_KEY] = [mask_user_message_content(read) if isinstance(read, str) else read
+                                            for read in wake_digest.as_reads(meta[wake_digest.KEPT_READS_KEY])]
     route = {k: meta[k] for k in ('gateway_session_key', 'gateway_session_id', 'notification_category',
                                  'requester_user_id') if k in meta}
     route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))

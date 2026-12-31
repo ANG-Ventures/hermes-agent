@@ -663,6 +663,31 @@ async def test_a_saved_card_keeps_its_newest_eight_reads_and_says_what_went(monk
         text = saved_wakes(authority, owner)[-1].payload['text']
         assert re.findall(r'report (\d)\.', text) == list('23456789')
         assert text.count('1 earlier report of this card was dropped') == 1
+        await wake(send, 'report 2.', 't_00000009', **child)   # again: now the newest (Prism 5d3b7d45f25e)
+        await wake(send, 'report 1.', 't_00000009', **child)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert re.findall(r'report (\d)\.', text) == list('45678921')
+        assert text.count('1 earlier report of this card was dropped') == 1   # 3; 1 is back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_folded_wake_the_other_queue_spooled_is_known_by_its_bare_text(monkeypatch, digest):
+    """Prism 834aafa0f49a: the restart that turns the saved queue on brings back slots the in-process queue folded."""
+    child = {'wake_sub': 'boomerang', 'wake_child_read': True}
+    folded = ("second read\n\n[2 earlier notices for this card: boomerang, handback]\n\n"
+              "--- t_00000009, the child's read:\nfirst read")
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, folded, 't_00000009', **child, wake_kept_reads=['first read'], wake_folded=2,
+                   wake_folded_kinds=['boomerang', 'handback'])
+        await wake(send, 'second read', 't_00000009', **child)
+        await wake(send, 'notice', 't_00000009')
+        text = saved_wakes(authority, owner)[-1].payload['text']
+        assert text.endswith("--- t_00000009, the child's read:\nfirst read\n\nsecond read"), text
+        assert digest or '[4 earlier notices for this card: boomerang, handback, boomerang, boomerang]' in text
 
 
 @pytest.mark.asyncio

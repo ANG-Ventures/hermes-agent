@@ -9,6 +9,7 @@ line, which its producer builds with the PR first, holds ``_ACTION_LINE_MAX``.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Callable, Iterable
 
@@ -23,8 +24,8 @@ RESURFACE_TRIGGER = "boomerang_wake_resurface"
 #: Event metadata: the reads of earlier wakes that a card's slot carries under its newest notice, oldest first.
 KEPT_READS_KEY = "wake_kept_reads"
 #: A card keeps its newest reads, this many, in a slot, a digest line and a saved row (Prism 6497b094383b). The longest
-#: read of a measured day was 3,064 characters, so about 24,500 in all. A list of reads that lost some starts with their
-#: number.
+#: read of a measured day was 3,064 characters, so about 24,500 in all. A list of reads that lost some starts with the
+#: list of their ids (``_read_id``), so that one report lost in two places counts once.
 MAX_READS = 8
 #: What binds a wake to its conversation, and has its drop paged (``run_turn_prepare._hmwa_resolve_session``).
 _PIN_KEYS = ("gateway_session_key", "gateway_session_id", "gateway_session_strict", "gateway_proven_session_id",
@@ -97,13 +98,20 @@ def as_reads(stored: Any) -> list:
     return [stored] if stored and isinstance(stored, str) else list(stored or [])
 
 
+def _read_id(read: str) -> str:
+    return hashlib.sha256(read.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
 def join_reads(kept: Any, more: Any, *, head: str = "", head_is_read: bool = False) -> list:
-    """The children's reads a waiting wake carries, with *more*: each whole and once, the newest ``MAX_READS``, after
-    the number of those dropped, if any. A read that came again counts as new (Prism 5d3b7d45f25e). *head*: the text shown above them, one of the eight if it is a read."""
+    """The children's reads a waiting wake carries, with *more*: each whole and once, by its last arrival (Prism
+    5d3b7d45f25e), the newest ``MAX_READS``, after the ids of those dropped, if any. *head*: the text shown above
+    them, one of the eight if it is a read. A read is its bare text (``base_text``), never a rendered slot."""
     both = [*as_reads(kept), *as_reads(more)]
     reads = list(dict.fromkeys(read for read in reversed(both) if isinstance(read, str) and read != head))[::-1]
     over = max(0, len(reads) - (MAX_READS - head_is_read))
-    dropped = over + sum(n for n in both if isinstance(n, int))
+    shown = {_read_id(read) for read in (head, *reads[over:])}
+    ids = [i for part in both if isinstance(part, list) for i in part] + [_read_id(read) for read in reads[:over]]
+    dropped = [i for i in dict.fromkeys(ids) if i not in shown]
     return [dropped, *reads[over:]] if dropped else reads
 
 
@@ -120,7 +128,8 @@ def child_read_meta(items: Iterable[dict]) -> dict:
 
 
 def is_child_read(meta: dict) -> bool:
-    """The producer's marker; without one (a control-socket wake, or one queued before it existed), the sub-kind."""
+    """THE test for a child's read, in every store: the producer's marker; without one, the sub-kind ``boomerang``.
+    That is an owner wake queued before the marker existed, or a control-socket wake that names itself so."""
     return bool(meta.get(CHILD_READ_KEY, meta.get("wake_sub") == "boomerang"))
 
 
@@ -145,7 +154,7 @@ def child_reads(event: Any) -> list:
 
 def reads_block(card: Any, reads: Any) -> str:
     """The reads as a turn shows them, below its notice or its card lines; "" for none."""
-    shown = [_dropped_note(read) if isinstance(read, int) else read for read in as_reads(reads)]
+    shown = [_dropped_note(len(read)) if isinstance(read, list) else read for read in as_reads(reads)]
     return f"--- {card}, the child's read:\n" + "\n\n".join(shown) if shown else ""
 
 

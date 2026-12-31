@@ -239,18 +239,19 @@ def test_a_read_that_came_again_after_a_restart_is_shown_once(env):  # health: a
     assert _shown(slot) == list(range(1, 9)) and "[9 earlier notices" in slot
 
 
-def test_a_notice_whose_card_closed_still_brings_the_read_it_carries(env):  # health: allow F811 -- a pytest fixture
+@pytest.mark.parametrize("marker", ["cards", "obligations"])
+def test_a_notice_whose_card_closed_still_brings_the_read_it_carries(env, marker):  # health: allow F811 -- a pytest fixture
     """Prism 22dc02194825: the release check drops a stale notice, never one that carries a read."""
     from gateway import kanban_wake_freshness as fresh
     tid, read = _read(env)
     text = read.text
 
-    def notice():
-        said = f"[kanban] {tid} blocked"
-        return _notice(tid, said, kanban_wake_cards=[fresh.card_entry(None, tid, ["blocked"], 1, said)])
-    carrying, plain = notice(), notice()
+    said = f"[kanban] {tid} blocked"
+    stale = {"kanban_wake_cards": [fresh.card_entry(None, tid, ["blocked"], 1, said)]} if marker == "cards" else {
+        "kanban_wake_obligations": {"task_id": tid, "sent_at": 1, "text": said, "rows": [{"id": "ob_1", "board": None}]}}
+    carrying, plain = _notice(tid, said, **stale), _notice(tid, said, **stale)
     _queue_and_release(read, ["READ", carrying])
-    _queue_and_release(read, [tid, plain])
+    plain.source = carrying.source
     with kb.connect() as conn:
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
     assert fresh.filter_event(plain) is True
@@ -266,3 +267,18 @@ def test_a_control_wake_that_names_itself_a_boomerang_is_kept_whole(env):  # hea
     for ahead in ([], [FILLER]):
         event = MessageEvent(text=text, internal=True, wake_kind=kind, metadata=dict(meta))
         assert text in _queue_and_release(read, [*ahead, event, _notice(tid)])[-1]
+
+
+def test_a_report_dropped_in_two_places_counts_once(env):  # health: allow F811 -- a pytest fixture
+    """The note counts distinct reports: two digests that lost the same one do not add up, and one that came back
+    is not counted."""
+    _tid, read = _read(env)
+
+    def nine():
+        return [_nth(read, n) for n in range(1, 10)]
+    (digest,) = _queue_and_release(read, [FILLER, *nine(), "STOP", OTHER, *nine(), "RUN"])
+    assert _shown(digest.split("the child's read:")[1]) == list(range(2, 10))
+    assert "[1 earlier report of this card was dropped" in digest
+    back = _queue_and_release(read, [FILLER, *nine(), _nth(read, 1)])[-1]
+    assert _shown(back.split("the child's read:")[1]) == [3, 4, 5, 6, 7, 8, 9, 1]
+    assert "[1 earlier report of this card was dropped" in back
