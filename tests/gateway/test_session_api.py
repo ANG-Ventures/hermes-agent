@@ -412,7 +412,7 @@ async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session
     session_db.sessions.create(NewSession(session_id="src", source="api_server", cwd="/work/heron/sub", git_repo_root="/work/heron"))
     (archive := session_db.scope.profile_dir / "cache/spillover/heron.txt").parent.mkdir(parents=True, exist_ok=True)
     archive.write_text("only the source names it")
-    session_db.messages.append("src", NewMessage(role="user", content=f"hello, see {archive}."))
+    session_db.messages.append("src", NewMessage(role="user", content=f"hello, see {archive} there"))
     messages = api_server_store.adapter_persistence(adapter).messages
     read = messages.read_transcript
 
@@ -432,7 +432,7 @@ async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session
         assert (resp.status, answer["error"]["code"], fork) == (404, "session_not_found", None)
         return
     assert (resp.status, fork.parent_session_id, fork.cwd, fork.git_repo_root) == (201, None, "/work/heron/sub", "/work/heron")
-    assert [row.content for row in session_db.messages.read_transcript("fk")] == [f"hello, see {FILE_GONE}"]
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == [f"hello, see {FILE_GONE} there"]
 
 
 @pytest.mark.asyncio
