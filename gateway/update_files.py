@@ -206,10 +206,10 @@ class UpdateFiles:
         return await asyncio.to_thread(_taken, self.runner, work.path, {self._route(event)}, event)
 
     async def too_late(self, work: OpenUpdate, event: Optional[Any]) -> None:
-        """Set aside. With restart notices off the chat is told once (``drain_notice.tell_missed``); *event* is
+        """Set aside, and the chat is told once (``drain_notice.tell_missed``); *event* is
         None when its sender expects no answer."""
         self.state.updates.pop(work.path, None)
-        if event is None or not drain_notice.restart_notices_off(self.runner, event.source):
+        if event is None:
             await asyncio.to_thread(spool.set_aside, work.path, ".stale")
             return
         event._followup_files, event._update_files = (work.path,), ()

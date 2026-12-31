@@ -322,9 +322,12 @@ def mark_loaded(event: Any, record: dict) -> None:
 
 async def drop_unwanted_notices(runner: Any, queue: list) -> None:
     """The start is over and every served profile has its settings: a missed message whose profile has restart
-    notices on is set aside without a word, as in a gateway of its own."""
+    notices on is set aside without a word, as in a gateway of its own. Not one of ``gateway.update_files``: its
+    sender was told nothing, or that it is queued."""
     from gateway.fork_ext.restart_followups import set_aside
-    for event in [e for e in queue if getattr(e, "_hermes_missed", False) and not restart_notices_off(runner, e.source)]:
+    parked = kept(runner).parked
+    for event in [e for e in queue if getattr(e, "_hermes_missed", False) and e._followup_files[0] not in parked
+                  and not restart_notices_off(runner, e.source)]:
         queue[:] = [e for e in queue if e is not event]
         await asyncio.to_thread(set_aside, event._followup_files[0], ".stale")
 
@@ -335,11 +338,11 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     runs: a second /undo or /yolo does harm, so a command is run at most once."""
     if (storing := getattr(event, "_hermes_storing", None)) is not None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
+    if getattr(event, "_hermes_missed", False):
+        return await tell_missed(runner, adapter, event)
     if not restart_notices_off(runner, event.source):
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
         return await adapter.handle_message(event)
-    if getattr(event, "_hermes_missed", False):
-        return await tell_missed(runner, adapter, event)
     state = kept(runner)
     if event.get_command():
         from gateway.fork_ext.restart_followups import acknowledge_followup

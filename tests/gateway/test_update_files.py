@@ -349,10 +349,9 @@ async def test_a_message_is_given_up(home, why, notices):
             assert await life.take_leftovers() == ["hello"]
     last = await _life(home, notices)
     assert await last.take_leftovers() == []
-    if not notices:
-        await async_wait_until(lambda: last.sent, what="the notice")
+    await async_wait_until(lambda: last.sent, what="the notice")
     await async_wait_until(lambda: not _on_disk(home), what="set aside")
-    assert len(last.sent) == (0 if notices else 1) and not any("answer" in s for s in last.sent)
+    assert len(last.sent) == 1 and "send it again" in last.sent[0]
     aside, = (home / "gateway/unanswered_updates").glob("*.stale")
     os.utime(aside, (0, time.time() - rf.SET_ASIDE_KEEP_S - 60))
     await last.files.leftovers()

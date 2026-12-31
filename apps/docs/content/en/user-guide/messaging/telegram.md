@@ -177,7 +177,7 @@ platforms:
 - Slash commands and button presses run at most once: their file is deleted just before they act. One
   that had not run yet when the gateway was killed counts as a backlog command (see above).
 - A message is given up when it is more than 6 hours old, or when five gateways in a row died after
-  they had taken it up. With `gateway_restart_notification: false` the chat is told to send it again.
+  they had taken it up. The chat is then told to send it again.
 - Not kept: a one-time code typed for a login prompt, and a message sent while the chat has an open
   approval or question.
 - If the file cannot be written, the gateway logs `PHASE=update_not_kept` and handles the message as usual.
