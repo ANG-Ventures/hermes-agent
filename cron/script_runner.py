@@ -1017,7 +1017,7 @@ class ScriptRunner:
                 sched._running_lock.release()
         rearm_policy.record_pending_requeues(
             [(str(sched._inflight_home_path(key[0])), key[1], since.get(key)) for key in keys],
-            trip_epoch=trip_epoch, lock_timeout=1.0)
+            trip_epoch=trip_epoch)
 
     @staticmethod
     def _await_inflight(deadline: float) -> None:
