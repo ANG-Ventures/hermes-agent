@@ -14,7 +14,6 @@ from cron.lifecycle_guard import (
     _LEX_COMPOUND_OPENERS,
     _LEX_LEAD_WORDS,
     _dotted_name,
-    _executable_name,
     _executed_command_index,
     _lex_shell,
     _python_body_is_mask_safe,
@@ -26,7 +25,9 @@ _Token = tuple[str, str]
 # Around these a body's output can go somewhere its own command line does not show (`{ …; } | sh`, `exec > x.sh`).
 _REDIRECTING_WORDS = (_LEX_COMPOUND_OPENERS | _LEX_COMPOUND_CLOSERS | _LEX_LEAD_WORDS
                       | {"function", "exec", "coproc", "eval", "source", ".", "trap"})
-_PYTHON_RE = re.compile(r"python(?:3(?:\.\d+)*)?")
+# By full spelling, not basename: `./python3` can be any program, and what it does with the body is unknown.
+_PYTHON_RE = re.compile(
+    r"(?:/usr/(?:local/)?bin/|/opt/homebrew/(?:opt/python@[\d.]+/)?bin/)?python(?:3(?:\.\d+)*)?")
 _PYTHON_FLAG_RE = re.compile(r"-[BEIOPSqsu]+")  # not -c, -m, -i, -x: the heredoc must be the program
 
 # Calls whose result is plain data, as the call of the same kind that `_python_body_is_mask_safe` already knows.
@@ -92,7 +93,7 @@ def _runs_python_to_terminal(tokens: list[_Token], opener: int) -> bool:
         start -= 1
     words, harmless, end = _simple_command(tokens, start)
     index = _executed_command_index(words) if words else None
-    if not harmless or index is None or not _PYTHON_RE.fullmatch(_executable_name(words[index])):
+    if not harmless or index is None or not _PYTHON_RE.fullmatch(words[index]):
         return False
     options = words[index + 1:]
     while options and _PYTHON_FLAG_RE.fullmatch(options[0]):

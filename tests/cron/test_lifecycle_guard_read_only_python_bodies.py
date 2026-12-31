@@ -33,6 +33,8 @@ def _heredoc(body: str, before: str = "", owner: str = "python3 -I - <<'P'", aft
     ("export TOKEN=$(cat token); T=/tmp; H=$(gh pr view 1 | head -1); ", "python3 -I - <<'P'", "\ngrep -c '' x | head -9\n"),
     ('export TOKEN="$(cat token)"; hermes kanban show t_1 > card.out; ', "python3 - <<'P'", "\n"),
     ("", "python3 - <<'P' 2>&1 | head -40", "\n"),
+    ("X=$(date); ", "/usr/bin/python3 - <<'P'", "\n"),
+    ("X=$(date); ", "/opt/homebrew/opt/python@3.14/bin/python3.14 - <<'P'", "\n"),
     ("echo \"$(date)\"\n", "python3 - <<'P' 2>/dev/null && echo done", "\n"),
 ])
 def test_command_line_around_a_reading_body(refused, before, owner, after):
@@ -90,6 +92,8 @@ def test_a_body_that_runs_the_file_is_refused(refused, body):
     _heredoc(READ, "eval 'exec > y.sh'; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
     _heredoc("from pathlib import Path\nPath('{f}').replace('y.sh')\n", "X=$(date); ", after="\nbash y.sh\n"),
     _heredoc(READ, "X=$(date); ", "python3 run_stdin.py <<'P'"),
+    _heredoc(READ, "X=$(date); ", "./python3 - <<'P'"),
+    _heredoc(READ, "X=$(date); ", "/usr/bin/../../tmp/python3 - <<'P'"),
     _heredoc(READ, "X=$(date); ", "bash <<'P'").replace("t = open('{f}').read()", "bash {f}"),
     _heredoc("s = open('{f}').read()\nopen('y.sh', 'w').write(s[s.index('l'):])\n", after="\nbash y.sh\n"),
     _heredoc(READ, "X=$(date); ", after="\nbash {f}\n"),
