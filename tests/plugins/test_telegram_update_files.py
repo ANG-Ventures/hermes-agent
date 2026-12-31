@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 pytest.importorskip("telegram")
-from telegram import PhotoSize
+from telegram import PhotoSize, Update
 
 from gateway.drain_notice import SETTLE_POLL_S, kept
 from gateway.session import build_session_key
@@ -127,11 +127,15 @@ async def test_a_question_that_joins_its_photo_brings_its_file(monkeypatch, tmp_
     async with connected(monkeypatch, extra=SWITCH) as (adapter, app, delivered):
         await _open(adapter)
         adapter._media_batch_delay_seconds = 0.01
-        await _fetch(adapter, _raw(1), _raw(2, kind="photo"))
+        photo = _raw(2, kind="photo")
+        photo["message"]["message_id"] = 473
+        await _fetch(adapter, _raw(1), photo)
         await app.process_update(update(app.bot, 1))
-        await app.process_update(update(app.bot, 2, kind="photo"))
+        await app.process_update(Update.de_json(photo, app.bot))
+        works = kept(adapter.gateway_runner).updates.copy()
         await _flushed(adapter)
         assert len(delivered) == 1 and len(delivered[0]._update_files) == 2
+        assert [works[p].message_id for p in delivered[0]._update_files] == ["472", "473"]  # each its own
 
 
 @pytest.mark.asyncio
