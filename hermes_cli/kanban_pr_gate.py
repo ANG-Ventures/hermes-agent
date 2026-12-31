@@ -1535,21 +1535,6 @@ _PREFETCH_DEPLOY_BUDGET_S = 30.0
 _DEPLOY_PROBE_STARVED: list[tuple[str, str]] = []
 
 
-# ``unblock_when: <kind>:<arg>`` in a block reason (grammar owner:
-# hermes-home scripts/lib/unblock_when.py; the last one wins). A marker that
-# starts its line is a declaration even when its predicate is empty or not
-# ``kind:arg``: it overrides an earlier predicate and reads as invalid, so the
-# card stays blocked (Prism ed7411c110b4 / b19e1766fad2 r2). A marker inside a
-# sentence counts only with a ``kind:arg`` predicate, so a prose mention ("an
-# unblock_when: field") never overrides a real one (Prism b19e1766fad2 r1).
-_UNBLOCK_WHEN_RE = re.compile(
-    r"(?<![\w-])unblock_when[ \t]*:[*_]*[ \t]*`?([^\s`]*)",
-    re.IGNORECASE,
-)
-_PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
-_LINE_LEAD = " \t`*>-"
-
-
 def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
     """The text this gate may read PR refs from, or None for "not a PR gate".
 
@@ -1563,11 +1548,9 @@ def _gate_ref_text(reason: Optional[str]) -> Optional[str]:
     if not isinstance(reason, str):
         return reason
     last: Optional[str] = None
-    for m in _UNBLOCK_WHEN_RE.finditer(reason):
-        pred = m.group(1)
-        line_head = reason[reason.rfind("\n", 0, m.start()) + 1:m.start()]
-        if _PREDICATE_RE.fullmatch(pred) or not line_head.strip(_LINE_LEAD):
-            last = pred
+    for m in waits.MARKER_RE.finditer(reason):
+        if waits.declares(m):
+            last = m.group(1)
     if last is None:
         return reason
     kind, _, arg = last.partition(":")

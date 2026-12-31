@@ -329,3 +329,26 @@ def test_declaring_the_projected_verdict_makes_it_the_operators(c):
     c.execute("UPDATE task_waits SET target='o/r#1' WHERE id=?", (wid,))
     assert kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one") == (wid,)
     assert [(w.id, w.source) for w in waits.open_waits(c, tid, scope="review")] == [(wid, "declared")]
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_send_back_while_off_ends_the_declared_verdict(c, home, again):
+    """The send-back leaves from the reviewer's run, so no audit row says that the card left review."""
+    tid = review(c)
+    waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#11", on_actor="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    rec.switch(home, waits="off", reviews="on", prs="shadow")
+    coverage = dict(lenses=dict.fromkeys(("contract", "execution", "mutation"), "done"),
+                    findings=1, items=["fix"], review_minutes=1, batch_id="n/a: one reader", head_sha="a" * 40)
+    ok, why = kb.request_changes(c, tid, reason="fix", claimer="reviewer", coverage=json.dumps(coverage))
+    assert ok, why
+    if again:
+        assert kb.claim_task(c, tid)
+        assert kb.request_review(c, tid, summary="again", reviewer="human:two", force=True)
+    rec.switch(home, waits="on", reviews="on", prs="shadow")
+    waits.reconcile(c, [tid])
+    if again:
+        turn(c, tid, "verdict", "human:two")
+        assert kb.claim_review_task(c, tid, expect_assignee="human:two")
+    else:
+        assert waits.card_turn(c, tid) is None

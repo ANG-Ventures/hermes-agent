@@ -5892,7 +5892,7 @@ def needs_input_page_candidates(
             f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
-    questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
+    questions = _kwaits.answer('questions', _kwaits.board_of(conn), legacy, typed_questions, hold={})
     rows = list(conn.execute(
         "SELECT id, title, body, priority, status, 'needs_input' AS block_kind, session_id FROM tasks "
         "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(list(questions)),)
@@ -18364,7 +18364,7 @@ def requeue_host_transient_blocks(
         return found
 
     out: list[str] = []
-    candidates = _kwaits.answer('host_load', 'board', legacy, typed, hold={})
+    candidates = _kwaits.answer('host_load', _kwaits.board_of(conn), legacy, typed, hold={})
     for task_id, reason in candidates.items():
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
@@ -20129,10 +20129,9 @@ def set_schedule_wake(
         from hermes_cli.kanban_db_schedule import wait_input
         _, declared = wait_input(wait)
         if _kwaits.mode() == 'on':
-            for w in _kwaits.open_waits(conn, task_id, scope='park'):
-                if w.source == 'declared' and w.kind != 'time':
-                    declared.setdefault('waits', []).append((w.kind, w.target))
-                    declared.setdefault('carried_wait_ids', []).append(w.id)
+            for w in _kwaits.carried(conn, task_id):
+                declared.setdefault('waits', []).append((w.kind, w.target))
+                declared.setdefault('carried_wait_ids', []).append(w.id)
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
