@@ -172,6 +172,9 @@ def perform_api_call(
 
             revoke_on_model_drift(agent, _call_route["model"])
         agent._inflight_request_route = _dispatch_route_snapshot(agent, _call_route)
+        # Past here the request may reach the provider: no steer row it carries can be handed back.
+        # Not before the byte check above: a request it refuses was never sent.
+        note_model_dispatch(agent)
         dispatch_pressure = 0
         if _use_streaming:
             # A managed Relay stream can rewrite the payload inside the transport.
@@ -237,8 +240,6 @@ def perform_api_call(
     with _bracket:
         if _model_request_active is not None:
             _model_request_active.set()
-        # Past here the request may reach the provider: no steer row it carries can be handed back.
-        note_model_dispatch(agent)
     _call_start = time.monotonic()
     try:
         response = run_llm_execution_middleware(
@@ -248,6 +249,7 @@ def perform_api_call(
             provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
+        note_model_dispatch(agent)  # a middleware's own reply (no dispatch above) answers the steer rows too
     finally:
         agent._inflight_request_route = None
         with _bracket:

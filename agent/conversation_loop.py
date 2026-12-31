@@ -2430,8 +2430,8 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     )
     from agent.turn_recovery import activate_codex_app_server_fallback
     if not activate_codex_app_server_fallback(agent, codex_result):
-        # A stop was cleared inside that runtime: handing a steer back would start the turn it ended.
-        return codex_result if codex_result.get("interrupted") else unfinalized_result(agent, s.messages, codex_result)
+        # The user's Stop already dropped the steer inside that runtime (``_consume_user_interrupt``).
+        return unfinalized_result(agent, s.messages, codex_result)
     # Fallback activation rewrote provider/model/api_mode: retry this same user turn on the generic
     # loop below, keeping codex's projected rows and its failed API call in the turn's accounting.
     s.api_call_count = int(codex_result.get("api_calls") or 0)

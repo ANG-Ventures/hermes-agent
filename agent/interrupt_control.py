@@ -403,7 +403,7 @@ def note_model_response(agent) -> None:
 
 
 def _undispatched_steer_rows(agent) -> list:
-    """``[(stage_id, row, parts)]``: transcript rows built from a drain that carried a ticketed steer,
+    """``[(stage_id, row, parts)]``: transcript rows built from a steer or redirect drain,
     appended to ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch``
     clears it). ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies
     made by pre-dispatch pruning still match."""
@@ -474,7 +474,7 @@ def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) ->
         drained, parts = vars(agent).get(drain_attr, (None, None))
         if drained == expected_text and any(part.shared for part in parts or ()):
             _join_shared_words(agent, row)
-        if drained == expected_text and parts and any(part.ticket is not None for part in parts):
+        if drained == expected_text and parts:
             seq = vars(agent).get("_steer_stage_seq", 0) + 1
             vars(agent)["_steer_stage_seq"] = seq
             row[_STEER_STAGE_KEY] = seq
@@ -482,7 +482,7 @@ def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) ->
 
 
 def stage_steer_row(agent, steer_text: str, row: dict) -> None:
-    """Record the row a drain of *steer_text* became, when that drain held a ticketed steer: until a
+    """Record the row a drain of *steer_text* became: until a
     request carrying it is dispatched, ``take_back_undispatched_steers`` can still return it unread."""
     _stage_drained_row(agent, "_steer_last_drain", steer_text, row)
 
@@ -542,9 +542,11 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
     budget exit, preflight break, or rate-limit exit landed after the drain): take the row out of
     ``messages`` and put its steers back in the buffer, tickets unread, so the owner's settlement
     returns each transfer to its queue place and it runs once. A row already persisted stays (its
-    text is in the transcript; re-running it would duplicate it). Returns the number of rows taken
-    back."""
+    text is in the transcript; re-running it would duplicate it). So does a row with no ticket when the
+    user's Stop is pending: the Stop drops the buffer, and nobody could withdraw the text from there.
+    Returns the number of rows taken back."""
     taken = 0
+    stopped = is_user_stop(agent)
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
         restored: list = []
@@ -554,8 +556,11 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
                  if isinstance(m, dict) and (m is row or m.get(_STEER_STAGE_KEY) == stage_id)),
                 None,
             )
-            if index is None or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
+            stays = stopped and all(part.ticket is None for part in parts)
+            if index is None or stays or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
                 row.pop(_STEER_STAGE_KEY, None)
+                if index is not None:
+                    messages[index].pop(_STEER_STAGE_KEY, None)
                 continue
             messages[index].pop(_STEER_STAGE_KEY, None)
             row.pop(_STEER_STAGE_KEY, None)

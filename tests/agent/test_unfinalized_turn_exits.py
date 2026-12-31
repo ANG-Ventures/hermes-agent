@@ -130,6 +130,55 @@ def test_a_steer_drained_before_a_blocked_second_call_survives_the_whole_turn(db
     assert agent.withdraw_steer("adm-1") is True
 
 
+def test_a_plain_steer_drained_on_its_own_is_handed_back_but_a_stop_keeps_its_row(db):
+    """With no ticket in the drain. A Stop drops the buffer, so there the words stay in the transcript."""
+    from agent.interrupt_control import take_back_undispatched_steers
+
+    agent = _agent(db)
+    messages = [{"role": "user", "content": "start"}]
+    agent.steer(PLAIN)
+    messages.append(spoken_steer_row(agent, agent._drain_pending_steer()))
+    result = _body_budget(agent, messages)
+    assert result["pending_steer"] == PLAIN
+    assert [row["content"] for row in db.get_messages(agent.session_id)] == ["start"]
+
+    agent._open_steer()
+    agent.steer(PLAIN)
+    messages.append(spoken_steer_row(agent, agent._drain_pending_steer()))
+    agent.hard_interrupt()
+    assert take_back_undispatched_steers(agent, messages) == 0
+    assert PLAIN in messages[-1]["content"] and agent._pending_steer is None
+
+
+def test_a_request_the_terminal_byte_check_refuses_was_not_dispatched(db):
+    """Execution middleware grows the second request past the cap: no provider call, so the steer is unread."""
+    agent = _agent(db)
+    calls = []
+
+    def model_call(_api_kwargs):
+        calls.append(1)
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+        return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+    def grow_second(request, next_call, **_context):
+        if calls:
+            request = {**request, "messages": [*request["messages"], {"role": "user", "content": "x" * 300_001}]}
+        return next_call(request)
+
+    agent._interruptible_api_call = model_call
+    _DURING_TOOL.extend([lambda: agent.steer(PLAIN), lambda: agent.steer(TRANSFER, ticket="adm-1")])
+    try:
+        with (patch("agent.turn_body_budget._body_cap", return_value=300_000),
+              patch("hermes_cli.middleware.run_llm_execution_middleware", side_effect=grow_second)):
+            result = agent.run_conversation("do the task")
+    finally:
+        _DURING_TOOL.clear()
+    assert len(calls) == 1 and result["body_too_large"] is True
+    assert not any(TRANSFER in (row["content"] or "") for row in db.get_messages(agent.session_id))
+    assert result.get("pending_steer") == PLAIN
+    assert agent.withdraw_steer("adm-1") is True
+
+
 @pytest.mark.parametrize("end", EXITS)
 def test_an_exit_with_no_steer_leaves_the_interrupt_and_the_result_alone(db, end):
     agent = _agent(db)
@@ -139,17 +188,30 @@ def test_an_exit_with_no_steer_leaves_the_interrupt_and_the_result_alone(db, end
     assert agent._interrupt_requested is True and agent._interrupt_message == "next message"
 
 
-@pytest.mark.parametrize("interrupted, handed_back", [(False, PLAIN), (True, None)])
-def test_a_codex_app_server_turn_hands_a_buffered_steer_back_unless_stopped(db, interrupted, handed_back):
-    """That runtime has no tool tail to drain into. Its own exit already cleared the stop, so the result says it."""
+@pytest.mark.parametrize("stop, handed_back", [
+    (None, PLAIN), (lambda agent: agent.interrupt("next message"), PLAIN), (lambda agent: agent.hard_interrupt(), None),
+], ids=["completed", "new-message", "user-stop"])
+def test_a_codex_app_server_turn_hands_a_buffered_steer_back_unless_stopped(db, stop, handed_back):
+    """That runtime has no tool tail to drain into, and clears the interrupt itself. A Stop drops the steer
+    for good: left in the buffer, the next turn would hand it back."""
+    from agent.codex_runtime import _consume_user_interrupt, _turn_result
+
     agent = _agent(db)
     agent.steer(PLAIN)
     state = SimpleNamespace(user_message="start", _spoken_reply_note=None, original_user_message="start", messages=[],
                             effective_task_id="t", _should_review_memory=False, turn_id="turn")
-    codex_result = {"final_response": "x", "messages": [], "completed": not interrupted, "interrupted": interrupted}
-    with (patch.object(agent, "_run_codex_app_server_turn", return_value=codex_result),
-          patch("agent.turn_recovery.activate_codex_app_server_fallback", return_value=False)):
-        assert _codex_app_server_turn(agent, state).get("pending_steer") == handed_back
+
+    def codex_turn(**_kwargs):
+        if stop:
+            stop(agent)
+        return _turn_result(_consume_user_interrupt(agent), [], api_calls=1, completed=not stop, error=None,
+                            final_response="x")
+
+    with patch.object(agent, "_run_codex_app_server_turn", side_effect=codex_turn):
+        result = _codex_app_server_turn(agent, state)
+    assert result["interrupted"] is bool(stop)
+    assert result.get("pending_steer") == handed_back
+    assert agent._pending_steer is None
 
 
 AGENT = Path(__file__).resolve().parents[2] / "agent"
@@ -173,7 +235,8 @@ class _Module:
         # A local closure that settles the result it is given (the preflight gate's ``_done``) counts as the helper.
         self.settlers = _SETTLERS | {
             self.function(node) for node in self.nodes if _callee(node) in _SETTLERS
-            and node.args and isinstance(node.args[-1], ast.Name) and node.args[-1].id in self.parameters(node)}
+            and node.args and isinstance(node.args[-1], ast.Name) and node.args[-1].id in self.parameters(node)
+            and self.unconditional(node, node.args[-1].id)}
 
     def chain(self, node):
         while node := self.parents.get(node):
@@ -182,6 +245,18 @@ class _Module:
     def parameters(self, node) -> set:
         owner = next((n for n in self.chain(node) if isinstance(n, ast.FunctionDef)), None)
         return {a.arg for a in owner.args.args} if owner else set()
+
+    def unconditional(self, node, result: str) -> bool:
+        """Every call of the closure *node* is in reaches *node*: no return above it, and no branch around it but
+        ``if <result> is not None:``."""
+        for outer in self.chain(node):
+            if isinstance(outer, ast.FunctionDef):
+                return not any(isinstance(n, ast.Return) and n.lineno < node.lineno for n in ast.walk(outer))
+            if isinstance(outer, ast.If) and ast.unparse(outer.test) == f"{result} is not None" and not outer.orelse:
+                continue
+            if not isinstance(outer, (ast.Expr, ast.Assign, ast.Return, ast.Call)):
+                return False
+        return False
 
     def function(self, node) -> str:
         return next((n.name for n in self.chain(node) if isinstance(n, ast.FunctionDef)), "<module>")
@@ -261,7 +336,9 @@ _RESULT = '{"final_response": "x", "messages": messages}'
     (f"    agent._persist_session(messages, history)\n    return unfinalized_result(agent, messages, {_RESULT})\n",
      "new_exit: saves the turn without"),
     (f"    return unfinalized_result(agent, messages, {_RESULT})  # steer-exit: exempt\n", "marker with no reason"),
-], ids=["dict", "dict-call", "builder-call", "saved-first", "no-reason"])
+    ("    def _done(result):\n        if agent.stopped:\n            unfinalized_result(agent, messages, result)\n"
+     f"        return result\n    return _done({_RESULT})\n", "new_exit: a turn result outside"),
+], ids=["dict", "dict-call", "builder-call", "saved-first", "no-reason", "conditional-closure"])
 def test_a_planted_exit_that_skips_the_helper_is_refused(planted, offence):
     offences, _marks = _check({**_turn_sources(), "turn_planted": _EXIT + planted})
     assert len(offences) == 1 and offence in offences[0], offences
