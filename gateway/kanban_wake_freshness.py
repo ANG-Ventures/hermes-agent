@@ -278,7 +278,7 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 # --- t_a5b60f4b: release log + release-time classes ---------------------------------------------
 #: One JSONL row per card and event (``event``; one row for a wake that names none) of every kanban wake: ``delivered``
 #: to a session as a turn, ``dropped``, or ``replaced`` in a chat's queue by the wake ``replaced_by`` names.
-#: ``message`` / ``message_cards``: the combined message it was delivered in,
+#: ``chat``: where it was delivered; ``message`` / ``message_cards``: the combined message it was in, none if alone;
 #: in ``<HERMES_HOME>/logs/kanban-wake-releases/<YYYY-MM-DD>.jsonl`` (local date of the release). A dropped
 #: boomerang row carries the turn's full text (``dropped_text``): ``grep <delegation id>`` that folder for it.
 RELEASE_LOG_DIR = "kanban-wake-releases"
@@ -322,6 +322,12 @@ def _log_release(row: dict) -> bool:
     return written
 
 
+def _chat_name(platform: Any, chat_id: Any, thread_id: Any) -> Optional[str]:
+    """``platform:chat[:thread]``; a Discord thread is its own chat and is named once."""
+    where = (getattr(platform, "value", platform), chat_id, thread_id if str(thread_id) != str(chat_id) else None)
+    return ":".join(str(part) for part in where if part) or None
+
+
 def _log_card(card: dict, metadata: dict, *, action: str, cls: str, stage: str, now: float,
               status: Optional[str] = None, **more: Any) -> None:
     """The rows of one card of a wake: one per event, once per wake and outcome. A second check of the same wake writes
@@ -353,6 +359,15 @@ def log_unsent(board: Optional[str], task_id: str, kind: str, event: int, *, cls
     now = time.time() if now is None else now
     _log_card({"wake_id": f"{board or 'default'}|{event}", "board": board, "task_id": task_id, "kinds": [kind],
                "events": [event], "enqueued_at": now}, {}, action="dropped", cls=cls, stage=stage, now=now, status=status)
+
+
+def log_line(card: dict, item: dict, sub: dict) -> None:
+    """The row of an event the chat of *sub* got as a plain line, with no wake."""
+    now = time.time()
+    chat = _chat_name(sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"))
+    _log_card({"wake_id": f"{card.get('board') or 'default'}|{item['event_id']}", "board": card.get("board"),
+               "task_id": card["task_id"], "kinds": [item["kind"]], "events": [item["event_id"]], "enqueued_at": now},
+              {}, action="delivered", cls=LIVE, stage="line", now=now, chat=chat)
 
 
 def log_replaced(gone: Any, by: Any, cls: str = REPLACED) -> None:
@@ -526,8 +541,10 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             event.metadata[META_KEY] = live
     digest = metadata.get(DIGEST_ID_KEY)
     sent = live if not merged else cards
-    message = {"message": digest or sent[0].get("wake_id"),
-               "message_cards": len({c.get("task_id") for c in sent})} if digest or len(sent) > 1 else {}
+    source = getattr(event, "source", None)
+    message = {"chat": _chat_name(*(getattr(source, k, None) for k in ("platform", "chat_id", "thread_id")))}
+    if digest or len(sent) > 1:
+        message.update(message=digest or sent[0].get("wake_id"), message_cards=len({c.get("task_id") for c in sent}))
     for card, cls, status, drop in rows:
         wake_id = card.get("wake_id")
         memo_key = (card.get("board") or "", card.get("task_id"), card.get("delegation_id"))

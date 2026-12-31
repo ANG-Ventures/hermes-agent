@@ -21,6 +21,7 @@ import logging
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from gateway import kanban_wake_freshness as _fresh
 from gateway.platforms.base import classify_send_error
 
 logger = logging.getLogger(__name__)
@@ -166,6 +167,8 @@ async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list
         if not why:
             logger.info("kanban operator-home: posted %s line for %s to %s/%s", item.get("trigger"),
                         card["task_id"], sub["platform"], sub["chat_id"])
+            if item["kind"] == "schedule_elapsed":   # t_ab4a0ffa: no wake has a row for this timer
+                await asyncio.to_thread(_fresh.log_line, card, item, sub)
         elif kind in _PERMANENT:
             logger.warning("kanban operator-home: %s/%s refuses the lines of %s (%s); %d event(s) dropped",
                            sub["platform"], sub["chat_id"], card["task_id"], why, len(owed) + len(news) - n)

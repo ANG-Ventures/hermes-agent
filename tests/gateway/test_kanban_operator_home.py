@@ -181,3 +181,26 @@ def test_a_send_that_keeps_failing_is_tried_a_few_times_an_hour(env, gate, monke
 
     asyncio.run(an_hour())
     assert 3 <= len(tried) <= 15
+
+
+def test_a_timer_end_posted_as_a_line_leaves_a_receipt(env, gate, monkeypatch):  # health: allow F811 -- a pytest fixture
+    """t_ab4a0ffa: this line is the only word the chat gets of the timer. A failed send is no receipt."""
+    from tests.gateway.test_kanban_wake_rows import _event, _events, _rows
+
+    tid = _parked_card(env, assignee="human:apollo")
+    _event(tid, "schedule_elapsed")
+    _comment(env, tid, "another line, no timer")
+    send = env["adapter"].send
+
+    async def refuse(*a, **k):
+        raise RuntimeError("discord 503")
+
+    monkeypatch.setattr(env["adapter"], "send", refuse)
+    _tick(env)
+    assert _rows() == []
+    monkeypatch.setattr(env["adapter"], "send", send)
+    _tick(env)
+    assert len(_lines(env)) == 2
+    (row,) = _rows()
+    assert (row["card"], row["event"], row["kinds"], row["action"], row["chat"]) == (
+        tid, _events(tid, "schedule_elapsed")[0], ["schedule_elapsed"], "delivered", f"discord:{CHAT}")
