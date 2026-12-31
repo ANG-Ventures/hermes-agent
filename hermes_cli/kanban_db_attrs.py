@@ -19,7 +19,7 @@ import sqlite3
 import textwrap
 import time
 from dataclasses import dataclass, field, replace
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as records, record_switch
 
@@ -102,12 +102,19 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool, bool]]:
-    """``(line, top, bullet)`` for each line of a card that can declare something: not one in a code block (fenced or
-    indented), an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item.
-    ``top``: it stands in no list item and is not indented like code. ``bullet``: a list item begins on it, and it is
-    no heading. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
-    fails: a caller must not take that for a card that declares nothing."""
+class CardLine(NamedTuple):
+    text: str
+    top: bool         # it stands in no list item and is not indented like code
+    bullet: bool      # a list item begins on it, and it is no heading
+    example: bool     # from a heading inside a list item or quote to the end of that container; no scope entry unless ``top``
+    underlined: int   # the level of the underlined heading at the top level it is part of (``===`` 1, ``---`` 2), or 0
+
+
+def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[CardLine]:
+    """Each line of a card that can declare something: not one in a code block (fenced or indented), an HTML comment or
+    a block quote. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no
+    line reads as one of ``declarations``. Raises when markdown-it is missing or fails: a caller must not take that for
+    a card that declares nothing."""
     lines = (body or "").splitlines()
     if not any(rule.match(line) for line in lines for rule in declarations):
         return []
@@ -116,34 +123,37 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str
     indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
     markdown, tokens = MarkdownIt("commonmark"), []
     markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
-    hidden, nested, bullets, items = set(), set(), set(), []
+    hidden, nested, bullets, examples, underlined, containers = set(), set(), set(), set(), {}, []
     for token in tokens:
         if token.type in ("fence", "code_block") or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
             hidden.update(range(*token.map))
         elif token.type == "blockquote_open":
             # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
             hidden.update(i for i in range(*token.map) if indent[i] or lines[i].lstrip().startswith(">"))
-            items.append([])   # a heading in the quote says nothing about the item around it
+            containers.append(token.map)   # a heading in the quote says nothing about the item around it
         elif token.type == "list_item_open":
             first, end = token.map
-            items.append([i for i in range(first, end) if i == first or indent[i]])   # so was this one
-            nested.update(items[-1])
+            containers.append(token.map)
+            nested.update(i for i in range(first, end) if i == first or indent[i])   # so was this one
             bullets.add(first)
         elif token.type in ("list_item_close", "blockquote_close"):
-            items.pop()
-        elif token.type == "heading_open" and items and items[-1]:
-            own, start = items[-1][0], token.map[0]
+            containers.pop()
+        elif token.type == "heading_open" and containers:
+            (own, end), start = containers[-1], token.map[0]
             # underlining makes the item's own line a heading too: `- src/a.py` over `---` still names a path, but
             # `- any` there is no bullet that lifts the limit
-            hidden.update(i for i in items[-1] if i >= start and (i != own or token.markup.startswith("#")))
+            examples.update(i for i in range(start, end) if i != own or token.markup.startswith("#"))
             if start == own:
                 bullets.discard(own)
-    return [(line, i not in nested and indent[i] < 4, i in bullets) for i, line in enumerate(lines) if i not in hidden]
+        elif token.type == "heading_open" and not token.markup.startswith("#"):
+            underlined.update(dict.fromkeys(range(*token.map), int(token.tag[1:])))
+    return [CardLine(line, i not in nested and indent[i] < 4, i in bullets, i in examples, underlined.get(i, 0))
+            for i, line in enumerate(lines) if i not in hidden]
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    for line, _top, _bullet in card_lines(body, _NO_PR):
+    for line, *_ in card_lines(body, _NO_PR):   # one under a heading in a list item counts
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None

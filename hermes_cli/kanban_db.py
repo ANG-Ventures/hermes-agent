@@ -23355,20 +23355,31 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
+    if any(ln.top and _SCOPE_ANY_RE.match(ln.text) for ln in lines):
         return [], "any"
-    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, ln in enumerate(lines) if ln.top and _SCOPE_HEADING_RE.match(ln.text)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln, top, bullet in lines[start + 1:]:
+    nested = False   # below a sub-heading, also one inside a bullet
+    for ln, top, bullet, example, underlined in lines[start + 1:]:
+        nested = nested or example
+        if example and not top:
+            continue
         if _ANY_HEADING_RE.match(ln):
             if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
+            nested = True
             continue  # a nested sub-heading (``### repo``) stays inside the section
         tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
         if not tokens:
+            continue
+        # a heading too, but ``---`` right under a path was meant as a rule: the path stays an entry
+        if underlined == 1 or underlined and not any(map(_normalize_dispatch_file_path, tokens)):
+            if underlined <= level:
+                break
+            nested = True
             continue
         if tokens[0].endswith(":"):
             # A label (``owner/repo:`` / ``Files:``). Paths on the same line
@@ -23377,9 +23388,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
             entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
             continue
         if tokens[0].lower() == "any":
-            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
+            if (bullet or top and not (nested or underlined)) and _SCOPE_ENTRY_TEXT_RE.match(ln):
                 return [], "any"
-            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
+            continue   # text inside a bullet or below a sub-heading, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
     if not entries:
         # A declaration that names nothing must not widen the scope to

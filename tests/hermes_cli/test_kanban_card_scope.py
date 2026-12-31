@@ -382,6 +382,52 @@ def test_an_example_under_a_scope_bullet_is_no_entry(item):
     assert kb.card_declared_scope(more) == (["src/a.py", "src/b.py"], "heading")
 
 
+@pytest.mark.parametrize("heading", ["Any options\n===========", "Any options\n---", "Any\n===", "Any src/x.py\n---",
+                                     "All of\nany options\n==="])
+def test_an_underlined_heading_ends_the_section(heading):
+    """Prism 4f625f16da08: its text was read as entries, and `any` lifted the limit."""
+    body = f"## Declared file scope\n- src/a.py\n\n{heading}\n"
+    paths, source = kb.card_declared_scope(body)
+    assert source == "heading" and "src/a.py" in paths
+    if "src/x.py" not in heading:
+        assert kb.card_declared_scope(body + "- docs/x.md\nany\n") == (["src/a.py"], "heading")
+    # under a `#` section a `---` heading is a sub-heading
+    assert kb.card_declared_scope("# Declared file scope\n- src/a.py\n\nAny repo\n---\n- src/b.py\n\nany\n") == (
+        ["src/a.py", "src/b.py"], "heading")
+
+
+def test_a_rule_right_under_the_paths_keeps_them():
+    """CommonMark reads it as an underline; the author wrote a list of paths and a rule."""
+    body = "Read docs/x.md\n## Declared file scope\nsrc/a.py\nsrc/b.py\n---\n- src/c.py\n## Notes\n- docs/y.md\n"
+    assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py", "src/c.py"], "heading")
+
+
+@pytest.mark.parametrize("example", [
+    "  ## Example\n  Valid arguments:\nany\n",   # Prism d9b2e2411550: CommonMark's lazy continuation line
+    "  Example\n  ---\n  Valid arguments:\nany\n",
+    "  - ## Example\n    Valid arguments:\nany\n",
+    "  ## Example\n\nany\n",
+    "\n> ## Example\n> Valid arguments:\nany\n",
+    "\n### Example\nany\n",
+])
+def test_a_bare_any_below_a_nested_heading_does_not_lift_the_limit(example):
+    body = f"## Declared file scope\n- src/a.py\n{example}- src/b.py\n"
+    assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py"], "heading")
+    # what says it in full still does: a bullet of the section, or the `scope: any` line
+    assert kb.card_declared_scope(body + "- any\n") == ([], "any")
+    assert kb.card_declared_scope(body.replace("\nany\n", "\nscope: any\n")) == ([], "any")
+
+
+def test_a_margin_line_that_goes_on_with_a_bullet_stays_a_line_of_the_card():
+    assert kb.card_declared_scope("## Declared file scope\n- src/a.py\nany\n") == ([], "any")
+
+
+@pytest.mark.parametrize("heading", ["## Delivery", "Delivery\n  ---"])
+def test_no_pr_below_a_heading_in_a_list_item_is_still_declared(heading):
+    """Prism ab96cf543eb0: the rule for scope entries (#2694) dropped it."""
+    assert attrs.declared_no_pr(f"- notes\n  {heading}\n  no-pr: report only\n") == "report only"
+
+
 def test_a_heading_in_a_quote_hides_nothing_of_the_item_around_it():
     """Prism 9e7dcd8dba1a: the scope came out empty, which is unrestricted."""
     for heading in ("> ## Context", "> Context\n  > ---", "> - ## Context"):
