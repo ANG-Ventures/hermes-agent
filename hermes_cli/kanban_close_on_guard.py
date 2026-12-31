@@ -187,20 +187,18 @@ def newer_release_comment(conn, task_id: str, comment_id: int, new_body: str = "
     if not release_bearing(row[2], row[3]):
         return f"comment {comment_id} ({row[2]}) is not a release-bearing comment"
     at = int(row[1] or 0)
-    for cid, author_, body in conn.execute(
-            "SELECT id, author, body FROM task_comments WHERE task_id = ? AND id != ? "
-            "AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id",
-            (task_id, int(comment_id), at, at, int(comment_id))):
+    newer = conn.execute(
+        "SELECT id, author, body, created_at FROM task_comments WHERE task_id = ? AND id != ? "
+        "AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id",
+        (task_id, int(comment_id), at, at, int(comment_id))).fetchall()
+    for cid, author_, body, _ in newer:
         if release_bearing(author_, body):
             return f"comment {cid} ({author_}) is a newer release-bearing comment than {comment_id}"
     if not getattr(lib, "LINE_RE", None):
         return "close_on.LINE_RE cannot be loaded; refusing the conditional append"
     try:
         grants = _load("sign_grant").grant_view(conn, task_id)
-        for cid, by, text, ts in conn.execute(
-                "SELECT id, author, body, created_at FROM task_comments WHERE task_id=? "
-                "AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at DESC, id DESC",
-                (task_id, at, at, int(comment_id))):
+        for cid, by, text, ts in reversed(newer):
             signer, live = grants.get(cid, (by, True))
             if live and not gate_setter(signer, text):
                 continue
