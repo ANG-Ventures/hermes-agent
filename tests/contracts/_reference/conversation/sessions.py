@@ -15,15 +15,17 @@ import json
 import threading
 import time
 from datetime import UTC, datetime
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from persistence import (
+    Conflict,
     JsonValue,
     PermanentStoreError,
     ProfileScope,
     RetiredSessionError,
     SessionId,
 )
+from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.conversation.sessions import (
     ACTIVITY_PROVENANCE_UNKNOWN,
     END_REASON_COMPRESSION,
@@ -434,6 +436,13 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         self._inherit_from_parent(table, row, inherit_project=True)
         table[spec.session_id] = row
         self._backend.lineage._stamp_ancestors(scope, table, spec.session_id)
+        return SessionId(spec.session_id)
+
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
+        if spec.session_id in self._table(self._backend.scope):
+            raise Conflict("session", spec.session_id)
+        self.create(spec)
+        self._backend.messages.replace_transcript(spec.session_id, messages, ReplaceMode.DESTRUCTIVE)
         return SessionId(spec.session_id)
 
     @staticmethod
