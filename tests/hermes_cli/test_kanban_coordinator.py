@@ -366,7 +366,7 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
     (b / "kanban" / "operator-token").unlink()
     kb.remove_board("temporary", archive=False)
     hosts("a")
-    kco.move(kco.MovePlan(to="here", reach="a"))
+    kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
     assert not kb.board_exists("temporary") and not (a / "kanban" / "operator-token").exists()
     assert _attachment(task)[1].id == task
 
@@ -634,7 +634,7 @@ def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, mon
     assert Path(row.stored_path).read_bytes() == b"named board file"
 
     hosts("a")
-    back = kco.move(kco.MovePlan(to="here", reach="a"))
+    back = kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
     assert back["epoch"] == 2 and back["to"] == there["from"]
     row, card = _attachment(task)
     assert card.status == "done"
@@ -1714,7 +1714,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
         with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
             kco._refuse_unfit(old, kco.fit(a))
     (a / "config.yaml").unlink()
-    kco._refuse_unfit(old, kco.fit(a))
+    kco._refuse_unfit(old, {**kco.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
     # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
     with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):
         kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, stop_cmd="false"))     # refused before the stop command
