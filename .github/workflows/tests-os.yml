@@ -20,7 +20,7 @@ name: OS-specific tests
 # lane — the helper narrows WHICH FILES get imported first.)
 #
 # The marked set is small next to the Linux suite, so one runner per OS is enough,
-# except on macOS, where the free 3-core runner takes three slices. The plan runs 5 macOS
+# except on macOS, where the free 3-core runner takes five slices. The plan runs 5 macOS
 # jobs at once for the whole org, so a pull request rarely gets them (``macos_tests``). Upstream's Windows
 # arm64 lane needs a larger runner this org does not have, so it is not here. Each lane
 # FAILS when it selects zero tests (pytest exit code 5) — a
@@ -385,19 +385,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Three slices on the free standard runner (3 cores, 3 workers). Two slices ran
-          # 18-27 min against the 30-minute limit and slice 1 was cut there (t_be74cc5b).
+          # Five slices on the free standard runner (3 cores, 3 workers). The set is ~200 min of
+          # test files; three slices ran 12-29 min and two were cut at the 30-minute limit on
+          # 2026-12-31, and four would pass 20 min on one job in three (t_98dd6684).
           - runner: macos-latest
             marker: macos
-            slice: 1/3
+            slice: 1/5
             workers: ''
           - runner: macos-latest
             marker: macos
-            slice: 2/3
+            slice: 2/5
             workers: ''
           - runner: macos-latest
             marker: macos
-            slice: 3/3
+            slice: 3/5
+            workers: ''
+          - runner: macos-latest
+            marker: macos
+            slice: 4/5
+            workers: ''
+          - runner: macos-latest
+            marker: macos
+            slice: 5/5
             workers: ''
     steps: *os-tests-steps
 

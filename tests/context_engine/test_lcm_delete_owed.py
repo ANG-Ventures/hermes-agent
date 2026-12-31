@@ -215,7 +215,7 @@ def test_the_archive_of_another_store_in_the_folder_is_not_touched(chats, monkey
     own = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(chats.home))
     own._store.append("same-id", {"role": "user", "content": "the walrus"}, source="cli")
     assert sessions_cmd._delete(chats.store, "same-id")
-    assert own._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert own._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
     own.shutdown()
     assert chats.moved() == {"same-id": ["the heron"]}
 
@@ -549,14 +549,8 @@ def other_home(chats, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("settled", [True, False])
-@pytest.mark.parametrize("elsewhere", [True, False])  # LCM_DATABASE_PATH in both homes, or the first one's own lcm.db
-def test_a_delete_leaves_the_chat_another_home_has_and_takes_its_own(
-        chats, capsys, monkeypatch, tmp_path, other_home, settled, elsewhere):
-    path = tmp_path / "shared.db" if elsewhere else chats.home / "lcm.db"
-    if elsewhere:
-        monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
-        chats.engine.shutdown()
-        chats.engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(chats.home))
+def test_a_delete_leaves_the_chat_another_home_has_and_takes_its_own(chats, capsys, monkeypatch, tmp_path, other_home, settled):
+    path = chats.home / "lcm.db"
     chats.summarize("a", "of both", chats.say("a", "the walrus") + chats.say("living", "x"))
     chats.say("q", "y")
     chats.delete("a")
@@ -569,8 +563,6 @@ def test_a_delete_leaves_the_chat_another_home_has_and_takes_its_own(
 
     assert chats.rows("a") == 3 and chats.rows("q") == 0
     assert (f"{path} is also used by {tmp_path / 'other'}" in capsys.readouterr().out) != settled  # "a" is still owed then
-    if elsewhere:
-        chats.engine.shutdown()
 
 
 def test_a_home_that_starts_to_use_the_store_during_a_delete_keeps_its_messages(chats, monkeypatch, other_home):
@@ -796,15 +788,8 @@ def test_an_engine_handed_to_another_home_names_that_home_too(chats, tmp_path):
     assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]
 
 
-def _as_before_homes_were_noted(home):
-    """The file as an older release left it."""
-    with closing(sqlite3.connect(home)) as conn:
-        conn.execute("DROP TABLE lcm_homes")
-        conn.commit()
-
-
-def _external(path, *homes):
-    """A file outside every home, which *homes* used one after the other for their own chat ``a``."""
+def _use(path, *homes):
+    """A file that *homes* used one after the other for their own chat ``a``."""
     for home in homes:
         engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(home))
         engine._store.append("a", {"role": "user", "content": f"of {home.name}"}, source="cli")
@@ -817,43 +802,33 @@ def _messages(path, table="messages"):
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-@pytest.mark.parametrize("setup", ["an external file of an older release", "a link to another disk", "a renamed home",
-                                   "a renamed home with a link at the old name", "a second home without the chat"])
-def test_a_home_that_alone_has_the_chat_clears_it_wherever_its_file_is(chats, tmp_path, monkeypatch, setup):
-    chats.engine.shutdown()
-    path, other = tmp_path / "disk" / "lcm.db", tmp_path / "other"
-    path.parent.mkdir()
-    if setup == "a link to another disk":
-        for file in chats.home.glob("lcm.db*"):
-            file.unlink()
-        (chats.home / "lcm.db").symlink_to(path)
-    else:
-        monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
+@pytest.mark.parametrize("setup", ["a renamed home", "a renamed home with a link at the old name", "a second home without the chat"])
+def test_a_home_that_alone_has_the_chat_clears_it(chats, tmp_path, setup):
+    path, other = chats.home / "lcm.db", tmp_path / "other"
     if setup.startswith("a renamed home"):
-        _external(path, other)
+        _use(path, other)
         if "link" in setup:
             other.symlink_to(chats.home)
-    elif "second home" in setup:
-        _with_chat(other, "b")
-        _external(path, other, chats.home)
     else:
-        _external(path, chats.home)
-        _as_before_homes_were_noted(path)
+        _with_chat(other, "b")
+        _use(path, other, chats.home)
     chats.store.sessions.create(NewSession(session_id="a", source="cli"))
     chats.delete("a")
     assert _messages(path) == 0 and chats.text_left() is None
 
 
 @pytest.mark.parametrize("both", [True, False])
-def test_a_shared_file_is_still_shared_where_it_was_moved_to(chats, tmp_path, monkeypatch, both):
-    shared, moved, other = tmp_path / "shared.db", tmp_path / "moved.db", tmp_path / "other"
-    _external(shared, chats.home, other)
+def test_a_shared_file_is_still_shared_where_it_was_moved_to(chats, tmp_path, both):
+    shared, other = tmp_path / "shared.db", tmp_path / "other"
+    _use(shared, chats.home, other)
     _with_chat(other, "a" if both else "b")
-    shared.rename(moved)
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(moved))
+    chats.engine.shutdown()
+    for file in chats.home.glob("lcm.db*"):
+        file.unlink()
+    shared.rename(chats.home / "lcm.db")
     chats.store.sessions.create(NewSession(session_id="a", source="cli"))
     chats.delete("a")
-    assert _messages(moved) == (2 if both else 0) and (chats.text_left() is not None) == both
+    assert _messages(chats.home / "lcm.db") == (2 if both else 0) and (chats.text_left() is not None) == both
 
 
 def test_a_home_that_only_deletes_does_not_count_as_a_user_of_the_file(chats, tmp_path):

@@ -39,6 +39,7 @@ from .ingest_protection import (
 )
 from .config import integrity_check_off_note
 from .dag import SummaryDAG, build_nodes_fts_spec
+from .own_store import is_own_store
 from .presets import (
     explicit_operator_overrides,
     get_preset,
@@ -1959,15 +1960,19 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, moved=
     }
 
 
-def _doctor_clean_apply_text(engine) -> str:
+def _clean_denied(engine) -> list[str]:
+    """Why ``doctor clean ... apply`` may not run here; empty when it may."""
     if not getattr(getattr(engine, "_config", None), "doctor_clean_apply_enabled", False):
-        return "\n".join([
-            "LCM doctor clean apply",
-            "status: denied",
-            "error: destructive cleanup is disabled by default",
-            "note: set LCM_DOCTOR_CLEAN_APPLY_ENABLED=true only in trusted operator environments",
-            "note: no rows were deleted",
-        ])
+        return ["error: destructive cleanup is disabled by default",
+                "note: set LCM_DOCTOR_CLEAN_APPLY_ENABLED=true only in trusted operator environments"]
+    if not is_own_store(engine._dag.opened_path, engine._hermes_home):
+        return [f"error: {engine._store.db_path} is not this home's own store, and another home may use it"]
+    return []
+
+
+def _doctor_clean_apply_text(engine) -> str:
+    if denied := _clean_denied(engine):
+        return "\n".join(["LCM doctor clean apply", "status: denied", *denied, "note: no rows were deleted"])
 
     scan = _scan_clean_candidates(engine)
     if scan["error"]:
@@ -2083,14 +2088,8 @@ def _doctor_clean_lifecycle_text(engine) -> str:
 
 
 def _doctor_clean_lifecycle_apply_text(engine) -> str:
-    if not getattr(getattr(engine, "_config", None), "doctor_clean_apply_enabled", False):
-        return "\n".join([
-            "LCM doctor clean lifecycle apply",
-            "status: denied",
-            "error: destructive cleanup is disabled by default",
-            "note: set LCM_DOCTOR_CLEAN_APPLY_ENABLED=true only in trusted operator environments",
-            "note: no rows were deleted",
-        ])
+    if denied := _clean_denied(engine):
+        return "\n".join(["LCM doctor clean lifecycle apply", "status: denied", *denied, "note: no rows were deleted"])
 
     backup = backup_database(engine)
     if not backup["ok"]:

@@ -96,7 +96,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
             if sessions_dir is not None:
                 payload["sessions_dir"] = str(sessions_dir)
             if reason == "delete":  # before the hooks: a process that only deletes loads every plugin for those, a second or more
-                _forget_in_context_engine(store, ids, budget_s=CONTEXT_FORGET_BUDGET_S)
+                _forget_in_context_engine(store, home, ids, budget_s=CONTEXT_FORGET_BUDGET_S)
                 forgotten = _forget_in_api_stores(home)
             invoke_hook("on_session_delete", **payload)
     except Exception:
@@ -104,7 +104,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
     return forgotten
 
 
-def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float) -> None:
+def _forget_in_context_engine(store, store_home: str, ids: Sequence[str] = (), *, budget_s: float) -> None:
     """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``.
 
     The delete's own transaction noted its chats in *store*. The note goes when the engine has dropped them and, ``CONTEXT_FORGET_CONFIRM_S`` later, still holds nothing; until then ``finish_deletes`` comes back, without *ids*. Runs under the store's profile."""
@@ -122,7 +122,11 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
             from plugins.context_engine import forget_sessions
             left = None
             try:
-                if not forget_sessions(owed, budget_s, still_deleted):
+                done = forget_sessions(owed, budget_s, still_deleted, store_home)
+                if done is None and due:  # the store is not this home's own, so there is nothing to come back for
+                    store.maintenance.settle_context_forget(due)
+                    due = {}
+                elif done is False:
                     left = _A_LOT
                     logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
             except Exception as exc:
@@ -259,8 +263,8 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
     due. Raises, at the end, what keeps a chat's rows there."""
     finish_hooks(store)
     _finish_due(store)
-    with _bound_to_profile_of(store.scope.profile_dir):
-        _forget_in_context_engine(store, budget_s=index_budget_s)
+    with _bound_to_profile_of(store.scope.profile_dir) as (home, _profile):
+        _forget_in_context_engine(store, home, budget_s=index_budget_s)
     failure = None
     try:
         rows_gone = store.maintenance.drop_deleted_rows(budget_s=rows_budget_s)
