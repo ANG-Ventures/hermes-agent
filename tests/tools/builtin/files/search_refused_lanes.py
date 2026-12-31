@@ -1,6 +1,7 @@
 """What the test_search_refused*.py files share: the lanes, a search, and the refused places written out.
 
-Not a test file: CI's test selection (scripts/ci/test_impact.py) follows imports of a helper, not of a test file.
+Not a test file: it holds no tests. CI's test selection (scripts/ci/test_impact.py) follows the imports at the top of
+helpers and of test files alike.
 Every file that imports this one carries ``pytestmark = pytest.mark.platforms("linux", "macos")``. That text is
 also why a pull request that changes only this file runs the macOS lane (scripts/ci/classify_changes.py).
 """
