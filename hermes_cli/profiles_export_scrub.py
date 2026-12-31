@@ -167,6 +167,7 @@ def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: li
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
         folder = Path(directory)
+        ignored.update(entry for entry in contents if files.left_to_second_look(folder / entry))
         databases: list[str] = []
         for entry in sorted((e for e in contents if e not in ignored), key=len):  # a database before its sidecars
             if any(entry == database + side for database in databases for side in SQLITE_SIDECARS):

@@ -883,6 +883,8 @@ def _write_zip_entries(
                 if _of_home(abs_path, rel_path).carry(abs_path) is not None:
                     on_db_failure(rel_path)
                 continue
+            if rel_path.parts[-3:-1] == ("sessions", ".trash") and _of_home(abs_path, rel_path).left_to_second_look(abs_path):
+                continue
             if rel_path.name == "state.db" and session_file_place((*rel_path.parts[:-1], "sessions", "00", "x.db")):
                 _of_home(abs_path, rel_path, 0)  # its second look finds a file no listing had
             if is_database_file(abs_path):

@@ -198,15 +198,17 @@ def _is_sqlite(path: Path) -> bool:
         return False
 
 
-def _without_databases(ignore, profile_dir: Path, found: list[Path]):
+def _without_databases(ignore, profile_dir: Path, found: list[Path], files):
     """*ignore* that also leaves out every SQLite store and its sidecars, noting each store the copy
     would have carried in *found*: those are added through :func:`backup_database`, never copied raw.
     The file a heat is making is one too: it is renamed when the heat ends. So is a session's file that was
-    listed and is gone, whatever *ignore* says of its name: it was moved."""
+    listed and is gone, whatever *ignore* says of its name: it was moved. One moved into ``sessions/.trash``
+    since the pack began is left to the second look of *files* (``SessionFiles``)."""
     from hermes_cli.backup_session_files import in_a_shard, is_heating, whose_side
 
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
+        ignored.update(entry for entry in contents if files.left_to_second_look(Path(directory) / entry))
         for entry in contents:
             path = Path(directory) / entry
             parts = path.relative_to(profile_dir).parts
@@ -256,16 +258,6 @@ def _stage(canon: str, profile_dir: Path, staged: Path) -> None:
     from hermes_cli.profiles import _default_export_ignore
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
     found: list[Path] = []
-    shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, profile_dir, found))
-    _copy_media(profile_dir, staged)
-    env = profile_dir / ".env"
-    if env.is_file():
-        fd = os.open(staged / ".env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(without_host_env(read_env_text(env)))
-    from hermes_cli.projects_db import clone_profile_projects
-    stores = set(found) | {profile_dir / rel for rel in AGENT_ROOT_DBS if (profile_dir / rel).is_file()}
-    stores.discard(profile_dir / "projects.db")  # a named agent's pre-shared-store file: superseded
 
     def copied(source: Path) -> Optional[str]:
         target = staged / source.relative_to(profile_dir)
@@ -276,12 +268,22 @@ def _stage(canon: str, profile_dir: Path, staged: Path) -> None:
             return str(exc)
         return None
 
+    files = SessionFiles(profile_dir, copied, lambda path: (staged / path.relative_to(profile_dir)).exists())
+    shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, profile_dir, found, files))
+    _copy_media(profile_dir, staged)
+    env = profile_dir / ".env"
+    if env.is_file():
+        fd = os.open(staged / ".env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(without_host_env(read_env_text(env)))
+    from hermes_cli.projects_db import clone_profile_projects
+    stores = set(found) | {profile_dir / rel for rel in AGENT_ROOT_DBS if (profile_dir / rel).is_file()}
+    stores.discard(profile_dir / "projects.db")  # a named agent's pre-shared-store file: superseded
     # state.db before the files in the shards of sessions/: one it folded into its copy is not carried too.
     shards = {path for path in stores if in_a_shard(path.relative_to(profile_dir).parts)}
     for source in sorted(stores - shards):
         if why := copied(source):
             raise OSError(why)
-    files = SessionFiles(profile_dir, copied, lambda path: (staged / path.relative_to(profile_dir)).exists())
     for source in sorted(shards):
         if why := files.carry(source):
             raise OSError(why)

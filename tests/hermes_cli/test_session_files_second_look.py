@@ -30,6 +30,20 @@ def _contents(db) -> list[str]:
         return [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")]
 
 
+def _wal_only_turn(place, session_id: str) -> None:
+    """Leave a turn that only the WAL beside ``place`` holds, as a process that was killed does."""
+    wal = Path(f"{place}-wal")
+    with closing(sqlite3.connect(place)) as conn:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES (?, 'user', 'only in the wal', 10.0, 'u2')", (session_id,))
+        conn.commit()
+        held = place.read_bytes(), wal.read_bytes()
+    place.write_bytes(held[0])
+    wal.write_bytes(held[1])
+    Path(f"{place}-shm").unlink(missing_ok=True)
+
+
 # 098bbbae6696
 
 
@@ -109,6 +123,51 @@ def test_a_backup_whose_walk_missed_the_file_on_its_way_to_the_trash_holds_it(co
 # 319db6ad7844
 
 
+@pytest.mark.parametrize("command", ["pack", "export", "backup", "automatic backup"])
+def test_a_file_copied_out_of_the_trash_before_its_wal_got_there_is_not_kept_without_it(
+        command, request, tmp_path, monkeypatch):
+    """``to_trash`` renames the file, the run lists and copies ``.trash``, then the WAL is renamed."""
+    home = request.getfixturevalue(_fixture_of(command))
+    _unnamed_in_its_shard(home)
+    place = session_file.path_for(home, "one")
+    _wal_only_turn(place, "one")
+    aside: list[Path] = []
+
+    def begun() -> None:
+        if not aside:
+            aside.append(session_file.trash_name(home / "sessions" / ".trash", place.name, ".replaced"))
+            place.rename(aside[0])
+
+    rules, walk, look = profiles._non_exportable_entries, backup._iter_backup_files, SessionFiles.second_look
+
+    def walked(*args, **kwargs):
+        begun()
+        yield from walk(*args, **kwargs)
+
+    def ended(self):
+        wal = Path(f"{place}-wal")
+        if wal.exists():
+            wal.rename(f"{aside[0]}-wal")
+        return look(self)
+
+    monkeypatch.setattr(profiles, "_non_exportable_entries", lambda *args: begun() or rules(*args))
+    monkeypatch.setattr(backup, "_iter_backup_files", walked)
+    monkeypatch.setattr(SessionFiles, "second_look", ended)
+    out = _out(command, home, tmp_path)
+    (found,) = [path for path in (out / "sessions" / ".trash").glob("one.db.*") if not path.name.endswith(("-wal", "-shm"))]
+    assert _contents(found) == [*ALL, "only in the wal"]
+
+
+def test_a_file_left_to_the_second_look_that_it_does_not_know_is_carried_all_the_same(home):
+    taken: list[Path] = []
+    files = SessionFiles(home, lambda path: taken.append(path))
+    with copy_out_run():
+        odd = home / "sessions" / ".trash" / f"no session's name?.db.{time.time_ns()}"
+        odd.write_bytes(b"x")
+        assert files.left_to_second_look(odd) and files.second_look() == []
+        assert taken == [odd]
+
+
 def test_a_pack_copies_no_wal_beside_the_file_a_heat_is_making(home, tmp_path):
     _unnamed_in_its_shard(home)
     made = session_file.heating_path(session_file.path_for(home, "one"), 7)
@@ -169,20 +228,14 @@ def test_a_carried_file_whose_wal_was_left_in_its_shard_is_not_restored_without_
     kept, held = restoring._carried(restore_home, capsys)
     place = session_file.path_for(restore_home, "a")
     kept.rename(place)
-    with closing(sqlite3.connect(place)) as conn:  # a turn only the WAL holds, and a kill between the two renames
-        conn.execute("PRAGMA wal_autocheckpoint=0")
-        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
-                     "VALUES ('a', 'user', 'only in the wal', 10.0, 'u2')")
-        conn.commit()
-        wal = Path(f"{place}-wal").read_bytes()
-        place.rename(kept)
-    Path(f"{place}-wal").write_bytes(wal)
+    _wal_only_turn(place, "a")
+    place.rename(kept)  # and a kill between the two renames
 
     code, out = _run(capsys, "restore-file", which="a")
     assert code == 1 and f"{place}-wal" in out[0] and str(kept) in out[0]
     assert restoring._rows(restore_home / "state.db", "SELECT 1 FROM sessions WHERE id = 'a'") == []
 
-    kept.rename(place)  # what the refusal says to do
+    kept.rename(place)  # the file that WAL was written with, back beside it
     assert _run(capsys, "restore-file", which="a")[0] == 0
     assert [row[2] for row in restoring._rows(restore_home / "state.db", restoring.MESSAGES, "a")] == [
         *(row[2] for row in held), "only in the wal"]

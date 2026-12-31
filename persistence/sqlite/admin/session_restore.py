@@ -80,8 +80,9 @@ def _moved_whole(home: Path, path: Path, session_id: str) -> None:
     named = session_file._ASIDE_NAME.fullmatch(path.name)
     was = session_file.path_for(home, session_id).with_name(named["name"] if named else f"{session_id}.db")
     if session_file.look(was) is None and (side := session_move._beside(was)):
-        raise SessionFileRefused("in_use", f"{was}{side}, which it was written with, is still there and may hold turns the "
-                                           f"file does not; nothing was changed. Move {path} back to {was}, then run it again")
+        raise SessionFileRefused("in_use", f"{was}{side} is there without its file and may hold turns that {path} does not; nothing "
+                                           "was changed. It belongs to one file, the one last moved from there: it must never be "
+                                           "put beside another copy of the session")
 
 
 def _slots(rows: list[sqlite3.Row], ids: dict[int, int]) -> list[tuple]:

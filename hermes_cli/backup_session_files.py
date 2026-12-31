@@ -22,6 +22,7 @@ from hermes_cli.backup_restore import (
 logger = logging.getLogger(__name__)
 
 _LOOKS = 3  # at sessions/.trash: a file may be moved while the last look copies another
+_ASIDE = re.compile(r".+\.(?P<stamp>\d{15,})(?:\.[a-z]+)*(?P<side>-wal|-shm|-journal)?", re.DOTALL)  # in sessions/.trash
 _HEATING = re.compile(r"\..+\.db\.\d+\.heating", re.DOTALL)
 NO_COPY = "SQLite safe copy failed"
 MOVED = "it was moved while the run copied it, and was not found again"
@@ -70,6 +71,7 @@ class SessionFiles:
         self.home, self.take, self.there = home, take, there
         self.moved: list[Path] = []
         self.listed: set[Path] = set()
+        self.left: set[Path] = set()
 
     def carry(self, path: Path) -> Optional[str]:
         """Copy the file listed at ``path``, unless the run's copy of ``state.db`` is shown to hold it; why it could not
@@ -92,6 +94,24 @@ class SessionFiles:
             return why
         self.moved.append(path)
         return None
+
+    def left_to_second_look(self, path: Path) -> bool:
+        """Whether ``path`` is a file (or its sidecar) moved into ``sessions/.trash`` since the run began: a walk does not
+        copy it. Its WAL is renamed after it, so a copy made now may lack turns; ``second_look`` waits for the WAL."""
+        named = _ASIDE.fullmatch(path.name)
+        if (path.parent != self.home / "sessions" / ".trash" or named is None or path.is_symlink()
+                or not 0 < run_started_ns() <= int(named["stamp"])):
+            return False
+        if not named["side"]:
+            self.left.add(path)
+        return True
+
+    def _taken(self, path: Path) -> list[Fault]:
+        try:
+            why = self.take(path)
+        except (OSError, ValueError) as exc:
+            why = str(exc)
+        return [] if why is None else [Fault(path, why)]
 
     def second_look(self) -> list[Fault]:
         """After the last file: carry what was moved into ``sessions/.trash`` since the run began, and answer with every
@@ -116,12 +136,10 @@ class SessionFiles:
                 found.add(place.name)
                 if self.there(path) or folded_into_copy(path, place=place, live=True):
                     continue
-                try:
-                    why = self.take(path)
-                except (OSError, ValueError) as exc:
-                    why = str(exc)
-                if why is not None:
-                    faults.append(Fault(path, why))
+                faults += self._taken(path)
+        for path in sorted(self.left - done):  # not a name the storage layer gives a session's file, or one it could not judge
+            if not self.there(path):
+                faults += self._taken(path)
         for path in self.moved:
             if path.name in found:
                 continue
