@@ -20,6 +20,7 @@ that is not in the cache (an archived thread) costs one to look at. The transcri
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -32,6 +33,13 @@ _SETTLED, _IN_FLIGHT, _UNANSWERABLE = "settled", "in_flight", "unanswerable"
 # Discord's shortest thread auto-archive. A thread written to while the gateway was away for less than this is
 # still active, so in the cache; past it the thread can be archived again with the message unread.
 _ARCHIVE_AFTER_S = 3600.0
+# A typed gateway command (``/new``), after any leading mentions. It acts at once and leaves no transcript row,
+# so the transcript cannot say whether it ran.
+_TYPED_COMMAND = re.compile(r"\s*(?:<@[!&]?\d+>\s*)*/\S")
+
+
+def _typed_command(msg: Any) -> bool:
+    return bool(_TYPED_COMMAND.match(getattr(msg, "content", None) or ""))
 
 
 @dataclass
@@ -97,18 +105,20 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
         sweep.reinject_failed += 1
         logger.debug("[%s] backfill: re-inject failed for msg %s", adapter.name, msg_id, exc_info=True)
         return _IN_FLIGHT
-    return _IN_FLIGHT if admitted is True else _SETTLED
+    # A command has run by now and never lands in a transcript: holding the gap for it would run it again.
+    return _IN_FLIGHT if admitted is True and not _typed_command(msg) else _SETTLED
 
 
-async def _read_forward(sweep: _Sweep, channel: Any, anchor: int) -> None:
+async def _read_forward(sweep: _Sweep, channel: Any, anchor: int, seen: int = 0) -> None:
     """Every message of ``channel`` after ``anchor``, oldest first, to the present; then record how far the chat
     is settled. A message that was admitted is not in the transcript yet: the gap stays open just before it,
-    and the next sweep reads from there (what has landed by then is skipped)."""
+    and the next sweep reads from there (what has landed by then is skipped). ``seen`` is the newest message
+    heard live: a typed command up to it ran when it came and is not run again."""
     sweep.channels += 1
     through = previous = anchor
     gap = 0
     async for msg in channel.history(after=_After(anchor), oldest_first=True, limit=None):
-        outcome = await _recover(sweep, msg)
+        outcome = _SETTLED if int(msg.id) <= seen and _typed_command(msg) else await _recover(sweep, msg)
         if outcome == _UNANSWERABLE:
             # Fail toward no-dup: nothing more of this chat until the transcript can answer (INV-9).
             sweep.unanswerable_channels += 1
@@ -118,7 +128,7 @@ async def _read_forward(sweep: _Sweep, channel: Any, anchor: int) -> None:
             gap = gap or previous
         through = previous = int(msg.id)
     guild = getattr(channel, "guild", None)
-    sweep.state.settle(channel.id, sweep.generation, through=through, gap=gap,
+    sweep.state.settle(channel.id, sweep.generation, through=through, gap=gap, pending=bool(gap),
                        dm_user=getattr(getattr(channel, "recipient", None), "id", None),
                        guild_id=getattr(guild, "id", None))
 
@@ -159,9 +169,10 @@ async def _seen_channel(sweep: _Sweep, cid: str, rec: dict[str, Any]) -> Optiona
                 sweep.state.settle(cid, sweep.generation, through=rec["c"])
                 return None
         channel = await client.fetch_channel(int(cid))  # a DM is never cached after a start
-    # Nothing newer than what was seen, and the read would start there: only a gap opened at the last message,
-    # never one left before a message still in flight.
-    if 0 < _newest_id(channel) <= rec["c"] == rec["g"]:
+    # Nothing newer than what was seen, and that was seen too long before the gap opened to be still unstored
+    # (or the read would start at it). Never for a gap left before a message still in flight, nor for a DM:
+    # one request there finds a message that waited behind a long turn.
+    if not (rec.get("p") or rec.get("u")) and 0 < _newest_id(channel) <= rec["c"] and (rec["c"] == rec["g"] or rec["c"] <= sweep.floor):
         sweep.state.settle(cid, sweep.generation, through=rec["c"])
         return None
     return channel
@@ -173,7 +184,7 @@ async def _sweep_seen(sweep: _Sweep, chats: list[tuple[str, dict[str, Any]]]) ->
         try:
             channel = await _seen_channel(sweep, cid, rec)
             if channel is not None and _served(sweep.adapter, channel):
-                await _read_forward(sweep, channel, rec["g"])
+                await _read_forward(sweep, channel, rec["g"], rec["c"])
         except Exception as exc:
             if _gone(exc):
                 sweep.state.settle(cid, sweep.generation, through=rec["c"])

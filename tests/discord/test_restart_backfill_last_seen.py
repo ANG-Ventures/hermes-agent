@@ -223,30 +223,59 @@ async def test_the_gap_stays_open_before_an_admitted_message_until_the_transcrip
 
 
 @pytest.mark.asyncio
-async def test_a_chat_last_heard_long_before_the_gateway_stopped_is_read_from_its_last_message_on(home):
-    """A typed command is in no transcript, so re-reading it runs it again: no margin where nothing is unstored."""
+async def test_a_typed_command_runs_once(home):
+    """A typed command acts at once and is in no transcript: one heard live is not run again by the re-read of
+    the last five minutes, and one typed while the gateway was down runs once, at whatever later start."""
     adapter, _store, _db = _build_adapter_with_store(home)
-    quiet_dm, lone_dm, busy = _Chat(987121, dm_with=PERSON), _Chat(987122, dm_with=_FakeAuthor(33333, "eve")), _Chat(987123)
+    dm = _Chat(987121, dm_with=PERSON)
     state = adapter._restart_recovery
-    quiet_dm.say(_id(7300), "/new")
-    state.note_message(quiet_dm.say(_id(7200), "two hours before the gateway stopped"))
-    state.note_message(busy.say(_id(10), "heard just before it stopped"))
-    quiet_dm.say(_id(4), "typed while the gateway was down")
-    state = _restarted(adapter)
-    _client(adapter, [busy], dms=[quiet_dm, lone_dm])
+    state.note_message(dm.say(_id(200), f"<@{BOT.id}> /new"))
+    state.note_message(dm.say(_id(100), "the last message heard"))
+    dm.say(_id(4), "/retry")
 
-    await adapter._backfill_missed_messages()
-
-    assert [m.content for m in adapter._dispatched if m.channel is quiet_dm] == ["typed while the gateway was down"]
-
-    # The only chat of a gateway: no later message says the process lived on, its own clock does.
-    lone_dm.say(_id(100), "/new")
-    last = lone_dm.say(_id(90), "the last message heard anywhere")
-    state.note_message(last)
-    state.note_stored(last.id)  # what the timer set by note_message calls after the margin
+    async def dispatch(msg):
+        adapter._dispatched.append(msg)
+        return True
+    adapter._dispatch_incoming_message = dispatch
     _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
     await adapter._backfill_missed_messages()
-    assert [m.content for m in adapter._dispatched if m.channel is lone_dm] == []
+    assert _texts(adapter) == ["the last message heard", "/retry"]
+
+    _restarted(adapter)  # "the last message heard" was admitted and is in no transcript yet: read again
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter).count("/retry") == 1 and f"<@{BOT.id}> /new" not in _texts(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_message_still_waiting_when_the_gateway_died_is_found_however_long_it_waited(home):
+    """Queued behind a long turn, it is in no transcript; later messages in other chats do not say it was stored."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm, busy = _Chat(987132, dm_with=PERSON), _Chat(987133)
+    adapter._restart_recovery.note_message(dm.say(_id(1200), "heard twenty minutes before the kill, never run"))
+    adapter._restart_recovery.note_message(busy.say(_id(10), "heard just before the kill"))
+    _restarted(adapter)
+    _client(adapter, [busy], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert "heard twenty minutes before the kill, never run" in _texts(adapter)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_last_heard_a_week_ago_is_read_from_its_last_message_on(home):
+    """The holder forgets what it took after 7 days: re-reading that far back would run an answered message."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987122, dm_with=PERSON)
+    adapter._restart_recovery.note_message(dm.say(_id(8 * 86400), "answered eight days ago"))
+    dm.say(_id(4), "typed while the gateway was down")
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["typed while the gateway was down"]
 
 
 @pytest.mark.asyncio
@@ -298,7 +327,7 @@ async def test_a_thread_archived_again_while_the_gateway_was_away_is_looked_at_a
 
     state.open_gaps(time.time())
     await restart_backfill_sweep.run(adapter, now=time.time() + 3600)
-    assert fetched == [thread.id] and in_thread() == ["typed while the gateway was down"]
+    assert fetched == [thread.id] and in_thread()[-1] == "typed while the gateway was down"
 
 
 @pytest.mark.asyncio
@@ -307,6 +336,7 @@ async def test_the_first_message_ever_is_found_when_it_came_while_the_gateway_wa
     newcomer = _FakeAuthor(22222, "bob")
     first_dm, old = _Chat(987129, dm_with=newcomer), _Chat(987130)
     old.say(_id(86400), "from before the gateway was ever connected")
+    first_dm.say(_id(660), "a minute before the gateway was ever connected", author=newcomer)
     adapter._restart_recovery.open_gaps(time.time() - 600)  # connected once; no message came
     assert adapter._restart_recovery.open_chats()[1] == 0, "nothing from before the first connection is read"
     first_dm.say(_id(30), "first message from this person", author=newcomer)
