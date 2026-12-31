@@ -54,6 +54,9 @@ function open(search) {
     const u = new URL(url, "http://x"), path = u.pathname.replace("/api/plugins/kanban", "");
     const method = (init && init.method) || "GET";
     calls.push({ method, path, url, body: init && init.body });
+    if (method === "DELETE" && server.refuseDelete) {
+      return Promise.reject(Object.assign(new Error("409"), { body: '{"detail":"archive it instead","code":"linear_no_hard_delete"}' }));
+    }
     if (method !== "GET") return Promise.resolve({ results: [] });
     if (path === "/api/auth/me") {
       return server.user ? Promise.resolve({ provider: server.provider, org_id: "", user_id: server.user })
@@ -311,6 +314,88 @@ const cases = {
       await p.yes();
       assert.strictEqual(p.writes().length, 1, "and unchanged it goes through");
     }
+  },
+
+  // t_a7ce49f5: "Archive instead?" is a question of its own, asked after the delete was confirmed.
+  async card_is_checked_again_after_archive_instead() {
+    server.refuseDelete = true;
+    const posts = (p) => p.writes().filter((c) => c.method === "POST").map((c) => JSON.parse(c.body));
+    for (const [ids, start] of [[["t_1"], (p) => p.columns().onDelete("t_1")],
+      [["t_1", "t_2"], (p) => p.columns().onDeleteSelected(2)]]) {
+      for (const changes of [true, false]) {
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened();
+        ids.forEach((id) => p.columns().toggleSelected(id, true));
+        await p.render();
+        start(p);
+        await p.render();
+        await p.yes();
+        assert.strictEqual(p.named("KanbanDialogs").props.dialogProps.title, "Archive instead?");
+        if (changes) server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));
+        p.named("BoardToolbar").props.onRefresh();
+        await p.render();
+        await p.yes();
+        assert.deepStrictEqual(posts(p), changes ? [] : [{ ids, archive: true }]);
+        if (changes) assert.match(p.notDone(), /t_1/);
+      }
+    }
+  },
+
+  // window.prompt stops the page, so what changed behind it is only known to the server.
+  async card_is_checked_again_after_the_prompt() {
+    const one = (to) => (p) => p.columns().onMove("t_1", to), many = (to) => (p) => p.columns().onMoveSelected(to);
+    for (const [start, asks, typed, field] of [[one("done"), true, "shipped", "summary"], [many("done"), true, "shipped", "summary"],
+      [one("scheduled"), false, "2030-01-01T00:00:00Z", "wake_at"], [many("scheduled"), false, "2030-01-01T00:00:00Z", "wake_at"]]) {
+      for (const changes of [true, false]) {
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened();
+        ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+        await p.render();
+        let prompts = 0;
+        window.prompt = () => {
+          prompts++;
+          if (changes) server.board = () => Promise.resolve(board([card("t_1", "running"), card("t_2", "ready")]));
+          return typed;
+        };
+        start(p);
+        await p.render();
+        if (asks) await p.yes();
+        assert.strictEqual(prompts, 1);
+        assert.strictEqual(p.writes().length, changes ? 0 : 1);
+        if (changes) assert.match(p.notDone(), /t_1/);
+        else assert.ok(JSON.parse(p.writes()[0].body)[field], "what was typed is sent");
+      }
+    }
+    // The bulk bar asks one question and prompts for nothing: its check is after that question.
+    server.board = () => Promise.resolve(board([card("t_1", "todo")]));
+    const p = await opened();
+    p.columns().toggleSelected("t_1", true);
+    await p.render();
+    p.named("BulkActionBar").props.onApply({ status: "done" }, "Mark 1 task(s) as done?");
+    await p.render();
+    server.board = () => Promise.resolve(board([card("t_1", "ready")]));
+    p.named("BoardToolbar").props.onRefresh();
+    await p.render();
+    await p.yes();
+    assert.deepStrictEqual(p.writes(), []);
+  },
+
+  async only_the_newest_request_answers() {
+    for (const slug of ["ops", "default"]) { disk.set("hermes.kanban.selectedBoard", slug); await opened(); }
+    const sent = [];
+    server.board = () => { const answer = later(); sent.push(answer); return answer; };
+    const p = await open().render();
+    for (const slug of ["ops", "default"]) { p.named("BoardSwitcher").props.onSwitch(slug); await p.render(); }
+    assert.strictEqual(sent.length, 3);
+    p.columns().onMove("t_1", "ready");
+    sent[0].res(board([card("t_1", "todo")]));  // the first answer for this board, from before the switches
+    await p.render();
+    assert.deepStrictEqual([p.writes(), p.mark()], [[], "updating"]);
+    sent[2].res(board([card("t_1", "done")]));
+    await p.render();
+    assert.deepStrictEqual(p.writes(), []);
+    assert.match(p.notDone(), /t_1/);
+    assert.strictEqual(p.mark(), null);
   },
 
   async forms_wait_for_the_board_settings() {

@@ -392,6 +392,8 @@
   // old) until the server has answered. One per signed-in user and board, in
   // localStorage so a new tab has it. It is only ever drawn: every action
   // waits for the server's board. Signing out deletes it.
+  // The dashboard's own sign-out deletes them too, for a tab that never loaded
+  // this bundle: web/src/lib/sign-out.ts has the same two keys.
   // -------------------------------------------------------------------------
   const COPY_PREFIX = "hermes.kanban.savedBoard:";
   const SIGNED_OUT_KEY = "hermes.kanban.signedOut";
@@ -1009,13 +1011,13 @@
     const shownRef = useRef({ data: null, current: false });
 
     const requestBoard = useCallback(function (url, slug) {
-      // An answer to a query the page has moved on from is dropped.
-      const current = function () { return boardUrlRef.current === url; };
       const settle = function (data) {
         waitingRef.current.splice(0).forEach(function (fn) { fn(data); });
       };
       const request = { url: url, next: null };
       boardRequestRef.current = request;
+      // Only the newest request's answer counts, and only for the query the page is on.
+      const current = function () { return boardRequestRef.current === request && boardUrlRef.current === url; };
       request.answer = SDK.fetchJSON(url)
         .then(function (data) {
           if (!current()) return;
@@ -1048,8 +1050,8 @@
           settle(null);
         })
         .finally(function () {
-          if (boardRequestRef.current === request) boardRequestRef.current = null;
           if (current()) setLoading(false);
+          if (boardRequestRef.current === request) boardRequestRef.current = null;
         });
       return request.answer;
     }, []);
@@ -1059,7 +1061,9 @@
       // The answer on its way may be older than the change this call follows: ask once more after it.
       if (!request.next) {
         request.next = request.answer.then(function () {
-          return boardUrlRef.current === boardUrl ? requestBoard(boardUrl, board) : null;
+          if (boardUrlRef.current !== boardUrl) return null;
+          const newer = boardRequestRef.current;  // sent since: it is the "once more"
+          return newer && newer.url === boardUrl ? newer.answer : requestBoard(boardUrl, board);
         });
       }
       return request.next;
@@ -1256,8 +1260,9 @@
     // Runs ``act`` on cards ``ids`` if they are still where the page showed them
     // when the person looked (``seen``). On the saved copy, or after a failed
     // refresh, it first waits for the server's board, and does nothing when that
-    // cannot be had.
-    const whenCurrent = useCallback(function (ids, seen, act) {
+    // cannot be had. ``askServer``: always ask the server first. For after a
+    // window.prompt, which stops this page: what it holds is from before the prompt.
+    const whenCurrent = useCallback(function (ids, seen, act, askServer) {
       const check = function (data) {
         if (!data) {
           setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
@@ -1273,10 +1278,11 @@
           { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
       };
       setNotDone(null);
-      if (shownRef.current.current) { check(shownRef.current.data); return; }
+      if (shownRef.current.current && !askServer) { check(shownRef.current.data); return; }
       waitingRef.current.push(check);
-      if (!boardRequestRef.current) loadBoard();
-    }, [loadBoard, t]);
+      if (askServer) requestBoard(boardUrlRef.current, boardNowRef.current);
+      else if (!boardRequestRef.current) loadBoard();
+    }, [loadBoard, requestBoard, t]);
     // Asks first. The board goes on changing behind the question, so the cards are checked again after the yes.
     const confirmFor = useCallback(function (ids, req) {
       const seen = look();
@@ -1294,22 +1300,9 @@
     // dialog via useKanbanDialogs now).
     //   taskId  — required when count <= 1 (single-task PATCH endpoint)
     //           — ignored when count >  1 (bulk endpoint uses selectedIds)
-    //   summary — completion summary string, or null/undefined to skip
-    const performMoveTask = useCallback(function (taskId, newStatus, count, summary) {
-      const patch = { status: newStatus };
-      if (newStatus === "scheduled") {
-        const deadline = window.prompt("Schedule at (ISO date/time with timezone):", new Date(Date.now() + 3600000).toISOString());
-        if (deadline === null) return;
-        const wakeAt = Date.parse(deadline);
-        if (!Number.isFinite(wakeAt)) {
-          setError("Enter a valid schedule date/time with timezone");
-          return;
-        }
-        patch.wake_at = Math.floor(wakeAt / 1000);
-      }
-      const finalPatch = summary
-        ? Object.assign({}, patch, { result: summary, summary: summary })
-        : patch;
+    //   fields  — what requestMoveFields collected, sent with the status
+    const performMoveTask = useCallback(function (taskId, newStatus, count, fields) {
+      const finalPatch = Object.assign({ status: newStatus }, fields);
       if (count > 1) {
         // Bulk path: optimistic UI prepends all moved tasks to dest column.
         setBoardData(function (b) {
@@ -1384,10 +1377,11 @@
     // the new in-app ConfirmDialog instead of window.confirm. The flow:
     //   1. If newStatus is destructive (done/archived/blocked), open
     //      a confirm dialog.
-    //   2. If newStatus is "done", additionally open a completion-summary
-    //      dialog (chained via Promise).
-    //   3. On confirm of all steps, call performMoveTask.
-    //   4. On cancel anywhere, do nothing.
+    //   2. If newStatus is "done" or "scheduled", additionally prompt for the
+    //      completion summary or the time (requestMoveFields).
+    //   3. After a prompt, check the cards against a new answer from the server.
+    //   4. On confirm of all steps, call performMoveTask.
+    //   5. On cancel anywhere, do nothing.
     const requestMoveConfirm = useCallback(function (newStatus, ids) {
       const confirmMsg = getDestructiveConfirm(t, newStatus, ids.length);
       if (!confirmMsg) return Promise.resolve({ confirmed: true });
@@ -1400,7 +1394,18 @@
       });
     }, [confirmFor, t]);
 
-    const requestCompletionSummary = useCallback(function (count) {
+    // The patch fields a move needs besides the status; null when cancelled.
+    const requestMoveFields = useCallback(function (newStatus, count) {
+      if (newStatus === "scheduled") {
+        const deadline = window.prompt("Schedule at (ISO date/time with timezone):", new Date(Date.now() + 3600000).toISOString());
+        if (deadline === null) return null;
+        const wakeAt = Date.parse(deadline);
+        if (!Number.isFinite(wakeAt)) {
+          setError("Enter a valid schedule date/time with timezone");
+          return null;
+        }
+        return { wake_at: Math.floor(wakeAt / 1000) };
+      }
       const label = dialogLabelForCount(count, t);
       // Uses window.prompt as a documented carve-out — the host's
       // ConfirmDialog hardcodes onClick → unmount (confirmedRef + Radix
@@ -1414,33 +1419,28 @@
           { label: label }),
         "",
       );
-      if (summary === null) return Promise.resolve({ confirmed: false });
+      if (summary === null) return null;
       summary = summary.trim();
       if (!summary) {
         window.alert(tx(t, "completionSummaryRequired",
           "Completion summary is required before marking a task done."));
-        return Promise.resolve({ confirmed: false });
+        return null;
       }
-      return Promise.resolve({ confirmed: true, summary: summary });
+      return { result: summary, summary: summary };
     }, [t]);
 
-    // Single-task card move. Drives confirmation + completion summary
-    // dialogs via the hook, then dispatches via performMoveTask.
-    const moveTask = useCallback(function (taskId, newStatus) {
-      requestMoveConfirm(newStatus, [taskId])
-        .then(function (r1) {
-          if (!r1.confirmed) return null;
-          if (newStatus !== "done") {
-            performMoveTask(taskId, newStatus, 1, null);
-            return null;
-          }
-          return requestCompletionSummary(1).then(function (r2) {
-            if (!r2.confirmed) return null;
-            performMoveTask(taskId, newStatus, 1, r2.summary || null);
-          });
-        })
-        .catch(function () { /* dialog cancelled */ });
-    }, [requestMoveConfirm, requestCompletionSummary, performMoveTask]);
+    const askAndMove = useCallback(function (ids, newStatus) {
+      requestMoveConfirm(newStatus, ids).then(function (r) {
+        if (!r.confirmed) return;
+        const send = function (fields) { performMoveTask(ids[0], newStatus, ids.length, fields); };
+        if (newStatus !== "done" && newStatus !== "scheduled") { send(null); return; }
+        const seen = look();
+        const fields = requestMoveFields(newStatus, ids.length);
+        if (fields) whenCurrent(ids, seen, function () { send(fields); }, true);
+      }).catch(function () { /* dialog cancelled */ });
+    }, [requestMoveConfirm, requestMoveFields, performMoveTask, whenCurrent]);
+
+    const moveTask = useCallback(function (taskId, newStatus) { askAndMove([taskId], newStatus); }, [askAndMove]);
 
     const clearSelected = useCallback(function () {
       setSelectedIds(new Set());
@@ -1448,23 +1448,8 @@
       setFailedIds(new Set());
     }, []);
     const moveSelected = useCallback(function (newStatus) {
-      if (selectedIds.size === 0) return;
-      const count = selectedIds.size;
-      const taskId = Array.from(selectedIds)[0]; // representative id for performMoveTask's single-task branch
-      requestMoveConfirm(newStatus, Array.from(selectedIds))
-        .then(function (r1) {
-          if (!r1.confirmed) return null;
-          if (newStatus !== "done") {
-            performMoveTask(taskId, newStatus, count, null);
-            return null;
-          }
-          return requestCompletionSummary(count).then(function (r2) {
-            if (!r2.confirmed) return null;
-            performMoveTask(taskId, newStatus, count, r2.summary || null);
-          });
-        })
-        .catch(function () { /* dialog cancelled */ });
-    }, [selectedIds, requestMoveConfirm, requestCompletionSummary, performMoveTask]);
+      if (selectedIds.size > 0) askAndMove(Array.from(selectedIds), newStatus);
+    }, [selectedIds, askAndMove]);
 
     const createTask = useCallback(function (body) {
       // Home the card to the viewing session, so the default "this" facet of
@@ -1730,7 +1715,7 @@
 
     // The refused delete's own sentence, with the removal the board does allow as the confirm button.
     const offerArchive = useCallback(function (ids, err) {
-      return kanbanDialogs.request({
+      return confirmFor(ids, {
         kind: "confirm",
         title: tx(t, "trash.archiveInsteadTitle", "Archive instead?"),
         description: parseApiErrorMessage(err),
@@ -1748,7 +1733,7 @@
           if (failed.length) setError(failed.map(function (x) { return x.id + ": " + x.error; }).join("; "));
         }).catch(function (e) { setError(parseApiErrorMessage(e)); });
       });
-    }, [board, loadBoard, t, kanbanDialogs]);
+    }, [board, loadBoard, t, confirmFor]);
 
    const deleteTask = useCallback(function (taskId) {
      return confirmFor([taskId], {
