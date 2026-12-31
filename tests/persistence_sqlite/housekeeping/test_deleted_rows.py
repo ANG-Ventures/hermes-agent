@@ -601,7 +601,7 @@ def test_other_writers_get_in_while_the_snapshots_of_a_chat_are_read_and_removed
                             lambda folder, files, gone: writes.append(len(files)) or removing(folder, files, gone))
             _by_id(store, lcm_home)
         assert store.maintenance.owed_deletes() == ()
-    assert sum(writes) == 252 and max(writes) <= 100 and [file.name for file in folder.iterdir()] == ["z.json"]
+    assert sum(writes) == 252 and max(writes) <= 50 and [file.name for file in folder.iterdir()] == ["z.json"]
 
 
 def test_a_snapshot_stays_when_the_id_is_used_again_after_it_was_read(lcm_home, monkeypatch):

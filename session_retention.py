@@ -45,7 +45,7 @@ CONTEXT_FORGET_BUDGET_S = 2.0
 CONTEXT_FORGET_CONFIRM_S = 120.0
 
 #: Delegation snapshots removed in one write of ``state.db``, which other chats wait for.
-_SNAPSHOTS_A_WRITE = 100
+_SNAPSHOTS_A_WRITE = 50
 
 #: ``state_meta`` key: for each token of ``context_forget_due``, when the engine first held nothing of the chat, or why it still does.
 CONTEXT_FORGET_PROGRESS = "context.forget.progress.v1"

@@ -151,15 +151,16 @@ def discover_engine_cli_commands() -> list[dict]:
 
 
 def forget_sessions(session_ids: Sequence[str], budget_s: float,
-                    still_deleted: Callable[[Collection[str]], set[str]]) -> bool:
+                    still_deleted: Callable[..., set[str]]) -> bool:
     """Have the engines drop what they stored of deleted chats in the active home -> whether nothing is left.
 
     An engine loads per agent, so a plugin hook of its own is not there in a process that only deletes. A bundled
     engine with a store of its own therefore exposes a module-level ``forget_sessions(session_ids, hermes_home,
     budget_s, still_deleted)``, which answers False when it is not done after about that many seconds, and raises when
-    its store is busy. ``still_deleted`` narrows ids to the chats that have not come back; the engine asks it while
-    nobody else can write to its store. Every bundled engine is called, not only the one ``context.engine`` names: the
-    store of an engine that was switched off still holds its chats. A user engine can register ``on_session_delete``
+    its store is busy. ``still_deleted(ids)`` narrows ids to the chats that have not come back, and
+    ``still_deleted(ids, home)`` to those that other home has no chat of; the engine asks it while nobody else can
+    write to its store. Every bundled engine is called, not only the one ``context.engine`` names: the store of an
+    engine that was switched off still holds its chats. A user engine can register ``on_session_delete``
     as a general plugin.
     """
     done = True
