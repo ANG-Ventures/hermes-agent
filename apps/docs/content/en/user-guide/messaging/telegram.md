@@ -1686,6 +1686,7 @@ If Telegram cannot render the button card (the Bot API rejects it, or the send f
 
 With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question is its own message: the problem, the options lettered A to D, the recommendation, and one button per option under it. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type.
 
+- Only the first of these messages sends a push notification; the others arrive silently.
 - The buttons never expire and keep working after a gateway restart. After your tap the message shows the pick and its buttons are gone. While Hermes is paused, restarting or at its session limit, or the chat is muted, a tap that would start a turn is refused and the question stays open.
 - You can also answer in words, typed or by voice. A reply to the question's message removes its buttons as soon as a turn takes the reply; after an answer in any other message, the agent closes the question itself.
 - Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Who tapped is kept for at least two days in `~/.hermes/gateway/ask-answers/`.

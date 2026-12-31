@@ -37,6 +37,7 @@ from pathlib import Path
 from agent.deadline import poll_until
 from agent.lane_facts import lane_family
 from hermes_constants import get_hermes_home
+from utils.gc_hold import automatic_collection_held
 from cron.constants import (
     CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS, is_recurring)
 from agent.secret_scope import override_scope_read
@@ -51,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
+from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -396,6 +397,7 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
             except OSError:
+                jobs_lock_holder.note_busy(lock_fd.fileno())
                 return False
 
         return poll_until(_try_flock, timeout, 0.1)
@@ -455,14 +457,13 @@ def _jobs_lock():
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8")
                 lock_fd.seek(0)
+                jobs_lock_holder.begin_wait()
                 acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
                 if acquired is False:
                     logger.error(
-                        "Timed out after %.0fs waiting for the cron "
-                        "jobs lock (%s) — another process is holding "
-                        "it. Proceeding with in-process locking only "
-                        "so the scheduler stays alive (#60703).",
-                        _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
+                        "Timed out after %.0fs waiting for the cron jobs lock (%s) — another process is holding "
+                        "it. %s Proceeding with in-process locking only so the scheduler stays alive (#60703).",
+                        _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file(), jobs_lock_holder.describe_wait())
                     with contextlib.suppress(OSError):
                         lock_fd.close()
                     lock_fd = None
@@ -471,28 +472,36 @@ def _jobs_lock():
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only (reads only: writes in this "
                                "section refuse, ruling R4)", e)
-            # Degraded = no cross-process exclusion this section (timeout, open/lock failure, or
-            # no flock backend); irreversible operator steps read it (``_jobs_lock_degraded``).
-            _jobs_lock_state.degraded = not acquired
-            # R4 distinguishes "the lock exists and we could not take it" (timeout, EMFILE: a
-            # sibling may be writing; refuse) from "this platform has no flock backend" (nothing
-            # to take; the #80624 shrink-merge is the only cross-process guard and stays in force).
-            _jobs_lock_state.no_backend = acquired is None
-            # §5.2 wait probe (cron script runner S1): how long this section waited for both
-            # locks, labelled by the function that entered it. Never raises.
-            with contextlib.suppress(Exception):
-                from cron.lanes import caller_section_label, record_lock_wait
+            # A full collection stops every thread: started in here it kept the lock for all of a 28-44 s
+            # pause of the gateway, and the script runner's writes were refused (t_0bc4cc90).
+            with automatic_collection_held():
+                # Degraded = no cross-process exclusion this section (timeout, open/lock failure, or
+                # no flock backend); irreversible operator steps read it (``_jobs_lock_degraded``).
+                _jobs_lock_state.degraded = not acquired
+                # R4 distinguishes "the lock exists and we could not take it" (timeout, EMFILE: a
+                # sibling may be writing; refuse) from "this platform has no flock backend" (nothing
+                # to take; the #80624 shrink-merge is the only cross-process guard and stays in force).
+                _jobs_lock_state.no_backend = acquired is None
+                recorded = False
+                if acquired and lock_fd is not None and fcntl is not None:
+                    recorded = jobs_lock_holder.write_record(lock_fd.fileno(), _jobs_lock_file(), sys._getframe(1))
+                # §5.2 wait probe (cron script runner S1): how long this section waited for both
+                # locks, labelled by the function that entered it. Never raises.
+                with contextlib.suppress(Exception):
+                    from cron.lanes import caller_section_label, record_lock_wait
 
-                record_lock_wait(caller_section_label(sys._getframe(1)),
-                                 time.monotonic() - _lock_wait_started)
-            try:
-                # Fresh, and only now that both locks are held: a setting read before the wait
-                # (the flush's due check) may be one a sibling has changed since.
-                with override_scope_read(fresh=True), _rs.one_connection():
-                    yield
-            finally:
-                if lock_fd is not None:
-                    _release_flock(lock_fd)
+                    record_lock_wait(caller_section_label(sys._getframe(1)),
+                                     time.monotonic() - _lock_wait_started)
+                try:
+                    # Fresh, and only now that both locks are held: a setting read before the wait
+                    # (the flush's due check) may be one a sibling has changed since.
+                    with override_scope_read(fresh=True), _rs.one_connection():
+                        yield
+                finally:
+                    if lock_fd is not None:
+                        if recorded:  # also: never empty a file the lock path links to
+                            jobs_lock_holder.clear_record(lock_fd.fileno())
+                        _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
