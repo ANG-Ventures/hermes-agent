@@ -398,10 +398,10 @@ LATER_LINE_EDITS = (
     # unchanged
     ("tools/kanban_tools.py", 'in (model_override.strip(), model_override.strip().partition("/")[2]) else {}),',
      'in (model_override, model_override.partition("/")[2]) else {}),'),
-    # #2036 passes `unblock --start-beside` on to unblock_task; the line sits right above the store call slice 1 routed,
+    # #2036 passes `unblock --start-beside` on (and t_b5b165e7 `--expect-waits`) to unblock_task; the line sits right above the store call slice 1 routed,
     # which is unchanged
     ("hermes_cli/kanban.py",
-     'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "start_beside")}',
+     'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "expect_waits", "start_beside")}',
      'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}'),
 )
 

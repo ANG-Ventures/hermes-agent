@@ -52,6 +52,36 @@ def test_pruned_hold(board):
     requeue(c, t)
 
 
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_hold_of_a_card_minted_behind_a_parent(board, caplog, mode):
+    c, _, parent, home = board
+    rec.switch(home, waits=mode)
+    child = kb.create_task(c, title='child', parents=[parent])
+    end = hold(c, child, parent)
+    assert kb.get_task(c, child).status == 'todo' and not spawn(c, child)
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    assert kb.recompute_ready(c) == 1
+    for _ in range(2):
+        detail = {}
+        assert guard(c, child, detail=detail) == 'overlap_hold'
+        assert detail == {'eligible_at': end}
+    assert 'shadow overlap' not in caplog.text
+    if mode == 'on':
+        requeue(c, child)
+
+
+@pytest.mark.parametrize('hits', [None, [], ['t_1'], [{'score': 9}], 'text'])
+def test_hold_without_targets_takes_no_writer(board, hits):
+    c, t, _, _ = board
+    with kb.write_txn(c):
+        kb._append_event(c, t, overlap.OVERLAP_EVENT, {'hold_until': int(time.time()) + 600, 'overlaps': hits})
+    trace = []
+    c.set_trace_callback(trace.append)
+    assert guard(c, t) == 'overlap_hold'
+    c.set_trace_callback(None)
+    assert not [sql for sql in trace if sql.upper().startswith(('BEGIN', 'SAVEPOINT'))]
+
+
 def test_pruning_released_hold_does_not_revive_older_event(board):
     c, t, other, home = board
     rec.switch(home, waits='off')

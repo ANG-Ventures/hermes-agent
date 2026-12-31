@@ -458,7 +458,7 @@ class DispatchResult:
     pinned to ``host`` and returned to the queue (:mod:`kanban_placement_block`)."""
     placement_unroutable: list[str] = field(default_factory=list)
     """Placement blocks this tick could not re-route; kanban-placement-watch pages them."""
-    unwoken_scheduled: list[tuple[str, int]] = field(default_factory=list)
+    unwoken_scheduled: list[tuple] = field(default_factory=list)
     """``(task_id, parked_seconds)`` for ``scheduled`` cards with NO timed wake
     parked past ``SCHEDULED_UNWOKEN_THRESHOLD_SECONDS`` — nothing will ever
     move them; see ``find_unwoken_scheduled``."""
@@ -4859,7 +4859,7 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
 
 
 def _reroute_placement_blocks(conn, result) -> None:
@@ -7188,7 +7188,7 @@ def _dispatch_once_locked(
         if not dry_run:
             result.woken_scheduled = _kb.wake_due_scheduled(conn)
             _reroute_placement_blocks(conn, result)
-        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+        result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit, repair_waits=True)
         # Explicit human holds whose graph dependencies are already satisfied.
         # Computed after promotion so creation-source dependency holds have left
         # ``blocked`` and only intentionally sticky worker/operator blocks remain.

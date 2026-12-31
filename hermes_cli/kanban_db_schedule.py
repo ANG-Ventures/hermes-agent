@@ -189,6 +189,74 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     return woken
 
 
+# Scheduled cards with no timed wake (``next_eligible_at IS NULL``) wait on a
+# named event only a human/automation will act on. Past this age they are
+# reported every dispatch tick instead of rotting silently (t_6915068e).
+SCHEDULED_UNWOKEN_THRESHOLD_SECONDS = 24 * 3600
+
+
+def find_unwoken_scheduled(
+    conn: sqlite3.Connection, *, now: Optional[int] = None,
+    threshold_seconds: int = SCHEDULED_UNWOKEN_THRESHOLD_SECONDS,
+) -> list[tuple]:
+    """The ``scheduled`` cards that nothing will move, each kind oldest first. Pure read.
+
+    ``(task_id, parked_seconds)``: NO timed wake, parked at least ``threshold_seconds``. Such a card waits on a named
+    event; without this read it rots silently (t_dab7ed4e sat 32h past its gate on 2026-09-26). Parked-since is the
+    latest ``scheduled`` event, falling back to ``created_at``.
+
+    ``(task_id, overdue_seconds, waits)``: its wake time passed that long ago and an open declared wait holds it."""
+    from hermes_cli import kanban_db_waits as waits
+
+    now = int(time.time()) if now is None else int(now)
+    out: list[tuple] = []
+    for tid, parked_at in conn.execute(
+            "SELECT t.id, COALESCE((SELECT MAX(e.created_at) FROM task_events e "
+            "WHERE e.task_id = t.id AND e.kind = 'scheduled'), t.created_at) "
+            "FROM tasks t WHERE t.status = 'scheduled' AND t.next_eligible_at IS NULL").fetchall():
+        age = now - int(parked_at or now)
+        if age >= int(threshold_seconds):
+            out.append((tid, age))
+    out.sort(key=lambda item: (-item[1], item[0]))
+    if waits.mode() != "on":
+        return out
+    for tid, wake in conn.execute(
+            "SELECT id, next_eligible_at FROM tasks WHERE status = 'scheduled' AND next_eligible_at <= ? "
+            "ORDER BY next_eligible_at, id", (now - int(threshold_seconds),)).fetchall():
+        try:
+            held = [f"{w.kind}:{w.target}" for w in waits.open_waits(conn, tid, scope="park")
+                    if w.source == "declared" and w.kind != "time"]
+        except waits.records.RecordsUnreadable as exc:
+            held = [f"unreadable waits ({exc})"]
+        if held:
+            out.append((tid, now - int(wake), ", ".join(held)))
+    return out
+
+
+def unwoken_scheduled_json(entries) -> dict:
+    """The same entries for ``kanban dispatch --json``: the stranded cards keep their shape, the overdue have a key."""
+    return {
+        "unwoken_scheduled": [{"task_id": e[0], "parked_seconds": e[1]} for e in entries or () if len(e) == 2],
+        "overdue_scheduled": [
+            {"task_id": e[0], "overdue_seconds": e[1], "waits": e[2]} for e in entries or () if len(e) == 3],
+    }
+
+
+def format_unwoken_scheduled(entries) -> str:
+    """Operator-facing lines for :func:`find_unwoken_scheduled` output; ``""`` when there is nothing.
+    Shared by the CLI dispatch report and the gateway dispatcher warning."""
+    parked = [entry for entry in entries or () if len(entry) == 2]
+    lines = []
+    if parked:
+        lines = [f"STRANDED: {len(parked)} scheduled task(s) have no timed wake (next_eligible_at NULL) and have been "
+                 f"parked >= {SCHEDULED_UNWOKEN_THRESHOLD_SECONDS // 3600}h — nothing will wake them:"]
+        lines += [f"  - {tid} parked {int(age) // 3600}h" for tid, age in parked]
+        lines.append("  wake with: hermes kanban unblock <id>  |  hermes kanban schedule <id> --now|--at TS")
+    lines += [f"OVERDUE: {tid} passed its wake time {int(age) // 3600}h ago, still held by {held}: hermes kanban waits {tid}"
+              for tid, age, held in (entry for entry in entries or () if len(entry) == 3)]
+    return "\n".join(lines)
+
+
 def _remind_idle_apollo(conn: sqlite3.Connection, now: int, cfg: dict) -> None:
     """No writer on an empty tick; recheck both budget and cards after locking."""
     from hermes_cli import kanban_db as _kb
