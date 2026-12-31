@@ -405,6 +405,7 @@ MARKER_RE = re.compile(
 )
 _PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
 _LINE_LEAD = " \t`*>-"
+_CODE_SPAN = re.compile(r"(`+)[^`]+\1")
 
 
 def declares(m: re.Match) -> bool:
@@ -412,15 +413,16 @@ def declares(m: re.Match) -> bool:
     head = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
     tail = m.string[m.end():].partition("\n")[0]
     return bool(_PREDICATE_RE.fullmatch(m[1]) or not head.strip(_LINE_LEAD)
-                or not (m[1] or tail.strip(" \t\r*_") or head.endswith("`")))
+                or not (m[1] or tail.strip(" \t\r*_") or "`" in _CODE_SPAN.sub("", head)))
 
 
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
 # find it. Those two act on the last marker of a block reason, wherever it stands on its line.
 _FENCE = re.compile(r'\s*(`{3,}(?=[^`]*$)|~{3,})')   # a backtick after the opening run makes it inline code
-_ITEM = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])\s+')
+_RULE = r'(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}'
+_ITEM = re.compile(rf'(?!\s*(?:{_RULE})$)\s*(?:[-*+]|\d{{1,9}}[.)])\s+')   # "* * *" is a rule, not a list
 # A heading, an underline or a rule is a block of its own: an indented line right after it is code.
-_OWN_BLOCK = re.compile(r'\s*(?:#{1,6}(?:\s.*)?|=+|(?:-\s*){2,}|(?:\*\s*){3,}|(?:_\s*){3,})')
+_OWN_BLOCK = re.compile(rf'\s*(?:#{{1,6}}(?:\s.*)?|=+|--\s*|{_RULE})')
 # Kinds whose trailing punctuation may belong to the target: the sweep refuses such a token, so nobody acts on it.
 _FREEFORM = ('episode_closed', 'router_health')
 
@@ -672,11 +674,14 @@ def _declared_turn(current, spec, reroute):
 
 def _was_reviewed(conn, task_id, since):
     """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
-    # A send-back leaves from the reviewer's run: only its event says that the review ended.
-    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=?1 AND old_status='review' AND changed_at>=?2 "
-                        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') UNION ALL "
-                        "SELECT 1 FROM task_events WHERE task_id=?1 AND kind IN ('changes_requested','sendback') "
-                        "AND created_at>?2 LIMIT 1",
+    # A changes request leaves from the reviewer's run: only its event says that the review ended. A send-back also
+    # reaches a card that no review has let go: one in flight, or one still waiting for its first review.
+    return conn.execute("WITH said AS (SELECT kind,json_extract(payload,'$.delivery') AS delivery FROM task_events "
+                        "WHERE task_id=?1 AND kind IN ('changes_requested','sendback') AND created_at>?2) "
+                        "SELECT 1 FROM said WHERE kind='changes_requested' UNION ALL "
+                        "SELECT 1 FROM task_status_audit WHERE task_id=?1 AND old_status='review' AND changed_at>=?2 "
+                        "AND (new_status NOT IN ('review','running','blocked','scheduled','todo','triage') "
+                        "OR EXISTS (SELECT 1 FROM said WHERE kind='sendback' AND delivery='requeued')) LIMIT 1",
                         (task_id, since)).fetchone() is not None
 
 
@@ -718,12 +723,13 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     if not reroute and _holds_turn(current, spec):
         return False
     kind, target, actor = spec
-    if target is None and len(current) == 1 and (current[0].kind, current[0].on_actor) == (kind, actor):
+    ended = [w for w in current if w.source == 'declared' and _was_reviewed(conn, task_id, w.opened_at)]
+    if not ended and target is None and len(current) == 1 and (current[0].kind, current[0].on_actor) == (kind, actor):
         # No PR record names the PR (records.prs off, or not linked yet). What the wait already says stands.
         return False
-    kept = [w for w in _declared_turn(current, spec, reroute) if not _was_reviewed(conn, task_id, w.opened_at)]
+    kept = [w for w in _declared_turn(current, spec, reroute) if w not in ended]
     drop = [w for w in current if w not in kept]
-    if kept and not drop or not kept and [(w.kind, w.target, w.on_actor) for w in current] == [spec]:
+    if kept and not drop or not (kept or ended) and [(w.kind, w.target, w.on_actor) for w in current] == [spec]:
         return False
     if apply:
         replaced = [w.id for w in drop if w.source == 'declared' and kind == 'verdict'] if not kept else [w.id for w in drop]

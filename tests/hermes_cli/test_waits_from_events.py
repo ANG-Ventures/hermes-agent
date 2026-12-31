@@ -569,6 +569,8 @@ def test_body_event_leaves_a_dated_park_alone(c, recover):
     ('* unblock_when: pr_merged:o/r#1', ['o/r#1']), ('**Gate: unblock_when: pr_merged:o/r#1**', ['o/r#1']),
     (PR + '\n\n## Example\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
     (PR + '\n\n---\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n* * *\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n- - -\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
     (PR + '\n\n```\nlog\n```\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
     (PR + '\nThe `unblock_when:` line stays.', ['o/r#1']), (PR + '\nKeep the line `unblock_when:`', ['o/r#1']),
     ('```text\nunblock_when: pr_merged:o/r#1\n```\nunblock_when: pr_merged:o/r#2', ['o/r#2'])])
