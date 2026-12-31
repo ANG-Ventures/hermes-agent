@@ -100,6 +100,16 @@ def test_routing_index_two_profile_isolation(backend, scope_a, scope_b):
     assert store_b.routing.routing_entry_for_session("s-a") is None
 
 
+def test_routes_of_key_answers_for_every_routing_scope(backend, scope_a):
+    routing = backend.open(scope_a).routing
+    routing.upsert_routing_entry("k", entry("s-default"))
+    routing.upsert_routing_entry("k", entry("s-other"), routing_scope="/srv/other")
+    routing.upsert_routing_entry("k2", "x{", routing_scope="/srv/other")
+    assert routing.routes_of_key("k") == {"": entry("s-default"), "/srv/other": entry("s-other")}
+    assert routing.routes_of_key("k2") == {"/srv/other": "x{"}
+    assert routing.routes_of_key("none") == {}
+
+
 def test_routing_entry_for_session_searches_every_routing_scope(backend, scope_a):
     store_a = backend.open(scope_a)
     store_a.routing.upsert_routing_entry("bad", "[1,2]")

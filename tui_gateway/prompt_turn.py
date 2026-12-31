@@ -885,13 +885,13 @@ def _replay_row_timestamps(session: dict, history: list) -> dict:
             if persistence is None:
                 return {}
             # The branch writers (_persist_branch / _persist_branch_seed) store the last copied row id as
-            # ``_fork_after_row_id``. ``_branched_from`` must name this row's own parent: a compaction child
-            # inherits model_config verbatim. Its own try: any failure or odd value reading the marker means no
+            # ``_fork_after_row_id``. ``_branched_from`` must name this row's own parent, unless that was
+            # deleted: a compaction child inherits model_config verbatim. Its own try: any failure or odd value reading the marker means no
             # copied rows, and the untimed-row lookup below runs exactly as on main (ruling r3).
             copied_through = None
             try:
                 rec = persistence.sessions.get(key)
-                if rec is not None and rec.parent_session_id and rec.branched_from == rec.parent_session_id:
+                if rec is not None and rec.branched_from and rec.parent_session_id in (None, rec.branched_from):
                     copied_through = rec.fork_after_row_id if type(rec.fork_after_row_id) is int else None
             except Exception:
                 logger.debug("branch marker unreadable for %s; no copied rows", key, exc_info=True)

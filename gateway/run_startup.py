@@ -1951,7 +1951,7 @@ class GatewayStartupMixin:
     )
     _POST_RECONNECT_WATCHERS = ("_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher",
         "_goal_idle_wake_watcher", "_profile_reconcile_watcher", "_delegation_auto_resume_watcher",
-        "_owner_reach_watcher", "_thread_archive_watcher")
+        "_owner_reach_watcher", "_thread_archive_watcher", "_model_batch_watcher")
 
     _status_reporter: Optional[StatusReporter] = None
 

@@ -1406,6 +1406,14 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           return
         }
 
+        // Which model answers outlives the turn: a transcript line, not the activity feed.
+        if (p.kind === 'route_change' || p.kind === 'fallback') {
+          sys(p.text)
+          restoreStatusAfter(4000)
+
+          return
+        }
+
         if (p.kind === 'compacted') {
           patchUiState({ compacting: false })
         }

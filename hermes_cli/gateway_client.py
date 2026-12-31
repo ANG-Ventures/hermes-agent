@@ -27,6 +27,9 @@ RESUME_KEY_MISMATCH = ("--api-key on resume must be the key this session was lau
 # request, ``compression.context_total_ceiling_seconds`` to 600 s). Same budget as Desktop's
 # ``SESSION_COMPRESS_TIMEOUT_MS`` so every surface gives up at the same point.
 COMPRESS_RPC_TIMEOUT = 660
+# A branch answers once the whole transcript is copied, in short writes that let other chats write in between: a
+# 4,000-message chat took 36 s on a loaded host. Same budget as Desktop's ``BRANCH_REQUEST_TIMEOUT_MS``.
+BRANCH_RPC_TIMEOUT = 660
 # A full event queue parks the socket reader; a consumer that takes no event for this long has
 # stalled and is failed. Same bound as the owner's own send deadline (``tui_gateway/ws.py``).
 EVENT_STALL_TIMEOUT = 30

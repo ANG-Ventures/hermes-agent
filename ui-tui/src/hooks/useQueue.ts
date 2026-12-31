@@ -92,7 +92,9 @@ export function takeQueueItem(
   const chips = tokenChips(editedDisplay, tokens).map(chip => chip.token)
 
   // A label shows only the length of its paste, so the same text can hold an edited one.
-  if (editedDisplay === item.display && (!own || sameContent(chips, tokenChips(item.display, own).map(chip => chip.token)))) {
+  const unchanged = !own || (!data && sameContent(chips, tokenChips(item.display, own).map(chip => chip.token)))
+
+  if (editedDisplay === item.display && unchanged) {
     return item
   }
 

@@ -312,7 +312,7 @@ def test_a_line_held_for_the_digest_survives_a_restart_before_the_retry(one_boar
 def _board_away(monkeypatch, timed_out=()):
     """The board's home is played by this process: every question to it runs its reader here, through JSON. The ssh
     call of each reader named in ``timed_out`` gets no answer in time, once."""
-    away = [SimpleNamespace(home="b", ssh="b", state="live", line=lambda: "the board is on b")]
+    away = [kco.Pointer(kco.AWAY, "b", "b")]
     timed_out = list(timed_out)
     monkeypatch.setattr(kco, "away", lambda: away[0])
 
@@ -549,3 +549,12 @@ def test_a_chat_that_never_accepts_is_not_asked_forever(one_board, monkeypatch, 
 
     _run_ticks(monkeypatch, Deaf(), 16)
     assert len(asked) == 12
+
+
+@pytest.mark.parametrize("kind", ["completed", "review_requested"])
+def test_the_chat_notice_names_the_model_that_really_ran(one_board, monkeypatch, kind):
+    line = "Ran on gpt-6.2-sol instead of claude-opus-5-6 from 14:07: rate limit"
+    _card((kind, {"summary": "shipped", "ran_on": line}))
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert chat.count(f"\nshipped\n{line}") == 1

@@ -23,6 +23,17 @@ class WorkerSessionStore(_SessionDB):
                 self._leave()
         return read
 
+    def create_session_with_transcript(self, messages, *, session_id, source, **fields):
+        """Create the session holding *messages* (live message dicts), there whole or not at all."""
+        from persistence.conversation.messages import NewMessage
+        from persistence.conversation.sessions import NewSession
+        self._enter()
+        try:
+            self._store.sessions.create_with_transcript(
+                NewSession(session_id=session_id, source=source, **fields), [NewMessage.from_live(m) for m in messages])
+        finally:
+            self._leave()
+
     def delete_session_if_empty(self, session_id, sessions_dir=None):
         self._enter()
         try:

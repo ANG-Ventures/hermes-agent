@@ -25,6 +25,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 from gateway import host_pin
 from hermes_dir_acl import make_user_dir
@@ -206,7 +207,7 @@ atexit.register(_fence_spool_lane_at_exit)
 def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **extra: Any) -> bool:
     """Serialise and write one pending value; return True when a payload was written."""
     try:
-        serialised = _serialise_value(value)
+        serialised = _serialise_value(value, _owner_of(session_key, value))
         if serialised is None:
             return False
         source = _source_dict(value)
@@ -217,6 +218,28 @@ def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **ext
     except Exception as exc:
         logger.debug("Failed to flush %s message for %s: %s", kind, session_key, exc)
         return False
+
+
+def _owned_by(home: Any) -> Any:
+    """What ``inbound_record`` asks whose card mask applies: the profile at *home*; None = the one in scope."""
+    from agent.runtime_scope import bind_profile_scope
+    return home and SimpleNamespace(_profile_scope_for_source=lambda _source: bind_profile_scope(home, hydrate_secrets=False))
+
+
+def _owner_of(session_key: str, value: Any) -> Any:
+    """``_owned_by`` the profile a pending *value* is for: one shutdown flushes the messages of every served profile."""
+    from gateway.session_identity import identity_of
+    from session_keys import profile_from_session_key
+    source = getattr(value, "source", None)
+    if (identity := identity_of(source)) is not None:
+        return _owned_by(identity.runtime_home)
+    return owner_named(getattr(source, "profile", None) or profile_from_session_key(session_key))
+
+
+def owner_named(name: Any) -> Any:
+    """``_owned_by`` the profile *name*; None = the one in scope, also for a name no profile has."""
+    from hermes_cli.profiles import get_profile_dir, profile_exists
+    return _owned_by(get_profile_dir(name)) if isinstance(name, str) and name != "default" and profile_exists(name) else None
 
 
 def _source_dict(value: Any) -> Optional[dict[str, Any]]:
@@ -653,10 +676,11 @@ def _json_safe(value: Any) -> bool:
         return False
 
 
-def _serialise_value(value: Any) -> Optional[dict]:
-    """Convert a pending message value to a JSON-serialisable dict."""
+def _serialise_value(value: Any, owner: Any = None) -> Optional[dict]:
+    """Convert a pending message value to a JSON-serialisable dict, masked as *owner* (``_owner_of``) masks it."""
+    from gateway.inbound_record import row_content
     if hasattr(value, "text"):  # MessageEvent-like object
-        result: dict[str, Any] = {"text": getattr(value, "text", "")}
+        result: dict[str, Any] = {"text": row_content(getattr(value, "text", ""), owner)}
         for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
                      "raw_event"):
             val = getattr(value, attr, None)
@@ -664,7 +688,7 @@ def _serialise_value(value: Any) -> Optional[dict]:
                 result[attr] = val if _json_safe(val) else str(val)
         return result
     if isinstance(value, str):  # runner-level _pending_messages
-        return {"text": value}
+        return {"text": row_content(value, owner)}
     if isinstance(value, dict) and _json_safe(value):
         return value
     return {"text": str(value)}
@@ -902,6 +926,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             blocked_sessions[spooled_sid] = 1
             raise
         return True
+    from gateway.inbound_record import row_content
     session_key, data = payload.get("session_key", ""), payload.get("data", {})
     text = data.get("text", "")
     if not text or not session_key:
@@ -924,7 +949,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "The message text is preserved in %s", session_key, path)
         return False
     # No turn runs for it: a chat on a pool computer, which never sees this row, is owed a line of it.
-    host_pin.append_outside_a_turn(target, session_id, NewMessage(role="user", content=text,
+    owner = _owned_by(getattr(getattr(target, "scope", None), "profile_dir", None))   # the row's store, not the spool's
+    host_pin.append_outside_a_turn(target, session_id, NewMessage(role="user", content=row_content(text, owner),
                                                                   timestamp=payload.get("ts", int(time.time()))))
     return True
 

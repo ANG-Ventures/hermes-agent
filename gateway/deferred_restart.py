@@ -32,10 +32,12 @@ logger = logging.getLogger(__name__)
 # whose owning task died (it will never report) runs this out.
 PEER_DELIVERY_TIMEOUT_S = 35.0
 PEER_DELIVERY_POLL_S = 0.05
+BOOT_GATE_BUDGET_S = 10.0  # all a boot may wait for the restart gate, however many requests are held
 
 DEFERRED_RESTART_KIND = "deferred_restart"
 REQUEST_STATES = frozenset(
     {
+        "held",  # stored, but its approval is not settled: nothing arms it, and the next boot asks the gate
         "submitted",
         "armed",
         "claimed",
@@ -83,6 +85,7 @@ class DeferredRestartRequest:
     path: Path
     requester: str = ""  # who asked; empty in a request an older runtime wrote
     reason: str = ""
+    approval_record: str = ""  # the gate's record of the owner's word this request spends; empty when he was asked
 
     @classmethod
     def load(cls, path: Path) -> "DeferredRestartRequest":
@@ -100,6 +103,7 @@ class DeferredRestartRequest:
             path=Path(path),
             requester=str(payload.get("requester") or ""),
             reason=str(payload.get("reason") or ""),
+            approval_record=str(payload.get("approval_record") or ""),
         )
 
     def payload(self, *, state: str | None = None) -> dict[str, Any]:
@@ -113,6 +117,7 @@ class DeferredRestartRequest:
             "state": state or self.state,
             "requester": self.requester,
             "reason": self.reason,
+            "approval_record": self.approval_record,
         }
 
 
@@ -126,17 +131,21 @@ def submit_deferred_restart(
     request_id: str | None = None,
     requester: str = "",
     reason: str = "",
+    approval_record: str = "",
+    state: str = "submitted",
 ) -> DeferredRestartRequest:
     """Atomically publish a typed deferred SELF restart request."""
     if not session_key:
         raise ValueError("session_key is required")
     if not boot_id:
         raise ValueError("boot_id is required")
+    if state not in REQUEST_STATES:
+        raise ValueError(f"invalid deferred restart state: {state}")
     rid = str(request_id or uuid.uuid4().hex)
     if not rid or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in rid):
         raise ValueError("request_id contains unsafe characters")
     directory = dropbox_dir(Path(hermes_home))
-    path = directory / f"{rid}.submitted.json"
+    path = directory / f"{rid}.{state}.json"
     request = DeferredRestartRequest(
         request_id=rid,
         session_key=str(session_key),
@@ -145,10 +154,11 @@ def submit_deferred_restart(
         # Persist wall time: monotonic epochs reset across host reboots, while
         # deferred requests intentionally survive both process and host boots.
         intent_ts=float(time.time() if intent_ts is None else intent_ts),
-        state="submitted",
+        state=state,
         path=path,
         requester=str(requester or ""),
         reason=str(reason or ""),
+        approval_record=str(approval_record or ""),
     )
     _atomic_write_json(path, request.payload())
     return request
@@ -237,19 +247,47 @@ class DeferredRestartCoordinator:
         """This boot's request for *session_key* that has not finished, if there is one."""
         return next((request for request in self.scan()
                      if request.session_key == session_key and request.boot_id == self.boot_id
-                     and request.state not in {"consumed", "rejected"}), None)
+                     and self._settled(request) and request.state not in {"consumed", "rejected"}), None)
+
+    def _settled(self, request: DeferredRestartRequest) -> bool:
+        return request.state != "held" or request.request_id in self._approved_ids
 
     def submit_approved(self, *, session_key: str, reason: str, requester: str) -> DeferredRestartRequest:
         """File a request a person approved in this process.
 
         It arms without a breadcrumb: that file is how an outside script proves which session asked, and it
         expires after ten minutes, which a long turn outlives. This proof is held in memory instead."""
-        request = submit_deferred_restart(
-            self.hermes_home, session_key=session_key, boot_id=self.boot_id,
+        return self.approve_held(self.submit_held(session_key=session_key, reason=reason, requester=requester))
+
+    def submit_held(self, *, session_key: str, reason: str, requester: str,
+                    approval_record: str = "") -> DeferredRestartRequest:
+        """Store a request that no turn end arms until ``approve_held``. A one-use approval is spent in between, so
+        that nothing which can fail is left to do once it is spent. The file itself says it is held: a gateway that
+        goes away in between leaves a request perhaps nobody approved. The next boot asks the gate whether
+        *approval_record* was spent for it, and drops it unless the gate says so."""
+        return submit_deferred_restart(
+            self.hermes_home, session_key=session_key, boot_id=self.boot_id, state="held",
             handoff=f"The gateway restart you requested is done. Why you asked for it: {reason}",
-            requester=requester, reason=reason)
+            requester=requester, reason=reason, approval_record=approval_record)
+
+    def approve_held(self, request: DeferredRestartRequest) -> DeferredRestartRequest:
+        """Let the next turn end arm *request*. This process's memory is enough for that; the rename only keeps the
+        request for the next boot, should the gateway go away before the turn ends."""
         self._approved_ids.add(request.request_id)
-        return request
+        submitted = request.path.with_name(f"{request.request_id}.submitted.json")
+        try:
+            os.replace(request.path, submitted)
+        except OSError:
+            logger.warning("Approved restart request %s is still marked held on disk", request.request_id, exc_info=True)
+            return request
+        return replace(request, state="submitted", path=submitted)
+
+    def withdraw_held(self, request: DeferredRestartRequest) -> None:
+        """Drop a held request that got no approval. One that cannot be deleted stays held, so it never arms."""
+        try:
+            request.path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Held restart request %s could not be deleted; it stays held", request.request_id, exc_info=True)
 
     def arm_for_session(
         self,
@@ -261,7 +299,8 @@ class DeferredRestartCoordinator:
         matching = [
             request
             for request in self.scan()
-            if request.state == "submitted" and request.session_key == session_key
+            if request.state in {"submitted", "held"} and request.session_key == session_key
+            and self._settled(request)
         ]
         if not matching:
             return "absent"
@@ -598,6 +637,33 @@ class DeferredRestartCoordinator:
                 self._discard_leader_latch()
 
 
+def _boot_gate_check() -> Callable[[DeferredRestartRequest], str | None]:
+    """A check for one boot: None when the gate shows the owner's word was spent for a held request, else why not.
+
+    It may neither stop nor hold up the boot: anything it raises means no receipt, all its calls share one budget, and
+    after a call without a usable answer the gate is not asked again."""
+    deadline, silent = time.monotonic() + BOOT_GATE_BUDGET_S, ""
+
+    def why_not_spent(request: DeferredRestartRequest) -> str | None:
+        nonlocal silent
+        if not request.approval_record:
+            return "it names no recorded word of the owner"
+        if silent:
+            return f"the restart gate was not asked again: {silent}"
+        try:
+            from tools.gateway_restart_tool import was_spent  # health: allow PLC0415 -- importing it registers a tool
+
+            if was_spent(request.approval_record, request.request_id, timeout=deadline - time.monotonic()):
+                return None
+        except Exception as exc:
+            logger.warning("The restart gate gave a boot no usable answer", exc_info=True)
+            silent = f"the restart gate's answer could not be used ({type(exc).__name__}: {exc})"
+            return silent
+        return f"the restart gate shows no spend of {request.approval_record} for it"
+
+    return why_not_spent
+
+
 def reconcile_deferred_restarts_at_boot(
     hermes_home: Path,
     *,
@@ -614,7 +680,7 @@ def reconcile_deferred_restarts_at_boot(
     """Reconcile survivors before scheduling; never signal in a later boot."""
     del signal_restart  # Cross-boot authority is intentionally absent.
     coordinator = DeferredRestartCoordinator(hermes_home, boot_id=current_boot_id)
-    reconciled = 0
+    reconciled, why_not_spent = 0, _boot_gate_check()
     for request in coordinator.scan():
         if request.state in {"consumed", "rejected"}:
             try:
@@ -622,6 +688,15 @@ def reconcile_deferred_restarts_at_boot(
             except FileNotFoundError:
                 pass
             continue
+        if request.state == "held":
+            if why := why_not_spent(request):
+                logger.warning("Dropping restart request %s of %s: the gateway went away before its approval was "
+                               "settled, and %s", request.request_id, request.session_key, why)
+                coordinator.withdraw_held(request)
+                continue
+            logger.warning("Restart request %s of %s was still marked held, but the owner's word was spent for it: "
+                           "this boot is that restart", request.request_id, request.session_key)
+            request = coordinator.approve_held(request)
         if boot_started_at < request.intent_ts:
             coordinator.reject(request, "boot start predates intent_ts")
             continue

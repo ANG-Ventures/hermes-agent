@@ -3,7 +3,7 @@ import type { MutableRefObject } from 'react'
 import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { SessionInfo } from '@/hermes'
+import { BRANCH_REQUEST_TIMEOUT_MS, type SessionInfo } from '@/hermes'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $notifications, clearNotifications } from '@/store/notifications'
@@ -172,7 +172,7 @@ describe('branching a running chat (HADESK-1042)', () => {
     expect(requestGateway).toHaveBeenCalledWith('session.branch_whole', {
       session_id: 'live-parent',
       idempotency_key: expect.any(String)
-    })
+    }, BRANCH_REQUEST_TIMEOUT_MS)
     expect($notifications.get().filter(notification => notification.kind === 'warning')).toHaveLength(0)
   })
 

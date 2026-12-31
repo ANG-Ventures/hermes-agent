@@ -413,9 +413,10 @@ Import creates a **new** board. If the slug is taken, use the suffixed slug prin
 hermes kanban coordinator move --to pool-host            # away from this computer
 hermes kanban coordinator move --to here --reach me@this  # back; --reach is how the other computer reaches this one
 hermes kanban coordinator status                         # where this computer thinks the board lives
+hermes kanban coordinator recover                        # end a move that stopped half way
 ```
 
-The move copies everything while the board is in use, then stops writers, copies what changed, rewrites each attachment row to the new home's directory and opens there a sample of the files that open on the old home. Only then does the new home take the board; if a sample does not open, the old home keeps it. A computer that has cards, archived history or named boards of its own is refused as a new home (and as an `--also`) before anything is copied. So is one that cannot run the board: its Python links a SQLite with the WAL-reset bug (fixed in 3.51.3, 3.50.7 and 3.44.6) or opens a new board outside WAL, it runs another Hermes commit, or the old home places cards on pool hosts and the new one lacks the pool files, a worker key, or a pool host that answers that key, or it is not the computer the board first lived on and has no worker pool besides itself (the dispatcher there starts cards on other pool hosts only, so it would start none). `--to here` needs `--reach`, or `--no-route` to leave the other computer without a way to the board (its board calls are then refused). If your `--stop-cmd` ran and the move is then refused, the message says the dispatcher is stopped. Also, and a second move is refused while one is under way. If the connection drops while the new home takes the board and it cannot be asked again, the old home stays closed to writes and the command prints what to run on each side. The databases the new home held from an earlier stay are kept in `kanban/coordinator-move/replaced` until the next move. A card's scratch workspace files are not copied. `dir` and `worktree` cards keep the old computer's path; the move lists the open ones whose directory is not on the new home (`cards_whose_directory_is_not_here`): move the directory or park the card before the dispatcher starts it in an empty one. Cards that are running stop the move unless you pass `--release-running`, which ends their runs and returns the cards to their queue. `--stop-cmd` and `--start-cmd` run your own dispatcher stop and start commands on the old and new home; a gateway's embedded dispatcher on the old home stops placing cards by itself on its next tick. `--also <ssh destination>` (repeatable) points further computers at the new home.
+The move copies everything while the board is in use, then stops writers, copies what changed, rewrites each attachment row to the new home's directory and opens there a sample of the files that open on the old home. Only then does the new home take the board; if a sample does not open, the old home keeps it. A computer that has cards, archived history or named boards of its own is refused as a new home (and as an `--also`) before anything is copied. So is one that cannot run the board: its Python links a SQLite with the WAL-reset bug (fixed in 3.51.3, 3.50.7 and 3.44.6) or opens a new board outside WAL, it runs another Hermes commit, or the old home places cards on pool hosts and the new one lacks the pool files, a worker key, or a pool host that answers that key, or it is not the computer the board first lived on and has no worker pool besides itself (the dispatcher there starts cards on other pool hosts only, so it would start none). `--to here` needs `--reach`, or `--no-route` to leave the other computer without a way to the board (its board calls are then refused). If your `--stop-cmd` ran and the move is then refused, the message says the dispatcher is stopped. Also, and a second move is refused while one is under way. If the connection drops while the new home takes the board and it cannot be asked again, or the move's own process dies, the old home stays closed to writes: `coordinator status` there (and on the computer the move was typed on) names the move and says whether its process still runs, and `coordinator recover` on either of those ends it. It asks the new home whether it took the board and points the old home there, or back to itself; the new home's "no" is final, so copies that arrive later are not taken. Never point a home by hand or remove files under `kanban/coordinator-move`: a home that gave its board away refuses to be the home again until the other computer has said that it did not take it. A move that is refused before the new home takes the board leaves that computer's own files as they were; what the move brought (the cards' attachments, the files the dispatcher reads, each worker profile's `.env`) waits in `kanban/coordinator-move/in-<move>` and is removed with the refusal. When the board leaves a home, that home gives back the worker profiles it was sent; a `.env` it could not remove is named in the command's output (`left`). The databases the new home held from an earlier stay are kept in `kanban/coordinator-move/replaced` until the next move. A card's scratch workspace files are not copied. `dir` and `worktree` cards keep the old computer's path; the move lists the open ones whose directory is not on the new home (`cards_whose_directory_is_not_here`): move the directory or park the card before the dispatcher starts it in an empty one. Cards that are running stop the move unless you pass `--release-running`, which ends their runs and returns the cards to their queue. `--stop-cmd` and `--start-cmd` run your own dispatcher stop and start commands on the old and new home; a gateway's embedded dispatcher on the old home stops placing cards by itself on its next tick. `--also <ssh destination>` (repeatable) points further computers at the new home.
 
 After the move, `<home>/kanban/coordinator.json` on the old computer names the new one. Board verbs typed there (`create`, `list`, `show`, `comment`, `attach`, `complete`, `block`, `unblock` and the like) and the kanban tools run on the new home over ssh; a `--body-file`, a `--json @file`, an `allocation --fleet --gate` file or an attached file is sent with the call, and `-` reads the stdin of the computer you type on. Writes from inside a card's own run are not forwarded, nor is any call with `HERMES_KANBAN_DB` set. A process that held the old database open across the move can still write to the old copy: the move and `coordinator status` on the old home list such databases under `late_writes`, up to the moment you ask. Verbs that work on the computer they run on (`daemon`, `dispatch`, `gc`, `boards export`, `watch`, ...) are refused there with the command to run on the new home, and a writable open of the old database files is refused. A `/kanban` typed in a chat on the old computer, the gateway's notifications and wakes, and the dashboard's board pages are answered by the new home as well (one ssh call each; notifications and the dashboard's live updates arrive within about 5 seconds more). The other computer needs `hermes` on its `PATH` (or pass `--remote-cmd`), `rsync`, and the same Hermes version. Both computers must be up: this is a planned move, not a takeover of a dead one.
 
@@ -1318,6 +1319,32 @@ order. A waiting wake is a persisted claim: a gateway restart puts it back in it
 place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
+With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
+of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
+else on the chat's provider when it lists the model, else on the provider
+`model.aliases` names for the slot. A one-seat provider whose seat is
+reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
+`delegation.boomerang.wake_child.fallback` to give these children their own chain:
+
+```yaml
+delegation:
+  boomerang:
+    wake_child:
+      model: opus
+      fallback: [claude-alr/opus, claude-dtlr/opus, cpa/sol]
+```
+
+Each entry is a slot name, a model id or `provider/model`. After the model's own route
+fails, the entries are tried in order; an entry equal to the route that just failed is
+passed over. An entry that cannot be used (unknown name, a provider that does not list
+the model, provider routing filters configured) or that names a flagship model is
+skipped with one warning in the log. A `model` that cannot be used starts on the first
+usable entry. When every entry has failed, the event runs on the chat's model only if
+that is not a flagship; for a flagship chat no further child runs, and the original wake
+goes to the chat with a line naming the routes tried. `fallback: []` means no other
+route, and still none on a flagship. An operator stop ends the child with no fallback.
+The chain shares the wake's 45-minute limit.
+
 When a waiting wake's turn comes, the emergency stop
 (`<HERMES_HOME>/state/boomerang-wake.disabled`), the card and its home session are
 read again. With the stop present, or when a child may no longer handle the card
@@ -1657,6 +1684,24 @@ leaves the card in its lane and emits `deferred` with `reason: provider_capped`
 and the probe's `reset_at`, if supplied. The next tick checks again. Missing,
 malformed, or unreachable probes do not prevent dispatch.
 
+Claude Duet promo credit lapses every week. With the switch on, the dispatcher starts
+new worker cards on the Duet model of the same slot (`opus-t`, `fable-t`, `sonnet-t`)
+while the duet lane reports enough credit about to lapse:
+
+```yaml
+kanban:
+  duet_credit:
+    enabled: false        # true turns it on; read on every start, no restart
+    min_lapse_usd: 100    # act while at least this much lapses within 24 h
+```
+
+One card at a time runs on Duet for each $100 of lapsing credit (at least one), and never
+more than half the usable seats. Only a card's first run moves. A card stays on its own model when it
+names a model or provider, has an image attached, says `no-duet` in its body, or is
+assigned to a foreign-lane profile. The move is recorded as a `dispatch_provider_fallback`
+event with `reason: duet_credit`. The rule stops by itself when the lane refuses work or
+the promotion has ended.
+
 To repair older quota failures that were counted as crashes:
 
 ```bash
@@ -1757,6 +1802,8 @@ Every `hermes kanban <action>` verb is also reachable as `/kanban <action>` — 
 ```
 
 Quote multi-word arguments the same way you would on a shell — `run_slash` parses the rest of the line with `shlex.split`, so `"..."` and `'...'` both work.
+
+A `/kanban comment` typed in a gateway chat or the browser does not count as a ruling on the card, whoever typed it: the board cannot tell who the sender is, and the reply says so. To rule on a card, tell the agent, or run `hermes kanban comment` in a terminal with the operator token.
 
 ### Mid-run usage: `/kanban` bypasses the running-agent guard
 

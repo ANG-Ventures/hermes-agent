@@ -128,6 +128,7 @@ def _gateway_job_reason(arguments: list[str]) -> Optional[str]:
         _read_plist_label_payload,
         scan_gateway_lifecycle_detail,
     )
+    from cron.lifecycle_substitutions import quotable_hit
 
     for plist in arguments:
         path = _expand_candidate_path(plist) if plist.lower().endswith(".plist") else None
@@ -143,6 +144,9 @@ def _gateway_job_reason(arguments: list[str]) -> Optional[str]:
         for text in (*tokens, " ".join(tokens)):
             unsafe, refusal, hit = scan_gateway_lifecycle_detail(text, read_remote_script_is_local=True)
             if unsafe and hit:
+                # One argument is read at a time: the secret's mark can be in another one, or elsewhere in the plist.
+                # The quoted form keeps a password of several words in one piece.
+                hit = quotable_hit(hit, f"{payload}\n{' '.join(tokens)}\n{shlex.join(tokens)}")
                 return f"the program of `{plist}` holds a gateway lifecycle command, {hit}"
             if unsafe and refusal:
                 return f"the program of `{plist}` could not be scanned: {refusal}"
