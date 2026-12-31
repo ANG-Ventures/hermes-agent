@@ -495,8 +495,8 @@ class FakeLinear:
         return {"issueUnarchive": {"success": True}}, None
 
     def _stored(self, iid: str) -> dict:
-        """The issue a mutation answers with (``issue { id description }``): what Linear stored."""
-        return {"id": iid, "description": self.issues[iid]["description"]}
+        """The issue a mutation answers with (``issue { id description updatedAt }``): what Linear stored."""
+        return {k: self.issues[iid][k] for k in ("id", "description", "updatedAt")}
 
     def _CommentCreate(self, v):
         inp = v["input"]
