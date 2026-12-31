@@ -899,7 +899,7 @@ def main() -> int:
     from hermes_cli.kanban_db_graph import fences_let_go
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
-    from hermes_cli.model_registry import model_meta_view, slot_view
+    from hermes_cli.model_registry import model_meta_to_send, slot_view
     from hermes_cli.process_env_files import apply_process_env_files
     from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
@@ -934,7 +934,7 @@ def main() -> int:
              "masks": masks, "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "beside": fences_let_go(stub.task, SENT, ENDED),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
-             "meta": model_meta_view(),
+             "meta": model_meta_to_send(),
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     def connect() -> subprocess.Popen:
         pipe = subprocess.PIPE

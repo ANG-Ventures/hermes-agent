@@ -41,8 +41,8 @@ _SHUTDOWN_WAIT_S = 20.0
 # Bounded skew drain: after SIGKILL, how long to wait for each group to be reaped before its
 # re-fire is withheld (t_c15baa4b).
 _SKEW_CONFIRM_S = 2.0
-# How long a trip's recovery waits for each of its three state writes. All three stalled leave the
-# tree kill its first signal well inside the hard deadline.
+# How long a trip's recovery waits for each of its four writes (three of state, one to the log). All
+# four stalled leave the tree kill its first signal well inside the hard deadline.
 _TRIP_WRITE_WAIT_S = 0.5
 _WARN_EVERY_S = 3600.0
 _REFUSED_ENV = ("HERMES_MACHINE_ID", "_HERMES_CRON_EXTERNAL_WORKER")
@@ -908,9 +908,11 @@ class ScriptRunner:
             self.tripped = True
             writes = [self._beside(self._write_trip_marker, home, tick_started_at)]
             diag = self._stack_diagnosis()
-            logger.critical("script runner tick exceeded %s s on %s (tick thread in %s); tripping "
-                            "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
-                            diag.get("phase"), EXIT_WATCHDOG)
+            # A log handler writes to the same disk (Prism 60da984600b9).
+            writes.append(self._beside(
+                logger.critical, "script runner tick exceeded %s s on %s (tick thread in %s); tripping "
+                "(one strike) and exiting %d", lanes.RUNNER_TICK_WATCHDOG_S, home,
+                diag.get("phase"), EXIT_WATCHDOG))
             entry = self._trip_entry(home, tick_started_at, diag)
             writes.append(self._beside(self._record_trip, home, tick_started_at, diag, entry))
             # The notice runs beside the recovery, never ahead of it: a stalled sender start must
@@ -926,7 +928,7 @@ class ScriptRunner:
             with contextlib.suppress(Exception):
                 import cron.scheduler as sched
 
-                sched.signal_shutdown("cron script runner watchdog trip")
+                sched.signal_shutdown()  # no reason given: it would be logged on this thread
             # Before the kill: snapshot what was in flight while the pool still lists it.
             writes.append(self._beside(self._requeue_inflight))
             self._tree_kill(grace)
@@ -942,7 +944,7 @@ class ScriptRunner:
 
     @staticmethod
     def _beside(write: Callable[..., None], *args) -> threading.Thread:
-        """Run one state write of a trip and wait for it, but not for a stalled disk: the tree kill must
+        """Run one write of a trip and wait for it, but not for a stalled disk: the tree kill must
         come before the hard deadline (Prism fd3f4dc0caf3)."""
         def run():
             with contextlib.suppress(Exception):

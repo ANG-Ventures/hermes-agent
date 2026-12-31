@@ -309,6 +309,21 @@ def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_p
     assert registry_tier("actual-model-id") == "flagship"
 
 
+def test_a_session_root_inside_the_computers_own_home_replaces_none_of_its_files(tmp_path, monkeypatch):
+    """Prism e72793d64ea1."""
+    own = tmp_path / ".hermes"
+    home = own / "fabric" / "homes" / "p1"
+    home.mkdir(parents=True)
+    (own / "config").mkdir()
+    (own / "config" / "model-meta.json").write_text("mine", encoding="utf-8")
+    monkeypatch.setattr("hermes_constants._get_platform_default_hermes_home", lambda: own)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with pytest.raises(SystemExit, match="fabric.session_host.root"):
+        session_host.install_views({"slots": {}, "registry": "", "meta": {"m": {"tier": "flagship"}}})
+    assert [p.name for p in (own / "config").iterdir()] == ["model-meta.json"]
+    assert (own / "config" / "model-meta.json").read_text(encoding="utf-8") == "mine"
+
+
 # ---- the gateway's side
 
 

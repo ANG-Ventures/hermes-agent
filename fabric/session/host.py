@@ -543,12 +543,12 @@ def main() -> None:
     from hermes_constants import hermes_home_key
     take_masks(hermes_home_key(home), start.get("masks"), {name: start["env"][name] for name in start["secret_names"]})
     os.chdir(home)
-    install_views(start)
     from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
     os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
     link.watch(end_process_group)
     try:
+        install_views(start)
         prepare(home)
         register_gate()
         host.append(SessionHost(link, start, root))
@@ -566,8 +566,11 @@ def install_views(start: Mapping[str, Any]) -> None:
     """The gateway's model slots, model facts and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
     set)."""
     from hermes_cli.kanban_loop_remote import REGISTRY
-    from hermes_constants import get_default_hermes_root
-    config = get_default_hermes_root() / "config"
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    root = get_default_hermes_root()
+    if root != get_hermes_home():     # these files would replace this computer's own (Prism e72793d64ea1)
+        raise SystemExit(f"fabric.session_host.root is inside {root} on this computer; set it to a directory outside")
+    config = root / "config"
     config.mkdir(exist_ok=True)
     (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
     if start.get("meta"):

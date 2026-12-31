@@ -320,9 +320,10 @@ def test_a_typo_or_a_deleted_row_beside_a_standing_standard_row_lifts_no_ban(hom
 def test_a_restored_row_lifts_the_ban_of_the_row_it_replaces(home):
     """Prism a29b66210996: the row came back with the tier it had, and was taken for one that never left."""
     old, new = {"claude-nova-9-1": {"tier": "flagship"}}, {"anthropic/claude-nova-9.1": {"tier": "standard"}}
-    for rows in ({**old, **new}, old, {}):  # an empty table is a bad read: it does not make every row a new one
+    # A table with no row in it is a bad read: it does not make every row a new one (4e52cfb7d0a1).
+    for rows in ({**old, **new}, {}, new, {"broken": 42}, new, old):
         _rows(home, rows)
-        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship"
+        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", rows
     _rows(home, new)
     assert mp.flagship_model_match("claude-nova-9-1", {}) is None
 

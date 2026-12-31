@@ -281,6 +281,11 @@ def test_a_job_on_the_owners_seat_needs_a_reason_that_names_the_ruling(cron_stor
     with pytest.raises(ValueError, match="owner's personal seat"):
         jobs.update_job(job["id"], {**spare, "model_repin_reason": "spare"})
     assert jobs.update_job(job["id"], {**spare, "model_repin_reason": good})["fallback"] == spare["fallback"]
+    # A new reason replaces the ruling, so it is judged on a kept route too (Prism cbfedb28b637).
+    for kept in jobs.load_jobs():
+        assert _cron_cli("edit", kept["id"], "--name", "renamed", "--pin-sub", "last resort") == 1
+        assert _cron_cli("edit", kept["id"], "--name", "renamed") == 0
+        assert jobs.get_job(kept["id"])["model_repin_reason"] == good
 
 
 def test_moving_a_job_onto_a_pin_needs_a_reason(cron_store):

@@ -526,8 +526,8 @@ def _remember_tiers(table: Any) -> None:
     the read before did not have."""
     from hermes_constants import get_default_hermes_root
 
-    if not isinstance(table, dict) or not table:
-        return
+    if not isinstance(table, dict) or not any(isinstance(row, dict) for row in table.values()):
+        return      # a bad read, also when it is empty or no row is an object: what stood before still stands
     root = str(get_default_hermes_root())
     rows = {key.strip().lower(): row for key, row in table.items()}
     read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
@@ -555,6 +555,16 @@ def model_meta_view() -> dict[str, dict]:
     view is ``{}``: every lookup falls back to the built-in tables.
     """
     return _cached_view("model-meta.json", _parse_meta_view, {})
+
+
+def model_meta_to_send() -> dict[str, dict]:
+    """:func:`model_meta_view` for another computer's home, each row with the tier this process enforces: a ban the
+    file has lost since is in ``_tier_memo`` only, and a fresh process there would not know it (Prism 5a925010484d)."""
+    from hermes_constants import get_default_hermes_root
+
+    rows = model_meta_view()
+    tiers = _tier_memo.get(str(get_default_hermes_root()), _NO_TIERS)[0]
+    return rows | {key: {**rows.get(key, {}), "tier": tier} for key, tier in tiers.items()}
 
 
 def _meta_row(model: Optional[str]) -> Optional[dict]:
@@ -855,6 +865,7 @@ __all__ = [
     "CATALOG_TTL_SECONDS",
     "MODEL_TIERS",
     "PRICING_KEYS",
+    "model_meta_to_send",
     "model_meta_view",
     "registry_context_length",
     "registry_family",

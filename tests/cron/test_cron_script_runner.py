@@ -2598,10 +2598,10 @@ def test_g_watchdog_recovers_before_a_stalled_trip_notice(root, monkeypatch, pro
     assert exits[0] == 70
 
 
-@pytest.mark.parametrize("stalled", ["history", "every write"])
+@pytest.mark.parametrize("stalled", ["history", "every write", "log"])
 def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs, stalled):
-    """Prism fd3f4dc0caf3: a disk that stalls a trip's own writes must not cost the tree kill, nor a stalled
-    history line the re-queue."""
+    """Prism fd3f4dc0caf3, 60da984600b9: a disk that stalls a trip's own writes, or the log's, must not cost the
+    tree kill, nor a stalled history or log line the re-queue."""
     import cron.scheduler as sched
     import utils
     from cron import lanes, script_runner, script_runner_rearm as rr
@@ -2616,7 +2616,15 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
     with sched._running_lock:
         sched._running_job_ids.add(key)
     release, done = threading.Event(), threading.Event()
-    monkeypatch.setattr(rr, "record_trip", lambda _entry: release.wait(10))
+    if stalled == "log":
+        handler = logging.Handler()
+        handler.emit = lambda _record: release.wait(10)
+        for log in (script_runner.logger, sched.logger):
+            monkeypatch.setattr(log, "handlers", [handler])
+            monkeypatch.setattr(log, "level", logging.INFO)
+            log.manager._clear_cache()
+    else:
+        monkeypatch.setattr(rr, "record_trip", lambda _entry: release.wait(10))
     if stalled == "every write":
         monkeypatch.setattr(utils, "atomic_write_text", lambda *_a, **_k: release.wait(10))
     at_exit = []
@@ -2642,7 +2650,7 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
             sched._running_job_ids.discard(key)
     code, killed, rows = at_exit[0]
     assert (code, killed) == (70, True)
-    assert [row[1] for row in rows] == ([j["id"]] if stalled == "history" else [])
+    assert [row[1] for row in rows] == ([] if stalled == "every write" else [j["id"]])
 
 
 def test_a_trip_notice_drops_no_history_line(root):
