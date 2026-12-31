@@ -58,13 +58,13 @@ CASES = [
     pytest.param([], None, id="no event"),
     pytest.param([_hop(0, OPUS, OPUS), _hop(1, OPUS, OPUS, "overloaded")], None, id="provider only"),
     pytest.param([_hop(0, OPUS, SOL, "content_policy_blocked")],
-                 f"Ran on {SOL} instead of {OPUS} from {_at(0)}: safety refusal",
+                 lambda: f"Ran on {SOL} instead of {OPUS} from {_at(0)}: safety refusal",
                  id="one model change"),
     pytest.param([_hop(0, OPUS, OPUS, "timeout"), _hop(5, OPUS, SOL, "billing"), _hop(9, SOL, ASTRA, "overloaded")],
-                 f"Ran on {ASTRA} instead of {OPUS} from {_at(5)}: credit or quota exhausted",
+                 lambda: f"Ran on {ASTRA} instead of {OPUS} from {_at(5)}: credit or quota exhausted",
                  id="several hops"),
     pytest.param([_hop(0, OPUS, SOL, "billing"), _hop(7, SOL, OPUS, "overloaded")],
-                 f"Ran on {SOL} instead of {OPUS} from {_at(0)} to {_at(7)}: credit or quota exhausted",
+                 lambda: f"Ran on {SOL} instead of {OPUS} from {_at(0)} to {_at(7)}: credit or quota exhausted",
                  id="back on the expected model"),
 ]
 
@@ -89,6 +89,7 @@ def test_a_card_parked_on_a_superseding_pr_says_it_too(claimed):
 @pytest.mark.parametrize("hops, line", CASES)
 def test_the_handback_ends_with_the_line_only_when_the_model_changed(claimed, hand_back, hops, line):
     conn, tid, run_id = claimed(*hops)
+    line = line() if callable(line) else line  # read here: conftest pins TZ after this module is imported
     kind = hand_back(conn, tid, run_id)
     written = "shipped it\nfriction: none"
     assert kb.get_run(conn, run_id).summary == (f"{written}\n{line}" if line else written)
