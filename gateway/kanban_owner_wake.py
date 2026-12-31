@@ -584,14 +584,14 @@ def _gh_json(path: str) -> Optional[Any]:
         return None
 
 
-def _gh_pages(path: str, key: str, max_pages: int = 10) -> Optional[list]:
+def _gh_pages(path: str, key: str, max_pages: int = 10, read: Any = None) -> Optional[list]:
     """Every ``key`` row across REST pages of ``path`` (per_page=100), or None when
-    any page is unreadable or the page cap is hit (a partial list is not a verdict).
+    any page is unreadable or the page cap is hit (a partial list is not a verdict). ``read``: default _gh_json.
     A head with >100 runs spills onto page 2+ (Prism P1)."""
     rows: list = []
     sep = "&" if "?" in path else "?"
     for page in range(1, max_pages + 1):
-        data = _gh_json(f"{path}{sep}per_page=100&page={page}")
+        data = (read or _gh_json)(f"{path}{sep}per_page=100&page={page}")
         if not isinstance(data, dict):
             return None
         batch = data.get(key) or []
@@ -701,11 +701,11 @@ def _superseded_suites(rows: list) -> frozenset:
         and int(r["id"]) < newest[(r.get("workflow_id"), r.get("event"))])
 
 
-def _workflow_runs(repo: str, sha: str) -> tuple[dict, frozenset]:
+def _workflow_runs(repo: str, sha: str, read: Any = None) -> tuple[dict, frozenset]:
     """(check_suite id -> (workflow id, event), superseded suite ids); ({}, {})
     when unreadable. A push run and a pull_request run of one workflow on one sha
     are separate checks, not re-runs."""
-    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs") or [])
+    rows = [r for r in (_gh_pages(f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs", read=read) or [])
             if isinstance(r, dict) and r.get("check_suite_id") is not None]
     wf = {r["check_suite_id"]: (r.get("workflow_id"), r.get("event")) for r in rows}
     return wf, _superseded_suites(rows)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -108,11 +109,11 @@ def _facts(entry: dict, diff_lines: int) -> str:
     out: list = []
     pr = _named_pr(entry)
     card_read = _start(_read_card, entry)
-    pr_read = _start(_read_pr, pr) if pr else None
+    pr_read = _start(_get, _pull(pr)) if pr else None
     card = _take(out, f"Card {entry['task_id']}", card_read, deadline, lambda read: read[0])
     if pr is None and card and card[1]:
         pr = card[1][0]
-        pr_read = _start(_read_pr, pr)
+        pr_read = _start(_get, _pull(pr))
     show = f"`hermes kanban --board {entry.get('board') or 'default'} show {entry['task_id']}`"
     again = f"card: {show}"
     if pr and pr_read:
@@ -121,7 +122,8 @@ def _facts(entry: dict, diff_lines: int) -> str:
                   f"diff: `{_diff_command(pr)}`")
         _pr_sections(out, pr, pr_read, deadline, diff_lines)
     else:
-        out.append("## PR: none found on the card.")
+        out.append("## PR: none found on the card." if card else
+                   "## PR: unknown, the card was not read. Look for one on the card.")
     rules = rules_text(entry.get("row") or "")
     if rules:
         out.append(f"## Rules for wake row `{entry['row']}`, quoted from the skill files named\n"
@@ -191,17 +193,34 @@ def _read_card(entry: dict) -> tuple[str, list]:
     return "\n".join(lines), prs
 
 
-# --- the PR (REST only, through the owner wake's reader) ----------------------------------------------------------
+# --- the PR (REST only) -------------------------------------------------------------------------------------------
+
+def _gh(path: str) -> Optional[Any]:
+    """GitHub's answer to the wake's OWN profile (its scope is bound here), never to the gateway's launch login: the
+    text goes to that profile's helper. None = unread."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+    from hermes_constants import get_hermes_home
+
+    # GH_SHIM_FRESH: the fleet gh shim caches a GET for 30 s, and the head is read twice.
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=READ_LIMIT_S, check=False,
+                          env={**(_gh_env(str(get_hermes_home())) or {}), "GH_SHIM_FRESH": "1"})
+    return json.loads(proc.stdout or "null") if proc.returncode == 0 else None
+
+
+def _pull(pr: tuple) -> str:
+    return f"repos/{pr[0]}/pulls/{pr[1]}"
+
 
 def _get(path: str) -> Any:
-    data = _ow._gh_json(path)
+    data = _gh(path)
     if data is None:
         raise LookupError("no answer from GitHub")
     return data
 
 
 def _diff_command(pr: tuple) -> str:
-    return f"gh api -H 'Accept: application/vnd.github.diff' repos/{pr[0]}/pulls/{pr[1]}"
+    return f"gh api -H 'Accept: application/vnd.github.diff' {_pull(pr)}"
 
 
 def _pr_sections(out: list, pr: tuple, pr_read: tuple, deadline: float, diff_lines: int) -> None:
@@ -212,13 +231,14 @@ def _pr_sections(out: list, pr: tuple, pr_read: tuple, deadline: float, diff_lin
         return
     head = pull["head"]["sha"]
     checks = _start(_read_checks, pr[0], head)
-    files = _start(_get, f"repos/{pr[0]}/pulls/{pr[1]}/files?per_page={FILES_PAGE}")
+    files = _start(_read_files, pr)
     _take(out, f"Checks of {name} at {head[:12]}", checks, deadline, str)
-    _take(out, f"Changed files of {name}", files, deadline, lambda rows: _files_text(pr, pull, rows, diff_lines))
+    _take(out, f"Changed files of {name}", files, deadline, lambda read: _files_text(pr, pull, *read, diff_lines))
 
 
-def _read_pr(pr: tuple) -> dict:
-    return _get(f"repos/{pr[0]}/pulls/{pr[1]}")
+def _read_files(pr: tuple) -> tuple[list, str]:
+    """The changed files, then the PR's head as it is after that read."""
+    return _get(f"{_pull(pr)}/files?per_page={FILES_PAGE}"), _get(_pull(pr))["head"]["sha"]
 
 
 def _pull_text(pull: dict) -> str:
@@ -236,16 +256,16 @@ def _read_checks(repo: str, head: str) -> str:
     commit status of each context. The review App's ``prism`` rows are a review, never red CI (t_ba39110a)."""
     from hermes_cli.kanban_pr_status_kinds import is_review, is_review_run
 
-    runs = _ow._gh_pages(f"repos/{repo}/commits/{head}/check-runs", "check_runs")
+    runs = _ow._gh_pages(f"repos/{repo}/commits/{head}/check-runs", "check_runs", read=_gh)
     if runs is None:
         raise LookupError("check runs unread")
-    workflows, superseded = _ow._workflow_runs(repo, head) if _ow._needs_workflow_map(runs) else ({}, frozenset())
+    workflows, superseded = _ow._workflow_runs(repo, head, _gh) if _ow._needs_workflow_map(runs) else ({}, frozenset())
     counts = Counter(str(run.get("conclusion") or run.get("status")) for run in runs)
     lines = ["check runs: " + (", ".join(f"{n} {result}" for result, n in counts.most_common()) or "none")]
     lines += [f"{'review, not CI' if is_review_run(run) else 'red'}: {run.get('name')} <{run.get('html_url')}> "
               f"{(run.get('output') or {}).get('title') or ''}".rstrip()
               for run in _ow.red_check_runs(runs, workflows, superseded)]
-    statuses = _ow._gh_json(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+    statuses = _gh(f"repos/{repo}/commits/{head}/statuses?per_page=100")
     if statuses is None:
         return "\n".join([*lines, "commit statuses: not read"])
     newest: dict = {}
@@ -253,10 +273,12 @@ def _read_checks(repo: str, head: str) -> str:
         newest.setdefault(row["context"], row)
     lines += [f"status{' (review, not CI)' if is_review(row) else ''}: {context} {row['state']}: "
               f"{row.get('description') or ''}" for context, row in newest.items()]
+    if len(statuses) == 100:
+        lines.append("commit statuses: only the newest 100 were read, this list may be incomplete")
     return "\n".join(lines)
 
 
-def _files_text(pr: tuple, pull: dict, rows: list, diff_lines: int) -> str:
+def _files_text(pr: tuple, pull: dict, rows: list, head_after: str, diff_lines: int) -> str:
     total, changed = pull["changed_files"], pull["additions"] + pull["deletions"]
     listed = [f"{row['status']} +{row['additions']} -{row['deletions']} {row['filename']}" for row in rows]
     if total > len(rows):
@@ -264,7 +286,7 @@ def _files_text(pr: tuple, pull: dict, rows: list, diff_lines: int) -> str:
     diff = "\n".join(f"\n--- {row['filename']}\n{row.get('patch') or '[no text from GitHub: binary, renamed or too large]'}"
                      for row in rows)
     head = pull["head"]["sha"]
-    if any(row["status"] != "removed" and not row["contents_url"].endswith(f"ref={head}") for row in rows):
+    if head_after != head:
         why = "the PR's head moved while it was read"
     elif changed > diff_lines or total > len(rows) or len(diff) > DIFF_MAX_CHARS:
         why = f"{changed} changed lines in {total} files are over the size limit"

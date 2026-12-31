@@ -3287,9 +3287,9 @@ def _hook_pass_off() -> Optional[Path]:
 
 
 class WakeHookRefused(Exception):
-    def __init__(self, line: str):
+    def __init__(self, line: str, approval: bool = False):
         super().__init__(line)
-        self.line = line
+        self.line, self.approval = line, approval   # approval: the human gate said no, not a hook's own veto
 
 
 def _card_status(entry: dict) -> str:
@@ -3649,6 +3649,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
     from agent.agent_runtime_helpers import _pre_tool_block_message
+    from hermes_cli.plugins import ApprovalRefused
 
     seen = {"goal": goal, **(fresh or {"inherit_context": True, "inherit_mode": "fork"})}
     off = _hook_pass_off()
@@ -3657,7 +3658,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     else:
         block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
         if block is not None:
-            raise WakeHookRefused(str(block))
+            raise WakeHookRefused(str(block), isinstance(block, ApprovalRefused))
     token = DETACHED_FROM_PARENT_TURN.set(parent)
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
@@ -3790,9 +3791,9 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
         try:
             return await on_thread(wake_queue.unless_stopped, entry, state, run_child, parent, brief, mode)
         except WakeHookRefused as exc:
-            if brief == plain:
+            if brief == plain or exc.approval:   # a refused approval is final: no second start without the text it was asked for
                 raise
-            # A hook judges the whole brief, so a card's own text can get it refused. The plain one is judged anew.
+            # A hook judges the whole brief, so a card's own text can get it vetoed. The plain one is judged anew.
             logger.warning("kanban boomerang-wake: %s brief with facts refused (%s); starting on the plain one",
                            entry.get("task_id"), _first_line(exc.line, 160))
             return await on_thread(wake_queue.unless_stopped, entry, state, run_child, parent, plain, mode)

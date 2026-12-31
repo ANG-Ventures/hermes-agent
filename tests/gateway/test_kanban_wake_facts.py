@@ -1,18 +1,20 @@
 """The gateway's first reads in a wake helper's brief (t_a4c738df): the card, its PR, checks, files, diff and the row's
 rules, behind ``delegation.boomerang.wake_child.brief_facts``. Every test drives the real ``run_entry`` against a temp
-board; GitHub is a dict behind the owner wake's one REST reader, the child is the ``run_child`` seam."""
+board; GitHub is a dict behind the ``gh`` child process, the child is the ``run_child`` seam."""
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
-from gateway import kanban_owner_wake as ow
 from hermes_cli import kanban_db as kb
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
     _REAL_RUN_ENTRY, REPO, WORKER_SID, _card, _claimed_entry, _claims, _verdict, _worker_close, env,
@@ -24,14 +26,15 @@ PULL = f"repos/{REPO}/pulls/71"
 HEADING = "\nREAD FOR YOU BY THE GATEWAY\n"
 
 
-def _file(name, patch, added=1, status="modified", ref=HEAD):
-    return {"filename": name, "status": status, "additions": added, "deletions": 0, "patch": patch,
-            "contents_url": f"https://api.github.com/repos/{REPO}/contents/{name}?ref={ref}"}
+def _file(name, patch, status="modified"):
+    return {"filename": name, "status": status, "additions": 1, "deletions": 0, "patch": patch,
+            "contents_url": f"https://api.github.com/repos/{REPO}/contents/{name}?ref={HEAD}"}
 
 
 @pytest.fixture
 def github(monkeypatch):
-    """``path without its query -> answer``; a callable answer is called, an absent path is unread."""
+    """``path without its query -> answer``; a callable answer is called, an absent path is a 404. ``logins``: the
+    tokens that may read, None = any."""
     answers = {
         PULL: {"title": "Fix the reader", "state": "open", "merged_at": None, "draft": False, "labels": [{"name": "hold"}],
                "head": {"sha": HEAD, "ref": "fix/reader"}, "base": {"ref": "main"}, "mergeable_state": "blocked",
@@ -43,15 +46,23 @@ def github(monkeypatch):
             {"id": 3, "name": "slow", "status": "in_progress", "conclusion": None, "check_suite": {"id": 9}}]},
         f"repos/{REPO}/commits/{HEAD}/statuses": [
             {"context": "fleet/landable", "state": "pending", "description": "draft", "creator": {"id": 1}}],
-        "calls": [],
+        "calls": [], "logins": None,
     }
 
-    def read(path):
-        answers["calls"].append(path)
-        answer = answers.get(path.partition("?")[0])
-        return answer() if callable(answer) else answer
+    real = subprocess.run
 
-    monkeypatch.setattr(ow, "_gh_json", read)
+    def run(argv, **kw):
+        if argv[0] != "gh":
+            return real(argv, **kw)
+        path = argv[-1]
+        answers["calls"].append(path)
+        token = (os.environ if kw.get("env") is None else kw["env"]).get("GH_TOKEN")
+        denied = answers["logins"] is not None and token not in answers["logins"]
+        answer = None if denied else answers.get(path.partition("?")[0])
+        answer = answer() if callable(answer) else answer
+        return subprocess.CompletedProcess(argv, int(answer is None), json.dumps(answer), "" if answer else "HTTP 404")
+
+    monkeypatch.setattr(subprocess, "run", run)
     return answers
 
 
@@ -130,7 +141,10 @@ def test_a_diff_over_the_line_limit_is_a_file_list_and_a_command(env, github, li
 
 
 def test_a_diff_of_another_head_is_left_out(env, github):
-    github[f"{PULL}/files"][0]["contents_url"] = "https://api.github.com/x?ref=" + "b" * 40
+    """Only deletions in the new file list: no row says which head it belongs to."""
+    before, moved = github[PULL], {**github[PULL], "head": {"sha": "b" * 40, "ref": "fix/reader"}}
+    github[PULL] = lambda: moved if f"{PULL}/files?per_page=100" in github["calls"] else before
+    github[f"{PULL}/files"] = [_file("gateway/reader.py", "-READER_LINE", status="removed")] * 2
     _switch(brief_facts=True)
     brief = _brief(env, _handed_back(env))
     assert "READER_LINE" not in brief and "the PR's head moved while it was read" in brief
@@ -154,6 +168,42 @@ def test_a_failed_or_slow_read_is_one_line_and_the_helper_starts(env, github):
     assert "> CARD_BODY" in brief and "> state: open" in brief
     assert f"## Checks of {REPO}#71 at {HEAD[:12]}: left out, the read failed (LookupError)." in brief
     assert f"## Changed files of {REPO}#71: left out, the read took over 5 s." in brief
+
+
+def test_a_routed_profiles_brief_holds_only_what_its_own_login_can_read(env, github, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+    routed = tmp_path / "profiles" / "routed"
+    routed.mkdir(parents=True)
+    (routed / "config.yaml").write_text(json.dumps(
+        {"delegation": {"boomerang": {"wake_child": {"brief_facts": True}}}}), encoding="utf-8")
+    (routed / ".env").write_text("GH_TOKEN=routed-token\n", encoding="utf-8")
+    env["runner"].config = SimpleNamespace(multiplex_profiles=True)
+    env["runner"]._resolve_profile_home_for_source = lambda _source: routed
+    github["logins"] = {"launch-token"}
+    brief = _brief(env, _handed_back(env))
+    assert f"## PR {REPO}#71: left out, the read failed (LookupError)." in brief
+    assert "Fix the reader" not in brief and "READER_LINE" not in brief
+    github["logins"] = {"routed-token"}
+    assert "+READER_LINE" in _brief(env, _handed_back(env))
+
+
+def test_an_unread_card_leaves_the_pr_unknown(env, github, monkeypatch):
+    from gateway import kanban_wake_facts as wf
+
+    def unread(_entry):
+        raise OSError("board busy")
+
+    monkeypatch.setattr(wf, "_read_card", unread)
+    _switch(brief_facts=True)
+    brief = _brief(env, _handed_back(env, pr=None, head=None))
+    assert "## PR: unknown, the card was not read." in brief and "PR: none found" not in brief
+
+
+@pytest.mark.parametrize("rows, full", [(99, False), (100, True)])
+def test_a_full_status_page_says_it_may_be_incomplete(env, github, rows, full):
+    github[f"repos/{REPO}/commits/{HEAD}/statuses"] *= rows
+    _switch(brief_facts=True)
+    assert ("this list may be incomplete" in _brief(env, _handed_back(env))) is full
 
 
 def test_a_job_wake_reads_the_pr_its_text_names(env, github):
@@ -194,6 +244,28 @@ def test_a_hook_that_refuses_the_cards_text_gets_the_plain_brief(env, github, mo
     entry = _handed_back(env)
     _start(env, entry, ah.MODE_FRESH)
     assert [(c["goal"], c["context"]) for c in calls] == [(ah.build_goal(entry), ah.FRESH_BRIEF)]
+
+
+@pytest.mark.parametrize("gate", ["denied", "broken"])
+def test_a_refused_approval_starts_no_helper(env, github, monkeypatch, gate):
+    """A hook asks for a human's yes only because of the card's text: the plain brief must not start without it."""
+    from approval import gate as approval_gate
+    from hermes_cli import lifecycle
+
+    def answer(*_a, **_k):
+        if gate == "broken":
+            raise RuntimeError("no approver")
+        return {"approved": False, "message": "denied"}
+
+    monkeypatch.setattr(approval_gate, "request_tool_approval", answer)
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [{"action": "approve", "message": "ask first"}]
+                        if name == "pre_tool_call" and "CARD_BODY" in kw["args"]["goal"] else [])
+    calls = _delegate(monkeypatch, {"status": "completed", "summary": "no verdict"})
+    _switch(brief_facts=True)
+    entry = _handed_back(env)
+    _start(env, entry, ah.MODE_FRESH)
+    assert calls == []
+    assert _claims()[entry["key"]]["outcome"] == ah.HOOK_REFUSED
 
 
 def test_a_fresh_helper_is_told_the_reads_are_made_only_when_they_are(env, github, monkeypatch):
