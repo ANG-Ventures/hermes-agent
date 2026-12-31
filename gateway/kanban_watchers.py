@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
 from gateway import kanban_needs_input_hold as _hold
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
@@ -2039,8 +2039,8 @@ class GatewayKanbanWatchersMixin:
                 "downgraded": downgrade,
             }
         try:
-            source, identity = self._build_wake_source(
-                plat, adapter, sub, profile=profile or None,
+            source, identity = await off_loop(
+                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
@@ -3311,8 +3311,8 @@ class GatewayKanbanWatchersMixin:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                                 return
 
-                            _source, _wake_identity = self._build_wake_source(
-                                plat, adapter, sub,
+                            _source, _wake_identity = await off_loop(
+                                self, self._build_wake_source, plat, adapter, sub,
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
