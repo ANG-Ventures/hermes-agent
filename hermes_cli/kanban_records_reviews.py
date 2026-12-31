@@ -260,14 +260,23 @@ def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: 
     return end
 
 
-def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) -> bool:
-    """The newest status move ``which`` took the card out of review, or out of a reviewer's run."""
+def review_run(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
+    """The run was a reviewer's, whatever the switch says: its role is written with the switch off too, and outlives
+    its ``claimed`` event."""
     from hermes_cli.kanban_db import _retry_status_for_run
 
+    if run_id is None:
+        return False
+    row = conn.execute("SELECT role FROM task_runs WHERE task_id = ? AND id = ?", (task_id, run_id)).fetchone()
+    return row[0] == "review" if row and row[0] else _retry_status_for_run(conn, task_id, run_id) == "review"
+
+
+def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) -> bool:
+    """The newest status move ``which`` took the card out of review, or out of a reviewer's run."""
     row = conn.execute("SELECT old_status, old_run_id FROM task_status_audit WHERE task_id = ? AND old_status IS NOT "
                        f"new_status AND {which} ORDER BY id DESC LIMIT 1", (task_id, bound)).fetchone()
     return row is not None and (row[0] == "review" or (
-        row[0] == "running" and row[1] is not None and _retry_status_for_run(conn, task_id, row[1]) == "review"))
+        row[0] == "running" and review_run(conn, task_id, row[1])))
 
 
 def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> bool:

@@ -1257,8 +1257,17 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
     c.execute("DELETE FROM task_events WHERE kind IN ('blocked','claimed')")   # by age: the claim is older
     for _ in range(2):
         assert rebuild('--open-cards', '--apply') == 0
-        assert f'unblock them first: 1 {tid}\n' in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert 'unblock them first: 0\n' in out and f"--reviewer <who>'): 1 {tid}\n" in out
         assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
+    # What the report says to do puts the review back, so the switch finds it.
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    _review(c, tid, reviewer='reviewer-a')
+    assert rebuild('--open-cards', '--apply') == 0
+    assert "--reviewer <who>'): 0\n" in capsys.readouterr().out
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
 
 
 def test_a_recorded_review_with_a_pruned_block_event_is_not_listed(board, tmp_path, capsys):
@@ -1269,6 +1278,59 @@ def test_a_recorded_review_with_a_pruned_block_event_is_not_listed(board, tmp_pa
     assert rebuild('--open-cards', '--apply') == 0
     assert 'unblock them first: 0' in capsys.readouterr().out
     assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow'])
+def test_a_recorded_claimed_review_with_pruned_events_is_not_listed(board, tmp_path, capsys, mode):
+    """Prism 414e59828ea5: the run says it was a review, and with the switch on the cycle goes on."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.claim_review_task(c, tid)
+    assert kb.block_task(c, tid, kind='needs_input', reason='x')
+    c.execute('DELETE FROM task_events WHERE task_id=?', (tid,))
+    boards.switch(tmp_path / '.hermes', reviews=mode)
+    assert rebuild('--open-cards', '--apply') == 0
+    out = capsys.readouterr().out
+    assert 'unblock them first: 0\n' in out and "--reviewer <who>'): 0\n" in out
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+
+
+@pytest.mark.parametrize('how', ['blocked once', 'blocked again', 'recorded', 'recorded, only the assignment left', 'woke'])
+def test_a_builder_named_during_a_block_stands_when_the_block_event_is_pruned(board, tmp_path, how):
+    """Prism 75f8cfb30bb5: the assignment says that the card was blocked; without the block event its place does not."""
+    c, _ = board
+    recorded = how.startswith('recorded')
+    boards.switch(tmp_path / '.hermes', reviews='on' if recorded else 'off')
+    tid = _park(c, 'needs_input')
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    if how == 'blocked again':
+        assert kb.unblock_task(c, tid) and kb.block_task(c, tid, kind='capability', reason='again')
+    assert kb.assign_task(c, tid, 'builder-a') and kb.assign_task(c, tid, 'builder-b')
+    if how == 'woke':
+        assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+    c.execute("DELETE FROM task_events WHERE id=(SELECT max(id) FROM task_events WHERE kind='blocked')")
+    if how.endswith('left'):
+        c.execute("DELETE FROM task_events WHERE task_id=? AND kind!='assigned'", (tid,))
+
+    def rows():
+        return [tuple(r) for r in c.execute('SELECT c.implementer,c.reviewer,a.in_review FROM review_cycles c '
+                                            'JOIN review_assignments a ON a.cycle_id=c.id')]
+    before = rows()
+    assert rebuild('--open-cards', '--apply') == 0
+    if how != 'blocked once':   # nothing says what that block stopped but the audit: it is only listed
+        assert rows() == [('worker', 'builder-b' if how == 'woke' else 'reviewer-a', 0)]
+        assert rebuild('--undo', '--apply') == 0
+        assert rows() == before
+        assert rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert how == 'woke' or kb.unblock_task(c, tid)
+    assert kb.get_task(c, tid).status == ('ready' if how == 'blocked once' else 'review')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
 
 
 def test_a_sent_back_card_blocked_since_is_no_review(board):
