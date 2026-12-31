@@ -20077,10 +20077,10 @@ def set_schedule_wake(
             return False, f"task {task_id} changed state concurrently; retry"
         from hermes_cli.kanban_db_schedule import wait_input
         _, declared = wait_input(wait)
-        if _kwaits.mode() == 'on':
-            for w in _kwaits.carried(conn, task_id):
-                declared.setdefault('waits', []).append((w.kind, w.target))
-                declared.setdefault('carried_wait_ids', []).append(w.id)
+        kept, ids = _kwaits.carried(conn, task_id)
+        if kept:
+            declared['waits'] = [*declared.get('waits', ()), *kept]
+            declared['carried_wait_ids'] = ids
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
