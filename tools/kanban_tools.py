@@ -22,7 +22,7 @@ from agent import execution
 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
+from hermes_cli.kanban_identity import actor_evaluation, ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -824,7 +824,6 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
     # re-enter the live turn as fake operator steering).
     own = _persisted_identity()
-    from hermes_cli.kanban_identity import actor_evaluation
     with actor_evaluation():
         fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()
                  and not _skip_midrun_author(c.author)]
