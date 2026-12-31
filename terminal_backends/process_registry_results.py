@@ -12,6 +12,7 @@ import re
 import time
 from hermes_dir_acl import make_user_dir
 
+from agent.redaction.url_params import url_masked_tail
 from gateway.session_detached import detached_key
 from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from hermes_cli.config_backend import ConfigBackendUnavailable
@@ -35,8 +36,9 @@ _RESULT_FIELDS = (
 
 def output_tail(session, n: int) -> str:
     """Last *n* chars of a session's output with ANSI sequences stripped. The buffer is masked as it
-    fills (``ProcessSession._append_locked``), so this cut cannot split a registered secret."""
-    return strip_ansi(session.output_buffer[-n:])
+    fills (``ProcessSession._append_locked``), so this cut cannot split a registered secret; a URL it
+    lands in is masked first."""
+    return strip_ansi(url_masked_tail(session.output_buffer, n))
 
 
 def _completion_routes(db, owner: str, route: str):

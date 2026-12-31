@@ -2020,14 +2020,14 @@ def _json_walk_redact(value, leaf, field_mask, ssn_on: bool, pair=None, key=None
         if pair is not None and key is not None:
             return pair(key, value)
         return leaf(value) if isinstance(value, str) else value
-    out = {}
+    out, suffixes = {}, {}
     for k, v in value.items():
         new_k = leaf(k)
         if new_k in out:  # two keys masked to the same text: suffix rather than drop one (as redact_sensitive_json)
-            n = 2
-            while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
+            base, n = new_k, suffixes.get(new_k, 2)
+            while (new_k := f"{base}#{n}") in out or new_k in value:
                 n += 1
-            new_k = f"{new_k}#{n}"
+            suffixes[base] = n + 1  # do not count up from 2 for each key under one mask
         ssn_key = under_ssn or (ssn_on and _SSN_KEY_RE.search(k) is not None)
         if ssn_key and isinstance(v, str):
             # every nine-digit / 3-2-4 run inside the string, not only a full match (Prism 041192829ba4)
@@ -2891,7 +2891,8 @@ def redact_code_output(output: str, *, force: bool = False) -> str:
     redacted = redact_sensitive_text(output, force=force, code_file=True)
     if not redacted or "=" not in redacted or not (force or _redact_enabled()):
         return redacted
-    redacted = mask_url_param_secrets(redacted, "***")
+    if (masked := mask_url_param_secrets(redacted, "***")) != redacted:  # object keys can become equal
+        redacted = _json_structural_guard(output, masked, lambda s: redact_code_output(s, force=force), None)
     mask_env = _env_assignment_sub(_mask_token)
     return _ENV_DUMP_LINE_RE.sub(lambda m: _mask_env_dump_line(m, mask_env), redacted)
 

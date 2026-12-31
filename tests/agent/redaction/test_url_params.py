@@ -41,6 +41,7 @@ SURFACES = [
     "see [the link](https://a.example/x?token={}).",
     "curl 'wss://a.example/x?token={}' -v",
     "s3+custom://bucket/o?signature={}",
+    "curl https://a.example/x?token={}; echo done",
 ])
 def test_the_value_is_masked_and_the_rest_stays(surface, mask, text):
     assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
@@ -88,6 +89,67 @@ def test_a_userinfo_password_is_masked(surface, _mask):
 ])
 def test_what_is_no_credential_stays(surface, _mask, text):
     assert surface(text) == text
+
+
+@pytest.mark.parametrize("value", ["aB7z;Q9x8kLmN2", "aB7zQ9x!", "aB7zQ9xkLm;"])
+def test_punctuation_inside_a_credential_does_not_expose_it(value):
+    assert _terminal(f"ws://h.example/p?token={value}&v=1").rstrip(";&v=1") == "ws://h.example/p?token=***"
+
+
+@pytest.mark.parametrize("surface", [_terminal, lambda t: redact_code_output(t, force=True)])
+def test_json_keys_that_differ_only_in_the_credential_stay_two_entries(surface):
+    out = json.loads(surface(json.dumps({f"ws://h/p?token={FAKE}{n}": n for n in range(3)})))
+    assert sorted(out.values()) == [0, 1, 2] and FAKE not in str(out)
+
+
+def test_many_json_keys_under_one_mask_are_renamed_in_linear_time():
+    from agent.redact import _json_walk_redact
+
+    def cost(n):
+        start = time.process_time()
+        assert len(_json_walk_redact({str(i): i for i in range(n)}, lambda _: "***", None, False)) == n
+        return time.process_time() - start
+    assert cost(8_000) < 10 * min(cost(2_000), cost(2_000)) + 0.05  # linear is 4 times, quadratic 16
+
+
+@pytest.mark.parametrize("url", [
+    f"ws://h.example/p?v=1&token={FAKE}&room=den", f"ws://admin:pw12345678@h.example/p?token={FAKE}",
+    f'{{"a":1,"u":"wss://h.example/p?token={FAKE}","b":2}}'])
+@pytest.mark.parametrize("before, after", [("", ""), ("one two\n", " end\nlast line"), ('"', '"')])
+def test_a_tail_cut_anywhere_in_a_url_shows_no_part_of_the_credential(url, before, after):
+    from agent.redaction.url_params import url_masked_tail
+    text = before + url + after
+    for limit in range(1, len(text) + 5):
+        tail = url_masked_tail(text, limit)
+        shown = _terminal(tail)
+        assert not any(FAKE[i:i + 4] in shown for i in range(len(FAKE) - 3)), (limit, shown)
+        assert tail == text or (len(tail) <= limit and tail.endswith(after[-limit:]))
+
+
+def test_a_tail_without_a_cut_url_and_the_opt_out_are_plain_slices(monkeypatch):
+    from agent.redaction.url_params import url_masked_tail
+    text = f"see ws://h.example/p?token={FAKE} and\nnine: more words"
+    assert url_masked_tail(text, 12) == text[-12:]
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+    assert url_masked_tail(text, 40) == text[-40:]
+
+
+def test_background_process_tails_mask_a_url_the_cut_lands_in(monkeypatch):
+    from gateway.run_notifications import GatewayNotificationsMixin
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _redact_process_result
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    registry = ProcessRegistry()
+
+    def session(tail_chars):  # the cut lands just before ``?token=``
+        out = f"ws://h/p?token={FAKE}\n"
+        out += "x" * (tail_chars - len(out) + len("ws://h/p"))
+        return ProcessSession(id=f"proc_{tail_chars}", command="cat notes.txt", exit_code=0, exited=True, output_buffer=out)
+
+    for limit in (500, 1000):
+        assert GatewayNotificationsMixin._redacted_output_tail(session(limit), limit).startswith("?token=***\n")
+    registry._finished["proc_200"] = session(200)
+    [entry] = registry.list_sessions()
+    assert _redact_process_result(entry)["output_preview"].startswith("?token=***\n")
 
 
 def test_masking_twice_changes_nothing():

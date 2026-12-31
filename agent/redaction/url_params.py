@@ -13,11 +13,12 @@ from agent.redact_db_url import _is_template_value
 # From ``://`` (``:\/\/`` in PHP's JSON) to the end of the URL; a NUL separates /proc/<pid>/environ entries.
 _URL_REST_RE = re.compile(r":(?:\\?/){2}[^\s\"<>\x00]*+")
 # ``\u0026`` is ``&`` in Go's JSON. A backslash ends the value (an escaped quote follows) unless it escapes a
-# slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
+# slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE. A ``;``
+# ends it only before a sibling ``name=``: a WebSocket query may hold one inside the credential.
 _SECRET_PARAM_RE = re.compile(
     r"((?:[?&;]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|signature)=)"
-    r"((?:[^&;#\\']|\\/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
-_TRAILING_PUNCTUATION = ")]}`,.:!"  # Markdown and prose around the URL
+    r"((?:[^&;#\\']|;(?![a-z_][\w.-]*=)|\\/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
+_TRAILING_PUNCTUATION = ")]}`,.:;"  # Markdown and prose around the URL
 _MIN_VALUE_CHARS = 8  # ``token=true`` is a flag
 # ``$hub_token``, ``%(token)s``, ``$(cmd)`` in source; the last alternative is an earlier pass's mask.
 _REFERENCE_RE = re.compile(r"\$[a-z]+(?:_[a-z]+)*|%\(.*|\$\(.*|«redacted.*")
@@ -40,3 +41,22 @@ def mask_url_param_secrets(text: str, mask: str) -> str:
         return rest if query < 0 else rest[:query] + _SECRET_PARAM_RE.sub(param, rest[query:])
 
     return _URL_REST_RE.sub(url, text)
+
+
+_URL_END_RE = re.compile(r"[\s\"<>\x00]")
+
+
+def url_masked_tail(text: str, limit: int) -> str:
+    """The last ``limit`` characters of ``text``, for a caller that redacts after the cut. A cut inside a URL
+    drops the scheme or the parameter name the pass needs, so that one URL is masked before it is cut."""
+    start = len(text) - limit
+    if start <= 0:
+        return text
+    from agent.redact import _redact_enabled  # agent.redact imports this module
+    head = max(text.rfind(end, 0, start) for end in " \n\r\t\"<>\0") + 1
+    if not _redact_enabled() or text.find(":", head, start) < 0:
+        return text[start:]
+    end = _URL_END_RE.search(text, start)
+    stop = end.start() if end else len(text)
+    url, before = mask_url_param_secrets(text[head:stop], "***"), mask_url_param_secrets(text[head:start], "***")
+    return url[len(before):] + text[stop:]
