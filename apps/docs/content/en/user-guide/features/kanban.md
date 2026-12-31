@@ -1319,6 +1319,14 @@ order. A waiting wake is a persisted claim: a gateway restart puts it back in it
 place without spending the wake's one restart retry, before any new wake gets a
 slot, and its 45-minute limit starts when its child starts.
 
+With `delegation.boomerang.wake_child.brief_facts: true` (default `false`, read at every
+wake) the gateway makes a child's first reads itself, right before the child starts, and
+puts them in its brief: the card with its last five comments and last run, and the PR the
+event is about with its state, head, checks and changed files. The diff is included up to
+`brief_diff_lines` changed lines (default `400`). Each part says when it was read. All reads
+together get 10 seconds; one that fails or is late is left out with a line saying so. The
+rules for that kind of event are quoted too, so the child need not load a skill for them.
+
 With `delegation.boomerang.wake_child.model` set, a child runs on that model instead
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider

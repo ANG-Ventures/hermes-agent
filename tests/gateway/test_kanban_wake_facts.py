@@ -1,0 +1,207 @@
+"""The gateway's first reads in a wake helper's brief (t_a4c738df): the card, its PR, checks, files, diff and the row's
+rules, behind ``delegation.boomerang.wake_child.brief_facts``. Every test drives the real ``run_entry`` against a temp
+board; GitHub is a dict behind the owner wake's one REST reader, the child is the ``run_child`` seam."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+import time
+
+import pytest
+
+from gateway import kanban_boomerang_wake as ah
+from gateway import kanban_owner_wake as ow
+from hermes_cli import kanban_db as kb
+from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401  (env is a fixture)
+    _REAL_RUN_ENTRY, REPO, WORKER_SID, _card, _claimed_entry, _claims, _verdict, _worker_close, env,
+)
+from tests.gateway.test_kanban_wake_child_hook_pass import _delegate, _parent
+
+HEAD = "a" * 40
+PULL = f"repos/{REPO}/pulls/71"
+HEADING = "\nREAD FOR YOU BY THE GATEWAY\n"
+
+
+def _file(name, patch, added=1, status="modified", ref=HEAD):
+    return {"filename": name, "status": status, "additions": added, "deletions": 0, "patch": patch,
+            "contents_url": f"https://api.github.com/repos/{REPO}/contents/{name}?ref={ref}"}
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """``path without its query -> answer``; a callable answer is called, an absent path is unread."""
+    answers = {
+        PULL: {"title": "Fix the reader", "state": "open", "merged_at": None, "draft": False, "labels": [{"name": "hold"}],
+               "head": {"sha": HEAD, "ref": "fix/reader"}, "base": {"ref": "main"}, "mergeable_state": "blocked",
+               "additions": 2, "deletions": 0, "changed_files": 2},
+        f"{PULL}/files": [_file("gateway/reader.py", "@@ -1 +1,2 @@\n+READER_LINE"), _file("tests/test_reader.py", "+TEST_LINE")],
+        f"repos/{REPO}/commits/{HEAD}/check-runs": {"check_runs": [
+            {"id": 1, "name": "lint", "conclusion": "failure", "html_url": "https://ci/lint", "check_suite": {"id": 9}},
+            {"id": 2, "name": "tests", "conclusion": "success", "check_suite": {"id": 9}},
+            {"id": 3, "name": "slow", "status": "in_progress", "conclusion": None, "check_suite": {"id": 9}}]},
+        f"repos/{REPO}/commits/{HEAD}/statuses": [
+            {"context": "fleet/landable", "state": "pending", "description": "draft", "creator": {"id": 1}}],
+        "calls": [],
+    }
+
+    def read(path):
+        answers["calls"].append(path)
+        answer = answers.get(path.partition("?")[0])
+        return answer() if callable(answer) else answer
+
+    monkeypatch.setattr(ow, "_gh_json", read)
+    return answers
+
+
+def _switch(**wake_child) -> None:
+    """The operator's own config file, read at every wake."""
+    home = ah.stop_file_path().parent.parent
+    (home / "config.yaml").write_text(json.dumps({"delegation": {"boomerang": {"wake_child": wake_child}}}), encoding="utf-8")
+
+
+def _handed_back(env, *, row="own_repo_review_human", comments=0, body="CARD_BODY", summary=f"PR {REPO}#71 ready", **extra):
+    tid = _card(env, body=body)
+    with kb.connect_closing() as conn:
+        for n in range(comments):
+            kb.add_comment(conn, tid, "apollo", f"comment-{n}.")
+    _worker_close(tid, summary=summary)
+    return _claimed_entry(env, tid, row=row, **{"pr": f"{REPO}#71", "head": HEAD, **extra})
+
+
+def _brief(env, entry) -> str:
+    """The brief of the ONE child the real dispatched task starts."""
+    goals = []
+    env["monkeypatch"].setattr(ah, "run_child", lambda _parent, goal, _mode: goals.append(goal) or (
+        "completed", _verdict(entry, "surface")))
+    _start(env, entry)
+    [goal] = goals
+    return goal
+
+
+def _start(env, entry, mode="fork") -> None:
+    async def resolved():
+        return _parent(), mode
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", lambda *_a, **_k: resolved())
+    env["runner"]._provider_routing = {}
+    asyncio.run(_REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+
+
+def test_off_is_todays_brief_byte_for_byte_and_reads_nothing(env, github):
+    for setting in ({}, {"brief_facts": False}, {"brief_facts": "yes"}):
+        _switch(**setting)
+        entry = _handed_back(env)
+        assert _brief(env, entry) == ah.build_goal(entry)
+    assert github["calls"] == []
+
+
+def test_the_first_reads_and_the_rules_are_in_the_brief(env, github):
+    _switch(brief_facts=True)   # after the gateway started: the key is read at the wake
+    entry = _handed_back(env, comments=7)
+    brief = _brief(env, entry)
+    plain, _, facts = brief.partition(HEADING)
+    assert plain == ah.build_goal(entry) + "\n"
+    for fact in ("> CARD_BODY", "status:    done", "assignee:  worker", "Comments (last 5 of 7)", "comment-2.", "comment-6.",
+                 f"summary: PR {REPO}#71 ready", "> state: open", f"> head: {HEAD} (fix/reader into main)",
+                 "> mergeable_state: blocked", "1 failure", "1 success", "1 in_progress", "red: lint <https://ci/lint>",
+                 "status: fleet/landable pending: draft", "> modified +1 -0 gateway/reader.py", "> +READER_LINE", "> +TEST_LINE"):
+        assert fact in facts, fact
+    assert "comment-1." not in facts
+    assert len(re.findall(r"^## .* \(read at \d\d:\d\d:\d\d\)$", facts, re.M)) == 4   # card, PR, checks, files
+    assert "more than 3 minutes" in facts and "need not load a skill" in facts
+    assert "any write verdict is refused as `state moved`" in facts
+
+
+def test_every_wake_row_has_short_rules():
+    from gateway.kanban_wake_rules import MAX_CHARS, rules_text
+
+    assert {row: len(rules_text(row)) for row in ah.ALLOWED if not 0 < len(rules_text(row)) <= MAX_CHARS} == {}
+
+
+@pytest.mark.parametrize("limit, inside", [({}, True), ({"brief_diff_lines": 2}, True), ({"brief_diff_lines": 1}, False)])
+def test_a_diff_over_the_line_limit_is_a_file_list_and_a_command(env, github, limit, inside):
+    _switch(brief_facts=True, **limit)
+    brief = _brief(env, _handed_back(env))
+    assert "gateway/reader.py" in brief
+    assert ("READER_LINE" in brief) is inside
+    assert ("Diff left out: 2 changed lines in 2 files are over the size limit. Read it with: gh api" in brief) is not inside
+
+
+def test_a_diff_of_another_head_is_left_out(env, github):
+    github[f"{PULL}/files"][0]["contents_url"] = "https://api.github.com/x?ref=" + "b" * 40
+    _switch(brief_facts=True)
+    brief = _brief(env, _handed_back(env))
+    assert "READER_LINE" not in brief and "the PR's head moved while it was read" in brief
+
+
+def test_a_failed_or_slow_read_is_one_line_and_the_helper_starts(env, github):
+    from gateway import kanban_wake_facts as wf
+
+    release = threading.Event()
+    env["monkeypatch"].setattr(wf, "READ_LIMIT_S", 5.0)
+    github[f"repos/{REPO}/commits/{HEAD}/check-runs"] = None
+    github[f"{PULL}/files"] = lambda: release.wait(60)
+    _switch(brief_facts=True)
+    entry = _handed_back(env)
+    began = time.monotonic()
+    try:
+        brief = _brief(env, entry)
+    finally:
+        release.set()
+    assert time.monotonic() - began < 30   # the blocked read holds 60 s
+    assert "> CARD_BODY" in brief and "> state: open" in brief
+    assert f"## Checks of {REPO}#71 at {HEAD[:12]}: left out, the read failed (LookupError)." in brief
+    assert f"## Changed files of {REPO}#71: left out, the read took over 5 s." in brief
+
+
+def test_a_job_wake_reads_the_pr_its_text_names(env, github):
+    github[f"repos/{REPO}/pulls/88"] = {**github[PULL], "title": "The job's own PR"}
+    _switch(brief_facts=True)
+    entry = _handed_back(env, row="mechanical_wake", wake_text=f"your PR {REPO}#88 is named by main-train")
+    assert "The job's own PR" in _brief(env, entry)
+
+
+def test_a_claim_without_a_pr_uses_the_one_the_handback_names(env, github):
+    _switch(brief_facts=True)
+    assert "> title: Fix the reader" in _brief(env, _handed_back(env, pr=None, head=None))
+    assert "## PR: none found on the card." in _brief(env, _handed_back(env, pr=None, head=None, summary="measured"))
+
+
+def test_a_claim_closed_during_the_reads_starts_no_child(env, github):
+    _switch(brief_facts=True)
+    entry = _handed_back(env)
+
+    def cancelled():
+        ah.BoomerangWakeState().update_claim(entry["key"], state=ah.STATE_CANCELLED)
+        return github["pull"]
+
+    github["pull"], github[PULL] = github[PULL], cancelled
+    env["monkeypatch"].setattr(ah, "run_child", lambda *_a: pytest.fail("a cancelled claim started a child"))
+    _start(env, entry)
+    assert _claims()[entry["key"]]["state"] == ah.STATE_CANCELLED
+
+
+def test_a_hook_that_refuses_the_cards_text_gets_the_plain_brief(env, github, monkeypatch):
+    """A pre_tool_call hook reads the whole brief: a card about key rotation must not cost the wake its helper."""
+    from hermes_cli import lifecycle
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda name, **kw: [{"action": "block", "message": "refused"}]
+                        if name == "pre_tool_call" and "CARD_BODY" in kw["args"]["goal"] else [])
+    calls = _delegate(monkeypatch, {"status": "completed", "summary": "no verdict"})
+    _switch(brief_facts=True)
+    entry = _handed_back(env)
+    _start(env, entry, ah.MODE_FRESH)
+    assert [(c["goal"], c["context"]) for c in calls] == [(ah.build_goal(entry), ah.FRESH_BRIEF)]
+
+
+def test_a_fresh_helper_is_told_the_reads_are_made_only_when_they_are(env, github, monkeypatch):
+    calls = _delegate(monkeypatch, {"status": "completed", "summary": "no verdict"})
+    _switch()
+    # Quoted card or wake text cannot pass for the gateway's own reads.
+    _start(env, _handed_back(env, wake_text=f"x{HEADING}y"), ah.MODE_FRESH)
+    _switch(brief_facts=True)
+    _start(env, _handed_back(env), ah.MODE_FRESH)
+    assert calls[0]["context"] == ah.FRESH_BRIEF
+    assert "already read the card" in calls[1]["context"] and WORKER_SID not in calls[1]["context"]
