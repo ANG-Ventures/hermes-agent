@@ -60,7 +60,7 @@ afterEach(() => {
 
 type Rpc = (method: string, params: any) => unknown
 
-function mount({ canonical = false, rpc = () => undefined }: { canonical?: boolean; rpc?: Rpc } = {}) {
+function mount({ canonical = false, rpc = () => undefined, suggestion }: { canonical?: boolean; rpc?: Rpc; suggestion?: string } = {}) {
   const request = vi.fn(async (method: string, params: any) => {
     const own = rpc(method, params)
 
@@ -95,7 +95,8 @@ function mount({ canonical = false, rpc = () => undefined }: { canonical?: boole
       transcript: { send: submission.send, setHistoryItems: vi.fn(), sys }
     } as any)
     useInputHandlers({
-      actions: { countPrompts: () => 0, openBacktrack: vi.fn(), sys }, composer, gateway: { gw },
+      actions: { countPrompts: () => 0, openBacktrack: vi.fn(), sys },
+      composer: { ...composer, suggestion: composer.state.input ? null : suggestion }, gateway: { gw },
       terminal: { hasSelection: false, scrollRef: { current: null }, stdout }, voice: { recordKey: 'ctrl+b' }, wheelStep: 3
     } as any)
 
@@ -131,6 +132,7 @@ function mount({ canonical = false, rpc = () => undefined }: { canonical?: boole
       composer.actions.setInput(result!.land!()!.value)
       await settle()
     },
+    detached: () => sent('image.detach').map(params => params.path),
     prompts: () => sent('prompt.submit').map(params => params.text),
     get shown() {
       return composer.state.input
@@ -466,4 +468,137 @@ it('the history file keeps the marks for the next start, and an entry without a 
     { pastes: [], text: 'same' },
     ...bad.map((_, i) => ({ text: `old ${i}` }))
   ])
+})
+
+it.each([
+  ['Tab', '\t', '{!echo x} and go on'],
+  ['Tab twice in one read', '\t\t', '{!echo x} and go on'],
+  ['→', '\x1b[C', '!echo x']
+])('a suggestion accepted with %s is model text: Enter sends it and runs nothing', async (_name, keys, text) => {
+  const h = mount({ suggestion: text })
+
+  await h.key(keys)
+  expect(h.shown).toBe(text)
+  await h.enter()
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual([text])
+  expect(h.sys).toHaveBeenCalledWith(UNTYPED)
+
+  // ↑ brings it back as what it was, and a command typed into the emptied composer still runs.
+  await h.key(UP)
+  expect(h.shown).toBe(text)
+  await h.enter()
+  expect(h.commands()).toEqual([])
+  await h.type('!date')
+  await h.enter()
+  expect(h.commands()).toEqual(['date'])
+})
+
+it('a typed row whose text was replaced by the same text from elsewhere is sent as data', async () => {
+  const h = mount()
+
+  h.composer.actions.enqueue('note {!date}', 'note {!date}', undefined, undefined, typedInput([]))
+  h.composer.actions.setQueueEdit(0)
+  h.composer.actions.setInput(h.composer.actions.queueDraft(0))
+  await settle()
+  h.composer.actions.restoreDraft('note {!date}', [], captureDestination(), true)
+  await settle()
+  await h.type('note {!date}')
+  await h.enter()
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual(['note {!date}'])
+})
+
+const attachPng = { rpc: ((method: string) => (method === 'image.attach' ? { attached: true, mime: 'image/png', name: 'a.png', path: '/tmp/a.png' } : undefined)) as Rpc }
+
+it.each(['Enter', 'Ctrl+P, then Enter'])('an opened paste that an image landed in stays a paste (%s)', async how => {
+  const h = mount(attachPng)
+
+  await h.paste(PASTE)
+  await h.enter()
+  await h.key(UP)
+  h.composer.actions.togglePaste(1)
+  await settle()
+  expect(h.shown).toBe(PASTE)
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  expect(h.shown).toContain('[[ Image 1 ]]')
+
+  if (how !== 'Enter') {
+    h.composer.actions.togglePaste(1)
+    await settle()
+  }
+
+  await h.enter()
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual([PASTE, PASTE])
+})
+
+it('a recalled entry does not take the attachment of the draft it set aside', async () => {
+  const h = mount(attachPng)
+  const literal = 'Describe [[ Image 1 ]]'
+
+  await h.type(literal)
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  const draft = h.shown
+  const chips = h.composer.refs.tokensRef.current
+  expect(chips).toMatchObject([{ kind: 'image', path: '/tmp/a.png' }])
+
+  // ↓ gives the draft its image back.
+  await h.key(UP)
+  expect(h.shown).toBe(literal)
+  expect(h.composer.refs.tokensRef.current).toEqual([])
+  await h.key(DOWN)
+  expect(h.shown).toBe(draft)
+  expect(h.composer.refs.tokensRef.current).toEqual(chips)
+
+  await h.key(UP)
+  await h.enter()
+  expect(h.prompts()).toEqual([literal, literal])
+})
+
+it('an image attached to a recalled entry goes with it, and the draft keeps its own', async () => {
+  let n = 0
+  const h = mount({ rpc: method => (method === 'image.attach' ? { attached: true, mime: 'image/png', name: 'x.png', path: `/tmp/${++n}.png` } : undefined) })
+
+  await h.type('older')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/1.png')
+  await settle()
+  const draft = h.shown
+  await h.key(UP)
+  await h.composer.actions.attachImagePath('/tmp/2.png')
+  await settle()
+  await h.key(DOWN)
+
+  expect(h.shown).toBe(draft)
+  expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/1.png' }])
+  expect(h.detached()).toEqual(['/tmp/2.png'])
+})
+
+it('a chip on a `\\`+Enter line stays live while history is browsed, and an edited entry drops the image set aside', async () => {
+  const h = mount(attachPng)
+
+  await h.type('older')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.type(`${h.shown}\\`)
+  await h.enter()
+  await h.key(UP)
+  expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
+  h.composer.actions.clearIn()
+  await settle()
+
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.key(UP)
+  expect(h.detached()).toEqual([])
+  await h.type('older, edited')
+  expect(h.detached()).toEqual(['/tmp/a.png'])
 })

@@ -459,6 +459,8 @@ export interface ComposerActions {
   setComposerTokens: StateSetter<ComposerToken[]>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
+  /** Make `text`, which the user did not type, the line being edited: the draft is never read for shell. */
+  setUntypedInput: (text: string) => void
   /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
    *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
