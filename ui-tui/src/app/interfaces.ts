@@ -435,9 +435,9 @@ export interface ComposerActions {
   /** Attach several images in order to the destination current at the call; stops on any change. */
   attachImagePaths: (paths: readonly string[], options?: { followTyping?: boolean }) => Promise<void>
   clearIn: () => void
-  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => QueueItem
+  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], chips?: ComposerToken[]) => QueueItem
   dequeue: (retry?: boolean) => QueueItem | undefined
-  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => QueueItem | void
+  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], chips?: ComposerToken[]) => QueueItem | void
   handleTextPaste: (event: PasteEvent) => MaybePromise<ComposerPasteResult | null>
   openEditor: () => Promise<void>
   prependQueue: (item: QueueItem, destination?: SubmissionDestination) => void
@@ -600,8 +600,8 @@ export interface GatewayEventHandlerContext {
 export interface SlashSubmission {
   attachments: Array<{ path: string; mime: string }>
   expand: (text: string) => string
-  /** The command's prompt is saved: the queued row it replaces can go. */
-  saved?: () => void
+  /** The command's argument as typed, with its chips: `cmd` carries the pastes expanded. */
+  argument?: { chips: ComposerToken[]; display: string }
   /** The prompt could not be saved, so nothing was sent: put the draft back. */
   unsaved?: (error: Error) => void
 }
@@ -650,7 +650,7 @@ export interface SlashHandlerContext {
     page: (text: string, title?: string) => void
     panel: (title: string, sections: PanelSection[]) => void
     send: (text: string, showUserMessage?: boolean, displayText?: string, expandOverride?: (value: string) => string,
-      submitOpts?: { attachments?: Array<{ path: string; mime: string }> }) => void
+      submitOpts?: { attachments?: Array<{ path: string; mime: string }>; chips?: ComposerToken[] }) => void
     setHistoryItems: StateSetter<Msg[]>
     sys: (text: string) => void
     trimLastExchange: (items: Msg[]) => Msg[]

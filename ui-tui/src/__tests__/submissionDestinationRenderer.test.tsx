@@ -67,7 +67,7 @@ it('submits interpolated queued input only to its captured owner and removes it 
   })
 
   try {
-    queue.enqueue('private {!printf data}')
+    queue.enqueue('private {!printf data}', undefined, undefined, undefined, [])
     const item = queue.dequeue()!
     submission.sendQueued(item)
     patchUiState({ sid: 'other', busy: false })
@@ -144,7 +144,7 @@ it.each([
   })
 
   try {
-    queue.enqueue(input)
+    queue.enqueue(input, undefined, undefined, undefined, [])
     const item = queue.dequeue()!
     submission.sendQueued(item)
     await expect.poll(() => sys.mock.calls.length).toBe(1)

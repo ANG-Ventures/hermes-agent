@@ -54,6 +54,8 @@ export const canonicalEn = {
         `input not saved: ${message} — queue kept here, but its saved order could not be restored`,
       notSavedDraftKept: (message: string) => `input not saved: ${message} — draft kept`,
       statusInputNotSaved: 'input not saved',
+      // Enter on an edited queue row that shows only a label for its text (a slash command's expansion).
+      expansionNotEditable: 'this queued row cannot be edited — Ctrl+X removes it, then type it again',
       unknownExecution: 'unknown execution — Ctrl+X to discard before retrying',
       invalidRecord: (name: string) => `Invalid pending input record: ${name}`,
       clipboardImageFailed: (message: string) => `clipboard image failed: ${message}`,

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import { looksLikeSlashCommand } from '@hermes/shared/slash'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -9,6 +8,7 @@ import { isServerQueued } from '../app/pendingBubbles.js'
 import { captureDestination, type SubmissionDestination } from '../app/submissionDestination.js'
 import { $uiState, getUiState, patchUiState } from '../app/uiStore.js'
 import { expandTokens, imageAttachments } from '../domain/attachments.js'
+import { tokenChips } from '../domain/pasteExpand.js'
 import { t } from '../i18n/runtime.js'
 import {
   isPendingInputUnsaved,
@@ -38,17 +38,38 @@ export interface QueueItem {
   preparedText?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
-  /** In memory only: an edit's text before `expand` fills in the pastes it added. */
-  typed?: { expand: (value: string) => string; text: string }
+  /**
+   * Set when `display` is what the user typed: the chips in it, which `text` holds expanded. Only
+   * typed text is read for `!` and `{!cmd}`; a row without this (a slash command's expansion, text
+   * from elsewhere, a record of an older TUI) is data and goes to the model as it is.
+   */
+  chips?: ComposerToken[]
 }
 
 export const queueItem = (text: string, display = text): QueueItem => ({ display, text })
+
+/** A row that shows a label for text the user did not type, such as `/review foo` for a skill body. */
+export const isExpansion = (item: QueueItem) => !item.chips && item.text !== item.display
 
 export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
 
-/** `tokens`: the chips the edit added; the row's own label already stands for its expanded text. */
+/**
+ * The chips of `edited`, in the order `expandTokens` pairs same-label ones: the row's own where its
+ * text still stands, `tokens` (added by the edit) around it. Once the row's text was changed
+ * inside, a same-label chip is taken as the edit's.
+ */
+function editChips(item: QueueItem, edited: string, tokens: ComposerToken[]): ComposerToken[] {
+  const own = item.chips ?? []
+  const at = edited.indexOf(item.display)
+  const before = at < 0 ? tokens : tokenChips(edited.slice(0, at), tokens).map(chip => chip.token)
+  const after = tokens.filter(token => !before.includes(token))
+
+  return tokenChips(edited, [...before, ...own, ...after]).map(chip => chip.token)
+}
+
+/** `tokens`: the chips the edit added. A row that is data stays data. */
 export function takeQueueItem(
   queue: QueueItem[],
   index: number,
@@ -61,46 +82,23 @@ export function takeQueueItem(
 
   const [item] = queue.splice(index, 1)
 
-  if (!item || editedDisplay === undefined) {
+  if (!item || editedDisplay === undefined || editedDisplay === item.display) {
     return item
   }
 
-  // A sent slash command's expansion is resolved text: an edit must not scan it for `{!cmd}` again.
-  const keepsRow = editedDisplay.includes(item.display)
-  const resolved = keepsRow && looksLikeSlashCommand(item.display) ? item.preparedText : undefined
-  const body = resolved ?? item.text
-  // The row's text stands in as NUL while the new chips expand, so a chip label inside it stays put.
-  const text = expandTokens(tokens)(editedDisplay.replace(item.display, '\0')).replace('\0', () => body)
-  const rest = editedDisplay.replace(item.display, '')
-  const added = imageAttachments(rest, tokens)
-  const pasted = resolved === undefined && tokens.some(token => token.kind === 'paste' && rest.includes(token.label))
-
-  if (text === body && !added.length) {
-    return { ...item, display: editedDisplay }
-  }
+  const chips = editChips(item, editedDisplay, tokens)
+  const added = imageAttachments(editedDisplay.replace(item.display, ''), tokens)
 
   // New text is a new submission (fresh id, no prior attempt), but the edit keeps what the
   // user queued it with: attachments, destination and the busy-control intent.
-  const {
-    failed: _f,
-    inFlight: _i,
-    legacyAttempted: _l,
-    preparedText: _p,
-    settle: _s,
-    submissionId: _id,
-    typed: _t,
-    ...kept
-  } = item
+  const { failed: _f, inFlight: _i, legacyAttempted: _l, preparedText: _p, settle: _s, submissionId: _id, ...kept } = item
 
   return {
     ...kept,
     ...(added.length ? { attachments: [...(item.attachments ?? []), ...added] } : {}),
-    ...(resolved === undefined ? {} : { preparedText: text }),
-    ...(pasted
-      ? { typed: { expand: (value: string) => expandTokens(tokens)(value), text: editedDisplay.replace(item.display, () => body) } }
-      : {}),
+    ...(item.chips ? { chips } : {}),
     display: editedDisplay,
-    text
+    text: expandTokens(chips)(editedDisplay)
   }
 }
 
@@ -365,13 +363,20 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const draft = useCallback(
-    (text: string, display: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => {
+    (
+      text: string,
+      display: string,
+      destination?: SubmissionDestination,
+      attachments?: QueueItem['attachments'],
+      chips?: ComposerToken[]
+    ) => {
       const owner = pendingInputOwner(destination ?? captureDestination())
       const queue = getQueue(owner)
 
       const item: QueueItem = {
         ...queueItem(text, display),
         ...(attachments?.length ? { attachments } : {}),
+        ...(chips ? { chips } : {}),
         submissionId: randomUUID(),
         destination: owner,
         createdAt: nextQueueCreatedAt(queue.items.at(-1)?.createdAt)
@@ -383,8 +388,14 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const enqueue = useCallback(
-    (text: string, display = text, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => {
-      const { queue, item } = draft(text, display, destination, attachments)
+    (
+      text: string,
+      display = text,
+      destination?: SubmissionDestination,
+      attachments?: QueueItem['attachments'],
+      chips?: ComposerToken[]
+    ) => {
+      const { queue, item } = draft(text, display, destination, attachments, chips)
       savePendingInput(item)
       queue.items.push(item)
       syncQueue()
@@ -486,8 +497,14 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   // One durable write: the row joins the queue only once its attempt is journaled,
   // so a failed write leaves the composer as the draft's only copy.
   const stage = useCallback(
-    (text: string, display = text, destination = captureDestination(), attachments?: QueueItem['attachments']) => {
-      const { queue, item } = draft(text, display, destination, attachments)
+    (
+      text: string,
+      display = text,
+      destination = captureDestination(),
+      attachments?: QueueItem['attachments'],
+      chips?: ComposerToken[]
+    ) => {
+      const { queue, item } = draft(text, display, destination, attachments, chips)
       item.queued = false
       claim(queue, item)
       queue.items.push(item)
@@ -520,7 +537,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const takeQ = useCallback(
-    (i: number, editedDisplay?: string, tokens?: ComposerToken[]) => {
+    (i: number, editedDisplay?: string, tokens: ComposerToken[] = []) => {
       const queue = getQueue()
       const server = serverRowAt(i)
 
@@ -536,7 +553,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         }
 
         const text = editedDisplay ?? server.user
-        const { item } = draft(text, text, queue.destination)
+        const { item } = draft(expandTokens(tokens)(text), text, queue.destination, imageAttachments(text, tokens))
         savePendingInput({ ...item, inFlight: true })
         item.inFlight = true
         queue.items.push(item)

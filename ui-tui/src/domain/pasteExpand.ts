@@ -65,7 +65,7 @@ export function shiftSpan(prev: string, next: string, span: PasteSpan): null | P
  * Every token's `[[ … ]]` chip in `value`, in text order. Same-label tokens
  * claim successive occurrences in list order, the order `expandTokens` reads.
  */
-const tokenChips = (value: string, tokens: ComposerToken[]) => {
+export const tokenChips = (value: string, tokens: ComposerToken[]) => {
   const seen = new Map<string, number>()
   const chips: { at: number; token: ComposerToken }[] = []
 

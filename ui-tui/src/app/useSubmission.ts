@@ -1,20 +1,21 @@
 import type { ShellExecResponse } from '@hermes/shared/gateway-types'
-import { hasInterpolation, INTERPOLATION_RE } from '@hermes/shared/interpolation'
+import { INTERPOLATION_RE } from '@hermes/shared/interpolation'
 import { looksLikeSlashCommand, parseSlashCommand } from '@hermes/shared/slash'
 import { completionToApplyOnSubmit } from '@hermes/shared/slash-input'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
 import { TYPING_IDLE_MS } from '../config/timing.js'
 import { expandTokens, imageAttachments } from '../domain/attachments.js'
+import { tokenChips } from '../domain/pasteExpand.js'
 import type { GatewayClient } from '../gatewayClient.js'
-import { queueItem, type QueueItem } from '../hooks/useQueue.js'
+import { isExpansion, queueItem, type QueueItem } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
 import { asRpcResult } from '../lib/rpc.js'
 import type { Msg } from '../types.js'
 
 import { cancelPendingRewind, sendPendingRewind } from './backtrackStore.js'
 import { reportSlashCommand } from './createSlashHandler.js'
-import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler, SlashSubmission } from './interfaces.js'
+import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler } from './interfaces.js'
 import { stagePastes } from './pasteStore.js'
 import { applyQueuePlan, planQueueSlash } from './queueSlash.js'
 import { findSlashCommand } from './slash/registry.js'
@@ -27,6 +28,16 @@ import { getUiState, patchUiState } from './uiStore.js'
 import { describeShellExecError } from './userMessages.js'
 
 const DOUBLE_ENTER_MS = 450
+
+// A chip's label previews its paste, so it is blanked out before the typed text is read for `{!cmd}`.
+const typedMarkers = (typed: string, chips: ComposerToken[]) => {
+  const blanked = tokenChips(typed, chips).reduce(
+    (text, { at, token: { label } }) => text.slice(0, at) + '\0'.repeat(label.length) + text.slice(at + label.length),
+    typed
+  )
+
+  return [...blanked.matchAll(new RegExp(INTERPOLATION_RE.source, 'g'))]
+}
 
 const spliceMatches = (text: string, matches: RegExpMatchArray[], results: string[]) =>
   matches.reduceRight((acc, m, i) => acc.slice(0, m.index!) + results[i] + acc.slice(m.index! + m[0].length), text)
@@ -47,71 +58,32 @@ export const queueItemFromSlash = (displayCommand: string, expandedCommand: stri
 }
 
 /**
- * How Enter treats a slash command typed while queued row `label` is being edited. The row holds
- * the command's expansion, so `edit` (text added after the label, or the row was never expanded)
- * edits the row like any other; `rerun` (same command, new argument) needs a new expansion, sent
- * in place of the row. Undefined: another command, which runs and leaves the row queued.
- */
-export const queuedCommandEdit = (typed: string, label: string, row?: QueueItem): 'edit' | 'rerun' | undefined => {
-  if (!looksLikeSlashCommand(label) || parseSlashCommand(typed).name !== parseSlashCommand(label).name) {
-    return undefined
-  }
-
-  const extended = typed.startsWith(label) && !/\S/.test(typed[label.length] ?? '')
-
-  if (extended || !row || row.text === row.display) {
-    return 'edit'
-  }
-
-  return 'rerun'
-}
-
-/**
- * Enter on `typed`: `editIdx` is the queue slot being edited, `runsCommand` whether it runs as a slash
- * command, `replaced` the row that command's prompt replaces, `locked` a row already being sent.
+ * Enter on `typed` while a queued row may be selected. Its own command edits the row instead of running
+ * again; another command runs and leaves the row queued. A row that is an expansion shows only its label,
+ * so it cannot be edited: `refused` keeps it, the draft and the selection, as `locked` (being sent) does.
  */
 const readQueueEdit = (typed: string, unbound: boolean, refs: ComposerRefs, actions: ComposerActions) => {
-  const editIdx = refs.queueEditRef.current
-  const row = editIdx === null ? undefined : refs.queueRef.current[editIdx]
+  const editIdx = unbound ? null : refs.queueEditRef.current
   const isSlash = looksLikeSlashCommand(typed)
-  const edit = isSlash && !unbound && editIdx !== null ? queuedCommandEdit(typed, actions.queueDraft(editIdx), row) : undefined
-  const locked = Boolean(row?.inFlight)
+  const isShell = typed.startsWith('!')
+
+  if (editIdx === null) {
+    return { editIdx, locked: false, refused: false, runsCommand: isSlash, runsShell: isShell }
+  }
+
+  const row = refs.queueRef.current[editIdx]
+  const label = actions.queueDraft(editIdx)
+  const sameCommand = looksLikeSlashCommand(label) && parseSlashCommand(typed).name === parseSlashCommand(label).name
 
   return {
     editIdx,
-    locked,
-    replaced: edit === 'rerun' ? row : undefined,
-    runsCommand: isSlash && edit !== 'edit' && !(edit === 'rerun' && locked)
+    locked: Boolean(row?.inFlight),
+    refused: Boolean(row && isExpansion(row) && typed !== row.display),
+    runsCommand: isSlash && !sameCommand,
+    // A row that is data may itself begin with `!`: the user did not type that one.
+    runsShell: isShell && (Boolean(row?.chips) || !label.startsWith('!'))
   }
 }
-
-/** What a slash command sends with its prompt; `replaced` is the queued row that prompt stands in for. */
-const slashSubmission = (
-  attachments: SlashSubmission['attachments'],
-  tokens: ComposerToken[],
-  replaced: QueueItem | undefined,
-  refs: ComposerRefs,
-  actions: ComposerActions,
-  restore: (error: Error) => boolean
-): SlashSubmission => ({
-  attachments: [...(replaced?.attachments ?? []), ...attachments],
-  expand: expandTokens(tokens),
-  // Only now: a command that fails or sends nothing leaves the row queued.
-  saved: () => {
-    const at = replaced ? refs.queueRef.current.indexOf(replaced) : -1
-
-    if (at >= 0) {
-      actions.removeQueue(at)
-    }
-  },
-  unsaved: error => {
-    const at = restore(error) && replaced ? refs.queueRef.current.indexOf(replaced) : -1
-
-    if (at >= 0) {
-      actions.setQueueEdit(at)
-    }
-  }
-})
 
 export const prepareSubmission = (display: string, tokens: ComposerToken[]) => ({
   display,
@@ -137,7 +109,7 @@ export const prepareSlashSubmission = (display: string, tokens: ComposerToken[])
   display
 })
 
-export const shouldInterpolateSubmission = (display: string) => hasInterpolation(display)
+export const shouldInterpolateSubmission = (display: string, chips: ComposerToken[] = []) => typedMarkers(display, chips).length > 0
 
 /**
  * Where and how a busy-time input is admitted. Captured synchronously at the
@@ -199,7 +171,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       showUserMessage = true,
       displayText?: string,
       expandOverride?: (value: string) => string,
-      submitOpts: { attachments?: Array<{ path: string; mime: string }>; skipDetectDrop?: boolean; destination?: SubmissionDestination; queueItem?: QueueItem; behindTurn?: boolean } = {}
+      submitOpts: { attachments?: Array<{ path: string; mime: string }>; skipDetectDrop?: boolean; destination?: SubmissionDestination; queueItem?: QueueItem; behindTurn?: boolean; chips?: ComposerToken[] } = {}
     ) => {
       // Read tokens off the ref, not render state: a paste immediately followed
       // by Enter submits before React has re-rendered with the new token.
@@ -208,7 +180,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       const destination = submitOpts.destination ?? captureDestination()
 
       const item =
-        submitOpts.queueItem ?? (destination.sid ? composerActions.stage?.(text, displayText, destination, submitOpts.attachments) : undefined)
+        submitOpts.queueItem ?? (destination.sid ? composerActions.stage?.(text, displayText, destination, submitOpts.attachments, submitOpts.chips) : undefined)
 
       submitPrompt(
         text,
@@ -277,14 +249,14 @@ export function useSubmission(opts: UseSubmissionOptions) {
   // placeholder such as `(error)` standing in for output the user expected (dokterdok N22). The
   // staged row settles as not accepted, so the input stays retained for Alt+K / an edit.
   const interpolate = useCallback(
-    (text: string, then: (result: string) => void, destination = captureDestination(), item?: QueueItem) => {
+    (text: string, chips: ComposerToken[], then: (result: string) => void, destination: SubmissionDestination, item?: QueueItem) => {
       patchUiState({ status: 'interpolating…' })
-      const matches = [...text.matchAll(new RegExp(INTERPOLATION_RE.source, 'g'))]
+      const matches = typedMarkers(text, chips)
 
       Promise.all(
         matches.map(m =>
           gw
-            .request<ShellExecResponse>('shell.exec', { command: m[1]!, session_id: destination.sid })
+            .request<ShellExecResponse>('shell.exec', { command: text.slice(m.index + 2, m.index + m[0].length - 1), session_id: destination.sid })
             .then(raw => {
               const r = asRpcResult<ShellExecResponse>(raw)
 
@@ -311,29 +283,26 @@ export function useSubmission(opts: UseSubmissionOptions) {
   )
 
   const sendQueued = useCallback(
-    (input: string | QueueItem) => {
-      const item = typeof input === 'string' ? undefined : input
-      const text = item?.preparedText ?? (typeof input === 'string' ? input : input.text)
-      const destination = item?.destination ?? captureDestination()
+    (item: QueueItem) => {
+      const { chips, display, preparedText, text } = item
+      const destination = item.destination ?? captureDestination()
 
-      if (item?.preparedText !== undefined) {
-        return send(text, true, item.display, value => value, { destination, queueItem: item, skipDetectDrop: true })
+      if (preparedText !== undefined) {
+        return send(preparedText, true, display, value => value, { destination, queueItem: item, skipDetectDrop: true })
       }
 
-      // A paste added by a queue edit is data, as in a fresh submit: only the typed text is read for markers.
-      const typed = item?.typed?.text ?? text
-      const expand = item?.typed?.expand ?? ((value: string) => value)
-
-      if (typed.startsWith('!')) {
-        return shellExec(typed.slice(1).trim(), destination, item)
+      // As in a fresh submit: only what the user typed is read for shell, never a paste or an expansion.
+      if (chips && display.startsWith('!')) {
+        return shellExec(display.slice(1).trim(), destination, item)
       }
 
-      if (hasInterpolation(typed)) {
+      if (chips && shouldInterpolateSubmission(display, chips)) {
         patchUiState({ busy: true })
 
         return interpolate(
-          typed,
-          result => send(expand(result), true, undefined, value => value, { destination, queueItem: item }),
+          display,
+          chips,
+          result => send(expandTokens(chips)(result), true, undefined, value => value, { destination, queueItem: item }),
           destination,
           item
         )
@@ -363,12 +332,12 @@ export function useSubmission(opts: UseSubmissionOptions) {
         if (opts.fallbackToFront) {
           composerActions.prependQueue(item, destination)
         } else {
-          composerActions.enqueue(item.text, item.display, destination)
+          composerActions.enqueue(item.text, item.display, destination, item.attachments, item.chips)
         }
       }
 
       if (gw.isCanonical && mode !== 'queue') {
-        const staged = item.settle ? item : composerActions.stage?.(item.text, item.display, destination)
+        const staged = item.settle ? item : composerActions.stage?.(item.text, item.display, destination, item.attachments, item.chips)
 
         if (!staged) { return }
         staged.controlMethod ??= mode === 'steer' ? 'session.steer' : 'session.redirect'
@@ -385,7 +354,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
         // running turn. Legacy gateways keep the renderer-side queue.
         if (gw.isCanonical) {
           return send(item.text, true, item.display, value => value, {
-            destination, behindTurn: true, queueItem: item.settle ? item : undefined, attachments: item.attachments })
+            destination, behindTurn: true, queueItem: item.settle ? item : undefined, attachments: item.attachments, chips: item.chips })
         }
 
         return enqueueText()
@@ -399,7 +368,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // the agent is in model generation, tool execution, or an older runtime.
       // Reuse the normal submit pipeline so the correction gets its user bubble
       // and file-drop interpolation exactly once.
-      send(item.text, true, item.display, value => value, { destination, queueItem: item.settle ? item : undefined, attachments: item.attachments })
+      send(item.text, true, item.display, value => value, { destination, queueItem: item.settle ? item : undefined, attachments: item.attachments, chips: item.chips })
     },
     [composerActions, gw, send]
   )
@@ -464,7 +433,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // the first session.create lands seconds after the composer accepts input, so an Enter
       // in that window must not be refused.
       const unbound = !live.sid || live.gatewayConnected === false
-      const { editIdx, locked, replaced, runsCommand } = readQueueEdit(full, unbound, composerRefs, composerActions)
+      const { editIdx, locked, refused, runsCommand, runsShell } = readQueueEdit(full, unbound, composerRefs, composerActions)
 
       if (runsCommand) {
         const slash = prepareSlashSubmission(full, submissionTokens)
@@ -484,7 +453,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
             const preview = plan.display.slice(0, 50)
 
             const saved = journaled(() =>
-              composerActions.enqueue(plan.text, plan.display, destination, submission.attachments)
+              composerActions.enqueue(plan.text, plan.display, destination, submission.attachments, submissionTokens)
             )
 
             if (saved) {
@@ -494,6 +463,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
             composerActions.clearIn()
             sys(
               applyQueuePlan(plan, {
+                chips: submissionTokens,
                 items: composerRefs.queueRef.current,
                 refresh: () => composerActions.setQueueEdit(null),
                 removeAt: index => composerActions.removeQueue(index),
@@ -506,25 +476,25 @@ export function useSubmission(opts: UseSubmissionOptions) {
           composerActions.clearIn()
           // Image tokens are labels in the command; the descriptors and their
           // expander ride along so a skill/alias send still carries the image.
-          slashRef.current(
-            slash.command,
-            slashSubmission(submission.attachments, submissionTokens, replaced, composerRefs, composerActions, error => {
-              // Another row picked while the command ran owns the composer now.
+          slashRef.current(slash.command, {
+            argument: { chips: submissionTokens, display: slashArgument(full) },
+            attachments: submission.attachments,
+            expand: expandTokens(submissionTokens),
+            unsaved: error => {
+              // A row picked while the command ran owns the composer now.
               const kept =
                 composerRefs.queueEditRef.current === null && composerActions.restoreDraft(full, submissionTokens, destination)
 
               sys(kept ? t('canonical.queue.notSavedDraftKept', error.message) : `error: ${error.message}`)
               patchUiState({ status: t('canonical.queue.statusInputNotSaved') })
-
-              return kept
-            })
-          )
+            }
+          })
         }
 
         return
       }
 
-      if (full.startsWith('!')) {
+      if (runsShell) {
         composerActions.clearIn()
 
         return shellExec(full.slice(1).trim())
@@ -535,7 +505,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       if (unbound) {
         composerActions.pushHistory(toHistory)
-        journaled(() => composerActions.enqueue(submission.text, submission.display, destination, submission.attachments))
+        journaled(() =>
+          composerActions.enqueue(submission.text, submission.display, destination, submission.attachments, submissionTokens))
 
         return
       }
@@ -546,8 +517,12 @@ export function useSubmission(opts: UseSubmissionOptions) {
           return
         }
 
+        if (refused) {
+          return sys(t('canonical.queue.expansionNotEditable'))
+        }
+
+        // The selection goes with the draft (clearIn): a failed write keeps both, so Enter edits the row again.
         const picked = journaled(() => composerActions.takeQueue(editIdx, full, submissionTokens))?.value
-        composerActions.setQueueEdit(null)
 
         if (!picked || !live.sid) {
           return
@@ -583,11 +558,13 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       if (getUiState().busy) {
         return void journaled(() =>
-          handleBusyInput({ ...queueItem(submission.text, submission.display), attachments: submission.attachments }))
+          handleBusyInput({
+            ...queueItem(submission.text, submission.display), attachments: submission.attachments, chips: submissionTokens }))
       }
 
-      if (shouldInterpolateSubmission(full)) {
-        const staged = journaled(() => composerActions.stage?.(submission.text, submission.display, destination, submission.attachments))
+      if (shouldInterpolateSubmission(full, submissionTokens)) {
+        const staged = journaled(() =>
+          composerActions.stage?.(submission.text, submission.display, destination, submission.attachments, submissionTokens))
 
         if (!staged) { return }
         patchUiState({ busy: true })
@@ -595,6 +572,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
         return interpolate(
           full,
+          submissionTokens,
           text =>
             send(prepareSubmission(text, submissionTokens).text, true, text, value => value, {
               destination,
@@ -605,7 +583,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
         )
       }
 
-      journaled(() => send(submission.text, true, submission.display, value => value, { attachments: submission.attachments }))
+      journaled(() => send(submission.text, true, submission.display, value => value, {
+        attachments: submission.attachments, chips: submissionTokens }))
     },
     [
       appendMessage,

@@ -1078,7 +1078,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       }
 
       if (!(isCurrentDestination(destination) && isFresh(draft))) {
-        enqueue(text, text, destination)
+        enqueue(text, text, destination, undefined, [])
 
         return
       }

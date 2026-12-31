@@ -23,11 +23,13 @@ describe('queue items', () => {
   it('keeps execution text and collapsed display together through edit and requeue', () => {
     const display = '[[ first.. [3 lines] .. last ]]'
     const text = 'first\nmiddle\nlast'
-    const queue = [queueItem(text, display), queueItem('next')]
+    const chips = [{ kind: 'paste' as const, label: display, text }]
+    const queue = [{ ...queueItem(text, display), chips }, queueItem('next')]
 
     const edited = takeQueueItem(queue, 0, `before ${display} after`)
 
     expect(edited).toEqual({
+      chips,
       display: `before ${display} after`,
       text: `before ${text} after`
     })
@@ -35,6 +37,7 @@ describe('queue items', () => {
 
     prependQueueItem(queue, edited!)
     expect(queue[0]).toEqual({
+      chips,
       display: `before ${display} after`,
       text: `before ${text} after`
     })

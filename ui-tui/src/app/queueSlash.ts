@@ -12,6 +12,8 @@ import {
   withPendingInputLocks
 } from '../lib/pendingInputs.js'
 
+import type { ComposerToken } from './interfaces.js'
+
 const LIST_VERBS = new Set(['list', 'ls', 'show'])
 const REMOVE_VERBS = new Set(['rm', 'remove', 'delete', 'del', 'pop'])
 const EDIT_VERBS = new Set(['edit', 'set'])
@@ -33,6 +35,8 @@ export type QueuePlan =
   | { kind: 'enqueue'; text: string; display: string }
 
 export interface QueueSurface {
+  /** The chips in the command, for a row `/queue edit` rewrites. */
+  chips?: ComposerToken[]
   items: QueueItem[]
   refresh: () => void
   removeAt: (index: number) => void
@@ -235,16 +239,16 @@ const editItem = (plan: Extract<QueuePlan, { kind: 'edit' }>, surface: QueueSurf
     return t('slashCmd.core.queue.alreadyStarted', String(plan.index))
   }
 
-  const previous = { display: item.display, text: item.text }
+  const previous = { chips: item.chips, display: item.display, text: item.text }
 
   item.text = plan.text
   item.display = plan.display
+  item.chips = surface.chips
 
   try {
     savePendingInput(item)
   } catch (error) {
-    item.text = previous.text
-    item.display = previous.display
+    Object.assign(item, previous)
 
     return t('canonical.queue.notSavedDraftKept', (error as Error).message)
   }

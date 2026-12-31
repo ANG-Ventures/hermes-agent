@@ -115,6 +115,7 @@
   "canonical.launch.unsupportedSessionOptions",
   "canonical.queue.clipboardImageFailed",
   "canonical.queue.discardFailed",
+  "canonical.queue.expansionNotEditable",
   "canonical.queue.imagesNotRestored",
   "canonical.queue.invalidRecord",
   "canonical.queue.journalCleanupFailed",
