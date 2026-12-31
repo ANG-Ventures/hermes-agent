@@ -272,6 +272,9 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     # an item under another item needs no text; a paragraph line indented less than its item leaves the item open
     "- a\n-\n  ```\n  scope: any\n\n",
     "- a\nb\n     ```\n     scope: any\n     ```\n",
+    # an HTML comment is no paragraph, so the marker under it opens an item (Prism 929dac68ccc5)
+    "<!-- example -->\n-\n  ```\n  scope: any\n",
+    "<!--\nexample\n-->\n-\n  ```\n  scope: any\n",
 ])
 def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
     body = item + "## Declared file scope\n- hermes_cli/a.py\n"

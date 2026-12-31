@@ -67,6 +67,7 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
     'Example\n-\n  ```\nno_pr: example\n  ```',
     'Example\n*\n  ```\nno_pr: example\n  ```',
     '-\n\n  ```\nno_pr: example\n  ```',
+    '<!-- a\nb -->\nExample\n-\n  ```\nno_pr: example\n  ```',   # text under a comment is a paragraph again
 ])
 def test_example_is_not_a_no_pr_declaration(board, monkeypatch, body):
     from hermes_cli import kanban_card_state

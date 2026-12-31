@@ -18,6 +18,7 @@ import re
 import sqlite3
 import textwrap
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
@@ -103,7 +104,8 @@ def is_repo(value: str) -> bool:
 
 _LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
 _FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
-_BLOCK = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|([-*_])(?: *\1){2,}$)")   # a heading, quote or rule ends a paragraph
+_BLOCK = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--|([-*_])(?: *\1){2,}$)")   # what ends a paragraph
+_COMMENT = re.compile(r" {0,3}<!--")   # a block of its own, up to and with the line that has "-->"
 _UNDERLINE = re.compile(r" {0,3}(?:=+|-+)$")   # right under a paragraph it makes a heading
 
 
@@ -115,6 +117,7 @@ def outside_fences(body: Optional[str]) -> list[str]:
     out: list[str] = []
     fence, items = "", [0]   # the columns where the text of the open list items starts
     paragraph = bare = False   # what the line above was: text that goes on, a list marker alone
+    comment = False   # an HTML comment is still open
     for line in (body or "").splitlines():
         text = line.expandtabs(4).rstrip()
         indent = len(text) - len(text.lstrip())
@@ -122,11 +125,13 @@ def outside_fences(body: Optional[str]) -> list[str]:
             items.pop()
         bare = False
         if text and indent < items[-1]:
-            outer = [column for column in items if column <= indent]
-            if paragraph and not any(rule.match(text, outer[-1]) for rule in (_BLOCK, _LIST_MARKER, _FENCE_OPEN)):
+            depth = bisect_right(items, indent)
+            if paragraph and not any(rule.match(text, items[depth - 1]) for rule in (_BLOCK, _LIST_MARKER, _FENCE_OPEN)):
                 out.append(line)   # the item's paragraph goes on: the item is still open
                 continue
-            items, fence, paragraph = outer, "", False
+            del items[depth:]
+            fence, paragraph, comment = "", False, False
+        in_comment, comment = comment, comment and "-->" not in text
         if fence:
             mark = text.strip()
             if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
@@ -141,7 +146,9 @@ def outside_fences(body: Optional[str]) -> list[str]:
         else:
             out.append(line)
             ends = _UNDERLINE.match(text, items[-1]) if paragraph else text.startswith("    ", items[-1])   # or is code
-            paragraph = len(text) > items[-1] and not ends and not _BLOCK.match(text, items[-1])
+            paragraph = len(text) > items[-1] and not (ends or in_comment or _BLOCK.match(text, items[-1]))
+            if _COMMENT.match(text, items[-1]):
+                comment = "-->" not in text
     return out
 
 
