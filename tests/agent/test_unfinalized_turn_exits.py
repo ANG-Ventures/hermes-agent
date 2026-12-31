@@ -283,6 +283,8 @@ def test_a_kill_during_the_rebuilt_request_keeps_the_plain_steer_ahead_of_a_tick
     path = tmp_path / "state.db"
     pid = os.fork()
     if pid == 0:
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(60)  # a stuck child dies of SIGALRM, so the wait below ends and its assertion fails
         try:
             agent, calls = _agent(SessionDB(path)), []
 
