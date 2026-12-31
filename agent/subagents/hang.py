@@ -21,6 +21,9 @@ class ChildHung(TimeoutError):
         super().__init__(f"no progress for {seconds:g}s")
         self.seconds = seconds
 
+    def notice(self, duration: float, step: str) -> str:
+        return f"Timed out after {duration}s"
+
     def describe(self, api_calls: int, step: str) -> str:
         return (
             f"Subagent made no progress for {self.seconds:g}s (delegation.hung_child_seconds) with {api_calls} "
@@ -33,6 +36,9 @@ class NoFirstCall(ChildHung):
     """The child started no model call and made no progress event for delegation.first_call_seconds."""
 
     status, phase = "error", "before_first_llm_call"
+
+    def notice(self, duration: float, step: str) -> str:
+        return f"Stopped after {duration}s without starting a model call. Last step: {step}"
 
     def describe(self, api_calls: int, step: str) -> str:
         return (
@@ -50,8 +56,15 @@ def first_call_seconds() -> Optional[float]:
 
 
 def started_no_call(child: Any) -> bool:
-    """True only when the child itself reports zero model calls (counted when a call STARTS)."""
-    return get_activity_summary(child).get("api_call_count") == 0
+    """True only when the child itself reports that no model request has gone out."""
+    return get_activity_summary(child).get("model_call_started") is False
+
+
+def calls_made(child: Any, hung: Optional[ChildHung]) -> int:
+    """The child's model calls; 0 for ``NoFirstCall``, whose counter may have moved before the request went out."""
+    if isinstance(hung, NoFirstCall):
+        return 0
+    return int(get_activity_summary(child).get("api_call_count", 0) or 0)
 
 
 def last_step(child: Any, worker: Any) -> str:
@@ -62,7 +75,9 @@ def last_step(child: Any, worker: Any) -> str:
     root = os.path.join(project_root_str(), "")
     frame = sys._current_frames().get(getattr(worker, "ident", None))
     while frame is not None:
-        path = os.path.realpath(frame.f_code.co_filename)  # the root is resolved too
+        name = frame.f_code.co_filename
+        # The root is resolved too. A "<frozen ...>" name is skipped: resolving it reads the cwd, which may be gone.
+        path = os.path.realpath(name) if os.path.isabs(name) else name
         if path.startswith(root) and "site-packages" not in path:
             return f"{step}, in {frame.f_code.co_name} ({path[len(root):]}:{frame.f_lineno})"
         frame = frame.f_back

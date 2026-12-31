@@ -52,7 +52,7 @@ from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
-from agent.subagents.hang import ChildHung, NoFirstCall, first_call_seconds, last_step, started_no_call
+from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -1398,10 +1398,10 @@ def _supervise_child_future(
         sig = _progress_signature(child)
         if sig != last_sig:
             last_sig, last_progress = sig, now
-        elif now - last_progress >= ceiling:
-            return "hung", None
         elif first_call and now - last_progress >= first_call and started_no_call(child):
             return "no_first_call", None
+        elif now - last_progress >= ceiling:
+            return "hung", None
 
 
 def _apply_output_schema(
@@ -3187,12 +3187,7 @@ def _run_single_child(
             # diagnostic to help users (and us) see what the child was doing.
             # See #14726 — without this, 0-API-call hangs are black boxes.
             diagnostic_path: Optional[str] = None
-            child_api_calls = 0
-            try:
-                _summary = child.get_activity_summary()
-                child_api_calls = int(_summary.get("api_call_count", 0) or 0)
-            except Exception:
-                pass
+            child_api_calls = calls_made(child, _hung)
             if is_timeout and child_api_calls == 0:
                 diagnostic_path = _dump_subagent_timeout_diagnostic(
                     child=child,
@@ -3218,10 +3213,10 @@ def _run_single_child(
                 try:
                     child_progress_cb(
                         "subagent.complete",
-                        preview=(
-                            f"Timed out after {duration}s"
-                            if is_timeout
-                            else redact_child_text(str(_timeout_exc), force=False)
+                        preview=redact_child_text(
+                            _hung.notice(duration, _step) if _hung
+                            else f"Timed out after {duration}s" if is_timeout else str(_timeout_exc),
+                            force=False,
                         ),
                         status=_status,
                         duration_seconds=duration,

@@ -534,6 +534,7 @@ def reattach_undispatched_steer_rows(messages: list, detached: list[dict]) -> li
 def note_model_dispatch(agent) -> None:
     """The dispatch boundary: a model request carrying every staged steer row is going out, so none of
     them may be handed back (re-running one would duplicate a correction the model may have read)."""
+    agent._model_call_started = True
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
         for _stage_id, row, _parts in staged:

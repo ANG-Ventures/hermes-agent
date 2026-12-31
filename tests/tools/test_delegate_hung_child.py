@@ -334,7 +334,9 @@ def _stuck_before_first_call(agent):
 
 
 def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home, monkeypatch):
-    """Default config: 600 s without a first call is an error; a child in a call keeps the 900 s hang ceiling."""
+    """Default config: 600 s without a first call is an error, also after the iteration counter moved (it moves
+    before the request goes out); a child whose request went out keeps the 900 s hang ceiling."""
+    from agent.interrupt_control import note_model_dispatch
     from agent.subagents import spawn as delegate_tool
 
     clock, submit = _Clock(), delegate_tool._submit_turn
@@ -343,22 +345,71 @@ def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home,
     _Child = _real_agent_cls()
     parent = _Child(None, depth=0)
 
-    def _run(calls):
-        child = _Child(f"sa-{calls}-stuck", parent=parent, behavior=_stuck_before_first_call)
+    notices = []
+
+    def _run(calls, dispatched=False):
+        child = _Child(f"sa-{calls}-{dispatched}", parent=parent, behavior=_stuck_before_first_call)
         child._api_call_count = calls
+        child.tool_progress_callback = lambda event, *a, **k: notices.append((event, k.get("preview")))
+        if dispatched:
+            note_model_dispatch(child)
         entry = delegate_tool._run_single_child(0, "stuck goal", child, parent)
         assert child.interrupt_seen.is_set()
         return entry
 
-    entry = _run(0)
-    assert entry["status"] == entry["exit_reason"] == "error", entry
-    assert 600 <= entry["duration_seconds"] < 620, entry
-    assert entry["timeout_phase"] == "before_first_llm_call", entry
-    assert "'starting new turn', in _stuck_before_first_call (tests/tools/" in entry["error"], entry
+    step = "'starting new turn', in _stuck_before_first_call (tests/tools/"
+    for calls in (0, 1):
+        entry = _run(calls)
+        assert entry["status"] == entry["exit_reason"] == "error", entry
+        assert 600 <= entry["duration_seconds"] < 620, entry
+        assert entry["timeout_phase"] == "before_first_llm_call" and entry["api_calls"] == 0, entry
+        assert step in entry["error"], entry
+        assert notices[-1][0] == "subagent.complete" and step in notices[-1][1], notices
 
-    entry = _run(1)
+    entry = _run(1, dispatched=True)
     assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
     assert 900 <= entry["duration_seconds"] < 920, entry
+
+
+def test_codex_app_server_turn_counts_as_a_started_call(monkeypatch):
+    """That runtime skips the generic loop, so its child must not look like one that never called the model."""
+    from agent import codex_runtime
+    from agent.subagents.hang import started_no_call
+
+    child, seen = _real_agent_cls()("sa-codex"), []
+
+    def run_turn(**_kw):
+        seen.append(started_no_call(child))
+        raise RuntimeError("stop here")
+
+    child._codex_session = SimpleNamespace(run_turn=run_turn)
+    for name in ("_ensure_codex_session", "_start_codex_thread", "_close_codex_session"):
+        monkeypatch.setattr(codex_runtime, name, lambda *a, **k: None)
+    monkeypatch.setattr(codex_runtime, "_consume_user_interrupt", lambda *a, **k: (False, None))
+    assert started_no_call(child)
+    codex_runtime.run_codex_app_server_turn(
+        child, user_message="hi", original_user_message="hi", messages=[], effective_task_id="t")
+    assert seen == [False]
+
+
+def test_last_step_survives_a_deleted_working_directory(tmp_path, monkeypatch):
+    """A relative code name ("<frozen ...>") is not resolved: that reads the cwd, and an error here skips the stop."""
+    from agent.subagents.hang import last_step
+
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    entered, release = threading.Event(), threading.Event()
+    code = compile("entered.set(); release.wait(30)", "<frozen x>", "exec")
+    worker = threading.Thread(target=exec, args=(code, {"entered": entered, "release": release}), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert last_step(_real_agent_cls()("sa-cwd"), worker) == "'init'"
+    finally:
+        release.set()
+        worker.join(10)
 
 
 @pytest.mark.parametrize("raw,want", [(None, 600.0), (0, None), (10, 60.0), (1200, 1200.0), ("soon", 600.0)])
