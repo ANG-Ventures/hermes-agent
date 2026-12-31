@@ -277,26 +277,53 @@ def links_db(c):
     return db
 
 
-def _link(c, source, target, by, proof, *, local=False):
-    """The id of the new link, or None when the board has it."""
+def _link(c, source, target, by, proof, *, local=False, again=True, head=None):
+    """The id of the new link, or None when the board has it. ``again=False``: or had it, and it was ended."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
-    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
-                         VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
-                     (*source, *target, by, proof, int(time.time())))
+    if not again and c.execute(f"SELECT 1 FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' "
+                               'AND to_repo=? AND to_number=?', (*source, *target)).fetchone():
+        return None
+    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
+                         VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
+                     (*source, *target, head, by, proof, int(time.time())))
     return done.lastrowid if done.rowcount else None
 
 
-def _comment_links(c, tid, body, by, proof, *, local=False):
+# What workers write (kanban-worker references/stacked-on-open-parent-pr.md): the parent, the head the branch was cut
+# from, and often a note after it.
+_PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
+
+
+def _stack(c, parent, sources, by, proof, *, local, again):
+    """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
+    the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
+    row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
+    for child in sources:
+        target = _key(parent[1] or child[0], parent[2])
+        if child[0] != target[0] or child == target:
+            continue
+        if target not in sources or child[1] > target[1]:
+            yield _link(c, child, target, by, proof, local=local, again=again, head=parent[3].lower())
+        else:
+            db = 'main' if local else links_db(c)
+            c.execute(f"UPDATE {db}.pr_links SET ended_at=? WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
+                      'AND to_number=? AND to_head IS NOT NULL AND ended_at IS NULL', (int(time.time()), *child, *target))
+
+
+def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
     """The ids of the links it made."""
     made = []
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
-        parts = value.split()
-        if not sources and (len(parts) == 1 or proof != 'operator'):
+        parts, parent = value.split(), _PARENT_AT.fullmatch(value)
+        if not sources and (parent or len(parts) == 1 or proof != 'operator'):
             _missing_owner(tid)
+            continue
+        if parent:
+            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, again=again)
             continue
         try:
             if len(parts) == 2:
@@ -311,7 +338,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local))
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, again=again))
     return [link for link in made if link is not None]
 
 
@@ -361,15 +388,49 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
 
     actor = rec.prepare('links', implementer)
     if actor:
+        _write_links(c, lambda: _comment_links(c, tid, body, author, actor))
+
+
+def _write_links(c, fn, when=None):
+    from hermes_cli.kanban_db_connect import on_commit
+
+    def detach():
+        # Run after the link writer in either mode: don't lock default on unrelated transactions.
+        if any(row[1] == 'records_default' for row in c.execute('PRAGMA database_list')):
+            c.execute('DETACH DATABASE records_default')
+
+    rec.write(c, 'links', fn, when=when)
+    on_commit(c, detach)
+
+
+def link_declared(c, tid):
+    """The card was given a PR: write the links its earlier comments declare. A worker names the parent when it cuts the
+    branch, before its own PR exists. Call it after the write of the ``card_prs`` row."""
+    from hermes_cli import record_switch
+
+    if record_switch.mode('links') == 'off':
+        return
+
+    def lines():
+        return c.execute("SELECT * FROM task_comments WHERE task_id=? AND (instr(lower(body), 'lands-after:') "
+                         "OR instr(lower(body), 'stacked-on:')) ORDER BY id", (tid,)).fetchall()
+
+    def declared():
+        from hermes_cli.kanban_records_rebuild import _author
+
+        if not c.execute("SELECT 1 FROM card_prs WHERE task_id=? AND role='implements' AND ended_at IS NULL",
+                         (tid,)).fetchone():
+            return
+        for row in map(dict, lines()):
+            by, proof, _ = _author(c, row)
+            if proof == 'operator' or proof == 'worker_run' and implements(c, tid, row['run_id']):
+                _comment_links(c, tid, row['body'], by, proof, again=False)
+
+    if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
         from hermes_cli.kanban_db_connect import on_commit
-
-        def detach():
-            # Run after the link writer in either mode: don't lock default on unrelated transactions.
-            if any(row[1] == 'records_default' for row in c.execute('PRAGMA database_list')):
-                c.execute('DETACH DATABASE records_default')
-
-        rec.write(c, 'links', lambda: _comment_links(c, tid, body, author, actor))
-        on_commit(c, detach)
+        on_commit(c, lambda: _write_links(c, declared, when=lines))
+    else:
+        _write_links(c, declared, when=lines)
 
 
 # --- PR-only verbs -------------------------------------------------------------------------------
@@ -420,11 +481,14 @@ def _set_many(c, args, who, proof):
             raise ValueError('hold set requires PR and --reason, or --batch FILE')
         return _set(c, _pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
                     set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
-    if proof != 'operator' or args.pr:
-        raise ValueError('hold set --batch is operator only and takes no PR argument')
+    if args.pr:
+        raise ValueError('hold set --batch takes no PR argument')
     rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
     if not isinstance(rows, list):
         raise ValueError('batch must be a JSON array')
+    # Anyone may set a hold: hermes-home mirrors its ledger here from cron jobs, which have no operator token.
+    if proof != 'operator' and any(isinstance(row, dict) and row.get('lifted_at') is not None for row in rows):
+        raise ValueError('only an operator may import a lifted hold')
     count = 0
     for row in rows:
         if not isinstance(row, dict) or type(row.get('number')) is not int or row.get('task_id') is not None:
@@ -437,13 +501,15 @@ def _set_many(c, args, who, proof):
 def _lift(c, args, who, proof):
     if proof != 'operator':  # delegates sign a scoped release through add_comment, never a bare PR verb
         raise ValueError('only an operator may lift a PR hold')
-    key, head = _pr_key(args.pr), _sha(args.head)
+    key, head = _pr_key(args.pr), None if args.every_head else _sha(args.head)
     # Only one closed group retains a head. Re-lifting that group after a push moves its head.
     where = 'repo=? AND number=? AND task_id IS NULL'
     if args.cause:
         where += ' AND cause IN (' + ','.join('?' * len(args.cause)) + ')'
         key += tuple(args.cause)
-    if c.execute(f'SELECT 1 FROM pr_holds WHERE {where} AND lifted_at IS NULL', key).fetchone():
+    if head is None:   # also a hold lifted for one head only: a later push is not held by it again
+        where += ' AND (lifted_at IS NULL OR lifted_head IS NOT NULL)'
+    elif c.execute(f'SELECT 1 FROM pr_holds WHERE {where} AND lifted_at IS NULL', key).fetchone():
         c.execute(f'UPDATE pr_holds SET lifted_head=NULL WHERE {where} AND lifted_head IS NOT NULL', key)
         where += ' AND lifted_at IS NULL'
     else:
@@ -520,7 +586,7 @@ def setup_parser(sub):
     hold = sub.add_parser('hold').add_subparsers(dest='hold_action', required=True)
     p = verb(hold, 'set', 'holds', _set_many)
     p.add_argument('pr', nargs='?')
-    p.add_argument('--batch', help='JSON array of PR hold rows, operator only')
+    p.add_argument('--batch', help='JSON array of PR hold rows; only an operator may give a lifted one')
     p.add_argument('--cause', choices=_CAUSES, default='operator')
     p.add_argument('--reason')
     p.add_argument('--set-by', help='Ledger or label attribution, never proof')
@@ -528,7 +594,9 @@ def setup_parser(sub):
     p = verb(hold, 'lift', 'holds', _lift)
     p.add_argument('pr')
     p.add_argument('--cause', action='append', choices=_CAUSES)
-    p.add_argument('--head', required=True)
+    heads = p.add_mutually_exclusive_group(required=True)
+    heads.add_argument('--head')
+    heads.add_argument('--every-head', action='store_true', help='What the hold waited for has happened: also after a push')
     p.add_argument('--reason')
     p = verb(sub, 'change-set', 'changes', _change)
     p.add_argument('pr')
