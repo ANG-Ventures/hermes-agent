@@ -3,7 +3,7 @@
 In particular, started_by may also have source=body. Never retire it here.
 
 Before a reader decides on rows: code without this module leaves a card it creates with no rows and one it edits with
-stale rows, and no reader can tell. Code with an older :func:`outside_fences` reads examples as declarations. So every
+stale rows, and no reader can tell. Code with an older :func:`card_lines` reads examples as declarations. So every
 gateway and CLI that writes the board must run this version of the module, and
 ``python -m hermes_cli.kanban_attr_backfill --check`` must say ``different=0`` on each board, again at the cutover.
 
@@ -18,7 +18,6 @@ import re
 import sqlite3
 import textwrap
 import time
-from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
@@ -102,73 +101,41 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-_LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
-_FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
-_BLOCK = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--|([-*_])(?: *\1){2,}$)")   # what ends a paragraph
-_COMMENT = re.compile(r" {0,3}<!--")   # a block of its own, up to and with the line that has "-->"
-_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)$")   # right under a paragraph it makes a heading
+def card_lines(body: Optional[str]) -> list[tuple[str, bool]]:
+    """``(line, top)`` for each line of a card that can declare something: not one in a fenced code block, an HTML
+    comment or a block quote. ``top``: it stands in no list item and is not indented like code. CommonMark says where a
+    block ends, so nothing begun inside a container reaches past it."""
+    from markdown_it import MarkdownIt   # slow to import, and few bodies get here
 
-
-def outside_fences(body: Optional[str]) -> list[str]:
-    """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
-    closes on its own marker, at least as long and with no info string, or where the list item it stands in ends.
-    Both markers may be indented at most 3 columns from the text of that item (CommonMark). A bare list marker right
-    under a paragraph is no item (``-`` underlines a heading), and a bare one with a blank line under it holds nothing."""
-    out: list[str] = []
-    fence, items = "", [0]   # the columns where the text of the open list items starts
-    paragraph = bare = False   # what the line above was: text that goes on, a list marker alone
-    comment = 0   # how many items were open where the HTML comment that is still open began
-    for line in (body or "").splitlines():
-        text = line.expandtabs(4).rstrip()
-        indent = len(text) - len(text.lstrip())
-        if bare and not text:
-            items.pop()
-        bare = False
-        if text and indent < items[-1]:
-            depth = bisect_right(items, indent)
-            if paragraph and not any(rule.match(text, items[depth - 1]) for rule in (_BLOCK, _LIST_MARKER, _FENCE_OPEN)):
-                out.append(line)   # the item's paragraph goes on: the item is still open
-                continue
-            del items[depth:]
-            fence, paragraph = "", False
-            if depth < comment:
-                comment = 0
-        if comment and "-->" in text:   # what began inside the comment ends with it
-            if not fence:
-                out.append(line)
-            del items[comment:]
-            fence, comment = "", 0
-            continue
-        if fence:
-            mark = text.strip()
-            if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
-                fence = ""
-            continue
-        while (m := _LIST_MARKER.match(text, items[-1])) and not (paragraph and m.end() == len(text)):
-            paragraph, bare = False, m.end() == len(text)
-            spaces = len(text[m.end():]) - len(text[m.end():].lstrip())
-            items.append(m.end() + (spaces if 1 <= spaces <= 4 else 1))   # from 5 spaces on, the item starts with code
-        if m := _FENCE_OPEN.match(text, items[-1]):
-            fence, paragraph = m[1], False
-        else:
-            out.append(line)
-            ends = _UNDERLINE.match(text, items[-1]) if paragraph else text.startswith("    ", items[-1])   # or is code
-            paragraph = len(text) > items[-1] and not (ends or comment or _BLOCK.match(text, items[-1]))
-            if not comment and _COMMENT.match(text, items[-1]) and "-->" not in text:
-                comment = len(items)
-    return out
+    lines = (body or "").splitlines()
+    indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
+    markdown, tokens = MarkdownIt("commonmark"), []
+    markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
+    hidden, nested = set(), set()
+    for token in tokens:
+        if token.type == "fence" or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
+            hidden.update(range(*token.map))
+        elif token.type == "blockquote_open":
+            # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
+            hidden.update(i for i in range(*token.map) if indent[i] > 1 or lines[i].lstrip().startswith(">"))
+        elif token.type == "list_item_open":
+            first, end = token.map
+            nested.update(i for i in range(first, end) if i == first or indent[i] > 1)   # so was this one
+    return [(line, i not in nested and indent[i] < 4) for i, line in enumerate(lines) if i not in hidden]
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    for line in outside_fences(body):
+    if not any(map(_NO_PR.fullmatch, (body or "").splitlines())):
+        return None
+    for line, _top in card_lines(body):
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None
 
 
 def says_no_pr(rows: Iterable[Attr], body: Optional[str]) -> bool:
-    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`outside_fences`
+    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`card_lines`
     writes one for an example too. A row somebody set needs nothing."""
     return any(row.source != "body" or declared_no_pr(body) for row in rows)
 
