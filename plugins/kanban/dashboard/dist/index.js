@@ -1056,6 +1056,8 @@
       return request.answer;
     }, []);
     const loadBoard = useCallback(function () {
+      // Called from a write that began before a switch: refresh what the page is on now.
+      if (boardUrlRef.current !== boardUrl) return loadBoardRef.current();
       const request = boardRequestRef.current;
       if (!request || request.url !== boardUrl) return requestBoard(boardUrl, board);
       // The answer on its way may be older than the change this call follows: ask once more after it.
@@ -1254,35 +1256,45 @@
     // --- actions ------------------------------------------------------------
     const isCurrent = !!boardData && !loadError;
     shownRef.current = { data: shownBoard, current: isCurrent };
-    const look = function () {
-      return { status: statusById(shownRef.current.data), current: shownRef.current.current };
-    };
+    // Where the person last saw each card. A picked card stays picked when a filter hides it.
+    const lastSeenRef = useRef({});
+    useEffect(function () { if (shownBoard) Object.assign(lastSeenRef.current, statusById(shownBoard)); }, [shownBoard]);
+    const look = function () { return Object.assign({}, lastSeenRef.current, statusById(shownRef.current.data)); };
     // Runs ``act`` on cards ``ids`` if they are still where the page showed them
     // when the person looked (``seen``). On the saved copy, or after a failed
     // refresh, it first waits for the server's board, and does nothing when that
     // cannot be had. ``askServer``: always ask the server first. For after a
     // window.prompt, which stops this page: what it holds is from before the prompt.
     const whenCurrent = useCallback(function (ids, seen, act, askServer) {
-      const check = function (data) {
-        if (!data) {
-          setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
-          return;
-        }
-        const now = statusById(data);
-        // A picked card can be hidden by a filter. That is no news on a current board; on an old one nothing
-        // is known about it.
-        const moved = ids.filter(function (id) { return now[id] !== seen.status[id] || !(seen.current || id in now); });
+      const noBoard = function () {
+        setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
+      };
+      const decide = function (now) {
+        // An old finished card can be past the done column's page; every other card is on the board.
+        const moved = ids.filter(function (id) {
+          return id in now ? now[id] !== seen[id] : seen[id] && seen[id] !== "done" && seen[id] !== "archived";
+        });
         if (!moved.length) { act(); return; }
         setNotDone(tx(t, "savedCopy.moved",
           "Nothing was changed. No longer where this page showed it: {ids}. Look at the current board and try again.",
           { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
+      };
+      const check = function (data) {
+        if (!data) { noBoard(); return; }
+        const now = statusById(data);
+        if (ids.every(function (id) { return id in now || !seen[id]; })) { decide(now); return; }
+        // A filter may hide the card: look for it on the whole board.
+        const slug = boardNowRef.current;
+        SDK.fetchJSON(boardQueryUrl({ board: slug, doneLimit: doneLimit })).then(function (all) {
+          if (boardNowRef.current === slug) decide(statusById(all));
+        }, noBoard);
       };
       setNotDone(null);
       if (shownRef.current.current && !askServer) { check(shownRef.current.data); return; }
       waitingRef.current.push(check);
       if (askServer) requestBoard(boardUrlRef.current, boardNowRef.current);
       else if (!boardRequestRef.current) loadBoard();
-    }, [loadBoard, requestBoard, t]);
+    }, [loadBoard, requestBoard, doneLimit, t]);
     // Asks first. The board goes on changing behind the question, so the cards are checked again after the yes.
     const confirmFor = useCallback(function (ids, req) {
       const seen = look();

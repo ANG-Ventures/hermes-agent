@@ -57,7 +57,7 @@ function open(search) {
     if (method === "DELETE" && server.refuseDelete) {
       return Promise.reject(Object.assign(new Error("409"), { body: '{"detail":"archive it instead","code":"linear_no_hard_delete"}' }));
     }
-    if (method !== "GET") return Promise.resolve({ results: [] });
+    if (method !== "GET") return server.write ? server.write() : Promise.resolve({ results: [] });
     if (path === "/api/auth/me") {
       return server.user ? Promise.resolve({ provider: server.provider, org_id: "", user_id: server.user })
         : Promise.reject(Object.assign(new Error("401"), { status: 401 }));
@@ -396,6 +396,55 @@ const cases = {
     assert.deepStrictEqual(p.writes(), []);
     assert.match(p.notDone(), /t_1/);
     assert.strictEqual(p.mark(), null);
+  },
+
+  // A write that ends after a switch refreshes the board the page is on, not the one it was sent from.
+  async late_write_leaves_the_new_board_alone() {
+    const p = await opened(), write = later(), sent = [];
+    server.write = () => write;
+    ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+    await p.render();
+    p.columns().onMoveSelected("ready");
+    await p.render();
+    server.board = (q) => { const answer = later(); sent.push([q.get("board"), answer]); return answer; };
+    p.named("BoardSwitcher").props.onSwitch("ops");
+    await p.render();
+    write.res({ results: [] });
+    await p.render();
+    for (let i = 0; i < sent.length; i++) {
+      sent[i][1].res(board([card(sent[i][0] === "ops" ? "t_9" : "t_1", "todo")]));
+      await p.render();
+    }
+    assert.ok(sent.every(([slug]) => slug === "ops"), "the board left behind is not asked for");
+    assert.deepStrictEqual([p.ids(), p.mark()], [["t_9"], null]);
+  },
+
+  // Picked, then hidden by a filter: the filtered board says nothing about it, the whole board does.
+  async hidden_card_is_checked_too() {
+    const hides = (cards) => (q) => Promise.resolve(board(q.get("assignee") ? cards.filter((c) => c.id !== "t_1") : cards));
+    const shown = Object.assign(card("t_2", "ready"), { assignee: "bob" }), before = [card("t_1", "ready"), shown];
+    for (const [start, asks] of [[(p) => p.columns().onMoveSelected("done"), true],
+      [(p) => p.named("BulkActionBar").props.onApply({ archive: true }, "Archive?"), true], [(p) => p.columns().onMoveSelected("todo"), false]]) {
+      for (const now of ["done", "ready", null]) {  // moved on, unchanged, and no answer for the whole board
+        server.board = hides(before);
+        const p = await opened();
+        ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+        p.named("BoardToolbar").props.setAssigneeFilter("bob");
+        await p.render();
+        assert.deepStrictEqual(p.ids(), ["t_2"]);
+        const change = () => {
+          const after = hides([card("t_1", now), shown]);
+          server.board = now ? after : (q) => (q.get("assignee") ? after(q) : Promise.reject(new Error("502")));
+        };
+        window.prompt = () => { change(); return "shipped"; };
+        if (!asks) change();
+        start(p);
+        await p.render();
+        if (asks) { change(); await p.yes(); }
+        assert.strictEqual(p.writes().length, now === "ready" ? 1 : 0);
+        if (now !== "ready") assert.match(p.notDone(), now ? /t_1/ : /could not be loaded/);
+      }
+    }
   },
 
   async forms_wait_for_the_board_settings() {

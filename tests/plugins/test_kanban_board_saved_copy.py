@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
     "card_is_checked_again_after_archive_instead",
     "card_is_checked_again_after_the_prompt",
     "only_the_newest_request_answers",
+    "late_write_leaves_the_new_board_alone",
+    "hidden_card_is_checked_too",
     "forms_wait_for_the_board_settings",
     "forms_start_from_the_board_settings",
     "undrawn_card_can_be_found_focused_and_dragged",
