@@ -387,10 +387,8 @@ def test_an_example_under_a_scope_bullet_is_no_entry(item):
 def test_an_underlined_heading_ends_the_section(heading):
     """Prism 4f625f16da08: its text was read as entries, and `any` lifted the limit."""
     body = f"## Declared file scope\n- src/a.py\n\n{heading}\n"
-    paths, source = kb.card_declared_scope(body)
-    assert source == "heading" and "src/a.py" in paths
-    if "src/x.py" not in heading:
-        assert kb.card_declared_scope(body + "- docs/x.md\nany\n") == (["src/a.py"], "heading")
+    assert kb.card_declared_scope(body) == (["src/a.py"], "heading")
+    assert kb.card_declared_scope(body + "- docs/x.md\n\nany\n") == (["src/a.py"], "heading")   # Prism d75f132bc07e
     # under a `#` section a `---` heading is a sub-heading
     assert kb.card_declared_scope("# Declared file scope\n- src/a.py\n\nAny repo\n---\n- src/b.py\n\nany\n") == (
         ["src/a.py", "src/b.py"], "heading")
@@ -402,12 +400,30 @@ def test_a_rule_right_under_the_paths_keeps_them():
     assert kb.card_declared_scope(body) == (["src/a.py", "src/b.py", "src/c.py"], "heading")
 
 
+@pytest.mark.parametrize("last", ["scripts/", "`scripts/`", "evals/**", "repo: src/x.py", "src/x.py (the parser)"])
+def test_a_rule_right_under_any_kind_of_entry_keeps_the_section_open(last):
+    """Prism 800b618e0893: `scripts/` over `---` read as a heading, so it and what follows were dropped."""
+    entry = last.strip("`").removeprefix("repo: ").split()[0]
+    body = f"## Declared file scope\nsrc/a.py\n{last}\n---\n- docs/x.md\n"
+    assert kb.card_declared_scope(body) == (sorted(["src/a.py", entry, "docs/x.md"]), "heading")
+    assert kb.card_declared_scope(body + "\nany\n") == kb.card_declared_scope(body)
+
+
+@pytest.mark.parametrize("rule", ["---", "==="])
+def test_an_underline_does_not_end_a_section_that_has_no_entry_yet(rule):
+    """The scope came out empty, which is unrestricted."""
+    for mark in ("#", "##"):
+        assert kb.card_declared_scope(f"{mark} Declared file scope\nMakefile\n{rule}\n") == (["Makefile"], "heading")
+
+
 @pytest.mark.parametrize("example", [
     "  ## Example\n  Valid arguments:\nany\n",   # Prism d9b2e2411550: CommonMark's lazy continuation line
     "  Example\n  ---\n  Valid arguments:\nany\n",
     "  - ## Example\n    Valid arguments:\nany\n",
     "  ## Example\n\nany\n",
     "\n> ## Example\n> Valid arguments:\nany\n",
+    "\n> ## Example\n> Valid arguments:\n\nany\n\n",   # Prism a27957f003c6: no line of the quote is left
+    "\n> Example\n> ---\n\nany\n\n",
     "\n### Example\nany\n",
 ])
 def test_a_bare_any_below_a_nested_heading_does_not_lift_the_limit(example):

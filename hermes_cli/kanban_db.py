@@ -23359,7 +23359,7 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
-    entries = _attrs.scope_entries(lines[start + 1:], level, _normalize_dispatch_file_path)
+    entries = _attrs.scope_entries(lines[start:], level, _normalize_dispatch_file_path)
     if entries is None:
         return [], "any"
     if not entries:
