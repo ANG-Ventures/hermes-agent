@@ -137,6 +137,7 @@ import { singleFlightSessionResume } from '../use-prompt-actions/single-flight-r
 import { useArchiveActions } from './archive-actions'
 import { branchThroughRowId, noBranchText, selectMessageBranch } from './branch-boundary'
 import { branchCreateKey } from './branch-create-key'
+import { branchGatewayRequest } from './branch-request'
 import type { SessionCreateOverrides } from './create-overrides'
 import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this-run'
 import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion-owner'
@@ -2442,10 +2443,7 @@ export function useSessionActions({
           await ensureGatewayProfile(profile)
         }
 
-        const requestBranchGateway = <T>(method: string, params: Record<string, unknown>): Promise<T> =>
-          ownerRoute
-            ? requestGatewayForAgent<T>(ownerRoute.connectionId, ownerRoute.profile, method, params)
-            : requestGateway<T>(method, params)
+        const requestBranchGateway = branchGatewayRequest(ownerRoute, requestGateway)
 
         // The owner is part of the identity: the same parent id on two
         // connections is two different sessions, so a route-blind key would

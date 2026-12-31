@@ -1,4 +1,4 @@
-"""A new session together with its transcript, written in short writes: the API's fork of a chat.
+"""A new session together with its transcript, written in short writes: an API fork and every branch of a chat.
 
 Indexing one message costs about 1.5 ms, so 4,000 of them in one write kept every other writer out for seconds. The
 messages go in first, a step at a time, under the mark of a deleted chat (``deleted_rows``): no list, search or read
@@ -8,6 +8,9 @@ there whole or not at all.
 A claim beside the mark (``COPY_CLAIM_PREFIX``) says until when the rows are being written; each step renews it. Once it
 has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out. The claim
 also names the parent: when that is deleted or loses messages meanwhile, those rows go after the copy has ended.
+
+``SteppedCopy`` is that protocol. ``create_session_with_messages`` writes messages a caller holds; ``RowCopy`` clones
+stored rows for a write that publishes more than the session (the runtime's ``branch``, ``authority._mutation_publish``).
 """
 
 from __future__ import annotations
@@ -15,23 +18,29 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 from persistence.core.errors import AuthorityRefusal, Conflict, StoreContention
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._schema import _index_healed_rows_for_trigram
 from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
-from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
+from persistence.sqlite._state.common import _json_or
+from session_rules.checkpoints import has_compaction_checkpoint, newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import stamp_message_uid
 
 from .deleted_rows import COPY_CLAIM_PREFIX, STEP_S, drop_rows_set_aside, trigram_needs_session
-from .messages import _execute_transcript_write, _insert_message_rows, _stamp_tool_call_uids
-from .messages_sql import _SET_COUNTERS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
+from .messages import _execute_transcript_write, _insert_message_rows, _message_column_names, _stamp_tool_call_uids
+from .messages_sql import (
+    _SET_CODEX_REASONING_SQL, _SET_COUNTERS_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls,
+    _tool_calls_count, clone_rows_sql)
 from .retirement import create_conflict, retired_in
+from .sql_common import _placeholders
 from .uid_carry import _new_occurrence_slot
 from .worker_lifecycle import insert_session_row_in_transaction
 
-__all__ = ["create_session_with_messages"]
+__all__ = ["RowCopy", "SteppedCopy", "create_session_with_messages"]
+
+T = TypeVar("T")
 
 logger = logging.getLogger("hermes_state")
 
@@ -39,6 +48,8 @@ logger = logging.getLogger("hermes_state")
 CLAIM_S = 120.0
 #: Messages one step takes at most, however fast they go.
 _STEP_ROWS = 256
+#: Rows one statement clones. The search indexes write themselves out at every statement, so one row each costs twice as much.
+_CLONED_AT_ONCE = 16
 
 
 def _prepare(messages: list[dict[str, Any]]) -> int:
@@ -58,46 +69,77 @@ def _prepare(messages: list[dict[str, Any]]) -> int:
     return tool_calls
 
 
-class _Copy:
+class SteppedCopy:
     """One session on its way in: how many of its messages are written, and the claim the last commit left."""
 
-    def __init__(self, holder, messages: list[dict[str, Any]], row: dict[str, Any]) -> None:
-        self.holder, self.messages, self.row = holder, messages, row
-        self.session_id: str = row["session_id"]
-        self.tool_calls = _prepare(messages)
-        self.in_trigram = (row["source"] not in FTS_TRIGRAM_EXCLUDED_SOURCES
-                           and (row.get("model_config") or {}).get("_delegate_from") is None)
+    def __init__(self, holder, session_id: str) -> None:
+        self.holder, self.session_id = holder, session_id
+        self.source_id = ""  # the session it is a copy of
+        self.total = 0
+        self.in_trigram = True
         self.written = 0
         self.claim: Optional[str] = None
-        # The caller's, until a step finds the parent and reads its own.
-        self.parents_place = {key: row.pop(key, None) for key in ("cwd", "git_repo_root")} if row.get("parent_session_id") else {}
+        self._stepped: Optional[tuple[int, Optional[str]]] = None
 
-    def step(self, conn) -> tuple[int, Optional[str]]:
-        """Write messages for ``STEP_S`` seconds, and the session after the last one -> what the commit makes true."""
+    def write_rows(self, conn, at: int, end: int) -> tuple[int, int]:
+        """Write some of the messages from *at* on, before *end* -> their first and last row id, with none between them
+        that is not theirs."""
+        raise NotImplementedError
+
+    def index_by_source(self, source: str, model_config: Optional[dict[str, Any]]) -> None:
+        self.in_trigram = source not in FTS_TRIGRAM_EXCLUDED_SOURCES and (model_config or {}).get("_delegate_from") is None
+
+    def run(self, write: Callable[[Any], T], execute: Optional[Callable[..., T]] = None) -> T:
+        """Commit *write*, which calls ``step`` once, until every message is in -> what the last one returned. A *write*
+        that returns without a step ends the copy: its rows, if any, are a deleted chat's then."""
+        def attempt(conn) -> T:
+            self._stepped = None  # an attempt that was rolled back wrote nothing
+            return write(conn)
+        try:
+            while True:
+                took: dict[str, float] = {}
+                result = (execute or self.holder._execute_write)(attempt, foreign_keys=False, timings=took)
+                if self._stepped is None:
+                    if self.claim is not None:
+                        self.give_up()
+                    return result
+                self.written, self.claim = self._stepped
+                if self.claim is None:
+                    return result
+                time.sleep(took["exec_s"] + took["commit_s"])  # off the write lock for as long as it was held
+        except BaseException:
+            if self.claim is not None:
+                self.give_up()
+            raise
+
+    def step(self, conn, publish: Callable[[Any], None]) -> bool:
+        """Write messages for ``STEP_S`` seconds, and after the last one the session with *publish* -> whether it did."""
         deadline = time.monotonic() + STEP_S
         self._hold_id(conn)
-        if (place := conn.execute("SELECT cwd, git_repo_root FROM sessions WHERE id=?", (self.row.get("parent_session_id"),)).fetchone()) is not None:
-            self.parents_place = {"cwd": place[0], "git_repo_root": place[1]}
         by_hand = self.in_trigram and trigram_needs_session(conn, "insert")
         at = self.written
-        end = min(len(self.messages), at + _STEP_ROWS)
+        end = min(self.total, at + _STEP_ROWS)
         while at < end:
-            msg = self.messages[at]
-            _insert_message_rows(self.holder, conn, self.session_id, [msg], prune_checkpoints=False, seed_tail=False)
-            _new_occurrence_slot(conn, msg["_row_id"])
+            first, last = self.write_rows(conn, at, end)
             if by_hand:
                 conn.execute("INSERT INTO messages_fts_trigram(rowid, content, tool_name) "
-                             "SELECT id, content, tool_name FROM messages WHERE id=? AND role <> 'tool'", (msg["_row_id"],))
-            at += 1
+                             "SELECT id, content, tool_name FROM messages WHERE id BETWEEN ? AND ? AND role <> 'tool'", (first, last))
+            at += last - first + 1
             if time.monotonic() >= deadline:
                 break
-        if at == len(self.messages):
-            self._publish(conn)
-            return at, None
-        claim = f"{time.time() + CLAIM_S} {self.row.get('parent_session_id') or ''}"
+        if at == self.total:
+            conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
+            publish(conn)
+            _recompute_effective_last_active_for_session(conn, self.session_id)
+            if self.claim is not None:  # an index rebuilt between two steps has left the rows out: they had no session
+                _index_healed_rows_for_trigram(self.holder, conn.cursor(), [self.session_id])
+            self._stepped = at, None
+            return True
+        claim = f"{time.time() + CLAIM_S} {self.source_id}"
         conn.executemany("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                         [(DELETED_ROWS_PREFIX + self.session_id, len(self.messages)), (COPY_CLAIM_PREFIX + self.session_id, claim)])
-        return at, claim
+                         [(DELETED_ROWS_PREFIX + self.session_id, self.total), (COPY_CLAIM_PREFIX + self.session_id, claim)])
+        self._stepped = at, claim
+        return False
 
     def _hold_id(self, conn) -> None:
         if self.claim is None:
@@ -113,23 +155,8 @@ class _Copy:
         if conn.execute("SELECT (SELECT value FROM state_meta WHERE key=?), (SELECT CAST(value AS INTEGER) FROM state_meta WHERE key=?), "
                         "(SELECT COUNT(*) FROM messages WHERE session_id=?)",
                         (COPY_CLAIM_PREFIX + self.session_id, DELETED_ROWS_PREFIX + self.session_id, self.session_id),
-                        ).fetchone()[:] != (self.claim, len(self.messages), self.written):
+                        ).fetchone()[:] != (self.claim, self.total, self.written):
             raise StoreContention(f"the messages of the new session {self.session_id} were taken out while they were written")
-
-    def _publish(self, conn) -> None:
-        row = self.row
-        # The write runs without SQLite's own check of references.
-        if (parent := row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
-            if not retired_in(conn, parent):
-                raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
-            # Deleted meanwhile: what that delete does to a child that is there, which has the parent's directory by then.
-            row = {**self.parents_place, **{key: value for key, value in row.items() if value is not None}, "parent_session_id": None}
-        conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
-        insert_session_row_in_transaction(self.holder, conn, **row)
-        conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (len(self.messages), self.tool_calls, self.session_id))
-        _recompute_effective_last_active_for_session(conn, self.session_id)
-        if self.claim is not None:  # an index rebuilt between two steps has left the rows out: they had no session
-            _index_healed_rows_for_trigram(self.holder, conn.cursor(), [self.session_id])
 
     def give_up(self) -> None:
         """Leave the rows as a deleted chat's now, not when the claim runs out. Fails nothing: the claim does run out."""
@@ -142,18 +169,85 @@ class _Copy:
         drop_rows_set_aside(self.holder)
 
 
-def create_session_with_messages(holder, messages: list[dict[str, Any]], **row: Any) -> None:
-    """Create the session *row* (``insert_session_row_in_transaction``'s arguments) holding *messages*."""
-    copy = _Copy(holder, messages, row)
-    try:
-        while True:
-            took: dict[str, float] = {}
-            copy.written, copy.claim = _execute_transcript_write(
-                holder, copy.step, messages[copy.written:copy.written + _STEP_ROWS], foreign_keys=False, timings=took)
-            if copy.claim is None:
-                return
-            time.sleep(took["exec_s"] + took["commit_s"])  # off the write lock for as long as it was held
-    except BaseException:
-        if copy.claim is not None:
-            copy.give_up()
-        raise
+class _MessageCopy(SteppedCopy):
+    """Messages the caller holds, and the session row that takes them."""
+
+    def __init__(self, holder, messages: list[dict[str, Any]], row: dict[str, Any],
+                 parent_place: Optional[tuple[Optional[str], Optional[str]]]) -> None:
+        super().__init__(holder, row["session_id"])
+        self.source_id = row.get("parent_session_id") or ""
+        self.parent_place = parent_place or (None, None)  # the caller's, until a step finds the parent and reads its own
+        self.messages, self.row, self.total = messages, row, len(messages)
+        self.tool_calls = _prepare(messages)
+        self.index_by_source(row["source"], row.get("model_config"))
+
+    def write_rows(self, conn, at: int, end: int) -> tuple[int, int]:
+        msg = self.messages[at]
+        _insert_message_rows(self.holder, conn, self.session_id, [msg], prune_checkpoints=False, seed_tail=False)
+        _new_occurrence_slot(conn, msg["_row_id"])
+        return msg["_row_id"], msg["_row_id"]
+
+    def execute(self, fn, **kwargs):
+        return _execute_transcript_write(self.holder, fn, self.messages[self.written:self.written + _STEP_ROWS], **kwargs)
+
+    def write_step(self, conn) -> None:
+        if (place := conn.execute("SELECT cwd, git_repo_root FROM sessions WHERE id=?", (self.source_id,)).fetchone()) is not None:
+            self.parent_place = place[0], place[1]
+        self.step(conn, self.publish)
+
+    def publish(self, conn) -> None:
+        row = self.row
+        # The write runs without SQLite's own check of references.
+        if (parent := row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
+            if not retired_in(conn, parent):
+                raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+            # Deleted meanwhile: what that delete does to a child that is there, which has the parent's directory by then.
+            own = {key: value for key, value in row.items() if value is not None}
+            row = {"cwd": self.parent_place[0], "git_repo_root": self.parent_place[1], **own, "parent_session_id": None}
+        insert_session_row_in_transaction(self.holder, conn, **row)
+        conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (self.total, self.tool_calls, self.session_id))
+
+
+class RowCopy(SteppedCopy):
+    """Stored rows of another session, cloned as they are (``_clone_message_rows``)."""
+
+    row_ids: list[int]
+    tool_calls: int
+    checkpoints: dict[int, str]
+
+    def __init__(self, holder) -> None:
+        super().__init__(holder, "")
+
+    def take(self, conn, session_id: str, source_id: str, row_ids: list[int], tool_calls: int) -> None:
+        """What to copy and under which id, settled in the first step's write."""
+        self.session_id, self.source_id, self.row_ids, self.tool_calls = session_id, source_id, row_ids, tool_calls
+        self.total = len(row_ids)
+        # A turn that stores a newer native checkpoint takes the older ones out of their rows, maybe before those are copied.
+        # Kept: the newest usable one, which the branch goes on from, and the empty markers after it.
+        chosen, self.checkpoints = set(row_ids), {}
+        for row_id, raw in conn.execute(f"{_SHADOWED_CHECKPOINT_ROWS_SQL} ORDER BY id DESC", (source_id, max(row_ids, default=0) + 1)):
+            items = _json_or(raw, None, "Ignoring malformed codex_reasoning_items on message row")
+            if row_id in chosen and without_checkpoints(items) is not None:
+                self.checkpoints[row_id] = raw
+                if has_compaction_checkpoint(items):
+                    break
+
+    def write_rows(self, conn, at: int, end: int) -> tuple[int, int]:
+        ids = self.row_ids[at:min(end, at + _CLONED_AT_ONCE)]
+        sql = clone_rows_sql(_message_column_names(self.holder, conn), f"id IN ({_placeholders(ids)}) AND session_id = ?", retarget=True)
+        cur = conn.execute(sql, (self.session_id, *ids, self.source_id))
+        if cur.rowcount != len(ids):  # the source was cleared or replaced since the first step
+            raise AuthorityRefusal("revision_conflict")
+        first = cur.lastrowid - len(ids) + 1  # the ids one statement gives under the write lock follow on each other
+        for row_id in self.checkpoints.keys() & set(ids):
+            raw = self.checkpoints[row_id]
+            conn.execute(f"{_SET_CODEX_REASONING_SQL} AND codex_reasoning_items IS NOT ?", (raw, first + ids.index(row_id), raw))
+        return first, cur.lastrowid
+
+
+def create_session_with_messages(holder, messages: list[dict[str, Any]], *,
+                                 parent_place: Optional[tuple[Optional[str], Optional[str]]] = None, **row: Any) -> None:
+    """Create the session *row* (``insert_session_row_in_transaction``'s arguments) holding *messages*, which get the
+    state of their rows as from an append. *parent_place*: ``SessionRepository.create_with_transcript``."""
+    copy = _MessageCopy(holder, messages, row, parent_place)
+    copy.run(copy.write_step, copy.execute)

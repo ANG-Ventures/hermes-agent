@@ -12,6 +12,7 @@ import { $terminalTakeover, setTerminalTakeover } from '@/app/right-sidebar/stor
 import { group } from '@/components/pane-shell/tree/model'
 import { $activeTreeGroup, $layoutTree, noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import {
+  BRANCH_REQUEST_TIMEOUT_MS,
   deleteSession,
   getAllSessionMessages,
   getLatestSessionMessages,
@@ -313,10 +314,8 @@ describe('desktop branch creation idempotency', () => {
     expect(requestGateway.mock.calls.filter(([method]) => method === 'session.branch_stored')).toHaveLength(1)
     expect(requestGateway).toHaveBeenCalledWith(
       'session.branch_stored',
-      expect.objectContaining({
-        parent_session_id: 'parent',
-        source: 'desktop'
-      })
+      expect.objectContaining({ parent_session_id: 'parent', source: 'desktop' }),
+      BRANCH_REQUEST_TIMEOUT_MS
     )
     expect(requestGateway.mock.calls[0]?.[1]).not.toHaveProperty('messages')
     expect(getAllSessionMessages).not.toHaveBeenCalled()
@@ -3466,7 +3465,8 @@ describe('branchStoredSession desktop source tagging', () => {
       'pandora',
       'default',
       'session.branch_stored',
-      expect.objectContaining({ parent_session_id: 'stored-parent', source: 'desktop' })
+      expect.objectContaining({ parent_session_id: 'stored-parent', source: 'desktop' }),
+      BRANCH_REQUEST_TIMEOUT_MS
     )
     // ...and never the ambient socket, which may serve a different machine.
     expect(ambientRequest).not.toHaveBeenCalledWith('session.create', expect.anything())
@@ -3500,10 +3500,8 @@ describe('branchStoredSession desktop source tagging', () => {
       'pandora',
       'default',
       'session.branch_stored',
-      expect.objectContaining({
-        parent_session_id: 'stored-parent',
-        source: 'desktop'
-      })
+      expect.objectContaining({ parent_session_id: 'stored-parent', source: 'desktop' }),
+      BRANCH_REQUEST_TIMEOUT_MS
     )
     expect(getAllSessionMessages).not.toHaveBeenCalled()
   })
@@ -3626,7 +3624,7 @@ describe('branchStoredSession desktop source tagging', () => {
       count: 2,
       // Stable per-attempt key (#65410): present but opaque to this test.
       idempotency_key: expect.any(String)
-    })
+    }, BRANCH_REQUEST_TIMEOUT_MS)
     expect(branchParams).toMatchObject({ session_id: 'live-parent', count: 2, idempotency_key: expect.any(String) })
   })
 
@@ -3750,7 +3748,7 @@ describe('branchStoredSession desktop source tagging', () => {
       session_id: 'tile-runtime',
       count: 2,
       idempotency_key: expect.any(String)
-    })
+    }, BRANCH_REQUEST_TIMEOUT_MS)
   })
 
   // #67603: right-clicking a session outside the paginated sidebar window is a
@@ -3881,9 +3879,8 @@ describe('branchStoredSession desktop source tagging', () => {
     await expect(branchStoredSession!('stored-parent')).resolves.toBe(true)
     expect(requestGateway).toHaveBeenCalledWith(
       'session.create',
-      expect.objectContaining({
-        parent_session_id: 'stored-parent'
-      })
+      expect.objectContaining({ parent_session_id: 'stored-parent' }),
+      BRANCH_REQUEST_TIMEOUT_MS
     )
   })
 })
