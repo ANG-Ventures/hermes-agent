@@ -266,3 +266,33 @@ def test_plain_comment_looks_up_no_verdict_and_no_pr(c):
     c.set_trace_callback(None)
     assert not [q for q in queries if "FROM card_prs" in q or "FROM pr_verdicts" in q or "FROM task_waits" in q and "review" in q]
     turn(c, tid, "verdict", "human:one")
+
+
+def test_reassigned_while_parked_resumes_on_the_new_reviewer(c):
+    tid = review(c, reviewer="human:one")
+    waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#1", on_actor="human:one", source="declared")
+    waits.supersede_projected(c, tid, waits.open_waits(c, tid, scope="review")[-1].id)
+    assert kb.block_task(c, tid, kind="deferred", until=int(__import__("time").time()) + 600, reason="later")
+    assert kb.assign_task(c, tid, "human:two")
+    assert kb.unblock_task(c, tid)
+    assert kb.get_task(c, tid).status == "review"
+    turn(c, tid, "verdict", "human:two")
+
+
+def test_verdict_declared_before_review_outlives_a_worker_assignment(c):
+    tid = kb.create_task(c, title="turn", assignee="builder", initial_status="blocked")
+    waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#1", on_actor="human:one", source="declared")
+    assert kb.assign_task(c, tid, "builder2")
+    assert [w.on_actor for w in waits.open_waits(c, tid, scope="review")] == ["human:one"]
+
+
+def test_operator_prose_takes_the_turn_back_from_land(c, monkeypatch):
+    from hermes_cli import kanban_records as rec_mod
+    tid = review(c)
+    approve(c, tid)
+    turn(c, tid, "land")
+    from hermes_cli import kanban_records_reviews as reviews
+    proof = sorted(reviews._OPERATOR_PROOFS)[0]
+    monkeypatch.setattr(rec_mod, "comment_proof", lambda *a, **k: proof)
+    kb.add_comment(c, tid, "apollo", "CHANGES REQUESTED: please fix the tests")
+    turn(c, tid, "verdict", "human:one")

@@ -338,7 +338,7 @@ def _specs(kind, data, body, at):
     if data.get('waits'):
         given, read = _given(data), _given(data, 'text_waits')
         # A park without a date follows the event line of its body, as the sweep does, also after an edit.
-        event = body_event(body) if kind == 'scheduled' and read else None
+        event = body_event(body) if kind == 'scheduled' and read and type(data.get('until')) is not int else None
         return [('event', event, None), *(spec for spec in given if spec not in read)] if event else given
     if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
@@ -365,13 +365,14 @@ def _specs(kind, data, body, at):
 
 # One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
 # find it. Those two act on the last marker of a block reason, wherever it stands on its line.
-_FENCE = re.compile(r'\s*(`{3,}|~{3,})')
+_FENCE = re.compile(r'\s*(`{3,}(?=[^`]*$)|~{3,})')   # a backtick after the opening run makes it inline code
 # Kinds whose trailing punctuation may belong to the target: the sweep refuses such a token, so nobody acts on it.
 _FREEFORM = ('episode_closed', 'router_health')
 
 
 def _markers(text):
-    """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks."""
+    """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks, and None for a
+    line of other words, which ends a list."""
     from hermes_cli.kanban_pr_gate import _LINE_LEAD, _PREDICATE_RE, _UNBLOCK_WHEN_RE
 
     fence = None
@@ -386,17 +387,25 @@ def _markers(text):
             continue
         if line.lstrip().startswith('>'):
             continue
+        found = False
         for m in _UNBLOCK_WHEN_RE.finditer(line):
             starts = not line[:m.start()].strip(_LINE_LEAD)
             if starts or _PREDICATE_RE.fullmatch(m[1]):
+                found = True
                 yield m[1], line[m.start(1):].strip(), starts
+        if line.strip() and not found:
+            yield None
 
 
 def _declared_specs(text):
     """The predicates in force: the last marker, with the line-start declarations directly before it. A bare or
     sentence-inner marker replaces what stood before it."""
     out, listed = [], False
-    for spec, rest, starts in _markers(text):
+    for mark in _markers(text):
+        if mark is None:
+            listed = False
+            continue
+        spec, rest, starts = mark
         if not (starts and listed and spec):
             out = []
         listed = bool(starts and spec)
@@ -607,7 +616,9 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     if status != 'review' and not (status == 'running' and kb._retry_status_for_run(conn, task_id) == 'review'):
         # An operator can declare a verdict before review: that is not an exit. It ends with the review it was for.
         if status is not None:
-            current = [w for w in current if w.source != 'declared' or (
+            # A review parked for a while resumes on whoever the card is handed to meanwhile.
+            handed = reroute and status in PARKED and kb._resume_status_from_events(conn, task_id) == 'review'
+            current = [w for w in current if w.source != 'declared' or handed or (
                 status not in (*PARKED, 'todo', 'triage') and _was_reviewed(conn, task_id, w.opened_at))]
         if not current:
             return False
@@ -770,9 +781,12 @@ def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
 
 
 def _can_move_turn(conn, comment_id):
-    """Only a review record or a hold line in a comment changes a verdict or a hold. Any other costs one read by id."""
+    """Only a review record, a send-back in words or a hold line in a comment changes a verdict or a hold. Any other
+    comment costs one read by id."""
+    from hermes_cli.kanban_records_reviews import _PROSE   # what the verdict writer itself reads as a send-back
+
     row = conn.execute('SELECT body FROM task_comments WHERE id=?', (comment_id,)).fetchone() if comment_id else None
-    return row is None or re.search('review_coverage|merge-hold', row[0] or '', re.I) is not None
+    return row is None or bool(re.search('review_coverage|merge-hold', row[0] or '', re.I) or _PROSE.search(row[0] or ''))
 
 
 def _event(conn, task_id, kind, data, event_id, run_id, landing):
@@ -897,7 +911,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
+    for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener, actor in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         # A reschedule changes the deadline, not the origin of retained predicates.
         carried = kind == 'schedule_wake_set' and wid in data.get('carried_wait_ids', ())
@@ -914,7 +928,8 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                        and (name, target, due) not in specs):
             replace.append(wid)
         elif release_by == 'auto' and (
-                _legacy_pr(name, writer, opener) or (origin is not None and _operator_hold(name, data))):
+                _legacy_pr(name, writer, opener) or (origin is not None and (
+                    _operator_hold(name, data) or actor is None and _asks_operator(data)))):
             # Replace W1 projections even when the predicate itself is unchanged.
             replace.append(wid)
         elif not known:
@@ -945,7 +960,7 @@ def reconcile(conn, candidates=None, *, apply=True):
     by_card = {}
     for tid, *wait in conn.execute(
             "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,"
-            "w.closed_by,w.release_by,w.opened_by "
+            "w.closed_by,w.release_by,w.opened_by,w.on_actor "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
@@ -1072,9 +1087,10 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
 
     task = kb.get_task(conn, tid)
     if task is not None and task.status == 'scheduled':
-        # A deployment can roll back before the timer runs out, so it counts from then on.
-        done = [row.id for row in rows if row.id in satisfied and (
-            row.kind == 'pr_merged' or (task.next_eligible_at or float('inf')) <= time.time())]
+        # A deployment can roll back before the card wakes: it counts once the timer and every other wait are through.
+        last = (task.next_eligible_at or float('inf')) <= time.time() and all(
+            w.id in satisfied or w.kind == 'time' for w in open_waits(conn, tid, scope='park'))
+        done = [row.id for row in rows if row.id in satisfied and (row.kind == 'pr_merged' or last)]
         if done and apply:
             with kb.write_txn(conn):
                 close_waits(conn, tid, ids=done, state='satisfied', closed_by='pr_gate')

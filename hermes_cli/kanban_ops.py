@@ -410,7 +410,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "woken_scheduled": list(res.woken_scheduled or []),
             "unwoken_scheduled": [
                 {"task_id": tid, "parked_seconds": age}
-                for (tid, age) in res.unwoken_scheduled or []
+                for (tid, age) in (e for e in res.unwoken_scheduled or [] if len(e) == 2)
+            ],
+            "overdue_scheduled": [
+                {"task_id": tid, "overdue_seconds": age, "waits": held}
+                for (tid, age, held) in (e for e in res.unwoken_scheduled or [] if len(e) == 3)
             ],
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}

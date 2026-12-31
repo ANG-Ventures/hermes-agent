@@ -60,9 +60,9 @@ def main(argv=None):
         parser.error('enable records.waits before --apply')
     if args.undo and waits.mode() != 'off':
         parser.error(f'records.waits is {waits.mode()}: set it to off before --undo')
+    if (args.apply or args.undo or args.undo_owners or args.undo_owners_apply) and inherited_card():
+        parser.error('only an operator may do this, not a card\'s worker')
     if args.undo_owners or args.undo_owners_apply:
-        if inherited_card():
-            parser.error('--undo-owners is for an operator, not for a card\'s worker')
         return _undo_owners(args.undo_owners_apply)
     read_only = not (args.apply or args.undo)
     with kb.connect_closing(readonly=read_only) as conn, (nullcontext() if read_only else kb.write_txn(conn)):

@@ -539,3 +539,44 @@ def test_old_deferral_does_not_make_a_later_timed_park_one(c, recover):
     c.execute('DELETE FROM task_waits')
     recover()
     assert [kind for kind, _, _ in rows(c)] == ['time']
+
+
+def test_body_event_leaves_a_dated_park_alone(c, recover):
+    due = int(time.time()) + 86400
+    t = card(c, body='unblock_when: event:other')
+    assert kb.block_task(c, t, kind='deferred', until=due, reason=PR, wait=['card_done:t_0123abcd'])
+    said = sorted(kind for kind, _, _ in rows(c))
+    assert 'event' not in said and {'card_done', 'pr_merged'} <= set(said)
+    assert kb.edit_task(c, t, body='unblock_when: event:another')
+    recover()
+    assert sorted(kind for kind, _, _ in rows(c)) == said
+
+
+@pytest.mark.parametrize('reason, targets', [
+    ('unblock_when: pr_merged:o/r#1\nreplaced, wait for the new one:\nunblock_when: pr_merged:o/r#2', ['o/r#2']),
+    ('unblock_when: pr_merged:o/r#1\n\nunblock_when: pr_merged:o/r#2', ['o/r#1', 'o/r#2']),
+    ('unblock_when: pr_merged:o/r#1\nthe words after it', ['o/r#1']),
+    ('```notes```\nunblock_when: pr_merged:o/r#42', ['o/r#42']),
+    ('```text\nunblock_when: pr_merged:o/r#1\n```\nunblock_when: pr_merged:o/r#2', ['o/r#2'])])
+def test_lines_in_force(c, reason, targets):
+    assert kb.block_task(c, card(c), reason=reason)
+    assert [target for _, target, _ in rows(c)] == targets
+
+
+def test_undo_all_is_not_for_a_worker(c, home, monkeypatch):
+    from hermes_cli import kanban_wait_backfill as bf
+    assert kb.block_task(c, card(c), reason=PR)
+    rec.switch(home, waits='off')
+    monkeypatch.setattr(bf, 'inherited_card', lambda: 't_0123abcd')
+    for args in (['--undo'], ['--undo', '--all'], ['--apply']):
+        with pytest.raises(SystemExit):
+            bf.main(args)
+    assert len(rows(c)) == 1
+
+
+def test_repair_names_who_is_asked_on_an_old_row(c, recover):
+    assert kb.block_task(c, card(c), kind='needs_input', reason='unblock_when: card_done:t_0123abcd')
+    c.execute('UPDATE task_waits SET on_actor=NULL')
+    recover()
+    assert [tuple(r) for r in c.execute("SELECT kind,on_actor FROM task_waits WHERE state='open'")] == [
+        ('card_done', 'operator')]

@@ -1,9 +1,11 @@
 """D2 W2: only declared, automatic PR waits can move a blocked card."""
+import argparse
+import json
 import time
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_pr_gate as gate
+from hermes_cli import kanban, kanban_db as kb, kanban_db_waits as waits, kanban_pr_gate as gate
 from hermes_cli import kanban_wait_backfill
 from tests.hermes_cli import kanban_records_board as rec
 
@@ -318,3 +320,39 @@ def test_overdue_timed_card_is_reported_with_its_wait(board):
     assert 'OVERDUE: ' + tid in kb.format_unwoken_scheduled([entry])
     rec.switch(home, waits='off')
     assert kb.find_unwoken_scheduled(c, now=late) == []
+
+
+def test_deployment_stays_open_until_the_last_sibling_clears(board):
+    c, _ = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.schedule_task(c, tid, wake_at=now + 60, wait=[
+        'pr_deployed:ANG-Ventures/hermes-agent#1', 'pr_merged:o/r#2'])
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
+    tick(c, lambda repo, n: merged(repo, n) if n == 1 else {'state': 'OPEN'}, live=True)
+    assert len(waits.open_waits(c, tid)) == 2
+    gate.clear_cache()
+    tick(c, live=False)   # rolled back while the sibling merged
+    assert [w.kind for w in waits.open_waits(c, tid)] == ['pr_deployed']
+    assert kb.wake_due_scheduled(c) == []
+    gate.clear_cache()
+    tick(c, live=True)
+    assert kb.wake_due_scheduled(c) == [tid]
+
+
+def test_dispatch_json_carries_an_overdue_card(board, capsys):
+    c, _ = board
+    now = int(time.time())
+    held, stranded = (kb.create_task(c, title=title) for title in ('held', 'stranded'))
+    assert kb.schedule_task(c, held, wake_at=now + 60, wait=['pr_merged:o/r#1'])
+    assert kb.schedule_task(c, stranded, reason='some day')
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 90000, held))
+    c.execute("UPDATE task_events SET created_at=? WHERE task_id=? AND kind='scheduled'", (now - 90000, stranded))
+    parser = argparse.ArgumentParser()
+    kanban.build_parser(parser.add_subparsers())
+    kanban.kanban_command(parser.parse_args(['kanban', '--board', 'default', 'dispatch', '--dry-run', '--json']))
+    out = capsys.readouterr().out
+    doc = json.loads(out[out.index('{'):])
+    assert [row['task_id'] for row in doc['unwoken_scheduled']] == [stranded]
+    row, = doc['overdue_scheduled']
+    assert (row['task_id'], row['waits']) == (held, 'pr_merged:o/r#1') and row['overdue_seconds'] >= 90000
