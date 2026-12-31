@@ -1753,12 +1753,12 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
         },
     )
     event._gateway_accepted = False
+    from gateway.wake import WakeRefused
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     try:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:  # not taken: the caller keeps the wake and its claim
-        logger.warning("kanban owner-wake: the saved queue of %s refused the turn: %s", entry.session_key, exc)
-        return False
+        raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
     return event._gateway_accepted is True
 
 

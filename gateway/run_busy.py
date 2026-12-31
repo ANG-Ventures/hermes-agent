@@ -104,6 +104,11 @@ def _wake_binding(event: Any) -> tuple:
     return where + tuple(str(meta.get(k) or "") for k in _BINDING_META_KEYS)
 
 
+def _is_pinned(event: Any) -> bool:
+    """The wake names the conversation it is for: it follows a compression, never a /new."""
+    return bool((getattr(event, "metadata", None) or {}).get("gateway_session_id"))
+
+
 def _new_wake_digest(event: Any) -> MessageEvent:
     """An empty ``[wake digest]`` item under *event*'s source and destination binding."""
     from gateway.wake_kind import DIGEST
@@ -112,7 +117,7 @@ def _new_wake_digest(event: Any) -> MessageEvent:
                           allow_gateway_control=False, wake_kind=DIGEST,
                           metadata={"notification_category": "result",
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
-    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event)}
+    digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
 
 
@@ -126,6 +131,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
         if not line["text"] or not _is_deadman_wake(event):
+            line["pinned"] = _is_pinned(event)   # of this card: a saved digest can hold other bindings' cards
             line["text"] = wake_digest.line_text(event)
             line["full"] = (event.text or "") if _keeps_full_text(event) else ""
     else:
@@ -190,37 +196,72 @@ def _with_folded_note(text: str, kinds: list[str]) -> str:
 
 
 def _keep_envelope(payload, previous):
-    """A page that only annotates a waiting notice runs as that notice: its destination and category."""
+    """The saved notice's destination and category, under the incoming wake's identity."""
     new, old = payload['native_text_v1'], previous['native_text_v1']
     payload['native_text_v1'] = {**old, 'event': new['event'], 'automation': {
         **old['automation'], 'identity': new['automation']['identity']}}
 
 
-def _merge_wake(event, payload, previous, *, digest):
-    # The store calls this under its writer lock with ONLY a still-queued predecessor.
+def _mark_deadman_episode(waiting: str, episode: dict, page: Any) -> tuple[str, dict]:
+    """Mark *page* on the saved notice it repeats; what ``_record_deadman_episode`` needs once that is committed."""
+    before = episode.get("deadman_suppressed")
+    episode["deadman_suppressed"] = "tier2" if before == "tier2" or _is_failsafe(page) else "tier1"
+    return waiting, {"deadman_suppressed": before}
+
+
+def without_pinned_wakes(payload: dict) -> tuple[Optional[dict], list[str]]:
+    """A saved wake at a /new: what goes to the fresh conversation (None: nothing), and the cards that stay out
+    of it ("?": a wake that names none), because their wake is pinned to the closed one."""
+    state = payload.get('wake_digest')
+    if state is None:
+        return (None, [payload.get('wake_card') or '?']) if payload.get('wake_pinned') else (payload, [])
+    dropped = [card for card, line in state['cards'].items() if line.get('pinned')]
+    cards = {card: line for card, line in state['cards'].items() if card not in dropped}
+    other = state['other']
+    if state.get('pinned') and other:
+        dropped, other = [*dropped, '?'], []
+    if not dropped:
+        return payload, []
+    if not cards and not other:
+        return None, dropped
+    state = {**state, 'cards': cards, 'other': other}
+    return {**payload, 'wake_digest': state, 'text': _render_wake_digest(state)}, dropped
+
+
+def _merge_wake(event, payload, previous, *, digest, repeats):
+    # The store calls this under its writer lock with ONLY a still-queued predecessor. ``repeats`` receives, for a
+    # page about a card that waits here already, what ``_mark_deadman_episode`` returns.
     page = _is_deadman_wake(event)
+    card = (event.metadata or {}).get('card_id')
     if digest:
         payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
         item = _new_wake_digest(event)
         if previous:
             item._wake_digest = previous['wake_digest']
-            if page:
-                _keep_envelope(payload, previous)
-            elif 'notification_category' not in previous['native_text_v1']['automation']:
-                # A diagnostic turn's reply may be muted whole: one result makes the digest a result.
+            line = item._wake_digest['cards'].get(card)
+            result = 'notification_category' not in payload['native_text_v1']['automation']
+            _keep_envelope(payload, previous)  # the other cards' too: this wake may carry another binding
+            if page and line:
+                repeats[:] = _mark_deadman_episode('wake digest', line, event)
+            elif result:  # a diagnostic turn's reply may be muted whole: one result makes the digest a result
                 payload['native_text_v1']['automation'].pop('notification_category', None)
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
     else:
         kind = _wake_notice_kind(event)
-        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
+        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text,
+                       wake_pinned=_is_pinned(event), wake_card=card)
         if previous:
             old = previous['notice_kind']
             kinds = [*previous['wake_kinds'], kind if page else old]
+            if page:
+                payload['deadman_suppressed'] = previous.get('deadman_suppressed')
+                repeats[:] = _mark_deadman_episode(old, payload, event)
             if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
                 _keep_envelope(payload, previous)
                 payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
-                               wake_freshness=previous.get('wake_freshness', {}))
+                               wake_freshness=previous.get('wake_freshness', {}),
+                               wake_pinned=previous.get('wake_pinned', False))
             payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
     return payload
 
@@ -268,6 +309,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     import hashlib
     binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
     card = meta.get('card_id')
+    repeats = []
 
     def write():
         def admit(digest):
@@ -279,8 +321,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
             def select(saved):
                 nonlocal digest
                 named = next((name for name, old in saved.items() if card and 'wake_digest' in old
-                              and card in old['wake_digest']['cards']
-                              and (name == own or _is_deadman_wake(event))), None)
+                              and card in old['wake_digest']['cards']), None)
                 digest = named is not None
                 return AdmissionFacts('wake', 'digest', named) if digest else facts
 
@@ -288,7 +329,8 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
                 request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
                 hold_result=decision, select=None if digest else select,
-                merge=lambda incoming, old: _merge_wake(event, incoming, old, digest=digest))
+                merge=lambda incoming, old: _merge_wake(
+                    event, incoming, old, digest=digest, repeats=repeats))
             return admission_row(row)
         try:
             return admit(False)
@@ -300,6 +342,9 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     async def committed(row):
         session_queue_hold.inherit_stored(authority, ref, identity, decision.held)
         await _settle_coalesced(authority, ref, decision.coalesced)
+        if repeats:
+            waiting, episode = repeats
+            await asyncio.to_thread(runner._record_deadman_episode, key, card, episode, event, waiting)
         return authority._admitted(ref, event, row)
 
     await tracked_write(authority, write, then=committed, ordered=True,

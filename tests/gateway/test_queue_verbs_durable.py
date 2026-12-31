@@ -395,9 +395,9 @@ async def test_first_busy_wake_after_new_is_saved(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['refusal', 'store'])
 async def test_refused_busy_wake_is_not_a_dead_chat(monkeypatch, failure):
-    """Prism fabec4228b04: the notifier drops a subscription after 12 errors that are not WakeNotAccepted."""
+    """Prism fabec4228b04: the notifier drops a subscription after 12 errors that are not WakeRefused."""
     from gateway import kanban_owner_wake
-    from gateway.wake import WakeNotAccepted, deliver_wake
+    from gateway.wake import WakeRefused, deliver_wake
     from persistence.core.errors import AuthorityRefusal, StoreUnavailable
 
     async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
@@ -408,12 +408,12 @@ async def test_refused_busy_wake_is_not_a_dead_chat(monkeypatch, failure):
             raise error
 
         monkeypatch.setattr(type(authority.persistence.admissions), 'admit_wake', refuse)
-        with pytest.raises(WakeNotAccepted) as caught:
+        with pytest.raises(WakeRefused) as caught:
             await deliver_wake(adapter, text='card', source=entry.origin, wake_kind='kanban',
                                metadata={'card_id': 't_00000001'})
         assert caught.value.reason == ('stale_epoch' if failure == 'refusal' else None)
-        # The owner-wake producer reads False as "not taken" and keeps the card and its claim.
-        assert not await kanban_owner_wake.deliver_turn(runner, entry, 'owner', [])
+        with pytest.raises(WakeRefused):   # the owner-wake tick holds the card for its next try
+            await kanban_owner_wake.deliver_turn(runner, entry, 'owner', [])
 
 
 def category(row):
@@ -493,3 +493,83 @@ async def test_commands_reach_what_stop_holds(monkeypatch):
         assert await send('/queue clear') == t('gateway.queue.cleared_one', count=1)
         assert texts() == ([], [])
         assert await send('/queue list') == t('gateway.queue.empty')
+
+
+PAGE = {'wake_name': 'kanban review deadman'}
+FAILSAFE = {**PAGE, 'wake_sub': 'deadman-failsafe'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest_pinned', [False, True])
+async def test_card_in_a_digest_takes_no_second_slot(monkeypatch, digest_pinned):
+    """Prism 38ca45a37e86: a slot is free again, and the card's next wake carries another binding than the digest."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+        pin = {'gateway_session_key': key, 'gateway_session_id': owner}
+        for n in range(8):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for card in ('t_00000008', 't_00000009'):
+            await wake(send, 'in digest', card, **(pin if digest_pinned else {}))
+        await send('/queue clear')
+        assert authority.persistence.admissions.claim(epoch=authority.epoch, session_id=owner).payload['text'] == 'first 0'
+        await wake(send, 'newest', 't_00000008', **({} if digest_pinned else pin))
+        naming = [r.payload['text'] for r in saved_wakes(authority, owner)
+                  if 'newest' in r.payload['text'] or 't_00000008' in r.payload['text']]
+        assert len(naming) == 1 and 'newest' in naming[0] and '- t_00000009 (kanban): in digest' in naming[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('waiting, page, expected', [('diagnostic', 'result', 'result'), ('result', 'diagnostic', 'result')])
+async def test_page_that_adds_a_card_to_a_digest_is_not_muted(monkeypatch, waiting, page, expected):
+    """Prism 0152ed85c1a7: only a page about a card the digest names already is an annotation."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, 'notice', 't_00000008', notification_category=waiting)
+        await wake(send, 'page', 't_00000009', **PAGE, notification_category=page)
+        digest, = [r for r in saved_wakes(authority, owner) if 'wake_digest' in r.payload]
+        assert 't_00000009' in digest.payload['text'] and category(digest) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch, digest):
+    """Prism c5550c0396fb: an owner wake follows a compression, never a /new. A notice for the chat moves on."""
+    from gateway import turn_error_pager
+
+    paged = []
+    monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
+                        lambda event, reason, key=None: paged.append(event.metadata['card_id']))
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, 'for the chat', 't_00000008')
+        if digest:
+            await wake(send, 'older', 't_00000009')
+        await wake(send, 'for the session', 't_00000009', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, 'page', 't_00000009', **PAGE)
+        await send('/new')
+        fresh = runner.session_store.peek_session_id(key)
+        assert fresh != owner
+        moved = [r.payload['text'] for r in saved_wakes(authority, fresh)]
+        assert any('for the chat' in text for text in moved)
+        assert not any('for the session' in text or 't_00000009' in text for text in moved)
+        assert not saved_wakes(authority, owner)
+        assert paged == ['t_00000009']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_failsafe_page_folded_in_the_saved_queue_files_one_item(monkeypatch, digest):
+    """As in the in-process queue: the card waited past tier 2 and its session took no turn for it."""
+    filed = []
+    monkeypatch.setattr('gateway.wake.record_deadman_suppression', lambda key, card: filed.append(card))
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, 'notice', 't_00000009')
+        await wake(send, 'page', 't_00000009', **PAGE)
+        assert filed == []
+        for _ in range(2):
+            await wake(send, 'review deadman FAILSAFE (tier 2)', 't_00000009', **FAILSAFE)
+        assert filed == ['t_00000009']
+        assert sum('notice' in r.payload['text'] for r in saved_wakes(authority, owner)) == 1

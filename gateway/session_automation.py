@@ -855,12 +855,24 @@ def route_owner_lock(runner, session_id):
     return live.mutation_lock if live is not None else contextlib.nullcontext()
 
 
+def _page_pinned_wakes(source, session_key, cards):
+    """Admission told the producer these were delivered, so their drop is never silent (t_b9d81184)."""
+    from gateway import turn_error_pager
+    from gateway.wake_kind import KANBAN
+    for card in cards:
+        reason = 'pinned to the conversation a reset closed'
+        logger.error('KANBAN_WAKE_DROPPED card=%s key=%s: %s', card, session_key, reason)
+        turn_error_pager.page_dropped_wake(MessageEvent(text='', source=source, internal=True, wake_kind=KANBAN,
+                                                        metadata={'card_id': card}), reason, session_key)
+
+
 async def move_route_wakes(runner, session_key, old_session_id):
     """After the route rotated (/new, /reset, compression-exhaustion reset), carry the old owner's
     still-queued route wakes to the fresh session, as main's #114456 kept a parked internal wake
     across /new. Left behind, the old drain refuses them (``admission_conflict``) and they stay
     queued forever. Completions pinned to the closed conversation are not moved (they fail closed,
-    #55578), nor anything behind an ``unknown`` head (the operator's to resume)."""
+    #55578), nor anything behind an ``unknown`` head (the operator's to resume). A Kanban wake pinned to
+    it, or its line of a digest, ends here with the page its turn's route check gives it elsewhere."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
@@ -868,6 +880,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
         return
     import asyncio
     from functools import partial
+    from gateway.run_busy import without_pinned_wakes
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_detached import lane_source
     from gateway.session_results import admission_facts
@@ -886,7 +899,18 @@ async def move_route_wakes(runner, session_key, old_session_id):
         if (row.status != 'queued' or row.principal_id != 'automation:' + session_key
                 or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
             continue
-        payload = deepcopy(row.payload)
+        payload, dropped = without_pinned_wakes(deepcopy(row.payload))
+        if payload is None:
+            try:
+                await tracked_write(authority, partial(store.admissions.cancel, epoch=authority.epoch,
+                                                       admission_id=row.admission_id), ordered=True)
+            except PersistenceError as exc:  # it runs where it is, or stays: either way not on the fresh session
+                logger.warning('Pinned wake %s not taken off the closed session %s: %r',
+                               row.request_id, old.session_id, exc)
+                continue
+            await _settle_coalesced(authority, old, [row.admission_id])
+            _page_pinned_wakes(authority.sessions[old.session_id].source, session_key, dropped)
+            continue
         payload['native_text_v1']['automation']['owner'] = new.session_id
         # The old conversation left the route at its rotation (gateway/session_detached.py).
         authority.sessions.setdefault(new.session_id, LiveSession(lane_source(authority.sessions[old.session_id].source),
@@ -902,8 +926,9 @@ async def move_route_wakes(runner, session_key, old_session_id):
                 facts=admission_facts(store, payload, principal_id=row.principal_id, request_id=row.request_id))[0])
             return moved, decision.held, decision.coalesced
 
-        async def readmitted(result, row=row):
+        async def readmitted(result, row=row, dropped=dropped):
             moved, held, coalesced = result
+            _page_pinned_wakes(authority.sessions[old.session_id].source, session_key, dropped)
             await _settle_coalesced(authority, old, [row.admission_id])
             await _settle_coalesced(authority, new, coalesced)
             # The old view's hold too: a Stop whose write failed (``hold_stored`` false) stored none.

@@ -59,6 +59,11 @@ class WakeNotAccepted(RuntimeError):
         self.permanent = False
 
 
+class WakeRefused(WakeNotAccepted):
+    """The chat is alive and refused by name (its saved queue, or a drain): no failed delivery, however often. A plain
+    ``WakeNotAccepted`` names nothing and still counts, or a chat that never accepts would be asked forever."""
+
+
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 
 
@@ -164,12 +169,12 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # so a wake admitted now would never run. Refuse it so the caller keeps it for a retry. Fork: a chat
     # on the in-process queue spools it for the next boot instead (t_cff27691).
     if _runner_draining(adapter) and not _drain_spools_wake(adapter, event):
-        raise WakeNotAccepted("gateway is draining; retry after restart", reason="runtime_draining")
+        raise WakeRefused("gateway is draining; retry after restart", reason="runtime_draining")
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     try:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:  # the chat is alive, its saved queue refused the wake
-        raise WakeNotAccepted(str(exc), reason=getattr(exc, "reason", None)) from exc
+        raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
     if event._gateway_accepted is not True:
         raise WakeNotAccepted()
     # handle_message can await before it claims or queues the event (Telegram topic recovery, the
@@ -179,8 +184,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     if _runner_draining(adapter):
         if _drain_spools_wake(adapter, event):
             return  # left unmarked, so the drain gates spool it rather than run it
-        raise WakeNotAccepted("gateway began draining during admission; retry after restart",
-                              reason="runtime_draining")
+        raise WakeRefused("gateway began draining during admission; retry after restart",
+                          reason="runtime_draining")
     # No drain began before or during admission, so the producer takes this receipt as final and
     # will not retry: a drain that begins later must run the wake rather than drop it (#138123).
     event._admitted_before_drain = True
@@ -256,7 +261,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                                           category | _local_receipt(source, display_text)):
                     return False  # committed to the session FIFO: never interrupts the admitted turn
             except AuthorityRefusal as exc:
-                raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
+                raise WakeRefused(str(exc), reason=exc.reason) from exc
         # A wake's text is a prompt whatever it starts with: a title "/boomerang ..." ran as /boomerang
         # (t_11ed88d7). allow_gateway_control=False keeps it out of command and control-prompt dispatch.
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,

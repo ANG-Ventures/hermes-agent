@@ -105,6 +105,17 @@ async def put_back(runner: Any, d: dict) -> None:
         await write_put_backs(runner)
 
 
+async def refund_wake(d: dict, refused: Exception) -> None:
+    """The chat is alive and did not take the wake: give its recorded claims back, no attempt counted."""
+    logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
+    held = d.get("held")
+    if held:
+        from hermes_cli import kanban_wakes
+        await asyncio.to_thread(kanban_wakes.gateway_op, "release", d.get("board"),
+                                refs=list(held.values()), unattempted=True)
+        held.clear()
+
+
 async def write_put_backs(runner: Any) -> None:
     """Write the put-backs that wait, those of one board in one transaction. When that fails each is written by itself:
     a row the board refuses keeps no other claim."""

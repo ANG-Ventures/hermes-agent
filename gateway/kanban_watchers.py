@@ -63,7 +63,7 @@ from gateway.routing_identity import (
     effective_routing_lane,
     routing_key_carries_identity,
 )
-from gateway.wake import WakeNotAccepted
+from gateway.wake import WakeRefused
 
 
 class _WakeRoutingIdentity(NamedTuple):
@@ -3378,14 +3378,10 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
-                            except (_alh.HomeLeased, WakeNotAccepted) as _refused:
+                            except (_alh.HomeLeased, WakeRefused) as _refused:
                                 # Nothing was sent and the chat is alive (another delivery owns its home, its
                                 # queue refused the wake): the next tick asks again, no strike on the subscription.
-                                logger.info("kanban notifier: wake for %s not taken, kept: %s", sub["task_id"], _refused)
-                                if d.get("held"):
-                                    from hermes_cli import kanban_wakes
-                                    await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
-                                                            refs=list(d["held"].values()), unattempted=True)
+                                await _settle.refund_wake(d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:
@@ -3400,6 +3396,12 @@ class GatewayKanbanWatchersMixin:
                             # between delivers it again, wake included.
                             try:
                                 await _push_wake()
+                            except WakeRefused as _refused:   # as above; the line is posted and stays so
+                                await _settle.refund_wake(d, _refused)
+                                if not recorded:   # no record owes the wake: only the batch can bring it back
+                                    await _settle.put_back(self, d)
+                                    continue
+                                d["waiting"] = True
                             # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
                             except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
                                 if recorded:
