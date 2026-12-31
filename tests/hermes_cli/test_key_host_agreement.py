@@ -221,6 +221,21 @@ def test_neither_a_cache_check_nor_a_list_probes_for_a_key_on_a_relay(monkeypatc
     assert probes == []
 
 
+def test_neither_a_cache_check_nor_a_list_downloads_the_models_dev_catalog(monkeypatch):
+    from agent import models_dev
+    from hermes_cli import models
+    _setup({"model": {"provider": "deepseek", "default": "m"}}, "deepseek", PLATFORM_KEY)
+    downloads = []
+    monkeypatch.setattr(models_dev, "_models_dev_cache", {})
+    monkeypatch.setattr(models_dev, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(models_dev, "_load_disk_cache", dict)
+    monkeypatch.setattr(models_dev, "_disk_cache_age_seconds", lambda: None)
+    monkeypatch.setattr(models_dev, "_fetch_models_dev_from_network", lambda *_a, **_k: downloads.append(1) or {})
+    models._credential_fingerprint("deepseek")
+    assert models._api_key_credentials("deepseek")[0] == PLATFORM_KEY
+    assert downloads == []
+
+
 def test_a_new_relay_is_not_served_the_old_relays_models():
     from hermes_cli import models
     from hermes_cli.config import atomic_config_write
