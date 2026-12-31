@@ -173,7 +173,7 @@ def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation:
 
 
 def preview(event: Any) -> str:
-    text = " ".join(str(getattr(event, "text", "") or "").split())
+    text = " ".join(str(inbound_record.row_content(getattr(event, "text", "") or "")).split())   # before the cut
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"

@@ -13,6 +13,7 @@ import shutil
 import sys
 
 from agent.i18n import t
+from agent.redact_cards import mask_title
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
 from pathlib import Path
@@ -122,7 +123,7 @@ def _apply_new_session_title(cli, title: str) -> Optional[str]:
     from cli import _cprint
     from persistence.conversation.sessions import sanitize_title
     try:
-        sanitized = sanitize_title(title)
+        sanitized = sanitize_title(mask_title(title))
     except ValueError as e:
         _cprint(f"  {t('cli.session.title_rejected', error=e)}")
         return None

@@ -2170,7 +2170,7 @@ class GatewaySlashCommandsMixin(
         header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self.persistence is not None and new_entry:
-            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
+            header = await self._reset_titled_header(header, new_entry.session_id, _title_arg, source)
         from gateway import queue_mgmt
         header += queue_mgmt.take_reset_drop_suffix(self, session_key)  # spec D21/I8: never silent
 

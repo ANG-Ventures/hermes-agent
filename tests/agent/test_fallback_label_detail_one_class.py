@@ -74,7 +74,7 @@ def test_live_065848_pinned_quota_refusal_label_and_detail_agree(_home, monkeypa
     assert "unclassified" not in text, text
     # Main's pinned-seat head (t_d41de21a) outranks the quota head; the rider says why.
     assert label == "pinned seat unavailable", text
-    assert detail.startswith("pinned seat out of quota"), text
+    assert detail.startswith("pinned seat is out of quota"), text
     a, b = _cls(label, detail)
     assert a is None or a == b, (a, b, text)
 
@@ -143,7 +143,7 @@ def test_a_402_says_out_of_credits_in_the_vendors_own_words(request, monkeypatch
     assert try_activate_fallback(a, reason=classify_api_error(err, provider=provider).reason) is True
     row = _rows(home)[0]
     label, detail = _label_detail(row["notice_text"])
-    assert label == "credit exhausted" and detail.startswith(fp.CREDITS_CAUSE), row["notice_text"]
+    assert label == "credit or quota exhausted" and detail.startswith(fp.CREDITS_CAUSE), row["notice_text"]
     assert message.split(".")[0] in detail
     assert row["trigger_class"] == "unclassified", "the notice names it; routing is unchanged"
 
