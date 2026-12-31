@@ -39,6 +39,7 @@ from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
 from gateway.session_authorities import all_authorities
 from gateway.session_identity import counted_alone, replace_source
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,7 @@ def _masking_on(runner: Any = None, source: Any = None) -> bool:
     try:
         with runner._profile_scope_for_source(source) if runner is not None else nullcontext():
             return card_knob("mask_card_numbers_user_messages", unreadable=True)
-    except Exception:  # health: allow BLE001 -- the turn or the restart spool goes on, with the record masked
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the turn or the restart spool goes on, masked
         logger.warning("card mask setting unreadable; the inbound record is masked", exc_info=True)
         return True
 

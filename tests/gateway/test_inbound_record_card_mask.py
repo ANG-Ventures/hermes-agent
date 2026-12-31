@@ -8,6 +8,7 @@ published sample numbers (4111 1111 1111 1111) are never masked.
 import asyncio
 import json
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -22,6 +23,7 @@ from gateway.run_busy import leftover_steer_display_metadata
 from gateway.session import SessionEntry, SessionSource
 from tests.agent.test_redact_cards import MC, VISA, _cfg
 from hermes_cli.config import FailedConfigRead
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from tests.gateway.test_inbound_record import _event, _voice_event
 from tests.gateway.test_steer_inbound_record import (
     _agent, _busy, _correction_row, _gate_reads, _redirect, _runner, _steer, _steer_row)
@@ -200,10 +202,17 @@ async def test_a_restart_spools_the_record_as_the_owning_profile_says(routed, mo
 
 
 @pytest.mark.asyncio
-async def test_a_setting_that_cannot_be_read_masks_and_still_spools(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error", [RuntimeError("no such profile"), ConfigBackendUnavailable("plane down")],
+                         ids=["no profile", "backend refused"])
+async def test_a_profile_scope_that_cannot_be_entered_masks_and_still_spools(monkeypatch, tmp_path, error):
+    @contextmanager
+    def refused(source):
+        raise error
+        yield
+
     runner = _runner()
     monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
-    with patch.object(runner, "_profile_scope_for_source", side_effect=RuntimeError("no such profile")):
+    with patch.object(runner, "_profile_scope_for_source", refused):
         record, _turn = await _spool(runner, _event(text=SAID)[1], None)
     assert VISA not in json.dumps(record["event"]["metadata"])
 
