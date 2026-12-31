@@ -205,6 +205,30 @@ def test_removing_one_name_of_a_host_leaves_its_other_row(board, alias, later):
     assert need(conn, tid).host == "ci-a"
 
 
+@pytest.mark.parametrize("prose_between", [False, True])
+@pytest.mark.parametrize("said", ["ci-a", "runner-alias"])
+def test_a_line_removed_by_hand_stays_removed_when_the_flag_beside_it_goes(board, alias, said, prose_between):
+    """Prism 53f2ffee499e: the code closed the newer row of the host, and that is no word on the text's line."""
+    conn, _ = board
+    tid = card(conn, f"host: {said}\nwork")   # one name is stored before it is known as an alias
+    alias()
+    kb.card_records("attr", ["set", tid, "host", {"ci-a": "runner-alias", "runner-alias": "ci-a"}[said]])
+    kb.card_records("attr", ["rm", tid, "host", said])
+    if prose_between:
+        kb.edit_task(conn, tid, body=f"host: {said}\nother work")
+    assert need(conn, tid).host in ("ci-a", "runner-alias")   # the flag still pins it
+    kb.card_records("attr", ["set", tid, "host", "any"])
+    kb.card_records("attr", ["rm", tid, "host", "any"])
+    rows, by_hand = records.placement_edit_view(conn, tid)
+    old = text(conn, tid)
+    assert attrs.from_attrs(attrs.after_edit(rows, old, old + "\nmore", by_hand)).host is None
+    kb.edit_task(conn, tid, body=old + "\nmore")
+    assert need(conn, tid).host is None
+    kb.edit_task(conn, tid, body="work")
+    kb.edit_task(conn, tid, body=f"host: {said}\nwork")   # written anew, it counts again
+    assert need(conn, tid).host == "ci-a"
+
+
 # --- 6: shadow compares what the pause gate leaves ------------------------------------------------
 
 @pytest.mark.parametrize("rows_say_so_too", [False, True])
@@ -275,6 +299,21 @@ def test_a_reroutes_reason_a_flag_pin_leans_on_stays(board, monkeypatch):
     kb.card_records("attr", ["rm", tid, "host", "studio"])
     kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
     assert need(conn, tid).host is None and need(conn, tid).hard == ()
+
+
+@pytest.mark.parametrize("source", ["reroute", "body"])
+def test_a_line_that_has_no_row_is_no_reason_for_the_pin(board, monkeypatch, source):
+    """Prism 30d9fe7855b6: dispatch reads the rows, and drops a Studio pin whose reason only the text still gives."""
+    conn, _ = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state"})
+    tid = card(conn, "work" if source == "reroute" else "requires: studio-state\nwork")
+    if source == "reroute":
+        attrs.set_attr(conn, tid, "requires", "studio-state", source="reroute")
+    kb.card_records("attr", ["set", tid, "host", "studio"])
+    kb.edit_task(conn, tid, body="requires: studio-state\nother work")
+    with pytest.raises(ValueError, match="Studio-served reason"):
+        kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    assert need(conn, tid).host == "studio" and need(conn, tid).hard == ("studio-state",)
 
 
 def test_a_reroutes_own_pin_and_reason_come_out_in_either_order(board, monkeypatch):

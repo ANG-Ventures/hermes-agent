@@ -382,17 +382,20 @@ def body_before(conn, task_id) -> Optional[str]:
 
 
 def _marked(conn, task_id) -> dict:
-    """``{placement pair: (ids of its rows marked BY_HAND, whether a person took the pair out)}``. Taken out: no row of
-    it is left, and the newest has the mark. A host is one pair under all its names, however each row stored it."""
-    rows = conn.execute("SELECT id, name, value, set_by, removed_at FROM task_attrs WHERE task_id=? AND name IN (?,?,?) "
-                        "ORDER BY id", (task_id, *PLACEMENT)).fetchall()
-    if not any(mark == BY_HAND for _, _, _, mark, _ in rows):
+    """``{placement pair: (ids of its rows marked BY_HAND, whether a person took the pair out)}``. Taken out: the newest
+    row of the text's own line has the mark, whatever became of a flag beside it; or no row is left, and the newest has
+    it. A host is one pair under all its names, however each row stored it."""
+    rows = conn.execute("SELECT id, name, value, source, set_by, removed_at FROM task_attrs WHERE task_id=? "
+                        "AND name IN (?,?,?) ORDER BY id", (task_id, *PLACEMENT)).fetchall()
+    if not any(mark == BY_HAND for *_, mark, _ in rows):
         return {}   # nearly every card: no need to read the registry
     pairs, registry = {}, pin_registry()[1:]
-    for rid, name, value, mark, removed_at in rows:
+    for rid, name, value, source, mark, removed_at in rows:
         pair = name, _host_id(value, registry) if name == "host" else value
-        pairs.setdefault(pair, []).append((rid, mark == BY_HAND, removed_at is None))
-    return {pair: ([rid for rid, by_hand, _ in found if by_hand], found[-1][1] and not any(live for *_, live in found))
+        pairs.setdefault(pair, []).append((rid, source == "body", mark == BY_HAND, removed_at is None))
+    return {pair: ([rid for rid, _, by_hand, _ in found if by_hand],
+                   [by_hand for _, line, by_hand, _ in found if line][-1:] == [True]
+                   or found[-1][2] and not any(live for *_, live in found))
             for pair, found in pairs.items()}
 
 
