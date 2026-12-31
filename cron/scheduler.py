@@ -4170,11 +4170,11 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
         }
     if verbose:
         logger.info("Running job '%s' (%s) synchronously now", job.get("name", job_id), job_id)
-    if not job.get("no_agent"):
-        # The canonical admission journals this fire under its execution id. Without a ledger row
-        # the next gateway tick's receipt recovery would find no firer, and save and deliver the
-        # same result a second time.
-        job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
+    # The canonical admission journals an agent fire under its execution id. Without a ledger row
+    # the next gateway tick's receipt recovery would find no firer, and save and deliver the
+    # same result a second time. A script run needs the row too: without it an older failure stays
+    # the job's ``latest_execution`` after a good hand run.
+    job = dict(job, execution_id=create_execution(job["id"], source="direct")["id"])
     # Preserve scheduler-scoped ContextVar state, mirroring the tick passes.
     with run_outcome.scope(job["id"], job.get("execution_id")):
         return contextvars.copy_context().run(
