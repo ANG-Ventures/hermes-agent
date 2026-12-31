@@ -116,6 +116,8 @@ def run(link: Any, start: dict, home: Path) -> None:
         link.request("answer", final="", error="the card is gone", **clock.read())
         return
     sys.argv = argv(start, card)
+    from hermes_cli import cli_agent_setup_mixin as setup
+    vars(setup).update(kanban_worker_in_process=lambda: True)   # as a worker's: the turn runs here, not in a gateway
     try:
         from hermes_cli import main as cli
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
@@ -128,6 +130,8 @@ def run(link: Any, start: dict, home: Path) -> None:
     except Exception as exc:  # health: allow BLE001 -- whatever broke the turn is the reason the chat is told
         error = f"{type(exc).__name__}: {exc}"
     said = read_turn_report(str(report), os.getpid()) or {}
-    error = str(said.get("error") or "") or error
-    link.request("answer", final=str(said.get("reply") or ""), error=error[:300], **clock.read())
+    reply = str(said.get("reply") or "")
+    if said.get("exit_code", 0) or error:       # what a turn that failed printed is no answer
+        error, reply = str(said.get("error") or "") or reply or error, ""
+    link.request("answer", final=reply, error=" ".join(error.split())[:300], **clock.read())
     send_transcript_home(link, home)
