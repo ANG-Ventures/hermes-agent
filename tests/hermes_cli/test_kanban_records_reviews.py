@@ -171,8 +171,8 @@ def test_a_reviewer_changed_outside_review_is_the_cycle_s_when_the_card_is_back(
         assert kb.block_task(conn, tid, kind="deferred" if until else "needs_input", reason="wait", **until)
     assert kb.get_task(conn, tid).status == where
     assert kb.assign_task(conn, tid, "human:two")
-    if where != "blocked":   # the cycle is still open
-        assert _cycles(conn, tid) == [("worker", "human:two", None)]
+    if where != "blocked":   # the cycle is still open, and human:two has not held it yet
+        assert _cycles(conn, tid) == [("worker", "human:one", None)]
     if where == "todo":
         assert kb.complete_task(conn, parent, summary="done")
         kb.recompute_ready(conn)
