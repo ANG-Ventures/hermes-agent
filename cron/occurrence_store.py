@@ -207,8 +207,14 @@ def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
                  (mismatches, _now()))
 
 
-def set_hold(conn: sqlite3.Connection, occ_id: str, reason: HoldReason, until: str) -> None:
+def set_hold(conn: sqlite3.Connection, occ_id: str, reason: HoldReason, until: str, *,
+             retry_key: Optional[str] = None) -> None:
+    """*retry_key*: the expression a recovery fire is held under. An edit can change it and keep the instant
+    (``quota_hold.preserve_on_edit``)."""
     with _store_errors():
+        if retry_key:
+            conn.execute("UPDATE occurrences SET schedule_key=?, updated_at=? WHERE id=? AND cause='retry' "
+                         "AND schedule_key<>?", (retry_key, _now(), occ_id, retry_key))
         conn.execute("UPDATE occurrences SET state='held', hold_reason=?, not_before=?, updated_at=? "
                      "WHERE id=? AND state IN ('due','held') AND (hold_reason IS NOT ? OR not_before IS NOT ?)",
                      (reason, until, _now(), occ_id, reason, until))

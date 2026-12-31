@@ -3925,9 +3925,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
                             rerun=finished and not said["finished"])
         if taken and at == slots.next_at:
             if quota:
-                occurrence_store.set_hold(conn, taken, "quota", max(quota, at))
-                if cause == "retry" and slots.key_stamped:  # an edit keeps the instant (quota_hold.preserve_on_edit)
-                    conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=? AND cause='retry'", (slots.key, taken))
+                occurrence_store.set_hold(conn, taken, "quota", max(quota, at), retry_key=job.get("quota_hold_cron_expr"))
             elif cause == "retry":
                 occurrence_store.set_hold(conn, taken, "unreachable", at)
             else:

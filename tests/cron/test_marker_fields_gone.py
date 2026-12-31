@@ -146,8 +146,17 @@ def _live_under_a_newer_attempt(monkeypatch, jid, attempt):
     monkeypatch.setattr(executions, '_owner_is_live', lambda pid, *_: pid == 4242)
 
 
-@pytest.mark.parametrize('case', ['none', 'handoff_pending', 'manual_run_at', 'restart_requeue', 'other owner',
-                                  'other slot', 'other source', 'live owner', 'one-shot'])
+REFUSALS = {  # what the boot finds beside the claim, by case
+    'handoff_pending': lambda home, mp, jid, attempt: executions.mark_execution_handoff_pending(attempt),
+    'manual_run_at': lambda home, mp, jid, attempt: _set_field(jid, 'manual_run_at', '2026-12-28T08:30:00+00:00'),
+    'restart_requeue': lambda home, mp, jid, attempt: _set_field(
+        jid, 'restart_requeue', {'at': SLOT, 'reason': 'drain'}),
+    'other owner': lambda home, mp, jid, attempt: _other_owner(home, jid),
+    'live owner': lambda home, mp, jid, attempt: _live_under_a_newer_attempt(mp, jid, attempt),
+}
+
+
+@pytest.mark.parametrize('case', ['none', *REFUSALS, 'other slot', 'other source', 'one-shot'])
 def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch, pages, case):
     """Each refusal releases the claim and pages, and does not put the slot back. 'none' is the control."""
     _switch(home, 'on')
@@ -156,16 +165,7 @@ def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch,
     assert _dispatch() == [jid]
     attempt = _die_after_claim(monkeypatch, jid, source='external' if case == 'other source' else 'builtin',
                                instant='2026-12-27T09:00:00+00:00' if case == 'other slot' else SLOT)
-    if case == 'handoff_pending':
-        assert executions.mark_execution_handoff_pending(attempt)
-    elif case == 'manual_run_at':
-        _set_field(jid, case, '2026-12-28T08:30:00+00:00')
-    elif case == 'restart_requeue':
-        _set_field(jid, case, {'at': clock['now'].isoformat(), 'reason': 'drain'})
-    elif case == 'other owner':
-        _other_owner(home, jid)
-    elif case == 'live owner':
-        _live_under_a_newer_attempt(monkeypatch, jid, attempt)
+    REFUSALS.get(case, lambda *_: None)(home, monkeypatch, jid, attempt)
     ahead = jobs.get_job(jid)['next_run_at']
     restored = []
     monkeypatch.setattr(shutdown_replay.logger, 'warning', lambda text, *a: restored.append('.unstarted ' in text))
