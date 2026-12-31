@@ -924,14 +924,14 @@ def test_a_send_back_s_own_target_wins_over_an_earlier_record(conn, payload, wan
     assert end == ("changes_requested", *want, "c" * 40 if want == (11, HEAD) else None, 1)   # a base goes with its head
 
 
-@pytest.mark.parametrize("pr", [False, 0, "", [], 11, "hermes-home#11", f"{OWN} {OTHER}"])
+@pytest.mark.parametrize("pr", [None, False, 0, "", [], 11, "hermes-home#11", f"{OWN} {OTHER}"])
 def test_an_approval_with_a_pr_nobody_can_read_has_no_head(conn, pr):
     kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD, pr=pr))
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, None)]
 
 
-def test_an_approval_with_a_null_pr_is_for_the_card_as_one_with_none(conn):
-    kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD, pr=None))
+def test_an_approval_with_no_pr_key_is_for_the_card(conn):
+    kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD))
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, HEAD)]
 
 
@@ -1137,7 +1137,7 @@ def test_a_verdict_is_read_from_the_comment_as_it_is_stored(conn, operator):
     assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", 11, HEAD)]
 
 
-# Which PR a send-back judged, from one GitHub read.
+# Which PR a send-back judged. GitHub is asked for a head its record does not give in full.
 
 @pytest.fixture
 def github(monkeypatch):
@@ -1170,6 +1170,10 @@ LIVE = f"{11:040x}"   # the head of #11 on GitHub now
     ([[OWN, f"{ELSEWHERE}#11"]], {}, "hermes-agent#11: fix x", f"{ELSEWHERE}#11"),
     ([[OWN]], {}, f"Regression in https://github.com/{ELSEWHERE}/pull/11", None),
     ([[OWN]], {}, f"Regression in {ELSEWHERE}#11", None),
+    ([[OWN]], {}, "Regression in PR#12", None),
+    ([[OWN]], {}, "Regression in pull/12", None),
+    ([[OWN]], {}, "PR #11 broke what PR #12 fixed", 11),
+    ([[OWN]], {}, "finding #2: land it after hermes-home#12", 11),   # a related PR, as reasons name one
 ])
 @pytest.mark.parametrize("mode", ["off", "shadow"])
 def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, handed, extra, reason, want):
@@ -1188,17 +1192,22 @@ def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, 
         assert "pr" not in said
         return
     repo, number = want.split("#") if isinstance(want, str) else (REPO, want)
-    # GitHub has another head by now: the event keeps the one the record says was read, and no base is known for it
+    # GitHub has another head by now: the event keeps the one the record says was read
     assert (said["pr"], said["head_sha"], said.get("base_sha")) == (f"{repo}#{number}", HEAD, None)
-    assert github == [f"repos/{repo}/pulls/{number}"]
+    assert github == []
     if mode == "shadow":
         assert _ends(conn)[-1][:4] == ("changes_requested", int(number), HEAD, None)
 
 
 @pytest.mark.parametrize("record, head, base", [
-    ({"head_sha": "n/a: not read"}, LIVE, BASE),
-    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, LIVE, BASE),   # a base alone is of no known diff
-    ({"head_sha": LIVE}, LIVE, BASE),
+    # GitHub's base is not the base the reviewer saw: with none in the record there is none
+    ({"head_sha": "n/a: not read"}, LIVE, None),
+    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, LIVE, None),   # a base alone is of no known diff
+    ({"head_sha": LIVE}, LIVE, None),
+    ({"head_sha": LIVE[:39]}, LIVE, None),
+    ({"head_sha": LIVE[:39], "base_sha": "c" * 40}, LIVE, "c" * 40),
+    ({"head_sha": "DEADBEE"}, None, None),                               # pushed since: nobody read the head of now
+    ({"head_sha": "deadbee", "base_sha": "c" * 40}, None, None),
     ({"head_sha": LIVE, "base_sha": "c" * 40}, LIVE, "c" * 40),          # the base branch has moved on since
     ({"head_sha": HEAD, "base_sha": "c" * 40}, HEAD, "c" * 40),
     ({"head_sha": HEAD}, HEAD, None),                                    # and the PR too
@@ -1214,7 +1223,7 @@ def test_a_send_back_records_the_diff_its_reviewer_read(conn, github, record, he
     ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run, coverage=json.dumps(said) if inline else None)
     assert ok, why
     event = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
-    assert (event["pr"], event["head_sha"], event.get("base_sha")) == (OWN, head, base)
+    assert (event["pr"], event.get("head_sha"), event.get("base_sha")) == (OWN, head, base)
     assert _ends(conn) == [("changes_requested", 11, head, base, 1)]
 
 
@@ -1233,11 +1242,12 @@ def test_a_send_back_that_names_no_pr_is_not_about_a_merged_one(home, conn, gith
     assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1].lower() == f"{REPO}#{want}".lower()
 
 
-def test_a_head_of_a_pr_nobody_named_does_not_replace_the_one_that_was_read(conn, github, monkeypatch):
+@pytest.mark.parametrize("read, want", [(HEAD, None), ("deadbee", None), (LIVE[:39], LIVE)])
+def test_a_head_of_a_pr_nobody_named_does_not_replace_the_one_that_was_read(conn, github, monkeypatch, read, want):
     monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: LIVE)
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
-    _send_back(conn, tid)
-    assert "head_sha" not in [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    _send_back(conn, tid, {"head_sha": read})
+    assert [e.payload.get("head_sha") for e in kb.list_events(conn, tid) if e.kind == "changes_requested"] == [want]
 
 
 @pytest.mark.parametrize("claimer, how, proof", [
@@ -1273,42 +1283,33 @@ def test_a_send_back_names_the_pr_of_the_record_its_run_posted(conn, github):
     assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"] == [OWN]
 
 
-@pytest.mark.parametrize("fault", ["several PRs", "gh down", "not a PR"])
-def test_a_send_back_whose_diff_is_not_known_names_none(conn, github, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["several PRs", "gh down", "not a PR", "raises"])
+def test_a_send_back_names_only_what_is_known_of_its_diff(conn, github, monkeypatch, fault):
     from hermes_cli import kanban_handback_head as hh
 
     monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: HEAD)
     if fault != "several PRs":
-        monkeypatch.setattr(hh, "_gh", lambda args: ("", "gh rc=1") if fault == "gh down" else ("[1]", ""))
+        def gh(args):
+            if fault == "raises":
+                raise OSError("no gh")
+            return ("", "gh rc=1") if fault == "gh down" else ("[1]", "")
+        monkeypatch.setattr(hh, "_gh", gh)
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER] if fault == "several PRs" else [OWN]})
     _send_back(conn, tid, {"head_sha": HEAD if fault == "several PRs" else "n/a: not read"})
     said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
-    assert not {"pr", "base_sha"} & set(said) and said.get("head_sha") == (HEAD if fault == "several PRs" else None)
+    assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (
+        (None, HEAD, None) if fault == "several PRs" else (OWN, None, None))
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])
 @pytest.mark.parametrize("base", ["c" * 40, None])
-@pytest.mark.parametrize("fault", ["gh down", "not a PR", "raises"])
-def test_a_send_back_keeps_the_diff_its_record_names_when_github_does_not_answer(home, conn, github, monkeypatch, mode,
-                                                                                base, fault):
-    from hermes_cli import kanban_handback_head as hh
-
-    def gh(args):
-        if fault == "raises":
-            raise OSError("no gh")
-        return ("", "gh rc=1") if fault == "gh down" else ("[1]", "")
+def test_a_send_back_whose_record_names_the_head_does_not_ask_github(home, conn, github, mode, base):
     rec.switch(home, reviews=mode)
-    monkeypatch.setattr(hh, "_gh", gh)
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    github.clear()
     _send_back(conn, tid, {"pr": OTHER, **({"base_sha": base} if base else {})})
     said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
     assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (OTHER, HEAD, base)
-
-
-def test_a_send_back_whose_record_names_the_whole_diff_does_not_ask_github(conn, github):
-    tid = _in_review(conn, metadata={"pr_urls": [OWN]})
-    github.clear()
-    _send_back(conn, tid, {"pr": OWN, "base_sha": "c" * 40})
     assert github == []
 
 

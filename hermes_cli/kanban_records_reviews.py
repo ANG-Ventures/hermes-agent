@@ -27,6 +27,7 @@ from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
+from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
 
 APPROVED, CHANGES_REQUESTED, WITHDRAWN = "approved", "changes_requested", "withdrawn"
 BLOCKS = ("blocked", "block_loop_detected", "dependency_wait")
@@ -44,6 +45,7 @@ _PROSE = re.compile(r"\b(?:CHANGES[-_ ]REQUESTED|REQUEST[-_ ]CHANGES)\b")
 _LEADS = re.compile(r"[\s>*_#`~+\-]*(?:(?i:verdict)\s*[:=]\s*[*_`]*\s*)?(?:CHANGES[-_ ](?:REQUESTED|NEEDED)|"
                     r"REQUEST[-_ ]CHANGES|REJECT(?:ED)?|BLOCK(?:ED)?)\b")
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
+_SHORT_SHA = re.compile(HEAD_SHA_PATTERN)
 
 
 @dataclass(frozen=True)
@@ -200,7 +202,8 @@ def _conclude(conn: sqlite3.Connection, task_id: str, cycle_id: Optional[int], o
     posted = json.dumps(record) if comment_id else "{}"
     # A base goes with the head it was read with. A producer's own words come first, else the reviewer's.
     told = [(_sha(record.get("head_sha")), record), (read, said)]
-    bases = [_sha(by.get("base_sha")) for at, by in (reversed(told) if kind == "sendback" else told) if at == head]
+    order = reversed(told) if kind == "sendback" else told
+    bases = [_sha(by.get("base_sha")) for at, by in order if head and at == head]
     record = {**record, "base_sha": next(filter(None, bases), None)}
     return _add(conn, task_id, record, verdict=CHANGES_REQUESTED if outcome == CHANGES_REQUESTED else "no_verdict",
                 head=head, by=who, proof=proof, posted=posted, pr=pr, cycle_id=cycle_id, comment_id=comment_id,
@@ -734,7 +737,8 @@ def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: 
     said = [ref for key, ref in own.items() if key in full or re.search(
         rf"(?<![\w.-])(?:PRs?|{re.escape(ref.repo.split('/')[-1])})?#{ref.number}\b|(?<![\w./-])/?pull/{ref.number}\b",
         short, re.IGNORECASE)]
-    if said or full:   # a PR of another card: not one of this card's
+    # A PR of another card is not one of this card's. ``name#12`` does not count: reasons use it for related PRs.
+    if said or full or re.search(r"(?<![\w.-])PRs?\s*#\d+\b|(?<![\w./-])/?pull/\d+\b", short, re.IGNORECASE):
         return said[0] if len(said) == 1 else None
     if rec.record_switch.mode("prs") == "on":   # as the routed reader: the refs include what the card has already landed
         rows = [row for row in prs_for_card(task_id, open_only=False, conn=conn) if row.role == IMPLEMENTS]
@@ -750,10 +754,10 @@ def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: 
 
 
 def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
-    """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event. The head and the base its
-    review record says were read stand, also when GitHub does not answer; one read fills in what it leaves out, a base
-    only for the head it belongs to (GitHub sets a PR's base sha at a push, not when the base branch moves). With no PR
-    to name, the routed head alone. A send-back never fails for it."""
+    """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event: what its review record says
+    was read. GitHub is asked for a head only when the record has no full one, and its answer counts only when it is
+    the short one the record gives. A base nobody recorded stays unset. With no PR to name, the routed head alone.
+    A send-back never fails for it."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_handback_head as hh
 
@@ -764,31 +768,23 @@ def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str,
         if not coverage_text and reader is not None:
             run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
             record = _run_record(conn, task_id, run[0])[0] if run and run[0] else {}
-        seen = _sha(record.get("head_sha"))
+        read = _sha(record.get("head_sha"), _SHORT_SHA) or ""   # whole, short, or "" for none
         ref = _send_back_pr(conn, task_id, record, reason) if reader is not None else None
         if ref is not None and reader is not None:
-            pr, base = f"{ref.repo}#{ref.number}", _sha(record.get("base_sha")) if seen else None
-            if seen:
-                known = {"pr": pr, "head_sha": seen, **({"base_sha": base} if base else {})}
-            if base:
-                return known
-            if reader is hh.read_pr:   # it also pages through the commits, and leaves the base out
-                raw, error = hh._gh([f"repos/{ref.repo}/pulls/{ref.number}"])
-                pull = {} if error else json.loads(raw)
-                tips = {side: pull[side]["sha"] for side in ("head", "base")} if pull else {}
-            else:
-                tips = reader(ref.repo, ref.number) or {}
-            if not tips.get("head"):
-                return known
-            head = seen or tips["head"]
-            base = tips.get("base") if head.lower() == tips["head"].lower() else None
-            return {"pr": pr, "head_sha": head, **({"base_sha": base} if base else {})}
+            known["pr"] = f"{ref.repo}#{ref.number}"
+            head = _sha(read) or _sha((reader(ref.repo, ref.number) or {}).get("head"), _SHORT_SHA)
+            if head and head.startswith(read):
+                known["head_sha"] = head
+                base = _sha(record.get("base_sha")) if read else None   # a base alone is of no known diff
+                if base:
+                    known["base_sha"] = base
+            return known
     except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
         kb._log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
         return known
-    head = kb._send_back_routed_head(conn, task_id)
+    routed = kb._send_back_routed_head(conn, task_id)
     # Another head than the record's: a later push, or another PR of the card. A reader then takes the record's.
-    return {"head_sha": head} if head and seen in (None, head.lower()) else {}
+    return {"head_sha": routed} if routed and routed.lower().startswith(read) else {}
 
 
 # --- pr_verdicts ----------------------------------------------------------------------------------
@@ -797,9 +793,9 @@ def _text(value: Any) -> str:
     return re.sub(r"[-\s]+", "_", str(value).strip().lower())
 
 
-def _sha(value: Any) -> Optional[str]:
+def _sha(value: Any, shape: re.Pattern = _SHA) -> Optional[str]:
     text = str(value or "").strip()
-    return text.lower() if _SHA.fullmatch(text) else None
+    return text.lower() if shape.fullmatch(text) else None
 
 
 def _machine(record: dict) -> bool:
@@ -913,7 +909,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
             record, verdict = posted.record, _verdict(posted.record)
             pr, head = _pr(record), _sha(record.get("head_sha"))
             if verdict == "approve" and (
-                    record.get("pr") is not None and pr[1] is None   # a PR nobody can read: it must not permit the card's others
+                    "pr" in record and pr[1] is None   # a PR nobody can read: it must not permit the card's others
                     or comment.holds or pr in held or held and (None, None) in (pr, *held)):
                 head = None   # nor may an approval permit what its own comment holds
             _add(conn, task_id, record, verdict=verdict, head=head, posted=posted.text, pr=pr, **common)
