@@ -1,23 +1,21 @@
 """How long one ``mark_job_run`` holds ``cron/.jobs.lock``, with cron overrides unset and with ``only``.
 
-    python evals/cron_lock_hold_bench.py [--seed <cron dir>]
+    python evals/cron_lock_hold_bench.py [--seed <HERMES_HOME>]
 
 48 samples per mode (order 0, only, only, 0; two processes of 12 marks each contend for the lock per round), on
-a scratch copy that is deleted afterwards. A hold runs from the flock being granted to its release, the wait is
-not in it. Without ``--seed`` the store is synthetic (940 jobs, 1.5 KB prompts). With it, jobs.json and
-runtime_state.db of that directory are copied, the database through SQLite's backup; the directory is only read.
+a scratch store that is deleted afterwards. A hold runs from the flock being granted to its release, the wait is
+not in it. Without ``--seed`` the store is synthetic (940 jobs, 1.5 KB prompts). With it, the cron store of that
+home is copied once (``cron.store_pair.capture``, which holds its jobs lock while it copies) and only the copy
+is written.
 In every round 20 jobs are paused and each marked job has a changed model, so ``only`` has records to apply.
 Exit 1 when the median hold with ``only`` is over twice the one without.
 """
 
 import argparse
-import contextlib
 import fcntl
-import json
 import multiprocessing as mp
 import os
 import shutil
-import sqlite3
 import statistics
 import sys
 import tempfile
@@ -30,29 +28,18 @@ ROUNDS = ("0", "only", "only", "0")
 PROCESSES, MARKS, PAUSED, SYNTHETIC_JOBS = 2, 12, 20, 940
 
 
-def synthetic_store(cron_dir: Path) -> None:
-    cron_dir.mkdir()
-    jobs = [{
+def synthetic_store(home: Path) -> None:
+    set_mode(home, "0")
+    from cron import jobs
+
+    jobs.save_jobs([{
         "id": f"{i:012x}", "name": f"bench {i}", "prompt": f"job {i} " + "lorem ipsum " * 125, "skills": [],
         "skill": None, "model": "model-a", "provider": "prov-a", "base_url": None, "script": None, "no_agent": False,
         "schedule": {"kind": "interval", "minutes": 5, "display": "every 5m"}, "schedule_display": "every 5m",
         "repeat": {"times": None}, "enabled": True, "state": "scheduled", "paused_at": None, "paused_reason": None,
         "created_at": "2026-10-01T00:00:00-07:00", "deliver": "local", "origin": None,
         "last_run_at": "2026-10-01T00:00:00-07:00", "last_status": "ok",
-    } for i in range(SYNTHETIC_JOBS)]
-    (cron_dir / "jobs.json").write_text(json.dumps({"jobs": jobs}, indent=2))
-
-
-def copy_store(seed: Path, cron_dir: Path) -> None:
-    cron_dir.mkdir()
-    for name in ("jobs.json", "jobs.runtime.json", "retired.json"):
-        if (seed / name).exists():
-            shutil.copy2(seed / name, cron_dir / name)
-    if (seed / "runtime_state.db").exists():
-        with contextlib.closing(sqlite3.connect(f"{(seed / 'runtime_state.db').resolve().as_uri()}?mode=ro",
-                                                uri=True)) as src, \
-                contextlib.closing(sqlite3.connect(cron_dir / "runtime_state.db")) as dst:
-            src.backup(dst)
+    } for i in range(SYNTHETIC_JOBS)])
 
 
 def set_mode(home: Path, mode: str) -> None:
@@ -120,7 +107,7 @@ def bench_round(mode: str, seed: Path | None) -> tuple[list[int], list[float]]:
     ctx = mp.get_context("spawn")
     with tempfile.TemporaryDirectory(prefix="cron-lock-hold-") as tmp:
         home = Path(tmp)
-        copy_store(seed, home / "cron") if seed else synthetic_store(home / "cron")
+        shutil.copytree(seed, home / "cron") if seed else synthetic_store(home)
         (home / ".env").write_text("HERMES_CRON_DEFINITIONS_ONLY=1\n"
                                    + (f"HERMES_CRON_OVERRIDES={mode}\n" if mode != "0" else ""))
         set_mode(home, mode)
@@ -138,13 +125,19 @@ def bench_round(mode: str, seed: Path | None) -> tuple[list[int], list[float]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--seed", type=Path, help="cron directory to copy (only read)")
+    parser.add_argument("--seed", type=Path, help="home whose cron store to copy")
     args = parser.parse_args()
     samples: dict[str, list[float]] = {"0": [], "only": []}
-    for mode in ROUNDS:
-        pids, holds = bench_round(mode, args.seed)
-        samples[mode] += holds
-        print(f"round overrides={mode} pids={pids} ms={[round(h, 2) for h in holds]}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="cron-lock-hold-seed-") as tmp:
+        seed = Path(tmp, "cron") if args.seed else None
+        if seed:
+            from cron.store_pair import capture
+
+            assert capture(args.seed, seed), f"no cron store in {args.seed}"
+        for mode in ROUNDS:
+            pids, holds = bench_round(mode, seed)
+            samples[mode] += holds
+            print(f"round overrides={mode} pids={pids} ms={[round(h, 2) for h in holds]}", flush=True)
     print("\noverrides  n   median ms  p95 ms   max ms")
     for mode, holds in samples.items():
         p95 = statistics.quantiles(holds, n=20)[-1]
