@@ -451,13 +451,18 @@ class DiscordStandin(StandinServer):
         return 200, msg
 
     def _r_history(self, p: dict[str, Any]) -> tuple[int, Any]:
-        rows = [m for m in self.messages.values() if m["channel_id"] == p["channel_id"]]
-        rows.sort(key=lambda m: int(m["id"]), reverse=True)
-        if p.get("after"):
-            rows = [m for m in rows if int(m["id"]) > int(p["after"])]
+        """Get Channel Messages: an array from newest to oldest. ``after`` gives the ``limit`` messages directly
+        AFTER that id (the oldest ones past it), which is what discord.py's forward paging relies on
+        (``Messageable.history``: the newest id of a page is the next ``after``); ``before`` and no cursor give
+        the newest ``limit``. A page holds at most 100."""
+        rows = sorted((m for m in self.messages.values() if m["channel_id"] == p["channel_id"]),
+                      key=lambda m: int(m["id"]))
+        limit = min(int(p.get("limit") or 50), 100)
         if p.get("before"):
             rows = [m for m in rows if int(m["id"]) < int(p["before"])]
-        return 200, rows[: int(p.get("limit") or 50)]
+        if p.get("after"):
+            rows = [m for m in rows if int(m["id"]) > int(p["after"])][:limit]
+        return 200, rows[-limit:][::-1]
 
     def _r_typing(self, p: dict[str, Any]) -> tuple[int, Any]:
         return (204, None) if p["channel_id"] in self.channels else self._unknown_channel()

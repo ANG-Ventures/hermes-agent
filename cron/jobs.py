@@ -51,7 +51,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, skew_cuts, store_health
+from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -6700,7 +6700,7 @@ def _record_run_outcome(
         # failure wins); the recency window is the consumer's call.
         older = job.get("last_failure")
         stamp: dict[str, Any] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
-        if status == "unknown" and isinstance(older, dict):
+        if script_outcome_records.is_recovery_stamp(job) and isinstance(older, dict):
             # Provisional: correct_counted_run_outcome gives the older stamp back if the run did not fail.
             stamp["older"] = {k: v for k, v in older.items() if k != "older"}
         job["last_failure"] = stamp
@@ -6882,9 +6882,10 @@ def correct_counted_run_outcome(
     ``unknown``/interrupted) with the run's real outcome (t_854cd586). Only status, error and
     streak fields change: ``repeat.completed``, ``next_run_at`` and the claims were advanced by
     that first call and must not advance twice. The failure the first call counted is undone; a declared
-    findings exit is not one (``_record_run_outcome``), so it counts none in its place."""
+    findings exit and a deferred run (rc 76) are none (``_record_run_outcome``), so they count none in its place."""
     def apply(jobs, _i, job):
-        failed = not success and not is_declared_findings_exit(job, error)
+        deferred = not success and is_deferred_exit(error, running_outcome(job, error))
+        failed = not success and not deferred and not is_declared_findings_exit(job, error)
         prior_failure = job.get("last_status") not in ("ok", "delivery_failed")
         streak = int(job.get("failure_streak") or 0)
         if prior_failure and streak > 0:
@@ -6895,10 +6896,10 @@ def correct_counted_run_outcome(
             real = {"at": last_run_at, "detail": persisted_error(error) or "run failed"}
             job["last_failure"] = real if failed else stamp.get("older")
         job["last_run_at"] = last_run_at
-        job["last_status"] = "ok" if success else "error"
+        job["last_status"] = "ok" if success else ("deferred" if deferred else "error")
         job["last_error"] = None if success else persisted_error(error)
-        job["error_repeat_streak"] = 0 if success else 1
-        job["failure_streak"] = streak + 1 if failed else 0
+        job["error_repeat_streak"] = 0 if success or deferred else 1
+        job["failure_streak"] = streak + 1 if failed else (streak if deferred else 0)
         run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)

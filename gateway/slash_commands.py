@@ -1196,7 +1196,7 @@ class GatewaySlashCommandsMixin(
         if executing_admission.get() or not any_mutes():
             return False
         # The voice-mode key: mute, like voice, belongs to the bot that received the chat.
-        return event_muted(event, self._voice_key_for_source(event.source))
+        return event_muted(event, self._voice_key_for_source(event.source), self._delivery_adapter_for(event.source))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _handle_voice_command(self, event: MessageEvent) -> str:
         """Handle /voice [on|off|tts|channel|leave|status] command."""
