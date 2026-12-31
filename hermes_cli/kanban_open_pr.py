@@ -156,7 +156,7 @@ NOT_FOUND = "NOT_FOUND"
 
 def query_pr_state(repo: str, number: int, env: Optional[dict] = None,
                    timeout: float = QUERY_TIMEOUT_SECONDS) -> Optional[dict]:
-    """REST PR state: ``{"state": OPEN|CLOSED|MERGED|NOT_FOUND}`` or None.
+    """REST PR state: ``{"state": OPEN|CLOSED|MERGED|NOT_FOUND}`` (``merged_at`` too when MERGED) or None.
 
     Unlike :func:`kanban_pr_gate.query_pr` this separates a definite 404
     (``NOT_FOUND``: the ref names no PR, e.g. an upstream number qualified with
@@ -187,6 +187,8 @@ def query_pr_state(repo: str, number: int, env: Optional[dict] = None,
     out = {"state": "MERGED" if payload.get("merged_at") else str(payload["state"]).upper()}
     if out["state"] == "MERGED" and payload.get("merge_commit_sha"):
         out["merge_commit_sha"] = str(payload["merge_commit_sha"])
+    if out["state"] == "MERGED":
+        out["merged_at"] = str(payload["merged_at"])
     head = payload.get("head")
     if isinstance(head, dict) and head.get("ref"):
         out["head_ref"] = str(head["ref"])
