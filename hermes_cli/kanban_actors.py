@@ -264,6 +264,14 @@ def _typed_in_chat():
     return kb.HAND_TYPED_SLASH.get() and (kb.asked_from_gateway() or slash_surface() is not None)
 
 
+def chat_comment_note() -> str:
+    """What ``comment`` adds to its reply when a person typed it in a chat: such a comment proves no sender."""
+    if not _typed_in_chat():
+        return ""
+    return ("\nThis does not count as a ruling: the board cannot tell who typed it in a chat. To rule on the card, "
+            "tell the agent, or run `hermes kanban comment` in a terminal with the operator token.")
+
+
 def _proof(author, actor, run_id, grant_id, cron_job, ahead=None):
     from hermes_cli import kanban_db as kb, kanban_identity as ident
 

@@ -40,6 +40,7 @@ from hermes_cli.kanban_output import (
 # ``_fmt_task_line`` / ``_task_to_dict`` are defined below, not imported: the fork
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
 # fields the handlers here render (FOLLOWUP: port into kanban_output, then import).
+from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
@@ -3579,7 +3580,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
         from hermes_cli.kanban_live_comments import poster_receipt
 
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else ""))
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
     return 0
 
 

@@ -355,6 +355,9 @@ def operator_process(board, monkeypatch):
     return board
 
 
+NOT_A_RULING = 'does not count as a ruling'
+
+
 @pytest.mark.parametrize('token', ['absent', 'ok'])
 @pytest.mark.parametrize('admin', [True, False])
 def test_chat_slash_command(operator_process, monkeypatch, admin, token):
@@ -362,7 +365,7 @@ def test_chat_slash_command(operator_process, monkeypatch, admin, token):
     c, tid = operator_process
     monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
     out = kanban.run_slash(f'comment {tid} "from a chat"', session_id='chat', chat_admin=admin)
-    assert 'Comment added' in out
+    assert 'Comment added' in out and NOT_A_RULING in out
     assert last(c)[:2] == ('default', 'none')
 
 
@@ -372,17 +375,18 @@ def test_slash_command_by_surface(operator_process, monkeypatch, surface):
     from hermes_cli.kanban_slash_surface import forwarded_slash
     c, tid = operator_process
     monkeypatch.setattr(kb, '_process_is_gateway', lambda: False)
-    assert 'Comment added' in forwarded_slash(f'comment {tid} note', surface=surface)
+    out = forwarded_slash(f'comment {tid} note', surface=surface)
+    assert 'Comment added' in out and (NOT_A_RULING in out) == bool(surface)
     assert last(c)[:2] == ('default', 'none' if surface else 'gateway')
 
 
-def test_cli_child_of_the_browser(operator_process, monkeypatch):
+def test_cli_child_of_the_browser(operator_process, monkeypatch, capsys):
     from hermes_cli import kanban, kanban_actors as actors
     c, tid = operator_process
     assert actors.WEB_CHAT_ENV == kanban.WEB_CHAT_ENV
     monkeypatch.setenv(kanban.WEB_CHAT_ENV, '1')
     assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
-    assert last(c)[:2] == ('default', 'none')
+    assert last(c)[:2] == ('default', 'none') and NOT_A_RULING in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('platform', ['discord', 'api_server', 'webhook'])
