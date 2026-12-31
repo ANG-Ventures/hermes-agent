@@ -65,6 +65,7 @@ from cron.fork_ext import fallback_alert_target, fallback_notice_gate, fallback_
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
+from agent.route_reasons import failover_phrase
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
@@ -626,18 +627,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         # ``RuntimeError: HTTP 503: {"error":"no eligible sub"}`` blob. Only a recurring job
         # self-heals on the next tick; a one-shot must not be told it will retry.
         if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
-            cap = (
-                "sub pool momentarily at capacity"
-                if "pool at capacity" in lower
-                else "Claude sub pool capped (no un-capped subscription available)"
-            )
+            cap = failover_phrase("pool_pressure" if "pool at capacity" in lower else "pool_exhausted")
             retry_note = (
                 "Transient; retrying on the next scheduled tick. "
                 if _job_is_recurring(job)
                 else "Transient; this job will not retry automatically. "
             )
             return (
-                f"⚠️ Cron '{job_name}' failed: provider capacity — {cap}. "
+                f"⚠️ Cron '{job_name}' failed: {cap}. "
                 f"{retry_note}"
                 "Full details saved in cron output."
             )
