@@ -2295,8 +2295,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
-    # attrs, placement, waits: always on; a value here changes nothing (record_switch.RETIRED).
-    # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
+    # attrs, placement, waits: always on, a value here changes nothing (record_switch.RETIRED). One key per line, A to Z, so two PRs that each add a key merge without a conflict.
     "records": {
         "actors": "off",
         "attrs": "on",

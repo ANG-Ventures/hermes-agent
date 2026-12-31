@@ -7544,8 +7544,7 @@ def create_task(
                 for word, source, reason in pending_attrs:
                     _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
                 if typed_attrs:
-                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id,
-                                     creating=True, overrides=flag_overrides)
+                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id, creating=True, overrides=flag_overrides)
                 _refuse_ssh_root(conn, task_id)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
