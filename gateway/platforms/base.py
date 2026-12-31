@@ -3553,7 +3553,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         one button per choice plus "Other"; callbacks MUST resolve via
         ``approval.clarify_gateway.resolve_gateway_clarify(clarify_id, response)``, "Other" calls
         ``mark_awaiting_text(clarify_id)``. Open-ended: send the question as text (the gateway
-        text-intercept resolves the next message). Default: numbered list +
+        text-intercept resolves the next message). Default: lettered list +
         ``mark_awaiting_text``. Adapters whose prompt is a persistent card MAY define
         ``async retire_clarify_card(clarify_id, notice)``; the gateway calls it when the clarify
         ends without a click (timeout, session reset, superseding free prose)."""
@@ -3565,11 +3565,11 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             except Exception:
                 _is_multi = False
             hint = t("gateway.clarify.hint_multi") if _is_multi else t("gateway.clarify.hint_single")
-            numbered = [t("gateway.clarify.option_line", index=i, choice=choice)
-                        for i, choice in enumerate(choices, start=1)]
-            text = "\n".join([t("gateway.clarify.question", question=question), "", *numbered, "", hint])
             # Text fallback: let the gateway intercept capture the typed reply.
-            from approval.clarify_gateway import mark_awaiting_text
+            from approval.clarify_gateway import mark_awaiting_text, option_mark
+            listed = [t("gateway.clarify.option_line", index=option_mark(i, _is_multi), choice=choice)
+                      for i, choice in enumerate(choices)]
+            text = "\n".join([t("gateway.clarify.question", question=question), "", *listed, "", hint])
             mark_awaiting_text(clarify_id)
         else:
             text = t("gateway.clarify.question", question=question)

@@ -230,7 +230,7 @@ def test_only_web_addresses_reach_the_page(client, home, url):
 
 @pytest.mark.parametrize("choices, says", [
     (["A: only if idle", "Middle: 15 minutes", "Don't build it; keep the list"], ["A", "Middle", "Don't build it"]),
-    (["Yes, now", "Yes, later"], ["option 1", "option 2"]),
+    (["Yes, now", "Yes, later"], ["option A", "option B"]),
     (["Stuffy", "Keep Stale Air"], ["Stuffy", "Keep Stale Air"]),
 ])
 def test_every_option_has_a_short_distinct_spoken_answer(choices, says):

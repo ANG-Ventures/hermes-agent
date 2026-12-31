@@ -12589,18 +12589,6 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     return swaps, last_in_review
 
 
-def _review_swaps(conn: sqlite3.Connection, task_id: str) -> list:
-    """Legacy swap history, or the one reviewer still recorded by the cycle."""
-    return _review_answer(task_id, "swaps", lambda: _review_cycle_scan(conn, task_id)[0] or [],
-                          lambda: _cycle_reviewers(conn, task_id))
-
-
-def _cycle_reviewers(conn, task_id):
-    # Handovers replace the reviewer in place. Only the current name is actionable.
-    reviewer = _nonblank_str(_row_get(_last_cycle(conn, task_id), "reviewer"))
-    return [reviewer] if reviewer else []
-
-
 def landing_policy_knob(name: str) -> Optional[str]:
     """One knob of hermes-home ``config/landing-policy.json`` (Forge L0 kill switches), or None. Missing file /
     key / unreadable = None (off). ``KANBAN_LANDING_POLICY`` overrides the path (tests); inside pytest with no
@@ -16799,7 +16787,7 @@ def _event_reviewer(conn, task_id):
     reviewer is missing/blank/malformed.
 
     An operator reassignment made while that review cycle was still open (see
-    :func:`_review_swaps`) is the reviewer of record instead (SB-K key
+    :func:`_review_cycle_scan`) is the reviewer of record instead (SB-K key
     766baef3760b): the live assignee and the recorded reviewer must not diverge."""
     event = _latest_event(conn, task_id, "review_requested")
     if event is None:
@@ -17490,13 +17478,19 @@ def _sendback_payload_error(payload: Any) -> Optional[str]:
     return None
 
 
-def _review_cycle_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
+def _reviews_the_cycle(conn: sqlite3.Connection, task_id: str, name: Optional[str]) -> bool:
+    """Is ``name`` a reviewer of the latest review cycle? The record keeps only the current one: a handover replaces it
+    in place. Shadow compares this answer, which routes the card, not the two lists of names (t_5a2157db)."""
+    return _review_answer(
+        task_id, "is_reviewer", lambda: name in _event_reviewers(conn, task_id),
+        lambda: name is not None and name == _nonblank_str(_row_get(_last_cycle(conn, task_id), "reviewer")))
+
+
+def _event_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
     """Every reviewer of the latest review cycle: the newest ``review_requested`` reviewer plus each reviewer swap
-    made while that cycle was open (:func:`_review_swaps`). A reassignment after the card left review is an
+    made while that cycle was open (:func:`_review_cycle_scan`). A reassignment after the card left review is an
     operator's explicit choice and is not in the set (d3eaed71c036)."""
-    out = set(_review_swaps(conn, task_id))
-    if record_switch.mode("reviews") == "on":
-        return out
+    out = set(_review_cycle_scan(conn, task_id)[0] or ())
     rr = _latest_event(conn, task_id, "review_requested")
     if rr is None:
         return set()
@@ -17627,7 +17621,7 @@ def request_sendback(
             # Any other worker's name stands, as it does with a known implementer.
             if (implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id)
                     and (not is_worker_assignee(row["assignee"])
-                         or row["assignee"] in _review_cycle_reviewers(conn, task_id)
+                         or _reviews_the_cycle(conn, task_id, row["assignee"])
                          and (_krv.assignment_stamp(conn, task_id) or _krv.assignment_stamp(conn, task_id) is None
                               and _cycle_resume(conn, task_id) == "review"))):
                 return False, _missing_implementer(conn, task_id)
@@ -17635,7 +17629,7 @@ def request_sendback(
             if implementer is not None:
                 extra["implementer"] = implementer
                 if (row["assignee"] != implementer and _assignment_in_review(conn, task_id)
-                        and row["assignee"] in _review_cycle_reviewers(conn, task_id)):
+                        and _reviews_the_cycle(conn, task_id, row["assignee"])):
                     cur = conn.execute(
                         "UPDATE tasks SET assignee = ? WHERE id = ? AND status = ?",
                         (implementer, task_id, status),

@@ -810,12 +810,12 @@ Both settings are read when the gateway starts.
 
 ## Clarify Questions (Multi-Select)
 
-When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a numbered prompt (or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
+When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a lettered prompt (numbered for multi-select; or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
 
 - **Messaging platforms** — the prompt says "Multiple selections allowed"; reply with the numbers separated by commas or spaces (e.g. `1, 3`), the option text, or your own free-form answer.
 - **Classic CLI / TUI** — multi-select renders as checkboxes: **Space** toggles an option, **Enter** submits the selection.
 
-Single-select prompts behave as before: pick one option by number, button, or text, or type your own answer via the "Other" path.
+Single-select prompts behave as before: pick one option by letter, number, button, or text, or type your own answer via the "Other" path.
 
 ## Tool Progress Notifications
 
