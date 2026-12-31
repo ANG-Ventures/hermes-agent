@@ -365,7 +365,8 @@ def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed
 
 class _Row(NamedTuple):
     """A PR the card implements or did. ``since`` is the earliest it can have had the PR: a hand-back is recorded at its
-    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs."""
+    end, so its PR counts from the start of its run. ``pr-link`` gives the card the PR when it runs. ``given`` is when it
+    got the PR: a rebuilt row has the start of the run as ``created_at``, and the hand-back was at the run's end."""
     pr: tuple
     given: int
     since: int
@@ -375,7 +376,8 @@ class _Row(NamedTuple):
 
 def _history(c, tid):
     return [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
-        """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
+        """SELECT p.repo,p.number,CASE WHEN p.created_at<=r.started_at THEN coalesce(r.ended_at,p.created_at)
+                  ELSE p.created_at END,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
                   p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements'""", (tid,))]
@@ -414,10 +416,12 @@ def _spent(rows, at, target):
     about = _had(others, at)
     for row in about:   # grows
         if row.pr not in merged:
-            later = [r for r in others if r not in about and row.ended is not None and r.given >= row.ended]
+            later = [r for r in others if r != row and row.ended is not None and r.given >= row.ended]
             if not later:
                 return set()
-            about.append(min(later, key=lambda r: r.given))
+            following = min(later, key=lambda r: r.given)
+            if following not in about:   # two PRs that left can have the same next one
+                about.append(following)
     last = max((merged[row.pr] for row in about if row.pr in merged), default=None)
     return set() if last is None else {row.pr for row in rows} - {row.pr for row in rows if row.since <= last}
 
