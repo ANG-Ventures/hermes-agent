@@ -294,7 +294,8 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
                 (SELECT 1 FROM main.card_prs WHERE task_id=? AND role='implements' AND repo=? AND number=?)))""",
             (*target, replay[1], head is not None, *source, replay[0], replay[0], *target)).fetchone():
         return None
-    if head is None and _alter(c, db, source, target, changed, to_head=None, set_by=by, proof=proof):
+    if head is None and _alter(c, db, source, target, changed, rebuilt=not replay and proof != 'rebuilt',
+                                to_head=None, set_by=by, proof=proof):
         return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
@@ -302,12 +303,12 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
     return done.lastrowid if done.rowcount else None
 
 
-def _alter(c, db, source, target, changed, **new):
-    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was. A live
-    declaration (``proof``) changes a rebuilt one too: an undo of the rebuild must then leave it."""
+def _alter(c, db, source, target, changed, *, rebuilt=False, **new):
+    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was.
+    ``rebuilt``: or the one a rebuild made. A new declaration takes that over, so an undo of the rebuild leaves it."""
     was = c.execute(f"SELECT * FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
                     "AND to_number=? AND ended_at IS NULL AND (to_head IS NOT NULL OR (proof='rebuilt' AND ?))",
-                    (*source, *target, new.get('proof', 'rebuilt') != 'rebuilt')).fetchone()
+                    (*source, *target, rebuilt)).fetchone()
     if was is None:
         return False
     c.execute(f"UPDATE {db}.pr_links SET {','.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), was['id']))
@@ -384,7 +385,7 @@ def declarer(c, row, by, proof):
     was proven only when ``records.actors`` is not off; the event of :func:`record_comment` always does."""
     tid = row['task_id']
     # First: an operator who claimed a review writes with that run's id.
-    if proof == 'operator' or c.execute(
+    if proof == 'operator' or proof in ('unverified', 'worker_run') and c.execute(   # not a cron job's line
             "SELECT 1 FROM task_events WHERE task_id=? AND kind='link_declared' AND json_valid(payload) "
             "AND json_extract(payload,'$.comment_id')=? AND json_extract(payload,'$.by')=?",
             (tid, row['id'], by)).fetchone():

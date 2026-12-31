@@ -737,3 +737,29 @@ def test_an_ended_explicit_line_does_not_take_over_a_newer_wait(home, monkeypatc
         c.commit()
         _give(tid, 12)
         assert not state.links(REPO, 11)
+
+
+def test_a_cron_jobs_line_is_not_the_operators_later(home):
+    """The hook runs before the comment gets its cron receipt, so it can take the job for the operator."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='cron')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        c.execute("UPDATE task_comments SET cron_job='nightly'")
+        c.commit()
+        _give(tid, 11)
+        assert not _links(c)
+
+
+@pytest.mark.parametrize('token, holds', [('ok', True), ('absent', False)])
+def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, monkeypatch, token, holds):
+    """`apollo/operator` signs one merge-hold in fourteen; those got no row."""
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: token)
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='alias')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: read first')
+        assert bool(held()) is holds
+        kb.add_comment(c, tid, 'apollo (subagent)', 'merge-hold: release')
+        assert bool(held()) is holds
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
+        assert not held()

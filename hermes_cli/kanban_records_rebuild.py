@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_cli import kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -89,7 +89,7 @@ def _author(c, row):
     if by.startswith('unverified:'):
         return by, 'unverified', None
     # A dashboard display name can be identical to an operator label.
-    if is_operator_label(by):
+    if is_operator_label(by) or kanban_actors.resolve(by).operator and row.get('actor_proof') == 'token':
         return by, 'operator' if row.get('actor_proof') in ('gateway', 'token') else 'unverified', None
     return by, 'machine', None
 

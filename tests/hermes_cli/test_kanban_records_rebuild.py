@@ -1329,6 +1329,12 @@ def test_rebuild_keeps_an_explicit_line_after_it_ended_the_inferred_link(board):
 def test_undo_leaves_a_link_declared_after_the_rebuild(board):
     c, tid = board
     _explicit(c, tid)
+    before = [tuple(r) for r in c.execute('SELECT * FROM pr_links')]
+    assert rebuild('--apply') == 0
+    with kb.write_txn(c):   # a repeated delivery reads the old lines again: no new declaration
+        state.link_declared(c, tid)
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT * FROM pr_links')] == before
     assert rebuild('--apply') == 0
     with kb.write_txn(c):
         state._link(c, ('ang-ventures/hermes-agent', 11), ('ang-ventures/hermes-agent', 12), 'apollo', 'operator')
