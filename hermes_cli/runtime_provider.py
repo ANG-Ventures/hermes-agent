@@ -25,6 +25,7 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
     AUTH_TYPE_OAUTH, CredentialPool, PooledCredential, _is_manual_source, credential_pool_matches_provider,
     custom_provider_pool_key_candidates, load_pool,
 )
+from agent.command_token_source import materialize_probe_api_key
 from agent.secret_scope import get_secret_str
 from hermes_cli.runtime_readiness import runtime_has_credentials
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
@@ -35,7 +36,7 @@ from hermes_cli.auth import (  # resolve_external_process_provider_credentials i
     resolve_external_process_provider_credentials,
     has_usable_secret, is_actual_local_base_url, looks_like_openrouter_key, normalize_actual_base_url,
 )
-from hermes_cli.auth_declared_providers import provider_env_base_url
+from hermes_cli.auth_declared_providers import POOLED_KEY_STAYS_ON_ROW, provider_env_base_url
 from hermes_cli import config as _config_mod
 from hermes_cli import models as _models  # attribute access keeps ``hermes_cli.models.<name>`` patches effective
 from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
@@ -1244,6 +1245,47 @@ def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], t
     return _runtime("anthropic", "anthropic_messages", base_url, token, source="env", requested_provider=requested_provider)
 
 
+def _unpooled_key_base_url(provider: str, model_cfg: dict[str, Any], creds: dict[str, Any]) -> str:
+    """Endpoint of an API-key provider's key that no pool row holds: ``model.base_url`` when the configured provider
+    matches (e.g. api.minimaxi.com China endpoint), unless it only repeats the registry default, which must not
+    outrank the URL the key itself selects (an ``sk-kimi-`` key)."""
+    configured, own = _config_base_url_for_provider(model_cfg, provider), creds.get("base_url", "").rstrip("/")
+    default = (PROVIDER_REGISTRY[provider].inference_base_url or "").rstrip("/")
+    if configured == default and provider not in POOLED_KEY_STAYS_ON_ROW:
+        configured = own or configured
+    return _actual_url(provider, configured or own)
+
+
+def listing_credentials(provider: str, creds: dict[str, Any], model_cfg: dict[str, Any]) -> tuple[str, str]:
+    """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends for ``creds["api_key"]``."""
+    if provider not in PROVIDER_REGISTRY:  # a ``providers.<id>`` entry: its own key and URL
+        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+    key = str(creds.get("api_key") or "").strip()
+    pool = _optional_runtime_pool(provider) if key else None
+    rows = (pool.peek(), *pool.entries()) if pool is not None else ()
+    row = next((r for r in rows if r is not None and key in (r.access_token, r.runtime_api_key)), None)
+    if row is not None:
+        _mode, url = _pool_entry_mode_and_url(provider, row, model_cfg, _effective_model(model_cfg, None),
+                                              _pool_entry_base_url(row).rstrip("/"))
+    else:
+        url = _unpooled_key_base_url(provider, model_cfg, creds)
+    declared, entry_key = _owned_url_credential(url, model_cfg, provider)
+    return (materialize_probe_api_key(entry_key) if declared else key), url
+
+
+def config_url_takes_key(provider: str, model_cfg: dict[str, Any], base_url: str) -> bool:
+    """Whether a turn on ``provider`` calls ``base_url``, the config's ``model.base_url``, so its model list may too.
+    A turn ignores that URL under an alias (``provider: glm``) and for a key bound to another endpoint."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if pconfig is None or pconfig.auth_type != "api_key" or provider == "anthropic":
+        return True  # other sign-ins have their own endpoint rules
+    if not _config_base_url_for_provider(model_cfg, provider):
+        return False
+    creds = resolve_api_key_provider_credentials(provider)
+    return not creds.get("api_key") or (
+        listing_credentials(provider, creds, model_cfg)[1].rstrip("/") == _actual_url(provider, base_url).rstrip("/"))
+
+
 def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model) -> dict[str, Any]:
     """Registry ``api_key`` providers (z.ai/GLM, Kimi, MiniMax, …) from env/config."""
     creds = resolve_api_key_provider_credentials(provider)
@@ -1253,8 +1295,7 @@ def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, 
         cfg_url = _config_base_url_for_provider(model_cfg, provider)
         if is_actual_local_base_url(normalize_actual_base_url(cfg_url or creds.get("base_url", "").rstrip("/"))):
             creds = {**creds, "api_key": ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, "source": creds.get("source") or "local-offline"}
-    # Honour model.base_url when the configured provider matches (e.g. api.minimaxi.com China endpoint).
-    base_url = _actual_url(provider, _config_base_url_for_provider(model_cfg, provider) or creds.get("base_url", "").rstrip("/"))
+    base_url = _unpooled_key_base_url(provider, model_cfg, creds)
     declared, entry_key = _owned_url_credential(base_url, model_cfg, provider)
     if declared:  # the URL's owner supplies the key; the built-in's env key is another account's
         creds = {**creds, "api_key": entry_key, "source": "config:providers"}

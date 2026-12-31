@@ -36,20 +36,38 @@ def resolve_provider_base_url(provider_id: str, api_key: str, default: str, env_
     return default_api_key_base_url(api_key, default, env_url)
 
 
-def catalog_probe_base_url(provider_id: str, creds: dict[str, Any]) -> str:
-    """Endpoint a catalog probe may send ``creds["api_key"]`` to: a pooled key's own URL when its row names one
-    other than the registry default (inference keeps that URL too), else ``creds["base_url"]``."""
-    base_url = str(creds.get("base_url") or "").strip()
-    if creds.get("source") != f"credential_pool:{provider_id}":
-        return base_url
-    from agent.credential_pool import load_pool
+# A pooled key of these stays on its row's URL. ``anthropic`` and ``azure-foundry`` have rules of their own, and
+# ``OPENAI_BASE_URL`` often names another vendor's server. The model lists of the rest never send a pooled key to an
+# override, so there is no second host to agree with.
+POOLED_KEY_STAYS_ON_ROW = frozenset({
+    "anthropic", "azure-foundry", "deepinfra", "lmstudio", "openai-api", "tencent-tokenhub", "tencent-tokenplan"})
+
+
+def pooled_key_base_url(provider_id: str, row_url: Any, api_key: str) -> str:
+    """The endpoint a pooled key of an API-key provider goes to, for a turn (first pick and rotation) and a model list.
+
+    ``hermes auth add`` stores the registry default on the row, which says nothing about this key. Only a row with
+    another URL is bound to it; the rest follow ``model.base_url``, then ``<PROVIDER>_BASE_URL``, then the provider's
+    rule for the key (``sk-kimi-`` is a Kimi Code key). Never probes: a Z.AI key uses the endpoint already detected."""
     from hermes_cli.auth import PROVIDER_REGISTRY
 
-    pool = load_pool(provider_id)
-    key = creds.get("api_key")
-    row = next((e for e in (pool.peek(), *pool.entries()) if e is not None and key in (e.access_token, e.runtime_api_key)), None)
-    row_url = str(row.runtime_base_url or "").strip().rstrip("/") if row else ""
-    return base_url if row_url in ("", PROVIDER_REGISTRY[provider_id].inference_base_url.rstrip("/")) else row_url
+    row = str(row_url or "").strip()
+    pconfig = PROVIDER_REGISTRY.get(provider_id)
+    if pconfig is None or pconfig.auth_type != "api_key" or provider_id in POOLED_KEY_STAYS_ON_ROW:
+        return row
+    default = (pconfig.inference_base_url or "").rstrip("/")
+    if row.rstrip("/") not in ("", default):
+        return row
+    from hermes_cli.runtime_provider import _config_base_url_for_provider, _get_model_config
+
+    configured = _config_base_url_for_provider(_get_model_config(), provider_id)
+    if configured and configured != default:
+        return configured
+    env_url = provider_env_base_url(pconfig)
+    if provider_id == "zai" and not env_url:
+        from hermes_cli.auth_zai_kimi import detected_zai_endpoint
+        return detected_zai_endpoint(api_key) or default
+    return resolve_provider_base_url(provider_id, api_key, default, env_url, bundled_only=True).rstrip("/") or row
 
 
 def provider_env_base_url(pconfig: Any) -> str:

@@ -2102,10 +2102,9 @@ def _api_key_credentials(normalized: str) -> tuple[str, str]:
     """``(api_key, base_url)`` a catalog probe uses together; empty strings on any miss."""
     try:
         from hermes_cli.auth import resolve_api_key_provider_credentials
-        from hermes_cli.auth_declared_providers import catalog_probe_base_url
+        from hermes_cli.runtime_provider import listing_credentials
 
-        creds = resolve_api_key_provider_credentials(normalized)
-        return str(creds.get("api_key") or "").strip(), catalog_probe_base_url(normalized, creds)
+        return listing_credentials(normalized, resolve_api_key_provider_credentials(normalized), _get_model_config_dict())
     except Exception:
         return "", ""
 
@@ -2370,9 +2369,7 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
         return ""
     try:
         normalized = normalize_provider(provider)
-        # Alias view only: inference ignores ``model.base_url`` under a saved catalogue key
-        # (``kimi-for-coding``), so the provider's key must not go there either.
-        if normalized != _PROVIDER_ALIASES.get(cfg_provider, cfg_provider):
+        if normalized != normalize_provider(cfg_provider):
             return ""
     except Exception:
         return ""
@@ -2384,6 +2381,7 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
     # canonical URLs, and OAuth providers (Codex) need native discovery.
     try:
         from hermes_cli.auth import PROVIDER_REGISTRY
+        from hermes_cli.runtime_provider import config_url_takes_key
         from providers import get_provider_profile
 
         profile = get_provider_profile(normalized)
@@ -2395,9 +2393,10 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
         profile_url = getattr(profile, "base_url", "")
         registry_url = getattr(PROVIDER_REGISTRY.get(normalized), "inference_base_url", "")
         canonical = {normalize_route_base_url(u) for u in (profile_url, registry_url) if u}
+        relayed = normalize_route_base_url(base_url) not in canonical and config_url_takes_key(normalized, model_cfg, base_url)
     except Exception:
         return base_url  # lookup failed: stay a relay, never widening where credentials go
-    return "" if normalize_route_base_url(base_url) in canonical else base_url
+    return base_url if relayed else ""
 
 
 def _relay_model_catalog(normalized: str, relay: str) -> Optional[list[str]]:
