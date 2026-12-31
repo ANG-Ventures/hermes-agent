@@ -3,6 +3,7 @@ import asyncio
 import logging
 
 from gateway.loop_lag import LoopLagMeter
+from gateway.object_count import start_object_counter
 from gateway.run_shutdown import _log_suppressed
 from gateway.shutdown_watchdog import (
     DEFAULT_LIVENESS_STARVATION_LOAD_FACTOR, DEFAULT_LIVENESS_STARVATION_MAX_HOLD_S,
@@ -30,6 +31,8 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
         with _log_suppressed(logging.DEBUG, "Failed to arm gateway loop lag meter", exc_info=True):
             self._loop_lag_meter = LoopLagMeter(loop)
     config = getattr(self, "config", None)
+    if getattr(self, "_object_counter", None) is None:
+        self._object_counter = start_object_counter(config)
     if config is not None and not getattr(config, "loop_watchdog", True):
         return
     if getattr(self, "_loop_floor_timer_handle", None) is None:
@@ -73,6 +76,7 @@ def stop_loop_liveness_guards(self) -> None:
         ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
         ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
         ("_loop_lag_meter", "stop", "stop gateway loop lag meter"),
+        ("_object_counter", "stop", "stop gateway object counter"),
         ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
     ):
         guard = getattr(self, attr, None)

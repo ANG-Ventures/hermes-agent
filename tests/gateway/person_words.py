@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 #: settings, so a value they returned is not masked here.
 MASKS = frozenset({
     "mask_user_message_content", "row_content", "event_words", "spooled", "admitted",
-    "submitted", "client_words", "client_request", "sent_history", "titled", "mask_title", "log_preview", "row_display", "steer_display_metadata", "_stored",
+    "submitted", "client_words", "client_request", "sent_history", "titled", "typed_title", "mask_title", "log_preview", "row_display", "steer_display_metadata", "_stored",
 })
 #: The mask's own questions: is the setting on, can the words hold a number.
 _MASK_ASKED = frozenset({"masking_on", "may_hold_card"})

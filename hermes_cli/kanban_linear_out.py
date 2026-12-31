@@ -584,10 +584,10 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
 
 
 def _holds_claim(conn: sqlite3.Connection, card: str, real_text: bool) -> bool:
-    """t_1e895c38: something of ``card`` is :func:`unconfirmed`, other than a comment the send filter withholds.
+    """t_1e895c38: something of ``card`` is :func:`unconfirmed`, other than a comment that holds no claim.
     ``real_text``: the board's approval, which decides the size cap."""
-    from hermes_cli.kanban_linear_holds import comment_withheld
-    return any(kind != "comment" or not comment_withheld(conn, key, real_text) for kind, key, _ in unconfirmed(conn, card))
+    from hermes_cli.kanban_linear_holds import comment_holds_claim
+    return any(kind != "comment" or comment_holds_claim(conn, key, real_text) for kind, key, _ in unconfirmed(conn, card))
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:

@@ -49,6 +49,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -70,6 +71,7 @@ DEFAULT_CEILING_S = 1200
 # ``needs_input`` arrives as a ``blocked`` event with payload kind needs_input.
 DEFER_KINDS = frozenset({"review_requested", "blocked", "block_loop_detected"})
 DEFER_TEXT_KINDS = DEFER_KINDS
+_STATE_LOCK = threading.Lock()
 
 
 def state_path() -> Path:
@@ -141,7 +143,6 @@ class PendingWakes:
         self.rows: dict[str, dict] = {}
         # True while the in-memory rows differ from disk after a failed write;
         # :func:`tick` retries the write every poll until it lands.
-        import threading
         self.import_lock = threading.Lock()
         self.prepared = False
         # Rows without a receipt yet, because their board or the conversation store could not be read: they wait.
@@ -149,6 +150,14 @@ class PendingWakes:
         self.unlisted: set[str] = set()     # those of them that wait for the conversation store
         self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
+        # gateway/kanban_wake_window.py: the wakes that wait there (in this file too), when each chat last got one,
+        # when to ask a chat again that refused, the sends under way and the task that watches.
+        self.window: list[dict] = []
+        self.window_sent: dict[str, float] = {}
+        self.window_retry: dict[str, float] = {}
+        self.window_sends: dict[str, Any] = {}
+        self.window_watch: Any = None
+        self.write_lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -159,6 +168,8 @@ class PendingWakes:
         rows = raw.get("pending") if isinstance(raw, dict) else None
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
+        window = raw.get("window") if isinstance(raw, dict) else None
+        self.window = [r for r in window if isinstance(r, dict)] if isinstance(window, list) else []
 
     def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
         """``known`` False: the board's home has not said its mode, and every wake waits. The mode says what may end a
@@ -171,13 +182,17 @@ class PendingWakes:
         Raises ``OSError`` when the state is not durable: callers must not
         acknowledge (advance a cursor past) an event whose wake is only in memory.
         """
-        data = {"pending": self.rows}
+        with self.write_lock:   # the window's wakes come from other tasks: the last write holds the latest state
+            self._write()
+
+    def _write(self) -> None:
+        data = json.dumps({"pending": self.rows, **({"window": self.window} if self.window else {})})
         tmp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".pending-wakes-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
+                fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
@@ -453,11 +468,12 @@ def _recorded_drop_reason(row: dict) -> Optional[str]:
 
 
 def _state(runner: Any) -> PendingWakes:
-    state = getattr(runner, "_kanban_pending_wakes", None)
-    if state is None:
-        state = PendingWakes(state_path())
-        runner._kanban_pending_wakes = state
-    return state
+    with _STATE_LOCK:   # asked from the loop and from threads: two copies would each lose the other's wakes
+        state = getattr(runner, "_kanban_pending_wakes", None)
+        if state is None:
+            state = PendingWakes(state_path())
+            runner._kanban_pending_wakes = state
+        return state
 
 
 def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
@@ -776,7 +792,10 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     """:func:`_fire_due`. It is the last step of a notifier tick, so it also reports the wakes this tick held because
     the routing index or the conversation store cannot be read, the notifier's own included."""
     import asyncio
+    from gateway import kanban_wake_window
 
+    await kanban_wake_window.release_due(runner)
+    kanban_wake_window.resume(runner)   # after a boot nothing else watches what waited
     try:
         return await _fire_due(runner, now, downgrade)
     finally:

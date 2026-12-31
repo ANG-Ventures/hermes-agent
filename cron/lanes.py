@@ -372,6 +372,22 @@ def runner_progressing(home) -> bool:
         return False
 
 
+def runner_script_python(home, project_root: Path) -> Optional[Path]:
+    """The Python *home*'s live runner starts ``.py`` scripts on, when it runs from *project_root* too.
+
+    The runner's service names its environment (``HERMES_CHECKOUT_VENV``); a session's shell does
+    not, so a hand run would pick another Python than the scheduled run of the same job."""
+    hb = read_runner_heartbeat(home)
+    if hb is None or not hb.get("script_python") or not hb.get("project_root"):
+        return None
+    if Path(hb["project_root"]).resolve() != Path(project_root).resolve():
+        return None
+    if not runner_pid_alive(hb.get("pid"), hb.get("pid_start")):
+        return None
+    python = Path(hb["script_python"])
+    return python if python.is_file() else None
+
+
 def _drain_age_s(hb: Optional[Dict[str, Any]], now) -> Optional[float]:
     """Seconds since a draining runner that owned the lane began its drain, else None. A runner writes
     ``draining`` for every home it lists; one whose last admitted tick was not within

@@ -96,6 +96,7 @@ __all__ = [
     "TitleConflict",
     "TitleSource",
     "bound_activity_description",
+    "clean_title",
     "is_automatic_end_reason",
     "is_corrupt_model_config",
     "is_explicit_close_reason",
@@ -280,18 +281,22 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _TITLE_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffc\ufff9-\ufffb]")
 
 
-def sanitize_title(title: Optional[str]) -> Optional[str]:
-    """The stored form of a title, or ``None`` when nothing printable remains.
+def clean_title(title: Optional[str]) -> Optional[str]:
+    """A title of any length without what nobody sees in it, or ``None`` when nothing printable remains.
 
-    Lone surrogates become U+FFFD; ASCII controls (except tab, newline, return) and zero-width, bidi, object-replacement and interlinear code points are removed; whitespace runs collapse and the ends strip. A cleaned title longer than :data:`MAX_TITLE_LENGTH` raises ``ValueError``.
+    Lone surrogates become U+FFFD; ASCII controls (except tab, newline, return) and zero-width, bidi, object-replacement and interlinear code points are removed; whitespace runs collapse and the ends strip.
     """
     if not title:
         return None
     cleaned = _TITLE_INVISIBLE_RE.sub("", _TITLE_CONTROL_RE.sub("", _TITLE_SURROGATE_RE.sub("\ufffd", title)))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > MAX_TITLE_LENGTH:
+    return cleaned or None
+
+
+def sanitize_title(title: Optional[str]) -> Optional[str]:
+    """The stored form of a title: ``clean_title``; one longer than :data:`MAX_TITLE_LENGTH` raises ``ValueError``."""
+    cleaned = clean_title(title)
+    if cleaned and len(cleaned) > MAX_TITLE_LENGTH:
         raise ValueError(f"Title too long ({len(cleaned)} chars, max {MAX_TITLE_LENGTH})")
     return cleaned
 

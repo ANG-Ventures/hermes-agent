@@ -134,7 +134,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
         if not line["text"] or not _is_deadman_wake(event):
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
-            line["text"] = wake_digest.line_text(event)
+            wake_digest.set_line(line, event, keep_older=state.get("waited"))
         line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
@@ -199,10 +199,10 @@ def _render_wake_digest(state: dict) -> str:
     head = f"[wake digest] {n} more card{'s' if n != 1 else ''} need you: {', '.join(cards) or '-'}"
     if other:
         head += f" (+{len(other)} other wake{'s' if len(other) != 1 else ''} below)"
-    lines = [head, "These wakes arrived past the session's wake budget; each card is named once. Read a card "
+    lines = [head, f"{wake_digest.why_combined(state)}; each card is named once. Read a card "
                    "with `hermes kanban show <id>` before acting on it."]
     for card, line in cards.items():
-        lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+        lines.append(f"- {card} ({', '.join(line['kinds'])}): {'; also: '.join([line['text'], *line.get('also', ())])}")
     for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
         if line.get("full"):
             lines.append(wake_digest.reads_block(card, line["full"]))
