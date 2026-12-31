@@ -18,6 +18,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
@@ -115,7 +116,7 @@ def _new_wake_digest(event: Any) -> MessageEvent:
     meta = getattr(event, "metadata", None) or {}
     digest = MessageEvent(text="", message_type=MessageType.TEXT, source=event.source, internal=True,
                           allow_gateway_control=False, wake_kind=DIGEST,
-                          metadata={"notification_category": "result", **kanban_wake_freshness.digest_id(),
+                          metadata={"notification_category": "result", kanban_wake_freshness.DIGEST_ID_KEY: uuid.uuid4().hex[:12],
                                     **{k: meta[k] for k in _BINDING_META_KEYS if k in meta}})
     digest._wake_digest = {"cards": {}, "other": [], "binding": _wake_binding(event), "pinned": _is_pinned(event)}
     return digest
@@ -171,10 +172,9 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest = digests[binding] = _new_wake_digest(e)
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
-            kanban_wake_freshness.carry_cards(digest, e)
             for card, line in e._wake_digest["cards"].items():
                 wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
-            digest._wake_digest["other"].extend(e._wake_digest["other"])
+            kanban_wake_freshness.carry_cards(digest, e)["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
             _add_to_wake_digest(digest, e, released=True)

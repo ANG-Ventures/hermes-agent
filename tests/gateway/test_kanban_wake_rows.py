@@ -1,23 +1,27 @@
 """Every card event leaves one release-log row that says what became of it (t_e50060b2).
 
 7 days to 2026-12-31: 6,290 of 41,870 card events had no record. The paths without one: a card inside a combined message,
-a wake replaced in a busy chat's queue, a wake dropped as out of date before it was sent, a card nobody is subscribed to.
+a wake replaced in a busy chat's queue, a wake dropped as out of date before it was sent.
 Wakes are built by their real producers on a real board; each test reads the log the gateway wrote.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from gateway import kanban_owner_wake as ow
 from gateway import kanban_wake_freshness as fresh
 from gateway import run_busy
+from gateway.kanban_watchers_notifier import _WAKE_KINDS
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
+from hermes_state import SessionDB
 
 from tests.gateway import test_kanban_owner_wake as owner_wake
 from tests.gateway.test_kanban_owner_wake import _blocked, _card, _event, _tick
@@ -34,8 +38,6 @@ def _fresh_memo():
 
 
 def _rows(tid=None):
-    if hasattr(fresh, "_WRITER"):
-        fresh._WRITER.submit(int).result()      # rows written off the loop are in the file behind this
     out = [json.loads(line) for p in sorted((get_hermes_home() / "logs" / "kanban-wake-releases").glob("*.jsonl"))
            for line in p.read_text().splitlines()]
     return [r for r in out if tid in (None, r["card"])]
@@ -231,35 +233,74 @@ def test_notifier_wake_dropped_before_sending_gets_a_row(env, mode):
         _events(tid, "gave_up")[0], "dropped", "stale-terminal", "notifier")
 
 
-# --- nobody is subscribed ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("kind", ["completed", "blocked", "changes_requested"])
-def test_an_event_of_a_card_nobody_is_subscribed_to_gets_a_row(env, kind):
-    tid = _card(env, session="operator:apollo")
-    _event(tid, kind, {"kind": "needs_input", "reason": "A or B?"} if kind == "blocked" else {"summary": "done"})
-    for _ in range(2):
-        assert _tick(env) == []
-    (row,) = _rows(tid)
-    assert (row["event"], row["action"], row["class"]) == (_events(tid, kind)[0], "skipped", "no-subscriber")
-
-
-def test_a_gateway_without_the_dispatcher_lock_leaves_that_row_to_the_one_that_has_it(env):
-    env["runner"]._kanban_dispatcher_lock_handle = None
-    tid = _card(env, session="operator:apollo")
-    _event(tid, "completed", {"summary": "done"})
-    _event(tid, "blocked", {"kind": "needs_input", "reason": "A or B?"})
-    _tick(env)
-    assert _rows(tid) == []
-
-
-def test_a_finished_card_whose_subscription_ended_with_its_delivery_had_a_subscriber(env):
+def test_a_held_event_the_notifier_delivered_gets_no_second_row(env):
     tid = _sub_card(env, "notify+wake")
-    with kb.connect_closing() as conn:
-        kb.complete_task(conn, tid, summary="shipped")
-    (event,) = _tick(env)
-    with kb.connect_closing() as conn:
-        assert kbn.list_notify_subs(conn, tid) == [], "removed behind the delivery"
+    state = ow.runner_state(env["runner"])
+    state.last_wake[f"default|{tid}"] = time.time()     # the owner's own turn has to wait
+    _blocked(tid)
+    _event(tid, "gave_up", {"error": "x"})
+    (wake,) = _tick(env)
+    assert state.pending[f"default|{tid}"]["items"], "held beside the delivered wake"
+    fresh.filter_event(wake)
+    _archive(tid)
+    state.last_wake.clear()
+    _tick(env)
+    assert state.pending == {}
+    (gave_up,) = _events(tid, "gave_up")
+    assert [r["action"] for r in _rows(tid) if r["event"] == gave_up] == ["delivered"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "review", "ready", "running", "triage", "done", "archived", "gone", None])
+def test_the_kinds_kept_at_send_time_are_the_ones_that_are_no_stale_notice(env, status):
+    """``None``: the status could not be read, and every kind is kept."""
+    def read(_board, _tid):
+        if status is None:
+            raise OSError("no board")
+        return status
+
+    env["monkeypatch"].setattr(fresh, "read_status", read)
+    events = [SimpleNamespace(id=i, kind=k, created_at=1) for i, k in enumerate(_WAKE_KINDS, 1)]
+    waking = {e.id: e.kind for e in events[:-1]}      # the last one wakes nobody
+    kept = asyncio.run(fresh.live_kinds("default", "t_1", events, waking))
+    assert kept == {k for k in waking.values() if status is None or not fresh.is_stale_notice(status, k)}
+    assert {r["event"] for r in _rows()} == {i for i, k in waking.items() if k not in kept}
+
+
+@pytest.mark.parametrize("active, written", [("default", 0), ("aegis", 1)])
+def test_only_the_gateway_of_the_cards_home_writes_the_drop(env, active, written):
+    """Every gateway of the board scans the event; only aegis has the receipts of its own cards' wakes."""
+    env["runner"]._active_profile_name = lambda: active
+    tid = _card(env, session="20261231_120000_aegis")
+    path = get_hermes_home() / "profiles" / "aegis" / "state.db"
+    path.parent.mkdir(parents=True)
+    SessionDB(db_path=path).create_session("20261231_120000_aegis", "discord")
+    _event(tid, "gave_up", {"error": "x"})
+    _archive(tid)
+    asyncio.run(ow.tick(env["runner"], state=_from_start()))
+    assert [(r["event"], r["class"]) for r in _rows(tid)] == [(_events(tid, "gave_up")[0], "stale-terminal")] * written
+
+
+# --- a row that could not be written ----------------------------------------------------------------
+
+
+def test_a_retry_writes_the_missing_row_and_no_second_copy(env):
+    tid = _card(env)
+    event, _eid = _wake(env, tid)
+    event.metadata[fresh.META_KEY][0]["events"] = [41, 42]
+    real = fresh._log_release
+    env["monkeypatch"].setattr(fresh, "_log_release", lambda row: row["event"] != 42 and real(row))
     fresh.filter_event(event)
-    (row,) = _rows(tid)
-    assert (row["event"], row["action"]) == (_events(tid, "completed")[0], "delivered")
+    assert [r["event"] for r in _rows()] == [41]
+    env["monkeypatch"].setattr(fresh, "_log_release", real)
+    for _ in range(2):
+        fresh.filter_event(event)
+        assert [r["event"] for r in _rows()] == [41, 42]
+
+
+def test_a_replaced_wake_that_is_released_after_all_gets_that_row_too(env):
+    """As on main: only a drop is final."""
+    tid = _card(env)
+    (old, _ev), (new, _new) = _wake(env, tid), _wake(env, tid)
+    _queue(env, old, new)
+    fresh.filter_event(old)
+    assert [(r["action"], r.get("revises")) for r in _rows()] == [("replaced", None), ("delivered", "replaced")]
