@@ -429,7 +429,7 @@ def _same_provider_runtime(agent: Any, parent: dict[str, Any], model: str) -> di
     from hermes_cli.models import normalize_opencode_base_url
     requested = getattr(agent, "requested_provider", None) or agent.provider
     rt = {**parent, "model": model, "requested_provider": requested, "max_tokens": None, "request_overrides": {},
-          "routed": True, "same_provider": True}
+          "routed": True}
     # Some providers (OpenCode, Nous) choose the wire format, and with it the URL, per model.
     if (api_mode := model_derived_api_mode(requested, model, parent["api_key"] or "")) is not None:
         rt["api_mode"] = "codex_responses" if api_mode == "codex_app_server" else api_mode
@@ -483,6 +483,7 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
             **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
             "request_overrides": dict(rp.get("request_overrides") or {}),
             "args": list(rp.get("args") or []), "routed": True,
+            **({"requested_provider": rp.get("requested_provider") or task_provider} if moved else {}),
         }
     except Exception as e:
         if moved:  # the main model would be the costly one the config moved the review off
@@ -1207,8 +1208,9 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         kwargs.update(_same_model_parity_kwargs(agent, voice))
     elif (routed_cfg := _routed_reasoning_config(task_cfg)) is not None:
         kwargs["reasoning_config"] = routed_cfg
-    if rt.get("same_provider"):
-        # Still the session's provider: its name (room and header lookups) and OpenRouter restrictions apply.
+    if rt.get("requested_provider"):
+        # The session's provider, or the lane a review left a reserved seat for: the lane's own name (room and
+        # header lookups) and the session's OpenRouter restrictions apply.
         kwargs.update({attr: val for attr in _PROVIDER_PIN_ATTRS if (val := getattr(agent, attr, None))},
                       requested_provider=rt["requested_provider"])
     return kwargs

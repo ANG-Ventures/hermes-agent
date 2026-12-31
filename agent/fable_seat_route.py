@@ -56,20 +56,26 @@ def _off_the_lane(provider: str, model: str, base_url: Optional[str]) -> bool:
     return urls[0] != urls[1]
 
 
+def _seat_reserved(provider: str, model: str) -> bool:
+    """:func:`seat_fable_reserved` of a lane under either of its names: ``custom:<lane>`` is the same entry."""
+    from hermes_cli.kanban_provider_health import seat_fable_reserved
+
+    lane = provider.strip().lower().removeprefix("custom:")
+    # Every seat lane is a ``claude-`` name; asking about another one warns in a home without a lane table.
+    return lane.startswith("claude-") and seat_fable_reserved(lane, model)
+
+
 def lane_off_reserved_seat(provider: Optional[str], model: str,
                            base_url: Optional[str] = None) -> Optional[tuple[str, str, Optional[str]]]:
     """None when ``provider`` (at the route's own ``base_url``, if it has one) may be asked for ``model``; else the
     ``(provider, model, api_key)`` that ``model.aliases`` names for it, the key None unless the alias has its own.
     Raises :class:`ReviewSeatReserved` when there is no such alias, or it cannot be used."""
-    from hermes_cli.kanban_provider_health import seat_fable_reserved
     from hermes_cli.model_switch import direct_alias_api_key
 
-    # Every seat lane is a ``claude-`` name; asking about another one warns in a home without a lane table.
-    if (not provider or not provider.lower().startswith("claude-") or not seat_fable_reserved(provider, model)
-            or _off_the_lane(provider, model, base_url)):
+    if not provider or not _seat_reserved(provider, model) or _off_the_lane(provider, model, base_url):
         return None
     alias = _alias_row(model)
-    if alias is None or seat_fable_reserved(alias.provider, alias.model):
+    if alias is None or _seat_reserved(alias.provider, alias.model):
         raise ReviewSeatReserved(f"{provider} is reserved for Fable and model.aliases names no other lane for {model}")
     if alias.key_blank:  # no other key stands in for it, as on a start or a pick
         raise ReviewSeatReserved(f"{provider} is reserved for Fable and the api_key of the {model} alias is empty")

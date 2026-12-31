@@ -29,7 +29,7 @@ def relay(monkeypatch):
     """``/seat`` and ``/pool`` record the models asked; ``/health`` names the reserved seats."""
     from hermes_cli import kanban_provider_health as ph
 
-    state = SimpleNamespace(asked=[], keys=[], reserved=["sub-vps-27"], url="")
+    state = SimpleNamespace(asked=[], keys=[], accounts=[], bodies=[], reserved=["sub-vps-27"], url="")
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, kind, body):
@@ -48,6 +48,8 @@ def relay(monkeypatch):
             if "messages" in req:
                 state.asked.append((lane, req["model"]))
                 state.keys.append(self.headers.get("Authorization"))
+                state.accounts.append(self.headers.get("X-Account"))
+                state.bodies.append(req)
             if lane == "seat" and "sub-vps-27" in state.reserved and "fable" not in req["model"]:
                 return self._send(503, "application/json", json.dumps(
                     {"error": "pinned sub unavailable: fable_reserved; a pinned request is never re-routed"}))
@@ -70,26 +72,29 @@ def relay(monkeypatch):
     srv.server_close()
 
 
-def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, **block):
+def _seat_agent(relay, *, aliases=None, main=FABLE, resolved=False, providers=None, pins=None, **block):
     """A session's agent on the seat. ``resolved``: built from what the resolver returns for the ``providers:``
-    entry (``provider="custom"``, the lane only in ``requested_provider``); else as a plugin's lane, by name."""
+    entry (``provider="custom"``, the lane only in ``requested_provider``), asked for by that name (True: the
+    lane's); else as a plugin's lane, by name."""
     lane = {"api_key": "k", "api_mode": "chat_completions"}
-    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({  # as written: the seat is listed first
         "model": {"provider": "cpa", "aliases": aliases or {}},
-        "providers": {SEAT: {**lane, "base_url": f"{relay.url}/seat/v1"}, POOL: {**lane, "base_url": f"{relay.url}/pool/v1"}},
+        "providers": {SEAT: {**lane, "base_url": f"{relay.url}/seat/v1"}, POOL: {**lane, "base_url": f"{relay.url}/pool/v1"},
+                      **(providers or {})},
         "kanban": {"pool_health_urls": {"claude-apr": f"{relay.url}/health"}},
         "auxiliary": {"background_review": block or {"model_by_main": {"fable": "opus"}}},
-    }))
+    }, sort_keys=False))
     from run_agent import AIAgent
 
     route = {"provider": SEAT, "api_key": "k", "base_url": f"{relay.url}/seat/v1", "api_mode": "chat_completions"}
     if resolved:
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
-        rt = resolve_runtime_provider(requested=SEAT, target_model=main)
-        assert (rt["provider"], rt["requested_provider"]) == ("custom", SEAT)
+        name = SEAT if resolved is True else resolved
+        rt = resolve_runtime_provider(requested=name, target_model=main)
+        assert (rt["provider"], rt["requested_provider"]) == ("custom", name)
         route = {key: rt[key] for key in (*route, "requested_provider")}
-    return AIAgent(**route, model=main, max_iterations=3, enabled_toolsets=["skills"], quiet_mode=True, skip_context_files=True,
+    return AIAgent(**route, **(pins or {}), model=main, max_iterations=3, enabled_toolsets=["skills"], quiet_mode=True, skip_context_files=True,
                    skip_memory=True, save_trajectories=False, platform="cli", session_id="sess-seat")
 
 
@@ -109,7 +114,7 @@ def _review(relay, *, explicit=False, **config):
     return told
 
 
-@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("resolved", [False, True, f"custom:{SEAT}"])
 def test_the_review_runs_on_the_lane_the_config_names_for_its_model(relay, resolved):
     assert _review(relay, aliases={"opus": f"{POOL}/opus"}, resolved=resolved) == []
     assert relay.asked == [("pool", "opus")]
@@ -125,6 +130,7 @@ def test_a_seat_that_is_not_reserved_keeps_its_review(relay):
     {},                                 # no lane named
     {"opus": "opus"},                   # no provider: the loader would fill in model.provider
     {"opus": f"{SEAT}/opus"},           # the reserved seat itself
+    {"opus": f"custom:{SEAT}/opus"},    # the same seat, spelled the other way
     {"opus": "no-such-lane/opus"},      # a lane that cannot be resolved
 ])
 @pytest.mark.parametrize("explicit", [False, True])
@@ -165,6 +171,26 @@ def test_the_aliass_own_key_goes_with_it(relay, monkeypatch):
     monkeypatch.delenv("REVIEW_ALIAS_KEY", raising=False)
     _review(relay, aliases={"opus": {**row, "api_key": "${REVIEW_ALIAS_KEY}"}})
     assert len(relay.asked) == 1        # an empty key: skipped, not sent with the lane's
+
+
+def test_a_moved_review_keeps_the_sessions_openrouter_restrictions(relay, monkeypatch):
+    """The pins live on the agent, not in the route: the request of a review moved to OpenRouter carries them."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("OPENROUTER_BASE_URL", f"{relay.url}/openrouter/v1")
+    _review(relay, aliases={"opus": "openrouter/anthropic/claude-opus-4.6"},
+            pins={"providers_allowed": ["anthropic"], "provider_data_collection": "deny"})
+    assert relay.asked == [("openrouter", "anthropic/claude-opus-4.6")]
+    assert relay.bodies[0]["provider"] == {"only": ["anthropic"], "data_collection": "deny"}
+
+
+def test_a_moved_review_sends_the_new_lanes_headers(relay):
+    """Seat and pool on one URL, the key on neither entry: only the lane's name tells whose headers go out."""
+    shared = {"api_key": "k", "api_mode": "chat_completions", "base_url": f"{relay.url}/shared/v1"}
+    _review(relay, resolved=True, aliases={"opus": {"provider": POOL, "model": "opus", "api_key": "alias-key"}},
+            providers={SEAT: {**shared, "extra_headers": {"X-Account": "seat"}},
+                       POOL: {**shared, "extra_headers": {"X-Account": "pool"}}})
+    assert relay.asked == [("shared", "opus")] and relay.keys == ["Bearer alias-key"]
+    assert relay.accounts == ["pool"]
 
 
 @pytest.mark.asyncio
