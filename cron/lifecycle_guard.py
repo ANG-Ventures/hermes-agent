@@ -70,12 +70,11 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from agent.redact import redact_terminal_output
 from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotes_masked_text
 
 logger = logging.getLogger(__name__)
 
@@ -1076,7 +1075,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
                 _seg_match.group(0)
             ) and _lifecycle_targets_only_sibling_gateways(joined):
                 continue
-            return f"`{_seg_match.group(0).strip()}` at command position (tokenized segment `{redact_terminal_output(joined)[:80]}`)"
+            return f"`{_seg_match.group(0).strip()}` at command position (tokenized segment `{joined[:80]}`)"
     # Order-independent launchctl pass (#77083): a shell loop can build the
     # gateway label from a variable defined in an earlier `;`-separated
     # segment (`label=${item%%:*}; launchctl bootout "gui/$uid/$label"`), so
@@ -1111,7 +1110,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
         # lifecycle segment is not (it could expand to our own label).
         if _lifecycle_targets_only_sibling_gateways(_line):
             continue
-        return f"`{redact_terminal_output(_line.strip())[:120]}` (launchctl verb and a gateway label on one line)"
+        return f"`{_line.strip()[:120]}` (launchctl verb and a gateway label on one line)"
     # Branch E (#113667): killers aimed at the interpreter image itself carry no hermes/gateway token.
     if contains_host_interpreter_kill(normalized):
         return "a process killer aimed at the interpreter image hosting this gateway"
@@ -1119,9 +1118,10 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
 
 
 def _describe_hit(text: str, start: int, matched: str) -> str:
-    """The tripping token and its line/column. Masked before the cut: a URL password cut off before its ``@`` has no shape to mask."""
-    line_no, col = text.count("\n", 0, start) + 1, start - text.rfind("\n", 0, start)
-    return f"`{redact_terminal_output(matched.strip())[:120]}` at line {line_no}, column {col}"
+    """Name the tripping token and where it sits (line/column in the command text)."""
+    line_no = text.count("\n", 0, start) + 1
+    col = start - (text.rfind("\n", 0, start) + 1) + 1
+    return f"`{matched.strip()[:120]}` at line {line_no}, column {col}"
 
 
 def contains_gateway_lifecycle_command(text: str) -> bool:
@@ -3181,9 +3181,9 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
+@quotes_masked_text
 def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
-
     ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
     model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)

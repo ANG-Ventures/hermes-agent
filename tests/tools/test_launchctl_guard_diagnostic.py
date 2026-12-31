@@ -180,6 +180,7 @@ def test_a_remote_backend_is_not_told_what_a_file_on_this_host_holds(refusal, jo
 
 GITHUB_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
 URL_PASSWORD = "q7Zp2Lm9" + "Xc4Vb8Nk3Rt6"
+UPPERCASE_PASSWORD = "QMVJZRNXTF" + "DECPKWAGYH"
 
 
 @pytest.mark.parametrize("line, secret", [
@@ -189,6 +190,12 @@ URL_PASSWORD = "q7Zp2Lm9" + "Xc4Vb8Nk3Rt6"
     # A gateway lifecycle hit quotes the first 120 characters: here all of the password, without the `@` after it.
     ("launchctl submit -l com.x.y -- /usr/local/bin/sync-every-job-of-the-host".ljust(81, "s") + " postgresql://jobs:{}@db/jobs hermes-gateway",
      URL_PASSWORD),
+    # The quotes tell a password from a help placeholder, and rebuilding the call drops them.
+    ("launchctl submit -l com.x.y -- /bin/sync --password '{}' --mode sync", UPPERCASE_PASSWORD),
+    # The lifecycle match ends inside the password, before the `@`.
+    ("launchctl submit -l com.x.y -- /bin/sync postgresql://jobs:{}-hermes-gateway@db/jobs", URL_PASSWORD),
+    # Without the secret nothing is left to quote.
+    ("launchctl kickstart -k postgresql://jobs:{}-hermes-gateway@db/jobs", URL_PASSWORD),
 ])
 def test_a_refusal_masks_a_secret_it_quotes_from_a_script_or_a_plist(refusal, job, tmp_path, monkeypatch, line, secret):
     """Printing the file masks the secret, so refusing to run it must not hand it over."""
@@ -202,8 +209,19 @@ def test_a_refusal_masks_a_secret_it_quotes_from_a_script_or_a_plist(refusal, jo
         f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
     ):
         error = refusal(command)
-        assert line[:19] in error, command
+        assert line[:19] in error or "its text may hold a secret" in error, command
         assert secret[4:14] not in error, command
+
+
+def test_a_failure_to_mask_the_quote_still_refuses(refusal, tmp_path, monkeypatch):
+    def broken(_text):
+        raise ValueError("masking failed")
+
+    monkeypatch.setattr("cron.lifecycle_substitutions.redact_terminal_output", broken)
+    script = tmp_path / "sync.sh"
+    script.write_text(f"#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/sync {URL_PASSWORD}\n")
+    error = refusal(f"bash {script}")
+    assert error is not None and "its text may hold a secret" in error and URL_PASSWORD not in error
 
 
 def test_the_detached_runner_is_named_only_where_it_is_installed(refusal, tmp_path, monkeypatch):

@@ -1,7 +1,34 @@
-"""Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, and the quote
-it leaves open."""
+"""Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, the quote
+it leaves open, and the masked view of it that a refusal quotes."""
 
-from typing import Optional
+import functools
+import logging
+from typing import Callable, Optional
+
+from agent.redact import redact_terminal_output
+
+logger = logging.getLogger(__name__)
+
+
+def quotes_masked_text(describe: Callable[..., Optional[str]]) -> Callable[..., Optional[str]]:
+    """*describe* names what in a text is refused. The text decides; the words quote its masked form.
+
+    The quotes or the ``@`` that mark a secret are lost once a part is cut out, so masking that part is too late."""
+
+    @functools.wraps(describe)
+    def describe_masked(text: str, *args: bool) -> Optional[str]:
+        hit = describe(text, *args)
+        if hit is None:
+            return None
+        try:
+            masked = redact_terminal_output(text)
+            hit = hit if masked == text else describe(masked, *args)
+        except Exception:  # health: allow BLE001 -- wording only: raising here would drop a verdict already reached
+            logger.warning("lifecycle guard could not mask the text it refused", exc_info=True)
+            hit = None
+        return hit or "a lifecycle command, not quoted because its text may hold a secret"
+
+    return describe_masked
 
 
 def _local_substitution_bodies(text: str) -> list[str]:
