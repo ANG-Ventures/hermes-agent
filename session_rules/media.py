@@ -82,20 +82,24 @@ def retirement_candidates_in_text(*texts) -> set:
 #: Stands in a copied message for the path of a file that went with the chat the message was copied from.
 FILE_GONE = '[file deleted with the original chat]'
 _KEPT_FILE_RE = re.compile(  # from the start of a folder's name: not the tail of another's (``backup!native-inputs``)
-    r"(?<![^\s/\\\"'`<(\[|])(?:spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
+    r"(?<![^\s/\\\"'`<>()\[\]|,;])(?:spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
     r"|native-inputs(?:/|\\+)(?P<digest>[0-9a-f]{64})(?:/|\\+)(?P<input>[^\s/\\\"'\]|,]+))")
 # How a message can name a kept file. What opens the path decides what ends the name; add no fourth shape.
-#   note   = "[" our words ": " path, then our fixed next words ("]", ". Its text", " instead of asking ", a line end, ...)
+#   note   = "[" our words ": " path, then our fixed next words ("]", ". Its text is not inlined here", a line end, ...)
 #   quoted = quote path the same quote; a colon in it starts what is said of the file, so that text is free
 #   free   = any other path: no spaces in its folders, and a kept name that begins the text there counts as the name
-# In a note and in quotes, folders and name can have spaces; a second path (a space, then a root) opens anew.
+# In a note and in quotes, folders and name can have spaces; a second path (a space, then a root) opens anew. A kept
+# name counts there only when the end mark follows it, so it can hold an end mark (``scan [1].pdf``) but not reach past.
+_ROOT = r"(?:[~/\\]|\.\.?[/\\]|[A-Za-z]:[/\\])"
 _PATH_OPENS = re.compile(
     r"(?:\[(?:Shared attachment\] file|(?:It is|The user|User|Replied-to|Image|Audio|Video|image|audio|video|document"
-    r"|voice message|If you need|Examine it)\b[^\n\[\]]*\b(?:at|file|audio|image|video|image_url)): |(?P<quote>[\"'`]))"
-    r"(?P<folder>(?=[~/\\]|[A-Za-z]:[/\\]|\S*$)(?:(?!(?P=quote)|\s(?:[~/\\]|[A-Za-z]:[/\\]))[^\n\[\]])*)$")
-_NAME_IN: dict[str | None, re.Pattern[str]] = {quote: re.compile(rf"[^\n/\\:]+?(?=\\*{quote})") for quote in "\"'`"}
-_NAME_IN[None] = re.compile(  # in a note
-    r"[^\n/\\\]]+?(?=\]| ~\]| \| |\. (?:Its (?:text|content)|Do not)\b| instead of asking |\.?(?:\n|$))")
+    r"|voice message|If you need|Examine it)\b[^\n\[\]]*\b(?:at|file|audio|image|video|image_url)): |(?P<quote>[\"`]|(?<!\w\w)'|'(?=[~/\\])))"
+    rf"(?P<folder>(?!\\*[\"'`])(?={_ROOT}|\S*$)(?:(?!(?P=quote)|\s{_ROOT})[^\n\[\]])*)$")
+_NAME_ENDS: dict[str | None, str] = {quote: rf"(?=\\*{quote})" for quote in "\"'`"}
+_NAME_ENDS[None] = (  # in a note
+    r"(?=\]| ~\]| \| |\. (?:Its (?:text|content) is not inlined here|Do not)\b| instead of asking |\.?(?:\n|$)"
+    r"|\. Its (?:text|content)\b[^\n\]]*\Z)")  # the last: a note cut short
+_NAME_IN = {quote: re.compile((r"[^\n/\\:]+?" if quote else r"[^\n/\\\]]+?") + ends) for quote, ends in _NAME_ENDS.items()}
 _KEPT_FILE_MARKERS = (*ARCHIVE_POINTER_MARKERS, 'native-inputs')
 _NOT_IN_A_PATH = frozenset(' \t\r\n"\'`<>()[]|')
 
@@ -114,7 +118,11 @@ def without_gone_files(content: Any, exists: Callable[[str], bool], inputs: Call
     kept, at, before = [], 0, 0  # *before*: the end of the path before this one
     for match in _KEPT_FILE_RE.finditer(content):
         start, floor, end = match.start(), before, match.end()
-        opened = _PATH_OPENS.search(content[max(0, start - 1000, content.rfind('\n', 0, start) + 1):start])
+        near = max(0, start - 1000)
+        if content[start - 1:start] in tuple(',;)]') and re.search(  # after another path, or in a folder's name: ``/tmp/a,native-inputs/``
+                r"[/\\][^\s\"'`]*$", content[max(near, floor):start]):
+            continue
+        opened = _PATH_OPENS.search(content[max(near, content.rfind('\n', near, start) + 1):start])
         if opened and len(opened['folder']) <= start - floor:
             if opened['folder'] and opened['folder'][-1] not in '/\\':  # another folder: ``"/tmp/old native-inputs/``
                 continue
@@ -125,11 +133,10 @@ def without_gone_files(content: Any, exists: Callable[[str], bool], inputs: Call
                 start -= 1
         if match['digest']:  # a name can have spaces, and a full stop after it
             whole = opened and _NAME_IN[opened['quote']].match(content, match.start('input'))
-            length = len(whole[0]) if whole else 0
+            ends = _NAME_ENDS[opened['quote']] if whole else r'(?![\w-]|\.\w)'
             named = content[match.start('input'):]
-            there = any(len(name) >= length and re.match(re.escape(name) + r'(?![\w-]|\.\w)', named)
-                        for name in inputs(match['digest']))
-            end = match.start('input') + length if whole else end
+            there = any(re.match(re.escape(name) + ends, named) for name in inputs(match['digest']))
+            end = whole.end() if whole else end
         else:  # a full stop may end the sentence, not the name
             path = f"{SPILLOVER_SUBDIR}/{match['spilled']}" if match['spilled'] else f"{PRUNED_SUBDIR}/{match['pruned']}"
             there = exists(path) or exists(path.rstrip('.'))
