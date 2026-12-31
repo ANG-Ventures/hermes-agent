@@ -117,19 +117,21 @@ class RowState(ah.BoomerangWakeState):
             if item.get('claim'):
                 board, task, event = key.split('|')
                 boards.setdefault(board, []).append([task, int(event)])
-        older = {}
+        older, unmirrored = {}, self.path in wake_queue.UNMIRRORED
         for board, events in boards.items():
             rows = self._op('boom_read', board, events=events)
             for (task, event), row in zip(events, rows, strict=True):
                 key = ah.claim_key(board, task, event)
-                if row is None and (self.path, key) not in _COMPARED:
+                differs = (row or {}).get('claim') != self.before[key]['claim']
+                if differs and (unmirrored or row is None and (self.path, key) not in _COMPARED):
                     older[key] = copy.deepcopy(self.before[key])
-                elif (row or {}).get('claim') != self.before[key]['claim'] and (self.path, key, 'told') not in _COMPARED:
+                elif differs and (self.path, key, 'told') not in _COMPARED:
                     _COMPARED.add((self.path, key, 'told'))
                     logger.warning('record_mismatch name=owed_wakes key=%s boomerang', key)
                 _COMPARED.add((self.path, key))
         if older:
             self._commit(older)
+        wake_queue.UNMIRRORED.discard(self.path)
 
     def _append_archive(self, records):
         super()._append_archive(records)

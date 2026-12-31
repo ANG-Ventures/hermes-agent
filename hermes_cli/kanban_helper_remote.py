@@ -20,11 +20,12 @@ TOOLSETS = "terminal,file,web,skills,kanban"
 
 
 class Clock:
-    """Seconds of each model call and each tool call of this process."""
+    """Seconds of each model call and each tool call of this process, and the routes the model calls went to."""
 
     def __init__(self) -> None:
         self.model: list[float] = []
         self.tool: list[float] = []
+        self.routes: list[str] = []
 
     def install(self) -> None:
         from agent import tool_executor
@@ -35,6 +36,9 @@ class Clock:
         def invoke(name: str, *args: Any, **kw: Any) -> Any:
             if name == "post_api_request":
                 self.model.append(float(kw.get("api_duration") or 0.0))
+                route = f"{kw.get('provider') or '?'}/{kw.get('model') or '?'}"
+                if self.routes[-1:] != [route]:
+                    self.routes.append(route)
             return fire(name, *args, **kw)
 
         def timed(*args: Any, **kw: Any) -> Any:
@@ -49,7 +53,7 @@ class Clock:
 
     def read(self) -> dict:
         return {"model_calls": len(self.model), "model_s": round(sum(self.model), 1),
-                "tool_calls": len(self.tool), "tool_s": round(sum(self.tool), 1)}
+                "tool_calls": len(self.tool), "tool_s": round(sum(self.tool), 1), "routes": self.routes}
 
 
 def forward_reads(link: Any) -> None:
@@ -113,7 +117,7 @@ def run(link: Any, start: dict, home: Path) -> None:
     card = link.request("card")
     clock, error = Clock(), ""
     if not card.get("text"):
-        link.request("answer", final="", error="the card is gone", **clock.read())
+        link.request("answer", final="", error=card.get("why") or "the card could not be read", **clock.read())
         return
     sys.argv = argv(start, card)
     from hermes_cli import cli_agent_setup_mixin as setup

@@ -38,7 +38,11 @@ LOOK_SECONDS = 1.0
 
 
 class NoAnswer(Exception):
-    """No helper answer, and the reason the chat is given."""
+    """No helper answer, and the reason the chat is given. ``record``: what is known of a helper that ran."""
+
+    def __init__(self, why: str, record: Optional[dict] = None):
+        super().__init__(why)
+        self.record = record or {}
 
 
 class _Unread(Exception):
@@ -147,10 +151,15 @@ def argv(request: Path) -> list[str]:
 
 
 def _env(profile: str, home: str) -> dict[str, str]:
-    from terminal_backends.local import build_subprocess_env
+    """The environment of ``profile``'s worker, not of the chat's profile: a gateway of many profiles has that one
+    bound here, and the factory takes its home."""
+    from terminal_backends.local import build_subprocess_env, strip_launch_profile_env
     from hermes_cli import kanban_db as kb
-    env = build_subprocess_env(extra={"HERMES_HOME": home, "HERMES_PROFILE": profile,
-                                      "HERMES_KANBAN_HOME": str(kb.kanban_home())})
+    from hermes_constants import apply_subprocess_home_env
+    env = build_subprocess_env() | {"HERMES_HOME": home}
+    strip_launch_profile_env(env, home)
+    apply_subprocess_home_env(env)
+    env.update(HERMES_PROFILE=profile, HERMES_KANBAN_HOME=str(kb.kanban_home()))
     for name in ("KANBAN_OPERATOR_TOKEN", "HERMES_SESSION_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         env.pop(name, None)     # no operator right, and no other run's name
     env["PYTHONPATH"] = project_root_str()      # set last: the factory takes the checkout out
@@ -240,14 +249,13 @@ def _record(entry: dict) -> Optional[dict]:
         raise _Unread(f"{type(exc).__name__}: {exc}") from exc
 
 
-def _lost(entry: dict) -> str:
+def _lost(entry: dict) -> NoAnswer:
     """This claim's helper process is gone and left no record: end what it left on its host, and say so in the log."""
     from hermes_cli import kanban_helper_stub as home_side
-    side, host = _files(entry).with_suffix(".at"), None
+    side, left = _files(entry).with_suffix(".at"), {}
     why = "its process ended without a word"
     try:
         left = json.loads(side.read_text(encoding="utf-8-sig"))
-        host = left.get("host")
         home_side.clean(left, entry["task_id"])
     except FileNotFoundError:
         pass
@@ -259,8 +267,17 @@ def _lost(entry: dict) -> str:
                        _files(entry).with_suffix(".log").read_text(encoding="utf-8-sig", errors="replace")[-1500:])
     except OSError:
         pass
-    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": host})
-    return why
+    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": left.get("host")})
+    return NoAnswer(why, left)
+
+
+def _ran(record: dict) -> dict:
+    """What the wake ledger's row says of the helper that ran; empty when none did."""
+    if not record.get("started_at") or record.get("model_calls") == 0:
+        return {}
+    routes = record.get("routes") or []
+    return {"child_mode": "fresh", "child_started_at": record["started_at"], "child_route": routes[-1] if routes else None,
+            **({"fallback": routes} if len(routes) > 1 else {})}
 
 
 def _limit() -> float:
@@ -271,28 +288,33 @@ def _limit() -> float:
 async def _answer(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     """The helper's record, waited for; None when this gateway stops first. Raises :class:`NoAnswer`."""
     from gateway import kanban_boomerang_wake as ah
-    record = await asyncio.to_thread(_record, entry)
-    if record is None and entry.get("state") == ah.STATE_CLAIMED and not _files(entry).exists():
+    record, request = await asyncio.to_thread(_record, entry), _files(entry)
+    # The request file is written right before the start: without it no helper was started, whatever the claim says.
+    if record is None and entry.get("state") in (ah.STATE_CLAIMED, ah.STATE_RUNNING) and not request.exists():
         live = await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL),
                                        state=ah.STATE_RUNNING, inherit_mode=POOL)
         if live and live.get("state") in (ah.STATE_CANCELLED, ah.STATE_TERMINAL):
             return None
-        await asyncio.to_thread(_start, entry, state, getattr(runner, "_provider_routing", None))
-    until = float(entry.get("claimed_at") or time.time()) + _limit()
+        try:
+            await asyncio.to_thread(_start, entry, state, getattr(runner, "_provider_routing", None))
+        except (NoAnswer, ah.wake_queue.WakeStopped):
+            raise
+        except Exception as exc:
+            raise NoAnswer(f"it could not be started ({type(exc).__name__}: {str(exc)[:200]})") from exc
     while record is None:
         pid = _at_work(entry)
         if pid is None:                         # read once more: it writes its record, then it ends
             record = await asyncio.to_thread(_record, entry)
             if record is None:
-                raise NoAnswer(await asyncio.to_thread(_lost, entry))
+                raise await asyncio.to_thread(_lost, entry)
             break
         if ah._gateway_stopping(runner):
             return None                         # it works on; the next gateway reads what it leaves
-        if time.time() > until and pid:         # its own limit did not end it: a wedged process
+        if pid and time.time() > request.stat().st_mtime + _limit():    # its own limit did not end it: wedged
             os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — a board host with pool hosts is POSIX
         await asyncio.sleep(LOOK_SECONDS)
     if not record.get("ok"):
-        raise NoAnswer(str(record.get("why") or "no reason was recorded"))
+        raise NoAnswer(str(record.get("why") or "no reason was recorded"), record)
     return record
 
 
@@ -341,6 +363,7 @@ async def _apply(runner: Any, live: dict, state: Any, final: str) -> None:
         except Exception as exc:  # health: allow BLE001 -- the chat still gets the reading
             logger.warning("kanban boomerang-wake: surfaced comment on %s not written: %s", live["task_id"], exc)
         await asyncio.to_thread(state.update_claim, live["key"], state=ah.STATE_TERMINAL, outcome="surfaced",
+                                reason=ah._first_line(f"{result['reason']}: {result.get('summary') or ''}"),
                                 resurfaced=True, resurface_delivered=False, **ah._land_note.text_field(live, result, final),
                                 handback=ah.handback_row(live, result, turn_text=ah.finding_text(live, result, "child surfaced")))
         await asyncio.to_thread(ah._breadcrumb, live, result)
@@ -376,7 +399,7 @@ async def run(runner: Any, entry: dict, state: Any) -> None:
             return
         # The card as the helper read it: from here on every check of the executor is against that state.
         seen = {k: record.get(k) for k in ("as_of", "status", "pr", "head")}
-        live = await asyncio.to_thread(state.update_claim, entry["key"], unless_state=closed, **seen,
+        live = await asyncio.to_thread(state.update_claim, entry["key"], unless_state=closed, **seen, **_ran(record),
                                        inherit_mode=f"{POOL} {record.get('host')}")
         if not live or live.get("state") in closed:
             return
@@ -398,7 +421,7 @@ async def run(runner: Any, entry: dict, state: Any) -> None:
     except ah.wake_queue.WakeStopped:
         await ah.wake_queue.stopped(runner, entry, state, retry=False)
     except NoAnswer as exc:
-        live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
+        live = await asyncio.to_thread(state.update_claim, entry["key"], unless_state=closed, **_ran(exc.record)) or entry
         if live.get("state") not in closed:
             await _no_answer(runner, live, state, str(exc))
     await asyncio.to_thread(_settled, entry)

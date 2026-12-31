@@ -12,7 +12,7 @@ older numbered run of the same board and card on its host, and that would be the
 
 The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce),
 ``<id>.lock`` (held by this process for as long as it lives, so "is it still there" needs no pid), ``<id>.at`` (host,
-commit, fence and lease, once there is one: what :func:`clean` ends when this process was killed) and ``<id>.log``.
+commit, fence, lease and start, once there is one: what :func:`clean` ends when this process was killed) and ``<id>.log``.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import ask
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 LIMIT_SECONDS = 600         # from the lease on: then the helper is ended, whatever it does
@@ -81,6 +82,7 @@ class HelperStub(loop.Stub):
         self.card: Optional[dict] = None
         self.said: Optional[dict] = None
         self.hello_at: Optional[float] = None
+        self.side = lambda **_more: None        # keeps what a killed home side must leave behind
         self.limit = False
 
     def named(self) -> str:
@@ -96,16 +98,23 @@ class HelperStub(loop.Stub):
     def on_hello(self, msg: dict) -> None:
         if not self.started:
             self.started, self.hello_at = True, time.time()
+            self.side(started_at=self.hello_at)
             line(Path(self.req["home"]), "start", event=self.req["event_id"], card=self.req["task_id"],
                  delegation=self.req["delegation_id"], host=self.host,
                  s_to_start=round(self.hello_at - self.req["event_at"], 1))
 
     def on_card(self, _msg: dict) -> dict:
-        """The card's state, then its text as a worker sees it: in that order (``kanban_helper_record``)."""
+        """The card's state, then its text as a worker sees it: in that order (``kanban_helper_record``). A card that
+        could not be read has no ``text`` but a ``why``: the helper then ends without a model call and without an answer."""
         self.card = ask("state", self.req["board"], task_id=self.task)
-        shown = self.on_tool({"name": "kanban_show", "args": {}})
-        text = json.loads(shown).get("worker_context") or shown
-        return {**self.card, "text": text if self.card["status"] else ""}
+        if not self.card["status"]:
+            return {**self.card, "text": "", "why": "the card is gone"}
+        shown = json.loads(self.on_tool({"name": "kanban_show", "args": {}}))
+        text = str(shown.get("worker_context") or "")
+        if shown.get("error") or not text or text.startswith("worker context unavailable"):
+            why = " ".join(str(shown.get("error") or text or "it came back empty").split())
+            return {**self.card, "text": "", "why": f"the card could not be read: {why[:200]}"}
+        return {**self.card, "text": text}
 
     def on_tool(self, msg: dict) -> str:
         """The four reads, behind the gate of this side. Every other board tool is refused HERE, whatever the helper's
@@ -244,12 +253,18 @@ def _run(req: dict, commit: str, at: Path) -> dict:
     began, timer = time.monotonic(), None
 
     def ended(**more: Any) -> dict:
-        return {"host": host.name, "ran_s": round(time.monotonic() - began, 1), **more}
+        return {"host": host.name, "ran_s": round(time.monotonic() - began, 1), "started_at": stub.hello_at, **more}
+
+    def side(**more: Any) -> None:
+        left.update(more)
+        atomic_json_write(at, left)
+    left = {"host": host.name, "commit": commit, "rid": rid}
     try:
-        at.write_text(json.dumps({"host": host.name, "commit": commit, "rid": rid}), encoding="utf-8")
+        side()
         apply_placement(os.environ, host, str(home))       # type: ignore[arg-type]
         stub = HelperStub(commit, req)
-        at.write_text(json.dumps({"host": host.name, "commit": commit, "rid": rid, "fence": stub.fence}), encoding="utf-8")
+        stub.side = side
+        side(fence=stub.fence)
 
         def over() -> None:
             stub.limit = True
@@ -263,7 +278,7 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
                 return ended(ok=False, why=str(exc))
         said, card = stub.said or {}, stub.card or {}
-        times = {k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s")}
+        times = {k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s", "routes")}
         final = str(said.get("final") or "")
         if not final.strip():
             return ended(ok=False, why=str(said.get("error") or "its final message was empty"), **times)
@@ -293,15 +308,16 @@ def clean(side: dict, task_id: str) -> None:
     from hermes_cli import kanban_loop_host as klh
     if side.get("fence"):
         proc = klh._ask_stop(side, task_id)
-        if proc is not None:
-            try:
-                proc.wait(klh.STOP_TRY_SECONDS)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            word, _said = klh._answer(proc)
-            if not (word or {}).get("dead"):
-                return              # it still runs there: the lease stays with it until its time is over
+        if proc is None:
+            return                  # nobody was asked, so it may run there: the lease stays until its time is over
+        try:
+            proc.wait(klh.STOP_TRY_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        word, _said = klh._answer(proc)
+        if not (word or {}).get("dead"):
+            return                  # as above
     if side.get("rid"):
         _release(side["rid"])
 

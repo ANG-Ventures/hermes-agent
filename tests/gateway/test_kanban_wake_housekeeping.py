@@ -108,7 +108,7 @@ def test_a_real_change_beside_housekeeping_still_discards_it(wakes, change):
 
 @pytest.mark.parametrize("author, outcome, reason, turns", [
     ("human:apollo", "stale", "operator already acted", 0),
-    ("worker", "surfaced", None, 1)])   # a worker's comment is not the owner acting
+    ("worker", "surfaced", "child surfaced it: verified", 1)])   # a worker's comment is not the owner acting
 def test_a_reminder_the_owner_answered_says_why_it_ended(wakes, author, outcome, reason, turns):
     tid, _event_id = _review(wakes)
     event_id = _raw_event(tid, "review_deadman", {})

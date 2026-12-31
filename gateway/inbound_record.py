@@ -162,7 +162,7 @@ def _masked(rec: dict, turn_text: str, numbers: set[str], masked_before: bool) -
     numbers = numbers | card_numbers(turn_text, said=True)
     if not all(_hides(words, numbers, masked_before) for words in masked.values()):
         return _without_words(rec)
-    masked = dict(zip(masked, hidden_across(list(masked.values()), numbers), strict=True))
+    masked = dict(zip(masked, hidden_across(list(masked.values()), numbers, list(said.values())), strict=True))
     return rec if masked == said else {**rec, **masked, "redacted": True, "edited": True}
 
 
@@ -230,13 +230,14 @@ def _masked_said(said: Any, turn_text: str, numbers: set[str], masked_before: bo
     unreadable (``WITHDRAWN``). ``masked_before``: any number or CVC his words show is hidden (``_hides``). A number that
     begins in one message, or in a caption, and ends in the next, or in the transcript, is masked in both."""
     from agent.redact_cards import mask_alike
-    out = []
+    out, was = [], []
     for typed, clips, spoken in said:
         one = Said(mask_alike(typed, turn_text, all_values=masked_before), tuple(clips),
                    tuple(mask_alike(s, turn_text, all_values=masked_before) for s in spoken))
         clean = all(_hides(words, numbers, masked_before) for words in (one.typed, *one.heard))
         out.append(one if clean else Said(WITHDRAWN))
-    pieces = iter(hidden_across([w for one in out for w in (one.typed, *one.heard)], numbers))
+        was += [typed, *spoken] if clean else [WITHDRAWN]
+    pieces = iter(hidden_across([w for one in out for w in (one.typed, *one.heard)], numbers, was))
     return tuple(Said(next(pieces), one.clips, tuple(next(pieces) for _ in one.heard)) for one in out)
 
 

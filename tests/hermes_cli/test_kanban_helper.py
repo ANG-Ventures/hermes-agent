@@ -56,6 +56,47 @@ def test_every_board_tool_but_the_four_reads_is_refused_on_this_side(req, monkey
     assert all(args.get("task_id") == req["task_id"] for n, args in called if n != "kanban_list")
 
 
+@pytest.mark.parametrize("said, why", [
+    ({"error": "kanban_show refused by the gate"}, "the card could not be read: kanban_show refused by the gate"),
+    ({"task": {}, "worker_context": "worker context unavailable: archived history unreadable (x)"}, "could not be read"),
+    ({"task": {}}, "could not be read"),
+])
+def test_a_card_that_could_not_be_read_is_no_text_for_the_helper(req, monkeypatch, said, why):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from tools.registry import registry
+    stub = hs.HelperStub(COMMIT, req)
+    assert "look at PR 7" in stub.on_card({})["text"]
+    if "error" in said:         # the home side's gate, as a policy hook answers
+        stub.gates = [lambda **_kw: {"action": "block", "message": said["error"]}]
+    else:
+        monkeypatch.setattr(registry.get_entry("kanban_show"), "handler", lambda *_a, **_kw: json.dumps(said))
+    card = stub.on_card({})
+    assert card["text"] == "" and why in card["why"]
+
+
+def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_path, monkeypatch):
+    """The pool host's own code, up to its last word: no turn is started."""
+    sent, home = {}, tmp_path / "run" / "profiles" / "p"
+    home.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    for name in ("HERMES_HOME", "HERMES_KANBAN_DB", "TERMINAL_ENV", "TERMINAL_CWD", "HERMES_USAGE_REGISTRY"):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+    from hermes_cli.quiet_single_query import TURN_REPORT_FILE_ENV
+    monkeypatch.setenv(TURN_REPORT_FILE_ENV, "")
+    monkeypatch.setattr("agent.redact_home_files.take_masks", lambda *_a: None)
+    monkeypatch.setattr(remote, "argv", lambda *_a: pytest.fail("a turn was started"))
+
+    class Link:
+        def watch(self):
+            pass
+
+        def request(self, op, **msg):
+            sent[op] = msg
+            return {"text": "", "why": "the card could not be read: refused"} if op == "card" else None
+    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600}}, home)
+    assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
+
+
 def test_its_name_on_the_host_ends_no_run_of_the_card(req):
     """A start ends every older numbered run of its board and card: this one has no number and a board part of its own."""
     fence = hs.HelperStub(COMMIT, req).fence
@@ -140,9 +181,11 @@ def test_the_lease_is_released_however_the_run_ends(req, allocator, monkeypatch,
 
 def test_a_killed_one_is_ended_on_its_host_before_its_lease_goes(monkeypatch, allocator):
     from hermes_cli import kanban_loop_host as klh
-    proc = SimpleNamespace(wait=lambda _s: 0)
-    monkeypatch.setattr(klh, "_ask_stop", lambda side, _tid: proc if side["fence"] == "f" else None)
     side = {"host": "pool-1", "commit": COMMIT, "fence": "f", "rid": "rid"}
+    monkeypatch.setattr(klh, "_ask_stop", lambda *_a: None)
+    hs.clean(side, "t_1")
+    assert not allocator.released           # the host was not even asked
+    monkeypatch.setattr(klh, "_ask_stop", lambda *_a: SimpleNamespace(wait=lambda _s: 0))
     monkeypatch.setattr(klh, "_answer", lambda _p: ({"dead": False}, ""))
     hs.clean(side, "t_1")
     assert not allocator.released           # it still runs there: its place stays taken until the lease ends

@@ -211,6 +211,8 @@ _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "boo
 # changing receipts are dropped before their provider write, each read-back-confirmed record gets a new receipt
 _cls("admin", "hermes_cli.kanban_linear_out.", "board_sync_lock")
 _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "confirm")
+# and first, read only: does Linear hold a comment without its label that is in the archive, not on the board (t_938f87d7)?
+_cls("admin", "hermes_cli.kanban_comment_archive.", "require_attributed")
 # linear-secrets / linear-release-secret (t_a8b33652): the texts the secret redactor refuses, listed on a scratch copy,
 # and the operator's release of one of them (its own table, no card record written)
 _cls("admin", "hermes_cli.kanban_linear_secret_release.", "release")

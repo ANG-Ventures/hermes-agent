@@ -156,6 +156,70 @@ def test_a_killed_helper_sends_the_event_once(rig):
     assert "its process ended without a word" in turn
 
 
+def test_a_start_that_was_cut_before_it_began_is_made_by_the_next_gateway(rig):
+    """The claim says ``running`` before the helper is started: without its request file none ever was."""
+    rig["helper"]("answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+    real = pool._start
+
+    def cut(*_a):
+        raise asyncio.CancelledError
+    rig["mp"].setattr(pool, "_start", cut)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        await asyncio.gather(*ah._INFLIGHT.values(), return_exceptions=True)
+        assert _claim()["state"] == "running" and not _turns(rig)
+        rig["mp"].setattr(pool, "_start", real)
+        await ah.reconcile(rig["runner"])
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+
+
+def test_a_helper_that_cannot_be_started_says_why_and_leaves_no_files(rig):
+    rig["helper"]("")
+    rig["mp"].setattr(pool, "argv", lambda _request: ["/no/such/python"])
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        await _settle()
+    asyncio.run(go())
+    (turn,) = _turns(rig)
+    assert "no helper answer: it could not be started (FileNotFoundError" in turn and "MAIN IS RED" in turn
+    assert not list(rig["files"].iterdir())
+
+
+@pytest.mark.parametrize("script, row", [
+    ("card.update(started_at=5.0, model_calls=2, routes=['p/m', 'q/n']); write(ok=True, final=verdict(), **card)",
+     {"child_ran": True, "child_mode": "fresh", "child_started_at": 5.0, "child_route": "q/n", "fallback": ["p/m", "q/n"]}),
+    ("write(ok=False, why='the card could not be read', started_at=5.0, model_calls=0, routes=[])",
+     {"child_ran": False, "child_mode": None, "child_route": None}),
+    ("path.with_suffix('.at').write_text(json.dumps({'host': 'pool-1', 'started_at': 5.0})); raise SystemExit(1)",
+     {"child_ran": True, "child_started_at": 5.0, "child_route": None}),
+])
+def test_the_ledger_row_says_what_ran(rig, script, row):
+    _go(rig, script)
+    claim = _claim()
+    assert {k: claim[k] for k in row} == row
+    assert claim["reason"] not in ("", ah.wake_queue.NO_REASON) and claim["queued_at"] is None
+
+
+def test_the_helper_gets_its_own_profiles_home_not_the_chats(rig, tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    helper, chat = tmp_path / "profiles" / "helper", tmp_path / "profiles" / "chat"
+    helper.mkdir(parents=True)
+    chat.mkdir()
+    token = set_hermes_home_override(str(chat))
+    try:
+        env = pool._env("helper", str(helper))
+    finally:
+        reset_hermes_home_override(token)
+    assert env["HERMES_HOME"] == str(helper) and env["HERMES_PROFILE"] == "helper"
+    assert not [k for k, v in env.items() if str(chat) in v]
+
+
 def _comment(tid, author):
     with kb.connect_closing() as conn:
         kb.add_comment(conn, tid, author, "I took this one")
