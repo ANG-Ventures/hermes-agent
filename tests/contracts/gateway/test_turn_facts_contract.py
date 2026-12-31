@@ -324,3 +324,17 @@ def test_a_record_that_cannot_be_written_loses_only_itself(backend, scope_a):
     refuse("UPDATE", "turn_facts")
     assert _settle(store, epoch, claim).status == "terminal"
     assert store.turn_facts.get(claim.turn_id).ended_at is None
+
+
+def test_an_unreadable_record_table_costs_the_record_not_the_turn(backend, scope_a):
+    store = backend.open(scope_a)
+    if not store.capabilities.physical_admin:
+        pytest.skip("a table is lost only in a real database")
+    from persistence.sqlite.gateway import turn_facts as ops
+    epoch, before = _session(store), ops.write_failures
+    _admit(store, epoch, "first")
+    store.holder()._execute_write(lambda conn: conn.execute("DROP TABLE turn_facts"))
+    claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person")
+    assert (claim.request_id, claim.status, claim.turn_id) == ("first", "started", None)
+    assert ops.write_failures == before + 1
+    assert _settle(store, epoch, claim).status == "terminal"

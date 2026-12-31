@@ -145,6 +145,7 @@ PIN_LINE_RE = re.compile(
 FLEET_HOSTS_FILE = "fleet-hosts.json"
 PIN_ANY = "any"
 PIN_STUDIO = _reasons.PIN_STUDIO
+# The Mac by its registry key: rules about that MACHINE. A pin names a ROLE, the dispatcher's: :func:`_operator_host`.
 STUDIO_HOST = "mac-studio"
 # kanban.placement.default is RETIRED (t_82b4db80, Ace 2026-10-19 21:2x): every
 # portable row is offered to the pool (admission by measured headroom over every
@@ -276,8 +277,9 @@ class PoolConfig:
     # a word-shaped alias (ci, ai, media) binds a card only if listed here.
     # None = unknown (unread / unreadable): fail closed, the check is skipped.
     ssh_hosts: Optional[frozenset] = None
-    # ``{alias: canonical pin}`` from :func:`pin_aliases` (t_cb2b888d).
+    # ``{alias: canonical pin}`` from :func:`pin_aliases` (t_cb2b888d); ``machine_aliases`` is its ``role=False`` map.
     pin_aliases: Mapping[str, str] = field(default_factory=dict)
+    machine_aliases: Mapping[str, str] = field(default_factory=dict)
     # ``{host: needs it covers}`` from fresh reach-matrix rows (t_aea826a9).
     # A host with no row or no ``caps`` covers nothing: fail closed.
     caps: Mapping[str, frozenset] = field(default_factory=dict)
@@ -553,7 +555,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
         pool_hosts=tuple(hosts), disabled=tuple(disabled), warnings=tuple(warnings),
         reach=reach, reach_aliases=aliases, reach_status=reach_status,
         ssh_hosts=known_ssh_hosts(fleet_dir),
-        pin_aliases=pin_aliases(fleet_dir),
+        pin_aliases=pin_aliases(fleet_dir), machine_aliases=pin_aliases(fleet_dir, role=False),
         caps=caps,
         reach_logins=reach_logins,
         ssh_skills=read_ssh_skills(fleet_dir),
@@ -1412,66 +1414,71 @@ def _studio_words() -> frozenset:
     return _STUDIO_PIN_WORDS | ({short} if short else set())
 
 
-def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = True) -> Dict[str, str]:
-    """``{alias: canonical pin}`` from the registry (t_cb2b888d), the ONE
-    alias source. For every host the pool files know (:func:`known_host_ids`)
-    and every ``ci-hosts.json`` row: the id, its ``ssh_alias`` and
-    ``host_label``, and (``first_labels``) the first DNS label of each;
-    plus every ``aliases`` entry of a ``<root>/config/fleet-hosts.json`` row
-    (``mac-studio`` is the Studio, t_229d6bca).
-    A row with ``transport: local`` is the Studio (``studio``). A row that is
-    neither a known pool host nor local adds nothing. An alias two hosts
-    claim is dropped (ambiguous: it stays unknown, never guesses). Matching
-    is case-insensitive. Unreadable files add nothing unless strict=True,
-    used by pause enforcement to reject incomplete pin vocabularies."""
-    known = set(known_host_ids(fleet_dir, strict=strict))
+_operator_warned: set = set()
+
+
+def _operator_host(table: Any) -> str:
+    """The operator host's id: the one row of a parsed fleet-hosts table whose ``lifecycle.profile`` is
+    ``dispatcher``, the field hermes-home's ``host_registry.operator_host`` reads. A table that names none or
+    several gives :data:`STUDIO_HOST` and one warning per process (t_82f5f76c)."""
+    blocks = [table.get(k) for k in ("hosts", "other_hosts")] if isinstance(table, dict) else []
+    found = [hid for rows in blocks if isinstance(rows, dict) for hid, row in rows.items()
+             if isinstance(row, dict) and isinstance(row.get("lifecycle"), dict)
+             and row["lifecycle"].get("profile") == "dispatcher"]
+    if len(found) == 1:
+        return found[0].lower()
+    if not _operator_warned:
+        _operator_warned.add(True)
+        _log.warning("kanban pool: config/%s names %d dispatcher hosts, not one: `host:` pins read %s as the "
+                     "operator host", FLEET_HOSTS_FILE, len(found), STUDIO_HOST)
+    return STUDIO_HOST
+
+
+def _read_registry(path: Path, strict: bool) -> Any:
+    """The parsed file; unreadable is None, or raises under ``strict``."""
     try:
-        ci = _read_json(Path(fleet_dir) / CI_HOSTS_FILE)
+        return _read_json(path)
     except (OSError, ValueError):
         if strict:
             raise
-        ci = None
+        return None
+
+
+def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = True,
+                role: Optional[bool] = None) -> Dict[str, str]:
+    """``{alias: canonical pin}`` from the registry (t_cb2b888d), the ONE alias source: for every known pool host and
+    every row of ``ci-hosts.json`` and ``config/fleet-hosts.json`` (t_229d6bca), its id, ``ssh_alias``, ``host_label``
+    and ``aliases``, and (``first_labels``) the first DNS label of each. A ``transport: local`` row and the operator
+    host's row are the Studio pin; a row that is neither that nor a known pool host adds nothing. An alias two hosts
+    claim is dropped (it stays unknown, never guesses). Unreadable files add nothing unless strict=True (pauses).
+    ``role`` False asks which MACHINE a name is, not who dispatches (ssh reach): the Mac's row stays the Studio. That
+    is the default for strict (a pause holds a machine) and for first_labels=False (kanban_coordinator)."""
+    known = set(known_host_ids(fleet_dir, strict=strict))
+    ci = _read_registry(Path(fleet_dir) / CI_HOSTS_FILE, strict)
+    table = _read_registry(Path(fleet_dir).parent / "config" / FLEET_HOSTS_FILE, strict)
+    role = first_labels and not strict if role is None else role
+    fleet = known or table is not None  # else one machine with no fleet files: nothing to warn about
+    operator = _operator_host(table) if role and fleet else STUDIO_HOST
     claims: Dict[str, set] = {}
 
     def claim(word, canon):
-        if isinstance(word, str) and word.strip():
-            w = word.strip().lower()
-            for v in dict.fromkeys((w, w.split(".", 1)[0]) if first_labels else (w,)):
-                if v:
-                    claims.setdefault(v, set()).add(canon)
+        w = word.strip().lower() if canon and isinstance(word, str) else ""
+        for v in filter(None, {w, w.split(".", 1)[0]} if first_labels else {w}):
+            claims.setdefault(v, set()).add(canon)
 
+    moved = None if operator == STUDIO_HOST else operator  # an operator host that may also be a pool row
     for hid in known:
-        claim(hid, hid)
-    rows = ci.get("hosts") if isinstance(ci, dict) else None
-    for hid, row in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(hid, str) or not isinstance(row, dict):
-            continue
-        canon = (PIN_STUDIO if row.get("transport") == "local"
-                 else hid.lower() if hid.lower() in known else None)
-        if canon is None:
-            continue
-        for word in (hid, row.get("ssh_alias"), row.get("host_label")):
-            claim(word, canon)
-    # config/fleet-hosts.json ``hosts.<id>.aliases`` (t_229d6bca): the Studio
-    # row (mac-studio) lists studio / mac-studio-m3u / local, a pool host row
-    # its own spellings. A row that is neither adds nothing.
-    try:
-        table = _read_json(Path(fleet_dir).parent / "config" / FLEET_HOSTS_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        table = None
-    rows = table.get("hosts") if isinstance(table, dict) else None
-    for hid, row in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(hid, str) or not isinstance(row, dict):
-            continue
-        canon = (PIN_STUDIO if hid.lower() == STUDIO_HOST
-                 else hid.lower() if hid.lower() in known else None)
-        if canon is None:
-            continue
-        al = row.get("aliases")
-        for word in (hid, *(al if isinstance(al, list) else ())):
-            claim(word, canon)
+        claim(hid, PIN_STUDIO if hid == moved else hid)
+    for doc, local in ((ci, moved), (table, operator)):
+        rows = doc.get("hosts") if isinstance(doc, dict) else None
+        for hid, row in (rows.items() if isinstance(rows, dict) else ()):
+            if not isinstance(hid, str) or not isinstance(row, dict):
+                continue
+            canon = (PIN_STUDIO if row.get("transport") == "local" or hid.lower() == local
+                     else hid.lower() if hid.lower() in known else None)
+            al = row.get("aliases")
+            for word in (hid, row.get("ssh_alias"), row.get("host_label"), *(al if isinstance(al, list) else ())):
+                claim(word, canon)
     return {w: next(iter(c)) for w, c in sorted(claims.items()) if len(c) == 1}
 
 
@@ -1507,18 +1514,8 @@ def known_host_ids(fleet_dir: Path, *, strict: bool = False) -> Tuple[str, ...]:
     while prose never becomes one. Unreadable files name nothing unless
     strict=True, which propagates registry I/O and JSON errors."""
     out: List[str] = []
-    try:
-        roles = _read_json(Path(fleet_dir) / ROLES_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        roles = None
-    try:
-        side = _read_json(Path(fleet_dir) / SIDECAR_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        side = None
+    roles = _read_registry(Path(fleet_dir) / ROLES_FILE, strict)
+    side = _read_registry(Path(fleet_dir) / SIDECAR_FILE, strict)
     if isinstance(roles, dict) and isinstance(roles.get("hosts"), dict):
         for hid, row in roles["hosts"].items():
             r = row.get("roles") if isinstance(row, dict) else None
@@ -1682,6 +1679,11 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
     return True, None, "policy"
 
 
+def _machine_aliases(pool) -> Optional[Mapping[str, str]]:
+    """The alias map for ssh reach: which machine a name is. A pool built without one uses its pin map."""
+    return getattr(pool, "machine_aliases", None) or getattr(pool, "pin_aliases", None)
+
+
 def access_bound_for(body: Optional[str], pool, *, served: Collection[str] = ()) -> Optional[str]:
     """:func:`access_bound_cap` against this pool's alias vocabulary: the
     reach-matrix aliases plus every known pool host (the same set
@@ -1690,7 +1692,7 @@ def access_bound_for(body: Optional[str], pool, *, served: Collection[str] = ())
     aliases = (*(getattr(pool, "reach_aliases", ()) or ()), *(h.lower() for h in pool_hosts))
     return access_bound_cap(body, aliases, pin_hosts=pool_hosts,
                             ssh_hosts=getattr(pool, "ssh_hosts", None),
-                            canon=getattr(pool, "pin_aliases", None), served=served)
+                            canon=_machine_aliases(pool), served=served)
 
 
 def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
@@ -1737,8 +1739,7 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
         if requirements is None:
             base = body_host_targets(body, pool)
         else:
-            pin, _, _ = effective_pin(None, pool_hosts, getattr(pool, "pin_aliases", None),
-                                      requirements=requirements)
+            pin, _, _ = effective_pin(None, pool_hosts, _machine_aliases(pool), requirements=requirements)
             base = (pin,) if pin in pool_hosts else ()
         base = base or reached_aliases(reach, aliases, pool_hosts)
         if not base:
@@ -1747,11 +1748,11 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     # Prism bf503f94e81a).
     named = tuple(dict.fromkeys([*base, *wanted]))
     if requirements is not None:
-        return reaching_hosts(reach, named, aliases, getattr(pool, "pin_aliases", None),
+        return reaching_hosts(reach, named, aliases, _machine_aliases(pool),
                               host_users=worker_logins(pool), config_logins=getattr(pool, "reach_logins", None))
     _b, prose = host_bound_targets(REACH_LINE_RE.sub("", body or ""), (), aliases, pin_hosts=pool_hosts,
                                    ssh_hosts=getattr(pool, "ssh_hosts", None))
-    return reaching_hosts(reach, named, aliases, getattr(pool, "pin_aliases", None),
+    return reaching_hosts(reach, named, aliases, _machine_aliases(pool),
                           logins=ssh_target_logins(body), host_users=worker_logins(pool),
                           config_logins=getattr(pool, "reach_logins", None), body_aliases=prose)
 
@@ -1777,8 +1778,7 @@ def prose_reach_preference(*, body: Optional[str], skills: Iterable[str], pool,
                else {h.lower() for h in pool_hosts} - {d.lower() for d in (getattr(pool, "disabled", ()) or ())})
     # Same self-reach and login rules as a declared target (t_8c580b20).
     out = tuple(h for h in reaching_hosts(getattr(pool, "reach", {}) or {}, named, aliases,
-                                          getattr(pool, "pin_aliases", None), logins=ssh_target_logins(body),
-                                          host_users=worker_logins(pool),
+                                          _machine_aliases(pool), ssh_target_logins(body), host_users=worker_logins(pool),
                                           config_logins=getattr(pool, "reach_logins", None))
                 if h.lower() in enabled)
     return out or None
@@ -1794,7 +1794,7 @@ def body_host_targets(body: Optional[str], pool) -> Tuple[str, ...]:
     hosts = {h.lower() for h in (getattr(pool, "hosts", ()) or ())}
     if not hosts or not body:
         return ()
-    alias_map = getattr(pool, "pin_aliases", None) or {}
+    alias_map = _machine_aliases(pool) or {}
     words = {k.lower(): v.lower() for k, v in alias_map.items()
              if isinstance(v, str) and v.lower() in hosts}
     words.update({h: h for h in hosts})

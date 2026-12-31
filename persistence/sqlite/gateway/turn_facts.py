@@ -21,13 +21,14 @@ write_failures = 0
 
 
 def best_effort(conn, what, write):
-    """``write()`` inside the caller's transaction. A failure undoes only itself (savepoint): the message or the turn it
-    describes matters more. When SQLite already ended the whole transaction (a full disk), the rollback raises and the
-    caller's write fails as it would without facts."""
+    """``write()``'s answer, inside the caller's transaction. A failure undoes only itself (savepoint) and answers None:
+    the message or the turn it describes matters more. When SQLite already ended the whole transaction (a full disk), the
+    rollback raises and the caller's write fails as it would without facts."""
     global write_failures
+    answer = None
     conn.execute("SAVEPOINT turn_facts")
     try:
-        write()
+        answer = write()
     except Exception as exc:  # health: allow BLE001 -- a turn never fails for its record
         conn.execute("ROLLBACK TO turn_facts")
         write_failures += 1
@@ -35,6 +36,7 @@ def best_effort(conn, what, write):
                    "Turn facts not written (%s): %r; %d since this process started, later ones log at debug",
                    what, exc, write_failures, exc_info=write_failures == 1)
     conn.execute("RELEASE turn_facts")
+    return answer
 
 
 def initialize(conn):

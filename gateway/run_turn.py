@@ -1844,7 +1844,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return False   # nothing to park, or the drain's own spool / discard owns it
             internal = bool(result.get("_pending_steer_internal"))
             if not internal and not self._adapter_drains_after_turn(session_key):
-                self._return_steer_on_receipt(session_key, leftover)
+                self._return_steer_on_receipt(session_key, leftover, result.get(_LEFTOVER_STEER_META))
                 return True
             parked = self._leftover_steer_event(leftover, result.get(_LEFTOVER_STEER_META), source, channel_prompt)
             if internal:
@@ -1855,7 +1855,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             pass   # reclaimed, in held already
         elif getattr(pending_event, "_leftover_steer", False) and not self._adapter_drains_after_turn(session_key):
             # Nothing drains a slot after this authority-run row: the steer goes back on the turn's receipt.
-            self._return_steer_on_receipt(session_key, leftover)
+            self._return_steer_on_receipt(session_key, leftover, result.get(_LEFTOVER_STEER_META))
         else:
             promoted = adapter._pending_messages.get(session_key)
             if promoted is not None and promoted is not pending_event:

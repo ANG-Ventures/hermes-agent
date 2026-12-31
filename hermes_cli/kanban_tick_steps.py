@@ -25,6 +25,7 @@ from typing import Any, Callable, Hashable, Iterator, Optional, Union
 from hermes_cli.config_backend import config_cache_version_or_none
 from hermes_cli.managed_scope import get_managed_dir
 from utils import file_cache_version
+from utils.gil import short_switch_interval
 
 _LOCAL = threading.local()
 
@@ -60,6 +61,17 @@ def scope() -> Iterator[dict]:
             parent = stack[-1]
             for k, v in steps.items():
                 parent[k] = parent.get(k, 0.0) + v
+
+
+@contextlib.contextmanager
+def tick_scope() -> Iterator[dict]:
+    """:func:`scope` for a whole gateway tick, run with the short switch interval (t_28214568).
+
+    Measured 2026-12-30 on the Studio: a tick that started 20 cards took 470 s of wall on 29 s of CPU. The rest is
+    waiting for the GIL: a tick makes thousands of short file and database calls, each gives the GIL up, and beside the
+    gateway's busy threads each waits a switch interval per busy thread to get it back."""
+    with short_switch_interval(), scope() as steps:
+        yield steps
 
 
 @contextlib.contextmanager

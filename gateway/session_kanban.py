@@ -287,6 +287,7 @@ def _run_worker_turns(agent, frame, history):
         from agent.reply_quote import with_reply_context
         from gateway.reply_delivery import managed_reply_kwargs
         from gateway.session_display import worker_display_kwargs
+        from gateway.session_results import run_claimed_turn
         display = {**worker_display_kwargs(), **managed_reply_kwargs(frame)}
         author = frame.get('turn_author')
         # HADESK-838: frame the quote for the model only; the managed worker's row keeps frame['text'].
@@ -296,10 +297,10 @@ def _run_worker_turns(agent, frame, history):
         # call keeps exactly the kwargs it had before the quote support existed.
         persist = {'persist_user_message': frame['text']} if model_text != frame['text'] else {}
         with _worker_workspace(frame) as task_id:
-            return agent.run_conversation(model_text, conversation_history=history,
-                                          **persist, **display,
-                                          **({'task_id': task_id} if task_id else {}),
-                                          **({'turn_author': author} if author is not None else {}))
+            return run_claimed_turn(agent, model_text, {
+                'conversation_history': history, **persist, **display,
+                **({'task_id': task_id} if task_id else {}),
+                **({'turn_author': author} if author is not None else {})})
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output, steer = 1, '', None
     try:
@@ -437,7 +438,8 @@ def _run_card_turn(agent, context, prompt, history, **author):
     task, as the person's literal text, while this frame's bound claim is live. Taken off the result
     before its turn runs, so a turn that raises never delivers it twice. With the claim gone the
     steer stays on the returned result: never run under an unprovable claim, never overwritten."""
-    result = agent.run_conversation(prompt, conversation_history=history, **author)
+    from gateway.session_results import run_claimed_turn
+    result = run_claimed_turn(agent, prompt, {'conversation_history': history, **author})
     while _holds_steer(result):
         if not _bound_claim_is_live(context):
             return result

@@ -321,7 +321,7 @@ def test_backfill_review_link(home, board, monkeypatch, how):
         kb.add_comment(c, tid, 'default', 'note', run_id=run)
     rec.switch(home, actors='shadow')
     actors.backfill(c, apply=True)
-    assert last(c) == ('default', 'run' if how == 'reviewer' else 'none', run)
+    assert last(c) == ('default', 'run' if how == 'reviewer' else None, run)   # unproven: left as before the switch
 
 
 # --- other callers whose text or command comes from a person or a client ---------------------------
@@ -481,10 +481,10 @@ def test_backfill(home, board, monkeypatch):
     rec.switch(home, actors='shadow')
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     kb.add_comment(c, tid, 'worker', 'already stamped')
-    assert actors.backfill(c) == {'operator_agent/none': 1, 'operator_agent/run': 1}
+    assert actors.backfill(c) == {'operator_agent/run': 1}
     assert rows(c)[0][1:] == (None,) * 4
     actors.backfill(c, apply=True)
-    assert [r[3] for r in rows(c)] == ['run', 'none', None, None, 'none']
+    assert [r[3] for r in rows(c)] == ['run', None, None, None, 'none']
     assert not actors.backfill(c)
 
 
