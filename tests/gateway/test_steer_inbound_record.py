@@ -16,6 +16,7 @@ import pytest
 from gateway import inbound_record
 from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner
+from gateway.run_busy import _provenance_lock
 from tests.gateway.test_inbound_record import _event, _msg, _voice_event
 
 REPO = Path(__file__).resolve().parents[2]
@@ -302,6 +303,50 @@ async def test_an_unread_steer_a_restart_spools_keeps_the_record():
     turn = MessageEvent(text=record["text"], source=ev.source, **replayed)
     assert _gate_reads({"display_metadata": inbound_record.display_metadata(turn)}) == "place it"
     assert turn.message_id == "4242"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [True, False], ids=["taken-back", "still-buffered"])
+@pytest.mark.parametrize("transfer", ["a queued prompt", "place it"], ids=["other-text", "same-text"])
+@pytest.mark.parametrize("transfer_first", [False, True])
+async def test_a_steer_an_overflow_exit_returns_keeps_its_record_without_the_transfer(
+        tmp_path, staged, transfer, transfer_first):
+    """The person's steer shared the buffer (or one drained row) with a ticketed transfer. The exit hands back only
+    the steer: it is one message again, with its own record, through the restart spool (Prism f0aee470b29a)."""
+    from types import SimpleNamespace
+    from agent.voice_turn_route import spoken_steer_row
+    from gateway.fork_ext import restart_followups
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_busy import leftover_steer_display_metadata
+    from tests.agent.test_steer_interrupted_tool_drain import _agent as _db_agent, _end_on_overflow
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        runner, agent = _runner(), _db_agent(db)
+        _, ev = _event(text="place it")
+        if transfer_first:
+            _provenance_lock(agent)  # an earlier steer of this agent installed the wrappers
+            agent.steer(transfer, ticket="adm-1")
+        await _steer(runner, agent, ev)
+        if not transfer_first:
+            agent.steer(transfer, ticket="adm-1")
+        messages = [{"role": "user", "content": "start"}]
+        if staged:
+            messages.append(spoken_steer_row(agent, agent._drain_pending_steer()))
+        result = _end_on_overflow(agent, messages, "summary-cooldown").result
+        assert result["pending_steer"].endswith("\n\nplace it") and "queued prompt" not in result["pending_steer"]
+        result["_pending_steer_display_metadata"] = leftover_steer_display_metadata(agent, result["pending_steer"])
+        adapter = SimpleNamespace(_pending_messages={}, get_pending_message=lambda key: None)
+        runner._draining = True
+        assert await runner._run_agent_drain_pending(result, adapter, ev.source, "key") == (None, None)
+        [record] = restart_followups.take_followups()[0]
+        turn = MessageEvent(text=record["text"], source=ev.source, **restart_followups.event_kwargs(record["event"]))
+        assert _gate_reads({"display_metadata": inbound_record.display_metadata(turn)}) == "place it"
+        assert turn.message_id == "4242"
+        assert agent.withdraw_steer("adm-1") is True
+    finally:
+        db.close()
 
 
 # -- the choke point: every writer of a steer-derived user row passes the source of the record -------------------
