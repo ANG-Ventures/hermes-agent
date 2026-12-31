@@ -24,6 +24,7 @@ to the file without a migration.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -102,6 +103,7 @@ TERMINAL_FIELDS = frozenset({
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
     "merged_into",        # t_af5e0309: the newer wake that took this one over while both were queued
     "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
+    "surfaced_text",      # t_bd061fc5: all a mechanical wake's child said, at most SURFACED_TEXT_MAX characters
 })
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
 BACKOFF_STOP_FILE = "boomerang-handback-backoff.disabled"
@@ -1734,8 +1736,9 @@ def _citation_refusal(conn: Any, text: str) -> Optional[str]:
     return None
 
 
-def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
-    """The ONE allowlisted write, signed as machine (B1), then the keyed receipt event."""
+def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> Optional[str]:
+    """The ONE allowlisted write, signed as machine (B1), then the keyed receipt event. Returns the why-waits fields
+    when their comment was refused: no comment carries them, so the handback has to."""
     tid, action = entry["task_id"], verdict["action"]
     summary = _comment_text(verdict.get("summary")) or action
     op = f"{AUTHOR}: {entry['delegation_id']} {summary}"[:300]
@@ -1819,17 +1822,21 @@ def _write_action(kb: Any, conn: Any, entry: dict, verdict: dict) -> None:
         with kb.write_txn(conn):
             if action == "comment_why_waits":
                 # Prism 19efbd980406: the comment IS this action, so it commits with its receipt (both or
-                # neither). A refused comment rolls back its own savepoint; the receipt records why, and the
-                # deadman reads a receipt from this episode as the answer either way.
+                # neither). A refused comment rolls back its own savepoint; the receipt records why and the
+                # three fields, and the deadman reads a receipt from this episode as the answer either way.
+                text = why_waits_text(entry, verdict)
                 try:
-                    payload["comment_id"] = kb.add_comment(conn, tid, AUTHOR, why_waits_text(entry, verdict))
+                    payload["comment_id"] = kb.add_comment(conn, tid, AUTHOR, text)
                 except Exception as exc:
                     payload["comment_failed"] = f"{type(exc).__name__}: {exc}"[:300]
+                    payload["why_waits"] = text.removeprefix(f"{WHY_WAITS_TAG} ").removesuffix(
+                        f" (delegation {entry['delegation_id']})")
                     logger.warning("kanban boomerang-wake: %s why-waits comment refused: %s",
                                    tid, payload["comment_failed"])
             kb._append_event(conn, tid, RECEIPT_KIND, payload)  # noqa: SLF001 -- the one event writer
         if action != "comment_why_waits":
             kb.add_comment(conn, tid, AUTHOR, _action_comment(entry, verdict, summary))
+    return payload.get("why_waits")
 
 
 _OWNER_COMMENT_NEWER = "owner comment newer than handback"
@@ -2171,7 +2178,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                         "citation_refused": refused, "summary": summary, **finding}
         state.update_claim(key, state=STATE_EXECUTING, action=action)               # RC-5 (1)
         try:
-            _write_action(kb, conn, live, verdict)                                  # RC-5 (2)
+            why_waits = _write_action(kb, conn, live, verdict)                      # RC-5 (2)
         except _YesRefused as exc:
             state.update_claim(key, state=STATE_RUNNING)
             return _yes_surface(live, action, str(exc), summary, finding)
@@ -2193,10 +2200,11 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
             if wake_home and action == "complete" else None)
     state.update_claim(key, state=STATE_TERMINAL, outcome=action, finished_at=_time.time(),  # RC-5 (3)
                        tried_action=action,
-                       handback=handback_row(live, {"summary": summary or action, "action": action},
-                                             turn_text=turn)
+                       handback=handback_row(live, {"summary": summary or action, "action": action,
+                                                    "why_waits": why_waits}, turn_text=turn)
                        if handback else None)
-    return {"ok": True, "action": action, "reason": "", "summary": summary or action, "evidence": finding["evidence"]}
+    return {"ok": True, "action": action, "reason": "", "summary": summary or action, "evidence": finding["evidence"],
+            "why_waits": why_waits}
 
 
 # --- delivery (event loop) ----------------------------------------------------------------
@@ -2282,6 +2290,8 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
     """``(delegation_id, row)``: the pending handback a verdict owes the operator. Parts already
     receipted on the board are skipped at delivery (``_deliver_one``), so this needs no board read."""
     summary = _first_line(result.get("summary")) or result.get("action") or "handled"
+    if result.get("why_waits"):
+        summary = f"{summary} ({result['why_waits']})"
     row = entry.get("row") or entry.get("kind") or "wake"
     parts = ([PART_TURN] if turn_text is not None else []) + [PART_LINE]
     return entry["delegation_id"], {
@@ -2328,6 +2338,11 @@ def _breadcrumb(entry: dict, result: dict) -> None:
                     c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
                     for c in comments):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
+                    if result.get("why_waits"):   # what was refused may be these fields: then the summary alone
+                        with contextlib.suppress(ValueError):
+                            kb.add_comment(conn, entry["task_id"], AUTHOR,
+                                           f"boomerang: {row} {summary} ({result['why_waits']}) {tag}")
+                            return
                     kb.add_comment(conn, entry["task_id"], AUTHOR, f"boomerang: {row} {summary} {tag}")
         finally:
             conn.close()
@@ -4215,9 +4230,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The pending row commits in the same state write as the terminal claim (Prism b967232e9f89).
         surfaced = f"the PR has merged ({result['merged']}); child surfaced" if result.get("merged") else "child surfaced"
         await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="surfaced",
-                                resurfaced=True, resurface_delivered=False,
-                                handback=handback_row(live, result,
-                                                      turn_text=finding_text(live, result, surfaced)))
+                                resurfaced=True, resurface_delivered=False, **_land_note.text_field(live, result, final),
+                                handback=handback_row(live, result, turn_text=finding_text(live, result, surfaced)))
         await asyncio.to_thread(_breadcrumb, live, result)
         await deliver_handbacks(runner, state, delegation_id=live["delegation_id"])
         return

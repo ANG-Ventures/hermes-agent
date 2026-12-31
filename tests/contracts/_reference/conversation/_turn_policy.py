@@ -9,7 +9,7 @@ import json
 import re
 from typing import Any, Mapping, MutableMapping, Optional
 
-from session_rules import turns
+from session_rules import origin, turns
 
 #: ``display_metadata`` key of a row only the model sees.
 MODEL_ONLY_KEY = turns.MODEL_ONLY_DISPLAY_METADATA_KEY
@@ -212,7 +212,7 @@ def dedupe_replayed_user(messages: list[dict[str, Any]], message: dict[str, Any]
 
 
 #: Positions of the user-originated turns, and content projected the way the durable row stores it.
-user_indices = turns.user_indices
+user_indices = origin.user_indices
 comparison_content = turns.comparison_content
 
 

@@ -254,7 +254,7 @@ def _dump(conn):
     for table in ("tasks", "task_runs", "task_events"):
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
         skip = {"id", "created_at", "started_at", "claim_expires", "claim_lock", "payload", "task_id",
-                "current_run_id", "boottime"}
+                "current_run_id", "boottime", "line_id"}
         keep = [c for c in cols if c not in skip]
         rows[table] = sorted(map(tuple, conn.execute(f"SELECT {', '.join(keep)} FROM {table}").fetchall()),
                              key=repr)

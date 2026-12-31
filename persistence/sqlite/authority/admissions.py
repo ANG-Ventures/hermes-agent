@@ -99,7 +99,7 @@ class SQLiteAdmissionRepository:
               replaces: QueuedReplacement | None = None, supersedes: str | None = None,
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
-              resumes_hold: bool = False, inherits_hold_from: str | None = None,
+              resumes_hold: bool = False, moves: str | None = None,
               hold_result: AdmissionHold | None = None,
               facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         with refused():
@@ -107,7 +107,7 @@ class SQLiteAdmissionRepository:
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result,
+                resumes_hold=resumes_hold, moves=moves, hold_result=hold_result,
                 facts=facts)
         return _record(row), created
 

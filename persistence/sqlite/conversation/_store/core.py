@@ -73,6 +73,7 @@ def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
     return facts.choose(msg, "review", old, facts.kinds == {"review"}) if facts else old
 
 
+@origin.reader_batch()
 def _strip_background_review_harness(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop harness messages and the curator-mode assistant reply that immediately followed each."""
     if not messages:

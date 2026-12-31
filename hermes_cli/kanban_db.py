@@ -2703,8 +2703,7 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL,
     actor_profile    TEXT,
     actor_session_id TEXT,
-    boottime   REAL,
-    boot_id    TEXT
+    boottime   REAL, boot_id TEXT, line_id TEXT
 );
 
 -- Historical attempt record. Each time the dispatcher claims a task, a
@@ -10181,10 +10180,10 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None, _status_after: Optional[str] = None,
+    run_id: Optional[int] = None, _status_after: Optional[str] = None, seq: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
-    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in."""
+    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in. ``seq``: the line's."""
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):
@@ -10217,6 +10216,7 @@ def _append_event(
         if cid:
             payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
+    line_id = "ln_" + secrets.token_hex(8)   # also with the journal off: replay must see that this event has no line
     if kind == "review_requested":
         review_exit_id = conn.execute(
             "SELECT COALESCE(max(id), 0) FROM task_status_audit "
@@ -10241,19 +10241,19 @@ def _append_event(
             payload = {**json.loads(provisional[1]), **(payload or {})}
             payload.pop("source", None)
             conn.execute(
-                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
-                (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
+                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=?,line_id=? WHERE id=?",
+                (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
             return
     now = time.time()
     event = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
-        "actor_profile, actor_session_id, boottime, boot_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "actor_profile, actor_session_id, boottime, boot_id, line_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
-         boot[0] if boot else None, boot[1] if boot else None),
+         boot[0] if boot else None, boot[1] if boot else None, line_id),
     )
     _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
@@ -10262,7 +10262,7 @@ def _append_event(
     # the ~119 call sites. Outside the kanban home on purpose: the 2026-09-21
     # deleter took the whole kanban directory, so a journal inside it would
     # have died with the data it protects. Best-effort: a journal failure must never fail the board write.
-    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now)
+    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now, seq=seq, line_id=line_id)
 
 
 def _append_deferred_event_once(
