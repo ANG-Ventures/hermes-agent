@@ -2305,10 +2305,12 @@ def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) 
         # Hidden jobs too: load_jobs adopted for the visible ones, and the mirror goes with this write.
         if adopt := _runtime_from_mirror([j for j in file_jobs if str(j.get("id")) not in standing], rows):
             rows = _adopt_file_runtime(adopt, rows)
-        _save_jobs_unlocked(
-            file_jobs, replace=True, definitions_only=_rs.definitions_only(),
+        wrote = _save_jobs_unlocked(
+            file_jobs, replace=True, over=(read_stamp,), definitions_only=_rs.definitions_only(),
             overlay=_strip_runtime_list if _rs.definitions_only() else lambda payload: [
                 _rs.overlay_row(j, rows[str(j.get("id"))]) if str(j.get("id")) in rows else j for j in payload])
+        if not wrote:
+            return
     logger.warning("Auto-repaired jobs.json (%s)", repair)
 
 
@@ -2470,7 +2472,7 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
     then drops the records the file shows. A retired job leaves *file_jobs* here, so its definition is kept first,
     also a finished one-shot's: whoever put it back in the file may want to clear it. Returns load_jobs' jobs and
     stamp. A section that may not write leaves this to the next locked load, as does a file rewritten since
-    *read_stamp*."""
+    *read_stamp*; a record is dropped only while the file written here is still the one on disk."""
     if records is None or not _runtime_write_allowed() or not _destructive_ok():
         return jobs, stamp
     if _jobs_file_stamp(_current_cron_store().jobs_file) != read_stamp:
@@ -2481,7 +2483,9 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
         if dropped:
             with _runtime_txn(lands=False) as conn:
                 _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name, finished=True)
-        _write_shown_file(payload, removed_ids=records.standing)
+        if not _write_shown_file(payload, read_stamp, removed_ids=records.standing):
+            return jobs, stamp
+        published = _jobs_lock_state.published_stamp
         with override_scope_read(fresh=True):  # not the section's memo: folding deletes the records
             folds = _record_mode() == "0"
         ids = _rs.foldable(records, payload) if folds else set()
@@ -2490,7 +2494,7 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
                 local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
                 _journal_updated({k: v for k, v in local.items() if k != _rs.STALE_KEY}, _rs.strip_runtime(job))
         with _runtime_txn() as conn:
-            if _destructive_ok():
+            if _destructive_ok() and _mirror_stamp(_current_cron_store().jobs_file) == published:
                 _rs.fold_records(conn, ids, records)
             _rs.mark_due(conn)
     except OSError as exc:
@@ -2499,13 +2503,14 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
     return payload, None
 
 
-def _write_shown_file(payload: list[dict[str, Any]], *, removed_ids: Collection[str] = ()) -> None:
-    """*payload* as jobs.json; a job only the file has is merged back, except *removed_ids*."""
+def _write_shown_file(payload: list[dict[str, Any]], read_stamp: Any, *, removed_ids: Collection[str] = ()) -> bool:
+    """*payload* as jobs.json; a job only the file has is merged back, except *removed_ids*. False, nothing written:
+    the file is no longer the one *payload* was made from (*read_stamp*)."""
     _jobs_lock_state.load_baseline = None  # nothing to reconcile: planned from the file under this lock
     _record_load_stamp(None)
     defs_only = _rs.definitions_only()
-    _save_jobs_unlocked(payload, removed_ids=removed_ids, definitions_only=defs_only,
-                        overlay=_strip_runtime_list if defs_only else None)
+    return _save_jobs_unlocked(payload, removed_ids=removed_ids, over=(read_stamp,), definitions_only=defs_only,
+                               overlay=_strip_runtime_list if defs_only else None)
 
 
 def _refuse_save_over_records(jobs: list[dict[str, Any]]) -> None:
@@ -2539,6 +2544,7 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             if conn is None or job_id not in records.standing:
                 return []
             row = conn.execute("SELECT definition_json FROM job_local WHERE job_id=?", (job_id,)).fetchone()
+        stamp = _jobs_file_stamp(_current_cron_store().jobs_file)
         disk = _peek_jobs_unlocked()
         if disk is None:
             raise RuntimeError("clearing a retirement needs a readable jobs.json; nothing written")
@@ -2551,7 +2557,9 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             raise RuntimeError(f"nothing to restore: no definition of job {job_id} is left here, it is only in git. "
                                "Put it back in jobs.json first; the retirement stands and nothing was written")
         if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
-            _write_shown_file([kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk])
+            if not _write_shown_file(
+                    [kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk], stamp):
+                raise RuntimeError("jobs.json was replaced during the clear; the retirement stands, try again")
         job = None  # still hidden by an override nobody can read
         if not any(jid == job_id for jid, _ in records.torn):
             job = _rs._apply_overrides(listed[0] if kept is None else kept, records.overrides.get(job_id, {}))[0]
@@ -4569,14 +4577,15 @@ def _save_jobs_unlocked(
     replace: bool = False, runtime_gen: Optional[str] = None,
     overlay: Optional[Callable[[list[Any]], list[Any]]] = None,
     mirror_mark: Optional[tuple[float, float]] = None, mirror_only: bool = False,
-    definitions_only: bool = False,
+    definitions_only: bool = False, over: Optional[tuple[Any]] = None,
 ) -> bool:
     """Save all jobs; caller must hold _jobs_lock(). ``removed_ids`` = intentional deletes;
     ``replace=True`` skips the shrink-merge guard and the corrupt-store refusal (wholesale
     rewrite for tests, disaster recovery and load_jobs' auto-repair of unmergeable shapes).
     The rename goes through ``_publish_jobs_json`` (sibling generation recovery in sqlite mode).
     ``mirror_only`` (the coalesced mirror flush): skip the rename when the file already carries a
-    newer ``mirror_mark``; returns False then, True when the file was replaced."""
+    newer ``mirror_mark``; returns False then, True when the file was replaced. ``over`` holds the
+    ``_jobs_file_stamp`` (None: no file) of the only file this save may replace; over another: False."""
     jobs_file = _current_cron_store().jobs_file
     _guard_against_test_write_to_live_store(jobs_file)
     ensure_dirs()
@@ -4598,6 +4607,7 @@ def _save_jobs_unlocked(
             # Verify-after-stage: a sibling landing during serialization forces another merge round.
             if (
                 not replace
+                and over is None
                 and attempt < _SAVE_JOBS_MERGE_ATTEMPTS
                 and _unmerged_disk_jobs(jobs, removed_ids)
             ):
@@ -4606,9 +4616,9 @@ def _save_jobs_unlocked(
                 continue
             # fsync the directory the rename actually landed in (atomic_replace resolves symlinks).
             replaced = _publish_jobs_json(tmp_path, jobs_file, own_gen=runtime_gen,
-                                          newer_than=mirror_mark if mirror_only else None)
+                                          newer_than=mirror_mark if mirror_only else None, over=over)
             if replaced is None:
-                return False  # a newer mirror is already on disk; _publish_jobs_json dropped tmp
+                return False  # a newer mirror, or not the file of *over*; _publish_jobs_json dropped tmp
             tmp_path = None
             fsync_directory(replaced.parent)
             _secure_file(jobs_file)
@@ -4836,7 +4846,8 @@ def _file_mirror_mark(jobs_file: Path) -> Optional[tuple[float, float]]:
 
 
 def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None, settled: bool = False,
-                       newer_than: Optional[tuple[float, float]] = None) -> Optional[Path]:
+                       newer_than: Optional[tuple[float, float]] = None,
+                       over: Optional[tuple[Any]] = None) -> Optional[Path]:
     """The one rename over jobs.json for every save (two-phase definition save AND the coalesced
     mirror flush, Prism 093e1acfc350). In sqlite mode it first rolls forward a generation a sibling
     published since our recovery, because the rename erases the marker that commits it (*settled*: the caller
@@ -4846,7 +4857,7 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
     ``newer_than`` (mirror flush, Prism e5b0da3eb246): our ``(epoch, seq)``. When the file on disk
     already carries a NEWER seq of the same database epoch (a concurrent flush under a degraded
     lock published a later snapshot), the stale tmp is dropped and None returned: the caller leaves
-    the mirror dirty."""
+    the mirror dirty. ``over`` (``_save_jobs_unlocked``): the same when another file is on disk."""
     try:
         _refuse_write_if_degraded(jobs_file.name)  # R4: the one jobs.json write choke point
     except CronLockDegraded:
@@ -4861,6 +4872,10 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
             return None
     if not settled and _split_store() and _runtime_db_path().exists():
         _roll_forward_published_sibling(own_gen)
+    if over is not None and _jobs_file_stamp(jobs_file) != over[0]:
+        _unlink_quiet(tmp_path)
+        logger.info("cron: jobs.json was replaced while it was being rewritten; the next load takes the new file")
+        return None
     if own_gen:
         # R2: the commit marker lives in the database, set in its own transaction BEFORE the
         # rename; a sibling's later rename can erase the file's "runtime_gen", never this.

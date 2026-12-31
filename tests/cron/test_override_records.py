@@ -1462,6 +1462,68 @@ def test_file_replaced_during_the_fold_is_not_overwritten(live, monkeypatch):
     assert _due(live) == {K} and not _file(live)[J]["enabled"] and _file(live)[K]["prompt"] == "newer"
 
 
+def _replace_after(monkeypatch, step, path, *jobs):
+    """Another program (a git checkout) puts *jobs* in place of jobs.json right after the next *step*."""
+    real = getattr(cj, step)
+
+    def stepped(*args, **kwargs):
+        monkeypatch.setattr(cj, step, real)
+        out = real(*args, **kwargs)
+        new = path.with_name("checkout.tmp")
+        _write(new, *jobs)
+        new.replace(path)
+        return out
+    monkeypatch.setattr(cj, step, stepped)
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+@pytest.mark.parametrize("then", ["both", "0"])
+def test_file_replaced_while_the_fold_stages_is_not_overwritten(live, monkeypatch, then, definitions_only):
+    """9b19071855a2"""
+    _write(live, _definition(J), _definition(K, prompt="old"))
+    cj.pause_job(J, reason="r")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, then)
+    _replace_after(monkeypatch, "_stage_jobs_payload", live, _definition(J), _definition(K, prompt="newer"))
+    with cj._jobs_lock():  # no second load at the section's exit yet
+        assert not {j["id"]: j for j in cj.load_jobs()}[J]["enabled"]
+        assert _file(live) == {J: _definition(J), K: _definition(K, prompt="newer")}
+        assert len(_table(live, "job_override")) == 1 and not list(live.parent.glob(".jobs_*"))
+    assert _due(live) == {K} and not _file(live)[J]["enabled"] and _file(live)[K]["prompt"] == "newer"
+
+
+@pytest.mark.parametrize("definitions_only", ["0", "1"])
+def test_file_replaced_after_the_fold_published_keeps_the_records(live, monkeypatch, definitions_only):
+    """1d5a48e3b1a8: the pause and the local job stay until a file shows them."""
+    cj.pause_job(J, reason="r")
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", definitions_only)
+    _mode(monkeypatch, "0")
+    _replace_after(monkeypatch, "_publish_jobs_json", live, _definition(J))
+    with cj._jobs_lock():
+        cj.load_jobs()
+        assert _file(live) == {J: _definition(J)}
+        assert len(_table(live, "job_override")) == 1 and len(_table(live, "job_local")) == 1
+    assert _due(live) == {K} and not _file(live)[J]["enabled"] and K in _file(live)
+    assert not _table(live, "job_override") and not _table(live, "job_local")
+
+
+def test_file_replaced_during_a_clear_or_a_repair_is_not_overwritten(live, monkeypatch):
+    cj.save_jobs([*cj.load_jobs(), _definition(K)])
+    cj.remove_job(K)
+    _write(live, _definition(J), _definition(K, prompt="older"))
+    newer = [_definition(J, prompt="newer"), _definition(K, prompt="older")]
+    _replace_after(monkeypatch, "_stage_jobs_payload", live, *newer)
+    with pytest.raises(RuntimeError, match="replaced during the clear"):
+        cj.clear_retired_job(K, by="ace", why="w")
+    assert _file(live)[J]["prompt"] == "newer" and _due(live) == {J}
+    assert cj.clear_retired_job(K, by="ace", why="w") and cj.get_job(K)["prompt"] == "do it"
+    live.write_text(json.dumps([_definition(J), _definition(K)]))
+    _replace_after(monkeypatch, "_stage_jobs_payload", live, *newer)
+    cj.load_jobs()
+    assert _file(live)[J]["prompt"] == "newer"
+
+
 def test_losing_local_text_with_a_lone_surrogate_is_journalled(live, monkeypatch):
     """fa770bc3d811: without a failed write, no text is lost."""
     cj.save_jobs([*cj.load_jobs(), _definition(K, prompt="local \ud800 é")])
