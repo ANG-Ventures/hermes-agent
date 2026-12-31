@@ -360,6 +360,8 @@ async def execute(authority, ref, row, policy):
     # The frozen snapshot predates the fire's ledger row; the run's progress stamps need its id.
     job = dict(data['cron_job'], execution_id=execution_id)
     token = bind_execution(authority, ref.session_id, job['id'], execution_id)
+    from gateway.session_results import claimed_turn
+    turn_token = claimed_turn.set([row['turn_id']] if row.get('turn_id') else None)
     try:
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
@@ -383,5 +385,6 @@ async def execute(authority, ref, row, policy):
     finally:
         from cron.scheduler_liveness import owner_progress
         owner_progress.pop(execution_id, None)
+        claimed_turn.reset(turn_token)
         _execution.reset(token)
         cancellations.pop(row['admission_id'], None)

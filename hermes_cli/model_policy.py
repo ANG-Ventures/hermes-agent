@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
-from agent.lane_facts import _current_seats, lane_of
+from agent.lane_facts import _current_seats, lane_of, pools
 from agent.relay_lanes import box_pin
 from hermes_cli.kanban_tick_steps import route_memo
 
@@ -693,15 +693,44 @@ def pinned_sub_provider_error(
     return None
 
 
+# A one-seat lane's name without its seat: ``claude-apx``, ``claude-bpx``, ``claude-alx``.
+_SEATLESS_PIN_RE = re.compile(r"(claude-[a-e][thsa]?[pl])x([fs]?)")
+
+
+def _seatless_pin_error(name: str) -> Optional[str]:
+    """Why no job may be stored on ``claude-apx``: it names a pin but no seat, so it is no lane, and no
+    provider serves it. A home that gives the name an endpoint of its own in config.yaml keeps it."""
+    m = _SEATLESS_PIN_RE.fullmatch(name)
+    if m is None or lane_of(name) is not None:
+        return None
+    from hermes_cli.runtime_provider_custom import has_named_custom_provider
+
+    if has_named_custom_provider(name):
+        return None
+    pool = f"{m[1]}r{m[2]}"
+    return (f"provider '{name}' names no lane: a one-seat lane carries its seat ({name}-N). "
+            f"Use {f'the pool provider {pool}' if pool in pools() else 'a pool provider'} instead.")
+
+
 def pinned_job_route_error(
     job: Mapping[str, Any], reason: Optional[str], before: Optional[Mapping[str, Any]] = None,
+    *, asked: tuple[Any, Any] = (None, None),
 ) -> Optional[str]:
     """Why a scheduled job may not be stored on its routes (its own and its ``fallback`` chain).
 
     Only a route this write adds is judged, so a stored job keeps the one it has. A
     fallback seat made the job's own route is an added one: every run then tries it.
     A script job runs on no route.
+
+    ``asked`` is the primary ``(model, provider)`` as the caller wrote it. The store turns
+    ``claude-bridge/<model>`` into claude-bpx-0, so only this pair still shows the alias.
     """
+    model, provider = asked
+    if not job.get("no_agent") and not provider:  # an explicit provider wins over the model's prefix
+        alias = next(filter(PRE_RENAME_PROVIDER_ALIAS_RE.match, _route_provider_names(model, None)), None)
+        if alias:
+            return pinned_sub_provider_error(None, alias, pin_sub_reason=reason)
+
     def routes(record: Mapping[str, Any]) -> list[tuple[Any, Any]]:
         if record.get("no_agent"):
             return []
@@ -715,15 +744,18 @@ def pinned_job_route_error(
         if (held if i else own).issuperset(_route_provider_names(model, provider)):
             continue
         error = pinned_sub_provider_error(
-            model, provider, pin_sub_reason=reason, reason_arg='pin_sub_reason="<why>" on the cronjob_manage call')
+            model, provider, pin_sub_reason=reason,
+            reason_arg='pin_sub_reason="<why>" on the cronjob_manage call or --pin-sub "<reason>" on hermes cron')
+        error = error or next(filter(None, map(_seatless_pin_error, _route_provider_names(model, provider))), None)
         if error:
             return error
     return None
 
 
 def is_sub_pin_route(model: Optional[str], provider: Optional[str] = None) -> bool:
-    """True when the route names one seat of any Claude lane (``claude-alx-7``)."""
-    return any(_seat_pin(n) for n in _route_provider_names(model, provider))
+    """True when the route names one seat of any Claude lane (``claude-alx-7``), also by a pre-rename
+    alias: ``claude-bridge`` is claude-bpx-0, so the pickers hide it like the pin it is."""
+    return any(_seat_pin(n) or PRE_RENAME_PROVIDER_ALIAS_RE.match(n) for n in _route_provider_names(model, provider))
 
 
 def sub_pin_family_pool(provider: Optional[str]) -> Optional[str]:

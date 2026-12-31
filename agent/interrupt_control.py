@@ -52,19 +52,20 @@ def late_result_nudge():
 
 
 class _Senders(threading.local):
-    now: tuple = (None, (), False)
+    now: tuple = (None, (), False, None)
 
 
 _SENDERS = _Senders()
 
 
 @contextlib.contextmanager
-def steer_senders(senders: Optional[tuple], words: tuple = (), shared: bool = False):
+def steer_senders(senders: Optional[tuple], words: tuple = (), shared: bool = False, record: Optional[dict] = None):
     """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
     has the shape), None when the surface does not say. *words*: ``(senders, text)`` of each message, for a text that
-    joins several. *shared*: it came from a chat several people write in, or whose members nobody could count. For
-    memory only. A context, not a keyword, for the reason ``late_result_nudge`` is one."""
-    prev, _SENDERS.now = _SENDERS.now, (senders, words, shared)
+    joins several. *shared*: it came from a chat several people write in, or whose members nobody could count. These for
+    memory only. *record*: the platform message's inbound record, for the row the text becomes
+    (``gateway.inbound_record``). A context, not a keyword, for the reason ``late_result_nudge`` is one."""
+    prev, _SENDERS.now = _SENDERS.now, (senders, words, shared, record)
     try:
         yield
     finally:
@@ -317,13 +318,14 @@ class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
     ``senders`` is who wrote it, ``words`` its messages when it joins several, ``shared`` whether others could read
-    along (``steer_senders``)."""
+    along, ``record`` the platform message's inbound record (``steer_senders``)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     senders: Optional[tuple] = None
     words: tuple = ()
     shared: bool = False
+    record: Optional[dict] = None
 
 
 def _steer_parts(agent) -> list:
@@ -348,6 +350,26 @@ def last_drained_steer_parts(agent, steer_text: str) -> list:
     if drained != steer_text or not parts:
         return [(steer_text, None)]
     return [(part.text, part.voice) for part in parts]
+
+
+def steer_row_display_metadata(agent: Any, text: str, **drained: Any) -> dict[str, Any]:
+    """What the gateway's hook on *agent* says the row for *text* carries, ``{}`` without one. *drained*:
+    ``redirect_parts``, the parts of the redirect *text* joins; without it *text* is a steer drain's."""
+    from agent.prompt_builder import STEER_ROW_DISPLAY_METADATA_ATTR
+    hook = getattr(agent, "__dict__", {}).get(STEER_ROW_DISPLAY_METADATA_ATTR) if agent is not None else None
+    if not callable(hook):
+        return {}
+    try:
+        meta = hook(text, **drained)
+    except Exception:
+        logger.debug("steer row display_metadata lookup failed", exc_info=True)
+        return {}
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def redirect_row_display_metadata(agent: Any, text: str) -> dict[str, Any]:
+    """``steer_row_display_metadata`` of the redirect ``_drain_pending_redirect`` last returned as *text*."""
+    return steer_row_display_metadata(agent, text, redirect_parts=vars(agent).get("_redirect_last_drain_parts") or ())
 
 
 def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
@@ -653,6 +675,7 @@ class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
     _tool_interrupt_reason: Optional[str]  # cleared by _reset_interrupt_flags; declared for the type checker
+    _hard_interrupt_requested: threading.Event  # set by a hard cancel; declared for the type checker
     _turn_user_intervened: bool  # set per turn by reset_intervention / _note_input_joined
     _turn_input_joined_at: float = 0.0  # when the newest message joined the turn; 0.0 = none did
 
@@ -1004,6 +1027,7 @@ class InterruptControlMixin:
                         if part.ticket is not None:
                             _steer_fates(self)[part.ticket] = _SENT
                     self._redirect_last_drain = (text, parts)
+            self._redirect_last_drain_parts = parts
             self._redirect_last_drain_voices = [part.voice for part in parts]
             self._redirect_last_drain_words = [(part.senders, part.text) for part in parts]
             self._redirect_last_drain_shared = any(part.shared for part in parts)
@@ -1065,6 +1089,22 @@ class InterruptControlMixin:
         """Accept steers again: a new turn is starting on this agent."""
         with _ic_lock(self, "_pending_steer_lock"):
             self._steer_closed = False
+
+    def _open_for_next_turn(self) -> bool:
+        """This cached agent is handed its next turn: it accepts steers again, and an interrupt that reached
+        it after its last loop had ended (a message that came while the reply was still being delivered) is
+        dropped. True when one was. Nothing could name this turn before now, so that interrupt is the ended
+        turn's: left set, the session turn lease read it as "stop before this turn starts" and the message
+        that raised it never ran (on Codex, whose session keeps the interrupt in an event of its own, the
+        next turn was never started). A hard stop (a person's Stop) is kept."""
+        self._open_steer()
+        if self._interrupt_requested is not True or self._hard_interrupt_requested.is_set():
+            return False
+        self.clear_interrupt()
+        _drop_interrupt = _ic_codex_method(self, "drop_interrupt")
+        if _drop_interrupt is not None:
+            _drop_interrupt()
+        return True
 
     def _drain_leftover_steer(self) -> Optional[str]:
         """The turn finalizer's drain: return and clear the ticketless steers (they become the next user

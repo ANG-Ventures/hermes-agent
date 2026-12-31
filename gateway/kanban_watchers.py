@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
 from gateway import kanban_needs_input_hold as _hold
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
@@ -956,8 +956,8 @@ class _GuardStuckNotifier:
         reason = str(item.get("reason") or "active_pr")
         # An active_pr hold is ONE episode per (card, PR): a requeue/respawn
         # that restarts the streak on the same open PR is not a new episode
-        # (r19, t_f1af5dcd). Other guards keep the streak-start episode.
-        episode = (f"pr={item['pr']}" if reason == "active_pr" and item.get("pr")
+        # (r19, t_f1af5dcd), nor is another spelling of it. Other guards keep the streak-start episode.
+        episode = (f"pr={str(item['pr']).lower()}" if reason == "active_pr" and item.get("pr")
                    else str(item.get("guarded_since") or ""))
         return "|".join((str(board), str(item["task_id"]), reason, episode))
 
@@ -995,9 +995,9 @@ class _GuardStuckNotifier:
             return {}
         try:
             import json
-
+            from hermes_cli.kanban_held_pr_wake import fold_pages
             data = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
-            return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            return fold_pages(data) if isinstance(data, dict) else {}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
@@ -2039,8 +2039,8 @@ class GatewayKanbanWatchersMixin:
                 "downgraded": downgrade,
             }
         try:
-            source, identity = self._build_wake_source(
-                plat, adapter, sub, profile=profile or None,
+            source, identity = await off_loop(
+                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
@@ -3311,8 +3311,8 @@ class GatewayKanbanWatchersMixin:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                                 return
 
-                            _source, _wake_identity = self._build_wake_source(
-                                plat, adapter, sub,
+                            _source, _wake_identity = await off_loop(
+                                self, self._build_wake_source, plat, adapter, sub,
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
@@ -3719,9 +3719,9 @@ class GatewayKanbanWatchersMixin:
             logger.debug("kanban dispatcher: board anchor unavailable", exc_info=True)
         write_dispatcher_heartbeat = lambda _interval: None  # noqa: E731 - bound if the import fails
         try:
-            from tools.async_delegation_kanban import set_dispatcher_active, write_dispatcher_heartbeat
+            from tools.async_delegation_kanban import set_dispatcher_active, start_dispatcher_heartbeat, write_dispatcher_heartbeat
             set_dispatcher_active(True)  # §5.1.5: a dispatcher now reaps this host's unit workers
-            write_dispatcher_heartbeat(interval)
+            start_dispatcher_heartbeat(interval)  # beats beside the tick: a long tick is still a live dispatcher
         except Exception:
             logger.debug("kanban dispatcher: could not flag the delegations runtime", exc_info=True)
         if waiting_logged or unavailable_logged:
@@ -4150,7 +4150,7 @@ class GatewayKanbanWatchersMixin:
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
             from hermes_cli import kanban_tick_steps as _kts
-            with _kbc_tick.count_statements() as _queries, _kts.scope() as _steps:
+            with _kbc_tick.count_statements() as _queries, _kts.tick_scope() as _steps:
                 out = _tick_body(boards)
             _series_tick["steps"] = _steps
             _write_gate_series(boards, out, time.thread_time() - _t_cpu0,

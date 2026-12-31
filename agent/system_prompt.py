@@ -340,7 +340,7 @@ def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
     categories to names-only — never hidden, every name stays visible.
     ``kept=True`` (every turn) reads the index the background refresh keeps and never touches the
     skill folders: None until there is one. A prompt build takes the kept index too, and works one out
-    only when there is none or this process wrote a skill since (``skills_refresh.settled``)."""
+    only when there is none or this process changed an index row since (``skills_refresh.settled``)."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     # The pointer only replaces the index where the tools it names exist.
@@ -855,9 +855,9 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     timestamp line, runtime environment hints).  Worktree-dependent blocks follow project context so a
     shared context file can remain in the longest common prefix across worktrees.
     Never re-rendered mid-session."""
-    # Per-part wall + thread CPU, one PHASE=prompt_build_stages line when the build is slow.
+    # Per-part wall + thread CPU, one PHASE=prompt_build_stages line per build.
     from agent.build_stage_clock import BuildStageClock
-    _clk = BuildStageClock("prompt_build_stages").activate()
+    _clk = BuildStageClock("prompt_build_stages", slow_s=0.0).activate()
     # Model context window scales the context-file caps; stable per conversation.
     _cc_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
     _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None

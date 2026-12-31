@@ -13,8 +13,8 @@ Two locks:
   exceptions reach the latch (the ``try`` body of the handler that latches, or the ``try`` bodies around every call
   of a helper that latches), follows same-module and door-module calls from there, and requires every
   per-reservation verb (``.release(`` / ``.renew(``) it reaches to sit in a ``try`` whose ``Refused`` handler
-  neither re-raises nor raises DoorFault. Only a credential error (``TokenUnreadable``: its repair rewrites a token
-  file that ``fingerprint()`` covers) may propagate from such a call.
+  neither re-raises, nor raises DoorFault, nor is itself the handler that latches. Only a credential error
+  (``TokenUnreadable``: its repair rewrites a token file that ``fingerprint()`` covers) may propagate from such a call.
 * the lost-reply path end to end with the REAL vendored alloc_client against a loopback allocd: the pool lease is
   booked as ``kanban`` in this process, the upgrade reply is lost, lookup answers ``authorized``, and the door's
   cancel release now reaches allocd as ``kanban@<host>`` and succeeds. Nothing is left to expire at its TTL and the
@@ -31,7 +31,9 @@ This fork already lands source contracts on kanban code (see test_kanban_placeme
 from __future__ import annotations
 
 import ast
+import functools
 import time
+import unicodedata
 import warnings
 from pathlib import Path
 
@@ -67,12 +69,29 @@ def _exc_names(node):
     return out
 
 
+def _parse(src):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)          # other modules' escape sequences are not this test's
+        return ast.parse(src)
+
+
+@functools.lru_cache(maxsize=None)
+def _check_syntax(src):
+    """Raise SyntaxError for a source that does not parse; each distinct text is parsed once for this test module."""
+    _parse(src)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _forget_checked_sources():
+    """A pooled worker runs other files after this one: do not keep the package's text alive for them."""
+    yield
+    _check_syntax.cache_clear()
+
+
 class _Module:
     def __init__(self, name, src):
         self.name = name
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)      # other modules' escape sequences are not this test's
-            self.tree = ast.parse(src)
+        self.tree = _parse(src)
         self.parent = {}
         for p in ast.walk(self.tree):
             for c in ast.iter_child_nodes(p):
@@ -102,8 +121,23 @@ def _is_latch(call):
             and isinstance(call.func.value, ast.Name))
 
 
-def _load(sources):
-    return {name: _Module(name, src) for name, src in sources.items()}
+class _Modules:
+    """The modules of ``sources``: all must parse, but only the few that can matter to a latch get indexed."""
+
+    def __init__(self, sources):
+        for src in sources.values():
+            _check_syntax(src)
+        self._sources = sources
+        self._indexed = {}
+
+    def get(self, name):
+        if name not in self._indexed and name in self._sources:
+            self._indexed[name] = _Module(name, self._sources[name])
+        return self._indexed.get(name)
+
+    def with_latch_sites(self):
+        """Every module that can hold a ``.latch(`` call: its text has the word (identifiers are NFKC-normalised)."""
+        return [self.get(name) for name, src in self._sources.items() if "latch" in unicodedata.normalize("NFKC", src)]
 
 
 def _real_sources():
@@ -111,35 +145,36 @@ def _real_sources():
 
 
 def _latch_regions(mods):
-    """[(site label, module, [statements whose exceptions reach the latch])] for every latch call in hermes_cli."""
+    """[(site label, module, [handlers whose try body's exceptions reach the latch])] for every latch call in
+    hermes_cli."""
     out = []
-    for m in mods.values():
+    for m in mods.with_latch_sites():
         for call in (n for n in ast.walk(m.tree) if _is_latch(n)):
             if m.aliases.get(call.func.value.id, call.func.value.id) not in ("kanban_priority_faults", "faults"):
                 continue
             fn = m.enclosing_def(call)
             label = f"{m.name}.{fn.name if fn else '<module>'}:{call.lineno}"
-            out.append((label, m, _regions_for(m, call, set())))
+            out.append((label, m, _latching_handlers(m, call, set())))
     return out
 
 
-def _regions_for(m, node, seen):
-    """The try bodies whose exceptions flow into ``node``: the nearest enclosing handler's try in the same function;
-    when there is none, the function is a latch helper and the regions are those around each of its call sites."""
+def _latching_handlers(m, node, seen):
+    """The handlers that run ``node`` (a latch call): the nearest enclosing one in the same function; when there is
+    none, the function is a latch helper and the handlers are those around each of its call sites."""
     fn = m.enclosing_def(node)
     for child, anc in m.ancestors(node):
         if anc is fn:
             break
         if isinstance(anc, ast.ExceptHandler):
-            return list(m.parent[anc].body)
+            return [anc]
     if fn is None or fn.name in seen:
         return []
     seen.add(fn.name)
-    regions = []
+    handlers = []
     for call in ast.walk(m.tree):
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == fn.name:
-            regions.extend(_regions_for(m, call, seen))
-    return regions
+            handlers.extend(_latching_handlers(m, call, seen))
+    return handlers
 
 
 def _resolve(m, mods, call):
@@ -153,8 +188,9 @@ def _resolve(m, mods, call):
     return None
 
 
-def _guarded(m, call):
-    """True when the reservation verb sits in a try whose Refused handler keeps the refusal away from the latch."""
+def _guarded(m, call, latching):
+    """True when the reservation verb sits in a try whose Refused handler keeps the refusal away from the latch.
+    A handler in ``latching`` is where the refusal latches, so it never guards."""
     for child, anc in m.ancestors(call):
         if isinstance(anc, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return False
@@ -166,6 +202,8 @@ def _guarded(m, call):
             if names <= FINGERPRINTED_ERRORS:
                 continue                            # e.g. TokenUnreadable: may propagate, its repair moves the fingerprint
             if "Refused" in names or "<bare>" in names or "BaseException" in names or "Exception" in names:
+                if h in latching:
+                    return False
                 bad = [r for r in raises if r.exc is None or (
                     isinstance(r.exc, ast.Call) and getattr(r.exc.func, "id", getattr(r.exc.func, "attr", "")) == "DoorFault")]
                 return not bad
@@ -174,17 +212,17 @@ def _guarded(m, call):
 
 def offenders(sources):
     """Every reservation verb reachable from a latch region without a Refused guard, as ``site -> module.fn:line``."""
-    mods = _load(sources)
+    mods = _Modules(sources)
     regions = _latch_regions(mods)
     found = []
-    for label, m, stmts in regions:
-        stack = [(m, s) for s in stmts]
+    for label, m, latching in regions:
+        stack = [(m, s) for h in latching for s in m.parent[h].body]
         visited = set()
         while stack:
             mod, node = stack.pop()
             for call in (n for n in ast.walk(node) if isinstance(n, ast.Call)):
                 if isinstance(call.func, ast.Attribute) and call.func.attr in RESERVATION_VERBS:
-                    if not _guarded(mod, call):
+                    if not _guarded(mod, call, latching):
                         fn = mod.enclosing_def(call)
                         found.append(f"{label} <- {mod.name}.{fn.name if fn else '<module>'}:{call.lineno} "
                                      f".{call.func.attr}()")
@@ -201,7 +239,7 @@ def test_every_latch_site_is_found_and_no_reservation_refusal_reaches_it():
     sites = {label.split(":")[0] for label, _, _ in regions}
     # positive discovery: the door start path and both publish-pass sites (a vacuous walk finds none)
     assert {"kanban_priority_door.start", "kanban_priority._classify", "kanban_priority._publish_waiting"} <= sites, sites
-    assert all(stmts for _, _, stmts in regions), [label for label, _, s in regions if not s]
+    assert all(handlers for _, _, handlers in regions), [label for label, _, handlers in regions if not handlers]
     assert bad == []
 
 
@@ -228,6 +266,27 @@ def test_a_refused_handler_that_reraises_is_not_a_guard():
     src["kanban_priority_door"] = door_src.replace(current, "        raise\n")
     _, bad = offenders(src)
     assert any("kanban_priority_door._cancel_unreceipted" in b for b in bad), bad
+
+
+def test_a_refused_handler_that_latches_is_not_a_guard():
+    """The publisher's `except (Refused, Unreachable)` calls _classify, which latches: a reservation verb written
+    directly in that try would latch the fleet. A nested Refused handler that swallows the refusal is still a guard."""
+    real = _real_sources()
+    src = {name: real[name] for name in ("kanban_priority", "kanban_priority_door", "kanban_priority_faults")}
+    current = '                client.publish_demand("kanban", hid, [], verdict)\n'
+    assert current in src["kanban_priority"]
+
+    def planted(lines):
+        return offenders({**src, "kanban_priority": src["kanban_priority"].replace(current, lines + current)})[1]
+
+    bad = planted("                client.release(hid)\n                client.renew(hid)\n")
+    assert {b.rsplit(" ", 1)[1] for b in bad if "kanban_priority._classify" in b
+            and "kanban_priority._publish_host" in b} == {".release()", ".renew()"}, bad
+    assert planted("                try:\n"
+                   "                    client.release(hid)\n"
+                   "                    client.renew(hid)\n"
+                   "                except client.Refused:\n"
+                   "                    pass\n") == []
 
 
 # -- the lost-reply path, real vendored client ----------------------------------------------------------------------

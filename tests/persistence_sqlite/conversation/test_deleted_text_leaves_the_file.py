@@ -62,6 +62,7 @@ def test_a_deleted_chats_sentences_are_not_in_the_files(store, tmp_path, delete)
     kept = _copies(store, tmp_path, KEPT)
     assert _copies(store, tmp_path, SAID) > 0 and kept > 0
     delete(store.sessions, ["gone", "gone too"], media_root=str(tmp_path / "media"))
+    assert store.maintenance.drop_deleted_rows(budget_s=600)
     assert _copies(store, tmp_path, SAID) == 0
     assert _copies(store, tmp_path, KEPT) == kept
 

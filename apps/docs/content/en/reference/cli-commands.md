@@ -816,8 +816,8 @@ hermes cron <list|view|create|edit|pause|resume|run|cancel|remove|status|runs|in
 |------------|-------------|
 | `list` | Show scheduled jobs. |
 | `view --json` | Print every job with its run state and open occurrences as JSON, for scripts. Read-only. `--job ID` prints only that job; an unknown ID gives an empty list. Exit 3 with nothing on stdout means the store could not be read. |
-| `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. |
-| `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin). |
+| `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. A `--provider` that names one Claude seat (`claude-alx-7`) needs `--pin-sub "<reason>"`. |
+| `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin) and `--pin-sub "<reason>"`. |
 | `pause` | Pause a job without deleting it. |
 | `resume` | Resume a paused job. A recurring slot that came due while paused stays due (one catch-up run or a logged skip on the next tick); otherwise the next future run is computed. To re-arm a one-shot job that already fired, pass exactly one of `--at <ISO-8601 time>` or `--run-now`. |
 | `run` | Run a job now and print the outcome (`Ran now: succeeded` / `failed`), so its side effects (messages, scripts, deliveries) happen immediately. The job's regular schedule is unchanged. Jobs dispatched to a background worker report `Running in background` instead of a verdict. |
@@ -1220,7 +1220,9 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 
 The backup uses SQLite's `backup()` API for safe copying, so it works correctly even when Hermes is running (WAL-mode safe).
 
-**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
+**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running. `hermes backup --quick` also exits `1` when it has no good copy of one of the databases: it names them on stderr and keeps the snapshot of everything else.
+
+**An archive already at the output path** (`-o latest.zip`) is replaced only by a new one that is complete and reads back whole. Otherwise it stays as it was and the new one is kept beside it under a new name with the UTC time and the process number, such as `latest.incomplete-20261230T201500Z-4711.zip`. An incomplete archive never replaces a file. Hermes does not remove these archives; when more than three are there, `hermes backup` lists them with their total size.
 
 **What's excluded from the zip:**
 

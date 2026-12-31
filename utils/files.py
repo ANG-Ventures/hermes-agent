@@ -391,7 +391,8 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
     installs (Nix store, deb/rpm) are copied ``r--r--r--`` into ``0555``
     directories on POSIX, where unlinking needs a writable *parent*.  Clear the
     write bit on the failing path and on its parent, then retry the exact
-    operation that failed.  Only ``PermissionError`` is retried: every other
+    operation that failed.  A directory its owner cannot read (``0000``) gets
+    ``+rwx`` and is deleted in the hook.  Only ``PermissionError`` is retried: every other
     failure keeps ``shutil.rmtree``'s semantics (and ``ignore_errors``).
     """
 
@@ -400,11 +401,16 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
         exc = exc_info[1] if isinstance(exc_info, tuple) else exc_info
         if not isinstance(exc, PermissionError):
             raise exc
+        add = stat.S_IRWXU if func is os.open else stat.S_IWUSR | stat.S_IXUSR
         for candidate in (os.path.dirname(fpath), fpath):
             if candidate:
                 with suppress(OSError):
-                    os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-        func(fpath)
+                    os.chmod(candidate, os.stat(candidate).st_mode | add)
+        if func is os.open:  # an unreadable directory: rmtree skips it after this hook, so delete it here
+            os.close(os.open(fpath, os.O_RDONLY))  # still unreadable: raise, do not recurse
+            shutil.rmtree(fpath, onerror=_on_error)
+        else:
+            func(fpath)
 
     try:
         try:

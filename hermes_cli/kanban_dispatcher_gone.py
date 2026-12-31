@@ -239,7 +239,7 @@ def _release(conn: sqlite3.Connection, claim: _Claim, failure_limit: Optional[in
             _kh.release_reservation(rid)
     if started:
         _kbd._record_task_failure(conn, claim.task, error, outcome="reclaimed", failure_limit=failure_limit,
-                                  release_claim=False, end_run=False,
+                                  release_claim=False, end_run=False, closed_run_id=run_id,
                                   event_payload_extra={"worker_pid": None, "retry_status": retry})
     return True
 
