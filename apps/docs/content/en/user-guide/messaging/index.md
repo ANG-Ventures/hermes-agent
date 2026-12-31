@@ -520,8 +520,7 @@ about filed asks. `reach` is read from the root `config.yaml` when the gateway s
 With `call_wake`, when he answers that call, `scripts/wake-agent` wakes the session that filed each ask the call named. The
 wake holds his words, the id of the call and the `approve.py close --via call` command; the agent reads his words and
 runs it. The gateway closes nothing itself, and an approval cannot be given on a call. A voicemail, or a call on which he gave
-no clear answer, wakes nobody. His words are kept in `state/owner-reach/calls/` under the root home. `call_wake` is read from the
-root `config.yaml` at each answered call.
+no clear answer, wakes nobody. `call_wake` is read from the root `config.yaml` at each answered call.
 
 ### Session continuity
 
