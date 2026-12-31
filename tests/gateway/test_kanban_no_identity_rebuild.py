@@ -13,3 +13,17 @@ def test_outcomes_without_mirror(request):
     state.update_claim(claim["key"], state="terminal", outcome="approve")
     state.path.unlink(missing_ok=True)
     assert queue.claim_outcomes(None, board.tid, [1, 2, 3]) == {1: None, 2: "approve"}
+
+
+def test_budgets_survive_without_mirror(request):
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    first = dict(entry(board), row="blocked_assess")
+    assert state.claim(first["key"], first)
+    assert state.bump_retry(board.tid) == 1
+    state.path.unlink(missing_ok=True)
+    restarted = bw.BoomerangWakeState()
+    second = dict(entry(board, 2), row="blocked_assess")
+    assert restarted.claim(second["key"], second)
+    assert (restarted.retries(board.tid), second["blocked_budget_exhausted"]) == (1, True)
+
