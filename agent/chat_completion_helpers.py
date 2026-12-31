@@ -57,7 +57,7 @@ from agent.route_reasons import MODEL_OUT, UNEXPLAINED, USAGE_OUT, failover_phra
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
-from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
+from agent.request_compat import apply_stream_policy, rejects_stream_options, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
 from agent.model_metadata import is_local_endpoint, _ceil_chars_to_tokens
 from agent.usage_pricing import has_chat_usage_counts
@@ -4760,18 +4760,6 @@ _SSE_CONN_PHRASES = ("connection lost", "connection reset", "connection closed",
     "upstream connect error")
 
 
-def _rejects_stream_options(exc: BaseException) -> bool:
-    """A 400/422 whose body names ``stream_options`` as an unknown/extra field: strict
-    OpenAI-compatible endpoints (Azure AI Foundry MaaS, Pydantic ``extra_forbidden``) reject
-    the usage extension outright (#9705). Distinct from "stream not supported", which turns
-    streaming off on this route (``_disable_streaming`` is a route verdict)."""
-    if getattr(exc, "status_code", None) not in (400, 422):
-        return False
-    body = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
-    return "stream_options" in body and any(
-        k in body for k in ("extra", "not supported", "unrecognized", "unexpected", "unknown"))
-
-
 def _wait_stream_retry_backoff(agent, delay: float, cancelled=None) -> None:
     """Sleep ``delay`` seconds in 0.1s steps, returning early as soon as the agent
     is interrupted or ``cancelled()`` reports the request cancelled (so /stop or a
@@ -6093,7 +6081,7 @@ class _StreamingCall(StreamingWaitMonitor):
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
         _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
 
-        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
+        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and rejects_stream_options(e):
             # Nothing streamed yet: drop the usage extension on this route and re-open.
             self.agent._stream_options_unsupported = True
             self._compat_retries = 1
