@@ -3521,9 +3521,11 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     """``(usable, definition_copy, file_has_runtime)``. ``usable`` is False when the fast path
     must not be used (file missing/unreadable/non-canonical, duplicate ids, pending generation):
     the caller then takes the full load_jobs() path, which repairs/recovers. A job whose
-    ``file_has_runtime`` is True and that has NO row also needs that path (adoption)."""
-    if _record_mode() != "0":  # file cache cannot represent records
-        return False, None, False
+    ``file_has_runtime`` is True and that has NO row also needs that path (adoption).
+
+    The cache holds what jobs.json says. With records on, this job's own are read on every call and
+    applied to the copy (``_recorded_definition``), so a pause from another process counts at once."""
+    mode, job_id = _record_mode(), str(job_id)
     jobs_file = _current_cron_store().jobs_file
     stamp = _jobs_file_stamp(jobs_file)
     if stamp is None:
@@ -3531,10 +3533,16 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
     # Prism f92e5396970e: a generation published (R2 marker) by a save that crashed before its
     # rename leaves jobs.json's stamp unchanged; key the cache on the newest published pending
     # rowid too, so the reparse below sees the pending generation and the full path recovers it.
-    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+    records = _rs.Records()
+    with _look() as conn:
         token = _rs.published_token(conn) if conn is not None else None
-        if conn is not None and _rs.unsettled(conn, str(job_id)):  # left over from another mode
-            return False, None, False
+        if mode == "0":
+            if conn is not None and _rs.unsettled(conn, job_id):  # left over from another mode
+                return False, None, False
+        elif conn is not None:
+            conn.execute("BEGIN")  # its override and its local definition from one snapshot
+            records = _rs.read_records(conn, isolate=True, job_id=job_id)
+            conn.execute("COMMIT")
     stamp = (stamp, token)
     key = str(jobs_file)
     with _defs_cache_lock:
@@ -3567,10 +3575,25 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
                     _defs_cache[key] = cached
     if not cached[2]:
         return False, None, False
-    found = cached[1].get(str(job_id))
+    found = cached[1].get(job_id)
+    if mode != "0":
+        return _recorded_definition(job_id, None if found is None else found[0], records)
     if found is None:
         return True, None, False
     return True, copy.deepcopy(found[0]), found[1]
+
+
+def _recorded_definition(job_id: str, in_file: Optional[dict[str, Any]],
+                         records: _rs.Records) -> tuple[bool, Optional[dict[str, Any]], bool]:
+    """``_cached_definition`` with records on: what ``_rs.effective_jobs`` shows for this one job. Only a full
+    load can answer for a job that is retired, has an unreadable record or is defined nowhere (it may be lost:
+    ``_refuse_lossy_repair``), and only that adopts the runtime of one with no row, so ``file_has_runtime`` is
+    True for every job here."""
+    definition = records.local.get(job_id) if in_file is None else in_file
+    if (definition is None or job_id in records.retired or job_id in records.unreadable
+            or any(e["id"] == job_id for e in _new_retirements(records))):
+        return False, None, False
+    return True, _rs._apply_overrides(copy.deepcopy(definition), records.overrides.get(job_id, {}))[0], True
 
 
 def _read_one_row(job_id: Any) -> Optional[dict[str, Any]]:
@@ -3599,6 +3622,7 @@ class _SingleJobScope:
         self.jobs = jobs
         self.saved = False
         self.removed: Optional[Collection[str]] = None
+        self.finished = False
         self.after_save: list[Callable[[], None]] = []
 
 
@@ -3661,7 +3685,7 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
     if scope.removed or len(jobs) != 1 or str(jobs[0].get("id")) != str(job_id):
         with _shallow_baseline():
             full = [j for j in load_jobs() if str(j.get("id")) != str(job_id)] + list(jobs)
-            save_jobs(full, removed_ids=scope.removed)
+            save_jobs(full, removed_ids=scope.removed, finished=scope.finished)
         _flush_after_save(scope)
         return result
     new_def, new_runtime = _rs.split_job(jobs[0])
@@ -5147,6 +5171,7 @@ def save_jobs(
         scope.saved = True
         if removed_ids:
             scope.removed = set(scope.removed or ()) | {str(i) for i in removed_ids}
+            scope.finished = finished
         return
     with _jobs_lock():
         mode = _record_mode()

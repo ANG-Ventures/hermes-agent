@@ -81,6 +81,7 @@ def prepare(home: Path, mode: str) -> list[str]:
         assert jobs.mark_job_run(job_id, True)
     jobs.maybe_flush_runtime_mirror(force=True)
     with jobs._rs.connect(home / "cron") as conn:
+        assert conn is not None
         overrides = len(jobs._rs.read_records(conn).overrides)
     assert overrides >= len(marked) + len(paused) if mode == "only" else overrides == 0, (mode, overrides)
     return marked
@@ -111,7 +112,7 @@ def worker(home: Path, mode: str, job_id: str, barrier, out) -> None:
         holds.append(0.0)
         assert jobs.mark_job_run(job_id, True)
     shown = jobs.get_job(job_id)
-    assert shown["model"] == "bench-model" and shown["last_status"] == "ok"
+    assert shown is not None and shown["model"] == "bench-model" and shown["last_status"] == "ok"
     out.put((os.getpid(), holds))
 
 
