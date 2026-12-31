@@ -437,6 +437,33 @@ def test_owner_stop_on_the_live_supervisor_runs_one_child_and_keeps_the_wake(env
     assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
 
 
+def test_a_wake_childs_own_turn_runs_its_commands_at_normal_priority_with_the_key_on(env, tmp_path):
+    """t_a915cd39: the mark crosses every thread between the wake's dispatch and the child's own turn."""
+    from terminal_backends import delegated_child_qos as qos
+
+    home = tmp_path / ".hermes" / "profiles" / "qa"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("delegation: {boomerang: {wake_child: {normal_priority: true}}}", encoding="utf-8")
+    env["monkeypatch"].setenv("HERMES_HOME", str(home))
+    env["monkeypatch"].setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
+    env["monkeypatch"].setattr(qos, "_IS_DARWIN", True)
+    env["monkeypatch"].setattr(qos.os, "access", lambda path, mode: True)
+    prefixes = []
+
+    def turn(self, user_message, task_id=None, stream_callback=None):
+        prefixes.append(qos.background_prefix())
+        return {"final_response": "done", "messages": [], "api_calls": 1, "completed": True}
+
+    env["monkeypatch"].setattr(_StubChild, "run_conversation", turn)
+    tid = _card(env)
+    _worker_close(tid)
+    th = _start(env, _claimed_entry(env, tid), LiveSupervisorDelegate(), _bare_agent())
+    th.join(10)
+    assert not th.is_alive()
+    delegate_tool._run_single_child(0, "an ordinary task", _StubChild("sa-ordinary"), _bare_agent())
+    assert prefixes == [[], [qos.TASKPOLICY, "-b"]]
+
+
 def test_summary_mode_child_is_kept_off_the_live_parent(env):
     """Prism 1daae7371a2e: in summary mode the child's parent is ``snapshot_parent(live)``, a view that
     shares the live agent's ``_active_children`` list. The detach holds the view delegate_task attaches
