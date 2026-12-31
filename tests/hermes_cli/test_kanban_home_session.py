@@ -872,16 +872,6 @@ EXECUTION_LANE = {
     "_open_review_run": (
         "callers: claim_review_task (this lane) and request_changes, whose "
         "@_home_session_guarded has already run for the send-back"),
-    "heartbeat_claim": (
-        "callers: kanban_heartbeat tool + worker auto-heartbeat. Writes only "
-        "claim_expires (never status/assignee/priority; the regex hit is the "
-        "WHERE status='running'), and only when claim_lock == the caller's "
-        "own lock, so a foreign process matches no row"),
-    "heartbeat_worker": (
-        "callers: CLI heartbeat, kanban_heartbeat tool, auto-heartbeat. Writes "
-        "only last_heartbeat_at + a heartbeat event on an already-running "
-        "card (the regex hit is the WHERE status='running'); it cannot "
-        "change status, assignee, priority or the claim"),
     "release_stale_claims": "reaper",
     # Upstream sibling-module writers the facade-only scan never saw (2026-10-01 sync).
     "inherit_creator_origin": (
@@ -898,13 +888,10 @@ EXECUTION_LANE = {
     # The guard sits on the public caller, so the helper is reached only after
     # check_home_session already passed (or from the reaper lane).
     "_claim_and_open_run": "callers: claim_task only (@_home_session_guarded('claim'))",
-    "_extend_live_stale_claim": "callers: release_stale_claims only (reaper)",
     "_request_review_txn": (
         "callers: request_review only (@_home_session_guarded('request-review'))"),
     "invalidate_descendants_for_parent_reopen": "cascade of a (guarded) reopen",
     "_release_claim_for_workspace_refusal": "dispatcher spawn refusal",
-    "_refuse_reclaim_unproven_death": "reaper",
-    "_defer_reclaim_for_live_worker": "reaper",
     "enforce_max_runtime": "reaper",
     "detect_progress_stalls": "reaper",
     "detect_stale_running": "reaper",
