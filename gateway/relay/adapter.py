@@ -38,7 +38,7 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
-from gateway.relay.holder_link import SendOnce, answer_unknown, framed
+from gateway.relay.holder_link import SendOnce, answer_unknown, framed, part_posted
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient, document_name
@@ -1342,9 +1342,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         waiter = self._auto_thread_waiters.get(str(chat_id))
         if waiter is not None:
             waiter.set()
-        # A holder's "some parts are posted, the rest is not" must reach the sender: without it the reply was
-        # sent again as one plain-text message cut at 3,500 characters, and counted as delivered.
-        return _send_result(result, raw_response=result) if result.get("partial_overflow") else _send_result(result)
+        return _send_result(result, **part_posted(result))
 
     def auto_thread_info_for_chat(self, chat_id: str) -> Optional[tuple[str, str]]:
         """(thread_id, initial_name) of the connector-created auto-thread for the most
@@ -1687,9 +1685,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             return _MediaNotDelivered("connector did not deliver the attachment") if source_is_path else None
         if result.get("ambiguous"):  # ack lost: possibly delivered (as cron's live-send timeout); no notice/re-send
             logger.warning("relay send_media to %s unconfirmed (ack lost): %s", chat_id, result.get("error"))
-            if discord_holder() is not None:
-                # A frame written into a holder link that had gone dark is lost with the link, and nothing sends
-                # it again: counted as sent, the attachment was gone and nobody was told.
+            if discord_holder() is not None:  # lost with the dark link, never sent again: it was counted as sent
                 return _MediaNotDelivered(f"no answer from the holder: {result.get('error')}")
             return SendResult(success=True, raw_response={"ambiguous": True, "error": result.get("error")})
         if not result.get("success"):
@@ -1841,16 +1837,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         }
         if timeout_s is not None:
             action["timeout_s"] = int(timeout_s)
-        behind_holder = discord_holder() is not None
-        result = await self._gated_op(chat_id, action, surface_declines=True, surface_ambiguous=behind_holder)
-        if behind_holder:
-            # A card whose answer was lost with the link is asked for again under the same prompt id, which
-            # the holder posts once: taken for "no buttons here", the question was asked a second time as
-            # text, and the card Discord already showed had dead buttons.
-            result = await self._again_while_unknown(
-                result, lambda: self._gated_op(chat_id, action, surface_declines=True, surface_ambiguous=True))
-            if answer_unknown(result):
-                return None
+        result = await self._card_asked_once(chat_id, action)
         if result is None:
             return None
         if not result.get("success"):
@@ -1975,21 +1962,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         if not prompt_id or not option_id:
             return False
         if not self._minted_here(prompt_id):
-            if discord_holder() is not None:
-                # Behind a holder there is no other gateway: the card is this one's, from before its restart.
-                # The press did nothing and said nothing, and the buttons stayed on.
-                logger.info("relay prompt_response %s (option=%s) is of this gateway before its restart: expired",
-                            prompt_id, option_id)
-                await self._notify_prompt_expired(event)
-                from gateway.relay.prompt_resolvers import close_prompt
-                close_prompt(self, event, str(getattr(event.source, "chat_id", "") or ""))
-                return True
-            logger.debug(
-                "relay prompt_response %s (option=%s) belongs to another gateway instance — ignoring",
-                prompt_id,
-                option_id,
-            )
-            return True
+            return await self._press_of_a_card_not_minted_here(event, prompt_id, option_id)
         if prompt_id in self._resolved_prompts:
             logger.debug(
                 "relay prompt_response %s (option=%s) already resolved — ignoring repeat", prompt_id, option_id

@@ -1233,7 +1233,7 @@ async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_re
 @pytest.mark.asyncio
 async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch):
     """M4. Taken for "no buttons here", the question was asked again as text and the card had dead buttons."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
     carry_out, lost = server.outbound, []
 
@@ -1254,7 +1254,7 @@ async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, mo
 @pytest.mark.asyncio
 async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(held, host, monkeypatch):
     """M5. The new process took the press for another gateway's and said nothing; behind a holder there is none."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
     press = turn()
     press.prompt_response = {"prompt_id": "elsewhere.1a2b", "option_id": "once", "prompt_message_id": None}
     assert await host._consume_prompt_response(press)

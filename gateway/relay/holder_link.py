@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from fabric.contracts import wire
 from fabric.lease import HolderWord, sleep_counting_clock
 from gateway.relay.holder_switch import discord_holder
+from gateway.relay.prompt_resolvers import close_prompt
 from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 
 HOLD_OP = "fabric_hold"
@@ -232,6 +233,37 @@ class SendOnce:
                 await asyncio.sleep(1.0)  # no answer again, with the link said to be there: no spin
         return result
 
+    async def _card_asked_once(self, chat_id: str, action: dict) -> Optional[dict]:
+        """The answer to the prompt *action*. Behind a holder, a card whose answer was lost with the link is
+        asked for again under the same prompt id, which the holder posts once: taken for "no buttons here", the
+        question was asked a second time as text, and the card Discord already showed had dead buttons. None
+        while the answer is still not known."""
+        behind_holder = discord_holder() is not None
+
+        def ask() -> Awaitable[Optional[dict]]:
+            return self._gated_op(  # ty: ignore[unresolved-attribute]  # the adapter's
+                chat_id, action, surface_declines=True, surface_ambiguous=behind_holder)
+        result = await ask()
+        if behind_holder:
+            result = await self._again_while_unknown(result, ask)
+            if answer_unknown(result):
+                return None
+        return result
+
+    async def _press_of_a_card_not_minted_here(self, event: Any, prompt_id: str, option_id: str) -> bool:
+        """A button of a card this gateway process did not post was pressed: True, the press is spent. Behind a
+        holder there is no other gateway: the card is this one's, from before its restart, and the presser is
+        told that it expired. The press did nothing and said nothing, and the buttons stayed on."""
+        if discord_holder() is None:
+            logger.debug("relay prompt_response %s (option=%s) belongs to another gateway instance — ignoring",
+                         prompt_id, option_id)
+            return True
+        logger.info("relay prompt_response %s (option=%s) is of this gateway before its restart: expired",
+                    prompt_id, option_id)
+        await self._notify_prompt_expired(event)  # ty: ignore[unresolved-attribute]  # the adapter's
+        close_prompt(self, event, str(getattr(event.source, "chat_id", "") or ""))
+        return True
+
     async def _link_again(self, wait_s: float) -> bool:
         """Whether Discord has a link on this adapter's transport, waiting at most *wait_s* for one."""
         transport = getattr(self, "_transport", None)
@@ -252,6 +284,13 @@ def answer_unknown(result: Optional[Mapping[str, Any]]) -> bool:
     """A holder's answer that says the frame was written and no answer came: it may have been carried out."""
     return result is not None and not result.get("success") and bool(
         result.get("ambiguous") or _no_answer(result.get("error")))
+
+
+def part_posted(result: Mapping[str, Any]) -> dict[str, Any]:
+    """What a send's result carries beside *result*'s own fields: *result* itself when it is a holder's "some
+    parts are posted, the rest is not". Without it the reply was sent again as one plain-text message cut at
+    3,500 characters, and counted as delivered."""
+    return {"raw_response": result} if result.get("partial_overflow") else {}
 
 
 def _not_connected(error: Optional[str]) -> bool:
