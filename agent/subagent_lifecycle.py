@@ -304,6 +304,7 @@ class SubagentLifecycleService:
             toolsets=list(request.allowed_toolsets) if request.allowed_toolsets else None,
             model=creds["model"], max_iterations=_get_max_iterations(),
             task_count=1, parent_agent=parent, role=request.role, **_credential_overrides(creds, routing_cfg),
+            fallback_reason=creds.get("fallback_reason"),
         )
         subagent_id = str(getattr(child, "_subagent_id", "") or "")
         if not subagent_id:

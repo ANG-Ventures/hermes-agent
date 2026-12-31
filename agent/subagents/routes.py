@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, cast
 
+from agent.primary_auth_fallback import AWAY_KEY
 from agent.delegation_provider import (
     RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError, RouteContext,
 )
@@ -231,6 +232,7 @@ def _profile_route(home: Path) -> TaskRoute:
         model, provider, rt.get("base_url"),
         rt.get("api_key") or "no-key-required", rt.get("api_mode"), dict(rt.get("request_overrides") or {}),
         command=rt.get("command"), args=list(rt.get("args") or []),
+        **({"fallback_reason": rt[AWAY_KEY]["why"]} if backup else {}),
     )
     return TaskRoute(creds, {"fallback_providers": fallback},
                      ResolvedReasoning(resolve_reasoning_config(cfg, model or "")), home)

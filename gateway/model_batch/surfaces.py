@@ -30,7 +30,7 @@ _USAGE = ("Usage: `/model-batch --where platform=discord provider=claude-alr --m
 # -- the table ------------------------------------------------------------------------------------
 
 _SHOWN = ("session_key", "session_id", "title", "platform", "profile", "from_model", "from_provider", "to_model",
-          "to_provider", "state", "note", "mid_turn", "others", "compressed", "tokens_before", "tokens_after")
+          "to_provider", "serving", "state", "note", "mid_turn", "others", "compressed", "tokens_before", "tokens_after")
 
 
 def view(batch: Batch, rows: list[Row], *, dry_run: bool = False, warnings: Optional[list[str]] = None) -> dict[str, Any]:
@@ -76,7 +76,8 @@ def _row_line(row: Row) -> str:
         result += f"; {row.others} more sessions of that chat follow it"
     if row.note:
         result += f": {row.note}"
-    moves = f"{route_line(row.from_model, row.from_provider)} -> {route_line(row.to_model, row.to_provider)}"
+    fallback = f" (now on its fallback {row.serving})" if row.serving else ""
+    moves = f"{route_line(row.from_model, row.from_provider)}{fallback} -> {route_line(row.to_model, row.to_provider)}"
     return f"{row.session_id}  {row.title[:40] or '(untitled)'}  {moves if row.to_provider else ''}  {result}"
 
 

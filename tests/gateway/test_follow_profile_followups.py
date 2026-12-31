@@ -312,8 +312,8 @@ async def test_managed_worker_bootstrap_hydrates_current_toolsets_for_follow_ses
         _profile(home, 'm', 1, 'k', gateway={'managed_workers': True}, mcp_servers={'old_srv': rotated, 'new_srv': new_srv})
         scope = {'profile_id': str(home), 'session_id': f_sid, 'execution_id': 'e1', 'generation': 1,
                  'pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
-        f_frame = smw._bootstrap(authority, SimpleNamespace(session_id=f_sid), {'payload': {'text': 'hi'}}, f_policy, scope)
-        p_frame = smw._bootstrap(authority, SimpleNamespace(session_id=p_sid), {'payload': {'text': 'hi'}}, p_policy,
+        f_frame = smw._bootstrap(authority, SimpleNamespace(session_id=f_sid), {'request_id': 'r', 'payload': {'text': 'hi'}}, f_policy, scope)
+        p_frame = smw._bootstrap(authority, SimpleNamespace(session_id=p_sid), {'request_id': 'r', 'payload': {'text': 'hi'}}, p_policy,
                                  {**scope, 'session_id': p_sid})
 
         restored_f = restore_policy(f_frame['policy'])

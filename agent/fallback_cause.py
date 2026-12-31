@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 import hermes_time
@@ -459,39 +460,91 @@ def first_hop(prev: Any, old_provider: Optional[str], old_model: str, reason_lab
     return {"old_provider": old_provider, "old_model": old_model, "reason_label": reason_label}
 
 
-# ── the ⚠️ own-fallback line of a refused pin (t_30f51ad8) ───────────────
+# ── the chat's lines about its expected route (t_30f51ad8, t_446cee77) ────
 
-def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
-    """Fields for ``_last_fallback_event`` when the relay refused the pinned seat: why, in words,
-    and when a benched primary is tried again. ``{}`` for any other failover."""
-    from agent.fallback_policy import PIN_REFUSED_HEAD, pin_refusal_rider
-
-    if not isinstance(row, dict) or head_label != PIN_REFUSED_HEAD:
-        return {}
-    out: Dict[str, Any] = {"pin_rider": pin_refusal_rider(row)}
-    bench = row.get("same_err_backoff_s")  # fallback_wiring.same_error_on_failover
-    if bench and row.get("pin_refusal") != "fable_reserved":  # lifts at the weekly reset, not after a bench
-        # The restore waits for the later of the bench and the sticky cooldown (restore_allowed).
-        out["pin_retry_at"] = hermes_time.deadline_clock() + max(float(bench), float(row.get("cooldown_s") or 0))
-    return out
+# Row fields that say how long something takes or took: the line states one clock time instead,
+# which stays true when a failed send is repeated later.
+_TIMED_ROW_KEYS = ("next_seat_in_s", "same_err_backoff_s", "quota_reset_at", "cause_wait", "attempts")
+# Pin refusals whose Retry-After is the relay's own reset, not a pacing hint.
+_RESET_PIN_REFUSALS = frozenset({"quota_seat", "quota_model", "fable_reserved"})
+_QUOTA_CLASSES = frozenset({"quota_model", "quota_seat"})
 
 
-def own_fallback_tail(event: Any, label: Optional[str], pin_provider: Optional[str], pinned: str) -> str:
-    """What follows ``⚠️ replying on <route>`` when the pinned session is on its own fallback."""
-    refused = pin_refusal_tail(event, pin_provider, pinned)
-    if refused:
-        return f"— {refused}"
-    return f"(fallback: {label}) — pinned route {pinned}" if label else f"— on fallback from pinned {pinned}"
+def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tuple) -> Optional[Dict[str, Any]]:
+    """Why the session left its EXPECTED route: ``{why, reset_at, retry_at}`` (epoch seconds or None),
+    kept on ``_last_fallback_event["away"]``. A later hop (the fallback failed too) keeps the first
+    hop's answer: its own failure is not why the expected route is not answering."""
+    from agent.fallback_policy import should_arm
+    from agent.fallback_wiring import primary_route
+
+    if isinstance(getattr(agent, "_primary_runtime", None), dict) and not should_arm(from_route, primary_route(agent)):
+        prior = getattr(agent, "_last_fallback_event", None)
+        return prior.get("away") if isinstance(prior, dict) else None
+    if not isinstance(row, dict):
+        return {"why": head_label, "reset_at": None, "retry_at": None}
+    # A seat kept for Fable takes this model again at the weekly reset, not after our own bench.
+    retry_at = None if row.get("pin_refusal") == "fable_reserved" else row.get("retry_at")
+    return {"why": _away_reason(row, head_label), "reset_at": _stated_reset_at(row), "retry_at": retry_at}
 
 
-def pin_refusal_tail(event: Any, pin_provider: Optional[str], pinned: str) -> Optional[str]:
-    """``pinned seat drained; back to <pinned> in about 20 min``, or None when the last failover
-    was not the relay refusing this pin. The time is what is left now: the line posts at turn end."""
-    if not isinstance(event, dict) or not event.get("pin_rider") or event.get("old_provider") != pin_provider:
-        return None
-    left = (event.get("pin_retry_at") or 0) - hermes_time.deadline_clock()
-    if left <= 0:
-        return f"{event['pin_rider']}; back to {pinned} when it is available"
-    minutes = max(1, round(left / 60))
-    when = f"{minutes} min" if minutes < 120 else f"{round(minutes / 60)} h"
-    return f"{event['pin_rider']}; back to {pinned} in about {when}"
+def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
+    """The 🔄 line's label and detail without its clock stamps and durations."""
+    from agent import fallback_policy as fp
+    from agent.fallback_wiring import announce_seat_names
+
+    bare = {k: v for k, v in row.items() if k not in _TIMED_ROW_KEYS}
+    if isinstance(bare.get("fable_allowance"), dict):
+        bare["fable_allowance"] = {**bare["fable_allowance"], "earliest_reset": None}
+    detail = fp._TRAILING_WINDOW_RE.sub("", fp.format_cause_rider(bare, seat_names=announce_seat_names()))
+    head_label = (head_label or "").partition(", resets in ")[0]
+    if not head_label or head_label == fp.PIN_REFUSED_HEAD or head_label.lower() in detail.lower():
+        return detail
+    return f"{head_label}: {detail}"
+
+
+def _stated_reset_at(row: Dict[str, Any]) -> Optional[float]:
+    """When the provider or relay said the limit resets, else None. A Retry-After counts only where the
+    relay sends its own reset in it; everywhere else it paces retries. A reset beside a failure that is
+    no limit (an overload that also carries rate-limit headers) says nothing about the return."""
+    ts = float(row.get("ts") or time.time())
+    quota = row.get("trigger_class") in _QUOTA_CLASSES
+    stated = not row.get("reset_is_retry_hint") and (
+        quota or row.get("trigger_class") == "rate_upstream" or row.get("http_status") in (402, 429))
+    after = row.get("next_seat_in_s") or (row.get("stated_reset_s") if stated else None)
+    if not after and (row.get("relay_states_reset") or row.get("pin_refusal") in _RESET_PIN_REFUSALS):
+        after = row.get("retry_after_s")
+    if after:
+        return ts + float(after)
+    allowance = row.get("fable_allowance")
+    if quota and isinstance(allowance, dict) and allowance.get("earliest_reset"):
+        return float(allowance["earliest_reset"])
+    reset = row.get("quota_reset_at") if stated else None
+    return float(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else None
+
+
+def return_time(away: Any, now: float) -> Optional[float]:
+    """The earliest moment the expected route can answer again, or None when nobody said."""
+    away = away if isinstance(away, dict) else {}
+    ahead = [t for t in (away.get("reset_at"), away.get("retry_at")) if t and t > now]
+    return max(ahead) if ahead else None
+
+
+def _return_words(away: Any, now: float) -> str:
+    """A stated reset is a fact; our own cooldown only says when the route is tried again."""
+    at = return_time(away, now)
+    if at is None:
+        return "back when it is available"
+    when = datetime.fromtimestamp(at, hermes_time.get_timezone()).astimezone(hermes_time.get_timezone())
+    clock = hermes_time.safe_strftime(when, "%a %H:%M %Z" if at - now < 6 * 86400 else "%a %b %d %H:%M %Z").strip()
+    return f"its limit resets {clock}" if at == away["reset_at"] else f"next try after {clock}"
+
+
+def away_reason_text(away: Any, now: float) -> str:
+    """``<why>; next try after Thu 14:32 PST``."""
+    why = (away.get("why") if isinstance(away, dict) else None) or "the reason was not recorded"
+    return f"{why}; {_return_words(away, now)}"
+
+
+def away_line(live: str, expected: str, away: Any, now: float, *, still: bool = False) -> str:
+    """``⚠️ replying on B, not A — <why>; next try after Thu 14:32 PST``."""
+    return f"⚠️ {'still ' if still else ''}replying on {live}, not {expected} — {away_reason_text(away, now)}"

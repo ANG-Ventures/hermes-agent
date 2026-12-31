@@ -95,6 +95,30 @@ def test_a_session_seat_reserved_for_fable_uses_the_configured_opus_lane(monkeyp
     assert "fable_reserved" in _resolve(_runner())[0]._cold_refusal
 
 
+def test_a_cold_wake_never_asks_another_vendors_lane_for_opus(monkeypatch):
+    """Prism bb7e90a67018: a model list can be a network read, and the answer could not be used."""
+    from hermes_cli import model_registry
+
+    asked = []
+    monkeypatch.setattr(model_registry, "catalog_for", lambda p, **_k: asked.append(p) or CATALOG.get(p, ()))
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
+    from gateway.kanban_wake_child_route import cold_route
+
+    assert cold_route("astra", _runtime("cpa"), None)[1]["provider"] == "claude-alr"
+    assert "cpa" not in asked
+
+
+def test_a_relay_with_malformed_metadata_does_not_abort_a_cold_wake(monkeypatch, claude_lane_table):
+    """Prism 2caad942316e, on the cold path: the raise would have failed the dispatch."""
+    from hermes_cli import kanban_provider_health as ph
+
+    monkeypatch.setitem(CATALOG, "claude-alx-27", (OPUS, FABLE))
+    monkeypatch.setattr(ph, "_SEAT_TABLES", {})
+    monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": ["sub-vps-27"], "fable_reserve": "on"})
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
+    assert _cold_child(_runner(provider="claude-alx-27"))[:2] == ("claude-alr", OPUS)
+
+
 def test_warm_fork_of_the_same_fable_parent_still_starts_on_fable():
     live = _warm_parent()   # one completed turn on a Fable id
     parent, mode = _resolve(_runner(live=live))
@@ -170,3 +194,33 @@ def test_a_flagship_wake_with_no_usable_opus_lane_starts_no_child(monkeypatch, w
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime if filtered else _dead)
     children, [reason] = _dispatched(monkeypatch, runner)
     assert children == [] and why in reason and "not run on astra" in reason
+
+
+@pytest.mark.parametrize("card", [None, "opus"])
+def test_the_relay_seat_table_is_never_read_on_the_event_loop(monkeypatch, claude_lane_table, card):
+    """``seat_fable_reserved`` does a blocking HTTP read. Through the real dispatcher, the cold swap
+    (``_db_parent``) and an override (``_wake_route``) both make it on a worker thread."""
+    from hermes_cli import kanban_provider_health as ph
+
+    on_loop = []
+
+    def fetch(*_a):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return {"fable_enforced_keys": ["sub-vps-27"]}
+
+    class NeverKept(dict):   # every lookup reads, so no call site hides behind an earlier one's table
+        def __setitem__(self, *_a):
+            pass
+
+    monkeypatch.setitem(CATALOG, "claude-alx-27", (OPUS, FABLE))
+    monkeypatch.setattr(ph, "_SEAT_TABLES", NeverKept())
+    monkeypatch.setattr(ph, "_fetch", fetch)
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
+    children, _reasons = _dispatched(monkeypatch, _runner(provider="claude-alx-27"), card=card)
+    assert children and set(children) == {("claude-alr", OPUS)}
+    assert len(on_loop) >= (2 if card else 1) and not any(on_loop)

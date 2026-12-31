@@ -87,14 +87,10 @@ def test_model_switch_reaches_the_callback_with_its_kind():
     assert text == "🔀 Model switched: lane-a/model-a → lane-b/model-b · context window 200K→1M"
 
 
-@pytest.mark.parametrize("kwargs, tail", [
-    ({}, "— this chat is pinned to lane-a/model-a; emitting session uses a different route"),
-    ({"own_fallback": True}, "— on fallback from pinned lane-a/model-a"),
-    ({"own_fallback": True, "fallback_label": "relay busy"}, "(fallback: relay busy) — pinned route lane-a/model-a"),
-])
-def test_chat_pin_notice_has_its_kind(kwargs, tail):
-    notice = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"}, **kwargs)
-    assert notice == f"⚠️ replying on lane-b/model-b {tail}"
+def test_chat_pin_notice_has_its_kind():
+    notice = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"})
+    assert notice == ("⚠️ replying on lane-b/model-b — this chat is pinned to lane-a/model-a; "
+                      "emitting session uses a different route")
     assert notice_kind(notice) is NoticeKind.ROUTE_CHANGE
 
 

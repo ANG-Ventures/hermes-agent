@@ -2,6 +2,7 @@
 SessionStore and chat pins; only ``switch_model`` (the catalogue lookup) is stubbed by the shared rig."""
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 
@@ -171,6 +172,138 @@ async def test_a_revert_leaves_a_chat_alone_whose_model_was_changed_since(rig, m
     assert batch.rows[0].to_alias == "spare"
     await rig.revert()
     assert _states(batch) == {a: "reverted"} and rig.pinned(a) is None
+
+
+@pytest.mark.asyncio
+async def test_a_revert_leaves_a_later_choice_of_the_same_model_alone(rig):
+    a, _ = await rig.two_chats()
+    other = ["--model", "gpt-5.5-mini", *TO[2:]]
+    first, second, third = [await rig.run(a, *to) for to in (TO, other, TO)]
+    await rig.revert("--batch", first.id)
+    assert _states(first) == {a: "kept"} and rig.pinned(a) == "gpt-5.5"
+
+    # Newest first, each batch still finds the chat as it left it, also after a restart.
+    rig.engine._batches = None
+    for batch, left_on in ((third, "gpt-5.5-mini"), (second, "gpt-5.5")):
+        assert _states(await rig.revert("--batch", batch.id)) == {a: "reverted"}
+        assert rig.pinned(a) == left_on
+    await rig.runner._handle_model_command(_event("/model reset", _src(A)))
+    first, second = [await rig.run(a, *to) for to in (TO, other)]
+    for batch in (second, first):
+        assert _states(await rig.revert("--batch", batch.id)) == {a: "reverted"}
+    assert rig.pinned(a) is None
+
+    # The same model typed by hand is a later choice too.
+    batch = await rig.run(a, *TO)
+    await rig.runner._handle_model_command(_event("/model gpt-5.5 --provider openrouter", _src(A)))
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "kept"} and rig.pinned(a) == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["_fallback_activated", "_pre_agent_fallback"])
+async def test_a_chat_on_its_fallback_is_moved_back_to_its_own_lane(rig, monkeypatch, flag):
+    a, b = await rig.two_chats()
+    await rig.run(a, b, *TO)
+    here = {"model": "gpt-5.5", "provider": "custom:openrouter"}  # the lane under another name, no fallback
+    live = {a: SimpleNamespace(model="spare", provider="claude-apr", switch_model=lambda **_kw: None, **{flag: True}),
+            b: SimpleNamespace(**here)}
+    monkeypatch.setattr(rig.runner, "_resident_agent_for", live.get)
+    monkeypatch.setattr(rig.runner, "_evict_cached_agent", lambda key: live.pop(key, None))
+    listed = await rig.run(a, b, *TO, "--dry-run")
+    assert _states(listed) == {a: "planned", b: "skipped"}
+    assert "openrouter/gpt-5.5 (now on its fallback claude-apr/spare) -> openrouter/gpt-5.5" in table(view(listed, listed.rows))
+    assert _states(await rig.run("--where", "provider=claude-apr", *TO)) == {a: "switched"}
+    assert a not in live and rig.pinned(a) == "gpt-5.5"  # /model ran: the next turn starts on the chat's own lane
+    assert rig.sent_with("Moved to `openrouter/gpt-5.5` (was `claude-apr/spare`)")
+    assert _states(await rig.run(a, *TO)) == {a: "skipped"}
+
+
+def _broken(**_kw):
+    raise RuntimeError("no client")
+
+
+def _on_spare(rig, monkeypatch, key, **agent):
+    """*key*'s live agent serves on a lane that is not the chat's own; ``agent``: its flags and switch_model."""
+    live = {key: (SimpleNamespace(**{"model": "spare", "provider": "claude-apr", "switch_model": lambda **_kw: None, **agent}), "sig")}
+    monkeypatch.setattr(rig.runner, "_agent_cache", live, raising=False)
+    monkeypatch.setattr(rig.runner, "_agent_cache_lock", threading.Lock(), raising=False)
+    monkeypatch.setattr(rig.runner, "_evict_cached_agent", lambda k, **_kw: live.pop(k, None))
+    return live
+
+
+@pytest.mark.asyncio
+async def test_a_refused_move_off_the_fallback_is_a_failure(rig, monkeypatch):
+    a, _ = await rig.two_chats()
+    await rig.run(a, *TO)
+    told = len(rig.sent_with("Moved to"))
+
+    live = _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
+    batch = await rig.run(a, *TO)
+    assert _states(batch) == {a: "failed"} and "no client" in batch.rows[0].note
+    assert a in live and len(rig.sent_with("Moved to")) == told
+
+    # A gateway that stopped after /model saved: the pin shows that the move landed, also when a second /model fails.
+    live[a][0].switch_model = lambda **_kw: None
+    batch = await rig.run(a, *TO)
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
+    batch.rows[0].state = "waiting"
+    await rig.engine.tick()
+    await rig.settled(batch)
+    assert _states(batch) == {a: "switched"}
+
+
+@pytest.mark.asyncio
+async def test_a_newer_pick_after_a_move_off_the_fallback_is_kept_not_reverted(rig, monkeypatch):
+    a, _ = await rig.two_chats()
+    await rig.run(a, *TO, "--effort", "low")
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True)
+    batch = await rig.run(a, *TO, "--effort", "high")
+    await rig.runner._handle_model_command(_event("/model gpt-5.5 --provider openrouter", _src(A)))
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "kept"} and rig.engine._effort(a) == "high"
+
+    # Without a newer pick the same kind of batch does go back, with its effort.
+    await rig.runner._handle_reasoning_command(_event("/reasoning low", _src(A)))
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True)
+    batch = await rig.run(a, *TO, "--effort", "high")
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "reverted"} and rig.engine._effort(a) == "low"
+
+    # One whose /model is refused put nothing back, though the model reads right: it can be tried again.
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True)
+    batch = await rig.run(a, *TO, "--effort", "high")
+    live = _on_spare(rig, monkeypatch, a, _fallback_activated=True, switch_model=_broken)
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "switched"} and "not reverted: " in batch.rows[0].note
+    live.clear()
+    await rig.revert("--batch", batch.id)
+    assert _states(batch) == {a: "reverted"} and rig.engine._effort(a) == "low"
+
+
+@pytest.mark.asyncio
+async def test_every_topic_of_the_chat_leaves_its_fallback_with_the_one_that_moves(rig, monkeypatch):
+    ten, twenty, thirty = [await rig.chat(_src(A, thread_id=topic)) for topic in ("10", "20", "30")]
+    other = await rig.chat(_src(B))
+    await rig.run(ten, other, *TO)
+    live = _on_spare(rig, monkeypatch, ten, _fallback_activated=True)
+    live[twenty] = live[thirty] = live[other] = live[ten]
+    closed = []
+    monkeypatch.setattr(rig.runner, "_clear_fallback_for_user_route", lambda key, *_a, **_kw: closed.append(key))
+    batch = await rig.run(ten, twenty, *TO)
+    assert _states(batch) == {ten: "switched", twenty: "skipped"}
+    assert set(live) == {other} and {twenty, thirty} <= set(closed) and other not in closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_lane_failed, state", [(False, "skipped"), (True, "planned")])
+async def test_a_voice_turns_own_route_is_not_a_fallback(rig, monkeypatch, own_lane_failed, state):
+    a, _ = await rig.two_chats()
+    await rig.run(a, *TO)
+    # As begin_voice_turn_route leaves it: the flag is set by the voice binding, the chat's own is in the state.
+    _on_spare(rig, monkeypatch, a, _fallback_activated=True,
+              _voice_route_state={"snapshot": {}, "_fallback_activated": own_lane_failed})
+    assert _states(await rig.run(a, *TO, "--dry-run")) == {a: state}
 
 
 @pytest.mark.asyncio

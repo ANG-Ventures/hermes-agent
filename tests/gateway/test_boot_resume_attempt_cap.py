@@ -413,6 +413,34 @@ async def test_sibling_shutdown_timeout_resumes_are_counted(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_resumes_counted_after_another_profiles_turn_still_count_on_the_next_boot(tmp_path, monkeypatch):
+    """The store is the gateway's, whichever served profile's turn is the first to need it."""
+    monkeypatch.delenv("HERMES_RESUME_INTERRUPTED_TURNS", raising=False)
+    monkeypatch.setenv("HERMES_AUTO_RESUME_MAX_ATTEMPTS", "1")
+    runner, _adapter, db = _runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_run, "_IMPORT_HERMES_HOME", tmp_path)  # the launch home, not a re-pointed one
+    entry = runner.session_store.get_or_create_session(_source())
+    _seed(db, entry, _INTERRUPTED_TAIL)
+    work = tmp_path / "profiles" / "work"
+    work.mkdir(parents=True)
+    with gateway_run._profile_runtime_scope(work):
+        runner._apply_post_turn_resume_gate("agent:work:telegram:dm:u2")
+
+    _remark(runner, entry)
+    await runner._prepare_boot_resume_work_check()
+    assert await _dispatched_boot(runner) == 1
+    db.close()
+
+    booted, _adapter, db = _runner(tmp_path, monkeypatch)
+    booted.session_store._ensure_loaded()
+    assert booted._get_auto_resume_attempt_store().session_attempt_count(entry.session_key) == 1
+    _remark(booted, entry)
+    await booted._prepare_boot_resume_work_check()
+    assert await _dispatched_boot(booted) == 0
+    db.close()
+
+
+@pytest.mark.asyncio
 async def test_the_cap_is_per_session_not_global(tmp_path, monkeypatch):
     """A capped session must not starve a healthy sibling on the same boot."""
     monkeypatch.delenv("HERMES_RESUME_INTERRUPTED_TURNS", raising=False)
