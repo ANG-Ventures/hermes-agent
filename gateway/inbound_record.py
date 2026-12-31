@@ -581,7 +581,7 @@ def _messages(event: Any) -> tuple:
     return ((None, True), own) if getattr(event, "inbound_merged", False) else (own,)
 
 
-def turn_message(api: Any, source: Any, message_id: Any) -> Optional[dict[str, Any]]:
+def turn_message(api: Any, source: Any, message_id: Any) -> dict[str, Any] | None:
     """The chat messages that opened the turn this context runs, for memory provenance only: ``{"platform", "chat_id",
     "messages"}`` (``_messages``). None for a turn that no message of a chat opened. *message_id* is the turn's own; an
     event with another id is not this turn's."""
