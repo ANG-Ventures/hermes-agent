@@ -2099,12 +2099,13 @@ def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
 
 
 def _api_key_credentials(normalized: str) -> tuple[str, str]:
-    """``(api_key, base_url)`` from ``resolve_api_key_provider_credentials``; empty strings on any miss."""
+    """``(api_key, base_url)`` a catalog probe uses together; empty strings on any miss."""
     try:
         from hermes_cli.auth import resolve_api_key_provider_credentials
+        from hermes_cli.auth_declared_providers import catalog_probe_base_url
 
         creds = resolve_api_key_provider_credentials(normalized)
-        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+        return str(creds.get("api_key") or "").strip(), catalog_probe_base_url(normalized, creds)
     except Exception:
         return "", ""
 

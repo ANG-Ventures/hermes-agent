@@ -209,6 +209,29 @@ def test_a_saved_kimi_key_goes_only_where_inference_sends_it(monkeypatch):
     assert probed == [(runtime["api_key"], runtime["base_url"])]
 
 
+def test_a_pooled_kimi_key_is_listed_at_its_own_endpoint(monkeypatch):
+    """``hermes auth add kimi-coding`` stores the relay with the key; the model list must not send that key to Moonshot."""
+    from types import SimpleNamespace
+    from hermes_cli import models
+    from hermes_cli.auth_commands import auth_add_command
+    from hermes_cli.config import atomic_config_write
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from hermes_constants import get_hermes_home
+    from providers import get_provider_profile
+    for var in ("KIMI_API_KEY", "KIMI_CODING_API_KEY", "KIMI_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    atomic_config_write(get_hermes_home() / "config.yaml", {
+        "model": {"provider": "kimi-for-coding", "default": "kimi-k2.6"},
+        "providers": {"kimi-coding": {"base_url": "https://relay.example/v1"}}})
+    auth_add_command(SimpleNamespace(provider="kimi-coding", auth_type="api-key", api_key="test-relay-value", label="relay"))
+    probed = []
+    monkeypatch.setattr(type(get_provider_profile("kimi-coding")), "fetch_models",
+                        lambda self, *, api_key=None, base_url=None, **_: probed.append((api_key, base_url)) or ["kimi-k2.6"])
+    models.provider_model_ids("kimi-for-coding", force_refresh=True)
+    runtime = resolve_runtime_provider(requested="kimi-for-coding")
+    assert probed == [(runtime["api_key"], runtime["base_url"])] == [("test-relay-value", "https://relay.example/v1")]
+
+
 @pytest.mark.parametrize("typed", ["qwen/qwen3-coder-30b", "qwen:7b"])
 def test_a_local_qwen_model_id_does_not_select_alibaba(typed):
     from hermes_cli.model_switch import _parse_inline_provider_model, switch_model
