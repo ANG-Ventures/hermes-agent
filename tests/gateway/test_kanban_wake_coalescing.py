@@ -115,12 +115,21 @@ def _fake_fleet_root(tmp_path: Path) -> Path:
         "import json\nfrom pathlib import Path\n"
         "def inbox_dir(root):\n    return Path(root) / 'state' / 'agent-inbox'\n"
         "def stamp_key(k):\n    return 'k-' + ''.join(c if c.isalnum() else '_' for c in k)\n"
+        "def family_key(m):\n    return m.split('-# fault=')[1]\n"
+        "def item_id(producer, family):\n    return producer + ' ' + family\n"
         "class Inbox:\n"
         "    def __init__(self, d):\n        self.d = Path(d)\n"
+        "    def items(self):\n"
+        "        p = self.d / 'items.json'\n"
+        "        return json.loads(p.read_text()) if p.exists() else {}\n"
+        "    def get(self, iid):\n        return self.items().get(iid)\n"
         "    def record(self, producer, sev, message):\n"
         "        self.d.mkdir(parents=True, exist_ok=True)\n"
         "        with open(self.d / 'calls.jsonl', 'a') as f:\n"
         "            f.write(json.dumps([producer, sev, message]) + '\\n')\n"
+        "        item = {'state': 'open', 'last_text': message}\n"
+        "        items = {**self.items(), item_id(producer, family_key(message)): item}\n"
+        "        (self.d / 'items.json').write_text(json.dumps(items))\n"
         "        return {'id': 'abcdef012345'}\n")
     home = tmp_path / "fleet" / "profiles" / "default"
     home.mkdir(parents=True)
@@ -133,6 +142,32 @@ def _inbox_calls(home: Path):
             thread.join(10)
     p = home.parents[1] / "state" / "agent-inbox" / "calls.jsonl"
     return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+def _inbox_items(home: Path) -> dict:
+    _inbox_calls(home)   # waits for the filing threads
+    return json.loads((home.parents[1] / "state" / "agent-inbox" / "items.json").read_text())
+
+
+def test_deadman_suppressions_are_one_item_per_session_naming_its_cards(tmp_path, monkeypatch):
+    """t_8a5b8d09: on 2026-12-31 one busy session filed four items in 12 minutes, one per waiting card."""
+    home = _fake_fleet_root(tmp_path)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
+    for card in CARDS[:2]:   # filed at once: neither name is lost
+        record_deadman_suppression("agent:main:x", card)
+    [(iid, item)] = _inbox_items(home).items()
+    assert all(card in item["last_text"] for card in CARDS[:2])
+    record_deadman_suppression("agent:main:y", CARDS[2])
+    items = _inbox_items(home)
+    assert len(items) == 2 and items.pop(iid) == item
+    [other] = items.values()
+    assert CARDS[2] in other["last_text"] and CARDS[0] not in other["last_text"]
+    # Triage resolved the item: the next one names only what was held back since.
+    path = home.parents[1] / "state" / "agent-inbox" / "items.json"
+    path.write_text(json.dumps({iid: {**item, "state": "resolved"}}))
+    record_deadman_suppression("agent:main:x", CARDS[3])
+    text = _inbox_items(home)[iid]["last_text"]
+    assert CARDS[3] in text and CARDS[0] not in text
 
 
 @pytest.mark.asyncio

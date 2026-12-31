@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import Any, Callable, Optional
 
 from agent.memory_provider import spawn_context_thread
@@ -71,13 +72,15 @@ class StoredRouteUnread(WakeRefused):
 
 
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
+_SUPPRESSED_CARDS = "Cards held back since this item opened: "
+_inbox_filing = threading.Lock()   # a text that adds to its open item: read and record are one step
 
 
-def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str]) -> None:
+def _file_in_agent_inbox(what: str, build_text: Callable[[Any, Any], str]) -> None:
     """File one agent-inbox item, on its own thread: the callers run on the event loop, and the library is loaded and
     the inbox read and written with plain file I/O (over 20 s on 2026-12-31, t_ab37987a). *build_text* gets the
-    library. Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate does; no fleet
-    root or any error only logs (fail open)."""
+    library and the inbox. Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate
+    does; no fleet root or any error only logs (fail open)."""
     def _file() -> None:
         try:
             from pathlib import Path
@@ -88,7 +91,9 @@ def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str]) -> None:
             if lib is None:
                 logger.warning("%s not filed: no agent inbox library", what)
                 return
-            item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", build_text(lib))
+            inbox = lib.Inbox(lib.inbox_dir(root))
+            with _inbox_filing:
+                item = inbox.record(WAKE_REFUSAL_PRODUCER, "warn", build_text(lib, inbox))
             logger.warning("%s: agent inbox item %s", what, item.get("id"))
         except Exception as exc:
             logger.warning("%s not filed in the agent inbox: %r", what, exc)
@@ -103,7 +108,7 @@ def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> N
     meta = getattr(event, "metadata", None) or {}
     what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
                                      meta.get("wake_sub"), meta.get("wake_name"), meta.get("card_id")) if v)
-    _file_in_agent_inbox(f"wake refused at cap for {session_key}", lambda lib: (
+    _file_in_agent_inbox(f"wake refused at cap for {session_key}", lambda lib, _inbox: (
         f"gateway: session {session_key} cannot take wakes: busy queue at cap ({depth}/{cap})\n"
         f"Refused a wake ({what}) with WakeNotAccepted; its sender retries, and every further wake "
         "is refused until the session's running turn drains the queue. The session is the fault, "
@@ -112,16 +117,28 @@ def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> N
 
 
 def record_deadman_suppression(session_key: str, card: str) -> None:
-    """File ONE agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
+    """File an agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
     wake is still waiting, unread, in the session's queue (t_fae510f4): the card has waited past
-    tier 2 and the session has taken no turn for it. The caller latches it per episode (the queued
-    slot); the fault key makes it one item per session and card."""
-    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", lambda lib: (
-        f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
-        "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
-        "The page was not queued again (it would only repeat that wake); the session is the fault: "
-        "its running turn has not drained the queue.\n"
-        f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued"))
+    tier 2 and the session has taken no turn for it. The caller latches it per card and episode (the
+    queued slot); the fault key makes it one item per session, so another card counts on the open
+    item, whose text names every card held back since it opened (t_8a5b8d09)."""
+    def _text(lib: Any, inbox: Any) -> str:
+        def render(cards: list[str]) -> str:
+            return (
+                f"gateway: review deadman tier 2 suppressed in session {session_key}\n"
+                f"{_SUPPRESSED_CARDS}{', '.join(cards)}\n"
+                "Each card's wake waited in this session's busy queue past tier 2 with no turn taken for it. "
+                "The page was not queued again (it would only repeat that wake); the session is the fault: "
+                "its running turn has not drained the queue.\n"
+                f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:deadman-suppressed-queued")
+
+        item = inbox.get(lib.item_id(WAKE_REFUSAL_PRODUCER, lib.family_key(render([card])))) or {}
+        earlier = "" if item.get("state") == "resolved" else item.get("last_text") or ""
+        named = next((line.removeprefix(_SUPPRESSED_CARDS).split(", ") for line in earlier.splitlines()
+                      if line.startswith(_SUPPRESSED_CARDS)), [])
+        return render(list(dict.fromkeys([*named, card])))
+
+    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", _text)
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
