@@ -166,6 +166,23 @@ def test_cli_names_the_pool_and_a_card_stored_on_a_bare_name_still_shows(kanban_
         assert tid in cli(f"list --status {status}" + (" --archived" if status == "archived" else ""))
 
 
+@pytest.mark.parametrize("bare, pool", BARE)
+def test_a_refused_model_edit_changes_nothing_else_on_the_card(kanban_home, capsys, bare, pool):
+    """``edit --worker-ok --model <refused>`` must not release an operator-only card on its old route."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="x", assignee="argus",
+                             model_override="claude-opus-5-5", provider_override=pool)
+        assert kb.set_no_worker(conn, tid, True, operator="apollo")
+        before = kb.get_task(conn, tid)
+        events = conn.execute("SELECT count(*) FROM task_events").fetchone()[0]
+    out = kc.run_slash(f"--board default edit {tid} --worker-ok --priority 7 --title y --model {bare}/claude-opus-5-5")
+    captured = capsys.readouterr()
+    assert f"pool provider {pool} " in (out or "") + captured.out + captured.err
+    with kb.connect() as conn:
+        assert kb.get_task(conn, tid) == before
+        assert conn.execute("SELECT count(*) FROM task_events").fetchone()[0] == events
+
+
 def test_a_home_that_defines_the_bare_name_keeps_it(kanban_home):
     (kanban_home / "config.yaml").write_text(
         "providers:\n  claude-apx: {base_url: 'http://127.0.0.1:9/v1', api_key: t}\n", encoding="utf-8")

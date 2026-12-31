@@ -19904,6 +19904,17 @@ def _release_claim_for_workspace_refusal(conn, task_id, result, reason, *, expec
     return True
 
 
+def check_task_model(model: Optional[str], force_model_reason: Optional[str] = None):
+    """``(model, provider, verdict)`` for :func:`set_task_model`; ``ValueError`` when refused. Writes nothing."""
+    from hermes_cli.model_policy import validate_route_provider, validate_worker_model
+
+    validate_route_provider(model, None)
+    resolved, provider = _resolve_stored_model_pair(model, None)
+    validate_route_provider(resolved, provider)
+    validate_worker_model(resolved)
+    return resolved, provider, _require_known_model(resolved, provider, force_model_reason=force_model_reason)
+
+
 @_home_session_guarded("set-model")
 def set_task_model(
     conn: sqlite3.Connection, task_id: str, model: Optional[str],
@@ -19918,27 +19929,16 @@ def set_task_model(
     NULL (clears the override). The DB layer does NOT interpret ``""`` —
     empty-string handling is a CLI concern.
 
-    This setter always writes BOTH columns in one statement, exactly like
-    :func:`set_model_override`. Writing ``model_override`` alone would leave
-    whatever ``provider_override`` the PREVIOUS model was pinned with, so
-    ``edit --model claude-opus-5`` on a card pinned to ``xai-oauth`` would
-    spawn that model against xAI — the exact mismatch this resolution exists
-    to prevent. It is also an illegal card state: every other writer here
-    rejects a ``provider_override`` without a ``model_override``.
+    Always writes BOTH columns, like :func:`set_model_override`: ``model_override``
+    alone would keep the PREVIOUS model's ``provider_override``, so ``edit --model
+    claude-opus-5`` on a card pinned to ``xai-oauth`` would spawn it against xAI. Every
+    other writer also rejects a ``provider_override`` without a ``model_override``.
 
     Returns the number of rows affected: a call against a nonexistent
     ``task_id`` returns ``0`` (never a silent success), so callers can tell
     a real write from a no-op.
     """
-    from hermes_cli.model_policy import validate_route_provider, validate_worker_model
-
-    validate_route_provider(model, None)
-    resolved_model, resolved_provider = _resolve_stored_model_pair(model, None)
-    validate_route_provider(resolved_model, resolved_provider)
-    validate_worker_model(resolved_model)
-    _verdict = _require_known_model(
-        resolved_model, resolved_provider, force_model_reason=force_model_reason,
-    )
+    resolved_model, resolved_provider, _verdict = check_task_model(model, force_model_reason)
     resolved_model = _store_slot(resolved_model, resolved_provider, force_model_reason)
     if not resolved_model:
         resolved_provider = None

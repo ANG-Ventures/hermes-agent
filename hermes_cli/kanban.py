@@ -4135,11 +4135,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     retired = _krr.refusal(body) if body is not None else None
-    # Before any independent edit (--priority etc.) commits: a refused body or fact must change nothing (Prism 7d7839735a85).
+    # Before any independent edit (--priority etc.) commits: a refused body, fact or model must change nothing (Prism 7d7839735a85).
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
     try:
         _close_on_main(body, "edit")
         _ksb.check_edit(started_by, owner_notices)
+        kb.check_task_model(model_override, getattr(args, "force_model", None))
     except ValueError as exc:
         return _err(str(exc), 2)
 
@@ -4233,8 +4234,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                   + (f" (subscription moved to {target.platform}:{target.chat_id})"
                      if target is not None else ""))
         if do_model:
-            # --clear-model writes NULL; --model X writes X literally. The
-            # None sentinel ("--model omitted") never reaches here.
+            # --clear-model writes NULL. The None sentinel ("--model omitted") never reaches here.
             new_model = None if clear_model else model_override
             try:
                 affected = kb.set_task_model(
