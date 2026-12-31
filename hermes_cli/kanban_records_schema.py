@@ -328,6 +328,7 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
+    ("task_events", "line_id", "line_id TEXT"),   # its journal line; NULL: from an older build, or not by _append_event
     ("tasks", "close_kind", "close_kind TEXT"),
     ("tasks", "assignee_actor", "assignee_actor TEXT"),
     ("tasks", "creator_actor", "creator_actor TEXT"),
