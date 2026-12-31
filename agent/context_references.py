@@ -655,7 +655,7 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None,
         return (allowed_root is None or is_within(path, allowed_root)
                 or any(is_within(path, root) for root in _composer_paste_roots()) or _agent_staged_path(path))
 
-    names = _link_names(named)
+    names = list(dict.fromkeys([*_link_names(named), resolved]))
     if any("XXXX" in one.name for one in names) and card_knob("mask_card_numbers_user_messages"):
         # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
         if not resolved.exists():

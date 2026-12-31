@@ -420,16 +420,16 @@ def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values:
     return _said_quoted(text, masked) if json_quoting else masked
 
 
-def _said_quoted(text: str, masked: str) -> str:
-    """*masked*, a copy of *text* of the same length, with each bare JSON number it hides quoted (``mask_card_numbers``)."""
-    if masked == text:
+def _said_quoted(text: str, masked: str, shown: str = "") -> str:
+    """*masked*, a copy of *text* of the same length, with each bare JSON number it hides quoted (``mask_card_numbers``).
+    *shown*: the copy to return instead, which hides more: digits of a number that goes on in another text, not quoted."""
+    shown = shown or masked
+    if shown == text:
         return text
-    if masked == mask_card_numbers(text, json_quoting=False, said=True):
-        return mask_card_numbers(text, said=True)
-    at = {i for i, ch in enumerate(text) if masked[i] != ch}
     spans = [(groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True, said=True)] + _values(text, said=True)
-    spans += [m.span() for m in re.finditer(r"\d+", text) if not at.isdisjoint(range(*m.span()))]
-    return _json_quoted(text, at, spans)
+    if masked != mask_card_numbers(text, json_quoting=False, said=True):
+        spans += [m.span() for m in re.finditer(r"\d+", text) if masked[m.start():m.end()] != m[0]]
+    return _json_quoted(text, {i for i, ch in enumerate(text) if shown[i] != ch}, spans)
 
 
 def _mask_beside(text: str, turn: str, all_values: bool) -> str:
@@ -882,8 +882,8 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     every = marks_every_value(words, numbers)
     typed: List[str] = []
     mask_card_numbers_in_content(content, lambda text: typed.append(text) or text)
-    hidden = hidden_across([mask_alike(t, words, numbers=numbers, all_values=every) for t in typed], numbers, typed)
-    pieces = map(_said_quoted, typed, hidden)
+    alone = [mask_alike(t, words, numbers=numbers, all_values=every) for t in typed]
+    pieces = map(_said_quoted, typed, alone, hidden_across(alone, numbers, typed))
     masked = mask_card_numbers_in_content(content, lambda _text: next(pieces))
     return masked if masked != content else content
 

@@ -778,6 +778,16 @@ def test_a_link_with_a_plain_name_is_judged_by_the_file_it_leads_to(tmp_path, ma
         assert not refused and found.name == f"{HIDDEN}.txt"
 
 
+def test_a_link_through_a_folder_that_is_gone_is_judged_by_the_file_it_leads_to(tmp_path):
+    """Prism cd3f9ed9dd04, round 2: ``resolve`` reads past the missing folder, the operating system does not."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / f"{HIDDEN}.txt").write_text("different")
+    (tmp_path / "latest.txt").symlink_to(f"staging/../{HIDDEN}.txt")
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path)
+
+
 def test_a_link_with_a_plain_name_is_judged_by_every_name_on_its_way(tmp_path):
     """Prism cd3f9ed9dd04."""
     from agent import context_references
