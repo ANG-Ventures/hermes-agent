@@ -5,6 +5,10 @@ import pytest
 
 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, delegated_child_context
 from terminal_backends import delegated_child_qos as qos
+from tests.agent import test_run_agent as _base
+from tests.agent.test_run_agent import _mock_assistant_msg, _mock_tool_call
+
+agent = _base.agent
 
 
 @pytest.fixture
@@ -203,12 +207,70 @@ def test_unreadable_key_keeps_the_background_tier(darwin, wake_path, helper_key)
     assert _started_by(CARD_EVENT, qos.background_prefix) == [qos.TASKPOLICY, "-b"]
 
 
-def test_a_helpers_tool_line_names_the_tier(darwin, wake_path, helper_key):
-    def notes():
-        return qos.tier_note("terminal"), qos.tier_note("read_file")
+def test_a_config_that_stops_parsing_puts_the_helper_back_in_the_background_tier(darwin, wake_path, helper_key):
+    from hermes_constants import get_hermes_home
 
-    assert _started_by(CARD_EVENT, notes) == (" tier=background", "")
+    def break_it():
+        before = qos.background_prefix()
+        (get_hermes_home() / "config.yaml").write_text("delegation: [", encoding="utf-8")
+        return before, qos.background_prefix(), qos.background_prefix()
+
     helper_key(True)
-    assert _started_by(CARD_EVENT, notes) == (" tier=normal", "")
-    with delegated_child_context("ordinary"):
-        assert notes() == ("", "")
+    background = [qos.TASKPOLICY, "-b"]
+    assert _started_by(CARD_EVENT, break_it) == ([], background, background)
+
+
+@pytest.mark.parametrize(("value", "lifted"), [
+    (True, True), ("on", True), (1, True), ({"enabled": False}, False), ([True], False), (2, False)])
+def test_only_a_recognised_true_scalar_lifts_the_tier(darwin, wake_path, helper_key, value, lifted):
+    helper_key(value)
+    assert _started_by(CARD_EVENT, qos.background_prefix) == ([] if lifted else [qos.TASKPOLICY, "-b"])
+
+
+@pytest.fixture
+def terminal_line(wake_path, helper_key, agent, monkeypatch, tmp_path, caplog):
+    """``run(execute, entry, command)``: the tier suffix on the completion line of one real ``terminal`` call."""
+    import json
+    import logging
+
+    policy = tmp_path / "taskpolicy"
+    policy.write_text('#!/bin/sh\nshift\nexec "$@"\n', encoding="utf-8")
+    policy.chmod(0o755)
+    monkeypatch.setattr(qos, "TASKPOLICY", str(policy))
+    monkeypatch.setattr(qos, "_IS_DARWIN", True)
+    agent.valid_tool_names = {"terminal"}
+
+    def run(execute, entry, command):
+        caplog.clear()
+        messages = []
+        call = _mock_tool_call(name="terminal", arguments=json.dumps({"command": command}), call_id="c1")
+        with caplog.at_level(logging.INFO, logger="agent.tool_executor"):
+            _started_by(entry, lambda: getattr(agent, execute)(
+                _mock_assistant_msg(content="", tool_calls=[call]), messages, "task-1"))
+        [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("tool terminal completed")]
+        return line.partition(" chars)")[2]
+
+    return run
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("execute", ["_execute_tool_calls_sequential", "_execute_tool_calls_concurrent"])
+def test_a_helpers_tool_line_names_the_tier_its_command_started_in(terminal_line, helper_key, monkeypatch, execute):
+    import shlex
+
+    from hermes_constants import get_hermes_home
+
+    path = get_hermes_home() / "config.yaml"
+
+    def flip_to(value):  # the command itself changes the key, after its own shell has started
+        helper_key(value)
+        after = path.read_text(encoding="utf-8")
+        helper_key(not value)
+        return f"printf %s {shlex.quote(after)} > {shlex.quote(str(path))}"
+
+    assert terminal_line(execute, CARD_EVENT, flip_to(True)) == " tier=background"
+    assert terminal_line(execute, CARD_EVENT, flip_to(False)) == " tier=normal"
+    assert terminal_line(execute, SESSION_ASK, "true") == ""
+    # An SSH backend starts no local shell under the prefix.
+    monkeypatch.setattr("tools.calls.handle_function_call", lambda *a, **kw: '{"output": "", "exit_code": 0}')
+    assert terminal_line(execute, CARD_EVENT, "true") == ""

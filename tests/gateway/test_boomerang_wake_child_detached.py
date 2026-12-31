@@ -441,8 +441,8 @@ def test_a_wake_childs_own_turn_runs_its_commands_at_normal_priority_with_the_ke
     """t_a915cd39: the mark crosses every thread between the wake's dispatch and the child's own turn."""
     from terminal_backends import delegated_child_qos as qos
 
-    env["monkeypatch"].setattr("gateway.kanban_wake_child_route._delegation_cfg",
-                               lambda: {"boomerang": {"wake_child": {"normal_priority": True}}})
+    env["monkeypatch"].setattr(
+        qos, "load_config_readonly", lambda: {"delegation": {"boomerang": {"wake_child": {"normal_priority": True}}}})
     env["monkeypatch"].setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     env["monkeypatch"].setattr(qos, "_IS_DARWIN", True)
     env["monkeypatch"].setattr(qos.os, "access", lambda path, mode: True)
