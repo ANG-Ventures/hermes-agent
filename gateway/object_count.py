@@ -73,6 +73,7 @@ class ObjectCounter:
 
     def __init__(self, every_s: float) -> None:
         self._every_s, self._stopped = every_s, threading.Event()
+        # health: allow HX012 -- counts the whole process and reads no profile state
         threading.Thread(target=self._run, name="object-count", daemon=True).start()
 
     def stop(self) -> None:

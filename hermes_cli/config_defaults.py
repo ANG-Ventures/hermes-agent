@@ -3074,9 +3074,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # twice and launchd relaunched into a 12-minute boot. When
         # load1 > max(liveness_starvation_load_factor * ncpu, an absolute
         # floor), the watchdog logs PHASE=liveness_starved and HOLDS instead of
-        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of
-        # continuous starvation with no successful probe it exits 75 anyway with
-        # PHASE=liveness_starved_giveup.
+        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of continuous
+        # starvation with no successful probe it exits 75 anyway with PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
         "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
