@@ -326,25 +326,30 @@ def _alter(c, db, source, target, changed, where, **new):
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, parent, sources, by, proof, *, local, replay, changed):
-    """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
+def _stack(c, parent, sources, by, proof, *, repo, local, replay, changed):
+    """The links of a ``#N@sha`` line, for the card's PRs in ``repo``, the parent's: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
-    unclear = _unclear(parent[0], sources)
+    target = _key(repo, parent[2])
     for child in sources:
-        target = _key(parent[1] or child[0], parent[2])
         if child[0] != target[0] or child == target:
             continue
         if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
-        elif not unclear:
+        else:
             yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
 
 
-def _unclear(value, sources):
-    """A number without a repo, on a card with PRs in more than one: nothing says which repo's PR it names."""
-    return value.startswith('#') and len({repo for repo, _ in sources}) > 1
+def _had(c, tid, at):
+    """The PRs the card can have had at ``at``, or when it got its first one if that was later. A hand-back is recorded
+    at its end, so its PR counts from the start of its run: too many here only leaves a line unread."""
+    rows = c.execute("""SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at))
+                        FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id
+                        WHERE p.task_id=? AND p.role='implements' AND (p.ended_at IS NULL OR p.ended_at>=?)""",
+                     (tid, at)).fetchall()
+    at = max(at, min((row[2] for row in rows), default=at))
+    return {(row[0], row[1]) for row in rows if row[3] <= at}
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -352,27 +357,35 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     made, replay = [], None if said_at is None else (tid, said_at)
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
+    # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
+    had = set(sources) if said_at is None else _had(c, tid, said_at)
+    repos = {repo for repo, _ in had}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
             _missing_owner(tid)
             continue
+        if value.startswith('#') and len(repos) != 1:   # nothing says whose number it is: neither make nor end a link
+            continue
+        repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, replay=replay,
-                           changed=changed)
+            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, repo=repo or parent[1], local=local,
+                           replay=replay, changed=changed)
             continue
         try:
             if len(parts) == 2:
                 source, target = map(_pr_key, parts)
                 if proof != 'operator' and source not in sources:
                     continue
-            elif len(parts) == 1 and not _unclear(value, sources):
+            elif len(parts) == 1:
+                target = _pr_key((repo or '') + value)
                 # The card may have been given the parent, too, since the line was written.
-                pairs = [(s, _pr_key(s[0] + value if value.startswith('#') else value)) for s in sources]
-                pairs = [(child, parent) for child, parent in pairs if child != parent]
-                if len(pairs) != 1:
+                children = [s for s in sources if s != target and repo in (None, s[0])]
+                if len(children) > 1:
+                    children = [s for s in children if s in had]
+                if len(children) != 1:
                     continue
-                source, target = pairs[0]
+                source = children[0]
             else:
                 continue
         except ValueError:   # not a declaration

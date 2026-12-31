@@ -889,6 +889,17 @@ def test_a_bare_number_names_no_pr_of_another_repo(home, monkeypatch, line, firs
         assert [tuple(r) for r in c.execute('SELECT repo, number, to_number FROM pr_links')] == first
 
 
+def test_a_bare_number_ends_no_wait_of_another_repo(home, monkeypatch):
+    """cbc650c35eeb: with PRs in two repos nothing says whose #12 the second line names."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#12@{SHA}', run_id=run)
+        for ref in (f'{REPO}#12', 'x/other#20'):   # given while the links were off
+            prs.krp._link(c, tid, prs.krp._one_ref(ref), role='implements', source='opened')
+        kb.add_comment(c, tid, 'builder', f'stacked-on: #12@{"b" * 40}', run_id=run)
+        assert _live(c) == [(11, 12)]
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
     """43eebeca19dc"""

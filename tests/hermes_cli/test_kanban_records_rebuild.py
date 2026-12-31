@@ -1527,3 +1527,36 @@ def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
         state._link(c, ('ang-ventures/hermes-agent', 11), ('ang-ventures/hermes-agent', 12), 'apollo', 'operator')
     assert rebuild('--undo', '--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof,ended_at FROM pr_links')] == [(None, 'apollo', 'operator', None)]
+
+
+@pytest.mark.parametrize('line', ['lands-after: #7', f'stacked-on: #7@{A}'])
+@pytest.mark.parametrize('case, waits', [('second repo later', True), ('first PR later', True), ('one hand-back', False),
+                                         ('second repo in this run', False), ('first PR merged', False)])
+def test_rebuild_reads_a_bare_number_by_the_repo_the_card_had_then(board, monkeypatch, line, case, waits):
+    """6a50891da8b2: the line is about the card's one PR of then; the card was given a PR in another repo since."""
+    c, tid = board
+    second = 'ANG-Ventures/hermes-home#20'
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {
+        'state': 'MERGED' if case == 'first PR merged' and number == 11 else 'OPEN'})
+    if case == 'one hand-back':
+        ran(c, tid, 1, own_prs=[PR, second])
+    else:
+        ran(c, tid, 20 if case == 'first PR later' else 1, own_prs=[PR])
+        ran(c, tid, 5 if case == 'second repo in this run' else 30, own_prs=[second])
+    post(c, tid, line)   # at 10
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert c.execute('SELECT count(*) FROM card_prs').fetchone()[0] == 2
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links')] == (
+            [('ang-ventures/hermes-agent', 11, 'ang-ventures/hermes-agent', 7)] if waits else [])
+
+
+@pytest.mark.parametrize('second', [PR[:-2] + '13', 'ANG-Ventures/hermes-home#20'])
+def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(board, monkeypatch, second):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 30, own_prs=[second])
+    post(c, tid, f'lands-after: {PR[:-3]}#7')
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT repo,number,to_number FROM pr_links')] == [('ang-ventures/hermes-agent', 11, 7)]
