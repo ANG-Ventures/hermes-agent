@@ -1137,6 +1137,30 @@ def test_a_files_note_a_locked_file_refused_is_written_with_its_event(tmp_path):
     assert Buffer(path=tmp_path / "holder.db").file("abc") == "/cache/notes.png"
 
 
+def test_a_files_note_written_after_a_refused_one_is_the_one_kept(tmp_path):
+    """A note the locked file refused stayed owed after a later note for that file was written: the owed path
+    was the one read, and the next event wrote it over the later one."""
+    buffer = Buffer(path=tmp_path / "holder.db")
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    buffer.note_file("abc", "/cache/old.png")
+    other.execute("ROLLBACK")
+    other.close()
+    buffer.note_file("abc", "/cache/new.png")
+    assert buffer.file("abc") == "/cache/new.png"
+    buffer.add(("discord", "1", "13"), {"source": {"chat_id": "13"}})
+    assert Buffer(path=tmp_path / "holder.db").file("abc") == "/cache/new.png"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_takes_the_place_of_its_own_cut_beginning_not_of_one_it_begins_with(host):
+    """Two cut replies in one chat, the earlier the start of the later. The later reply, sent whole, removed
+    the earlier one's beginning and left its own."""
+    host._cut_beginnings[CHAT] = {"1": "Done.", "2": "Done. More details."}
+    assert host._cut_beginning_of(CHAT, "Done. More details.") == "2"
+    assert host._cut_beginning_of(CHAT, "Done.\n(a line more)") == "1"
+
+
 @pytest.mark.asyncio
 async def test_an_archived_threads_receipt_is_posted_only_in_a_chat_of_ours(held, server, caplog):
     """The adapter posts it in the thread's parent, which the holder's check of the send did not see."""

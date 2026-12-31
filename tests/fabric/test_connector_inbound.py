@@ -1035,3 +1035,43 @@ async def test_a_caught_bearer_opens_no_link_and_does_not_take_the_gateways(serv
                 refused = await asyncio.wait_for(ws.receive(), 15)
                 assert challenge["type"] == "link_challenge" and ws.close_code == 4401, refused
     assert server.link_for(HOST) is real and not real.ws.closed
+
+
+def _twin_alarm(adapter, monkeypatch, tmp_path):
+    """A holder on a clock of the test's own; the keys it pages for."""
+    from fabric.connector import holder
+
+    pages, now = [], [1000.0]
+    monkeypatch.setattr(holder, "_page_until_taken", lambda key, _text: pages.append(key) or asyncio.sleep(0))
+    monkeypatch.setattr(holder, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    made = DiscordHolder(adapter(), HolderSettings("http://127.0.0.1:1", "999", HOST), SECRET,
+                         Buffer(path=tmp_path / "holder-999.db"))
+    link = SimpleNamespace(name="a link")
+    return pages, now, lambda: made._on_link_replaced(link, link)
+
+
+@pytest.mark.asyncio
+async def test_two_gateways_with_one_identity_are_paged_for_each_hour_at_the_slowest_they_redial(
+        adapter, monkeypatch, tmp_path):
+    """Each twin dials again only after the other took its link, and waits up to ``HOLDER_REDIAL_MAX_S``. The
+    alarm's count fits its window when every one of those waits is the longest there is."""
+    from gateway.relay.holder_switch import HOLDER_REDIAL_MAX_S
+
+    pages, now, taken_over = _twin_alarm(adapter, monkeypatch, tmp_path)
+    while now[0] < 1000.0 + 3 * 3600:
+        taken_over()
+        now[0] += HOLDER_REDIAL_MAX_S
+        await asyncio.sleep(0)  # the page is made
+        if now[0] == 1060.0:
+            assert len(pages) == 1
+    assert len(set(pages)) >= 3
+
+
+@pytest.mark.asyncio
+async def test_one_gateway_whose_link_stalls_again_and_again_is_not_paged_for(adapter, monkeypatch, tmp_path):
+    pages, now, taken_over = _twin_alarm(adapter, monkeypatch, tmp_path)
+    for _ in range(100):  # it dials over a link the holder has open still, every 20 s
+        taken_over()
+        now[0] += 20
+        await asyncio.sleep(0)
+    assert pages == []

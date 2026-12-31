@@ -188,8 +188,10 @@ class SendOnce:
         posted or not. Another reply to that chat (another turn's, a notice) is not that reply and takes none."""
         noted, reply = self._cut_beginnings.get(str(chat_id), {}), _whole(content)
         # The whole text, not how it starts: another turn's reply with the same opening removed this one's
-        # beginning. The reply sent whole may carry a line more at its end than the edit had.
-        message_id = next((one for one, whole in noted.items() if whole and reply.startswith(whole)), None)
+        # beginning. The reply sent whole may carry a line more at its end than the edit had: of two noted
+        # replies where one begins with the other, the longer is the nearer.
+        message_id = max((one for one, whole in noted.items() if whole and reply.startswith(whole)),
+                         key=lambda one: len(noted[one]), default=None)
         if message_id is not None:
             del noted[message_id]
             if not noted:

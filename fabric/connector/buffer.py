@@ -214,6 +214,7 @@ class Buffer:
         try:
             with self._db:
                 self._db.execute("INSERT OR REPLACE INTO file VALUES (?, ?, ?)", (media_id, path, time.time()))
+            self._files_owed.pop(media_id, None)  # an earlier note of it the file refused: this one is the later
         except sqlite3.OperationalError:
             self._files_owed[media_id] = path
         finally:
