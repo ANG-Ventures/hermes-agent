@@ -33,6 +33,7 @@ from typing import Any, Callable, NamedTuple, TypeVar
 from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.memory_manager import group_capture_off
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
+from gateway import written
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
@@ -134,6 +135,7 @@ def mark_merged(target: Any, *others: Any) -> None:
     """``target`` absorbed ``others`` (text or media batching): its record no longer names one message, and its
     ``_said`` is that of the batch. Rebinds a fresh ``metadata`` dict, so a shallow copy's source
     event keeps its own record."""
+    target._written = written.merged(target, others)
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged = True
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))

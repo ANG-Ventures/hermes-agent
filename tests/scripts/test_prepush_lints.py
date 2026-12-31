@@ -7,12 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from tests.scripts.test_code_health_cli import REPO, _add_engine, _commit, _env, _git, _init, _load_checker, _write
 
+_TMP = tempfile.gettempdir()
 _KEY = "def same(task_id, other):\n    return task_id.lower() == other\n"
 _BAD_SHEBANG = "#!/bin/" + "bash\n"  # split: the shebang guard reads this file too
 _EXTRA = ("scripts/prepush-lints.py", "scripts/check_identifier_key_compare.py")
@@ -93,6 +95,23 @@ def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
     ("board: a.py::f: write x5 > allowed 3 (w)", "board: a.py::f: write x4 > allowed 3 (w)", True),
     ("board: a.py::f: write x4 > allowed 3 (w)", "board: a.py::f: write x5 > allowed 3 (w)", False),
     ("a.py: 4 hit(s), baseline allows 2: new", "a.py: 3 hit(s), baseline allows 2: new", True),
+    ("a.py:3,9: f: 3 ungated ssh spawns > allowlisted 1 (a NEW site)", "a.py:3: f: 2 ungated ssh spawns > allowlisted 1 (a NEW site)", True),
+    ("a.py:3: f: 2 ungated ssh spawns > allowlisted 1 (a NEW site)", "a.py:3,9: f: 3 ungated ssh spawns > allowlisted 1 (a NEW site)", False),
+    ("a.py:3,9: f: ungated ssh spawn (2x) not via x", "a.py:3: f: ungated ssh spawn (1x) not via x", True),
+    ("a.py:3: f: ungated ssh spawn (1x) not via x", "a.py:4,9: f: ungated ssh spawn (2x) not via x", False),
+    ("  a.py: 3 new host-load comparison(s), not in the baseline", "  a.py: 2 new host-load comparison(s), not in the baseline", True),
+    # a row above what its file has: further off is new, nearer is not
+    ("  a.py: 1 host-load comparisons, baseline 3 (lower it)", "  a.py: 2 host-load comparisons, baseline 3 (lower it)", True),
+    ("  a.py: 2 host-load comparisons, baseline 3 (lower it)", "  a.py: 1 host-load comparisons, baseline 3 (lower it)", False),
+    ("a.py: f ssh: row is stale (count 3, 1 ungated now): x", "a.py: f ssh: row is stale (count 3, 2 ungated now): x", True),
+    ("a.py: f ssh: row is stale (count 3, 2 ungated now): x", "a.py: f ssh: row is stale (count 3, 1 ungated now): x", False),
+    # the random names a self-test makes are not the finding
+    (f"FAIL {_TMP}/lint-ab12cd34/x.sh: denied", f"FAIL {_TMP}/lint-zz98yy76/x.sh: denied", False),
+    (f"FAIL {_TMP}/hermes-check-slice-ab12/a.py: x", f"FAIL {_TMP}/hermes-check-slice-zz98/b.py: x", True),
+    (f"FAIL '/private{_TMP}/lint-ab12cd34/x.sh': denied", f"FAIL '/private{_TMP}/lint-zz98yy76/x.sh': denied", False),
+    # a directory of the repository with the temp directory's name is not the temp directory
+    (f"  scripts{_TMP}/new.py: 1 new host-load comparison(s)", f"  scripts{_TMP}/old.py: 1 new host-load comparison(s)", True),
+    ("  scripts/tmp/new.py: 1 new host-load comparison(s)", "  scripts/tmp/old.py: 1 new host-load comparison(s)", True),
     # advice a cleanup sets off is not a finding
     ("FAIL b.py: x\nnote: a.py: 2 < baseline 3; lower the row", "FAIL b.py: x", False),
     ("b.py:1: x\nadvisory: a.py: baseline says 3, now 2: shrink", "b.py:1: x", False),

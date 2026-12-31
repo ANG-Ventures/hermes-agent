@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import gc
 import re
+import weakref
 
 import pytest
 
@@ -54,7 +55,23 @@ async def _ends_with_all_of(leave, reply, transport):
 _AT_ONCE = 24  # a batch has to end within the 60 s one test may take
 
 
-_BATCH = contextvars.ContextVar("batch", default=None)  # a task inherits it from the one that started it
+_BATCH = contextvars.ContextVar("batch", default=None)  # its tasks; one inherits it from the task that started it
+
+
+def _note_what_a_batch_starts(loop):
+    """Python 3.11 has no ``Task.get_context``, so each task is noted as it starts. This stays on the test's own loop:
+    taking it off when one batch ends could blind another that is still running."""
+    make = loop.get_task_factory() or (lambda loop, coro, **options: asyncio.Task(coro, loop=loop, **options))
+
+    def start(loop, coro, **options):
+        task = make(loop, coro, **options)
+        context = options.get("context")
+        batch = _BATCH.get() if context is None else context.get(_BATCH)
+        if batch is not None:
+            batch.add(task)
+        return task
+
+    loop.set_task_factory(start)
 
 
 def _collect(task):
@@ -66,7 +83,8 @@ def _collect(task):
 async def _side_by_side(rows: list, limit: float) -> list:
     """What each row raised, or None. A row still running at ``limit`` has failed, whatever its cancel then does: a
     cancelled stream publishes its held text and ends normally, so ``asyncio.wait_for`` would pass that row."""
-    batch = object()
+    batch = weakref.WeakSet()
+    _note_what_a_batch_starts(asyncio.get_running_loop())
     outside = _BATCH.set(batch)
     tasks = [asyncio.create_task(row) for row in rows]
     _BATCH.reset(outside)
@@ -75,7 +93,7 @@ async def _side_by_side(rows: list, limit: float) -> list:
     try:
         _, late = await asyncio.wait(tasks, timeout=limit)
     finally:  # the late rows, and any stream a failed row left running
-        if left := {task for task in asyncio.all_tasks() if task.get_context().get(_BATCH) is batch}:
+        if left := {task for task in asyncio.all_tasks() if task in batch}:
             for task in left:
                 task.add_done_callback(_collect)
                 task.cancel()

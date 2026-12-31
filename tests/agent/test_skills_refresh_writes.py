@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import prompt_builder as pb, skills_refresh
+from agent import prompt_builder as pb, skill_utils, skills_refresh
 from agent.system_prompt import _skills_prompt
 from tests.tools.test_skill_search import _write_skill
 from tools import skill_manager_tool
@@ -226,6 +226,21 @@ def test_a_skill_written_inside_another_shows_at_once(shared):
     for description in ("Use for child tasks.", "Use for other child tasks."):
         _manage("write_file", "ops-1", file_path="child/SKILL.md", file_content=_content("child", description))
         assert f"child: {description}" in _index()
+
+
+def test_an_edit_beside_a_skill_for_another_environment_keeps_it_hidden(shared, monkeypatch):
+    """After a restart the local rows come from the disk snapshot, and an edit reads only the edited one again."""
+    monkeypatch.setitem(skill_utils._ENV_DETECT_CACHE, "docker", False)
+    home = pb.get_hermes_home()
+    _manage("create", "boxed", content="---\nname: boxed\ndescription: Use in a box.\nenvironments: [docker]\n---\n\nSteps.\n")
+    assert "boxed" not in _from_scratch()
+    skills_refresh.clear()
+    pb.clear_skills_system_prompt_cache()
+    assert (home / ".skills_prompt_snapshot.json").exists()
+    assert "boxed" not in _index()
+    _manage("edit", "local-notes", content=_content("local-notes", "Use when taking notes."))
+    kept = _index()
+    assert "local-notes: Use when taking notes." in kept and "boxed" not in kept
 
 
 def test_a_header_no_row_can_be_made_of_costs_only_that_skill(shared):

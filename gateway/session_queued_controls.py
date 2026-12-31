@@ -72,7 +72,7 @@ def queued_controls(authority, row):
     text = payload.get('text')
     # Desktop sends its batch-clarification preference with plain input. Other per-turn
     # fields (model override, API text, author) must still travel as a whole turn.
-    cli = payload.get('cli_turn_v1', {})
+    cli = {k: v for k, v in payload.get('cli_turn_v1', {}).items() if k != 'host_prompt'}
     if (row.get('status') != 'queued' or set(payload) - _TEXT_ONLY - {'cli_turn_v1'}
             or cli not in ({}, {'clarify_batch': True}) or not isinstance(text, str) or not text.strip()
             or (payload.get('display_v1') or {}).get('kind') == 'hidden'
