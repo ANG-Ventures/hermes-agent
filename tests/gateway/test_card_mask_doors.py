@@ -508,6 +508,22 @@ def test_a_spooled_file_that_is_gone_is_not_replaced_by_another(tmp_path):
         assert inbound_record.spooled_file(failed) == failed and not Path(failed).exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_a_queued_file_reference_never_opens_another_file(tmp_path, masking):
+    """Prism bd0a31d1e1ab: another file already has the name the mask gives the one he meant."""
+    from agent.context_references import preprocess_context_references_async as expand
+    (tmp_path / f"{VISA}.txt").write_text("the one he meant")
+    (tmp_path / f"{HIDDEN}.txt").write_text("another")
+    with _setting(masking):
+        queued = inbound_record.row_content(f"read @file:{VISA}.txt")
+        seen = (await expand(queued, cwd=tmp_path, context_length=100_000)).message
+        assert "another" not in seen.replace("another file has", "") and ("the one he meant" in seen) is not masking
+        assert not masking or "rename one of them" in seen
+        (tmp_path / f"{HIDDEN}.txt").write_text("the one he meant")   # a masked copy of it
+        assert "the one he meant" in (await expand(queued, cwd=tmp_path, context_length=100_000)).message
+
+
 @pytest.mark.parametrize("then, now", [(True, False), (False, True), (True, True), (False, False)])
 @pytest.mark.parametrize("prompt, name, mime", [
     (CARD, "note.txt", "text/plain"), ("read", f"{VISA}.txt", "text/plain"), ("see", f"receipt.{VISA}", "image/png")],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import filecmp
 import inspect
 import json
 import mimetypes
@@ -646,10 +647,13 @@ def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None) -
     if is_nt_namespace_path(target):  # raw-string check: resolving such a path is the NTLM-leak trigger
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
     resolved = (cwd / Path(os.path.expanduser(target))).resolve()  # `/` keeps an absolute target as-is
-    if not resolved.exists():   # a file that has the name as written is the one meant: a masked copy has such a name too
-        from agent.redact_cards import behind_card_mask, card_knob
-        if card_knob("mask_card_numbers_user_messages"):   # a queued message is stored masked (t_b2d9e239)
-            resolved = behind_card_mask(resolved).resolve()
+    from agent.redact_cards import all_behind_card_mask, card_knob
+    if (behind := all_behind_card_mask(resolved)) and card_knob("mask_card_numbers_user_messages"):
+        # A queued message is stored masked (t_b2d9e239). A masked copy has the name as written, and the bytes of its first.
+        if not resolved.exists():
+            resolved = behind[0].resolve() if len(behind) == 1 else resolved
+        elif not all(one.is_file() and resolved.is_file() and filecmp.cmp(one, resolved, shallow=False) for one in behind):
+            raise ValueError("another file has the same name once the card number in it is hidden; rename one of them")
     if (
         allowed_root is not None
         and not is_within(resolved, allowed_root)
