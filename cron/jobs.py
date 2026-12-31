@@ -6616,7 +6616,12 @@ def _record_run_outcome(
         # failure_streak, erasing the only job-level trace that a run ever failed, so a monitor
         # sampling jobs.json sees a permanently green job. last_failure survives success (latest
         # failure wins); the recency window is the consumer's call.
-        job["last_failure"] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
+        older = job.get("last_failure")
+        stamp: dict[str, Any] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
+        if status == "unknown" and isinstance(older, dict):
+            # Provisional: correct_counted_run_outcome gives the older stamp back if the run did not fail.
+            stamp["older"] = {k: v for k, v in older.items() if k != "older"}
+        job["last_failure"] = stamp
     if delivery_failed or not (silent or status == "delivery_queued"):  # no send finished yet
         job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
@@ -6794,8 +6799,10 @@ def correct_counted_run_outcome(
     """Replace the outcome of a run ``mark_job_run`` ALREADY counted (restart recovery wrote it as
     ``unknown``/interrupted) with the run's real outcome (t_854cd586). Only status, error and
     streak fields change: ``repeat.completed``, ``next_run_at`` and the claims were advanced by
-    that first call and must not advance twice. The failure the first call counted is undone."""
+    that first call and must not advance twice. The failure the first call counted is undone; a declared
+    findings exit is not one (``_record_run_outcome``), so it counts none in its place."""
     def apply(jobs, _i, job):
+        failed = not success and not is_declared_findings_exit(job, error)
         prior_failure = job.get("last_status") not in ("ok", "delivery_failed")
         streak = int(job.get("failure_streak") or 0)
         if prior_failure and streak > 0:
@@ -6803,12 +6810,13 @@ def correct_counted_run_outcome(
         # The sticky last_failure stamp (#118354) of that first call goes with it; an older run's stays.
         stamp = job.get("last_failure")
         if prior_failure and isinstance(stamp, dict) and stamp.get("at") == job.get("last_run_at"):
-            job["last_failure"] = None if success else {"at": last_run_at, "detail": persisted_error(error) or "run failed"}
+            real = {"at": last_run_at, "detail": persisted_error(error) or "run failed"}
+            job["last_failure"] = real if failed else stamp.get("older")
         job["last_run_at"] = last_run_at
         job["last_status"] = "ok" if success else "error"
         job["last_error"] = None if success else persisted_error(error)
         job["error_repeat_streak"] = 0 if success else 1
-        job["failure_streak"] = 0 if success else streak + 1
+        job["failure_streak"] = streak + 1 if failed else 0
         run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)

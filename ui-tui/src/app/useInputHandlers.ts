@@ -271,7 +271,7 @@ function handleLeadKeys(
       key,
       suggestion,
       o.cState.completions.length > 0,
-      o.cActions.setInput,
+      o.cActions.setUntypedInput,
       composer.liveInputRef?.current
     ) || handleEscBacktrack(o)
   )
