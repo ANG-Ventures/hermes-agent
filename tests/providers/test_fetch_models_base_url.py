@@ -5,6 +5,8 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from providers.base import ProviderProfile
 
 
@@ -212,3 +214,17 @@ def test_profiles_without_model_listing_never_hit_the_network():
         for profile in flagged:
             assert profile.fetch_models(api_key="k", base_url=profile.base_url) is None, profile.name
     opener.assert_not_called()
+
+
+@pytest.mark.parametrize("api_mode, base, caller_base, want", [
+    # The Messages client posts to ``{base}/v1/messages``; the list is beside it.
+    ("anthropic_messages", "https://h.test/anthropic", None, "https://h.test/anthropic/v1/models"),
+    ("anthropic_messages", "https://h.test/anthropic/v1/", None, "https://h.test/anthropic/v1/models"),
+    ("anthropic_messages", "https://h.test/anthropic", "https://proxy.test/x/", "https://proxy.test/x/v1/models"),
+    ("chat_completions", "https://h.test/api", None, "https://h.test/api/models"),
+])
+def test_listing_url_follows_the_wire_of_the_profile(api_mode, base, caller_base, want):
+    profile = ProviderProfile(name="test", api_mode=api_mode, base_url=base)
+    with patch("agent.fork_ext.lane_door.urlopen", side_effect=OSError) as opener:
+        assert profile.fetch_models(api_key="k", base_url=caller_base) is None
+    assert opener.call_args.args[0].full_url == want
