@@ -482,8 +482,7 @@ def _jobs_lock():
                 # sibling may be writing; refuse) from "this platform has no flock backend" (nothing
                 # to take; the #80624 shrink-merge is the only cross-process guard and stays in force).
                 _jobs_lock_state.no_backend = acquired is None
-                named = bool(acquired) and fcntl is not None
-                if named:
+                if acquired and lock_fd is not None and fcntl is not None:
                     jobs_lock_holder.write_record(lock_fd.fileno(), sys._getframe(1))
                 # §5.2 wait probe (cron script runner S1): how long this section waited for both
                 # locks, labelled by the function that entered it. Never raises.
@@ -498,9 +497,9 @@ def _jobs_lock():
                     with override_scope_read(fresh=True), _rs.one_connection():
                         yield
                 finally:
-                    if named:
-                        jobs_lock_holder.clear_record(lock_fd.fileno())
                     if lock_fd is not None:
+                        if fcntl is not None:
+                            jobs_lock_holder.clear_record(lock_fd.fileno())
                         _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
