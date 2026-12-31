@@ -407,8 +407,8 @@ def link_declared(c, tid):
         return
 
     def lines():
-        return c.execute("SELECT * FROM task_comments WHERE task_id=? AND (body LIKE '%lands-after:%' OR "
-                         "body LIKE '%stacked-on:%') ORDER BY id", (tid,)).fetchall()
+        return c.execute("SELECT * FROM task_comments WHERE task_id=? AND (instr(lower(body), 'lands-after:') "
+                         "OR instr(lower(body), 'stacked-on:')) ORDER BY id", (tid,)).fetchall()
 
     def declared():
         from hermes_cli.kanban_records_rebuild import _author
