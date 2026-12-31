@@ -361,6 +361,51 @@ async def test_a_source_deleted_while_its_fork_is_written_leaves_the_fork_whole(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["retried", "cleared", "replaced"])
+async def test_a_source_that_loses_messages_while_its_fork_is_written_leaves_the_fork_its_files(adapter, session_db, monkeypatch, lost):
+    seed_session(session_db, "src", "api_server")
+    digest = "a" * 64
+    archive = session_db.scope.profile_dir / "cache" / "spillover" / "heron.txt"
+    image = native_inputs_root() / digest / "heron.png"
+    for file in (archive, image):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("kept")
+    session_db.admissions.record_retired_media([{"path": str(image), "sha256": digest, "size": 4}])
+    said = [*(f"line {n}" for n in range(6)), f"output in {archive}", f"It is saved at: {image}"]
+    said_rows = [NewMessage(role="user", content=text) for text in said]
+    session_db.messages.replace_transcript("src", said_rows, ReplaceMode.DESTRUCTIVE)
+
+    def drop_and_collect():
+        while session_db.maintenance.drop_deleted_rows(budget_s=60) is False:
+            pass
+        collect_retired_media(session_db, session_db.scope.profile_dir)
+
+    def between_two_steps(_seconds, done=[]):
+        if not done:
+            done.append(1)
+            if lost == "retried":
+                session_db.messages.replace_transcript("src", said_rows[:6], ReplaceMode.PRESERVE_EXISTING_ARCHIVE)
+            elif lost == "cleared":
+                session_db.messages.clear_transcript("src")
+            else:
+                session_db.messages.replace_transcript("src", [NewMessage(role="user", content="new")], ReplaceMode.DESTRUCTIVE)
+        drop_and_collect()
+    monkeypatch.setattr(stepped_create, "STEP_S", 0)
+    monkeypatch.setattr(stepped_create, "time", SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=between_two_steps))
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        assert (await cli.post("/api/sessions/src/fork", json={"id": "fk"})).status == 201
+    drop_and_collect()
+    assert [row.content for row in session_db.messages.read_transcript("fk")] == said
+    assert (archive.exists(), image.exists()) == (True, True)
+    # What the source lost waited for the copy only: it is gone now, and the files go with the fork.
+    assert raw_holder(session_db)._execute_write(lambda conn: conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id NOT IN (SELECT id FROM sessions)").fetchone()[0]) == 0
+    session_db.sessions.delete("fk", media_root=str(get_hermes_home() / "media"))
+    drop_and_collect()
+    assert (archive.exists(), image.exists()) == (False, False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("before_the_read", [True, False])
 async def test_a_source_deleted_around_the_read_of_its_messages(adapter, session_db, monkeypatch, before_the_read):
     session_db.sessions.create(NewSession(session_id="src", source="api_server", cwd="/work/heron/sub", git_repo_root="/work/heron"))
