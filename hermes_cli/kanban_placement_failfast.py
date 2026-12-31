@@ -180,8 +180,7 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                 # A reviewer run goes back to the review queue, never to ready (#1963 Prism).
                 back_to = kb._retry_status_for_run(conn, task_id, int(run_id))
                 conn.execute(
-                    "UPDATE tasks SET status = ?, body = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL WHERE id = ? AND current_run_id = ?",
+                    "UPDATE tasks SET status = ?, body = ? WHERE id = ? AND current_run_id = ?",
                     (back_to, body, task_id, int(run_id)))
                 if not rows_only:
                     kb.sync_body(conn, task_id, body)
