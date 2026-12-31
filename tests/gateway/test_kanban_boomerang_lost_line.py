@@ -160,8 +160,8 @@ def test_another_wake_of_the_card_never_removes_the_line(env, monkeypatch, lost,
     assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout){says}"]
 
 
-def _starts_a_turn(runner, event, api_calls):
-    """The real start of a turn on *event* in an idle session; its agent run ends after *api_calls* model calls."""
+def _starts_a_turn(runner, event, result):
+    """The real start of a turn on *event* in an idle session; its agent run ends with *result*."""
     key = event.metadata["gateway_session_key"]
     runner.hooks = SimpleNamespace(emit=AsyncMock())
     runner._session_db = None
@@ -174,7 +174,7 @@ def _starts_a_turn(runner, event, api_calls):
     runner._clear_session_env = lambda _tokens: None
 
     async def run_agent(message, **_kw):
-        agent = SimpleNamespace(run_conversation=lambda _text: {"final_response": "", "api_calls": api_calls})
+        agent = SimpleNamespace(run_conversation=lambda _text: result)
         _SESSION_TURN_EVENT.set(event)   # ``_set_session_env``, which the stubbed turn preparation leaves out
         run_as_claimed(agent, message, {})
         raise asyncio.CancelledError   # what the gateway does with the result is not the subject
@@ -183,10 +183,18 @@ def _starts_a_turn(runner, event, api_calls):
     return runner._handle_message_with_agent_admitted(event, event.source, key, 1)
 
 
+RESULTS = {   # as the agent reports them; a provider limit counts the call it did not send
+    "ran": {"api_calls": 1, "completed": True},
+    "no session lease": {"api_calls": 0, "completed": False},
+    "provider limit": {"api_calls": 1, "completed": False, "failed": True},
+}
+
+
 @pytest.mark.parametrize("turn, says", [
     ("ran", "boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"),
     ("never ran", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
-    ("made no model call", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
+    ("no session lease", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
+    ("provider limit", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
     ("refused", "⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent); the wake was NOT delivered"),
 ])
 def test_the_line_says_delivered_only_when_a_turn_ran_on_the_wake(env, monkeypatch, turn, says):
@@ -201,9 +209,9 @@ def test_the_line_says_delivered_only_when_a_turn_ran_on_the_wake(env, monkeypat
 
     async def handle(event):
         await admit(event)
-        if turn in ("ran", "made no model call"):
+        if result := RESULTS.get(turn):
             with pytest.raises(asyncio.CancelledError):
-                await _starts_a_turn(env["runner"], event, int(turn == "ran"))
+                await _starts_a_turn(env["runner"], event, result)
 
     monkeypatch.setattr(adapter, "handle_message", handle)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
@@ -215,8 +223,13 @@ def test_the_line_says_delivered_only_when_a_turn_ran_on_the_wake(env, monkeypat
 async def test_a_queued_wake_had_its_turn_only_when_its_followup_ran(monkeypatch, tmp_path, ends):
     """The other start of a turn: a wake that waited behind a running one. The last two are refused by the turn's own
     worker, after the follow-up has started (Prism 285da971e1ed)."""
-    followup._TwoTurnAgent.calls = []
-    followup._install_fake_agent(monkeypatch, tmp_path, followup._TwoTurnAgent)
+    class Agent(followup._TwoTurnAgent):
+        calls = []
+
+        def run_conversation(self, *args, **kw):
+            return {**super().run_conversation(*args, **kw), "completed": True}
+
+    followup._install_fake_agent(monkeypatch, tmp_path, Agent)
     adapter = followup.HookRecordingAdapter()
     runner, did = followup._make_runner(adapter), f"del-{ends}"
     adapter._pending_messages[followup.SESSION_KEY] = MessageEvent(
@@ -226,7 +239,7 @@ async def test_a_queued_wake_had_its_turn_only_when_its_followup_ran(monkeypatch
     resolve, routes, stopped = runner._resolve_session_agent_runtime, [], []
 
     def resolve_route(*args, **kw):
-        if followup._TwoTurnAgent.calls:   # the follow-up's
+        if Agent.calls:   # the follow-up's
             routes.append(ends)
             if ends == "no model route":
                 raise SessionRouteUnavailableError("no credentials")
@@ -240,7 +253,7 @@ async def test_a_queued_wake_had_its_turn_only_when_its_followup_ran(monkeypatch
     await runner._run_agent(message="first", context_prompt="", history=[], source=followup._source(),
                             session_id="wake-turn", session_key=followup.SESSION_KEY)
     assert bool(routes) is (ends != "stopped")
-    assert followup._TwoTurnAgent.calls == (["first", "the wake"] if ends == "ran" else ["first"])
+    assert Agent.calls == (["first", "the wake"] if ends == "ran" else ["first"])
     assert ("", "t_queued", did) in fresh._RELEASED   # in every case: release is no proof
     assert fresh.was_in_turn(None, "t_queued", did) is (ends == "ran")
 
@@ -248,7 +261,7 @@ async def test_a_queued_wake_had_its_turn_only_when_its_followup_ran(monkeypatch
 @pytest.mark.parametrize("cards", [5, [5], None])
 def test_a_malformed_wake_marker_does_not_cost_the_turn_its_result(cards):
     event = SimpleNamespace(metadata={fresh.META_KEY: cards})
-    assert fresh.note_in_turn(event, {"api_calls": 1}) is None
+    assert fresh.note_in_turn(event, {"completed": True}) is None
 
 
 @pytest.mark.parametrize("read", ["_route_is_home", "_later_wake"])

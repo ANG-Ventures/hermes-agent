@@ -262,7 +262,7 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
-# (board, card, delegation) of each boomerang wake an agent run of this process asked the model about (t_b43bcc62).
+# (board, card, delegation) of each boomerang wake an agent run of this process completed on (t_b43bcc62).
 _IN_TURN: dict = {}
 _MEMO_MAX = 4096
 
@@ -354,10 +354,10 @@ def _remember(memo: dict, key: Any, value: Any) -> None:
 
 
 def note_in_turn(event: Any, result: Any) -> None:
-    """The agent run on *event* ended with *result*: each boomerang wake it carries had its turn if the run made a
-    model call. Less is no proof: a queue, a stop, a model route or a session lease can still refuse the wake after
-    the session accepted it, the last ones inside the run (it then reports no call)."""
-    if not (isinstance(result, dict) and result.get("api_calls")):
+    """The agent run on *event* ended with *result*: each boomerang wake it carries had its turn if the run
+    completed. Less is no proof: a queue or a stop can lose the wake after the session accepted it, and a model route,
+    a session lease or a provider limit can refuse it inside the run (``api_calls`` counts a call that was not sent)."""
+    if not (isinstance(result, dict) and result.get("completed") is True):
         return
     cards = (getattr(event, "metadata", None) or {}).get(META_KEY)
     for card in cards if isinstance(cards, list) else ():
@@ -366,7 +366,7 @@ def note_in_turn(event: Any, result: Any) -> None:
 
 
 def was_in_turn(board: Optional[str], task_id: str, delegation_id: str) -> bool:
-    """False also means not known: the run has not ended or ran on another computer, a restart emptied the memo, or
+    """False also means not known: the run has not completed or ran on another computer, a restart emptied the memo, or
     the wake was folded into another one."""
     return (board or "", task_id, delegation_id) in _IN_TURN
 
