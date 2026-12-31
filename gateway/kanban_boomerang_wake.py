@@ -175,6 +175,7 @@ class BoomerangWakeState:
         if archived:
             hot = raw.get("claims")
             raw["claims"] = {**archived, **(hot if isinstance(hot, dict) else {})}
+        wake_queue.keep_started_names(raw, archived)
         if not raw:
             return {}
         return self._migrate_card_text(self._migrate_blocked(self._migrate(raw)))
@@ -349,8 +350,7 @@ class BoomerangWakeState:
         2. the hot file is replaced (skipped when the bytes equal what ``_read`` just saw);
         3. only then, if a record left the archive (pruned, reopened, pinned by a handback), the archive
            is rewritten without it (Prism f25db40874e9)."""
-        if not _row_mode(self):
-            data.pop('rows', None)   # kanban_wake_rows.ROWS_MARK
+        wake_queue.mark_write(self, data)
         hot_data, cold = self._partition(data)
         if cold is not None:
             new = [r for k, r in cold.items() if self._archived.get(k) != r]
@@ -4508,8 +4508,7 @@ async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *,
 # --- reconciler (§5.7) ---------------------------------------------------------------------
 
 def _alive(key: str) -> bool:
-    task = _INFLIGHT.get(key)
-    return task is not None and not task.done()
+    return wake_queue.started_as(key) is not None
 
 
 async def _lost(runner: Any, entry: dict, reason: str, state: BoomerangWakeState) -> None:
@@ -4539,7 +4538,7 @@ async def _cancel_then_resurface(runner: Any, entry: dict, state: BoomerangWakeS
             await asyncio.sleep(0.2)
         if _alive(entry["key"]):
             await asyncio.to_thread(state.update_claim, entry["key"], cancel_timeout=True)
-            wake_queue.QUEUE.leave(entry["key"])   # a child that never exits must not hold its slot for good
+            wake_queue.QUEUE.leave(wake_queue.started_as(entry["key"]) or entry["key"])   # a child that never exits must not hold its slot for good
         logger.info("kanban boomerang-wake: cancelled child of %s (signal=%s)", entry["task_id"], sent)
     finally:
         await _lost(runner, entry, "timeout", state)
