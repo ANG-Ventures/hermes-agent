@@ -39,7 +39,7 @@ class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
-              batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+              batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None, past_hold: bool = False) -> ClaimedAdmission | Literal[False] | None:
         check_turn_cause(turn_cause)
         batch = check_batch(None if head is ANY_HEAD else head, batch)
         state = self._state()
@@ -58,7 +58,12 @@ class AdmissionWritesMixin:
             if blocked or workers:
                 return None
             queue = queued_rows(staged.scope, authority, session_id)
+            if past_hold:
+                held = rows.held_requests(authority, session_id)
+                queue = [r for r in queue if r.request_id not in held]
             first = authority["admissions"][queue[0].admission_id] if queue else None
+            if past_hold and (batch or head is ANY_HEAD or not first or not first["principal_id"].startswith("messaging:")):
+                return False
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:

@@ -178,6 +178,22 @@ async def drain_holds_head(authority, ref, live, first):
     return holds_head(live, first)
 
 
+def fresh_chat_input(authority, live, pending):
+    """Only a fresh human chat turn may pass a stopped chat. Never a desktop/API input or wake."""
+    from gateway.run_busy import chat_queue_in_process
+    if chat_queue_in_process(authority.runner, live.source):
+        return None
+    for row in sorted(pending, key=queue_order):
+        if row['status'] != 'queued' or is_held(live, row['request_id']):
+            continue
+        native = row['payload'].get('native_text_v1') or {}
+        if (row['principal_id'].startswith('messaging:') and native.get('route') == live.route
+                and row.get('author_kind') in (None, 'person') and not native['source'].get('is_bot')):
+            return dict(row, past_hold=live.hold_stops)
+        break
+    return None
+
+
 def reserve(authority, ref, old_admission_id, new_request_id, principal_id, old_request_id=None):
     """Reserve a replacement of the queued row *old_admission_id* before its write is enqueued (an edit,
     an automation supersede or fold): while that row is held, in the view now or by a Stop until the

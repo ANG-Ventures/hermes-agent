@@ -255,6 +255,8 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         row = admission_row(claimed) if claimed else claimed
         if row:
             authority.claimed[claimed.admission_id] = claimed
+            if 'past_hold' in prepared:
+                row['past_hold'] = prepared['past_hold']
         if row and resumes and not batch:
             row.update(payload=prepared['payload'], resumed_writer=prepared.get('resumed_writer'))
         if row and batch:
@@ -271,6 +273,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         cause = 'resume' if parent else turn_cause(store, batch or ([prepared] if prepared else []))
         return store.admissions.claim(
             epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
+            **({'past_hold': True} if prepared and 'past_hold' in prepared else {}),
             **({'resume_of': parent} if parent else {}),
             **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
     return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)

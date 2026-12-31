@@ -267,7 +267,7 @@ def _check_resume_parent(conn, session_id, epoch, cause, parent):
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        batch=(), turn_cause=None, resume_of=None) -> dict[str, Any] | Literal[False] | None:
+                        batch=(), turn_cause=None, resume_of=None, past_hold=False) -> dict[str, Any] | Literal[False] | None:
     """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
@@ -291,7 +291,14 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = queue_head(conn, session_id)
+        if past_hold:
+            held = held_requests(conn, session_id)
+            fresh = next((r for r in queued_rows(conn, session_id) if r.request_id not in held), None)
+            row = _admission(conn, fresh.admission_id) if fresh else None
+            if batch or head is _ANY_HEAD or not row or not row['principal_id'].startswith('messaging:'):
+                return False
+        else:
+            row = queue_head(conn, session_id)
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:

@@ -348,6 +348,18 @@ def publish_terminal(authority, ref, row, settled, response, captured, *, shown=
     authority._publish_pending(ref)
 
 
+async def release_after_chat(authority, live, ref, stops, result):
+    """D5: an incomplete answer or a later Stop leaves the old messages parked."""
+    from gateway import session_queue_hold
+    from gateway.session_runtime_workers import tracked_write
+    if (result.get('completed') is not True or result.get('partial') or result.get('failed')
+            or result.get('interrupted') or live.hold_stops != stops or authority.runner._draining):
+        return
+    await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
+        epoch=authority.epoch, session_id=ref.session_id),
+        lambda stored: session_queue_hold.release(authority, ref, stops=stops, stored=stored), ordered=True)
+
+
 async def settle_and_deliver(authority, live, ref, row, response, outcome):
     """Own settlement through delivery even if the drain's waiter is cancelled.
 
@@ -445,6 +457,8 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             waiter_replies(authority).pop(admission_id, None)
             # Taken on every exit, so a turn that never settled leaves no reset for a later one.
             reset = authority.deferred_resets.pop(live.route, None)
+        if 'past_hold' in row and settled['outcome'] == 'completed':
+            await release_after_chat(authority, live, ref, row['past_hold'], (captured or {}).get('result') or {})
         await authority._run_deferred_reset(live.route, reset)
         from gateway.session_ingress import deliver_settled, fire_post_delivery
         await deliver_settled(authority, admission_id)

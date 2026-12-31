@@ -563,7 +563,7 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None, past_hold: bool = False) -> ClaimedAdmission | Literal[False] | None:
         """Start the first queued row in :func:`claim_order` with its ``batch`` siblings (:func:`batch_after`): a redirect starts alone, but in a queue without any facts takes the rows admitted after it.
 
         ``batch`` is the exact ordered ids of the queued admissions right after ``head`` that this execution takes too; a non-empty ``batch`` needs ``head`` to name an admission, distinct ids and no ``head`` among them, else ``invalid_params`` (checked before the epoch).
@@ -571,6 +571,7 @@ class AdmissionRepository(Protocol):
 
         ``turn_cause`` (who caused the turn, one of ``AUTHOR_KINDS``, else ``invalid_params``) also begins the execution's one turn record (``TurnFactsRepository``) in this write, and the claimed head names it (``turn_id``). A record that cannot be written is logged and never refuses the claim: ``turn_id`` is then ``None``. ``None`` begins none.
 
+        ``past_hold`` checks a single messaging head against the first non-held row, without lifting the hold.
         ``resume_of`` requires a resume claim and a prior epoch's interrupted execution on this session,
         resolved without a reply, result or personal stop. Otherwise refuse ``invalid_params``. The store
         derives the attempt from that turn, never from the caller.

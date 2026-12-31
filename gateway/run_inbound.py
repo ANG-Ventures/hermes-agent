@@ -787,6 +787,11 @@ class GatewayInboundMixin(
                 live.held_requests.update(held.values())
                 live.hold_stops += 1
                 authority._publish_pending(ref)
+                # No sender should wait for a future /queue run. The drain delivers
+                # the held reply itself, exactly as it does after a restart.
+                for admission_id in held:
+                    authority.native_waiters.discard(admission_id)
+                    await authority._resolve_settled_waiter(admission_id, None)
                 await store_hold(authority, ref, held)
                 rows = [row for row in rows if row.admission_id not in held]
         for row in [] if paused else rows:

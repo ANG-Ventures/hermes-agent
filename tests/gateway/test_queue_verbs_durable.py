@@ -82,7 +82,8 @@ async def test_busy_stop(monkeypatch, in_process):
 
 
 @pytest.mark.asyncio
-async def test_fresh_turn_precedes_stopped_person(monkeypatch):
+@pytest.mark.parametrize('end', ['completed', 'failed', 'interrupted', 'partial', 'stop'])
+async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
     from gateway.platforms.event import MessageEvent
     from gateway.session_contract import SessionRef
     from gateway.session_ingress_context import native_callback
@@ -94,8 +95,26 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch):
         event = MessageEvent(text='hello', source=live.source, message_id='hello')
         with native_callback(runner, event, get_hermes_home()):
             await authority.admit_native(event)
-        row, _ = await authority._claim_next(SessionRef(authority.profile_id, owner), live)
-        assert row['payload']['text'] == 'hello'  # D5: only its successful completion releases B.
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, live)
+        assert row['payload']['text'] == 'hello'
+        store = authority.persistence.admissions
+        assert store.queue_hold(session_id=owner) == {'B'}
+
+        async def answer(event):
+            from gateway.session_results import execution_result
+            if end == 'stop':
+                await send('/stop')  # even a late successful answer cannot undo this Stop
+            execution_result.get()['result'] = {'completed': True, end: True, 'messages': [], 'final_response': ''}
+
+        monkeypatch.setattr(runner, '_handle_message', answer)
+        await authority._run_claimed(ref, live, row)
+        assert store.queue_hold(session_id=owner) == (set() if end == 'completed' else {'B'})
+        following, _ = await authority._claim_next(ref, live)
+        if end == 'completed':
+            assert following['request_id'] == 'B'
+        else:
+            assert following == 'held'
 
 
 @pytest.mark.asyncio

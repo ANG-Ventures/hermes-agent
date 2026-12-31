@@ -948,6 +948,11 @@ class SessionAuthority:
         try:
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
+            # A held human must wait for successful completion, not just admission.
+            # A wake-only hold retains its existing new-input release semantics.
+            if resume and (held := store.admissions.queue_hold(session_id=session_id)):
+                resume = not any(r.request_id in held and r.principal_id.startswith('messaging:')
+                                 for r in store.admissions.list(session_id=session_id))
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
@@ -1603,7 +1608,10 @@ class SessionAuthority:
                 raise AuthorityRefusal('unknown_execution')
             first = session_queue_hold.next_queued(pending)
             if await session_queue_hold.drain_holds_head(self, ref, live, first):
-                return 'held', first
+                fresh = session_queue_hold.fresh_chat_input(self, live, pending)
+                if fresh is None:
+                    return 'held', first
+                first = fresh
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
@@ -1618,7 +1626,7 @@ class SessionAuthority:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
             from gateway.session_queue_batch import claim_ready, compile_claim, ready_batch
-            batch = await ready_batch(self, ref, live, pending)
+            batch = [] if first and 'past_hold' in first else await ready_batch(self, ref, live, pending)
             prepared = compile_claim(first, batch)
             if first is not None and live.source.platform == Platform.LOCAL:
                 if first['request_id'].startswith('hosted:'):
