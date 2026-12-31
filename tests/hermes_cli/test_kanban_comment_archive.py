@@ -146,12 +146,48 @@ def test_nothing_of_a_card_linear_holds_or_an_open_child_needs(fake):
 
 def test_refusals_change_nothing(fake, tmp_path, monkeypatch):
     before = _comments()
-    assert "14 days" in _run("run", "--closed-before", str(NOW - 86400))["stderr"]
+    assert "7 days" in _run("run", "--closed-before", str(NOW - 6 * 86400))["stderr"]
     assert "not " in _run("run", "--closed-before", str(CUT), "--db", str(tmp_path / "kanban.db"))["stderr"]
     with _open(write=True) as conn:
         cp.detach(conn)
     assert "retention job" in _run()["stderr"]
     assert _comments() == before and not _archive().exists()
+
+
+def test_a_card_closed_eight_days_ago_moves(fake):
+    """t_7c740ff6: the retention job's age for every board."""
+    with _open(write=True) as conn:
+        conn.execute("UPDATE tasks SET completed_at = ? WHERE id = ?", (NOW - 8 * 86400, FRESH))
+    assert _run("run", "--closed-before", str(NOW - 7 * 86400))["cards"] == 4 and FRESH in _moved()
+
+
+def test_a_run_drops_the_spent_tables_of_earlier_enrolments_and_linear_reads_the_same(tmp_path, monkeypatch,
+                                                                                       all_assignees_spawnable):
+    """t_7c740ff6: their proofs and exclusions stayed on the board for good. The next enrolment needs only the newest."""
+    _make(tmp_path, monkeypatch, AS_OF + "        reenrol_continues: true\n")
+
+    def spent():
+        with _open() as conn:
+            return sorted(n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                          if cp._SPENT.fullmatch(n))
+
+    def again():
+        assert cli("linear-unenrol")["exit"] == 0
+        kept = spent()
+        with _open(write=True) as conn:
+            assert cp.drop_spent(conn) == [] and spent() == kept   # off Linear: the next enrolment reads them
+        step = cli("linear-sync")
+        assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+        return kept
+
+    assert len(again()) == 3
+    (tmp_path / "x").mkdir(), (tmp_path / "y").mkdir()
+    before = _cold(tmp_path / "x", monkeypatch, A, B)
+    assert before[0]["exit"] == 0, before
+    assert len(_run()["dropped"]) == 3 and spent() == [] and _run()["dropped"] == []
+    after = _cold(tmp_path / "y", monkeypatch, A, B)
+    assert (after[0]["stdout"], after[1:]) == (before[0]["stdout"], before[1:])
+    assert len(again()) == 3   # a later roll back and enrolment work on what this one leaves
 
 
 def test_a_failure_at_any_step_loses_nothing(fake, monkeypatch):

@@ -42,7 +42,7 @@ from hermes_cli.sqlite_util import is_busy_error
 
 _log = logging.getLogger(__name__)
 BOARD_NAME = "kanban.db"
-MIN_DAYS = 14
+MIN_DAYS = 7             # the retention job's own age on every other board (Ace, Discord 1572486016990838885)
 BATCH = 25               # cards in one write transaction
 ARCHIVE_WAIT_S = 5       # to read moved comments back; the board's write lock is held meanwhile
 TRY_S = 0.5              # one attempt of a move at the archive. While its commit waits, no new reader gets in
@@ -365,13 +365,16 @@ def _patiently(attempt: Callable[[], dict], so_far: dict) -> dict:
 
 
 def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Optional[int] = None) -> dict[str, Any]:
-    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction."""
-    from hermes_cli import kanban_db as kb
+    """Move the comments of every eligible card closed before ``before``, ``batch`` cards in one write transaction. First
+    drop the tables of earlier enrollments that nothing reads any more (:func:`kanban_linear_checkpoint.drop_spent`)."""
+    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
 
     now = int(time.time()) if now is None else now
     _checked(conn, before, now)
+    with kb.write_txn(conn):
+        spent = cp.drop_spent(conn)
     todo = eligible(conn, before)
-    out: dict[str, Any] = {"eligible": len(todo), "cards": 0, "comments": 0, "bytes": 0, "skipped": {}}
+    out: dict[str, Any] = {"eligible": len(todo), "cards": 0, "comments": 0, "bytes": 0, "skipped": {}, "dropped": spent}
     if todo:
         with _archive(_path(conn).with_name(ARCHIVE_NAME), write=True) as arch:
             for i in range(0, len(todo), batch):
