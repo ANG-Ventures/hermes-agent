@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from agent.codex_headers import is_official_codex_base_url
 from agent.delegation_context import is_delegated_child_context
-from agent.message_metadata import REQUEST_AUTHOR
+from agent.message_metadata import request_author
 from session_rules.checkpoints import has_compaction_checkpoint, is_compaction_item as _is_compaction_item, is_usable_checkpoint
 from session_rules.turns import is_compaction_summary_message, flatten_message_text
 from utils import is_truthy_value
@@ -386,7 +386,7 @@ def prune_pre_checkpoint_items(
         # sees past a lossy conversion (a typed `function_call_output` wrapper, or a stale exact-replay
         # message) that erased the summary from `item` itself (#90976).
         author = source if isinstance(source, dict) and source.get("role") == "user" else item
-        author = author.get(REQUEST_AUTHOR) or author  # a request copy: its stored fields were dropped
+        author = request_author(author) or author  # a request copy: its stored fields were dropped
         facts = origin.reader(author)
         if facts:
             keep = facts.choose(author, "native", item.get("role") == "user", facts.human)

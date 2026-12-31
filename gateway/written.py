@@ -193,5 +193,5 @@ def _admitted(row: dict) -> list[Part]:
     if (sent := cli.get("host_prompt")) is not None:  # a command wrote it (``SessionAuthority._submit``)
         return [Part(known_origin(sent.get("origin")), None, text)]
     typed = (is_viewer_input(row) and not payload.get("unattended") and not payload.get("finite")
-             and not cli.get("turn_author") and not (payload.get("display_v1") or {}).get("display_kind"))
+             and not cli.get("turn_author") and not (payload.get("display_v1") or {}).get("kind"))
     return [Part("human" if typed else None, None, text)]

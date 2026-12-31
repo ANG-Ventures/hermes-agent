@@ -490,6 +490,7 @@ def _ac_resolve_batch(session, batch):
         if envelope.get("goal_resume") and text != envelope.get("text"):
             # An edited resume or leftover attachment must not replay stale text as a goal reply.
             envelope.pop("_goal_replies", None)
+            envelope["_origin"] = "continuation"  # the resume prompt was rebuilt here
         kept.append(envelope)
         texts.append(text)
     return kept, texts

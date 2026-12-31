@@ -370,6 +370,31 @@ class TestComputeHostTurns:
             self._run_in_child(monkeypatch, frame, child)
         assert origins == ["continuation", "human"]
 
+    @pytest.mark.parametrize("sent, noted, origin", [
+        (["go"], "continuation", "continuation"), (["go"], None, "human"), (["go", "and test"], "continuation", None),
+        (["and test", "go"], "continuation", None), (["ship it", "and test"], None, "human")])
+    def test_a_queued_text_keeps_its_writer_until_the_child_runs_it(self, isolated, sent, noted, origin):
+        """The busy submit uses the command's note up, and the drain runs later."""
+        from gateway.written import note_host_prompt
+
+        session = server._sessions["iso-sid"]
+        if noted:
+            note_host_prompt(session.setdefault("_host_prompts", {}), "go", noted)
+        session["running"] = True
+        for text in sent:
+            assert self._submit(text=text, queued=True)["result"]["status"] == "queued"
+        assert not session.get("_host_prompts")
+        session["running"] = False
+        assert server._drain_queued_prompt("r", "iso-sid", session) is True
+        [frame] = isolated.frames
+        assert (frame["text"], frame["host_prompt"]) == ("\n\n".join(sent), {"origin": origin})
+
+    def test_a_queued_notice_is_not_the_persons(self, isolated):
+        session = server._sessions["iso-sid"]
+        server._enqueue_prompt(session, "job done", None, automatic=True)
+        assert server._drain_queued_prompt("r", "iso-sid", session) is True
+        assert isolated.frames[0]["host_prompt"] == {"origin": None}
+
     def test_parent_frame_round_trips_through_the_child(self, isolated, turn_env, monkeypatch):
         self._submit(system_context=ROOM_LINE)
         frame = dict(isolated.frames[0])

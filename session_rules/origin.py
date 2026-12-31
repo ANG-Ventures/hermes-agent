@@ -244,6 +244,26 @@ def author_parts(row: Any) -> Optional[list[Part]]:
     return [Part(known_origin(row.get(ORIGIN)), None, content)]
 
 
+def wire_parts(row: Any, wire: Any) -> Optional[list[Part]]:
+    """``author_parts`` of the text a request sends for *row*, which may add context to the stored text; ``None`` when
+    they cannot be placed in it. A session's own request (``REQUESTS``) has no origin here: beside a person's row in one
+    request it stays a request, as it does alone. What is around the parts belongs to the request, if there is one."""
+    parts = author_parts(row)
+    if not parts or not isinstance(wire, str) or not wire:
+        return None
+    asks = any(part.origin in _MAY_BE_A_PERSONS for part in parts)
+    if not asks:
+        asks = any(part.origin in REQUESTS for part in parts)
+        parts = [part._replace(origin=None) if part.origin in REQUESTS else part for part in parts]
+    if len(parts) == 1:
+        return [parts[0]._replace(text=wire)]
+    if join_parts(parts) == wire:
+        return parts
+    if found := fit_parts(wire, parts):
+        return found if asks else [part._replace(origin=part.origin or "context_note") for part in found]
+    return None if asks else [Part(parts[0].origin, None, wire)]
+
+
 def is_human(msg: Any) -> bool:
     """Whether a user row holds a person's words. Unknown counts as human: a person's words are never dropped."""
     if isinstance(msg, Mapping) and msg.get("role") not in (None, "user"):

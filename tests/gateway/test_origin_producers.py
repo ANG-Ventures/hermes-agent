@@ -186,6 +186,7 @@ def _admitted(row):
 
 
 def test_an_admitted_input_is_stamped():
+    from gateway.session_display import admit_display
     from gateway.session_queue_batch import compile_claim
     from gateway.written import envelope_spans
     from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
@@ -201,7 +202,9 @@ def test_an_admitted_input_is_stamped():
     assert [_admitted(r).get("origin") for r in (typed, native, unnamed, goal, bot, resumed)] == [
         "human", "human", None, "continuation", None, "continuation"]
     assert [_admitted(row("same", **flag)).get("origin") for flag in (
-        {"unattended": True}, {"finite": True}, {"cli_turn_v1": {"turn_author": {"id": "b"}}})] == [None] * 3
+        {"unattended": True}, {"finite": True}, {"cli_turn_v1": {"turn_author": {"id": "b"}}},
+        admit_display({"display_kind": "hidden"}))] == [None] * 4
+    assert _admitted(row("same", **admit_display({"title_preview": "same"})))["origin"] == "human"
 
     for by, origin in ((dict(principal_id=CRON_PRINCIPAL_ID), "cron"), (dict(request_id="hosted:1"), "client")):
         assert _admitted(dict(row("same"), **by))["origin"] == origin

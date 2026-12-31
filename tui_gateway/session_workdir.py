@@ -824,8 +824,11 @@ def _replayed_text(session: dict, typed: str) -> str:
     return text
 
 
-def _host_prompt_field(session: dict, text: Any) -> dict:
-    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command."""
+def _host_prompt_field(session: dict, text: Any, queued: bool = False) -> dict:
+    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command. A
+    drained queue's frame always says who wrote it (``_enqueue_prompt``), None when that is not one writer."""
+    if queued:
+        return {"host_prompt": {"origin": session.get("_queued_origin")}}
     from gateway.written import host_prompt
     return {"host_prompt": noted} if (noted := host_prompt(session.get("_host_prompts"), text)) else {}
 

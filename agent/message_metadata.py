@@ -9,7 +9,7 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from session_rules.origin import JOIN, ORIGIN_SPANS, author_parts, join_parts, known_origin, span_list
+from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, span_list, wire_parts
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
@@ -190,16 +190,29 @@ def attach_author(copied: dict[str, Any], message: Mapping[str, Any]) -> None:
                                   **{key: message[key] for key in _AUTHOR_FIELDS if key in message}}
 
 
+def _author_record(parts: list) -> dict[str, Any]:
+    return {"role": "user", "content": join_parts(parts), "display_metadata": {ORIGIN_SPANS: span_list(parts)}}
+
+
+def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The request copy's ``REQUEST_AUTHOR``, its layout moved onto the text the copy sends: a part cut out by the stored
+    text would lose the context sent with it. ``None`` when the copy has no record or its parts cannot be placed."""
+    record = copy.get(REQUEST_AUTHOR)
+    if not record or copy.get("content") == record["content"] or ORIGIN_SPANS not in (record.get("display_metadata") or {}):
+        return record
+    parts = wire_parts(record, copy.get("content"))
+    return _author_record(parts) if parts else None
+
+
 def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """``REQUEST_AUTHOR`` of two request copies folded into one, or ``None``: neither names a writer, or one's cannot be
     told from the other's. A copy without a record is text of unknown origin, which counts as a person's."""
     if REQUEST_AUTHOR not in prev and REQUEST_AUTHOR not in later:
         return None
-    ours, theirs = (author_parts(copy.get(REQUEST_AUTHOR) or copy) for copy in (prev, later))
+    ours, theirs = (wire_parts(copy.get(REQUEST_AUTHOR) or copy, copy.get("content")) for copy in (prev, later))
     if not ours or not theirs:
         return None
-    parts = [*ours, theirs[0]._replace(gap=JOIN), *theirs[1:]]
-    return {"role": "user", "content": join_parts(parts), "display_metadata": {ORIGIN_SPANS: span_list(parts)}}
+    return _author_record([*ours, theirs[0]._replace(gap=JOIN), *theirs[1:]])
 
 
 # ``display_metadata`` key: the ``x-hermes-call-id`` of the HTTP attempt that produced an assistant row.

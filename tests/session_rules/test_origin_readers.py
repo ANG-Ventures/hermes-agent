@@ -211,6 +211,46 @@ def test_the_wire_path_drops_what_the_direct_path_drops(backend, fold):
     assert "_request_author" not in json.dumps(items)
 
 
+_SENT = "Source: return 42\n\nfix it\n\n(log attached)"
+_JOINED = {"origin_spans": [["wake", None, 6], ["human", None, 6]]}
+
+
+@pytest.mark.parametrize("fold", [False, True])
+@pytest.mark.parametrize("rows, kept", [
+    # The stored text is what the transcript shows; ``api_content`` is what the model was sent.
+    ([row("nudge", "continuation"), row("fix it", "human", api_content=_SENT)], [_SENT]),
+    ([row("report\n\nfix it", None, api_content="report\n\nfix it\n\n(log attached)", display_metadata=_JOINED)],
+     ["fix it\n\n(log attached)"]),
+    ([row("nudge", "continuation", api_content="nudge\n\n(recalled)"), row("fix it", "human")], ["fix it"]),
+    ([row("a\n\nb", None, api_content="a\n\nb\n\n(recalled)", display_metadata={
+        "origin_spans": [["wake", None, 1], ["continuation", None, 1]]}), row("fix it", "human")], ["fix it"]),
+    # Parts the sent text no longer shows: the whole of it stays.
+    ([row("report\n\nfix it", None, api_content="rewritten", display_metadata=_JOINED)], ["rewritten"]),
+    # A session's own request is kept alone, so it is kept beside a person's too.
+    ([row("check the backup", "cron"), row("nudge", "wake"), row("verify the restore", "human")],
+     ["check the backup", "verify the restore"]),
+    ([row("do the task", "branch_task", api_content="do the task\n\n(recalled)"), row("also this", "human")],
+     ["do the task\n\n(recalled)", "also this"]),
+])
+def test_the_prune_keeps_a_request_as_it_was_sent(rows, kept, fold):
+    from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
+    from agent.codex_responses_adapter import _chat_messages_to_responses_input
+    from agent.turn_context import build_api_messages
+    from tests.agent.test_api_content_row_addressed_backfill import TestMidTurnCompactionWireBackfill as Rig
+
+    done = {"role": "assistant", "content": "ok", "codex_reasoning_items": [
+        {"type": "compaction", "id": "cmp_1", "encrypted_content": "checkpoint"}]}
+    agent = Rig._send_agent()
+    agent.api_mode = "codex_responses"
+    copies, _ = build_api_messages(agent, [*rows, done, row("next", "human")], current_turn_user_idx=len(rows) + 1,
+                                   ext_prefetch_cache="", plugin_user_context="", active_system_prompt="")
+    if fold:
+        copies = drop_thinking_only_and_merge_users(copies)
+    items = _chat_messages_to_responses_input(copies, native_compaction_eligible=True)
+    sent = [i["content"] for i in items if i.get("role") == "user"]
+    assert "\n\n".join(sent) == "\n\n".join([*kept, "next"])
+
+
 def test_an_ask_behind_a_tool_output_is_kept():
     m = row("memo\n\nship it", None, display_metadata={"origin_spans": [["summary", None, 4], ["human", None, 7]]})
     cp = {"type": "compaction", "encrypted_content": "checkpoint"}
