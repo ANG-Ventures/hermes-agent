@@ -679,6 +679,7 @@ async def test_a_turn_killed_mid_flight_at_every_boot_is_suspended_not_replayed_
     """#96181: a resumed turn that hangs until the next SIGKILL never reaches shutdown's stuck-loop
     count, so without counting the crash-left marker it was re-armed and replayed at every boot.
     A marker too old for recovery to replay spends no count."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, store = _db_runner(tmp_path)
     source = _turn(store, "stuck", marked=True, reply=None)
@@ -706,6 +707,7 @@ async def test_a_turn_killed_mid_flight_at_every_boot_is_suspended_not_replayed_
 async def test_strikes_belong_to_the_session_they_hit_not_its_replacement(tmp_path, monkeypatch):
     """Two crash strikes, then /new: one crash of the replacement conversation is its first strike,
     never the old one's third (the route key outlives /new, so it used to suspend the new chat)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, store = _db_runner(tmp_path)
     source = _turn(store, "replaced", marked=True, reply=None)
@@ -746,6 +748,7 @@ async def test_held_plugin_route_accumulates_strikes_and_is_suspended_at_thresho
     must accumulate crash strikes and be suspended at threshold just like parsed _entries."""
     from datetime import UTC, datetime
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, store = _db_runner(tmp_path)
     key = "agent:main:lateplugin:dm:42"

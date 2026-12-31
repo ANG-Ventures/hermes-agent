@@ -398,8 +398,7 @@ def defer(conn, task, reason=None):
         if not kb._claim_still_held(conn, task):
             return
         retry = kb._retry_status_for_run(conn, task.id, task.current_run_id)
-        conn.execute("UPDATE tasks SET status=?,claim_lock=NULL,claim_expires=NULL,"
-                     "worker_pid=NULL WHERE id=?", (retry, task.id))
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (retry, task.id))
         kb._end_run(conn, task.id, outcome=outcome, metadata={"retry_status": retry})
         kb._append_event(conn, task.id, FAULT if outcome == "door_fault" else "door_held",
                          {"reason": str(reason or "")[:300]}, run_id=task.current_run_id)

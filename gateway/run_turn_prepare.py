@@ -85,7 +85,7 @@ def _resolve_policy_route(runner, policy, *, fallback=True) -> tuple[str, dict, 
         notice = pre_agent_fallback_notice(
             provider or '', model or '',
             runtime.get('provider') or fallback_entry.get('provider') or 'unknown',
-            fallback_entry.get('model') or 'default', runtime.get(AWAY_KEY))
+            fallback_entry.get('model') or 'default', runtime[AWAY_KEY])
         return fallback_entry['model'], _runtime_agent_kwargs(runtime), notice, {"provider": provider, "model": model}
     kwargs = _runtime_agent_kwargs(runtime)
     return _default_model_if_unset(model, kwargs), kwargs, None, None
@@ -261,7 +261,7 @@ def _resolve_session_override_runtime(override: dict, *, managed_oauth: bool) ->
     return runtime
 
 
-def _override_fallback_notice(notice, override: dict, away: Optional[dict], runtime_kwargs: dict, model) -> str:
+def _override_fallback_notice(notice, override: dict, away: dict, runtime_kwargs: dict, model) -> str:
     """The notice of a turn that left the session's /model route. When the default route fell back too, its own
     line stands, but the reason carried on is why the chat's route was left."""
     from agent.primary_auth_fallback import PreAgentFallbackNotice
@@ -504,7 +504,7 @@ class GatewayTurnPrepareMixin:
         else:
             _log_missing_session_override(self, skey, model)
 
-        runtime_kwargs, unavailable_override, override_away, primary_route, ch = None, None, None, None, None
+        runtime_kwargs, unavailable_override, override_away, primary_route, ch = None, None, {}, None, None
         if override and override.get("provider"):
             try:
                 runtime_kwargs = _resolve_session_override_runtime(override, managed_oauth=managed_oauth)

@@ -43,7 +43,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import sqlite3
 import sys
 import tempfile
@@ -505,23 +504,14 @@ class OwnerReach:
         if not await asyncio.to_thread(call_wake_enabled, self.root):
             return
         said = await asyncio.to_thread(_call_words_masked, out, [q.ask.get("profile") for q in asks])
-        words_file = await asyncio.to_thread(self._keep_words, sid, said)
         for q in asks:
             try:
-                await self._wake_agent(q.ask, sid, _call_wake_text(q.ask, sid, said, words_file))
+                await self._wake_agent(q.ask, sid, _call_wake_text(q.ask, sid, said))
             except Exception as exc:  # health: allow BLE001 -- see above; the traceback is logged
                 logger.exception("owner reach: the session that asked %s was not woken with his answer on the call", q.ask_id)
                 await self._log("call_wake_failed", q.key, sid=sid, why=type(exc).__name__)
             else:
                 await self._log("call_wake", q.key, sid=sid)
-
-    def _keep_words(self, sid: str, said: str) -> Path:
-        """The file that ``approve.py close --words-file`` reads."""
-        path = self.dir / "calls" / f"{sid}.txt"
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-            fh.write(said + "\n")
-        return path
 
     async def _wake_agent(self, ask: dict, sid: str, body: str) -> None:
         """Queue the wake as ``approve.py`` does for an answer it recorded: same wake name, one per ask and call."""
@@ -917,7 +907,7 @@ def call_wake_enabled(root: Path) -> bool:
 
 def _call_words_masked(out: str, profiles: list) -> str:
     """The lines of his words in *out*, masked as this gateway's profile or any of the asking *profiles* masks them: all
-    share one file. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
+    get the same words. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
     from gateway.inbound_record import row_content
     from gateway.shutdown_flush import owner_named
     parts: Any = [{"type": "text", "text": line.removeprefix(_HE_SAID)} for line in out.splitlines() if line.startswith(_HE_SAID)]
@@ -927,13 +917,13 @@ def _call_words_masked(out: str, profiles: list) -> str:
     return "\n".join(_HE_SAID + part["text"] for part in parts)
 
 
-def _call_wake_text(ask: dict, sid: str, said: str, words_file: Path) -> str:
+def _call_wake_text(ask: dict, sid: str, said: str) -> str:
     """What the asking session reads: first what to run, then his words, then the ask."""
     ask_id, options = ask["id"], ask.get("options") or []
     if ask["class"] == "decision":
         keys = "|".join(option["key"] for option in options)
         act = (f"Read his words below. If they answer {ask_id}, run:\napprove.py close --id {ask_id} --via call "
-               f"--source-msg {sid} --words-file {shlex.quote(str(words_file))} --reading <{keys}>")
+               f"--source-msg {sid} --reading <{keys}>")
     else:
         act = (f"{ask_id} is an approval, and an answer on a call never approves: approve.py close refuses it. Do not act "
                "on his words below; ask him to answer in writing.")

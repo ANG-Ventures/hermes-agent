@@ -435,9 +435,16 @@ def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
 def client_words(text: Any, history: Any, runner: Any = None, source: Any = None) -> tuple:
     """``(text, history)`` of an API request as its admission may hold them, or a remote server may get them."""
     hide = partial(row_content, runner=runner, source=source)
-    rows = history and [{**row, "content": hide(row["content"])} if isinstance(row, dict) and row.get("role") == "user"
-                        and "content" in row else row for row in history]
-    return hide(text), rows
+    return hide(text), history and [_client_row(row, hide) for row in history]
+
+
+def _client_row(row: Any, hide: Any) -> Any:
+    if not isinstance(row, dict) or row.get("role") != "user" or "content" not in row:
+        return row
+    if (words := hide(row["content"])) == row["content"]:
+        return row
+    kept = {key: value for key, value in row.items() if key != "api_content"}   # it holds the number too, and is what is replayed
+    return {**kept, "content": words}  # sidecar-exempt: the kept keys leave the sidecar out
 
 
 async def sent_history(rows: list, runner: Any, source: Any) -> list:

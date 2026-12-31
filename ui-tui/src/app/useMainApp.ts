@@ -1536,6 +1536,7 @@ export function useMainApp(gw: GatewayClient) {
       handleTextPaste: composerActions.handleTextPaste,
       input: composerState.input,
       inputBuf: composerState.inputBuf,
+      lineUndoReset: composerActions.lineUndoReset,
       liveInputRef,
       pagerPageSize,
       pasteHint: composerState.pasteExpanded

@@ -51,6 +51,15 @@ _SETTING = "delegation.boomerang.wake_child.max_concurrent"
 _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "review_deadman",
                        "boomerang_wake_executed",   # another wake child's receipt, beside the event of its write
                        "session_restamped", "home_moved"})   # a new home: start_check reads it
+#: Board events the moved check never counts, whichever session wrote them (t_18dd13a8): each says how the board or a
+#: host runs the card, never what the card is, asks or got. A kind that could bear on a verdict stays out.
+HOUSEKEEPING_KINDS = frozenset({
+    "heartbeat", "claim_extended",                                  # the worker that held the card still lives
+    "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",  # processes of a run that is over
+    "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
+    "allocation_wait",                                              # no host is free yet: the card stays ready
+    "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
+    "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
 #: A chat that takes one send no faster than this has failed it: the send is retried and the slot is given up.

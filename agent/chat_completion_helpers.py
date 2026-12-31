@@ -1613,9 +1613,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
     """Run one non-streaming LLM request for the active api_mode and return it.
 
     Shared by ``interruptible_api_call`` and ``direct_api_call``. ``make_client(reason,
-    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``)
-    so callers can register it with their abort/close machinery; bedrock / MoA
-    manage their own clients. Interrupt/abort/close semantics stay in callers.
+    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``) so callers can register
+    it with their abort/close machinery, which stays theirs; bedrock / MoA manage their own clients.
     """
     hooks = _NONSTREAM_DISPATCH_HOOKS.get()
     if check_retired is not None:
@@ -1628,6 +1627,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
+        agent._model_call_started = True
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")

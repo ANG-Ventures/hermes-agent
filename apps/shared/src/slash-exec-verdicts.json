@@ -53,6 +53,7 @@
   "/merge": false,
   "/moa": true,
   "/model": false,
+  "/model-batch": false,
   "/mute": false,
   "/new": false,
   "/overview": false,

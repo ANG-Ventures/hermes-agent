@@ -55,6 +55,7 @@ def test_hwm_advance_during_flush_is_not_lost(tmp_path, monkeypatch):
 def test_stuck_loop_suspend_holds_store_lock(tmp_path, monkeypatch):
     """PR #1043: the off-loop suspension mutates entries and snapshots under
     the session-store lock."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, _ = make_restart_runner()
     for _ in range(3):

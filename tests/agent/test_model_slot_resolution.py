@@ -346,3 +346,57 @@ def test_configured_context_ceiling_kept_for_a_slot_default(home):
     assert seat.model == SOL_ID
     assert seat._config_context_length == 400_000
     assert seat.context_compressor.context_length == 400_000
+
+
+# ── the chat is told once when its slot moves ───────────────────────────────
+
+def _turn(agent, text):
+    """One real turn against a stubbed provider; the slot lines its status rail got."""
+    from types import SimpleNamespace
+
+    lines = []
+    agent.status_callback = lambda _event, message: lines.append(message)
+
+    def call(api_kwargs, **_kw):
+        message = SimpleNamespace(content="done", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")],
+                               model=api_kwargs["model"], usage=None)
+
+    with (
+        patch.object(agent, "_interruptible_api_call", side_effect=call),
+        patch.object(agent, "_interruptible_streaming_api_call", side_effect=call),
+        patch("run_agent.OpenAI"), patch("agent.process_bootstrap.OpenAI"),
+    ):
+        assert agent.run_conversation(text)["final_response"] == "done"
+    return [line for line in lines if "Model update" in line]
+
+
+@pytest.mark.usefixtures("no_endpoint_probes")
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_a_slot_move_posts_once(home, rebuilt):
+    """``rebuilt``: the agent was evicted between the turns, so only the session's saved baseline knows
+    the earlier model."""
+    from agent.notice_text import NoticeKind, notice_kind
+    from agent.route_identity import seed_known
+
+    saved = []
+    agent = _make_agent("sol")
+    seed_known(agent, None, saved.append)
+    assert _turn(agent, "first") == []
+
+    _write_view(home, {"sol": NEXT_SOL_ID})
+    if rebuilt:
+        agent = _make_agent("sol")
+        seed_known(agent, json.loads(json.dumps(saved[-1])), saved.append)
+    (line,) = _turn(agent, "second")
+    assert SOL_ID in line and NEXT_SOL_ID in line and '"sol"' in line
+    assert notice_kind(line) is NoticeKind.ROUTE_CHANGE
+    assert _turn(agent, "third") == []
+
+
+@pytest.mark.usefixtures("no_endpoint_probes")
+def test_a_model_the_user_picked_is_not_a_slot_move(home):
+    agent = _make_agent("sol")
+    assert _turn(agent, "first") == []
+    agent.switch_model("opus", "cpa", api_key="fake-test-token", base_url="http://127.0.0.1:8317/v1")
+    assert _turn(agent, "second") == []

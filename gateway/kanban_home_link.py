@@ -154,7 +154,7 @@ class HeldWakes:
     def __init__(self) -> None:
         self.silence: Optional[_Silence] = None
         self.held = 0           # in this tick
-        self.said_at = 0.0
+        self.said_at = float("-inf")
 
     def hold(self) -> None:
         self.held += 1
