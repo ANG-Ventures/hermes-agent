@@ -97,8 +97,7 @@ def _unreadable_argument_reason(arguments: list[str]) -> Optional[str]:
     from cron.lifecycle_guard import _UNEXPANDED_SHELL_VALUE_RE
 
     for argument in arguments:
-        # The tokenizer cuts an unquoted `gui/$(id -u)` at the parenthesis, which leaves `gui/$`.
-        if _UNEXPANDED_SHELL_VALUE_RE.search(argument) or argument.endswith("$"):
+        if _UNEXPANDED_SHELL_VALUE_RE.search(argument):
             return f"`{argument}` is a variable or a command substitution, which the guard cannot read"
     if not any(argument.lower().endswith(".plist") for argument in arguments):
         return "it names no .plist file"

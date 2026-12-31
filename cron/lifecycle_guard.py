@@ -68,14 +68,17 @@ import sys
 import threading
 from itertools import chain, pairwise
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
 from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
+from approval.detection.shell_heredoc import _span_end
 from cron import script_reader
-from cron.lifecycle_shell_groups import grouped_commands
-from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_only_secret_free
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, _substitution_end, quotable_hit, quotes_only_secret_free
+
+if TYPE_CHECKING:
+    from cron.lifecycle_shell_walk import TextKind
 
 logger = logging.getLogger(__name__)
 
@@ -1577,25 +1580,23 @@ def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> list[str]:
     return list(lexer)
 
 
-def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterator[list[str]]:
-    """Yield non-empty runs of *tokens* between control-operator tokens; with *keep_controls* each
-    control token is also yielded as its own segment so the line can be rebuilt in order."""
+def _split_segments(tokens: list[str]) -> Iterator[list[str]]:
+    """Yield non-empty runs of *tokens* between control-operator tokens."""
     segment: list[str] = []
     for token in tokens:
         if token and set(token) <= _CONTROL_CHARS:
             if segment:
                 yield segment
                 segment = []
-            if keep_controls:
-                yield [token]
             continue
         segment.append(token)
     if segment:
         yield segment
 
 
-def _iter_command_segments(command: str, *, keep_controls: bool = False) -> Iterator[list[str]]:
-    """Yield shell-tokenized command segments, honoring quotes and comments (*keep_controls*: see ``_split_segments``).
+def _iter_command_segments(command: str) -> Iterator[list[str]]:
+    """Yield shell-tokenized command segments, honoring quotes and comments. For what a shell runs, with its
+    groups, directories and nested code, use ``lifecycle_shell_walk.shell_commands``.
 
     A newline inside a quoted token is data, not a command separator.
     First split on logical lines (newlines outside quotes), then tokenize
@@ -1614,9 +1615,9 @@ def _iter_command_segments(command: str, *, keep_controls: bool = False) -> Iter
                     tokens = _shlex_tokens(physical_line)
                 except ValueError:
                     continue
-                yield from _split_segments(tokens, keep_controls=keep_controls)
+                yield from _split_segments(tokens)
             continue
-        yield from _split_segments(tokens, keep_controls=keep_controls)
+        yield from _split_segments(tokens)
 
 
 def _executable_name(token: str) -> str:
@@ -1766,9 +1767,11 @@ def contains_launchctl_submit_command(command: str) -> bool:
 LAUNCHCTL_CALL_HIT = " as an executed launchctl call"  # follows the quoted call in a scan's hit
 
 
-def refused_launchctl_arguments(command: str) -> Iterator[list[str]]:
+def refused_launchctl_arguments(command: str, kind: "TextKind" = "command") -> Iterator[list[str]]:
     """The arguments (verb first) of each launchctl call ``contains_launchctl_submit_command`` refuses."""
-    for segment in _iter_command_segments(command):
+    from cron.lifecycle_shell_walk import shell_commands
+
+    for segment, _cwd, _in_payload in shell_commands(command, kind=kind):
         index = _executed_command_index(segment)
         if index is None or _executable_name(segment[index]) != "launchctl":
             continue
@@ -2210,6 +2213,8 @@ def _skip_balanced(text: str, i: int, opener: str = "(", closer: str = ")") -> i
     """Index just past the *closer* matching the *opener* at *text*[i], quotes respected;
     len(text) if none."""
     check_time()  # nested openers each read to the end again
+    if opener == "(":
+        return min(_substitution_end(text, i + 1) + 1, len(text))
     depth, quote = 0, None
     while i < len(text):
         c = text[i]
@@ -2246,6 +2251,10 @@ def _lex_word(text: str, i: int) -> tuple[str, int]:
             end = n if end == -1 else end
             buf.append(text[i + 1:end])
             i = end + 1
+        elif text.startswith("$'", i):   # here a backslash can quote the closing quote
+            end = _span_end(text, i + 1, "'")
+            buf.append(text[i + 2:end - 1])
+            i = end
         elif c == '"':
             i += 1
             while i < n and text[i] != '"':
@@ -2254,6 +2263,9 @@ def _lex_word(text: str, i: int) -> tuple[str, int]:
                     i += 2
                 elif text.startswith("$(", i):
                     end = _skip_balanced(text, i + 1)
+                    buf.append(text[i:end])
+                    i = end
+                elif text[i] == "`" and (end := _span_end(text, i, "`")) <= n and text[end - 1] == "`" and end > i + 1:
                     buf.append(text[i:end])
                     i = end
                 else:
@@ -2269,10 +2281,9 @@ def _lex_word(text: str, i: int) -> tuple[str, int]:
             buf.append(text[i:end])
             i = end
         elif c == "`":
-            end = text.find("`", i + 1)
-            end = n if end == -1 else end
-            buf.append(text[i:end + 1])
-            i = end + 1
+            end = _span_end(text, i, "`")
+            buf.append(text[i:end])
+            i = end
         else:
             buf.append(c)
             i += 1
@@ -2289,12 +2300,16 @@ def _arithmetic_command_end(text: str, i: int) -> Optional[int]:
     return end + 1 if text.startswith(")", end) else None
 
 
-def _lex_shell(text: str, heredocs: Optional[list[tuple[int, int]]] = None) -> list[tuple[str, str]]:
+def _lex_shell(
+    text: str, heredocs: Optional[list[tuple[int, int]]] = None, raw: Optional[dict[int, str]] = None,
+) -> list[tuple[str, str]]:
     """*text* as shell tokens (see `_LEX_CONTROL_OPS`). When *heredocs* is given, every REAL
     heredoc opener is appended to it as (offset of its `<<`, index of its redir token): a `<<`
-    inside quotes, a comment, a heredoc body or arithmetic is not one (Prism 91a25b0a, c1ca725b)."""
+    inside quotes, a comment, a heredoc body or arithmetic is not one (Prism 91a25b0a, c1ca725b).
+    *raw* gets the text behind a token, by its index: a word as written, a `<<`'s heredoc body."""
     tokens: list[tuple[str, str]] = []
-    pending: list[tuple[str, bool]] = []   # heredoc (delimiter, strip tabs) awaiting a body
+    raw = {} if raw is None else raw
+    pending: list[tuple[str, bool, int]] = []   # heredoc (delimiter, strip tabs, index of its `<<`) awaiting a body
     heredoc_op: Optional[str] = None
     i, n = 0, len(text)
     while i < n:
@@ -2309,21 +2324,27 @@ def _lex_shell(text: str, heredocs: Optional[list[tuple[int, int]]] = None) -> l
         elif c == "\n":
             tokens.append(("op", "\n"))
             i += 1
-            for delimiter, strip_tabs in pending:
+            for delimiter, strip_tabs, opener in pending:
+                body = i
                 while i < n:
-                    end = text.find("\n", i)
+                    end, start = text.find("\n", i), i
                     line = text[i:] if end == -1 else text[i:end]
                     i = n if end == -1 else end + 1
                     if (line.lstrip("\t") if strip_tabs else line).strip() == delimiter:
+                        raw[opener] = text[body:start]
                         break
+                else:
+                    raw[opener] = text[body:]
             pending.clear()
         elif text.startswith(("<(", ">("), i):
             end = _skip_balanced(text, i + 1)
+            raw[len(tokens)] = text[i:end]
             tokens.append(("word", text[i:end]))
             i = end
         elif text.startswith("((", i) and (arith_end := _arithmetic_command_end(text, i)) is not None:
             # `(( y = 1 << 2 ))` is arithmetic, one word: its `<<` is a shift, not a heredoc
             # opener that would swallow every later line (Prism 91a25b0a on #1954).
+            raw[len(tokens)] = text[i:arith_end]
             tokens.append(("word", text[i:arith_end]))
             i = arith_end
         else:
@@ -2341,9 +2362,11 @@ def _lex_shell(text: str, heredocs: Optional[list[tuple[int, int]]] = None) -> l
                 tokens.append(("op", control))
                 i += len(control)
             else:
+                start = i
                 word, i = _lex_word(text, i)
+                raw[len(tokens)] = text[start:i]
                 if heredoc_op is not None:
-                    pending.append((word, heredoc_op == "<<-"))
+                    pending.append((word, heredoc_op == "<<-", len(tokens) - 1))
                     heredoc_op = None
                 tokens.append(("word", word))
     return tokens
@@ -3140,14 +3163,16 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
 
 
 @quotes_only_secret_free
-def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
+def _describe_direct_lifecycle_scan(
+    command: str, quote_call: bool = True, kind: "TextKind" = "command",
+) -> Optional[str]:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
     ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
     model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)
     if hit is not None:
         return hit
-    arguments = next(refused_launchctl_arguments(command), None)
+    arguments = next(refused_launchctl_arguments(command, kind), None)
     if arguments is None:
         return None
     call = shlex.join(["launchctl", *arguments]) if quote_call else ""
@@ -3327,15 +3352,18 @@ def _cwd_after_cd(segment: list[str], index: int, effective_cwd: Optional[str]) 
     return str(resolved_target) if resolved_target is not None else None
 
 
-def _shell_cwds(command: str, cwd: Optional[str]) -> list[Optional[str]]:
-    """Every directory *command*'s ``cd`` segments move through, *cwd* first, in order. A python
-    heredoc body runs in one of them (Prism ecbd1c8f1080, t_94a8d819)."""
+def _shell_cwds(command: str, cwd: Optional[str], kind: "TextKind" = "command") -> list[Optional[str]]:
+    """*cwd* and every directory the commands of *command* run in or ``cd`` to, the last one reached last.
+    A python heredoc body runs in one of them (Prism ecbd1c8f1080, t_94a8d819)."""
+    from cron.lifecycle_shell_walk import shell_commands
+
     seen = [cwd]
-    for segment in _iter_command_segments(command):
+    for segment, command_cwd, _in_payload in shell_commands(command, cwd, kind):
+        seen.append(command_cwd)
         index = _command_token_index(segment)
         if index is not None and _executable_name(segment[index]) == "cd":
-            seen.append(_cwd_after_cd(segment, index, seen[-1]))
-    return list(dict.fromkeys(seen))
+            seen.append(_cwd_after_cd(segment, index, command_cwd))
+    return list(dict.fromkeys(reversed(seen)))[::-1]
 
 
 def _iter_referenced_shell_scripts(
@@ -3343,12 +3371,12 @@ def _iter_referenced_shell_scripts(
     *,
     cwd: Optional[str] = None,
     keep_oversized: bool = False,
-    segments: Optional[list[list[str]]] = None,
+    kind: "TextKind" = "command",
 ) -> Iterator[tuple[Path, bool]]:
     """Yield ``(script, by_shell)`` for scripts executed directly or through a POSIX shell
     (*by_shell*: see ``_references_at``).
 
-    Tracks ``cd`` segments so a relative script reference after a
+    Each command comes with its directory, so a relative script reference after a
     directory change resolves against the directory the shell would
     actually be in. Without this, ``cd /path/proj && ./proj ...``
     resolved ``./proj`` against the *original* cwd, landing on the
@@ -3361,16 +3389,14 @@ def _iter_referenced_shell_scripts(
     purpose — peeling must never REMOVE a reference the un-peeled read would
     have found. A local script named ``./timeout`` is a script, not the
     coreutils wrapper, and reading only the peeled index would skip it.
-    *segments* replaces the segments of *command*.
     """
-    effective_cwd = cwd
-    for segment in _iter_command_segments(command) if segments is None else segments:
+    from cron.lifecycle_shell_walk import shell_commands
+
+    for segment, effective_cwd, _in_payload in shell_commands(command, cwd, kind):
         index = _command_token_index(segment)
         if index is None:
             continue
-        executable_name = _executable_name(segment[index])
-        if executable_name == "cd":
-            effective_cwd = _cwd_after_cd(segment, index, effective_cwd)
+        if _executable_name(segment[index]) == "cd":
             continue
         yield from _references_at(segment, index, effective_cwd, keep_oversized)
         peeled = _peel_transparent_prefixes(segment, index)
@@ -3378,43 +3404,55 @@ def _iter_referenced_shell_scripts(
             yield from _references_at(segment, peeled, effective_cwd, keep_oversized)
 
 
-def _iter_shell_command_payloads(command: str, grouped: Iterable[list[str]] = ()) -> Iterator[str]:
-    """Yield code passed through ``sh|bash|... -c`` or ``eval`` in *command* or *grouped* for recursive scanning."""
-    for segment in chain(_iter_command_segments(command), grouped):
-        index = _command_token_index(segment)
-        if index is None:
-            continue
-        # Command-string options are read at the ORIGINAL token: peeling past
-        # `su`/`env` would discard the very option carrying the command.
-        for option in _STRING_COMMAND_OPTIONS.get(
-            _executable_name(segment[index]), ()
-        ):
-            yield from _iter_option_values(segment, index, option)
-        index = _peel_transparent_prefixes(segment, index)
-        if index >= len(segment):
-            continue
-        arguments = segment[index + 1 :]
-        if segment[index] == "eval":
-            yield " ".join(arguments)
-        if _executable_name(segment[index]) not in _SHELL_EXECUTABLES:
-            continue
-        for arg_index, argument in enumerate(arguments[:-1]):
-            if argument in {"-c", "--command"}:
-                yield arguments[arg_index + 1]
-                break
+def _command_string_payloads(segment: list[str]) -> Iterator[str]:
+    """The shell text one command runs: through ``sh|bash|... -c``, ``eval``, ``trap`` or a wrapper's option."""
+    index = _command_token_index(segment)
+    if index is None:
+        return
+    # Command-string options are read at the ORIGINAL token: peeling past
+    # `su`/`env` would discard the very option carrying the command.
+    for option in _STRING_COMMAND_OPTIONS.get(_executable_name(segment[index]), ()):
+        yield from _iter_option_values(segment, index, option)
+    index = _peel_transparent_prefixes(segment, index)
+    if index >= len(segment):
+        return
+    arguments = segment[index + 1 :]
+    if segment[index] == "eval":
+        yield " ".join(arguments)
+    if segment[index] == "trap":
+        operands = arguments[1:] if arguments[:1] == ["--"] else arguments
+        if len(operands) > 1 and not operands[0].startswith("-"):  # `trap -p`, `trap - EXIT` run nothing
+            yield operands[0]
+    if _executable_name(segment[index]) not in _SHELL_EXECUTABLES:
+        return
+    for arg_index, argument in enumerate(arguments[:-1]):
+        if argument in {"-c", "--command"}:
+            yield arguments[arg_index + 1]
+            break
+
+
+def _iter_shell_command_payloads(
+    command: str, cwd: Optional[str] = None, kind: "TextKind" = "command", *, nested: bool = True,
+) -> Iterator[tuple[str, Optional[str]]]:
+    """``(text, cwd)`` of each shell text the commands of *command* run (``_command_string_payloads``). Without
+    *nested*, one inside another is left to the scan of the outer one."""
+    from cron.lifecycle_shell_walk import shell_commands
+
+    for segment, command_cwd, in_payload in shell_commands(command, cwd, kind):
+        if nested or not in_payload:
+            yield from ((payload, command_cwd) for payload in _command_string_payloads(segment))
 
 
 def _iter_payloads(
-    command: str, shell_command: str, cwd: Optional[str], grouped: list[list[str]],
+    command: str, shell_command: str, cwd: Optional[str], kind: "TextKind",
 ) -> Iterator[tuple[str, Optional[str]]]:
-    """``(text, cwd)`` of the shell text *command* runs through a shell's ``-c`` or ``eval``, or starts as a process from
-    a python heredoc body. The body runs in one of the directories the shell's ``cd``s move through."""
+    """``(text, cwd)`` of the shell text *command* runs through a shell's ``-c``, ``eval`` or ``trap``, or starts as a process
+    from a python heredoc body. The body runs in one of the directories the shell's ``cd``s move through."""
     from cron.lifecycle_read_only_bodies import python_process_commands
 
-    for payload in dict.fromkeys(_iter_shell_command_payloads(shell_command, grouped)):
-        yield payload, cwd
+    yield from dict.fromkeys(_iter_shell_command_payloads(shell_command, cwd, kind, nested=False))
     for payload in python_process_commands(command):
-        for body_cwd in _shell_cwds(shell_command, cwd):
+        for body_cwd in _shell_cwds(shell_command, cwd, kind):
             yield payload, body_cwd
 
 
@@ -3479,6 +3517,20 @@ def _env_interpreter(words: list[str]) -> str:
     return ""
 
 
+def _script_kind(path: Path, text: str) -> "TextKind":
+    """How the text of a referenced file is read. A ``.py`` file that parses as Python has no shell groups or
+    backticks (its docstrings quote commands), so it is read line by line even where a shell is handed it."""
+    from approval.detection.bounded_scan import parse_python
+
+    if path.suffix.lower() != ".py":
+        return "file"
+    try:
+        parse_python(text)
+    except (SyntaxError, ValueError):
+        return "file"
+    return "not shell"
+
+
 def _soft_target_is_shell(path: Path, text: str, *, written: bool = False) -> bool:
     """Whether a file non-shell code names is a shell script it may run: by its shebang, else by a
     shell suffix, else by the exec bit on a file without a non-shell suffix. A *written* heredoc
@@ -3522,7 +3574,7 @@ def _heredoc_write_targets(unit: str) -> Iterator[str]:
 
 
 def _collect_heredoc_written_scripts(
-    command: str, cwd: Optional[str], written: Optional[dict[Path, list[str]]],
+    command: str, cwd: Optional[str], written: Optional[dict[Path, list[str]]], kind: "TextKind" = "command",
 ) -> dict[Path, list[str]]:
     """Add every body a heredoc in *command* writes to a path to *written*. The file does not exist
     yet when the guard runs, so a later ``bash P`` / ``systemd-run P`` can only be scanned through
@@ -3534,7 +3586,7 @@ def _collect_heredoc_written_scripts(
     cwds: Optional[list[Optional[str]]] = None
     for unit, body in iter_heredoc_bodies(command):
         # The walk resolves a candidate under the `cd`s before it, so register the body under each.
-        cwds = _shell_cwds(command, cwd) if cwds is None else cwds
+        cwds = _shell_cwds(command, cwd, kind) if cwds is None else cwds
         for target in _heredoc_write_targets(unit):
             check_time()  # once more under every `cd`
             for path in dict.fromkeys(_resolve_terminal_script_path(target, base) for base in cwds):
@@ -3548,18 +3600,19 @@ def _collect_heredoc_written_scripts(
 
 def _walk_candidates(
     command: str, shell_command: str, python_bodies: tuple[str, ...], masked_bodies: list[str],
-    cwd: Optional[str], executed: bool, soft: bool, grouped: list[tuple[Path, bool]],
+    cwd: Optional[str], executed: bool, soft: bool, kind: "TextKind",
 ) -> list[tuple[Path, bool, bool, bool]]:
     """``(path, executed, by_shell, soft)`` per referenced script: executed-view paths first, then
     paths only mentioned in masked bodies. *shell_command* is *command* with its inert heredoc bodies
     masked; *python_bodies* are the python ones and *masked_bodies* the same bodies without the paths
     they provably only read. A heredoc body written to a candidate path is that script's text (see
-    the walk); a body that is only written stays documentation (#88336). *grouped* are the scripts of the commands
-    in groups and called functions."""
-    referenced_command = shell_command + "\n" + "\n".join(masked_bodies)
+    the walk); a body that is only written stays documentation (#88336)."""
+    body_cwds = _shell_cwds(shell_command, cwd, kind)
     candidates = [
         (path, executed, by_shell, soft)
-        for path, by_shell in chain(_iter_referenced_shell_scripts(referenced_command, cwd=cwd), grouped)
+        for path, by_shell in chain(
+            _iter_referenced_shell_scripts(shell_command, cwd=cwd, kind=kind),
+            _iter_referenced_shell_scripts("\n".join(masked_bodies), cwd=body_cwds[-1], kind="not shell"))
     ]
     # t_94a8d819: `_references_at` drops an OVERSIZED file without the x bit, because the shell
     # cannot run it at command position. A python body is not shell: `exec(open(p).read())` runs
@@ -3571,7 +3624,6 @@ def _walk_candidates(
     # The body runs in whichever directory the shell's `cd`s left it in; check under every one
     # of them, so neither the exemption nor the candidate is read in the wrong place (Prism
     # ecbd1c8f1080, round 2).
-    body_cwds = _shell_cwds(shell_command, cwd)
     for body, masked in zip(python_bodies, masked_bodies):
         if not _python_body_can_run(body):
             continue  # it only reads what it opens: a big log read as data is not the hazard
@@ -3588,7 +3640,8 @@ def _walk_candidates(
         # By file, not spelling: `os.stat('/w/big')` must not exempt `open('./big')`.
         unread = _keys(unread_literals) - _keys(other_literals)
         for body_cwd in body_cwds:
-            for path, by_shell in _iter_referenced_shell_scripts(masked, cwd=body_cwd, keep_oversized=True):
+            for path, by_shell in _iter_referenced_shell_scripts(
+                    masked, cwd=body_cwd, keep_oversized=True, kind="not shell"):
                 if path not in kept and _same_file_key(path) not in unread:
                     kept.add(path)
                     candidates.append((path, executed, by_shell, soft))
@@ -3600,12 +3653,12 @@ def _walk_candidates(
         for body, masked in zip(python_bodies, masked_bodies):
             if masked != body:
                 masked_away |= (
-                    {path for path, _ in _iter_referenced_shell_scripts(body, cwd=cwd)}
-                    - {path for path, _ in _iter_referenced_shell_scripts(masked, cwd=cwd)}
+                    {path for path, _ in _iter_referenced_shell_scripts(body, cwd=cwd, kind="not shell")}
+                    - {path for path, _ in _iter_referenced_shell_scripts(masked, cwd=cwd, kind="not shell")}
                 )
         candidates += [
             (path, False, by_shell, False)
-            for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd)
+            for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd, kind="not shell")
             if path not in masked_away
         ]
     return candidates
@@ -4253,9 +4306,9 @@ def _scan_written_bodies(
     ``>>`` appends therefore costs about twice its size: one near half the walk budget fails
     closed on the budget refusal."""
     bodies = list(dict.fromkeys(filter(None, bodies)))
-    if any(recurse(body, cwd, executed, charge=False) for body in bodies):
+    if any(recurse(body, cwd, executed, charge=False, kind="file") for body in bodies):
         return True
-    return len(bodies) > 1 and recurse("".join(bodies), cwd, executed)
+    return len(bodies) > 1 and recurse("".join(bodies), cwd, executed, kind="file")
 
 
 def _contains_unsafe_gateway_action(
@@ -4264,8 +4317,10 @@ def _contains_unsafe_gateway_action(
     source: Optional[Path] = None, read_as_data: bool = False,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
     gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False, output_runs: bool = False,
+    kind: "TextKind" = "command",
 ) -> bool:
-    """``output_runs``: what *command* prints may be run by the text that called it.
+    """``output_runs``: what *command* prints may be run by the text that called it. ``kind``: how its commands are
+    read (``lifecycle_shell_walk``); text that no shell runs is always read as "not shell".
     ``source`` is the referenced file *command* was read from (None for command text);
     ``read_as_data`` says only a python heredoc body named it (the refusal's way through).
     ``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
@@ -4284,7 +4339,9 @@ def _contains_unsafe_gateway_action(
     if not budget.charge_text(command, written_body=not charge, rescan=rescan):
         return _budget_exhausted(budget, "text", depth, source, read_as_data) if executed else False
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
-    written = _collect_heredoc_written_scripts(command, cwd, written)
+    if soft_refs or not executed:  # `if "/x/y" in names` in a python or node script is not a command
+        kind = "not shell"
+    written = _collect_heredoc_written_scripts(command, cwd, written, kind)
 
     from approval.detection.shell_heredoc import inert_python_heredoc_bodies, strip_inert_heredoc_bodies
     from cron.lifecycle_read_only_bodies import (
@@ -4294,21 +4351,21 @@ def _contains_unsafe_gateway_action(
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
-        rescan: bool = False, source: Optional[Path] = None, read_as_data: bool = False,
+        rescan: bool = False, source: Optional[Path] = None, read_as_data: bool = False, kind: "TextKind" = "command",
     ) -> bool:
         unsafe = _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, source=source,
             read_as_data=read_as_data, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
-            output_runs=output_runs,
+            output_runs=output_runs, kind=kind,
         )
         budget.hit = budget.hit if source else quotable_hit(budget.hit, command)
         return unsafe
 
     # Scripts are read from this host first, also for a remote backend whose model cannot see them.
     quote_call = depth == 0 or budget.local_reads
-    hit = _describe_direct_lifecycle_scan(command, quote_call)
+    hit = _describe_direct_lifecycle_scan(command, quote_call, kind)
     if hit is not None:
         budget.hit = budget.hit or hit + ("" if depth == 0 else f" (in a referenced script, depth {depth})")
         return True
@@ -4332,7 +4389,7 @@ def _contains_unsafe_gateway_action(
         # strings going into it are not data (write-then-run class, R6)
         if masked_body != body and _python_write_may_run(body, shell_only):
             masked_body = body
-        hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
+        hit = _describe_direct_lifecycle_scan(masked_body, quote_call, "not shell")
         if hit is not None:
             budget.hit = budget.hit or quotable_hit(hit + " (inside a python heredoc body)", command)
             return True
@@ -4341,22 +4398,17 @@ def _contains_unsafe_gateway_action(
     # oversized data file mentioned there otherwise fails closed as a "script".
     walked = without_read_only_python_bodies(command) if depth == 0 else command
     python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
-    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
+    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True, keep_terminators=True)
     masked_bodies = without_paths_only_read(command, python_bodies, output_runs)
 
-    # Only text a shell runs: `if "/x/y" in names` in a python or node script is not a command.
-    grouped = grouped_commands(_iter_command_segments(shell_command, keep_controls=True)) if (
-        executed and not soft_refs) else []
-    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd, grouped):
+    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd, kind):
         if recurse(payload, payload_cwd, executed):
             return True
 
     # Files the shell itself names; feeds only the refusal wording (read-as-data vs executed), so
     # it is computed after the payload walk and can never change a verdict (Apollo, #529).
-    grouped_scripts = list(_iter_referenced_shell_scripts(shell_command, cwd=cwd, segments=grouped))
     try:
-        shell_named = {path for path, _ in chain(
-            _iter_referenced_shell_scripts(shell_command, cwd=cwd), grouped_scripts)}
+        shell_named = {path for path, _ in _iter_referenced_shell_scripts(shell_command, cwd=cwd, kind=kind)}
     except Exception:
         shell_named = set()
 
@@ -4365,8 +4417,7 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
-        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
-        grouped_scripts,
+        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs, kind,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only
@@ -4418,7 +4469,7 @@ def _contains_unsafe_gateway_action(
             visited[resolved] = _CHECKED_AS_SHELL
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, run,
                    rescan=rescan, soft_refs=(candidate_executed or soft) and not as_shell,
-                   source=script_path, read_as_data=named_as_data):
+                   source=script_path, read_as_data=named_as_data, kind=_script_kind(resolved, script_text)):
             return True
     return False
 
@@ -4429,6 +4480,7 @@ def scan_gateway_lifecycle(
     cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
     gateway_pid: Optional[int] = None,
+    kind: "TextKind" = "command",
 ) -> tuple[bool, Optional[str]]:
     """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
     size, device, live SQLite, cloud, read time limit) so callers can tell the model; ``None`` when
@@ -4450,7 +4502,7 @@ def scan_gateway_lifecycle(
     which is strictly worse than either verdict.
     """
     unsafe, refusal, _hit = scan_gateway_lifecycle_detail(
-        command, cwd=cwd, read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+        command, cwd=cwd, read_remote_script=read_remote_script, gateway_pid=gateway_pid, kind=kind,
     )
     return unsafe, refusal
 
@@ -4462,6 +4514,7 @@ def scan_gateway_lifecycle_detail(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
     read_remote_script_is_local: bool = False,
     gateway_pid: Optional[int] = None,
+    kind: "TextKind" = "command",
 ) -> tuple[bool, Optional[str], Optional[str]]:
     """``(unsafe, refusal, hit)``: :func:`scan_gateway_lifecycle` plus *hit*, a one-line
     description of the token and position that tripped the guard (``None`` when allowed or when
@@ -4470,19 +4523,19 @@ def scan_gateway_lifecycle_detail(
     roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies. A scan that uses
     up the CPU time of one approval check (``parser_budget.SCAN_CPU_SECONDS``) refuses."""
     return scan_within_limit(lambda: _scan_gateway_lifecycle(
-        command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid))
+        command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid, kind))
 
 
 def _scan_gateway_lifecycle(
     command: str, cwd: Optional[str], read_remote_script: Optional[_ReadRemoteScriptFn],
-    read_remote_script_is_local: bool, gateway_pid: Optional[int],
+    read_remote_script_is_local: bool, gateway_pid: Optional[int], kind: "TextKind",
 ) -> tuple[bool, Optional[str], Optional[str]]:
     budget = _LifecycleScanBudget(local_reads=read_remote_script_is_local)
     try:
         # Includes the direct regex/submit scans at depth 0.
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited={}, budget=budget,
-            read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+            read_remote_script=read_remote_script, gateway_pid=gateway_pid, kind=kind,
         )
         if not unsafe:
             return False, None, None
@@ -4497,7 +4550,7 @@ def _scan_gateway_lifecycle(
         )
         # Pure string scans of the top-level command — cannot raise.
         try:
-            hit = _describe_direct_lifecycle_scan(command)
+            hit = _describe_direct_lifecycle_scan(command, True, kind)
             if hit is None and gateway_pid is not None and _targets_gateway_pid(command, gateway_pid):
                 hit = f"a kill of this gateway's own PID {gateway_pid}"
             return hit is not None, None, hit
@@ -4595,7 +4648,7 @@ def check_gateway_lifecycle(
     surfaces this as a tool error; the CLI prints it in red and exits 1).
     """
     combined = prompt or ""
-    python_script = False
+    python_script, script_text = False, ""
     refusal: Optional[str] = None
     if script:
         resolved_script = _resolve_script_path(script)
@@ -4642,10 +4695,10 @@ def check_gateway_lifecycle(
                 lambda: (_lifecycle_command_scan_with_data_exemption(combined), None, None))
     else:
         script_dir = _resolve_script_directory(script) if script else None
-        unsafe, refusal = scan_gateway_lifecycle(
-            combined,
-            cwd=script_dir,
-        )
+        # The prompt is prose for a model: a `command` it quotes does not run. The script does.
+        unsafe, refusal = scan_gateway_lifecycle(combined, cwd=script_dir, kind="not shell")
+        if not unsafe and script_text and _interpreter_is_shell(script_text):
+            unsafe, refusal = scan_gateway_lifecycle(script_text, cwd=script_dir, kind="file")
     if unsafe and refusal:
         raise GatewayLifecycleBlocked(
             f"Blocked: the lifecycle guard could not scan this cron job or referenced script: {refusal}. "

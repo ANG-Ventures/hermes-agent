@@ -364,16 +364,20 @@ def _replace_ranges(command: str, ranges: list[tuple[int, int]], keep_newlines: 
 
 
 def strip_inert_heredoc_bodies(
-        command: str, *, mask_code_consumers: bool = True, python_semicolon_chain: bool = False) -> str:
+        command: str, *, mask_code_consumers: bool = True, python_semicolon_chain: bool = False,
+        keep_terminators: bool = False) -> str:
     """Mask heredoc bodies that are provably inert data (see module docstring).
 
     ``mask_code_consumers=False`` also leaves bodies owned by code-bearing interpreters
     (``python``, ``osascript``) visible: their payload executes at runtime, so a scanner that
     looks for forbidden substrings must not have them blanked (#127698).
-    ``python_semicolon_chain``: see :func:`_inert_heredoc_ranges`.
+    ``python_semicolon_chain``: see :func:`_inert_heredoc_ranges`. ``keep_terminators`` leaves the closing
+    delimiter lines, for a reader that parses heredocs: without one, the rest of the command reads as the body.
     """
     consumer_re = _INERT_HEREDOC_CONSUMER_RE if mask_code_consumers else _STRICT_INERT_HEREDOC_CONSUMER_RE
     ranges, _python_ranges = _inert_heredoc_ranges(command, consumer_re, python_semicolon_chain=python_semicolon_chain)
+    if keep_terminators:
+        ranges = [(start, max(start, command.rfind("\n", start, end - 1) + 1)) for start, end in ranges]
     return _replace_ranges(command, ranges, keep_newlines=True)
 
 

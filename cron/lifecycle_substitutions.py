@@ -3,9 +3,11 @@ it leaves open, and whether a refusal may quote it."""
 
 import functools
 import logging
+import re
 from typing import Callable, Optional
 
 from agent.redact import redact_sensitive_text, redact_terminal_output
+from approval.detection.shell_heredoc import _find_heredoc_close, _parse_heredoc_operator
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +45,13 @@ def _masked(text: str) -> Optional[str]:
         return None
 
 
-def _local_substitution_bodies(text: str) -> list[str]:
+def _local_substitution_bodies(text: str, quotes: bool = True) -> list[str]:
     """Bodies of the `$( … )` and backtick command substitutions the LOCAL shell runs in *text*:
     outside single quotes (a double-quoted one still executes), not escaped, not in a `#` comment.
-    Top level only; the caller rescans each body, which reaches nested ones."""
+    Top level only; the caller rescans each body, which reaches nested ones. Without *quotes* the text
+    is a heredoc body, where a quote or a `#` is an ordinary character."""
     bodies: list[str] = []
-    in_double = False
+    in_double = not quotes
     position = 0
     while position < len(text):
         char = text[position]
@@ -60,7 +63,7 @@ def _local_substitution_bodies(text: str) -> list[str]:
             position = len(text) if close < 0 else close + 1
             continue
         if char == '"':
-            in_double = not in_double
+            in_double = not (in_double and quotes)
         elif char == "#" and not in_double and (position == 0 or text[position - 1] in " \t\n;&|("):
             close = text.find("\n", position)
             position = len(text) if close < 0 else close
@@ -69,7 +72,8 @@ def _local_substitution_bodies(text: str) -> list[str]:
             close = position + 1
             while close < len(text) and text[close] != "`":
                 close += 2 if text[close] == "\\" else 1
-            bodies.append(text[position + 1:close])
+            # Inside backticks a backslash quotes these three, so a nested pair is written \`...\`.
+            bodies.append(re.sub(r"\\([\\`$])", r"\1", text[position + 1:close]))
             position = close + 1
             continue
         elif char == "$" and text.startswith("(", position + 1):
@@ -83,15 +87,40 @@ def _local_substitution_bodies(text: str) -> list[str]:
 
 def _substitution_end(text: str, start: int) -> int:
     """Index of the `)` closing a `$(` whose body starts at *start* (len(text) when unclosed, so an
-    unbalanced body is scanned to the end rather than dropped)."""
+    unbalanced body is scanned to the end rather than dropped). A quote or a `)` in a comment or a heredoc
+    body, as in `"$(cat <<'EOF' … don't … EOF)"`, is text."""
     depth = 1
     in_double = False
+    heredocs: list[tuple[str, bool]] = []
+    arithmetic = text.startswith("(", start)  # `$((`, where `<<` is a shift
     position = start
     while position < len(text):
         char = text[position]
         if char == "\\":
             position += 2
             continue
+        if text.startswith("$(", position):
+            position = _substitution_end(text, position + 2) + 1
+            continue
+        if not in_double and not arithmetic:
+            if char == "#" and text[position - 1] in " \t\n;&|(":
+                newline = text.find("\n", position)
+                position = len(text) if newline < 0 else newline
+                continue
+            opener = _parse_heredoc_operator(text, position) if char == "<" else None
+            if opener is not None:
+                position, delimiter, strip_tabs, _quoted = opener
+                heredocs.append((delimiter, strip_tabs))
+                continue
+            if char == "\n" and heredocs:
+                position += 1
+                for delimiter, strip_tabs in heredocs:  # one that never closes is no heredoc we can skip
+                    position = _find_heredoc_close(text, position, delimiter, strip_tabs) or position
+                heredocs = []
+                continue
+            if text.startswith("<<<", position):
+                position += 3
+                continue
         if char == "'" and not in_double:
             close = text.find("'", position + 1)
             position = len(text) if close < 0 else close + 1

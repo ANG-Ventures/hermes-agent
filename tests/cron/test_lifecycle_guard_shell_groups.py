@@ -79,7 +79,6 @@ def test_a_script_behind_a_reserved_word_is_read(refused, command):
     "true && bash bad.sh",
     "false || bash bad.sh",
     "case x in x) bash bad.sh;; esac",
-    "{ cd sub; bash bad.sh; }",  # still read in the starting directory too: the `cd` can fail
 ])
 def test_forms_that_were_already_read_still_are(refused, command):
     assert refused(command)

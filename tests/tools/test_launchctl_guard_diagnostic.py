@@ -101,7 +101,7 @@ def job(tmp_path):
 
 @pytest.mark.parametrize("line, named", [
     ("U=501; launchctl bootstrap gui/$U {plist}", "`gui/$U`"),
-    ("launchctl bootstrap gui/$(id -u) {plist}", "`gui/$`"),
+    ("launchctl bootstrap gui/$(id -u) {plist}", "`gui/$(id -u)`"),
     ("P={plist}; launchctl bootstrap gui/501 $P", "`$P`"),
 ])
 def test_bootstrap_with_a_variable_is_told_the_literal_form(refusal, job, line, named):
