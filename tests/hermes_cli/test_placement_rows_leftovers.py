@@ -145,6 +145,66 @@ def test_deleting_the_line_retires_a_pin_by_alias(board, monkeypatch, said):
     assert not attrs.read_attrs(conn, tid, "host")
 
 
+@pytest.fixture
+def alias(monkeypatch):
+    """``runner-alias`` is a name of ci-a once the test calls this."""
+    def known():
+        monkeypatch.setattr(pool, "pin_aliases", lambda *_, **kw: {"runner-alias": "ci-a"})
+    return known
+
+
+def test_a_pin_removed_by_alias_stays_removed(board, alias):
+    """Prism d7bb67639606: the card's text was never recorded, so the alias was its only pin."""
+    conn, modes = board
+    alias()
+    modes.update(attrs="off", placement="off")
+    tid = card(conn, "host: ci-a\nwork")
+    modes.update(attrs="shadow", placement="on")
+    kb.card_records("attr", ["set", tid, "host", "runner-alias"])
+    kb.card_records("attr", ["rm", tid, "host", "runner-alias"])
+    rows, by_hand = records.placement_edit_view(conn, tid)
+    old = text(conn, tid)
+    assert attrs.from_attrs(attrs.after_edit(rows, old, old + "\nmore", by_hand)).host is None
+    kb.edit_task(conn, tid, body="host: ci-a\nother work")
+    assert need(conn, tid).host is None
+    kb.edit_task(conn, tid, body="work")   # the line goes, and the mark with it, under the name it was stored by
+    kb.edit_task(conn, tid, body="host: ci-a\nwork")
+    assert need(conn, tid).host == "ci-a"
+
+
+def test_a_pin_removed_before_its_name_became_an_alias_stays_removed(board, alias):
+    """Prism 4b808ae731ab."""
+    conn, _ = board
+    tid = card(conn, "host: runner-alias\nwork")
+    assert [r.value for r in attrs.read_attrs(conn, tid, "host")] == ["runner-alias"]
+    alias()
+    kb.card_records("attr", ["rm", tid, "host", "runner-alias"])
+    kb.edit_task(conn, tid, body="host: runner-alias\nother work")
+    assert need(conn, tid).host is None
+
+
+@pytest.mark.parametrize("later", ["alias", "host"])
+def test_removing_one_name_of_a_host_leaves_its_other_row(board, alias, later):
+    """The mark speaks for the host only when no row of it is left, whichever row is the newer one."""
+    conn, modes = board
+    alias()
+    tid = card(conn, "host: ci-a\nwork")
+    kb.card_records("attr", ["set", tid, "host", "runner-alias"])
+    if later == "host":
+        kb.edit_task(conn, tid, body="work")
+        kb.edit_task(conn, tid, body="host: ci-a\nwork")
+    kb.card_records("attr", ["rm", tid, "host", "runner-alias"])
+    assert need(conn, tid).host == "ci-a"
+    kb.edit_task(conn, tid, body="host: ci-a\nother work")
+    assert need(conn, tid).host == "ci-a"
+    kb.edit_task(conn, tid, body="work")   # the mark goes with the line here too
+    modes.update(attrs="off", placement="off")
+    kb.edit_task(conn, tid, body="host: ci-a\nwork")
+    modes.update(attrs="shadow", placement="on")
+    kb.edit_task(conn, tid, body="host: ci-a\nother work")
+    assert need(conn, tid).host == "ci-a"
+
+
 # --- 6: shadow compares what the pause gate leaves ------------------------------------------------
 
 @pytest.mark.parametrize("rows_say_so_too", [False, True])
@@ -200,6 +260,33 @@ def test_a_generated_reason_can_be_undone_on_a_bare_studio_pin(studio_card, sour
         with pytest.raises(ValueError, match="Studio-served reason"):
             kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
     assert need(conn, tid).host == "studio" and need(conn, tid).hard == (() if taken_out else ("studio-state",))
+
+
+def test_a_reroutes_reason_a_flag_pin_leans_on_stays(board, monkeypatch):
+    """Prism fc51e46e7253: the pin came after the reason, so taking that out gives back nothing that ever stood."""
+    conn, _ = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state"})
+    tid = card(conn, "work")
+    attrs.set_attr(conn, tid, "requires", "studio-state", source="reroute")
+    kb.card_records("attr", ["set", tid, "host", "studio"])
+    with pytest.raises(ValueError, match="Studio-served reason"):
+        kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    assert need(conn, tid).host == "studio" and need(conn, tid).hard == ("studio-state",)
+    kb.card_records("attr", ["rm", tid, "host", "studio"])
+    kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    assert need(conn, tid).host is None and need(conn, tid).hard == ()
+
+
+def test_a_reroutes_own_pin_and_reason_come_out_in_either_order(board, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state"})
+    tid = card(conn, "work")
+    kb.card_records("attr", ["set", tid, "host", "ci-a"])
+    for pair in (("host", "studio"), ("requires", "studio-state")):
+        attrs.set_attr(conn, tid, *pair, source="reroute")
+    kb.card_records("attr", ["rm", tid, "requires", "studio-state"])
+    kb.card_records("attr", ["rm", tid, "host", "studio"])
+    assert need(conn, tid).host == "ci-a" and need(conn, tid).hard == ()
 
 
 def test_a_reroute_that_changed_no_row_names_no_undo(board, cfg, monkeypatch):

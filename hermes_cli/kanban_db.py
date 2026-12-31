@@ -6837,7 +6837,7 @@ def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None
                 raise ValueError(problem)
             # The operator CLI audits the actual declarations after commit.
             overrides.setdefault('audit', {})[key] = view
-    if placement and req.host:
+    if (placement or undo and 'requires' in changed and attrs.pinned_by_hand(rows)) and req.host:
         _, hosts, aliases = attrs.pin_registry()
         pin, _ = pool.resolve_pin(f'host: {req.host}', hosts, aliases)
         if pin in (pool.PIN_STUDIO, pool.STUDIO_HOST):
