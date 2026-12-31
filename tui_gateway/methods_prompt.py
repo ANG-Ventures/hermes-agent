@@ -910,6 +910,8 @@ def _(rid, params: dict) -> dict:
            if isinstance(title_preview, str) and title_preview.strip() else {}),
         **({REPLY_METADATA_KEY: reply_to} if reply_to else {}),
     } or None
+    from gateway.session_display import client_display
+    display_metadata = client_display(display_metadata, text)
     if (stopped := _typed_stop_phrase_response(rid, text, sid)) is not None:
         return stopped
     if params.get("interrupted"):
