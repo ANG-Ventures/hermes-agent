@@ -20,23 +20,27 @@ def reconcile_running_gateway_platforms(profile_name: str, home: str | Path, *,
     a ``str`` or ``Path``, ``~`` and environment variables expanded and made absolute); ``None`` when
     no gateway answered. ``timeout`` is the per-operation socket timeout. Published for plugins."""
     from gateway.control_socket import query_gateway_control
+    from hermes_constants import _expand_hermes_home
+    resolved_home = _expand_hermes_home(str(home)).resolve()
+    return query_gateway_control(serving_gateway_home(profile_name, resolved_home), "reconcile-platforms",
+                                 params={"home": str(resolved_home)}, timeout=timeout)
+
+
+def serving_gateway_home(profile_name: str, resolved_home: Path) -> Path:
+    """The home whose control socket answers for ``profile_name``: the live multiplexer's, else its own."""
     from gateway.host_attach import host_gateway_serving, launched_by_other_tenant
     from hermes_cli.gateway import named_profile_served_by_running_multiplexer
-    from hermes_constants import _expand_hermes_home, get_default_hermes_root
-    resolved_home = _expand_hermes_home(str(home)).resolve()
+    from hermes_constants import get_default_hermes_root
     try:
         host = host_gateway_serving(profile_name)
     except Exception:
         logger.debug("Host gateway probe failed for %r", profile_name, exc_info=True)
         host = None
     if host is not None and getattr(host, "home", None) and not launched_by_other_tenant(host.home, resolved_home):
-        gateway_home = Path(host.home)
-    elif profile_name != "default" and named_profile_served_by_running_multiplexer(profile_name):
-        gateway_home = get_default_hermes_root()
-    else:
-        gateway_home = resolved_home
-    return query_gateway_control(gateway_home, "reconcile-platforms", params={"home": str(resolved_home)},
-                                 timeout=timeout)
+        return Path(host.home)
+    if profile_name != "default" and named_profile_served_by_running_multiplexer(profile_name):
+        return get_default_hermes_root()
+    return resolved_home
 
 
 def set_config_value_live(key: str, value: str, force: bool = False) -> None:
