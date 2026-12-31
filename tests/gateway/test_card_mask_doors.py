@@ -333,6 +333,13 @@ def test_no_shape_of_a_number_gets_past_the_mask_of_a_persons_words(words):
         assert mask_user_message_content(words) is words and inbound_record.row_content(words) is words
 
 
+def test_a_number_typed_again_and_again_on_lines_is_no_column_of_figures():
+    """Found by the fuzz: three times the same number, a group a line, is more lines than a column has."""
+    for text in ("\n".join(_FOUR * 3), "\n".join([*_FOUR, f"{_FOUR[0]} {_FOUR[1]}\r\n{_FOUR[2]} {_FOUR[3]}", *_FOUR])):
+        with _setting(True):
+            assert _digits(inbound_record.row_content(text)) == LAST * 3
+
+
 @pytest.mark.parametrize("text", [
     "\n".join(["1200"] * 5 + _FOUR + ["1200"] * 5), f"commit {'a' * 12}{VISA}{'b' * 12}", f"12{VISA}", ", ".join(_FOUR)],
     ids=["a column of figures", "a hash", "a longer number", "a list"])
