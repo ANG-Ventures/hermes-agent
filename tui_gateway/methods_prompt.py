@@ -870,18 +870,21 @@ def _claim_submit_turn(
     internal_hosted_submit, turn_system_context=""):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
-    original = text
+    original, writer = text, None
     if token := params.get("goal_resume"):
         media = bool(session.get("attached_images") or session.get("attached_media"))
-        text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
+        text, writer = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
-        _note_host_prompt(session, text, "continuation")  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
         turn_system_context)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
         return _slot_refusal(rid, sid, session, original, params, err, internal_hosted_submit), {}, None
+    if writer and err is None:  # the host rebuilt it: this input's note names the text that runs
+        from gateway.written import take_host_prompt
+        take_host_prompt(session.get("_host_prompts"), original)
+        _note_host_prompt(session, text, writer[0])  # ty: ignore[unresolved-reference]  # server globals
     return err, fields, text
 
 
