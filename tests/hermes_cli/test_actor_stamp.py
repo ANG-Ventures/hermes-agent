@@ -448,13 +448,13 @@ def looks(board, monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize('mode', ['shadow', 'on', 'off'])      # off: the journal's line keeps an operator's proof
+@pytest.mark.parametrize('mode', ['shadow', 'on', 'off'])
 def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     c, tid = board
     rec.switch(home, actors=mode)
     kb.add_comment(c, tid, 'default', 'note')
     assert looks == [('worker', False), ('gateway', False)]
-    assert last(c)[1] == (None if mode == 'off' else 'gateway')
+    assert last(c)[1] == 'gateway'
 
 
 @pytest.mark.parametrize('surface', ['tool', 'cli'])
