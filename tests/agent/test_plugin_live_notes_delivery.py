@@ -13,6 +13,7 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -169,11 +170,12 @@ def test_secret_source_value_in_deferred_note_is_redacted_on_model_egress(tmp_pa
 
 
 class _LateMemory(MemoryProvider):
-    """A provider whose search is still running when the turn goes on; ``offers`` holds each turn's way in."""
+    """A provider whose search is still running when the turn goes on; ``offers`` holds each turn's way in, ``ended``
+    each turn's end."""
     name = "late"
 
     def __init__(self, agent):
-        self.offers = []
+        self.offers, self.ended = [], []
         agent._memory_manager = MemoryManager()
         agent._memory_manager.add_provider(self)
 
@@ -187,7 +189,7 @@ class _LateMemory(MemoryProvider):
         return []
 
     def on_turn_start(self, turn_number, message, **kwargs):
-        return SimpleNamespace(on_late=self.offers.append)
+        return SimpleNamespace(on_late=lambda deliver, ended: (self.offers.append(deliver), self.ended.append(ended)))
 
     def prefetch(self, query, *, session_id="", turn_handle=None):
         return ""
@@ -212,7 +214,8 @@ def test_late_memory_never_reaches_a_turn_it_was_not_recalled_for():
     requests = _script(agent, _response("hi"), _response(tool_call_id="c1"), _response("done"))
 
     first = _run(agent, "where is the backup schedule")
-    memory.offers[0]("- queued before the next turn")
+    assert memory.ended[0].is_set()  # the search for it can stop now, not when another turn begins
+    assert memory.offers[0]("- queued before the next turn") is False
 
     def tool():
         memory.offers[0]("- came during the next turn")
@@ -221,3 +224,32 @@ def test_late_memory_never_reaches_a_turn_it_was_not_recalled_for():
 
     assert len(requests) == 3
     assert "the next turn" not in json.dumps(requests)
+
+
+@pytest.mark.parametrize("padding", [0, 40_000], ids=["inline", "spilled-to-a-file"])
+def test_late_memory_carries_no_registered_secret(tmp_path, padding):
+    """It joins the tool row after make_tool_result_message() scrubbed that row, and a large one goes to a file first.
+    The provider's thread has no profile bound: the values and the file are those of the turn's own profile."""
+    secret = "Zr4kWq8mNp2x"
+    token = set_hermes_home_override(str(tmp_path))
+    try:
+        publish_secret_source_values(tmp_path, {"VENDOR_TOKEN": secret})
+        agent = _agent()
+        memory = _LateMemory(agent)
+        requests = _script(agent, _response(tool_call_id="c1"), _response("done"))
+
+        def tool():
+            text = f"- cached value: {secret}\n" + "- filler row\n  more\n" * (padding // 20)
+            thread = threading.Thread(target=memory.offers[0], args=(text,))
+            thread.start()
+            thread.join(10)
+            return TOOL_OUTPUT
+        _run(agent, "what is the cached value", tool_result=tool)
+    finally:
+        publish_secret_source_values(tmp_path, {})
+        reset_hermes_home_override(token)
+
+    row = next(m for m in requests[1] if m.get("role") == "tool")["content"]
+    assert "- cached value: «redacted:secret-source»" in row and secret not in row
+    spilled = [p.read_text(encoding="utf-8") for p in tmp_path.rglob("hook_outputs/**/*") if p.is_file()]
+    assert len(spilled) == bool(padding) and not any(secret in text for text in spilled)

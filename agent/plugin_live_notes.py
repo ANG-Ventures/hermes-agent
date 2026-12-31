@@ -12,12 +12,12 @@ cached byte moves. When no tool runs again this turn, the next user message carr
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable
+from typing import Any
 
 from session_rules.turns import flatten_message_text
 
 _QUEUED = "_plugin_live_notes"
-_TURN_NOTES = "_running_turn_notes"   # (the turn's token, its notes)
+_TURN_NOTES = "_running_turn_notes"
 _IN_BATCH = "_plugin_notes_in_tool_batch"
 # The install RPC thread queues while the agent thread delivers.
 _LOCK = threading.Lock()
@@ -47,31 +47,52 @@ def pop_plugin_notices(agent: Any) -> str:
     return redact_secret_source_values("\n\n".join(notes.values()))
 
 
-def begin_turn_notes(agent: Any) -> Callable[[str], None]:
-    """A new turn: drop the notes no tool result of the turn before carried, and return this turn's way in. What it
-    is given, from any thread, rides the turn's next tool result, and nothing once another turn began. Unlike a
+class TurnNotes:
+    """One turn's late notes. What ``put`` is given, from any thread, rides the turn's next tool result. Unlike a
     plugin notice such a note never rides a later user message: memory recalled for one message does not answer
-    another."""
-    token = object()
+    another. ``ended`` is set when the turn is over; from then on ``put`` takes nothing."""
 
-    def put(note: str) -> None:
+    def __init__(self) -> None:
+        self.ended = threading.Event()
+        self._notes: list[str] = []
+
+    def put(self, note: str) -> bool:
+        """Whether the turn took ``note``."""
         with _LOCK:
-            current, notes = getattr(agent, _TURN_NOTES)
-            if note and current is token:
-                setattr(agent, _TURN_NOTES, (token, (*notes, note)))
+            if not note or self.ended.is_set():
+                return False
+            self._notes.append(note)
+            return True
 
-    with _LOCK:
-        setattr(agent, _TURN_NOTES, (token, ()))
-    return put
+    def pop(self) -> str:
+        with _LOCK:
+            notes, self._notes = self._notes, []
+        return "\n\n".join(notes)
+
+    def end(self) -> None:
+        with _LOCK:
+            self.ended.set()
+            self._notes = []
+
+
+def begin_turn_notes(agent: Any) -> TurnNotes:
+    """A new turn's notes; those of the turn before are over."""
+    end_turn_notes(agent)
+    notes = TurnNotes()
+    setattr(agent, _TURN_NOTES, notes)
+    return notes
+
+
+def end_turn_notes(agent: Any) -> None:
+    """Every turn exit: drop what no tool result carried and tell the searches still running to stop."""
+    held = getattr(agent, _TURN_NOTES, None)
+    if isinstance(held, TurnNotes):
+        held.end()
 
 
 def _pop_turn_notes(agent: Any) -> str:
-    with _LOCK:
-        held = getattr(agent, _TURN_NOTES, None)
-        if not isinstance(held, tuple) or not held[1]:
-            return ""
-        setattr(agent, _TURN_NOTES, (held[0], ()))
-    return "\n\n".join(held[1])
+    held = getattr(agent, _TURN_NOTES, None)
+    return held.pop() if isinstance(held, TurnNotes) else ""
 
 
 def attach_to_tool_message(agent: Any, message: dict) -> str:
