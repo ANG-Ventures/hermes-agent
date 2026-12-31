@@ -171,8 +171,8 @@ async def test_a_turn_the_gateway_opens_does_not_stop_the_loop_while_the_store_i
     async def wake(_adapter, *, source, **_kw):
         woken.append(source)
 
-    async def evaluated(*_a):
-        return False, None
+    async def evaluated(_state, _key, row, _on):
+        return False, None, row
     monkeypatch.setattr("gateway.wake.deliver_wake", wake)
     monkeypatch.setattr("gateway.kanban_watchers._wake_downgrade_reason", lambda *a: None)
     monkeypatch.setattr(kanban_wake_defer, "prepare", lambda _runner: None)

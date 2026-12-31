@@ -669,6 +669,25 @@ def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dic
     return {"items": out, "left_out": boards.left_out}
 
 
+def _note_old_caller(profile: str) -> None:
+    """Log once per gateway that it runs code from before the wake plan. A file keeps the "once": each question of a
+    gateway elsewhere is answered by a process of its own."""
+    from urllib.parse import quote
+    from hermes_cli import kanban_db as kb
+
+    # A subscription's profile is free text: one file name, never a path.
+    seen = kb.kanban_home() / "kanban" / "notify-callers-without-wake-plan" / f"{quote(profile, safe='')}.seen"
+    try:
+        seen.parent.mkdir(parents=True, exist_ok=True)
+        seen.open("x").close()
+    except FileExistsError:
+        return
+    except OSError as exc:
+        logger.debug("kanban notifier: %s not written: %s", seen, exc)
+    logger.warning("kanban notifier: the gateway of profile %s runs code that sends no wake plan; it is served on the "
+                   "old path, without rows of owed_wakes, until it is updated (logged once: %s)", profile, seen)
+
+
 def home_claim(items: list) -> dict:
     """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id, how}``'s unseen events, ``how``
     from ``_Collector._claim_how``. ``rows``: one per item that had any, with ``i`` its place in ``items``;
@@ -703,11 +722,15 @@ def home_claim(items: list) -> dict:
                 sub = next((s for s in _kbn().list_notify_subs(conn, item["task_id"]) if _sub_key(s) == key), None)
                 if not sub:
                     continue
-                wake = item.get("wake") or {}
-                if wake.get("mode", "off") != _wake_mode(sub):
-                    continue  # switch changed, or an old gateway cannot resolve this row
+                mode, wake = _wake_mode(sub), item.get("wake") or {}
+                # Code from before the wake plan sends no such field: it sends its lines and wakes without rows.
+                old_caller = "wake" not in item and mode != "off"
+                if not old_caller and wake.get("mode", "off") != mode:
+                    continue  # the switch changed since the list
                 old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, wake, read)
                 if events:
+                    if old_caller:
+                        _note_old_caller(sub.get("notifier_profile") or "default")
                     out.append({**row, "old_cursor": old_cursor, "cursor": cursor, **({"wake": wake} if wake else {}),
                                 "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp"))})
     return {"rows": out, "left_out": boards.left_out}
