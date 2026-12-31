@@ -577,3 +577,32 @@ def test_review_run_line_makes_no_link_when_the_pr_comes_later(home, monkeypatch
         with kb.write_txn(c):
             prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
         assert not _links(c)
+
+
+def test_script_mirrors_a_ledger_hold_but_no_lift(home, monkeypatch):
+    """A cron job that writes hermes-home's ledger is 'unverified'. Its hold was refused, so the table read as free."""
+    path = home / 'batch.json'
+    row = dict(repo=REPO, number=11, cause='worker_draft', reason='why', set_at=123, set_by='tick run 1 (t_1)', reads=None)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'unverified'))
+    path.write_text(json.dumps([row]))
+    assert cli('hold', 'set', '--batch', str(path)) == 0
+    assert [(h.set_by, h.set_proof, h.set_at) for h in held()] == [('tick run 1 (t_1)', 'unverified', 123)]
+    path.write_text(json.dumps([dict(row, number=12), dict(row, number=13, lifted_head=A, lifted_at=234, lifted_by='x')]))
+    assert cli('hold', 'set', '--batch', str(path)) != 0
+    assert cli('hold', 'lift', PR, '--every-head') != 0
+    with kb.connect_closing() as c:
+        assert [tuple(r) for r in c.execute('SELECT number, lifted_at FROM pr_holds')] == [(11, None)]
+
+
+@pytest.mark.parametrize('lifted_before', [False, True])
+def test_lift_for_every_head(home, lifted_before):
+    assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0
+    assert cli('hold', 'set', PR, '--reason', 'by hand', '--cause', 'label') == 0
+    if lifted_before:
+        assert cli('hold', 'lift', PR, '--head', A, '--cause', 'operator') == 0
+        assert len(held(A)) == 1
+    assert cli('hold', 'lift', PR, '--every-head', '--cause', 'operator', '--reason', 'event happened') == 0
+    for head in (A, B):
+        assert [h.reason for h in held(head)] == ['by hand']
+    with pytest.raises(SystemExit):
+        cli('hold', 'lift', PR)

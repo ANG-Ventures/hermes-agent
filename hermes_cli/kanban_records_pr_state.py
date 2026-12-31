@@ -472,11 +472,14 @@ def _set_many(c, args, who, proof):
             raise ValueError('hold set requires PR and --reason, or --batch FILE')
         return _set(c, _pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
                     set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
-    if proof != 'operator' or args.pr:
-        raise ValueError('hold set --batch is operator only and takes no PR argument')
+    if args.pr:
+        raise ValueError('hold set --batch takes no PR argument')
     rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
     if not isinstance(rows, list):
         raise ValueError('batch must be a JSON array')
+    # Anyone may set a hold: hermes-home mirrors its ledger here from cron jobs, which have no operator token.
+    if proof != 'operator' and any(isinstance(row, dict) and row.get('lifted_at') is not None for row in rows):
+        raise ValueError('only an operator may import a lifted hold')
     count = 0
     for row in rows:
         if not isinstance(row, dict) or type(row.get('number')) is not int or row.get('task_id') is not None:
@@ -489,13 +492,15 @@ def _set_many(c, args, who, proof):
 def _lift(c, args, who, proof):
     if proof != 'operator':  # delegates sign a scoped release through add_comment, never a bare PR verb
         raise ValueError('only an operator may lift a PR hold')
-    key, head = _pr_key(args.pr), _sha(args.head)
+    key, head = _pr_key(args.pr), None if args.every_head else _sha(args.head)
     # Only one closed group retains a head. Re-lifting that group after a push moves its head.
     where = 'repo=? AND number=? AND task_id IS NULL'
     if args.cause:
         where += ' AND cause IN (' + ','.join('?' * len(args.cause)) + ')'
         key += tuple(args.cause)
-    if c.execute(f'SELECT 1 FROM pr_holds WHERE {where} AND lifted_at IS NULL', key).fetchone():
+    if head is None:   # also a hold lifted for one head only: a later push is not held by it again
+        where += ' AND (lifted_at IS NULL OR lifted_head IS NOT NULL)'
+    elif c.execute(f'SELECT 1 FROM pr_holds WHERE {where} AND lifted_at IS NULL', key).fetchone():
         c.execute(f'UPDATE pr_holds SET lifted_head=NULL WHERE {where} AND lifted_head IS NOT NULL', key)
         where += ' AND lifted_at IS NULL'
     else:
@@ -572,7 +577,7 @@ def setup_parser(sub):
     hold = sub.add_parser('hold').add_subparsers(dest='hold_action', required=True)
     p = verb(hold, 'set', 'holds', _set_many)
     p.add_argument('pr', nargs='?')
-    p.add_argument('--batch', help='JSON array of PR hold rows, operator only')
+    p.add_argument('--batch', help='JSON array of PR hold rows; only an operator may give a lifted one')
     p.add_argument('--cause', choices=_CAUSES, default='operator')
     p.add_argument('--reason')
     p.add_argument('--set-by', help='Ledger or label attribution, never proof')
@@ -580,7 +585,9 @@ def setup_parser(sub):
     p = verb(hold, 'lift', 'holds', _lift)
     p.add_argument('pr')
     p.add_argument('--cause', action='append', choices=_CAUSES)
-    p.add_argument('--head', required=True)
+    heads = p.add_mutually_exclusive_group(required=True)
+    heads.add_argument('--head')
+    heads.add_argument('--every-head', action='store_true', help='What the hold waited for has happened: also after a push')
     p.add_argument('--reason')
     p = verb(sub, 'change-set', 'changes', _change)
     p.add_argument('pr')
