@@ -201,3 +201,21 @@ def test_a_comment_that_would_be_sent_masked_keeps_the_card_pending():
     for _ in range(2):
         out = _sync(3)
         assert _refused(card) in out and "closed: " not in out
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("chars", [62_600, 64_000, 200_000])   # within the cap without room for a mark; over it
+@pytest.mark.usefixtures("unswitched")
+def test_a_dry_run_says_the_same_of_a_card_with_a_long_comment(chars, masked):
+    """t_a92327a8: a comment near the cap made the dry run's scratch copy read as a board that needs repair."""
+    if masked:
+        _config("withheld_texts: true", "masked_texts: true")
+    card = _card("sent", "plain")
+    _sync(0)
+    _edit(card, body=BODY)
+    _set_status(card, "archived")
+    _comment(card, "w " * (chars // 2))
+    dry, real = cli("linear-sync", "--dry-run"), cli("linear-sync")
+    assert (dry["exit"], dry["stderr"]) == (real["exit"], real["stderr"]), dry
+    lets_go = _line(card, "its issue in Linear stays as last sent")
+    assert (lets_go in dry["stdout"]) == (lets_go in real["stdout"]) == (chars > 62_616), dry
