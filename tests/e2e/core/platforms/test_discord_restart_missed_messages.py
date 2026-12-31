@@ -40,8 +40,10 @@ def rig(tmp_path):
     llm = FakeLLMServer(director)
     llm.start()
     gw = GatewayUnderTest(tmp_path / "rig", llm_base_url=llm.base_url,
-                          config=merge(drv.gateway_config(), {"streaming": {"enabled": False}}),
-                          env={"HERMES_ALLOW_SHADOW_CWD": "1", **drv.gateway_env()},
+                          config=merge(drv.gateway_config(), {"streaming": {"enabled": False}, "platforms": {"discord": {
+                              "extra": {"slash_commands": False}}}}),
+                          # INVOCATION_ID: as under systemd, /restart ends the process and the test starts it again
+                          env={"HERMES_ALLOW_SHADOW_CWD": "1", "INVOCATION_ID": "t", **drv.gateway_env()},
                           ready=drv.connected)
     try:
         gw.start()
@@ -91,6 +93,53 @@ def test_messages_typed_while_the_gateway_was_killed_are_answered_once(rig):
                timeout=120, on_timeout=lambda: f"{director.turns}\n{gw.tail(12000)}")
     gw.wait_idle()
     assert {token: director.turns[token] for token in typed} == dict.fromkeys(typed, 1), director.turns
+
+
+def _start_again(gw, *, killed: bool) -> None:
+    """The next start of the gateway, after a kill or after it ended itself for a restart."""
+    if killed:
+        os.killpg(gw.proc.pid, signal.SIGKILL)
+    gw.proc.wait(timeout=120)
+    sweeps = _log(gw).count("PHASE=restart_backfill ")
+    gw.start()
+    wait_until(lambda: gw.proc.poll() is not None or _log(gw).count("PHASE=restart_backfill ") > sweeps,
+               "the sweep after the start", timeout=60, on_timeout=gw.tail)
+
+
+def _log(gw) -> str:
+    return (gw.hermes_home / "logs" / "gateway.log").read_text(encoding="utf-8", errors="replace")
+
+
+@pytest.mark.slow_test(600, reason="boots a real gateway nine times")
+def test_a_command_intake_rewrites_runs_once_however_often_the_gateway_starts(rig):
+    """``restart gateway`` in a DM is ``/restart`` and, with a restricted slash menu, ``!new`` is ``/new``. Neither
+    leaves a transcript row, and a DM is read again at every start."""
+    drv, director, gw = rig
+    drv.dm("hello [in:hello]")
+    wait_until(lambda: director.turns.get("hello"), "the DM answered", timeout=90, on_timeout=gw.tail)
+
+    def ran() -> dict[str, int]:
+        shown = [v.text for v in drv.visible(drv.user_id)]
+        return {"restart": sum("Restarting gateway" in text for text in shown),
+                "new": sum("Session reset" in text or "New session" in text for text in shown)}
+
+    drv.dm("!new")
+    wait_until(lambda: ran()["new"] == 1, "!new ran", timeout=60, on_timeout=lambda: f"{drv.describe()}\n{gw.tail()}")
+    drv.dm("restart gateway")
+    wait_until(lambda: gw.proc.poll() is not None, "the gateway ended itself", timeout=90, on_timeout=gw.tail)
+    for start in range(3):
+        _start_again(gw, killed=start > 0)
+    assert (ran(), gw.proc.poll()) == ({"restart": 1, "new": 1}, None), f"{ran()}\n{gw.tail()}"
+
+    os.killpg(gw.proc.pid, signal.SIGKILL)
+    gw.proc.wait(timeout=60)
+    drv.dm("!new")
+    drv.dm("restart gateway")
+    gw.start()
+    wait_until(lambda: gw.proc.poll() is not None, "the one typed while it was down ran", timeout=90, on_timeout=gw.tail)
+    for start in range(3):
+        _start_again(gw, killed=start > 0)
+    assert (ran(), gw.proc.poll()) == ({"restart": 2, "new": 2}, None), f"{ran()}\n{gw.tail()}"
 
 
 def test_the_stand_in_pages_forward_like_discord():

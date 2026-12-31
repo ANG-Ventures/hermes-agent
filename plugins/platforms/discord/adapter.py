@@ -27,6 +27,7 @@ import time
 import traceback
 import weakref
 from contextlib import nullcontext, suppress
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urljoin
 
@@ -436,7 +437,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, unauthorized_action_notice,
     cache_image_from_url, cache_image_from_bytes_async, cache_audio_from_url, cache_audio_from_bytes_async,
     cache_document_from_bytes_async, SUPPORTED_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS,
-    _prefix_within_utf16_limit, utf16_len, validate_inbound_media_size,
+    _prefix_within_utf16_limit, coerce_plaintext_gateway_command, utf16_len, validate_inbound_media_size,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from utils.url_safety import is_safe_url
@@ -1639,7 +1640,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
             @self._client.event
             async def on_message(message: DiscordMessage):
-                adapter_self._restart_recovery.note_message(message)
+                adapter_self._note_heard(message)
                 await adapter_self._wait_for_resolved_usernames()
                 await adapter_self._dispatch_incoming_message(message)
 
@@ -5365,6 +5366,44 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return text
         return "/" + name + text[match.end():]
 
+    def _addressed_text(self, message: Any) -> tuple[str, bool, list]:
+        """``(text, this bot was mentioned, forwarded attachments)``: what was typed, the mention of this bot off."""
+        text, mentioned, forwarded_files = (message.content or "").strip(), False, []
+        if hasattr(message, "message_snapshots") and message.message_snapshots:
+            snapshot_text_parts = []
+            for snap in message.message_snapshots:
+                if getattr(snap, "content", None):
+                    snapshot_text_parts.append(snap.content.strip())
+                forwarded_files.extend(getattr(snap, "attachments", []) or [])
+            if snapshot_text_parts and not text:
+                text = "\n".join(snapshot_text_parts)
+        if self._self_is_explicitly_mentioned(message):
+            mentioned = True
+            if self._client.user:
+                text = text.replace(f"<@{self._client.user.id}>", "").strip()
+                text = text.replace(f"<@!{self._client.user.id}>", "").strip()
+        return text, mentioned, forwarded_files
+
+    def _typed_command(self, message: Any) -> Optional[str]:
+        """The gateway command intake makes of ``message``, by the rewrites and the test intake itself uses
+        (``!new``, ``restart gateway`` in a DM), or None. It acts at once and leaves no transcript row."""
+        text, _mentioned, forwarded_files = self._addressed_text(message)
+        text = self._rewrite_prefix_command(text)
+        replied_to = getattr(getattr(message, "reference", None), "resolved", None)
+        files = getattr(message, "attachments", None) or forwarded_files or replied_files_for_turn(self._client, replied_to)[0]
+        source: Any = SimpleNamespace(chat_type=self._session_chat_type(message.channel))  # all the rewrite reads
+        event = MessageEvent(text=text, message_type=MessageType.DOCUMENT if files else MessageType.TEXT, source=source)
+        coerce_plaintext_gateway_command(event)
+        return event.get_command()
+
+    def _note_heard(self, message: Any) -> None:
+        """Record a live message for the restart sweep, before any gate."""
+        self._restart_recovery.note_message(message)
+        if self._typed_command(message):
+            # No transcript will say it ran: on disk now, not with the batched write up to 10 s later, or a kill
+            # in between has the next start run it again.
+            asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+
     def _apply_owner_only_visibility(self, tree) -> None:
         """Set default_member_permissions=0 on every registered slash command.
         Discord hides ``Permissions(0)`` commands from all but Administrators (re-grantable via
@@ -7123,24 +7162,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             parent_channel_id = self._get_parent_channel_id(message.channel)
         is_voice_linked_channel = False
         # Save stripped text now: create_thread() can clobber message.content (breaks /command detection).
-        raw_content = message.content.strip()
-        normalized_content = raw_content
-        mention_prefix = False
-        snapshot_attachments = []
-        if hasattr(message, "message_snapshots") and message.message_snapshots:
-            snapshot_text_parts = []
-            for snap in message.message_snapshots:
-                if getattr(snap, "content", None):
-                    snapshot_text_parts.append(snap.content.strip())
-                snapshot_attachments.extend(getattr(snap, "attachments", []) or [])
-            if snapshot_text_parts and not raw_content:
-                raw_content = "\n".join(snapshot_text_parts)
-                normalized_content = raw_content
-        if self._self_is_explicitly_mentioned(message):
-            mention_prefix = True
-            if self._client.user:
-                normalized_content = normalized_content.replace(f"<@{self._client.user.id}>", "").strip()
-                normalized_content = normalized_content.replace(f"<@!{self._client.user.id}>", "").strip()
+        normalized_content, mention_prefix, snapshot_attachments = self._addressed_text(message)
+        if mention_prefix:
             message.content = normalized_content
         prefixed_command = self._rewrite_prefix_command(normalized_content)
         if prefixed_command != normalized_content:

@@ -3,7 +3,7 @@
 Three sources, in this order:
 
 1. Chats with a stored last-seen message id (``restart_backfill_seen``): read forward from it, page after page,
-   to the present. Neither a message count nor a time away bounds what is read.
+   to the present, however many messages that is.
 2. Chats with no entry, so first used while the gateway was away: guild channels and threads whose newest
    message is after the gap began (from the client's cache, no request), and the DM of every allowlisted user
    id. Discord gives a bot no list of its DM channels, so a first DM from a person allowed only by role or by
@@ -11,20 +11,29 @@ Three sources, in this order:
 3. Channels of the older active-channel map that have no entry yet (the first start after an upgrade): the
    earlier window (look-back, per-channel limit, channel cap), once.
 
+A message older than ``RUN_WITHIN_S`` is not run, whatever it says: a gateway switched off for a week does not carry
+out a week of requests at its start. No read that runs messages starts before that bound; what was left out is counted
+for the summary line.
+
+Not found, by design: a message in a thread that somebody closed by hand while the gateway was away for less than an
+hour. The thread is not in the cache, and a request for every known chat missing there is only made after a longer
+absence (``_ARCHIVE_AFTER_S``).
+
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
 (one per 100 messages to read) only when it has a message newer than the last one seen there, or was in use in
 the five minutes before the gateway was last heard; a known DM costs two (open the channel, read it); an
 allowlisted user with no known DM costs two, once; and when nothing was heard for an hour, each known guild chat
-that is not in the cache (an archived thread) costs one to look at. The transcript stays the authority on what already ran (INV-1).
+that is not in the cache (an archived thread) costs one to look at; and when nothing was heard for ``RUN_WITHIN_S``,
+each chat read costs one more, to count what is left out. The transcript stays the authority on what already ran (INV-1).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from plugins.platforms.discord.restart_backfill_seen import epoch_of
+from plugins.platforms.discord.restart_backfill_seen import epoch_of, snowflake_at
 from plugins.platforms.discord.restart_backfill_window import already_taken, read_missed_window
 
 logger = logging.getLogger(__name__)
@@ -33,13 +42,9 @@ _SETTLED, _IN_FLIGHT, _UNANSWERABLE = "settled", "in_flight", "unanswerable"
 # Discord's shortest thread auto-archive. A thread written to while the gateway was away for less than this is
 # still active, so in the cache; past it the thread can be archived again with the message unread.
 _ARCHIVE_AFTER_S = 3600.0
-# A typed gateway command (``/new``), after any leading mentions. It acts at once and leaves no transcript row,
-# so the transcript cannot say whether it ran.
-_TYPED_COMMAND = re.compile(r"\s*(?:<@[!&]?\d+>\s*)*/\S")
-
-
-def _typed_command(msg: Any) -> bool:
-    return bool(_TYPED_COMMAND.match(getattr(msg, "content", None) or ""))
+# A message older than this when the sweep reads it is not run. It also keeps every read inside what the holder
+# remembers of the messages it took (7 days, ``fabric.connector.buffer.KEEP_S``).
+RUN_WITHIN_S = 86400.0
 
 
 @dataclass
@@ -54,6 +59,7 @@ class _Sweep:
     adapter: Any
     generation: int = 0
     floor: int = 0
+    oldest: int = 0  # no message up to this id is run (``RUN_WITHIN_S``)
     long_away: bool = True
     channels: int = 0
     reinject_attempts: int = 0
@@ -62,6 +68,7 @@ class _Sweep:
     reinject_failed: int = 0
     unanswerable_channels: int = 0
     unread_channels: int = 0
+    left_out: int = 0
 
     @property
     def state(self) -> Any:
@@ -95,6 +102,15 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
     if present:
         sweep.skipped_in_transcript += 1
         return _SETTLED
+    if int(msg.id) <= sweep.oldest:
+        sweep.left_out += 1
+        return _SETTLED
+    command = adapter._typed_command(msg)
+    if command:
+        # No transcript will say it ran, and it may end this process (``/restart``): on disk before it runs, so no
+        # later start runs it again. One whose dispatch raises is not retried.
+        sweep.state.note_message(msg)
+        await asyncio.to_thread(sweep.state.flush)
     # The FULL normal handler (INV-4): the same dedup / self / system / bot / allowlist / mention gates as a live
     # message. A raised re-inject leaves the message absent from the transcript, so the next sweep finds it
     # (INV-8). ``reinject_attempts`` counts attempts: a gate can refuse without raising.
@@ -105,20 +121,30 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
         sweep.reinject_failed += 1
         logger.debug("[%s] backfill: re-inject failed for msg %s", adapter.name, msg_id, exc_info=True)
         return _IN_FLIGHT
-    # A command has run by now and never lands in a transcript: holding the gap for it would run it again.
-    return _IN_FLIGHT if admitted is True and not _typed_command(msg) else _SETTLED
+    return _IN_FLIGHT if admitted is True and not command else _SETTLED
+
+
+async def _count_left_out(sweep: _Sweep, channel: Any, after: int) -> None:
+    """Count what was typed in ``channel`` after ``after`` and is too old to run: one request, so at most 100."""
+    async for msg in channel.history(after=_After(after), oldest_first=True, limit=100):
+        if int(msg.id) > sweep.oldest:
+            return
+        await _recover(sweep, msg)
 
 
 async def _read_forward(sweep: _Sweep, channel: Any, anchor: int, seen: int = 0) -> None:
     """Every message of ``channel`` after ``anchor``, oldest first, to the present; then record how far the chat
     is settled. A message that was admitted is not in the transcript yet: the gap stays open just before it,
     and the next sweep reads from there (what has landed by then is skipped). ``seen`` is the newest message
-    heard live: a typed command up to it ran when it came and is not run again."""
+    heard before the gap opened: a typed command up to it ran when it came and is not run again."""
     sweep.channels += 1
-    through = previous = anchor
+    if sweep.floor < sweep.oldest and max(anchor, seen) < sweep.oldest:
+        await _count_left_out(sweep, channel, max(anchor, seen))
+    through = previous = anchor = max(anchor, sweep.oldest)
     gap = 0
     async for msg in channel.history(after=_After(anchor), oldest_first=True, limit=None):
-        outcome = _SETTLED if int(msg.id) <= seen and _typed_command(msg) else await _recover(sweep, msg)
+        ran = int(msg.id) <= seen and sweep.adapter._typed_command(msg)
+        outcome = _SETTLED if ran else await _recover(sweep, msg)
         if outcome == _UNANSWERABLE:
             # Fail toward no-dup: nothing more of this chat until the transcript can answer (INV-9).
             sweep.unanswerable_channels += 1
@@ -184,7 +210,7 @@ async def _sweep_seen(sweep: _Sweep, chats: list[tuple[str, dict[str, Any]]]) ->
         try:
             channel = await _seen_channel(sweep, cid, rec)
             if channel is not None and _served(sweep.adapter, channel):
-                await _read_forward(sweep, channel, rec["g"], rec["c"])
+                await _read_forward(sweep, channel, rec["g"], rec["s"])
         except Exception as exc:
             if _gone(exc):
                 sweep.state.settle(cid, sweep.generation, through=rec["c"])
@@ -298,6 +324,7 @@ async def run(adapter: Any, *, now: float) -> None:
         losses = state.connection_losses
         sweep.generation, sweep.floor, chats = state.open_chats()
         floor = sweep.floor
+        sweep.oldest = snowflake_at(now - RUN_WITHIN_S)
         sweep.long_away = not floor or now - epoch_of(floor) >= _ARCHIVE_AFTER_S
         known, dm_users = state.seen_chat_ids(), state.dm_user_ids()
         if adapter._client is not None:
@@ -307,13 +334,14 @@ async def run(adapter: Any, *, now: float) -> None:
             done |= await _sweep_unseen(sweep, floor, known, dm_users)
         await _sweep_windows(sweep, now, done | state.seen_chat_ids())
         # One content-free summary line (privacy AC-12). ``reinject_attempts`` is an upper bound on what ran.
-        loud = sweep.reinject_attempts or sweep.reinject_failed or sweep.unanswerable_channels
+        loud = sweep.left_out or sweep.reinject_attempts or sweep.reinject_failed or sweep.unanswerable_channels
         logger.log(
             logging.WARNING if loud else logging.INFO,
             "[%s] PHASE=restart_backfill channels=%d reinject_attempts=%d skipped_in_transcript=%d "
-            "skipped_held=%d reinject_failed=%d unanswerable_channels=%d unread_channels=%d",
+            "skipped_held=%d reinject_failed=%d unanswerable_channels=%d unread_channels=%d "
+            "left_out_over_24h=%d",
             adapter.name, sweep.channels, sweep.reinject_attempts, sweep.skipped_in_transcript,
-            sweep.skipped_held, sweep.reinject_failed, sweep.unanswerable_channels, sweep.unread_channels,
+            sweep.skipped_held, sweep.reinject_failed, sweep.unanswerable_channels, sweep.unread_channels, sweep.left_out,
         )
         state.mark_outage_swept(losses, floor=now - adapter._discord_restart_backfill_lookback_seconds(),
                                 recovered=sweep.recovered)

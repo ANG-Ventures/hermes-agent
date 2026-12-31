@@ -5,11 +5,13 @@ look-back, was a DM quiet for 15 minutes, ranked past the 50 most recent chats, 
 was away, or the gateway was away for longer than 15 minutes (38 of 105 typed messages in a 13-kill run). These
 tests drive the real sweep on a real session store; the chat doubles answer ``history(after=)`` as Discord does.
 """
+import asyncio
 import time
 from types import SimpleNamespace
 
 import pytest
 
+import discord
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 from plugins.platforms.discord.restart_backfill_seen import SEEN_MARGIN_MS, before_margin
@@ -33,6 +35,10 @@ class _Chat:
         self.guild = None if dm_with else GUILD
         self.recipient = dm_with
         self.messages = []
+
+    @property
+    def __class__(self):  # the adapter tells a DM by ``isinstance``
+        return discord.DMChannel if self.recipient else _Chat
 
     def say(self, message_id, content, author=PERSON):
         self.messages.append(_make_msg(message_id, author, self, content=content))
@@ -114,19 +120,25 @@ def _id_of(chat, content):
 
 
 @pytest.mark.asyncio
-async def test_a_chat_is_read_from_its_last_seen_message_however_long_the_gateway_was_away(home):
+async def test_a_message_older_than_a_day_is_left_out_and_counted_and_a_younger_one_runs(home, caplog):
     adapter, store, db = _build_adapter_with_store(home)
     chat = _Chat(987101)
     _seed_session_for_channel(adapter, store, db, chat, PERSON)
     adapter._restart_recovery.note_message(chat.say(_id(3 * 86400), "seen three days ago"))
     chat.say(_id(2 * 86400), "two days ago, gateway down")
+    chat.say(_id(25 * 3600), "/new")
+    chat.say(_id(23 * 3600), "23 hours ago, gateway down")
     chat.say(_id(60), "a minute ago, gateway down")
+    fresh = _Chat(987140, name="fresh")
+    fresh.say(_id(25 * 3600), "first message here, 25 hours ago")
     _restarted(adapter)
-    _client(adapter, [chat])
+    _client(adapter, [chat, fresh])
 
-    await adapter._backfill_missed_messages()
+    with caplog.at_level("WARNING"):
+        await adapter._backfill_missed_messages()
 
-    assert _texts(adapter) == ["seen three days ago", "two days ago, gateway down", "a minute ago, gateway down"]
+    assert _texts(adapter) == ["23 hours ago, gateway down", "a minute ago, gateway down"]
+    assert [line.rsplit("left_out_over_24h=", 1)[1] for line in caplog.messages if "PHASE=restart_backfill " in line] == ["3"]
 
 
 @pytest.mark.asyncio
@@ -264,11 +276,14 @@ async def test_a_message_still_waiting_when_the_gateway_died_is_found_however_lo
 
 
 @pytest.mark.asyncio
-async def test_a_chat_last_heard_a_week_ago_is_read_from_its_last_message_on(home):
+async def test_a_gap_left_open_a_week_ago_is_read_from_a_day_ago_on(home):
     """The holder forgets what it took after 7 days: re-reading that far back would run an answered message."""
     adapter, _store, _db = _build_adapter_with_store(home)
     dm = _Chat(987122, dm_with=PERSON)
-    adapter._restart_recovery.note_message(dm.say(_id(8 * 86400), "answered eight days ago"))
+    state = adapter._restart_recovery
+    state.note_message(dm.say(_id(8 * 86400), "answered eight days ago"))
+    state.settle(dm.id, 0, through=dm.last_message_id, gap=_id(8 * 86400 + 60), pending=True)
+    state.note_message(_Chat(987141).say(_id(10), "the last message seen anywhere"))
     dm.say(_id(4), "typed while the gateway was down")
     _restarted(adapter)
     _client(adapter, [], dms=[dm])
@@ -276,6 +291,105 @@ async def test_a_chat_last_heard_a_week_ago_is_read_from_its_last_message_on(hom
     await adapter._backfill_missed_messages()
 
     assert _texts(adapter) == ["typed while the gateway was down"]
+    assert [read["after"] >= _id(86400 + 60) for read in dm.reads] == [True]
+
+
+@pytest.mark.parametrize("text, slash_commands", [("restart gateway", True), ("Please restart the gateway.", True),
+                                                  ("!new", False), ("<@99999> !new", False)])
+@pytest.mark.asyncio
+async def test_a_command_only_intake_recognizes_runs_once(home, text, slash_commands):
+    """Heard live it is not run again, typed while the gateway was down it runs once, however many starts follow."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    adapter._slash_command_scope = "all" if slash_commands else "none"
+    dm = _Chat(987142, dm_with=PERSON)
+    adapter._restart_recovery.note_message(dm.say(_id(30), text))
+    _client(adapter, [], dms=[dm])
+    for _start in range(3):
+        _restarted(adapter)
+        await adapter._backfill_missed_messages()
+    assert _texts(adapter) == []
+
+    dm.say(_id(4), text)
+    for _start in range(3):
+        _restarted(adapter)
+        await adapter._backfill_missed_messages()
+    assert _texts(adapter) == [text]
+
+
+@pytest.mark.asyncio
+async def test_a_path_and_an_ordinary_bang_are_messages_not_commands(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987143, dm_with=PERSON)
+    for text in ("/etc/hosts looks wrong", "!new"):  # the slash menu is not restricted: ``!new`` is text
+        adapter._restart_recovery.note_message(dm.say(_id(30, len(text)), text))
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert sorted(_texts(adapter)) == ["!new", "/etc/hosts looks wrong"]
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_ends_the_process_is_on_disk_before_it_runs(home):
+    class _Killed(BaseException):
+        pass
+
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987144, dm_with=PERSON)
+    adapter._restart_recovery.note_message(dm.say(_id(600), "seen"))
+    dm.say(_id(4), "/restart")
+
+    async def dispatch(msg):
+        adapter._dispatched.append(msg)
+        if msg.content == "/restart":
+            raise _Killed  # the process is gone: nothing after this line is written
+        return True
+    adapter._dispatch_incoming_message = dispatch
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+    with pytest.raises(_Killed):
+        await adapter._backfill_missed_messages()
+
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter).count("/restart") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_command_typed_while_away_runs_though_a_live_message_came_before_the_sweep(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987145, dm_with=PERSON)
+    adapter._restart_recovery.note_message(dm.say(_id(600), "/status"))
+    dm.say(_id(60), "/new")
+    state = _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+    state.open_gaps(time.time())  # Discord's session begins
+    state.note_message(dm.say(_id(1), "live, before the sweep"))
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/new", "live, before the sweep"]
+
+
+@pytest.mark.asyncio
+async def test_a_command_heard_live_is_on_disk_at_once(home):
+    """The batched write comes up to 10 s later: a gateway killed in between ran the command again."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    dm = _Chat(987146, dm_with=PERSON)
+    state.note_message(dm.say(_id(60), "the first write is not batched"))
+    state.flush()
+
+    adapter._note_heard(dm.say(_id(1), "/new"))
+
+    for _try in range(200):
+        after_a_kill = _DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2]
+        if dict(after_a_kill)[str(dm.id)]["s"] == dm.last_message_id:
+            break
+        await asyncio.sleep(0.02)
+    else:
+        pytest.fail("the command is not on disk")
 
 
 @pytest.mark.asyncio

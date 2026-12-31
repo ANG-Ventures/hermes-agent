@@ -6,7 +6,6 @@ away and how much was said meanwhile do not decide what is recovered.
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -15,9 +14,6 @@ logger = logging.getLogger(__name__)
 # drain), so a gap opens this far before the last message seen. Re-reading is safe: the transcript says what ran.
 SEEN_MARGIN_MS = 300_000
 _DISCORD_EPOCH_MS = 1420070400000
-# The holder forgets which messages it took after 7 days (``fabric.connector.buffer.KEEP_S``): a margin that
-# reaches further back would run an answered message again at every start.
-_MARGIN_UP_TO_S = 6 * 86400.0
 
 
 def before_margin(message_id: int) -> int:
@@ -41,11 +37,12 @@ def _as_id(raw: Any) -> int:
 
 
 def _entry() -> dict[str, Any]:
-    return {"c": 0, "g": 0}
+    return {"c": 0, "g": 0, "s": 0}
 
 
 class SeenChatsState:
-    """Per chat: the newest message id seen (``c``) and, while part of it may be unread, where to read from (``g``).
+    """Per chat: the newest message id seen (``c``) and, while part of it may be unread, where to read from (``g``)
+    and the newest id seen when this session's gap opened (``s``: what came live since does not move it).
 
     A base for the state class that owns ``_lock`` and the ``_writer`` persisting ``_seen_snapshot()``. A gap opens
     for every chat when the process starts and on every new Discord session, and closes when a sweep has read the
@@ -70,7 +67,7 @@ class SeenChatsState:
         for cid, rec in (chats.items() if isinstance(chats, dict) else ()):
             if not isinstance(rec, dict) or not _as_id(rec.get("c")):
                 continue
-            entry: dict[str, Any] = {"c": _as_id(rec.get("c")), "g": _as_id(rec.get("g"))}
+            entry: dict[str, Any] = {**_entry(), "c": _as_id(rec.get("c")), "g": _as_id(rec.get("g"))}
             for key in ("u", "gid", "p"):
                 if rec.get(key):
                     entry[key] = str(rec[key])
@@ -78,7 +75,7 @@ class SeenChatsState:
         self._seen_max = _as_id(raw.get("max"))
         self._floor = _as_id(raw.get("floor"))
         self._first = _as_id(raw.get("first"))
-        self._open_gaps_locked(time.time())  # the process was away
+        self._open_gaps_locked()  # the process was away
 
     def _seen_snapshot(self) -> dict[str, Any]:
         """Caller holds the lock."""
@@ -87,12 +84,12 @@ class SeenChatsState:
         return {"seen": {"chats": {cid: dict(rec) for cid, rec in self._seen.items()},
                          "max": self._seen_max, "floor": self._floor, "first": self._first}}
 
-    def _open_gaps_locked(self, now: float) -> None:
+    def _open_gaps_locked(self) -> None:
         self._gap_gen += 1
-        old = snowflake_at(now - _MARGIN_UP_TO_S)
         for rec in self._seen.values():
+            rec["s"] = rec["c"]
             if not rec["g"]:
-                rec["g"] = rec["c"] if rec["c"] <= old else max(before_margin(rec["c"]), self._first)
+                rec["g"] = max(before_margin(rec["c"]), self._first)
         if not self._floor and self._seen_max:
             self._floor = max(before_margin(self._seen_max), self._first)
 
@@ -108,7 +105,7 @@ class SeenChatsState:
         """A new Discord session began: whatever was typed since each chat's last seen message may be unread."""
         with self._lock:
             if self._seen_max:
-                self._open_gaps_locked(now)
+                self._open_gaps_locked()
             else:
                 # The first connection ever: a start after it has a floor even when no message came in between.
                 self._seen_max = self._first = snowflake_at(now)
@@ -136,7 +133,7 @@ class SeenChatsState:
             rec = self._seen.get(cid)
             if rec is None:
                 # First heard while the floor is open: what was typed there before this message is unread.
-                rec = self._seen[cid] = {"c": 0, "g": self._floor}
+                rec = self._seen[cid] = {**_entry(), "g": self._floor}
             rec["c"] = max(rec["c"], mid)
             if dm_user:
                 rec["u"] = str(dm_user)
