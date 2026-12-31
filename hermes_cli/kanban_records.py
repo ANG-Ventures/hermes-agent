@@ -165,6 +165,7 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
 # board write, so a verb that journals before its record holds its lines until the commit.
 _AT_COMMIT: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
 _LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
+_RESUMED: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("kanban_records_resumed", default=None)
 
 
 @contextlib.contextmanager
@@ -178,10 +179,12 @@ def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
     at_commit = _AT_COMMIT.set(_AT_COMMIT.get() if conn.in_transaction else "on" in record_switch.modes().values())
     outer = _LEFT.get()
     left = _LEFT.set([] if outer is None else outer)
+    resumed_now = _RESUMED.set(set() if outer is None else _RESUMED.get())
     try:
         yield
         moved = [] if outer is not None else _LEFT.get() or []
     finally:
+        _RESUMED.reset(resumed_now)
         _LEFT.reset(left)
         _AT_COMMIT.reset(at_commit)
     if moved:
@@ -205,6 +208,17 @@ def left_review(task_id: str) -> bool:
         return False
     left.append(task_id)
     return True
+
+
+def mark_resumed(task_id: str) -> None:
+    """The running verb takes the card back to its review. Its event comes last, after a comment that may hold a verdict."""
+    cards = _RESUMED.get()
+    if cards is not None:
+        cards.add(task_id)
+
+
+def resumed(task_id: str) -> bool:
+    return task_id in (_RESUMED.get() or ())
 
 
 def end_named(task_id: str) -> None:

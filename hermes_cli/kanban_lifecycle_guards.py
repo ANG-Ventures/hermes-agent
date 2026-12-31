@@ -147,7 +147,8 @@ def _trigger_definitions() -> dict[str, str]:
     # episode: its review->running claim is not an exit, and that run's profile is the reviewer, never the
     # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177). The run's role says so
     # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review. With the
-    # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616).
+    # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616). A hand-off that
+    # names nobody still is the review's own: the retry must not make a name up.
     review_claims = """SELECT c.run_id FROM task_events c WHERE c.task_id=NEW.id AND c.run_id IS NOT NULL
                          AND c.kind='claimed' AND json_valid(c.payload)
                          AND json_extract(c.payload, '$.source_status')='review'"""
@@ -159,8 +160,8 @@ def _trigger_definitions() -> dict[str, str]:
             SELECT 1 FROM task_events WHERE task_id=NEW.id
             AND kind='review_requested'
             AND json_valid(payload)
-            AND length(json_extract(payload, '$.implementer')) > 0
-            AND (COALESCE(json_extract(payload, '$.review_exit_id'), 0) =
+            AND (length(json_extract(payload, '$.implementer')) > 0
+                 AND COALESCE(json_extract(payload, '$.review_exit_id'), 0) =
                 (SELECT COALESCE(max(id), 0) FROM task_status_audit
                  WHERE task_id=NEW.id AND old_status='review' AND new_status!='review')
               OR OLD.current_run_id IN ({review_claims})

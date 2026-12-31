@@ -219,6 +219,21 @@ def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tm
     assert kb.get_task(conn, tid).assignee == "worker"
 
 
+def test_retry_makes_up_no_implementer_the_hand_off_does_not_name(conn, tmp_path):
+    tid = kb.create_task(conn, title="t", assignee="reviewer-a")
+    board._review(conn, tid, reviewer="reviewer-a")
+    assert kb.claim_review_task(conn, tid)
+    conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='claimed'", (tid,))
+    assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=2,
+                                       release_claim=True, end_run=True)
+    assert [json.loads(e[0])["implementer"] for e in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,))] == [None]
+    rec.switch(tmp_path / ".hermes", reviews="shadow")
+    ok, why = kb.request_sendback(conn, tid, payload=RED)
+    assert not ok and "no valid implementer" in why
+    assert kb.get_task(conn, tid).status == "review"
+
+
 def _reopened_raw_review(conn):
     """A card whose last cycle has no implementer, reopened out of review."""
     tid = board._card(conn)
@@ -418,12 +433,16 @@ def test_waking_a_scheduled_review_keeps_the_operator_s_choice(conn, tmp_path, c
     assert "record_mismatch" not in caplog.text
 
 
+@pytest.mark.parametrize("comment", ["go on", board._coverage(verdict="reject")])
 @pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_an_unblock_with_a_comment_goes_on_with_the_same_cycle(conn, tmp_path, mode):
+def test_an_unblock_with_a_comment_goes_on_with_the_same_cycle(conn, tmp_path, mode, comment):
     rec.switch(tmp_path / ".hermes", reviews=mode)
     tid = board._in_review(conn, reviewer="reviewer-a")
     assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
-    assert kb.unblock_task(conn, tid, comment=("apollo", "go on", None, None))
+    assert kb.unblock_task(conn, tid, comment=("apollo", comment, None, None))
+    assert board._cycles(conn, tid) == [("worker", "reviewer-a", None)]
+    assert all(cycle for cycle, in board._verdicts(conn, "cycle_id"))
+    assert (("changes_requested",) in board._verdicts(conn, "verdict")) == ("reject" in comment)
     assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
     assert board._cycles(conn, tid) == [("worker", "reviewer-a", "changes_requested")]
 

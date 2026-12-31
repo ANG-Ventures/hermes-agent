@@ -279,10 +279,10 @@ def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) ->
 
 def brought_back(conn: sqlite3.Connection, task_id: str, entry: int) -> bool:
     """The trigger wrote the hand-off event ``entry`` because a verb brought the card back to its review. The verb's own
-    event comes next, after the comment it may add."""
+    event comes next, after the comment it may add; until then the verb says so itself."""
     then = conn.execute("SELECT kind FROM task_events WHERE task_id = ? AND id > ? AND kind != 'commented' ORDER BY id LIMIT 1",
                         (task_id, entry)).fetchone()
-    return then is not None and then[0] in ("unblocked", "promoted", "reopened")
+    return then[0] in ("unblocked", "promoted", "reopened") if then else rec.resumed(task_id)
 
 
 def parked_phase(conn: sqlite3.Connection, task_id: str) -> str:
@@ -566,6 +566,7 @@ def record_resume(conn: sqlite3.Connection, task_id: str) -> None:
     if now is None:
         return
     seen, reviewer = now
+    rec.mark_resumed(task_id)
 
     def rows() -> None:
         cycle = _current(conn, task_id, seen)
