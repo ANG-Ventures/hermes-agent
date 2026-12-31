@@ -896,10 +896,11 @@ class OpenAICompatRoutesMixin:
         def _on_status(kind, message=None):
             # Lifecycle/warning status (provider wait, auto-recovery countdown, fallback switch) as a
             # ``hermes.status`` event, so a client sees why the stream is silent instead of a dead socket.
+            from agent.notice_text import route_status_kind
             from gateway.platforms.api_server import _redact_api_error_text
             text = _redact_api_error_text(message if message is not None else kind or "").strip()
             if text:
-                stream_q.put_threadsafe(("__status__", {"kind": str(kind), "text": text}))
+                stream_q.put_threadsafe(("__status__", {"kind": route_status_kind(kind, message), "text": text}))
         agent_ref = [None]
         agent_task = asyncio.ensure_future((run_agent or self._run_agent)(
             stream_delta_callback=_on_delta, reasoning_callback=_on_reasoning, status_callback=_on_status,

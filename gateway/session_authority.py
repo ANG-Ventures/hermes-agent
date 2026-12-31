@@ -1115,23 +1115,22 @@ class SessionAuthority:
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
         from gateway.session_cli_turn import admit_cli_turn
-        finite = admit_finite(request.payload)
+        source = self.sessions[request.ref.session_id].source
         store = authority_persistence(self)
         def admitted():
             # The exact durable identity (authenticated principal + target + request id); the
             # attachment fields it yields still pass the full payload-digest comparison below.
             return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
                                                        request_id=request.request_id))
-        payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
+        payload = {'text': request.payload['text'], **admit_finite(request.payload), **admit_surface(request.payload),
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
-                   **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+                   **admit_attachments(request.payload.get('attachments'), admitted=admitted, kept_name=partial(inbound_record.row_content, runner=self.runner, source=source))}
         host_prompts = self.sessions[request.ref.session_id].host_prompts
         if (prompt := None if 'host_prompt' in payload.get('cli_turn_v1', {}) else written.host_prompt(host_prompts, payload['text'])) is not None:
             # Committed with this input: the drain may run after a restart, or after the person typed the same text.
             payload['cli_turn_v1'] = {**payload.get('cli_turn_v1', {}), 'host_prompt': prompt}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
-        source = self.sessions[request.ref.session_id].source
         from gateway.owner_identity import same_owner
         if source is not None and not same_owner(source.user_id, actor.subject):
             # Durable server authorization, not a client payload field. The original
@@ -1146,10 +1145,11 @@ class SessionAuthority:
         def admit():
             decision = AdmissionHold()  # the store's release decision, from this write: a second read could fail
             try:
+                kept = inbound_record.submitted(payload, self.runner, source)   # here, off the loop: a long text takes seconds
                 row, created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
-                    request_id=request.request_id, payload=payload,
-                    facts=admission_facts(store, payload, principal_id=actor.subject, request_id=request.request_id),
+                    request_id=request.request_id, payload=kept,
+                    facts=admission_facts(store, kept, principal_id=actor.subject, request_id=request.request_id),
                     intent='redirect' if request.interrupt_admission_id else request.intent,
                     gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
                     api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold), hold_result=decision)

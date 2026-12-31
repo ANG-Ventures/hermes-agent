@@ -74,7 +74,7 @@ from approval.detection.bounded_scan import parse_python, scan_clock, scan_withi
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_masked_text
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_only_secret_free
 
 logger = logging.getLogger(__name__)
 
@@ -3179,7 +3179,7 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
-@quotes_masked_text
+@quotes_only_secret_free
 def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
     ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
@@ -4366,10 +4366,8 @@ def _contains_unsafe_gateway_action(
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
     written = _collect_heredoc_written_scripts(command, cwd, written)
 
-    from approval.detection.shell_heredoc import (
-        inert_python_heredoc_bodies,
-        strip_inert_heredoc_bodies,
-    )
+    from approval.detection.shell_heredoc import inert_python_heredoc_bodies, strip_inert_heredoc_bodies
+    from cron.lifecycle_read_only_bodies import without_read_only_python_bodies
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
@@ -4381,7 +4379,7 @@ def _contains_unsafe_gateway_action(
             read_as_data=read_as_data, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
         )
-        budget.hit = budget.hit if source else quotable_hit(budget.hit, text, command)
+        budget.hit = budget.hit if source else quotable_hit(budget.hit, command)
         return unsafe
 
     # Scripts are read from this host first, also for a remote backend whose model cannot see them.
@@ -4412,12 +4410,14 @@ def _contains_unsafe_gateway_action(
             masked_body = body
         hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
         if hit is not None:
-            budget.hit = budget.hit or hit + " (inside a python heredoc body)"
+            budget.hit = budget.hit or quotable_hit(hit + " (inside a python heredoc body)", command)
             return True
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
     # oversized data file mentioned there otherwise fails closed as a "script".
-    shell_command = strip_inert_heredoc_bodies(command, python_semicolon_chain=True)
+    walked = without_read_only_python_bodies(command) if depth == 0 else command
+    python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
+    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
     masked_bodies = [_mask_read_only_python_paths(body) for body in python_bodies]
 
     for payload in _iter_shell_command_payloads(shell_command):
@@ -4436,7 +4436,7 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
-        command, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only

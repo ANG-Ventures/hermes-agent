@@ -57,10 +57,11 @@ def store_upload(service, room_id, params):
         data = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise AuthorityRefusal('invalid_params') from exc
+    from gateway.inbound_record import row_content
     with _room_attachments(service) as store:
         return store.put(
             room_id=room_id, upload_id=params.get('upload_id'), kind=params.get('kind'),
-            name=params.get('name'), mime=params.get('mime'), data=data)
+            name=row_content(params.get('name')), mime=params.get('mime'), data=data)
 
 
 def read_download(service, room_id, params):
@@ -77,6 +78,8 @@ def read_download(service, room_id, params):
 
 def append_user_event(service, *, room_id, event_id, payload, gateway_id, epoch):
     from gateway import hosted_rooms
+    from gateway.inbound_record import row_content
+    payload = {**payload, 'text': row_content(payload['text'])}
     manifest = payload.get('attachments', [])
     transitioned = []
     with _room_attachments(service) as store:
@@ -121,6 +124,19 @@ def prepare_before_submit(prepare):
         raise
 
 
+def _kept_names(manifest, prompt):
+    """What the retained copy of each file is called, as the member's admission masks the path in the prompt."""
+    from gateway.inbound_record import row_content
+    names = [item['name'] for item in manifest]
+    return [row_content(name, turn='\n\n'.join([prompt, *names])) for name in names]
+
+
+def is_committed(payload, expected):
+    """Whether an admission holds *expected*, as it was sent or as the member's profile masks it."""
+    from gateway.inbound_record import submitted
+    return payload == expected or payload == submitted(expected)
+
+
 def submission_payload(rpc, prompt, attachments=None):
     """Resolve only event-bound, member-authorized bytes, never a caller path."""
     return bound_submission_payload(
@@ -144,7 +160,7 @@ def bound_submission_payload(owner, *, room_id, member_id, prompt, attachments=N
     references = []
     if transferred is not None and [item for item, data in transferred] != manifest:
         raise AuthorityRefusal('permission_denied')
-    for index, item in enumerate(manifest):
+    for index, (item, kept_name) in enumerate(zip(manifest, _kept_names(manifest, prompt))):
         if transferred is None:
             with _room_attachments(owner) as store:
                 saved = store.read(room_id=room_id, attachment_id=item['attachment_id'],
@@ -164,7 +180,7 @@ def bound_submission_payload(owner, *, room_id, member_id, prompt, attachments=N
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as output:
                 output.write(data)
-            reference = capture_native_media([path])[0]
+            reference = capture_native_media([path], [kept_name])[0]
         references.append(reference)
     paths = restore_native_media(references)
     from gateway.session_ingress_media import _ATTACHMENT_MIMES
@@ -205,7 +221,7 @@ def committed_submission_payload(rpc, prompt, attachments=None):
     return {'text': payload['text'], **admit_attachments(payload.get('attachments'))}
 
 
-def _attested_inputs(attachments, digests):
+def _attested_inputs(prompt, attachments, digests):
     """``(manifest item, retained reference)`` per bound input, from source-attested digests.
 
     Retained inputs are content-addressed under ``native-inputs/<sha256>/<name>`` (images
@@ -221,8 +237,8 @@ def _attested_inputs(attachments, digests):
         raise AuthorityRefusal('permission_denied')
     root = _media_root()
     inputs = []
-    for item, digest in zip(manifest, digests):
-        name = digest + Path(item['name']).suffix if item['mime'] in _ATTACHMENT_MIMES else item['name']
+    for item, digest, kept_name in zip(manifest, digests, _kept_names(manifest, prompt)):
+        name = digest + Path(item['name']).suffix if item['mime'] in _ATTACHMENT_MIMES else kept_name
         inputs.append((item, {'path': str(root / digest / name), 'sha256': digest, 'size': item['size']}))
     return inputs
 
@@ -241,7 +257,7 @@ def attested_submission_payload(prompt, attachments, digests):
         return {'text': prompt}
     from gateway.session_ingress_media import _ATTACHMENT_MIMES
     documents, media, media_types = [], [], []
-    for item, reference in _attested_inputs(attachments, digests):
+    for item, reference in _attested_inputs(prompt, attachments, digests):
         if item['mime'] in _ATTACHMENT_MIMES:
             media.append(reference)
             media_types.append(item['mime'])
@@ -251,7 +267,7 @@ def attested_submission_payload(prompt, attachments, digests):
     return {'text': text, **({'attachments_v1': {'media': media, 'media_types': media_types}} if media else {})}
 
 
-def verify_attested_documents(attachments, digests):
+def verify_attested_documents(prompt, attachments, digests):
     """Refuse ``storage_unavailable`` unless every retained document at the destination
     still hashes to its source-attested digest.
 
@@ -263,5 +279,5 @@ def verify_attested_documents(attachments, digests):
     if not attachments:
         return
     from gateway.session_ingress_media import _ATTACHMENT_MIMES, restore_native_media
-    restore_native_media([reference for item, reference in _attested_inputs(attachments, digests)
+    restore_native_media([reference for item, reference in _attested_inputs(prompt, attachments, digests)
                           if item['mime'] not in _ATTACHMENT_MIMES])

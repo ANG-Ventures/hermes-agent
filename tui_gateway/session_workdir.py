@@ -586,6 +586,28 @@ def _workdir_row_model_config(session: dict) -> tuple[str, dict]:
     return row_model, with_session_yolo(model_config, session.get("session_key") or "") or model_config
 
 
+def _session_row_spec(session: dict):
+    """The ``sessions`` row of a live session, as its first write creates it."""
+    from persistence.conversation.sessions import NewSession
+    row_model, model_config = _workdir_row_model_config(session)
+    profile_home = session.get("profile_home")
+    return NewSession(
+        session["session_key"], source=_session_source(session), model=row_model, model_config=model_config or None,
+        parent_session_id=session.get("parent_session_id") or None, cwd=_persisted_session_cwd(session),
+        # The login this session was opened under, in the same ``<provider>:<id>`` form the agent is
+        # built with — the row is the only place the identity reaches the store, and the upsert can't
+        # add it later (user_id is set at insert). None (no password provider, legacy token, stdio)
+        # leaves the column empty exactly as before.
+        user_id=_session_auth_user_id(session),
+        # Self-describing rows: aggregators merging several profile DBs can't rely on which file a row came
+        # from; a NULL is only repaired by the one-shot backfill.
+        # Stamp the launch profile explicitly instead of leaving NULL — NULL is exactly what the
+        # #94724 legacy-owner backfill exists to repair, and rows minted AFTER that one-shot
+        # backfill ran stayed NULL forever: profile-keyed matching then drops them from the sidebar
+        # and deep links can't resolve them (#99222).
+        profile_name=profile_name_for_home(profile_home) or _current_profile_name())  # ty: ignore[unresolved-reference]
+
+
 def _ensure_session_db_row(session: dict) -> bool:
     """Idempotently persist the session's DB row on first real activity (prompt.submit), so abandoned drafts never
     leave an empty "Untitled" session. INSERT OR IGNORE: re-calls and the AIAgent's lazy create are no-ops. Returns
@@ -602,8 +624,6 @@ def _ensure_session_db_row(session: dict) -> bool:
         return True
     # Persist into the session's own profile db (global remote mode), not the launch profile's — otherwise the unified
     # list mis-tags the row and resume 404s ("session not found").
-    profile_home = session.get("profile_home")
-    from persistence.conversation.sessions import NewSession
     from session_retention import emit_session_deleted
     with _workdir_owner_db(session, "failed to open profile db for session row") as db, \
             _persistence_for(db) as persistence:
@@ -615,23 +635,8 @@ def _ensure_session_db_row(session: dict) -> bool:
             # A None db with no recorded error means "no store in this context" (degraded harness, store
             # deliberately absent) — that keeps the pinned best-effort contract and stays True. See #98924.
             return _db_error is None
-        row_model, model_config = _workdir_row_model_config(session)
         try:
-            persistence.sessions.create(NewSession(
-                key, source=_session_source(session), model=row_model, model_config=model_config or None,
-                parent_session_id=session.get("parent_session_id") or None, cwd=_persisted_session_cwd(session),
-                # The login this session was opened under, in the same ``<provider>:<id>`` form the agent is
-                # built with — the row is the only place the identity reaches the store, and the upsert can't
-                # add it later (user_id is set at insert). None (no password provider, legacy token, stdio)
-                # leaves the column empty exactly as before.
-                user_id=_session_auth_user_id(session),
-                # Self-describing rows: aggregators merging several profile DBs can't rely on which file a row came
-                # from; a NULL is only repaired by the one-shot backfill.
-                # Stamp the launch profile explicitly instead of leaving NULL — NULL is exactly what the
-                # #94724 legacy-owner backfill exists to repair, and rows minted AFTER that one-shot
-                # backfill ran stayed NULL forever: profile-keyed matching then drops them from the sidebar
-                # and deep links can't resolve them (#99222).
-                profile_name=profile_name_for_home(profile_home) or _current_profile_name()))
+            persistence.sessions.create(_session_row_spec(session))
             # The first prompt and teammate tools check persisted ownership, not the draft hint.
             # Use the same title claim as session.title; a duplicate must not authorize this chat.
             if session.get("pending_title") == "Bot Chat" and not session.get("parent_session_id"):
@@ -717,42 +722,84 @@ def _new_message(msg: dict):
         data_use=tuple(msg.get("data_use") or ()))
 
 
-def _persist_branch_seed(session: dict) -> None:
-    """Persist a seeded transcript once its row exists. Seeded messages (a branch's copied parent, a client's
-    opening turns) live only in ``session["history"]`` (ridden into the agent as ``conversation_history``, which
-    ``_flush_messages_to_session_db`` skips by identity), so the row would otherwise resume without them. Runs
-    once: at create for a seeded session, else at the first submit after ``_ensure_session_db_row`` wrote the
-    row. ``seeded`` is stamped by session.create; a resumed session carries its stored transcript in
-    ``history`` and must never re-append it."""
-    if not (key := session.get("session_key")) or not session.get("seeded") or session.get("_branch_seed_persisted"):
-        return
+def _pending_seed(session: dict) -> tuple[list, list]:
+    """``(live, seed)``: the seeded messages no write has stored yet, and the rows they are stored as.
+
+    Seeded messages (a branch's copied parent, a client's opening turns) live only in ``session["history"]`` (ridden into
+    the agent as ``conversation_history``, which ``_flush_messages_to_session_db`` skips by identity), so the row would
+    otherwise resume without them. ``seeded`` is stamped by session.create; a resumed session carries its stored
+    transcript in ``history`` and must never re-append it."""
+    if not session.get("session_key") or not session.get("seeded") or session.get("_branch_seed_persisted"):
+        return [], []
     from agent.message_metadata import message_identity
-    from agent.transcript_repair import sync_flushed_message_markers
     from session_rules.recovery import without_projected_orphans
     with session["history_lock"]:  # message_identity stamps the live dicts
         live = without_projected_orphans(list(session.get("history") or []))
-        seed = [{"role": msg.get("role", "user"), **{f: msg.get(f) for f in _WORKDIR_SEED_FIELDS},
-                 **message_identity(msg)} for msg in live]
+        return live, [{"role": msg.get("role", "user"), **{f: msg.get(f) for f in _WORKDIR_SEED_FIELDS},
+                       **message_identity(msg)} for msg in live]
+
+
+def _seed_persisted(session: dict, persistence, live: list, seed: list, outcomes) -> None:
+    from agent.transcript_repair import sync_flushed_message_markers
+    session["_branch_seed_persisted"] = True  # first: whatever fails below, the rows are in
+    for row, outcome in zip(seed, outcomes):  # the row state the write gave each seed row
+        row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
+    with session["history_lock"]:
+        sync_flushed_message_markers(live, seed)
+    if session.get("parent_session_id"):
+        session["_fork_boundary_due"] = max((int(o.id) for o in outcomes if o.id is not None), default=0)
+        _write_fork_boundary(session, persistence)
+
+
+def _write_fork_boundary(session: dict, persistence) -> None:
+    """Store the last copied row id of a seeded branch. It stays due until the write lands: without it a confirmation
+    copied from the parent could pass for a fresh one (``prompt_turn``)."""
+    if patch_cfg := getattr(persistence.sessions, "patch_model_config", None):
+        patch_cfg(session["session_key"], {"_fork_after_row_id": session["_fork_boundary_due"]})
+    del session["_fork_boundary_due"]
+
+
+def _persist_seeded_session(session: dict) -> None:
+    """Create a seeded session's row together with its seed, there whole or not at all: at create for a parentless seed,
+    else at the first submit when the write at create failed. ``_ensure_session_db_row`` follows and applies the rest.
+    Not for a caller that holds ``history_lock``."""
+    live, seed = _pending_seed(session)
     if not seed:
         return
+    from persistence.core.errors import Conflict
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is None:
             return
         try:
-            # Chunked so each BEGIN IMMEDIATE stays short (a seed can be hundreds of rows); a mid-copy failure leaves a
-            # partial seed with _branch_seed_persisted unset.
-            # Bounded-chunk transactions (see #23254): a branch seed can be hundreds of rows; chunking keeps
-            # each BEGIN IMMEDIATE short so concurrent writers aren't starved.
-            batch = persistence.messages.append_batch(key, [_new_message(row) for row in seed], chunk_rows=500)
-            if session.get("parent_session_id") and (patch_cfg := getattr(persistence.sessions, "patch_model_config", None)):
-                patch_cfg(key, {"_fork_after_row_id": max((int(o.id) for o in batch.outcomes if o.id is not None), default=0)})
-            for row, outcome in zip(seed, batch.outcomes):  # the row state the write gave each seed row
-                row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
-            with session["history_lock"]:
-                sync_flushed_message_markers(live, seed)
-            session["_branch_seed_persisted"] = True
+            copied = persistence.sessions.create_with_transcript(_session_row_spec(session), [_new_message(row) for row in seed])
+            _seed_persisted(session, persistence, live, seed, copied.outcomes)
+        except Conflict:  # the session has a row already (a title or a queued prompt came first): _persist_branch_seed
+            return
+        except Exception as exc:  # health: allow BLE001 -- a full disk is raised, the rest logged; the append below tries again
+            _workdir_reraise_disk_full(exc, "seeded session persist failed")
+
+
+def _persist_branch_seed(session: dict) -> None:
+    """Append the seed to a session that got its row without it (``_persist_seeded_session`` found one), and write the fork
+    boundary an earlier prompt could not."""
+    live, seed = _pending_seed(session)
+    if not seed and "_fork_boundary_due" not in session:
+        return
+    from persistence.conversation.messages import batch_progress
+    stored = session.setdefault("_branch_seed_stored", [])  # outcomes of the first rows, when an earlier append stopped part way
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        try:
+            if not seed:
+                return _write_fork_boundary(session, persistence)
+            # In small writes: 50 rows hold the write lock for about 75 ms.
+            batch = persistence.messages.append_batch(session["session_key"], [_new_message(row) for row in seed[len(stored):]], chunk_rows=50)
+            _seed_persisted(session, persistence, live, seed, [*stored, *batch.outcomes])
         except Exception as exc:
-            _workdir_reraise_disk_full(exc, "branch seed persist failed")
+            if progress := batch_progress(exc):
+                stored.extend(progress.outcomes)
+            raise  # the prompt is refused: written now, it would stand before the rest of the seed
 
 
 def _submit_row_target_key(session: dict) -> str:

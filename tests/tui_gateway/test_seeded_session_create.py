@@ -90,22 +90,26 @@ def test_branch_child_seed_is_written_once(monkeypatch, tmp_path):
         db.close()
 
 
-def test_partial_seed_copy_is_rolled_back_not_duplicated(monkeypatch, tmp_path):
-    """A seed copy that fails after the row exists leaves no row behind: the first prompt's retry copies the
-    whole seed again, so a kept partial copy would double it."""
+def test_a_failed_seed_copy_leaves_no_row_and_the_first_prompt_writes_it_once(monkeypatch, tmp_path):
+    """The row and its seed are one write to a reader, so a copy that fails leaves no row; nor does the append that
+    follows it, and the first prompt writes the whole seed."""
     db = open_persistence(profile_scope(home=tmp_path))
     _quiet_create(monkeypatch, db)
     with server._persistence_for(db) as persistence:
-        messages_type = type(persistence.messages)
-    real_append, calls = messages_type.append_batch, []
+        messages_type, sessions_type = type(persistence.messages), type(persistence.sessions)
 
-    def flaky_append(*args, **kwargs):
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("copy failed after the row was committed")
-        return real_append(*args, **kwargs)
+    def fails_once(owner, name):
+        real, calls = getattr(owner, name), []
 
-    monkeypatch.setattr(messages_type, "append_batch", flaky_append)
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("copy failed")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(owner, name, flaky)
+
+    fails_once(sessions_type, "create_with_transcript")
+    fails_once(messages_type, "append_batch")
     sid = None
     try:
         result = _create({"cols": 96, "source": "desktop", "title": "Welcome",
@@ -116,6 +120,42 @@ def test_partial_seed_copy_is_rolled_back_not_duplicated(monkeypatch, tmp_path):
         assert server._persist_session_row_for_submit("rid", server._sessions[sid]) is None
         assert [r["content"] for r in conversation(db, key)] == ["hi", "hello"]
         assert server._sessions[sid]["pending_title"] == "Welcome"  # still queued: the turn applies it, as for any lazy row
+    finally:
+        if sid:
+            server._sessions.pop(sid, None)
+        db.close()
+
+
+def test_a_seed_append_that_was_discarded_part_way_is_written_whole_by_the_first_prompt(monkeypatch, tmp_path):
+    """Its first rows went with the row, so the row a title makes meanwhile gets all of the seed, not the rest of it."""
+    from persistence.sqlite.conversation import messages as repository
+    db = open_persistence(profile_scope(home=tmp_path))
+    _quiet_create(monkeypatch, db)
+    with server._persistence_for(db) as persistence:
+        sessions_type = type(persistence.sessions)
+    append, chunks = repository._append_chunk, []
+
+    def no_copy(*_args, **_kwargs):
+        raise RuntimeError("copy failed")
+
+    def stops_at_the_second(*args, **kwargs):
+        chunks.append(1)
+        if len(chunks) == 2:
+            raise RuntimeError("append failed")
+        return append(*args, **kwargs)
+    monkeypatch.setattr(sessions_type, "create_with_transcript", no_copy)
+    monkeypatch.setattr(repository, "_append_chunk", stops_at_the_second)
+    said = [f"m{n}" for n in range(120)]
+    sid = None
+    try:
+        result = _create({"cols": 96, "source": "desktop", "messages": [
+            {"role": "assistant" if n % 2 else "user", "content": text} for n, text in enumerate(said)]})
+        sid, key = result["session_id"], result["stored_session_id"]
+        assert len(chunks) == 2 and db.sessions.get(key) is None
+        titled = server.handle_request({"id": "title", "method": "session.title", "params": {"session_id": sid, "title": "Named"}})
+        assert "result" in titled, titled
+        assert server._persist_session_row_for_submit("rid", server._sessions[sid]) is None
+        assert [r["content"] for r in conversation(db, key)] == said
     finally:
         if sid:
             server._sessions.pop(sid, None)

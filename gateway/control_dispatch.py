@@ -23,6 +23,7 @@ class ControlRequestDispatcher:
             # the loop's default executor itself; a burst must starve neither that nor identify (t_51b6e95f).
             'wake': ThreadPoolExecutor(thread_name_prefix='gw-control-wake'),
             'ask': ThreadPoolExecutor(thread_name_prefix='gw-control-ask'),   # parks like a wake (t_ca2719f5)
+            'session-model-batch': ThreadPoolExecutor(thread_name_prefix='gw-control-model-batch'),  # parks longer
         }
 
     async def dispatch(

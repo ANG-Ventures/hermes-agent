@@ -81,8 +81,11 @@ outputs:
     description: Run the Windows desktop-update hand-off (windows.ps1) integration tests.
     value: ${{ steps.classify.outputs.desktop_updater }}
   os_tests:
-    description: Run the macOS + Windows unit lanes (tests-os.yml os-tests) on a pull request.
+    description: Run the Windows unit lane (tests-os.yml os-tests) on a pull request.
     value: ${{ steps.classify.outputs.os_tests }}
+  macos_tests:
+    description: Run the macOS unit lane (tests-os.yml macos-tests) on a pull request.
+    value: ${{ steps.classify.outputs.macos_tests }}
   windows_arm64:
     description: Run Windows ARM64 OS-specific tests (pm, platform, lockfiles, Windows installers and build deps).
     value: ${{ steps.classify.outputs.windows_arm64 }}

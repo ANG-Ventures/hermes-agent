@@ -480,15 +480,16 @@ def test_a_refusal_names_the_unblock_that_re_runs_a_blocked_card(dispatch_profil
 
 
 def test_a_provider_alias_takes_the_catalog_of_the_provider_the_turn_runs(monkeypatch):
-    """``qwen`` is Alibaba in the catalog's aliases but Qwen OAuth for the turn: freezing Alibaba's default would send
-    ``qwen3.8-max`` to the Qwen portal. The card is judged as ``qwen-oauth`` is, whose catalog is empty."""
+    """The catalog's aliases leave ``alibaba-coding`` out, but the turn runs it as the coding plan: the card is judged
+    as ``alibaba-coding-plan`` is."""
     from hermes_cli import models
     from hermes_cli.kanban_worker_preflight import task_model
 
-    monkeypatch.setattr(models, "get_default_model_for_provider", lambda provider: {"alibaba": "qwen3.8-max"}.get(provider, ""))
-    assert task_model(_card(), {"model": {"provider": "qwen"}}) == task_model(_card(), {"model": {"provider": "qwen-oauth"}})
-    assert task_model(_card(), {"model": {"provider": "qwen"}}) == ("", True)
-    assert task_model(_card(), {"model": {"provider": "dashscope"}}) == ("qwen3.8-max", False)  # Alibaba for both
+    defaults = {"alibaba": "qwen3.8-max", "alibaba-coding-plan": "qwen3-coder-plus"}
+    monkeypatch.setattr(models, "get_default_model_for_provider", lambda provider: defaults.get(provider, ""))
+    assert task_model(_card(), {"model": {"provider": "alibaba-coding"}}) == ("qwen3-coder-plus", False)
+    assert task_model(_card(), {"model": {"provider": "qwen"}}) == ("qwen3.8-max", False)
+    assert task_model(_card(), {"model": {"provider": "dashscope"}}) == ("qwen3.8-max", False)
 
 
 @pytest.mark.parametrize("provider, env_var", [

@@ -766,7 +766,8 @@ class AuthorityConnection:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
-        snapshot = await self.resume(ref, {})
+        # A finite run (``hermes -z``, ``chat -q``, a tool's own session) draws no banner.
+        snapshot = await self.resume(ref, {}, inventory=params.get('source') not in ('oneshot', 'tool'))
         # One opportunity per gateway. Give immediate submissions priority over speculative imports.
         runner = self.authority.runner
         if (self.native_owner and not hidden and not title and params.get('source') in ('cli', 'tui')
@@ -890,7 +891,7 @@ class AuthorityConnection:
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
                 'scope': 'live'}
 
-    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool):
+    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool, inventory: bool = True):
         if live.source is None:  # a history mount runs nothing
             return {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
         if live.source.platform != Platform.LOCAL:
@@ -909,10 +910,10 @@ class AuthorityConnection:
         if opening is not None:
             opening.fire(policy, live.route)
         from gateway.session_local_inventory import snapshot_info
-        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True)
+        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True, inventory=inventory)
 
     @answers_client
-    async def resume(self, ref, params):
+    async def resume(self, ref, params, *, inventory=True):
         requested = ref.session_id
         replay_from = self.replay_cursors.get(requested)
         reconnect = requested in self.reconnects
@@ -1001,7 +1002,8 @@ class AuthorityConnection:
             # Only local routes have a frozen local launch policy to project; with it, main's banner and
             # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
             live = self.authority.sessions[snapshot.handle.ref.session_id]
-            info = await self._resume_local_info(snapshot.handle.ref, live, opening, live_reconnect=live_reconnect)
+            info = await self._resume_local_info(snapshot.handle.ref, live, opening, live_reconnect=live_reconnect,
+                                                 inventory=inventory)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()

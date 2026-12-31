@@ -627,25 +627,22 @@ def test_session_create_persists_seeded_branch_child(monkeypatch):
         def get(self, _key):
             return None
 
-        def create(self, spec):
+        def create_with_transcript(self, spec, messages):
             seen["created"] = spec.session_id
             seen["parent"] = spec.parent_session_id
             seen["branched_from"] = (spec.model_config or {}).get("_branched_from")
+            seen["messages"] = _copied(spec.session_id, messages)
+            return types.SimpleNamespace(outcomes=())
 
         def set_auto_title(self, key, title, *, source):
             seen["title"] = title
             seen["title_source"] = source.value
             return True
 
-    class _FakeMessages:
-        def append_batch(self, session_id, messages, **kwargs):
-            seen["messages"] = _copied(session_id, messages)
-            return types.SimpleNamespace(outcomes=())
-
     class _FakeDB:
         """The launch store; its writes go through ``persistence``."""
 
-    persistence = types.SimpleNamespace(sessions=_FakeSessions(), messages=_FakeMessages())
+    persistence = types.SimpleNamespace(sessions=_FakeSessions())
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     monkeypatch.setattr(
         server, "_persistence_for", lambda db: contextlib.nullcontext(persistence if isinstance(db, _FakeDB) else None))
@@ -936,11 +933,9 @@ def test_session_create_branch_seed_failure_does_not_break_create(monkeypatch):
 
 
 def test_session_create_seed_failure_after_row_compensates(monkeypatch):
-    """Partial-failure compensation (#93959 review): if the row commits but
-    the transcript copy fails, the just-created child is DELETED so the lazy
-    first-prompt fallback can retry cleanly. Without this, a durable empty
-    row defeats _ensure_session_db_row's INSERT OR IGNORE and the renderer
-    fail-latches on a transcript-less session again."""
+    """Partial-failure compensation (#93959 review): if the child commits but
+    its title fails, the just-created child is DELETED so the lazy
+    first-prompt fallback, which writes the seed again, can retry cleanly."""
 
     class _FakeAgent:
         def __init__(self):
@@ -958,21 +953,21 @@ def test_session_create_seed_failure_after_row_compensates(monkeypatch):
         def get(self, _key):
             return None
 
-        def create(self, spec):
+        def create_with_transcript(self, spec, messages):
             seen["created"] = spec.session_id
+            return types.SimpleNamespace(outcomes=())
+
+        def set_title(self, _key, _title):
+            raise RuntimeError("title write failed")
 
         def discard_unadmitted(self, session_id, *, media_root):
             seen["deleted"] = session_id
             return (session_id,)
 
-    class _FakeMessages:
-        def append_batch(self, session_id, messages, **kwargs):
-            raise RuntimeError("transcript write failed")
-
     class _FakeDB:
         """The launch store; its writes go through ``persistence``."""
 
-    persistence = types.SimpleNamespace(sessions=_FakeSessions(), messages=_FakeMessages())
+    persistence = types.SimpleNamespace(sessions=_FakeSessions())
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     monkeypatch.setattr(
         server, "_persistence_for", lambda db: contextlib.nullcontext(persistence if isinstance(db, _FakeDB) else None))
@@ -1003,9 +998,9 @@ def test_session_create_seed_failure_after_row_compensates(monkeypatch):
 
     assert "result" in resp
     key = resp["result"]["stored_session_id"]
-    # The half-written child was rolled back — no durable empty row left to
-    # shadow the lazy seed path.
-    assert seen.get("deleted") == key
+    # The untitled child was rolled back — nothing left to shadow the lazy
+    # seed path.
+    assert seen.get("deleted") == seen["created"] == key
     # pending_title survived: it still lands via the lazy post-turn apply.
     runtime_sid = resp["result"]["session_id"]
     assert server._sessions[runtime_sid]["pending_title"] == "My Branch"
@@ -1147,8 +1142,9 @@ def test_session_branch_uses_persisted_display_history_after_compaction(monkeypa
         def update_cwd(self, *args, **kwargs):
             return None
 
-        def create(self, _spec):
-            return None
+        def create_with_transcript(self, spec, messages):
+            seen["msgs"].extend(_copied(spec.session_id, messages))
+            return types.SimpleNamespace(outcomes=())
 
         def set_title(self, _key, _title):
             return True
@@ -1158,10 +1154,6 @@ def test_session_branch_uses_persisted_display_history_after_compaction(monkeypa
             return True
 
     class ProfileMessages:
-        def append_batch(self, session_id, messages, **kwargs):
-            seen["msgs"].extend(_copied(session_id, messages))
-            return types.SimpleNamespace(outcomes=())
-
         def read_resume_conversations(self, key):
             assert key == "parent-key"
             # The model projection has already been compacted to a summary + tail;

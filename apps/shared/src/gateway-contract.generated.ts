@@ -8357,7 +8357,7 @@ export interface BackendGatewayEventMap {
   'skills.changed': ChangeSignalPayload
   /** The active skin moved (name switch or live colour edit); repaint from this palette. */
   'skin.changed': SkinPayload
-  /** Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …). */
+  /** Transient status line (kind: status, lifecycle, route_change, fallback, compacting, goal, loop, heartbeat, process, …). */
   'status.update': StatusUpdatePayload
   /** A child finished (status + observability rollup). */
   'subagent.complete': SubagentEventPayload

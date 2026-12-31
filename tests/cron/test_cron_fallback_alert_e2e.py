@@ -78,6 +78,7 @@ class _FellBackToOpusAgent(run_agent.AIAgent):
             "reason_label": "rate limit",
             "reason": "rate_limit",
         }
+        self.provider, self.model = "claude-app", "claude-opus-4-8"
         return {"final_response": "digest produced on the fallback", "messages": []}
 
 
@@ -166,7 +167,10 @@ def test_run_job_logs_calm_notice_when_declared_fallback_used(monkeypatch):
 
     # 1. The run still SUCCEEDED on the fallback.
     assert success is True, error
-    assert final_response == "digest produced on the fallback"
+    #    and its output says so, once.
+    line = "⚠️ claude-app/claude-opus-4-8 answered instead of openai-codex/gpt-5.5. Reason: rate limit."
+    assert final_response == f"{line}\n\ndigest produced on the fallback"
+    assert output.count("answered instead of") == 1
 
     # 2. Exactly one fallback notice fired, to the #logs default (a DECLARED
     #    fallback is expected telemetry, not a #alerts incident), carrying the
@@ -201,6 +205,7 @@ def test_run_job_no_alert_on_primary_only_run(monkeypatch):
     success, output, final_response, error = cron_scheduler.run_job(DIGEST_JOB)
 
     assert success is True, error
+    assert final_response == "digest produced on the primary"
     fallback_alerts = [
         c for c in alerts
         if c["deliver"] == cron_scheduler._DEFAULT_FALLBACK_ALERT_DELIVER

@@ -69,8 +69,9 @@ async def test_reauth_refusal_retires_the_failed_pick():
 
 
 @pytest.mark.asyncio
-async def test_compress_waits_past_the_default_rpc_budget(monkeypatch):
-    """A canonical ``/compress`` answers only after its summary + commit (minutes on a long
+@pytest.mark.parametrize('operation', ['compress', 'branch'])
+async def test_compress_and_branch_wait_past_the_default_rpc_budget(monkeypatch, operation):
+    """A canonical ``/compress`` answers only after its summary + commit, a branch after its copy (minutes on a long
     session). The viewer must not report failure at the 30 s default while the owner, which
     shields the mutation, still commits it. Time is scaled 1000x: 30 s -> 30 ms."""
     from hermes_cli.gateway_mutations import PreparedMutations
@@ -90,7 +91,7 @@ async def test_compress_waits_past_the_default_rpc_budget(monkeypatch):
 
     owner = _Socket(reply)
     async with GatewayClient(owner) as client:
-        result = await PreparedMutations().apply(client, 's', 'compress', {})
+        result = await PreparedMutations().apply(client, 's', operation, {})
     assert result == {'status': 'applied'}
     # The budget is a client-side knob, never a wire parameter the closed contract would refuse.
     assert all('_timeout' not in req['params'] for req in sent)

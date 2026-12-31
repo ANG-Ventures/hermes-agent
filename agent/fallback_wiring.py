@@ -540,9 +540,49 @@ def pre_failover(agent: Any, reason: Any,
 
 
 def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
-                  fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
+                  fallback: Tuple[Any, Any], fallback_index: Optional[int],
+                  cooldown_s: Optional[float] = None) -> Dict[str, Any]:
     """After an entry activated: arm the sticky writer (B1 guard inside
     ``fp.arm_sticky``). Returns the extra failover-row fields."""
+    extra = _arm_after_failover(agent, plan, failing=failing, fallback=fallback, fallback_index=fallback_index)
+    extra.update(_notice_times(agent, plan, cooldown_s, extra.get("sticky_until_epoch")))
+    return extra
+
+
+def _notice_times(agent: Any, plan: FailoverPlan, cooldown_s: Optional[float],
+                  sticky_until: Optional[float]) -> Dict[str, Any]:
+    """What the failed call and our own gates say about the return (notice only, not ledger columns).
+    ``retry_at`` is the epoch :func:`restore_allowed` waits for: the later of cooldown and sticky."""
+    from agent.retry_utils import parse_retry_after_seconds
+
+    out: Dict[str, Any] = {}
+    pending = _pending(agent)
+    headers = pending.get("headers") or {}
+    after = parse_retry_after_seconds(headers.get("retry-after"))
+    if after:
+        out["retry_after_s"] = after
+        # On its own quota classes the relay's Retry-After IS the reset (claude-pool spec D2).
+        out["relay_states_reset"] = headers.get("x-relay-error-class") in fp.RELAY_QUOTA_CLASSES
+    out["reset_is_retry_hint"] = bool(pending.get("reset_is_retry_hint"))
+    if plan.stated_reset_s:
+        out["stated_reset_s"] = plan.stated_reset_s
+    retry_at = max(time.time() + cooldown_s if cooldown_s else 0.0, sticky_until or 0.0)
+    if retry_at:
+        out["retry_at"] = retry_at
+    return out
+
+
+def sticky_away(agent: Any) -> Optional[Dict[str, Any]]:
+    """The ``away`` fields (fallback_cause.away_fields) of a session rebuilt on its stored fallback,
+    whose agent never saw the failure itself. None without an active episode."""
+    state = _state(key_for(agent))
+    if state is None or not state.active or not state.cls:
+        return None
+    return {"why": fp._cause_phrase({"trigger_class": state.cls}), "reset_at": None, "retry_at": state.until_epoch}
+
+
+def _arm_after_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
+                        fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
     extra: Dict[str, Any] = {}
     if plan is LEGACY_PLAN or plan.cls not in fp.STICKY_CLASSES:
         return extra

@@ -44,6 +44,23 @@ _FALLBACK_REASON_LABELS = {
     FailoverReason.long_context_tier: "long-context tier unavailable",
     FailoverReason.oauth_long_context_beta_forbidden: "OAuth long-context beta unavailable",
     FailoverReason.llama_cpp_grammar_pattern: "grammar pattern rejected",
+    FailoverReason.account_blocked: "the account may not use this provider",
+    FailoverReason.extra_usage_only: "the plan does not cover this request",
+    FailoverReason.upstream_blocked: "a network filter blocked the request",
+    FailoverReason.pool_exhausted: "every account is out of quota",
+    FailoverReason.pool_stalled: "the provider stopped answering partway",
+    FailoverReason.relay_draining: "our own servers were restarting",
+    FailoverReason.stream_parse: "the provider sent a garbled reply",
+    FailoverReason.decode_error: "the provider sent an unreadable reply",
+    FailoverReason.body_too_large: "request too large",
+    FailoverReason.image_corrupt: "the provider could not read an image",
+    FailoverReason.data_policy_denied: "the data may only go to a provider that does not train on it",
+    FailoverReason.guardrail_blocked: "a provider safety rule blocked the request",
+    FailoverReason.model_entitlement: "the account may not use this model",
+    FailoverReason.incomplete_response: "the model gave no answer",
+    FailoverReason.malformed_conversation: "the provider rejected the conversation's format",
+    FailoverReason.reasoning_mandatory: "the model does not allow reasoning to be off",
+    FailoverReason.reasoning_configuration: "the model rejected the reasoning setting",
     FailoverReason.unknown: "provider failure",
 }
 
@@ -54,6 +71,17 @@ def fallback_reason_text(reason: FailoverReason | None) -> str:
     """Return a concise operator-facing explanation for a fallback switch."""
     label = _FALLBACK_REASON_LABELS.get(reason)
     return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
+
+
+def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> FailoverReason | None:
+    """The failure a notice names. An attempt that ended on our own timer after a recorded error
+    (``cause_wait``) names that error, never the timer (t_94a2b0e4)."""
+    if ledger_row and ledger_row.get("cause_wait") and ledger_row.get("reason"):
+        try:
+            return FailoverReason(ledger_row["reason"])
+        except ValueError:
+            return ledger_row["reason"]
+    return reason
 
 
 def record_fallback_trigger(agent, reason: FailoverReason | None, error_text: str) -> None:

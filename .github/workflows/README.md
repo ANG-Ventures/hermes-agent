@@ -267,7 +267,8 @@ of every suite that reads it.
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
 | ↳ `e2e-upgrade-plan`, `e2e-upgrade (shard)` | | `e2e_upgrade` lane (release or dispatch) | every PR and every push |
 | OS-specific tests | `tests-os.yml` | `python` or `desktop_updater` or `windows_arm64` or `e2e` or `e2e_upgrade` | none of those |
-| ↳ macOS, Windows x64 | | always inside `tests-os.yml`; the real Windows hand-off tests only with `desktop_updater` | |
+| ↳ macOS | | `macos_tests` lane (on a PR only for a diff that names macOS, or the `run-e2e` label; always on for push, dispatch, and release) | most PRs |
+| ↳ Windows x64 | | `os_tests` or `desktop_updater` lane; the real Windows hand-off tests only with `desktop_updater` | |
 | ↳ Windows arm64 | | `windows_arm64` lane (path-gated on PRs; always on for push, dispatch, and release) | PRs outside ARM64 paths |
 | ↳ Windows install + update E2E: `Plan Windows install + update journeys`, then one job per journey (a file, or each module-fixture group of a file with several: `scripts/ci/windows_journeys.py`) | `windows-install-update-e2e.yml` | `e2e_upgrade` (release or dispatch) | PRs and pushes |
 | ↳ Windows E2E (real processes) | | `e2e` (release or dispatch) | PRs and pushes |

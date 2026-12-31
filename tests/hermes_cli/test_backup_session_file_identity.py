@@ -48,6 +48,18 @@ def _another_heat(home, snapshot) -> None:
     _heated(home)
 
 
+def _unlocked(file: Path) -> bool:
+    """Whether the stopped export holds no lock on ``file``: a stop can land inside its own read of the staged copy."""
+    with closing(sqlite3.connect(file, timeout=0)) as conn:
+        try:
+            conn.execute("SELECT count(*) FROM messages").fetchone()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            return False
+    return True
+
+
 def _stopped_between(child: subprocess.Popen, staged: Path, whole: int, own: str) -> Path:
     """Stop ``child``, an export, after it copied the session's file into its staging tree and before it copies
     ``state.db`` anew; where the staged file is. The child runs in slices too short to get from the one to the
@@ -62,7 +74,8 @@ def _stopped_between(child: subprocess.Popen, staged: Path, whole: int, own: str
         assert os.WIFSTOPPED(status), f"the export ended before it was stopped: {status}"
         assert not list(staged.glob(f"*/{own}")), "the export copied state.db anew before it was stopped"
         found = list(staged.glob(f"*/snapshots/{_rel(Path())}"))
-        if found and found[0].stat().st_size == whole and (found[0].parents[2] / "state.db").is_file():
+        if found and found[0].stat().st_size == whole and (found[0].parents[2] / "state.db").is_file() \
+                and _unlocked(found[0]):
             return found[0]
         os.kill(child.pid, signal.SIGCONT)
     raise AssertionError("the export never staged the session's file")

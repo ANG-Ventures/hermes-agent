@@ -126,6 +126,9 @@ def fallback_route_source(source, selection):
     if selection[1].get("reason") == "pool_shed":
         return (f"pool-shed({source}; {selection[1]['pool']} eligible "
                 f"{selection[1]['eligible']}, priority <= {selection[1]['max_priority']})")
+    if selection[1].get("reason") == "duet_credit":
+        return (f"duet-credit({source}; ${selection[1]['lapsing_24h_usd']:.0f} lapses in 24 h, "
+                f"card {selection[1]['on_duet']} of {selection[1]['cap']})")
     skipped = selection[1].get("fallback_skipped")
     if not skipped:
         return f"dispatch-fallback(capped {source})"

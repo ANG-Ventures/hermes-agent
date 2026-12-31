@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from typing import Any, Collection, NamedTuple, Optional
 
 from hermes_cli.providers import (
-    LLAMACPP_ALIASES, bare_custom_provider_def, custom_provider_aliases, custom_provider_ids, determine_api_mode, get_label,
-    host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
+    LLAMACPP_ALIASES, _inline_provider_matches_exact_id, bare_custom_provider_def, custom_provider_aliases, custom_provider_ids,
+    determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
@@ -494,32 +494,6 @@ def _user_provider_lists_model(raw_model: str, current_provider: str, user_provi
             for entry in cfg_models
         )
     return False
-
-
-def _inline_provider_matches_exact_id(raw_provider: str, provider_id: str) -> bool:
-    """Return True when ``raw_provider`` is an explicit provider id, not an alias.
-
-    ``resolve_provider_full('openai')`` intentionally maps to OpenRouter for
-    historical vendor-shorthand behavior. Inline provider syntax should not let
-    that alias steal aggregator slugs like ``openai/gpt-5.5``.  Require the
-    resolved provider id to match the raw left-hand side exactly.
-    """
-    left = (raw_provider or "").strip().lower()
-    pid = (provider_id or "").strip().lower()
-    if not (left and pid):
-        return False
-    if left == pid:
-        return True
-    # A registered provider-PROFILE alias (providers._ALIASES / the home layer, e.g. lane-name
-    # aliases like ``claude-api-proxy-f3`` -> ``claude-apx-3``) names that provider explicitly.
-    # Lossy vendor shorthands such as ``openai`` -> openrouter are not profile aliases, so they
-    # still cannot steal ``openai/gpt-5.5`` (t_91575e79).
-    try:
-        from providers import get_provider_profile
-        prof = get_provider_profile(left)
-    except Exception:
-        return False
-    return prof is not None and (prof.name or "").strip().lower() == pid
 
 
 def _parse_inline_provider_model(

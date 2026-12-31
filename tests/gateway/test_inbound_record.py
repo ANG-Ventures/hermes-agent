@@ -160,15 +160,16 @@ def test_queue_merge_of_user_items_marks_the_head_and_leaves_the_items():
 
 def test_every_persisted_user_row_spreads_the_record():
     """Both ``_run_agent`` calls in run_turn.py and the transient-failure transcript entry put
-    ``inbound_record.display_metadata(...)`` into the user row's display_metadata."""
+    ``inbound_record.display_metadata(...)`` (or ``turn_display``, which adds to it) into the user row's display_metadata."""
     trees = [ast.parse((REPO / "gateway" / name).read_text(encoding="utf-8"))
              for name in ("run_turn.py", "run_turn_persistence.py")]
 
     def spreads_record(d):
-        return isinstance(d, ast.Dict) and any(
-            k is None and isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute)
-            and v.func.attr == "display_metadata" and getattr(v.func.value, "id", "") == "inbound_record"
-            for k, v in zip(d.keys, d.values))
+        spread = [getattr(v, "value", v) if isinstance(v, ast.Await) else v
+                  for k, v in zip(d.keys, d.values) if k is None] if isinstance(d, ast.Dict) else []
+        return any(isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute)
+                   and v.func.attr in ("display_metadata", "turn_display")
+                   and getattr(v.func.value, "id", "") == "inbound_record" for v in spread)
 
     sites = []
     for node in (n for tree in trees for n in ast.walk(tree)):

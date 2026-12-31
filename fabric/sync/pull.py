@@ -25,9 +25,10 @@ copy's rows and its tree. In none is there a note of this pull, and the loop pus
 epoch the copy is at (``SyncLoop._locate``), so it holds the session back and nothing goes over the copy. While the session is in
 ``PULLING_FILE`` the loop does not push it at all (``pulling``): the grant in force may still be the one this computer
 held last, under which the receiver would take the half-pulled rows. The epoch was
-not recorded as arrived, so no engine is bound to the session here until the next ``arrive`` has pulled again; that
-pull finds the session in ``PULLING_FILE``, knows the rows past the acknowledged version are the dead pull's own, and
-replaces rows and tree together.
+not recorded as arrived, so no engine is bound to the session here until the next ``arrive`` has pulled again. That
+pull finds the session in ``PULLING_FILE`` and asks the store which state it is (``_replaced``). Rows that were not
+replaced are this computer's, and are checked like those of any pull. Of rows that were, the ones the copy has are the
+dead pull's own and are replaced together with the tree; one it lacks was written here since, and is kept behind them.
 
 **A pull says what it replaces that the conversation does not hold.** Acknowledged is not merged: rows this
 computer pushed after the session had moved are filed beside the conversation (a tail), and no pull returns a tail.
@@ -47,6 +48,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fabric.contracts import wire
+from persistence import Conflict
 from persistence.core.admin import AdminUnsupported, SessionCopyUnprepared
 from persistence_assembly import open_profile_repair, profile_scope
 
@@ -170,6 +172,22 @@ def _unpushed(home: Path, admin: Any, session_id: str) -> bool:
     return delta is not None and delta.version > sent
 
 
+def _replaced(home: Path, admin: Any, copy: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]:
+    """After a pull of *copy*'s session that died: None when it had not replaced the rows here, else the messages here
+    that *copy* lacks, which were written since. A pull begins only on rows that are all acknowledged, and the rows it
+    puts in are new to the store: while one acknowledged row is left, nothing was replaced."""
+    session_id = copy["session"]["id"]
+    try:
+        with admin.session_copy_reader(()) as reader:
+            delta = reader.session_delta(session_id, after=_acked(home, session_id))
+    except SessionCopyUnprepared:   # nothing here says which rows are whose, and no loop would send them
+        return []
+    if delta is None or delta.held:
+        return None
+    held = {row.get("message_uid") for row in copy["messages"]}
+    return [row for _, _, row in delta.rows if row.get("message_uid") not in held]
+
+
 def _beside(home: Path, admin: Any, copy: Mapping[str, Any]) -> int:
     """How many messages of *copy*'s session the store here holds that *copy*'s conversation does not. A message
     both hold can be one of them: this computer wrote it again after the session had moved, and the receiver filed
@@ -234,24 +252,35 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
     *acked_at_read* (``arrive``'s) is the version acknowledged when *copy* was read: another one now means the loop
     sent rows since, which *copy* may lack, and is ``UnpushedRows`` too. *replaces* is called, before anything is
     replaced, with the number of messages here that *copy*'s conversation does not hold; not for a pull that
-    finishes a dead one, whose rows past the acknowledged version are that pull's own."""
+    finishes a dead one, which has called it."""
     session_id, position, tree = copy["session"]["id"], copy["position"], copy.get("lcm")
     admin = open_profile_repair(profile_scope(home=home), read_only=False)
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
     with home_lock(home, pulls=True):
-        if session_id not in _read(home, PULLING_FILE) and (
+        resumed = session_id in _read(home, PULLING_FILE)
+        late = _replaced(home, admin, copy) if resumed else None
+        if late is None and (
                 _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
+            _note(home, session_id, None, PULLING_FILE)     # of a dead pull that replaced nothing: the loop may send them
             raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")
-        if replaces is not None and session_id not in _read(home, PULLING_FILE):
+        if replaces is not None and not resumed:
             beside = _beside(home, admin, copy)
             if beside:
                 replaces(beside)
         _note(home, session_id, True, PULLING_FILE)
-        messages = [wire.row_from_wire(row) for row in copy["messages"]]
+        messages = [wire.row_from_wire(row) for row in copy["messages"]] + (late or [])
         payload = {name: value for name, value in copy.items() if name not in ("position", "lcm", "filed")}
         payload.update(session=wire.row_from_wire(copy["session"]), messages=messages,
                        usage=[wire.row_from_wire(row) for row in copy.get("usage") or ()])
+
+        def put() -> None:
+            try:
+                admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+            except Conflict as exc:  # the session was written to here while the copy went in, and nothing was replaced
+                if late is None:  # the loop may send what was written: the next pull asks for it again
+                    _note(home, session_id, None, PULLING_FILE)
+                raise UnpushedRows(f"{home}: {session_id} was written to while its copy was imported") from exc
         if tree is not None or (home / "lcm.db").exists():
             from plugins.context_engine.lcm.session_move import (
                 import_session_tree, make_store, renumber_live_summaries)
@@ -260,14 +289,14 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
 
             def rows(numbers: dict[int, int]) -> None:
                 payload["messages"] = renumber_live_summaries(messages, numbers)
-                admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+                put()
             # A copy with no tree still takes the place of one an earlier stay left here. The tree is committed after
             # the rows are: rows the store refuses leave the old rows with the tree their headings name.
             tree = tree or {"messages": [], "nodes": [], "lifecycle": None, "files": {}}
             import_session_tree(home / "lcm.db", home / "lcm-large-outputs", {"session_id": session_id, **tree},
                                 then=rows)
         else:
-            admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+            put()
         # After the rows: until it is there the loop holds the session back.
         _note(home, session_id, position, keep=KEEP_PULLED)
         if epoch is not None:

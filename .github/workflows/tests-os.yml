@@ -20,7 +20,8 @@ name: OS-specific tests
 # lane — the helper narrows WHICH FILES get imported first.)
 #
 # The marked set is small next to the Linux suite, so one runner per OS is enough,
-# except on macOS, where the free 3-core runner takes three slices. Upstream's Windows
+# except on macOS, where the free 3-core runner takes three slices. The plan runs 5 macOS
+# jobs at once for the whole org, so a pull request rarely gets them (``macos_tests``). Upstream's Windows
 # arm64 lane needs a larger runner this org does not have, so it is not here. Each lane
 # FAILS when it selects zero tests (pytest exit code 5) — a
 # renamed marker or bad selector can never report a green job that ran
@@ -47,10 +48,18 @@ on:
         default: true
       os_tests:
         description: >-
-          Run the unit-level macOS-only / Windows-only jobs (os-tests). The
+          Run the unit-level Windows-only job (os-tests). The
           caller passes the classifier's os_tests lane: path-gated on a pull
           request, always true on merge_group and push. A caller that passes
           nothing gets them.
+        type: boolean
+        required: false
+        default: true
+      macos_tests:
+        description: >-
+          Run the unit-level macOS-only jobs (macos-tests). The caller passes the
+          classifier's macos_tests lane: on a pull request only for a diff that names
+          macOS, always true on merge_group and push. A caller that passes nothing gets them.
         type: boolean
         required: false
         default: true
@@ -94,23 +103,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Three slices on the free standard runner (3 cores, 3 workers). Two slices ran
-          # 18-27 min against the 30-minute limit and slice 1 was cut there (t_be74cc5b).
-          - name: macOS-only tests (1/3)
-            runner: macos-latest
-            marker: macos
-            slice: 1/3
-            workers: ''
-          - name: macOS-only tests (2/3)
-            runner: macos-latest
-            marker: macos
-            slice: 2/3
-            workers: ''
-          - name: macOS-only tests (3/3)
-            runner: macos-latest
-            marker: macos
-            slice: 3/3
-            workers: ''
           - name: Windows-only tests
             # fork 2026-08-30: 32-core Windows pool absent in this org (queues forever).
             # Upstream's windows-latest-32-arm-core lane is not added for the same reason.
@@ -123,7 +115,9 @@ jobs:
             # These files spawn nested PowerShell trees. CPU-count parallelism
             # starves cold child startup before the fixture's idle deadline.
             workers: '16'
-    steps:
+            # The steps are shared with macos-tests, which slices; same validator rule.
+            slice: ''
+    steps: &os-tests-steps
       # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
       # the workspace with a pack of a recent main commit first lets the checkout's
@@ -379,6 +373,33 @@ jobs:
         # every earlier step passed: a step that failed midway can leave its own temp files
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
+
+  macos-tests:
+    # Its own job so a pull request can skip it and keep the Windows one (t_dd31f307).
+    # Literal text, so a run's job list tells it from os-tests (scripts/releases/workflow_jobs.py).
+    name: macOS-only tests (${{ matrix.slice }})
+    if: inputs.macos_tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Three slices on the free standard runner (3 cores, 3 workers). Two slices ran
+          # 18-27 min against the 30-minute limit and slice 1 was cut there (t_be74cc5b).
+          - runner: macos-latest
+            marker: macos
+            slice: 1/3
+            workers: ''
+          - runner: macos-latest
+            marker: macos
+            slice: 2/3
+            workers: ''
+          - runner: macos-latest
+            marker: macos
+            slice: 3/3
+            workers: ''
+    steps: *os-tests-steps
 
   install-update-e2e:
     # The real scripts/install.ps1 -> `hermes update` HEAD -> NEXT journey on a real Windows

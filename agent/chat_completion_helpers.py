@@ -47,6 +47,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
+from agent.fallback_notice import shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -3184,13 +3185,7 @@ def _emit_fallback_announce(
     if kind == "recovery":
         _reason_suffix = f" ({recovery_via})" if recovery_via else ""
     else:
-        if isinstance(ledger_row, dict) and ledger_row.get("cause_wait") and ledger_row.get("reason"):
-            # t_94a2b0e4: the attempt ended on a harness timer after a recorded
-            # error; the label names that error, never the timer.
-            try:
-                reason = FailoverReason(ledger_row["reason"])
-            except (ValueError, TypeError):
-                reason = ledger_row["reason"]
+        reason = shown_failure(reason, ledger_row)
         _reason_label = _fallback_reason_label(reason)
         _head_floor = _fallback_reason_label_is_floor(reason)
         # §4.8 head-label override: a relay-sourced conn / pool_pressure names
@@ -3299,16 +3294,17 @@ def _emit_fallback_announce(
                 "new_provider": new_provider,
                 "old_window": old_window,
                 "new_window": new_window,
-                # WHY the primary failed — the same reason surfaced in the chat
-                # announce, stored so out-of-band consumers (the cron fallback
-                # notice) can report the cause ("rate limit", "provider
-                # overloaded", "auth failed", …) instead of guessing. Both the
-                # short label and the raw reason value are kept.
+                # WHY this hop's source failed — the same reason surfaced in the chat
+                # announce, stored so out-of-band consumers report the cause instead
+                # of guessing. Both the short label and the raw reason value are kept.
                 "reason_label": _fallback_reason_label(reason),
-                # The head label the 🔄 line rendered (head override included),
-                # reused by the chat-pin notice (t_40a9186f).
+                "first_hop": _fbc.first_hop(getattr(agent, "_last_fallback_event", None), old_provider,
+                                            old_model, _fallback_reason_label(reason)),
+                # The head label the 🔄 line rendered (head override included).
                 "head_label": _reason_label if kind != "recovery" else None,
-                **(_fbc.pin_refusal_event(ledger_row, _reason_label) if kind != "recovery" else {}),
+                # Why the expected route was left, for gateway/route_episode.py.
+                "away": (_fbc.away_fields(agent, ledger_row, _reason_label, (old_provider, old_model))
+                         if kind != "recovery" else None),
                 "reason": (str(getattr(reason, "value", reason))
                            if reason is not None else None),
                 "turn_id": getattr(agent, "_current_turn_id", None),
@@ -3417,38 +3413,21 @@ def _route_matches_pin(route, pin) -> bool:
             and route.get("provider") == pin.get("provider"))
 
 
-def chat_pin_own_fallback(agent, pin, session_override=None):
-    """``(own, label)``: whether the emitting session IS the pinned one, i.e. its
-    primary route (or its persisted session override) is the pin, so a reply on
-    another route is its own failover, not a different session's route
-    (t_40a9186f). ``label`` is the head label of the last 🔄 line, if any."""
-    if not pin:
-        return False, None
-    primary = getattr(agent, "_primary_runtime", None)
-    own = _route_matches_pin(primary, pin) or _route_matches_pin(session_override, pin)
-    if not own:
-        return False, None
-    ev = getattr(agent, "_last_fallback_event", None)
-    label = ev.get("head_label") or ev.get("reason_label") if isinstance(ev, dict) else None
-    return True, label
+def chat_pin_is_own(agent, pin, session_override=None) -> bool:
+    """Whether the emitting session IS the pinned one, i.e. its primary route (or its persisted
+    session override) is the pin, so a reply on another route is its own failover, not a
+    different session's route (t_40a9186f)."""
+    return bool(pin) and (_route_matches_pin(getattr(agent, "_primary_runtime", None), pin)
+                          or _route_matches_pin(session_override, pin))
 
 
-def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=False,
-                           fallback_label=None, fallback_event=None):
-    """The cross-session sibling of route-change announcements.
-
-    ``own_fallback``: the emitting session's primary IS the pinned route and it
-    replied on its own failover route (t_40a9186f: that read "emitting session
-    uses a different route"). ``fallback_label`` is the 🔄 line's head label; ``fallback_event``
-    (the agent's last failover) says in words why the relay refused the pinned seat."""
+def format_chat_pin_notice(model, provider, pin, *, reason=None):
+    """The cross-session sibling of route-change announcements: another session replied in a chat
+    pinned elsewhere. The pinned session's own fallback is gateway/route_episode.py's."""
     if not model or not pin or (_model_matches_pin(model, pin) and provider == pin.get("provider")):
         return None
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
-    if own_fallback:
-        from agent.fallback_cause import own_fallback_tail
-        tail = own_fallback_tail(fallback_event, fallback_label, pin.get("provider"), pinned)
-        return NoticeText(f"⚠️ replying on {live} {tail}", NoticeKind.ROUTE_CHANGE)
     why = (_fallback_reason_label(reason) if reason else None) or "emitting session uses a different route"
     return NoticeText(f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why}", NoticeKind.ROUTE_CHANGE)
 
@@ -4462,7 +4441,7 @@ def _announce_fallback_switch(
             _cool = max(0.0, _rl_until - hermes_time.deadline_clock())
         _policy_extra = _fw.post_failover(
             agent, _plan, failing=(old_provider, old_model),
-            fallback=(fb_provider, fb_model), fallback_index=agent._fallback_index - 1,
+            fallback=(fb_provider, fb_model), fallback_index=agent._fallback_index - 1, cooldown_s=_cool,
         )
         _ledger_row = None
         try:
@@ -4481,13 +4460,13 @@ def _announce_fallback_switch(
             logger.warning("fallback ledger row build failed", exc_info=True)
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
-        from hermes_cli.kanban_worker_route import (
-            record_worker_route_substitution,
-        )
+        from hermes_cli.kanban_worker_route import record_worker_route_substitution
+        _shown = shown_failure(display_reason if display_reason is not None else reason, _ledger_row)
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
+            cause=None if _shown == reason else str(getattr(_shown, "value", _shown)),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True

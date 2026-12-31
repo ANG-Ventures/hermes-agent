@@ -572,6 +572,7 @@ async def _start_gateway_start_control_socket(runner):
                 }
 
         from gateway import session_ask
+        from gateway.model_batch import surfaces as model_batch
         _control_server = GatewayControlServer(
             verb_handlers={"pause-for-update": _pause_for_update_handler,
                            "cancel-update-pause": _cancel_update_pause_handler,
@@ -597,7 +598,8 @@ async def _start_gateway_start_control_socket(runner):
                            FIRE_VERB: cron_fire_verb(runner, _main_loop),
                            # Its Run now, while serve relays its chats here (dashboard.sessions: gateway).
                            RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)},
-            request_handlers={"wake": _wake_handler, "ask": session_ask.verb(runner, _main_loop)})
+            request_handlers={"wake": _wake_handler, "ask": session_ask.verb(runner, _main_loop),
+                              model_batch.VERB: model_batch.control_verb(runner, _main_loop)})
         _control_server.ticket_store = runner.session_ticket_store
         _control_server.private_handlers["replace-listener"] = replace_listener_verb(runner, _main_loop)
         # The public client lookup answers from the same descriptor ``identify`` does.

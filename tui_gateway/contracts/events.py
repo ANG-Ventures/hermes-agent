@@ -349,7 +349,7 @@ class StatusUpdatePayload(Payload):
     text: str
 
 
-event("status.update", StatusUpdatePayload, doc="Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, …).")
+event("status.update", StatusUpdatePayload, doc="Transient status line (kind: status, lifecycle, route_change, fallback, compacting, goal, loop, heartbeat, process, …).")
 
 
 class SessionUsagePayload(Payload):
