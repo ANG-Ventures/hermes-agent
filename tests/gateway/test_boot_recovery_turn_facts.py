@@ -54,7 +54,7 @@ async def _boot(home, phase):
             sid = turn.session_id
             if phase == 'unasked':
                 os.kill(os.getpid(), signal.SIGKILL)
-            if phase in ('compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted'):
+            if phase in ('compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted', 'edit_carried_compacted'):
                 _compact(runner, db, sid, rotate=phase == 'rotated', absorb=phase == 'edit_absorbed_compacted')
                 os.kill(os.getpid(), signal.SIGKILL)
             # A continued question is stored as the empty row the turn runner writes for it.
@@ -131,9 +131,11 @@ async def _boot(home, phase):
         if 'compacted' in phase or phase == 'rotated':
             # A Telegram edit is a new turn under the id of the message it edits, which an earlier turn stored.
             edits = 'question' if phase.startswith('edit_') else None
-            for role, content in (('user', 'old question'), ('assistant', 'old answer')):
-                db.messages.append(receipt.ref.session_id, NewMessage(
-                    role=role, content=content, platform_message_id=edits if role == 'user' else None))
+            # Compacted before it was first stored, that message is only a uid its summary absorbed.
+            held = {'compressed_summary': True, 'absorbed_message_uids': ('original',)} if 'carried' in phase else {}
+            db.messages.append_batch(receipt.ref.session_id, [
+                NewMessage(role='user', content='old question', platform_message_id=edits, **held),
+                NewMessage(role='assistant', content='old answer')])
         owner._schedule = schedule
         schedule(receipt.ref)
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
@@ -287,7 +289,7 @@ def test_recovery_refused_at_the_claim_tells_the_chat_once(tmp_path):
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize('phase', ['cut', 'unasked', 'compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted',
-                                   'asked_compacted', 'absorbed_compacted'])
+                                   'edit_carried_compacted', 'asked_compacted', 'absorbed_compacted'])
 def test_resumed_turn_model_input(tmp_path, phase):
     """A question the transcript holds is continued, not asked again; one it never stored is asked, also when
     a compaction before it wrote the earlier turns again as new rows (their answer is not this turn's)."""
@@ -295,7 +297,8 @@ def test_resumed_turn_model_input(tmp_path, phase):
     events = _recovered(tmp_path, phase, 'model')
     sent = json.loads(next(line for line in events if line.startswith('model ')).removeprefix('model '))
     assert _runs(events) == ['question', 'question', 'next'] and 'old answer' not in events
-    if phase in ('unasked', 'compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted'):
+    if phase in ('unasked', 'compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted',
+                 'edit_carried_compacted'):
         assert sent['message'] == 'question' and 'question' not in sent['history']
     else:
         assert 'question' in sent['history'] and sent['stored'] == ''

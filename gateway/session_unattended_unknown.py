@@ -270,9 +270,9 @@ def _turn_rows(store, target, mark, group):
     if not any(m.get('_compressed_summary') for m in rows):
         return rows
     asked = {member['payload']['native_text_v1']['event'].get('message_id') for member in group} - {None}
-    earlier = {row.message_uid for sid in store.lineage.lineage(target)
-               for row in store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ALL))
-               if row.id <= mark} - {None}
+    earlier = {uid for sid in store.lineage.lineage(target)
+               for row in store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ALL)) if row.id <= mark
+               for uid in (row.message_uid, *json.loads(row.absorbed_message_uids or '[]'))} - {None}
     return [m for m in rows if (m['platform_message_id'] in asked and not earlier.issuperset(
         json.loads(m['absorbed_message_uids'] or '[]') or [m['message_uid']])) or not (
         m.get('_compressed_summary') or m['message_uid'] in earlier
