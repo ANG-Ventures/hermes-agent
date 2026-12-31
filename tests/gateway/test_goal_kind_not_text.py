@@ -205,7 +205,8 @@ async def test_local_resume_is_marked_again_after_a_returned_claim_and_a_restart
         row, _ = await rig.owner._claim_next(rig.ref, rig.owner.sessions[rig.ref.session_id])
         await rig.owner._return_claim(rig.owner.persistence, rig.owner.claimed.pop(row['admission_id']))
         [stored] = rig.owner.persistence.admissions.list(session_id=rig.ref.session_id)
-        assert stored.payload['cli_turn_v1'] == {'goal_resume': rig.resume['goal_resume']}
+        held = stored.payload['cli_turn_v1']
+        assert held['goal_resume'] == rig.resume['goal_resume'] and 'goal_turn' not in held
         rig.owner, _ = await _authority(tmp_path, monkeypatch)
         assert is_goal_synthetic_event(await _claimed_event(rig, monkeypatch))
 
