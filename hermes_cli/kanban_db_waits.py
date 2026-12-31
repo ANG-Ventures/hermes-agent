@@ -111,9 +111,26 @@ def question_event(conn, task_id):
 
 
 def carried(conn, task_id):
-    """The declared waits that a new wake date keeps. Repaired first: after an undo only the park's own event names them."""
-    reconcile(conn, [task_id])
-    return [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
+    """``(waits, ids)``: the declared waits that a new wake date keeps, and the rows that hold them. In every mode: once
+    the switch is on again, only the date's own event says what the card waits on. Repaired first: after an undo only
+    the park's own event names them. ``off`` leaves the rows as they were, and only ``on`` can refuse the date."""
+    switch = mode()
+    keep, waits = switch != 'off', []
+    conn.execute('SAVEPOINT carried_waits')
+    try:
+        reconcile(conn, [task_id])
+        waits = [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
+    except Exception as exc:  # health: allow BLE001 -- while the rows decide nothing they cannot refuse a new date
+        keep = False
+        if switch == 'on':
+            raise
+        records.failed('waits', exc, switch)
+    finally:
+        if not keep:
+            conn.execute('ROLLBACK TO carried_waits')
+        conn.execute('RELEASE carried_waits')
+    held = {wid for wid, in conn.execute('SELECT id FROM task_waits WHERE task_id=?', (task_id,))} if waits else ()
+    return [(w.kind, w.target) for w in waits], [w.id for w in waits if w.id in held]
 
 
 def pruned_resume(conn, task_id):
@@ -405,7 +422,8 @@ MARKER_RE = re.compile(
 )
 _PREDICATE_RE = re.compile(r"[A-Za-z_]+:\S+")
 _LINE_LEAD = " \t`*>-"
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)   # closed by a run of the same length
+# A span closes on a run of the same length. An escaped backtick opens none, and neither does a run that never closes.
+_CODE_SPAN = re.compile(r"\\[\\`]|(`+)(?!`).+?(?<!`)\1(?!`)|`+", re.DOTALL)
 
 
 def _joined(above: str, below: str) -> bool:
@@ -423,7 +441,7 @@ def _in_code_span(text: str, at: int) -> bool:
     while last + 1 < len(lines) and _joined(lines[last], lines[last + 1]):
         last += 1
     at -= sum(len(line) + 1 for line in lines[:first])
-    return any(span.start() < at < span.end() for span in _CODE_SPAN.finditer("\n".join(lines[first:last + 1])))
+    return any(span[1] and span.start() < at < span.end() for span in _CODE_SPAN.finditer("\n".join(lines[first:last + 1])))
 
 
 def declares(m: re.Match) -> bool:
