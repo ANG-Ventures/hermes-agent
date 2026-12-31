@@ -90,16 +90,21 @@ _NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b(?:, baselin
 _OPENS_LIST = re.compile(r"'([^'\s]+)': \[$")  # in pytest's diff of a map: the function whose calls the next lines give
 _WORD = re.compile(r"[^\s'\"()\[\]{},]+")
 _MAX_CALLS = 100  # limit-reason: the call-site map's highest count is 8; a time or a size read as a count prints no more
-# The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
-_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+# The check hands its snapshot's git settings to every guard; a test that runs git in a directory of its own must not
+# inherit them. With the caller's HERMES_HOME, importing the gateway swaps the test packages for those of the runtime
+# installed there, which have no PyYAML; without one tests/conftest.py makes a home.
+_CALLERS_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "PYTEST_ADDOPTS", "HERMES_HOME")
 
 
 def test_python() -> str | None:
-    """The first interpreter that has the test dependencies."""
+    """The first interpreter that has the test dependencies.
+
+    ruamel.yaml is asked for by name, tests/conftest.py needs it: a pool host's own python3 can have the other two alone.
+    """
     worker = Path.home() / ".hermes-worker" / "test-venv" / "bin" / "python"
     for path in (os.environ.get("__HERMES_TEST_PYTHON"), os.environ.get("HERMES_PYTHON"), sys.executable, str(worker)):
         if path and os.access(path, os.X_OK) and subprocess.run(
-                [path, "-c", "import pytest, yaml"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                [path, "-c", "import pytest, yaml, ruamel.yaml"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
                 check=False).returncode == 0:
             return path
     return None
@@ -164,7 +169,7 @@ def _names(text: str) -> list[str]:
 
 def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[str]:
     """The report lines of one pytest process; none when every test passed."""
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV and k != "PYTEST_ADDOPTS"}
+    env = {k: v for k, v in os.environ.items() if k not in _CALLERS_ENV}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0", TZ="UTC")
     with tempfile.TemporaryDirectory(prefix="hermes-census-") as tmp:
         report = Path(tmp) / "report.xml"
@@ -193,7 +198,7 @@ def main() -> int:
     start = time.monotonic()
     python = test_python()
     if python is None:
-        print("census tests did not run: no Python with pytest and PyYAML here. `source ./activate`, or name one in"
+        print("census tests did not run: no Python with pytest, PyYAML and ruamel.yaml here. `source ./activate`, or name one in"
               " HERMES_PYTHON, then: python scripts/check --only census")
         return 1
     with ThreadPoolExecutor(max_workers=len(GROUPS)) as pool:
