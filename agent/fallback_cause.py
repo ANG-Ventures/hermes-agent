@@ -451,6 +451,14 @@ def _emit(agent: Any, msg: str) -> None:
         logger.warning("route-change announce has no _emit_status sink; message dropped: %s", msg)
 
 
+def first_hop(prev: Any, old_provider: Optional[str], old_model: str, reason_label: Optional[str]) -> Dict[str, Any]:
+    """The route a walk began on and why it was left (t_e2018056): carried over from the previous
+    ``_last_fallback_event`` when this hop leaves the route that one landed on, else this hop."""
+    if isinstance(prev, dict) and (prev.get("new_provider"), prev.get("new_model")) == (old_provider, old_model):
+        return prev.get("first_hop") or {k: prev.get(k) for k in ("old_provider", "old_model", "reason_label")}
+    return {"old_provider": old_provider, "old_model": old_model, "reason_label": reason_label}
+
+
 # ── the ⚠️ own-fallback line of a refused pin (t_30f51ad8) ───────────────
 
 def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:

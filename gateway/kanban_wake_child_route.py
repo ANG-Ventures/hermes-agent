@@ -15,8 +15,10 @@ Precedence, first set wins:
 3. global: ``delegation.boomerang.wake_child.model`` (lane: ``wake_child.provider``);
 4. the parent's route.
 
-Session and global values take a slot, a bare model id or ``provider/model``; a slot's target id stays
-whole, on the parent's lane unless ``wake_child.provider`` names one. ``inherit`` = the parent.
+Session and global values take a slot, a bare model id or ``provider/model``. ``inherit`` = the parent.
+A slot's target id stays whole. Its lane is ``wake_child.provider`` when set; else the parent's when that
+lane lists the id; else the one ``model.aliases`` names for the slot (:func:`_slot_verdict`, t_e9167996:
+a claude-duet home lists no Opus, so ``opus`` runs on the alias's claude-alr).
 
 An override that cannot be used (unknown slot or model, a lane that does not list it, an unreadable
 value; any MODEL override while a provider routing filter is configured or unreadable) is NOT
@@ -173,6 +175,36 @@ def _refuse_if_filtered(parent: Any, live_routing: Any) -> None:
         raise Unusable("provider routing filters are configured")
 
 
+def _alias_lane(slot: str) -> str:
+    """The lane the operator's ``model.aliases`` names for ``slot``, else "". An alias with its own
+    endpoint names no lane: a wake child is pinned by provider only."""
+    from hermes_cli.model_switch import _load_direct_aliases
+
+    alias = _load_direct_aliases()[0].get(slot)
+    lane = str(alias.provider or "").strip().lower() if alias and not alias.base_url else ""
+    return "" if lane in ("custom", "auto") else lane
+
+
+def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[Any, bool]:
+    """``(verdict, usable)`` of a slot on ``lane`` (``wake_child.provider``, else the parent's), else on
+    the lane ``model.aliases`` names for it (never when ``wake_child.provider`` names one).
+
+    A lane the config names for the slot is also used while its model list cannot be read
+    (``unverifiable``): that says nothing about the model, and a child that fails there is rerun on
+    the parent with its own line. The parent's lane is not: it may serve another vendor."""
+    from hermes_cli.model_registry import resolve
+
+    verdict = resolve(lane or None, model_id, resolve_aliases=False)
+    if verdict.verified:
+        return verdict, True
+    configured = wc_lane or _alias_lane(slot)
+    if configured and configured != verdict.provider:
+        other = resolve(configured, model_id, resolve_aliases=False)
+        if other.ok:
+            return other, True
+    return verdict, bool(configured) and configured.lower() == verdict.provider and verdict.ok
+
+
 def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "", task_id: str = "",
                   delegation_cfg: Optional[dict] = None, parent: Any = None,
                   live_routing: Any = None) -> Optional[dict]:
@@ -200,10 +232,14 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
     else:
         model_id = spec
     try:
-        verdict = resolve(lane or None, model_id, resolve_aliases=False)
+        if spec in slots:
+            verdict, usable = _slot_verdict(spec, model_id, wc_lane, lane)
+        else:
+            verdict = resolve(lane or None, model_id, resolve_aliases=False)
+            usable = verdict.verified   # only a model its lane lists
     except Exception as exc:
         raise Unusable(f"not resolvable: {exc}") from exc
-    if verdict.reason != "known":   # only a model its lane lists
+    if not usable:
         raise Unusable(f"{verdict.reason}: {shown(verdict.model)} on {shown(verdict.provider) if verdict.provider else 'no lane'}")
     # Prism 3d5c62bd0009 / card comment 443064: never drop the parent's routing or privacy filters.
     _refuse_if_filtered(parent, live_routing)

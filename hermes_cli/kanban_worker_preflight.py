@@ -47,7 +47,7 @@ def task_model(task, config) -> tuple[str, bool]:
 
 def _turn_provider(held, identity) -> str:
     """The built-in provider the turn's own resolver (``auth.resolve_provider``) runs the held name as, where the
-    catalog's aliases may differ: ``qwen`` is Alibaba there but Qwen OAuth for the turn, whose catalog is empty."""
+    catalog's aliases leave names out: ``alibaba-coding`` is no provider there but the coding plan for the turn."""
     from hermes_cli.auth import AuthError, resolve_provider
     try:
         return resolve_provider(str(held.get('provider') or ''))

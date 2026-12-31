@@ -123,6 +123,77 @@ def test_global_provider_names_the_lane():
     assert route["provider"] == "claude-alr"
 
 
+# --- t_e9167996: a slot carries the lane ``model.aliases`` names for it --------------------------
+
+
+def _write_aliases(**aliases):
+    """A real config.yaml in the test home: the alias table is read by the real loader."""
+    import yaml
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"model": {"aliases": aliases}}))
+
+
+def _lists(monkeypatch, **lanes):
+    from hermes_cli import model_registry
+
+    table = {k.replace("_", "-"): v for k, v in lanes.items()}
+    monkeypatch.setattr(model_registry, "catalog_for", lambda p, **_k: table.get(p, ()))
+
+
+_OPUS_LIST = ("claude-opus-5-5",)
+_DUET_LIST = ("duet", "opus-t", "fable-t", "sonnet-t")
+
+
+@pytest.mark.parametrize("source", ["card", "session", "global"])
+def test_slot_the_parent_lane_does_not_list_runs_on_its_alias_lane(monkeypatch, source):
+    """The 12-31 wakes: a claude-duet home, ``wake_child.model: opus``, ``opus: claude-alr/opus``."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    route = wcr.resolve_route("opus", "claude-duet", source=source)
+    assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-alr")
+
+
+def test_slot_on_its_alias_lane_runs_while_the_list_cannot_be_read(monkeypatch):
+    """The other 12-31 form: ``unverifiable: claude-opus-5-6 on claude-alr``, a lane serving Opus."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch)
+    for parent_lane in ("claude-alr", "claude-duet"):
+        assert wcr.resolve_route("opus", parent_lane, source="global")["provider"] == "claude-alr"
+    # wake_child.provider is a lane the config names too, and the alias never replaces it
+    cfg = _cfg(provider="claude-dtlr")
+    assert wcr.resolve_route("opus", "claude-duet", delegation_cfg=cfg)["provider"] == "claude-dtlr"
+
+
+def test_alias_lane_never_overrides_a_listing_parent_or_wake_child_provider(monkeypatch):
+    _write_aliases(opus="claude-alr/opus")
+    assert wcr.resolve_route("opus", "claude-elr", source="card")["provider"] == "claude-elr"
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    with pytest.raises(wcr.Unusable, match="unknown: claude-opus-5-5 on claude-duet"):
+        wcr.resolve_route("opus", "claude-alr", delegation_cfg=_cfg(provider="claude-duet"))
+
+
+@pytest.mark.parametrize("aliases, reason", [
+    ({}, "unverifiable"),                                                          # no lane named
+    ({"opus": {"model": "opus", "base_url": "http://127.0.0.1:9/v1"}}, "unverifiable"),   # an endpoint
+    ({"opus": "claude-dtlr/opus"}, "unverifiable"),                                # a lane that refuses it
+])
+def test_slot_with_no_usable_configured_lane_stays_unusable(monkeypatch, aliases, reason):
+    _write_aliases(**aliases)
+    _lists(monkeypatch, claude_dtlr=("claude-fable-5-2",))
+    with pytest.raises(wcr.Unusable, match=f"{reason}: claude-opus-5-5 on local-lane"):
+        wcr.resolve_route("opus", "local-lane", source="global")
+
+
+def test_alias_lane_only_applies_to_a_slot_and_keeps_the_filter_rule(monkeypatch):
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
+    with pytest.raises(wcr.Unusable, match="unknown"):   # a bare id names no slot
+        wcr.resolve_route("claude-opus-5-5", "claude-duet", source="global")
+    with pytest.raises(wcr.Unusable, match="routing filters"):
+        wcr.resolve_route("opus", "claude-duet", source="global", live_routing={"data_collection": "deny"})
+
+
 def test_provider_slash_model():
     route = wcr.resolve_route("claude-dtlr/claude-opus-5-5", "claude-elr")
     assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-dtlr")

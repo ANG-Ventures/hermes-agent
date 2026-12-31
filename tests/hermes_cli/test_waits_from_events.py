@@ -634,3 +634,44 @@ def test_new_date_after_an_undo_keeps_the_declared_wait(c, home):
     assert kb.wake_due_scheduled(c, now=due + 60) == []
     assert [tuple(r) for r in c.execute("SELECT target,source FROM task_waits WHERE state='open' AND kind!='time'")] == [
         ('o/r#1', 'declared')]
+
+
+@pytest.mark.parametrize('undone', [False, True])
+@pytest.mark.parametrize('switch', ['off', 'shadow'])
+def test_new_date_while_the_switch_is_down_keeps_the_declared_wait(c, home, switch, undone):
+    from hermes_cli import kanban_wait_backfill as bf
+    due = int(time.time()) + 600
+    t = card(c)
+    assert kb.schedule_task(c, t, wake_at=due, wait=['pr_merged:o/r#1', 'card_done:t_0123abcd'])
+    c.execute("UPDATE task_waits SET state='released',closed_at=1,closed_by='operator' WHERE kind='card_done'")
+    rec.switch(home, waits='off')
+    if undone:
+        assert bf.main(['--undo', '--all']) == 0
+    rec.switch(home, waits=switch)
+    table = 'SELECT * FROM task_waits ORDER BY id'
+    before = [tuple(r) for r in c.execute(table)]
+    for later in (60, 120):
+        assert kb.set_schedule_wake(c, t, wake_at=due + later, actor='test') == (True, None)
+    if switch == 'off':
+        assert [tuple(r) for r in c.execute(table)] == before
+    rec.switch(home, waits='on')
+    assert kb.wake_due_scheduled(c, now=due + 120) == []
+    assert [tuple(r) for r in c.execute(
+        "SELECT target,source FROM task_waits WHERE state='open' AND kind='pr_merged'")] == [('o/r#1', 'declared')]
+    if not undone:   # what the operator released stays released
+        assert not c.execute("SELECT 1 FROM task_waits WHERE state='open' AND kind='card_done'").fetchone()
+
+
+@pytest.mark.parametrize('switch', ['off', 'shadow'])
+def test_new_date_survives_unreadable_waits_while_the_switch_is_down(c, home, monkeypatch, switch):
+    from hermes_cli import kanban_db_waits as waits
+    due = int(time.time()) + 600
+    t = card(c)
+    assert kb.schedule_task(c, t, wake_at=due, wait=['pr_merged:o/r#1'])
+    rec.switch(home, waits=switch)
+
+    def broken(*_, **__):
+        raise sqlite3.OperationalError('broken')
+    monkeypatch.setattr(waits, 'reconcile', broken)
+    assert kb.set_schedule_wake(c, t, wake_at=due + 60, actor='test') == (True, None)
+    assert kb.get_task(c, t).next_eligible_at == due + 60

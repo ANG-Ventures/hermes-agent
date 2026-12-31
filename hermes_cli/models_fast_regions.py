@@ -10,11 +10,22 @@ https://developers.openai.com/api/docs/guides/fast-mode#is-fast-mode-compatible-
 
 from typing import Optional
 
+from hermes_cli.models_catalog_static import _OPENAI_FAST_MODE_PREFIXES
+
 # Host -> documented Fast models; None = every model the global endpoint accepts.
 _FAST_REGION_MODELS: dict[str, Optional[frozenset[str]]] = {
     "us.api.openai.com": None,
     "eu.api.openai.com": frozenset({"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"}),
 }
+
+
+def is_openai_fast_model(model_id: Optional[str]) -> bool:
+    """OpenAI flagship eligible for Priority Processing. Codex-series excluded — the Codex Responses
+    API doesn't accept ``service_tier``."""
+    from hermes_cli.models import _strip_vendor_prefix
+
+    base = _strip_vendor_prefix(str(model_id or "")).split(":")[0]
+    return bool(base) and "codex" not in base and base.startswith(tuple(_OPENAI_FAST_MODE_PREFIXES))
 
 
 def openai_tier_route(model_id: Optional[str], provider: Optional[str], base_url: Optional[str],
