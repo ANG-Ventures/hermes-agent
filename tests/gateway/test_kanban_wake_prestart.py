@@ -198,7 +198,7 @@ def test_two_merges_at_once_lose_no_text(wakes, monkeypatch):
 
     def write(entry, absorbed, *rest):
         if absorbed[0]["key"] == "b":   # A's merge into B lands between B's choice of C and its write
-            real(rows["b"], [rows["a"]], claims, False, True)
+            real(rows["b"], [rows["a"]], claims, False)
         return real(entry, absorbed, *rest)
 
     monkeypatch.setattr(wq, "_write_wait", write)
@@ -212,6 +212,66 @@ def test_two_merges_at_once_lose_no_text(wakes, monkeypatch):
     assert [claims.get_claim(k)["state"] for k in "ab"] == [ah.STATE_TERMINAL] * 2
     text = claims.get_claim("c")["wake_text"]
     assert all(text.count(f"<{k}>") == 1 for k in "abc"), text
+
+
+@pytest.mark.parametrize("c_state", [ah.STATE_CLAIMED, ah.STATE_RUNNING])
+def test_a_merge_into_a_wake_that_was_merged_itself_reaches_the_one_that_runs(wakes, c_state):
+    """C took B before A's merge into B is written: A goes to C, or stays open when C's child can not read it."""
+    claims = ah.BoomerangWakeState()
+    rows = _claim_rows(claims, *((k, "completed", "review") for k in "abc"))
+    assert len(wq._write_wait(rows["c"], [rows["b"]], claims, False)) == 1
+    claims.update_claim("c", state=c_state)
+    taken = c_state == ah.STATE_CLAIMED
+    assert len(wq._write_wait(rows["b"], [rows["a"]], claims, False)) == taken
+    assert ("<a>" in claims.get_claim("c")["wake_text"]) is taken
+    a = claims.get_claim("a")
+    assert (a["state"], a.get("merged_into")) == ((ah.STATE_TERMINAL, "c") if taken else (ah.STATE_CLAIMED, None))
+
+
+@pytest.mark.parametrize("why", ["stopped", "no parent"])
+def test_a_wake_that_ends_without_a_child_takes_no_older_one_any_more(wakes, monkeypatch, why):
+    """The older wake asks to merge while the newer one is on its way to the owner: the owner still gets both texts."""
+    tid, first = _review(wakes)
+    second = _raw_event(tid, "review_requested", {"summary": "again"})
+    stop = ah.BoomerangWakeState().path.parent.parent / "state" / ah.STOP_FILE
+    wakes["action"], ending, older_done = "surface", asyncio.Event(), asyncio.Event()
+    loop, append = [], ah.ledger_append
+
+    def ledger(row):
+        newer = _claims().get(ah.claim_key(None, tid, second)) or {}
+        if row["event"] == "close" and row["delegation_id"] == newer.get("delegation_id"):
+            loop[0].call_soon_threadsafe(ending.set)
+            asyncio.run_coroutine_threadsafe(asyncio.wait_for(older_done.wait(), 20), loop[0]).result()
+        append(row)
+
+    async def parent(_runner, entry):
+        if entry["event_id"] == first:
+            await ending.wait()
+        elif why == "stopped":
+            stop.parent.mkdir(parents=True, exist_ok=True)
+            stop.touch()
+        else:
+            raise RuntimeError("no parent")
+        return object(), "fork"
+
+    monkeypatch.setattr(ah, "parent_resolver", parent)
+    monkeypatch.setattr(ah, "ledger_append", ledger)
+
+    async def go():
+        loop.append(asyncio.get_running_loop())
+        for event_id, text in ((first, "first text"), (second, "second text")):
+            assert await ah.dispatch(
+                wakes["runner"], board=None, task={"id": tid, "title": "t"}, event_id=event_id, kind="review_requested",
+                event_ts=0, disposition=Disposition(AUTO, "fork", 0, "own_repo_review_human"),
+                wake_text=text, home_sid=wakes["group"].session_id, route={}, path="test")
+        tasks = [ah._INFLIGHT[ah.claim_key(None, tid, e)] for e in (first, second)]
+        await tasks[0]
+        older_done.set()
+        await tasks[1]
+
+    asyncio.run(go())
+    old, new = (_claims()[ah.claim_key(None, tid, e)] for e in (first, second))
+    assert old["outcome"] != "merged" and new["state"] == ah.STATE_TERMINAL
 
 
 def test_a_started_wake_does_not_hide_an_older_one_that_can_still_take_the_text(wakes):
@@ -272,6 +332,56 @@ def test_a_comment_the_child_was_not_shown_whole_still_refuses_its_write(wakes, 
     [goal] = wakes["goals"]
     assert "Not all of the new text is shown here" in goal and "refuses a write" in goal
     assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved")
+
+
+def _attach(_env, tid):
+    with kb.connect_closing() as conn:
+        kb.add_attachment(conn, tid, filename="report.md", stored_path="/x/report.md", uploaded_by="worker")
+
+
+def _new_result(_env, tid):
+    _event(tid, "edited", {"fields": ["result", "summary"], "summary": "withdrawn"})
+
+
+@pytest.mark.parametrize("change", [_attach, _new_result])
+def test_a_change_the_brief_only_names_still_refuses_the_write(wakes, change):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "request_changes", lambda: change(wakes, tid)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert "Not all of the new text is shown here" in goal and "refuses a write" in goal
+    assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved")
+
+
+def _edit(body, event):
+    def edit(_env, tid):
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, tid))
+            if event:
+                kb._append_event(conn, tid, "edited", {"fields": ["body"]})
+    return edit
+
+
+@pytest.mark.parametrize("change, outcome, told", [
+    (_edit("x" * 4001, True), "superseded", "Not all of the new text is shown here"),
+    (_attach, "superseded", "Not all of the new text is shown here"),
+    (_edit("a new prerequisite", True), "request_changes", "> a new prerequisite"),
+    (_edit("a new prerequisite", False), "request_changes", "> a new prerequisite")])
+def test_a_change_during_the_queue_wait_is_judged_the_same(wakes, change, outcome, told):
+    """The read when the wake gets its slot must not hide it from the read before the child."""
+    tid, event_id = _review(wakes)
+    wakes["action"] = "request_changes"
+
+    async def go():
+        wq.QUEUE.restored = False   # no slot yet
+        await _wake(wakes, tid, event_id, row="own_repo_review_human", kind="review_requested", text="handback")
+        await asyncio.to_thread(change, wakes, tid)
+        wq.QUEUE.open()
+        await asyncio.gather(*ah._INFLIGHT.values())
+
+    asyncio.run(go())
+    [goal] = wakes["goals"]
+    assert told in goal and _claims()[ah.claim_key(None, tid, event_id)]["outcome"] == outcome
 
 
 def test_a_comment_before_the_start_is_shown_to_the_child_whose_answer_counts(wakes):

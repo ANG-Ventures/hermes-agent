@@ -247,8 +247,8 @@ def _free_slots(state: Any, keys: list) -> list[dict]:
     with ah._LOCK:
         data = state._read()
         claims = state._claims_of(data)
-        entries = [{**claims[k], "slot_at": None} for k in keys if never_started(claims.get(k) or {})]
-        if any(claims[e["key"]].get("slot_at") for e in entries):
+        entries = [{**claims[k], "slot_at": None, "ending": False} for k in keys if never_started(claims.get(k) or {})]
+        if any(claims[e["key"]].get("slot_at") or claims[e["key"]].get("ending") for e in entries):
             data["claims"] = {**claims, **{e["key"]: e for e in entries}}
             state._write(data)
     return [dict(e) for e in entries]
@@ -323,39 +323,49 @@ async def run_queued(runner: Any, entry: dict, state: Any,
         _publish(runner)
 
 
-def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, unstarted: bool = False) -> list[dict]:
+def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> list[dict]:
     """One state write: ``entry``'s place and text, and the end of the claims it absorbed. A kill leaves both
-    or neither, so no wake is lost and none runs twice. Returns the entries closed. An ``entry`` that was
-    itself stopped meanwhile closes nothing: ``reconcile`` puts the absorbed wakes back in line. ``unstarted``: nor
-    does one whose child has started, because that child no longer reads the text. The text is built here, from the
-    claims on disk, so two merges at the same time lose none of it."""
+    or neither, so no wake is lost and none runs twice. Returns the entries closed. The text is built here, from the
+    claims on disk, so two merges at the same time lose none of it. An ``entry`` that was itself merged meanwhile
+    passes the text on to the wake that took it. One that will not read its text again (stopped, ending, or its child
+    has started) closes nothing: the absorbed wakes run on their own, or ``reconcile`` puts them back in line."""
     from gateway import kanban_boomerang_wake as ah
 
-    closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
     with ah._LOCK:
         data = state._read()
         claims = state._claims_of(data)
-        live = claims.get(entry["key"]) or {}
-        if unstarted and live.get("state") != ah.STATE_CLAIMED:
+        key = entry["key"]
+        while (claims.get(key) or {}).get("outcome") == "merged":
+            key = claims[key]["merged_into"]
+        live = claims.get(key) or {}
+        if live.get("state") != ah.STATE_CLAIMED or live.get("ending"):
             return []
-        done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") not in closed]
-        if live.get("state") not in closed:
-            for old in done:
-                live = {**live, "wake_text": _merged_text(live, claims[old["key"]])}
-            claims[entry["key"]] = {**live, "queued_at": entry["queued_at"],
-                                    **({"slot_at": None} if waited else {})}
-        elif live.get("outcome") != "merged":
-            return []
+        done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") in ah.OPEN_STATES - {ah.STATE_CANCELLED}]
         for old in done:
+            live = {**live, "wake_text": _merged_text(live, claims[old["key"]])}
             claims[old["key"]] = {**claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged",
-                                  "merged_into": entry["key"], "finished_at": time.time()}
+                                  "merged_into": key, "finished_at": time.time()}
+        if key == entry["key"]:
+            live = {**live, "queued_at": entry["queued_at"], **({"slot_at": None} if waited else {})}
+        claims[key] = live
         data["claims"] = claims
         state._write(data)
     return done
 
 
-async def _record_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, unstarted: bool = False) -> bool:
-    done = await asyncio.to_thread(_write_wait, entry, absorbed, state, waited, unstarted)
+def ending(entry: dict, state: Any) -> dict:
+    """The claim as it is now, for a wake that ends (blocking). When its child never started, no older wake is merged
+    into it from here on: the text read here is the text its owner gets."""
+    from gateway import kanban_boomerang_wake as ah
+
+    live = state.get_claim(entry["key"]) or entry
+    if live.get("state") == ah.STATE_CLAIMED:
+        live = state.update_claim(entry["key"], unless_state=(ah.STATE_CANCELLED, ah.STATE_TERMINAL), ending=True) or live
+    return live
+
+
+async def _record_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool) -> bool:
+    done = await asyncio.to_thread(_write_wait, entry, absorbed, state, waited)
     for old in done:
         logger.info("kanban boomerang-wake: %s wake %s merged into %s delegation=%s", old["task_id"], old["key"],
                     entry["key"], old.get("delegation_id"))
@@ -538,17 +548,19 @@ def start_check(runner: Any, claim: dict, state: Any, at_child: bool = False) ->
     passable = _PASSABLE - _REHOMED if at_child else _PASSABLE
     keep = owners or (snap["status"], snap["assignee"]) != (claim.get("status"), claim.get("assignee")) or any(
         e.kind not in passable and not _is_noise(e) for e in since)
+    told, whole = _card_now(claim, card, ev, snap)
+    keep = keep or not whole   # also for a wake that still resolves its parent: its child will not be shown all of it
     if at_child:
-        told, whole = _card_now(claim, card, ev, snap)
         # The child answers with what the claim allowed, for the revision it was made for, and only for what it reads.
-        keep = keep or not whole or (disp.row, snap["pr"], snap["head"]) != tuple(claim.get(k) for k in ("row", "pr", "head"))
+        keep = keep or (disp.row, snap["pr"], snap["head"]) != tuple(claim.get(k) for k in ("row", "pr", "head"))
         home = {"card_now": told + (_REFUSED if keep and _refuses(claim, since, snap) else "")}   # the parent is the claimed home's
     if keep:
         return StartCheck("start", fields=home)   # the card moved: the old, stricter snapshot refuses a write on it
+    # The digest moves only at the child: until then it is how an edit without a board event is found.
     return StartCheck("start", fields={
         **home, "row": disp.row, "mode": disp.mode, "pr": snap["pr"], "head": snap["head"],
-        "cursor_event_id": max((e.id for e in since), default=cursor),
-        "assessed_card_digest": ah._card_digest(snap["card_text"]), "assessed_last_comment": snap["last_comment"]})
+        "cursor_event_id": max((e.id for e in since), default=cursor), "assessed_last_comment": snap["last_comment"],
+        **({"assessed_card_digest": ah._card_digest(snap["card_text"])} if at_child else {})})
 
 
 _BRIEF_TEXT_MAX, _BRIEF_COMMENTS = 4000, 5   # characters of one text (the card's body, a comment), comments in the brief
@@ -569,14 +581,20 @@ def _refuses(claim: dict, since: list, snap: dict) -> bool:
             or any(e.kind != skipped and not _is_noise(e) for e in since))
 
 
+def _unshown(event: Any) -> bool:
+    """A change the brief can only name: a new file, or an edit of more than the card's title and body."""
+    fields = (event.payload or {}).get("fields") or ["?"]
+    return event.kind == "attached" or (event.kind == "edited" and not {"title", "body"}.issuperset(fields))
+
+
 def _card_now(claim: dict, card: Any, ev: Any, snap: dict) -> tuple[str, bool]:
     """What the child is told about the card when it changed after the wake's event ``ev``, else ""; and whether that
     is the whole of the new text."""
     from gateway import kanban_boomerang_wake as ah
 
     task, at = card.task, getattr(ev, "created_at", None) or claim.get("claimed_at") or 0
-    kinds = [e.kind for e in card.events
-             if e.id > int(claim["event_id"]) and e.kind != ah.RECEIPT_KIND and not _is_noise(e)]
+    news = [e for e in card.events if e.id > int(claim["event_id"]) and e.kind != ah.RECEIPT_KIND and not _is_noise(e)]
+    kinds = [e.kind for e in news]
     edited = "edited" in kinds or ah._card_digest([task.title, task.body]) != claim.get("assessed_card_digest")
     pushed = (snap["pr"], snap["head"]) != (claim.get("pr"), claim.get("head"))
     if not (kinds or edited or pushed or task.status != claim.get("status")):
@@ -585,7 +603,8 @@ def _card_now(claim: dict, card: Any, ev: Any, snap: dict) -> tuple[str, bool]:
     texts = [(f"comment by {c.author}: ", str(c.body or "")) for c in said[-_BRIEF_COMMENTS:]]
     if edited:
         texts.append((f"its text was edited: {task.title}\n", str(task.body or "")))
-    whole = len(said) <= _BRIEF_COMMENTS and all(len(text) <= _BRIEF_TEXT_MAX for _, text in texts)
+    whole = (len(said) <= _BRIEF_COMMENTS and all(len(text) <= _BRIEF_TEXT_MAX for _, text in texts)
+             and not any(_unshown(e) for e in news if e.id > int(claim.get("cursor_event_id") or 0)))
     return "\n".join([
         "", "[the card has changed since; read again right before you started]",
         f"status {task.status} (at the claim: {claim.get('status')}), assignee {task.assignee}",
@@ -625,7 +644,7 @@ async def _end_unstarted(runner: Any, entry: dict, state: Any, check: StartCheck
     """The end of a wake whose child does not start: ``check`` says surface or drop."""
     from gateway import kanban_boomerang_wake as ah
 
-    live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
+    live = await asyncio.to_thread(ending, entry, state)
     if live.get("state") in (ah.STATE_CANCELLED, ah.STATE_TERMINAL):
         return
     logger.info("kanban boomerang-wake: %s starts no child after its wait: %s (%s) delegation=%s", entry["task_id"],
@@ -657,7 +676,7 @@ async def begin(runner: Any, entry: dict, state: Any, **running: Any) -> dict:
 async def _merged_into_newer(entry: dict, state: Any) -> bool:
     """The merge rule for a wake that already has its slot: a newer wake whose child has not started takes its text."""
     for newer in [t.entry for t in QUEUE.tickets() if supersedes(t.entry, entry)]:
-        if await _record_wait(newer, [entry], state, waited=False, unstarted=True):
+        if await _record_wait(newer, [entry], state, waited=False):
             return True
     return False
 

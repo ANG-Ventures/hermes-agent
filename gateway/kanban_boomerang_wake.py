@@ -4163,7 +4163,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         busy_s = exc.wait_s if isinstance(exc, ParentStillBusy) else None
         logger.warning("kanban boomerang-wake: %s %s delegation=%s", entry.get("task_id"), _first_line(final, 300),
                        entry.get("delegation_id"))
-    live = await asyncio.to_thread(state.get_claim, key) or entry
+    live = await asyncio.to_thread(wake_queue.ending, entry, state)
     if route and route.get("fell_back"):
         # The gate's note write failed (or no child ran at all): the home still hears why the override did not run it.
         live = {**live, "wake_model_fallback_ran": True, "wake_model_fallback": "; ".join(
