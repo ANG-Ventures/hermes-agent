@@ -418,6 +418,16 @@ def test_waking_a_scheduled_review_keeps_the_operator_s_choice(conn, tmp_path, c
     assert "record_mismatch" not in caplog.text
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_an_unblock_with_a_comment_goes_on_with_the_same_cycle(conn, tmp_path, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.unblock_task(conn, tid, comment=("apollo", "go on", None, None))
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert board._cycles(conn, tid) == [("worker", "reviewer-a", "changes_requested")]
+
+
 def test_a_raw_entry_after_an_outside_assignment_is_a_new_review(conn, tmp_path):
     rec.switch(tmp_path / ".hermes", reviews="off")
     tid = board._in_review(conn, reviewer="reviewer-a")
