@@ -10,8 +10,8 @@ from typing import Any, Optional
 
 from .config_schema import _truthy
 
-# The platforms whose message ids a reader can open, and how one is written: as hermes-home's ``scripts/settled.py source``
-# takes it. An id of another shape (a Desktop client's request typed into the chat) names no message there.
+# The platforms whose message ids name a message, and how one is written. hermes-home's ``scripts/settled.py source`` opens the
+# bare Discord id and "Telegram msg <n>" (the owner's chat with Apollo); it has no Matrix read. An id of another shape (a Desktop client's request typed into the chat) names no message there.
 _SHAPE = {"discord": (re.compile(r"\d{17,20}"), "Discord {}"), "telegram": (re.compile(r"\d{1,12}"), "Telegram msg {}"),
           "matrix": (re.compile(r"\$[^\s\[\],]{1,254}"), "matrix:{}")}
 _SUFFIX_RE = re.compile(r" \[captured from [^\[\]]+\]\s*$")
