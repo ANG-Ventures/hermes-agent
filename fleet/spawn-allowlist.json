@@ -273,6 +273,14 @@
       "count": 1,
       "reason": "t_915772da: forwards one `hermes kanban` call to the computer that has the board, which is its only home",
       "class": "fixed-host"
+    },
+    {
+      "path": "hermes_cli/kanban_coordinator.py",
+      "scope": "reaches",
+      "kind": "ssh",
+      "count": 1,
+      "reason": "t_4e6d8eba: board move: asks the computer the operator names as the new board home for its status; it reads, and places no work",
+      "class": "fixed-host"
     }
   ]
 }
