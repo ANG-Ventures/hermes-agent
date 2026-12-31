@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -473,27 +474,25 @@ def test_routes_another_process_changed_while_off_have_rows_after_a_reload(home)
         changed.session_key, quiet.session_key, added.session_key}
 
 
-def test_a_rename_made_while_the_switch_was_off_is_followed(home):
-    """Another process moved the routes then. It recorded the rename, and that is what the next pass goes by."""
+def test_a_rename_made_while_the_switch_was_off_leaves_no_record(home):
+    """Off is complete: it writes nothing beside the store either. The renamed chats start with an id of their own."""
     config = GatewayConfig(multiplex_profiles=True)
     store = _open(home, config)
     routes = [store.get_or_create_session(_discord(chat, profile="old")) for chat in ("A", "B")]
     ids = [_id(store, route.session_key, "old") for route in routes]
-    terminal = _cli("cli-1", "old")
     store.close_all_db_handles()
     rec.switch(home, conversations="off")
     other = _loaded(_open(home, config))
     assert other.rekey_profile_routing("old", "new") == 2
-    keys = [route.session_key.replace(":old:", ":new:") for route in routes]
-    other.reset_session(keys[1])  # a new session under the new name
     other.close_all_db_handles()
+    assert not conversations.renames_path().exists()
     rec.switch(home, conversations="shadow")
 
     store = _loaded(_open(home, config))
 
-    assert [_id(store, key, "new") for key in keys] == ids
-    assert _cli("cli-1", "new") == terminal
-    assert conversations.live("old") == []
+    now = [_id(store, route.session_key.replace(":old:", ":new:"), "new") for route in routes]
+    assert None not in now and not set(now) & set(ids)
+    assert [conversations.get(cid).current_session_id for cid in ids] == ["", ""]
 
 
 def test_a_copy_of_a_profile_that_still_exists_never_takes_its_conversations(home):
@@ -873,7 +872,9 @@ def test_a_repeat_finds_the_rename_that_it_repeats(home):
     from hermes_cli.profile_identity import _migrate_profile_identity
 
     first = _keyed("C1", "s1", "red")
+    _profile(home, "red")
     for old, new in (("red", "blue"), ("blue", "green"), ("green", "blue")):
+        (home / "profiles" / old).rename(home / "profiles" / new)
         assert _migrate_profile_identity(old, new, live_mux=False)
     _settled(_loaded(_open(home))).close_all_db_handles()
     later = _keyed("C2", "s2", "red")
@@ -886,7 +887,10 @@ def test_a_repeat_finds_the_rename_that_it_repeats(home):
 
     # blue is deleted, and the later red takes the name. That fails half-way, and the repeat finishes it.
     made = conversations.new_rename("red", "blue")
-    conversations.record_rename(made)
+    blue = home / "profiles" / "blue"
+    shutil.rmtree(blue)
+    _profile(home, "red").rename(blue)
+    conversations.record_rename(made, blue)
     store.reset_session("agent:main:discord:group:C9:U1")
     _settled(store)
     assert conversations.get(later).profile == "red", "its routes have not moved yet"
