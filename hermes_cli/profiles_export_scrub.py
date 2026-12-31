@@ -262,6 +262,7 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
                 copy.with_name(copy.name + side).unlink(missing_ok=True)
             shutil.move(own / "state.db", copy)
             for place in folded:  # only the very file that was folded, or an earlier version of it
+                # noqa: root-equality  place is a session's file, sessions/<shard>/<id>.db: never the profile folder itself
                 taken = staged / place.relative_to(profile_dir)
                 if folded_into_copy(taken, place=place):
                     for side in ("", "-wal", "-shm", "-journal"):
