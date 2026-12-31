@@ -143,7 +143,7 @@ async def _control_wake(runner):
 async def _deferred_wake(runner):
     rows = {"k": {"task_id": "t_1", "platform": "slack", "chat_id": SUB["chat_id"], "sub": SUB, "kinds": ["completed"]}}
     runner._kanban_pending_wakes = SimpleNamespace(
-        rows=rows, unsaved=False, unlisted=(), ready=lambda _on, _known: list(rows.items()), write=lambda: None)
+        rows=rows, window=[], unsaved=False, unlisted=(), ready=lambda _on, _known: list(rows.items()), write=lambda: None)
     assert await kanban_wake_defer.tick(runner, downgrade=lambda row: None) == 1
 
 
