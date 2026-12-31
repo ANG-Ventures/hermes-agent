@@ -1774,8 +1774,8 @@ def _live_items(card, current, now):
     # needs nothing from its owner any more.
     live = []
     for i in card["items"]:
-        stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
-        if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
+        moot = i.get("kind") == "scheduled" and i.get("trigger") == TRIGGER_NEEDS_INPUT   # a deferred park's question
+        if _fresh.is_stale_item(current.get("status"), i, question_of_park=moot):
             _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
                                "owner-wake", current.get("status"), now)
         else:

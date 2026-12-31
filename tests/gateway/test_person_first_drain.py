@@ -621,7 +621,9 @@ def test_no_sort_or_creation_counter_in_queue_code():
             hits.append(str(path.relative_to(root)))
     assert hits == []
     for rel in ("gateway/queue_mgmt.py",):
-        assert not re.search(r"\bsort(ed)?\(", (root / rel).read_text(encoding="utf-8"))
+        # _chat_rows lists SAVED admissions in the order the authority claims them; they have no list position (#2436)
+        text = (root / rel).read_text(encoding="utf-8").replace("queued.sort(key=lambda row: claim_order(", "")
+        assert not re.search(r"\bsort(ed)?\(", text)
 
 
 # ------------------------------------------------------------------ t_bbc96808: "/new@Bot" is "/new"

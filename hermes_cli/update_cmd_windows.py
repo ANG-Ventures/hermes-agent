@@ -1841,6 +1841,10 @@ def _resume_unless_torn(token: dict) -> None:
             # the dependency sync.
             print(f"  ⚠ Paused gateway(s) left stopped: {why}.\n"
                   "    The next `hermes` command (or `hermes update`) restarts them.")
+            from hermes_cli import update_launchd_guard
+            for job in token.get("posix_units") or []:
+                if job.get("kind") == "launchd":  # its guard would load it on this tree once we exit
+                    update_launchd_guard.disarm(job["label"])
             token["resume_needed"] = False
             token["resume_deferred"] = why
             pause_record.sync(token)

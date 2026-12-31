@@ -125,3 +125,13 @@ def test_deferred_block_with_optional_decision(board, decision, caplog):
     assert scan('off') == scan('shadow') == []
     assert scan('on') == ([(eid, wake.TRIGGER_NEEDS_INPUT)] if decision else [])
     assert ('record_mismatch name=waits' in caplog.text) == decision
+
+
+@pytest.mark.parametrize('trigger, status, kept', [
+    (wake.TRIGGER_NEEDS_INPUT, 'ready', False), (wake.TRIGGER_NEEDS_INPUT, 'running', False),
+    (wake.TRIGGER_NEEDS_INPUT, 'scheduled', True), (wake.TRIGGER_PARKED_HANDBACK, 'ready', True)])
+def test_deferred_question_is_dropped_once_the_card_resumed(trigger, status, kept):
+    """Held in the coalescing window while the timer released the park: nobody is asked about a card that runs."""
+    item = {'event_id': 1, 'kind': 'scheduled', 'trigger': trigger, 'event_ts': 1, 'payload': {'kind': 'deferred'}}
+    card = {'task_id': 't_1', 'items': [item]}
+    assert wake._live_items(card, {'status': status}, 2.0) == ([item] if kept else [])

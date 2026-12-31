@@ -212,6 +212,8 @@ def test_the_wire_path_drops_what_the_direct_path_drops(backend, fold):
 
 
 _SENT = "Source: return 42\n\nfix it\n\n(log attached)"
+_HANDOFF = turns.LEGACY_SUMMARY_PREFIX + " work\n" + turns._SUMMARY_END_MARKER
+_TAIL = (turns._MERGED_PRIOR_CONTEXT_HEADER + "\nfix it\n\n" + turns._MERGED_SUMMARY_DELIMITER + "\n\n" + _HANDOFF)
 _JOINED = {"origin_spans": [["wake", None, 6], ["human", None, 6]]}
 
 
@@ -231,6 +233,29 @@ _JOINED = {"origin_spans": [["wake", None, 6], ["human", None, 6]]}
      ["check the backup", "verify the restore"]),
     ([row("do the task", "branch_task", api_content="do the task\n\n(recalled)"), row("also this", "human")],
      ["do the task\n\n(recalled)", "also this"]),
+    # Text of unknown origin around the session's own request does not replace it.
+    ([row("meta\n\ncheck backup", None, display_metadata={"origin_spans": [[None, None, 4], ["cron", None, 12]]})],
+     ["meta\n\ncheck backup"]),
+    ([row("meta\n\ncheck backup", None, api_content="meta\n\ncheck backup\n\n(recalled)", display_metadata={
+        "origin_spans": [[None, None, 4], ["cron", None, 12]]}), row("nudge", "wake")],
+     ["meta\n\ncheck backup\n\n(recalled)"]),
+    # No layout: the handoff's own end marker splits it, in the text that was sent.
+    ([row(_HANDOFF + "\n\nship it", "human", api_content=_HANDOFF + "\n\nship it\n\nSource: return 42")],
+     ["ship it\n\nSource: return 42", _HANDOFF]),
+    # The older form has the request before the summary; the context is still sent behind the summary.
+    ([row(_TAIL, "human", api_content=_TAIL + "\n\nSource: return 42")], ["fix it\n\nSource: return 42", _HANDOFF]),
+    ([row(_TAIL, None, api_content=_TAIL + "\n\nSource: return 42")], ["fix it\n\nSource: return 42", _HANDOFF]),
+    ([row(_TAIL, "human", absorbed_message_uids=["a"], api_content=_TAIL + "\n\nSource: return 42")],
+     ["fix it\n\nSource: return 42", _HANDOFF]),
+    # The context can also be in the stored text.
+    ([row(_TAIL + "\n\nSource: return 42", "human")], ["fix it\n\nSource: return 42", _HANDOFF]),
+    ([row(_TAIL + "\n\nSource: return 42", None)], ["fix it\n\nSource: return 42", _HANDOFF]),
+    # A folded wake in front does not hide the handoff.
+    ([row("notice", "wake"), row(_HANDOFF + "\n\nship it", "human",
+                                 api_content=_HANDOFF + "\n\nship it\n\nSource: return 42")],
+     ["ship it\n\nSource: return 42", _HANDOFF]),
+    ([row("notice", "wake"), row(_TAIL, "human", api_content=_TAIL + "\n\nSource: return 42")],
+     ["fix it\n\nSource: return 42", _HANDOFF]),
 ])
 def test_the_prune_keeps_a_request_as_it_was_sent(rows, kept, fold):
     from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
@@ -249,6 +274,62 @@ def test_the_prune_keeps_a_request_as_it_was_sent(rows, kept, fold):
     items = _chat_messages_to_responses_input(copies, native_compaction_eligible=True)
     sent = [i["content"] for i in items if i.get("role") == "user"]
     assert "\n\n".join(sent) == "\n\n".join([*kept, "next"])
+
+
+@pytest.mark.parametrize("sent_text", [
+    _HANDOFF + "\n\n\n\n  ship it\n", "\n" + _TAIL + "\n", _TAIL.replace("\nfix it\n\n", "\n\n\nfix it\n\n\n\n") + "\n\n\nmore",
+    _HANDOFF + "ship it"])
+def test_a_carriers_parts_tile_its_text(sent_text):
+    from session_rules import origin
+
+    parts = origin.author_parts(row(sent_text, "human"))
+    assert origin.join_parts(parts) == sent_text
+    record = {"content": sent_text, "display_metadata": {"origin_spans": origin.span_list(parts)}}
+    assert origin.parts_of(record) == parts
+    asks = [part.text.strip() for part in parts if part.origin is None]
+    assert asks[0] in ("ship it", "fix it") and "summary" in {part.origin for part in parts}
+
+
+@pytest.mark.parametrize("wake, human", [("wake", "human"), (None, None)])
+def test_a_small_user_budget_keeps_the_ask_behind_a_folded_wake(wake, human):
+    """The summary has its own budget: its words must not use up the request's."""
+    from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
+    from agent.message_metadata import attach_author
+
+    handoff = _HANDOFF.replace(" work", " work" * 500)
+    rows = [row("notice", wake), row(handoff + "\n\nship it", human)]
+    copies = [{"role": "user", "content": m["content"]} for m in rows]
+    for copied, m in zip(copies, rows):
+        attach_author(copied, m)
+    copies[1]["content"] += "\n\nSource: return 42"
+    folded, = drop_thinking_only_and_merge_users(copies)
+    cp = {"type": "compaction", "encrypted_content": "checkpoint"}
+    out = prune_pre_checkpoint_items([{"role": "user", "content": folded["content"]}, cp], item_sources=[folded, None],
+                                     retained_user_token_budget=32)
+    asks = ["notice", "ship it\n\nSource: return 42"] if wake is None else ["ship it\n\nSource: return 42"]
+    assert [i.get("content") for i in out[1:]] == ["\n\n".join(asks), handoff]
+
+
+@pytest.mark.parametrize("origin", [None, "summary"])
+@pytest.mark.parametrize("fold", [False, True])
+def test_context_sent_with_a_bare_handoff_is_not_a_request(origin, fold):
+    """Whether a row holds a request is read from what was stored, not from what the host sent with it."""
+    from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
+    from agent.message_metadata import attach_author
+
+    rows = [row("fix the parser", None), row(_HANDOFF, origin)]
+    copies = [{"role": "user", "content": m["content"]} for m in rows]
+    for copied, m in zip(copies, rows):
+        attach_author(copied, m)
+    copies[1]["content"] += "\n\n" + "recalled context " * 500
+    if fold:
+        copies = drop_thinking_only_and_merge_users(copies)
+    cp = {"type": "compaction", "encrypted_content": "checkpoint"}
+    out = prune_pre_checkpoint_items([*({"role": "user", "content": c["content"]} for c in copies), cp],
+                                     item_sources=[*copies, None], retained_user_token_budget=32)
+    texts = [i["content"] for i in out[1:]]
+    assert "fix the parser" in texts, texts
+    assert [text[:len(_HANDOFF)] for text in texts if text != "fix the parser"] == [_HANDOFF]
 
 
 def test_an_ask_behind_a_tool_output_is_kept():

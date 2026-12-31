@@ -844,14 +844,15 @@ def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str
 
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
-                           display_metadata: dict | None = None) -> dict | None:
+                           display_metadata: dict | None = None, writer: tuple | None = None) -> dict | None:
     """Write the submitted user turn to the transcript and RETURN the durable dict (stamped
     ``_DB_PERSISTED_MARKER``/``_row_id``) WITHOUT slotting it on the session. The write half of
     :func:`_persist_submit_user_row`, shared by the busy-queue accept (which attaches the dict to
     the queue envelope, never the shared session slot a possibly-still-staged in-flight turn owns).
     ``accept_metadata`` merges into ``display_metadata`` (the busy-queue accept's never-drained
     marker, retired by ``reopen_session`` — #125577); ``display_metadata`` is the turn's committed
-    presentation (title preview, ``reply_to``). Returns None when nothing was written (no key /
+    presentation (title preview, ``reply_to``). ``writer``: ``(origin,)`` when the caller knows who wrote it
+    (a queued envelope). Returns None when nothing was written (no key /
     non-text / store unavailable / failed write)."""
     # ``session_key`` is only an "is this a real session" probe — the row is written to ``target`` below,
     # which a rotation can already have moved off ``session_key`` (#123545). One guard, one value: the
@@ -872,9 +873,10 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     staged[_SUBMIT_ROW_RAW_KEY] = raw_text
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
-    if accept_metadata or session.get("_notif_turn_claim") is None:
-        if origin := _submitted_origin(session, raw_text, display_kind):
-            staged["origin"] = origin
+    if writer is None and (accept_metadata or session.get("_notif_turn_claim") is None):
+        writer = (_submitted_origin(session, raw_text, display_kind),)
+    if writer and writer[0]:
+        staged["origin"] = writer[0]
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:
@@ -900,7 +902,7 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
 
 def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
                              accept_metadata: dict | None = None,
-                             display_metadata: dict | None = None) -> None:
+                             display_metadata: dict | None = None, writer: tuple | None = None) -> None:
     """Write the submitted user turn at send time, before the agent build and turn: the agent's own
     crash persist only runs once the build finished, so quitting a frozen app during a slow first build
     left a session row with no message (#111868). The dict is staged on the session already stamped
@@ -909,7 +911,7 @@ def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
     the turn's crash persist then writes the row as before. ``accept_metadata`` marks a row that
     belongs to a still-QUEUED envelope (#125577); a dispatching turn's row is never marked."""
     session.pop("_submit_user_row", None)  # a failed/unsupported write must not acknowledge an older send
-    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata)) is not None:
+    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata, writer)) is not None:
         session["_submit_user_row"] = staged
 
 

@@ -48,7 +48,8 @@ HUMAN = frozenset({"human", "steer"})
 # stamp does not say whether such a row opens a task (a client also sends handoffs back, a cron report is ``cron`` too),
 # so every reader answers for it as for a row without a stamp.
 REQUESTS = frozenset({"client", "branch_task", "cron"})
-_MAY_BE_A_PERSONS = HUMAN | {"client", None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
+_A_PERSONS = HUMAN | {"client"}
+_MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
 # ``display_metadata`` key of a row the host joined from several: ``[[origin or None, uid or None, length], ...]`` in text
 # order, the texts joined by a blank line (the layout of ``turns.MERGED_TURN_SPANS``, plus the origin). A part joined to
@@ -214,33 +215,72 @@ def parts_of(msg: Any) -> Optional[list[Part]]:
 
 
 def _picked(parts: list[Part], keep: Callable[[Part], bool]) -> tuple[Part, ...]:
-    """The parts of a text that *keep* takes: neighbours keep the line feeds between them, others get a blank line."""
+    """The parts of a text that *keep* takes: neighbours keep the line feeds between them, others get a blank line
+    (text the host wrote around a part brings its own line feeds, which are not added to it)."""
     out, last = [], None
     for i, part in enumerate(parts):
         if keep(part):
-            out.append(part if last == i - 1 else part._replace(gap=JOIN))
+            out.append(part if last == i - 1 else part._replace(
+                gap=JOIN, text=part.text.lstrip("\n") if part.gap == 0 else part.text))
             last = i
     return tuple(out)
 
 
 def request_parts(parts: list[Part]) -> tuple[Part, ...]:
-    """The request in a joined text: what may be a person's, else the session's own."""
-    return (_picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS)
-            or _picked(parts, lambda part: part.origin in REQUESTS))
+    """The request in a joined text: what may be a person's, and the session's own unless a person's is known. Text of
+    unknown origin can be what the host wrote around that request, so it never replaces it."""
+    known = any(part.origin in _A_PERSONS for part in parts)
+    return _picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS or (not known and part.origin in REQUESTS))
+
+
+def _carrier_parts(row: Any) -> Optional[list[Part]]:
+    """The parts of a legacy summary row that also holds a live request, split where ``turns._split_turn`` splits it.
+    Text behind the summary's end marker is of unknown origin: a request sends context there."""
+    text = row.get("content")
+    if not isinstance(text, str) or not turns._legacy_summary(row) or turns._split_turn(row)[1] is None:
+        return None
+    marker = turns._SUMMARY_END_MARKER
+    before, delimiter, rest = text.partition(turns._MERGED_SUMMARY_DELIMITER)
+    pieces: list[tuple[Optional[str], str]] = []
+    if delimiter:  # the request, then the summary
+        header = turns._MERGED_PRIOR_CONTEXT_HEADER
+        if before.lstrip().startswith(header):
+            cut = before.index(header) + len(header)
+            pieces.append(("context_note", before[:cut]))
+            before = before[cut:]
+        pieces += [(None, before), ("context_note", delimiter)]
+        text = rest
+    summary, end, behind = text.partition(marker)
+    pieces += [("summary", summary + end), (None, behind)]
+    out: list[Part] = []
+    feeds = 0  # at the end of the piece before
+    for origin, piece in pieces:
+        body = piece.strip("\n")
+        if body:
+            gap = feeds + len(piece) - len(piece.lstrip("\n"))
+            extra = max(gap - JOIN, 0) if out else gap
+            out.append(Part(origin, None, "\n" * extra + body, gap - extra if out else JOIN))
+            feeds = 0
+        feeds += len(piece) - len(piece.rstrip("\n")) if body else len(piece)
+    if feeds:
+        out[-1] = out[-1]._replace(text=out[-1].text + "\n" * feeds)
+    return out
 
 
 def author_parts(row: Any) -> Optional[list[Part]]:
-    """Who wrote *row*, as parts of a text it is folded into; ``None`` when that cannot be told without its wording."""
+    """Who wrote *row*, as parts of a text it is folded into; ``None`` when that cannot be told."""
     content = row.get("content")
     if not isinstance(content, str) or not content:
         return None
     if parts := parts_of(row):
         return parts
+    if parts := _carrier_parts(row):
+        return parts
     if (ORIGIN_SPANS in (row.get("display_metadata") or {}) or turns.MERGED_TURN_PREFIX in row
             or turns.uid_list(row.get(turns.ABSORBED_MESSAGE_UIDS))):
         return None
     if turns._legacy_summary(row):
-        return None if turns._split_turn(row)[1] is not None else [Part("summary", None, content)]
+        return [Part("summary", None, content)]
     return [Part(known_origin(row.get(ORIGIN)), None, content)]
 
 
@@ -251,9 +291,8 @@ def wire_parts(row: Any, wire: Any) -> Optional[list[Part]]:
     parts = author_parts(row)
     if not parts or not isinstance(wire, str) or not wire:
         return None
-    asks = any(part.origin in _MAY_BE_A_PERSONS for part in parts)
-    if not asks:
-        asks = any(part.origin in REQUESTS for part in parts)
+    asks = any(part.origin in _MAY_BE_A_PERSONS | REQUESTS for part in parts)
+    if not any(part.origin in _A_PERSONS for part in parts):
         parts = [part._replace(origin=None) if part.origin in REQUESTS else part for part in parts]
     if len(parts) == 1:
         return [parts[0]._replace(text=wire)]

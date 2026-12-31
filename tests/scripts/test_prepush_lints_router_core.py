@@ -97,6 +97,71 @@ def test_a_finding_in_a_file_the_push_does_not_touch_is_not_read(repo):
     assert done.returncode == 0 and "nothing new red" in done.stderr and "red before" not in done.stderr, done.stderr
 
 
+_WORKFLOW = "on: push\njobs:\n  box:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bash {}\n"
+_NO_CALLER = "no workflow or action under .github/ runs scripts/box/{}"
+
+
+@pytest.fixture
+def ci_repo(repo):
+    """The same, plus two ci-job rows: run.sh, which a workflow runs, and inner.sh, which run.sh runs."""
+    rows = json.loads(_allowlist("agent/named.py"))
+    rows["sites"] += [{"path": f"scripts/box/{name}", "scope": "<top>", "kind": "docker-run", "count": 1, "class": "ci-job",
+                       "reason": "a container of the box job"} for name in ("run.sh", "inner.sh")]
+    _commit(repo, {"fleet/spawn-allowlist.json": json.dumps(rows, indent=2) + "\n",
+                   "scripts/box/run.sh": "#!/usr/bin/env bash\ndocker run img\nbash scripts/box/inner.sh\n",
+                   "scripts/box/inner.sh": "#!/usr/bin/env bash\ndocker run img\n",
+                   ".github/workflows/box.yml": _WORKFLOW.format("scripts/box/run.sh")})
+    _git(repo, "rm", "-q", "--cached", "agent/red.py")
+    (repo / "agent/red.py").unlink()
+    _git(repo, "commit", "-q", "-m", "clean")
+    _main_is_here(repo)
+    return repo
+
+
+def test_an_unrelated_change_gets_the_whole_trees_verdict_on_ci_job_rows(ci_repo):
+    _write(ci_repo, {"tests/test_other.py": "X = 1\n"})
+    for scope in ("--changed", "--full"):
+        done = _sh(ci_repo, sys.executable, "scripts/check", "--only", "spawn-site", scope)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("files", "orphans"), [
+    ({".github/workflows/box.yml": _WORKFLOW.format("scripts/other.sh")}, ("run.sh", "inner.sh")),
+    ({"scripts/box/run.sh": "#!/usr/bin/env bash\ndocker run img\n"}, ("inner.sh",)),
+])
+def test_a_push_that_removes_the_caller_of_a_ci_job_row_is_refused(ci_repo, files, orphans):
+    done = _push(ci_repo, _commit(ci_repo, files))
+    assert done.returncode == 1, done.stderr
+    assert [name for name in ("run.sh", "inner.sh") if _NO_CALLER.format(name) in done.stderr] == list(orphans), done.stderr
+
+
+@pytest.mark.parametrize(("check", "text"), [("admission-decider", _DECIDER), ("spawn-site", _SPAWN.format("old"))])
+def test_a_ci_job_moved_beside_mains_own_finding_is_not_refused_for_it(ci_repo, check, text):
+    _commit(ci_repo, {"scripts/ops/monitor.py": text})
+    _main_is_here(ci_repo)
+    moved = {name: (ci_repo / f"scripts/box/{name}").read_text(encoding="utf-8").replace("scripts/box", "scripts/ops")
+             for name in ("run.sh", "inner.sh")}
+    rows = (ci_repo / "fleet/spawn-allowlist.json").read_text(encoding="utf-8").replace("scripts/box", "scripts/ops")
+    _git(ci_repo, "rm", "-q", "-r", "scripts/box")
+    files = {**{f"scripts/ops/{name}": body for name, body in moved.items()}, "fleet/spawn-allowlist.json": rows,
+             ".github/workflows/box.yml": _WORKFLOW.format("scripts/ops/run.sh")}
+    done = _push(ci_repo, _commit(ci_repo, files))
+    assert done.returncode == 0, done.stderr
+    if check == "admission-decider":  # it reads no caller, so the monitor is not in its copy at all
+        assert "red before" not in done.stderr, done.stderr
+    done = _push(ci_repo, _commit(ci_repo, {"scripts/ops/new.py": text}))
+    assert done.returncode == 1 and f"=== {check} ===" in done.stderr and "scripts/ops/new.py" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize(("ignored", "code"), [(True, 0), (False, 1)])
+def test_a_scratch_file_beside_a_ci_job_is_judged_only_when_git_would_add_it(ci_repo, ignored, code):
+    (ci_repo / ".git/info").mkdir(exist_ok=True)
+    (ci_repo / ".git/info/exclude").write_text("scratch.sh\n" if ignored else "", encoding="utf-8")
+    _write(ci_repo, {"scripts/box/scratch.sh": "#!/usr/bin/env bash\nssh pool-x9 make\n", "tests/test_other.py": "X = 1\n"})
+    done = _sh(ci_repo, sys.executable, "scripts/check", "--only", "spawn-site", "--changed")
+    assert done.returncode == code and ("scripts/box/scratch.sh:2" in done.stdout) == (not ignored), done.stdout + done.stderr
+
+
 def _baseline(files: dict[str, int]) -> str:
     return json.dumps({"scan": ["."], "library": [], "files": files}) + "\n"
 

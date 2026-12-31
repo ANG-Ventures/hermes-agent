@@ -13,6 +13,7 @@ import pytest
 
 from tests.hermes_cli.test_kanban_loop_host import _REAL_SPAWN, _capture, _table, card, home  # noqa: F401
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as kbd
+from hermes_cli.kanban_worker_exit import exit_file, read_exit_status
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -65,22 +66,23 @@ def test_a_refused_worker_releases_its_card_and_the_breaker_bounds_the_respawns(
         with kb.connect_closing(board="default") as conn:
             return kbd.dispatch_once(conn, board="default", failure_limit=2, reconcile_orphans=False)
 
-    def refused_run():
+    def refused_run(run_id):
         proc = list(kb._worker_processes.values())[-1]
         with _replaced_board(board_home):
             try:
                 assert proc.wait(50) == 1, "the refused worker went on without a board"
+                assert read_exit_status(exit_file(kb.kanban_db_path(board="default"), card, run_id)) == 1
             finally:
                 proc.kill()
             away = tick()
             assert not away.spawned and not away.crashed
 
     assert [s[0] for s in tick().spawned] == [card]
-    refused_run()
+    refused_run(1)
     second = tick()     # books the death and, the card being ready again, starts it once more
     assert second.crashed == [card] and [s[0] for s in second.spawned] == [card]
-    refused_run()
-    kb._recent_worker_exits.clear()     # a dispatcher restarted meanwhile has only the run log
+    refused_run(2)
+    kb._recent_worker_exits.clear()     # a dispatcher restarted meanwhile has only the run log and the receipt
     third = tick()
     assert third.auto_blocked == [card] and not third.spawned
     assert not tick().spawned
@@ -118,18 +120,22 @@ def test_a_stand_in_for_the_spawner_gets_the_board_name(board_home, monkeypatch)
     assert got == ["default"]
 
 
-@pytest.mark.parametrize("hold", ["offline", "raw_io"])
+@pytest.mark.parametrize("hold", ["offline", "raw_io", "back_to_back"])
 def test_only_the_turn_end_guard_stops_waiting_for_a_raw_copy(board_home, monkeypatch, hold):
     from agent.kanban_stop import _worker_run_ended
     from hermes_cli import sqlite_safe_read as safe
 
-    monkeypatch.setattr(safe, "TURN_END_WAIT_SECONDS", 0.3, raising=False)
+    monkeypatch.setattr(safe, "TURN_END_WAIT_SECONDS", 1.5 if hold == "back_to_back" else 0.3, raising=False)
     path = kb.kanban_db_path()
     holding, release = threading.Event(), threading.Event()
 
     def copy():
-        with safe.database_offline(path) if hold == "offline" else safe.offline_file_access(board_home / "state.db"):
+        with safe.database_offline(path) if hold != "raw_io" else safe.offline_file_access(board_home / "state.db"):
             holding.set()
+            if hold == "back_to_back" and not release.wait(0.5):
+                # The guard is waiting for the board by now. A copy of another database takes the process lock.
+                with safe.offline_file_access(board_home / "state.db"):
+                    release.wait(30)
             release.wait(30)
 
     def read():

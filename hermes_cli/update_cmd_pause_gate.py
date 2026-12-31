@@ -6,7 +6,7 @@ cleanup) to the pause record BEFORE git writes a file; ``update_cmd`` re-exports
 
 from contextlib import contextmanager
 
-from hermes_cli import update_pause_record as _pause_record
+from hermes_cli import update_launchd_guard, update_pause_record as _pause_record
 
 
 @contextmanager
@@ -47,7 +47,8 @@ def _checkout_move(token, *targets, paths=(), revert=False):
             baseline[key] = sorted({*baseline.get(key, []), *bound})
     _pause_record.write({**token, "resume_needed": True})
     try:
-        yield step
+        with update_launchd_guard.tree_moving():
+            yield step
     finally:
         _settle_checkout_move(token, baseline, found, root, step)
 

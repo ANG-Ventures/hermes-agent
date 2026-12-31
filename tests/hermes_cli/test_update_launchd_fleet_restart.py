@@ -411,7 +411,8 @@ class TestRestartMacosLaunchdGateways:
         _restart_macos_launchd_gateways(restarted, failed, drain_budget=0.0)
 
         assert rec.current_restarts == [current]
-        assert current not in rec.locates
+        # The one look is update_launchd_guard's, for a domain to arm in; with none it arms nothing. The gate did not go by it.
+        assert rec.locates == [current]
         assert restarted == [current]
         assert failed == []
 

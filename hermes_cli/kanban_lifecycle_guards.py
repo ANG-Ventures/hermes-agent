@@ -145,8 +145,14 @@ def _trigger_definitions() -> dict[str, str]:
     """.strip()
     # A REVIEW run handing the card back to review (unbound-claim release, TTL reclaim) continues the same
     # episode: its review->running claim is not an exit, and that run's profile is the reviewer, never the
-    # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177).
-    definitions["tasks_review_handoff"] = """
+    # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177). The run's role says so
+    # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review. With the
+    # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616). A hand-off that
+    # names nobody still is the review's own: the retry must not make a name up.
+    review_claims = """SELECT c.run_id FROM task_events c WHERE c.task_id=NEW.id AND c.run_id IS NOT NULL
+                         AND c.kind='claimed' AND json_valid(c.payload)
+                         AND json_extract(c.payload, '$.source_status')='review'"""
+    definitions["tasks_review_handoff"] = f"""
         CREATE TRIGGER tasks_review_handoff
         AFTER UPDATE OF status ON tasks
         WHEN NEW.status = 'review' AND OLD.status != 'review'
@@ -154,25 +160,25 @@ def _trigger_definitions() -> dict[str, str]:
             SELECT 1 FROM task_events WHERE task_id=NEW.id
             AND kind='review_requested'
             AND json_valid(payload)
-            AND length(json_extract(payload, '$.implementer')) > 0
-            AND (COALESCE(json_extract(payload, '$.review_exit_id'), 0) =
+            AND (length(json_extract(payload, '$.implementer')) > 0
+                 AND COALESCE(json_extract(payload, '$.review_exit_id'), 0) =
                 (SELECT COALESCE(max(id), 0) FROM task_status_audit
                  WHERE task_id=NEW.id AND old_status='review' AND new_status!='review')
-              OR EXISTS (SELECT 1 FROM task_events c WHERE c.task_id=NEW.id
-                         AND c.run_id=OLD.current_run_id AND c.kind='claimed'
-                         AND json_valid(c.payload)
-                         AND json_extract(c.payload, '$.source_status')='review'))
+              OR OLD.current_run_id IN ({review_claims})
+              OR EXISTS (SELECT 1 FROM task_runs r WHERE r.id=OLD.current_run_id
+                         AND r.task_id=NEW.id AND r.role='review'))
           )
         BEGIN
             INSERT INTO task_events(task_id, kind, payload, created_at)
             VALUES(NEW.id, 'review_requested', json_object(
                 'implementer', COALESCE(
-                    (SELECT profile FROM task_runs WHERE id=OLD.current_run_id
-                     AND task_id=NEW.id AND length(profile)>0),
-                    (SELECT profile FROM task_runs WHERE task_id=NEW.id
-                     AND outcome IN ('completed','review_requested') AND profile IS NOT NULL
-                     ORDER BY id DESC LIMIT 1),
-                    CASE WHEN OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
+                    (SELECT profile FROM task_runs WHERE task_id=NEW.id AND length(profile)>0
+                     AND role IS NOT 'review'
+                     AND id NOT IN ({review_claims})
+                     AND (id=OLD.current_run_id OR outcome IN ('completed','review_requested'))
+                     ORDER BY id IS OLD.current_run_id DESC, id DESC LIMIT 1),
+                    CASE WHEN OLD.current_run_id IS NULL
+                          AND OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
                          THEN OLD.assignee END, 'human:operator'),
                 'reviewer', NEW.assignee, 'source', 'lifecycle_entry_repair',
                 'review_exit_id', (SELECT COALESCE(max(id), 0) FROM task_status_audit

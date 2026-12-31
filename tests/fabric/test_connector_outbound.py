@@ -35,6 +35,7 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay import register_relay_adapter
 from gateway.relay.auth import make_upgrade_token
+from gateway.relay.media import filename_from_header
 from gateway.relay.obligation_replay import wire_relay_obligation_replay
 from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 from gateway.session import SessionSource
@@ -339,6 +340,26 @@ async def test_an_upload_needs_the_hosts_secret_and_a_size_the_contract_allows(s
     assert (status, answer["size"]) == (200, 10)
     kept = server.media.get(answer["id"])
     assert kept.name == "x.txt" and kept.is_relative_to(server.out._uploads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Résumé.mp4", "履歴書.mp4"])
+async def test_an_uploaded_file_keeps_its_name_in_any_script(name, held, host, tmp_path):
+    await _file(host, "send_video", name, folder=tmp_path)
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[(name, name.encode())]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["é" * 130 + ".pdf", "履" * 200 + ".pdf", "a." + "履" * 200],
+                         ids=["accented", "non-latin", "long-extension"])
+async def test_a_name_too_long_for_the_disk_is_still_shown_whole(name, held, host, tmp_path):
+    await _file(host, "send_document", "x.bin", folder=tmp_path, file_name=name)
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[(name, b"x.bin")]]
+
+
+def test_a_name_cut_for_the_disk_keeps_its_extension():
+    kept = filename_from_header("履" * 200 + ".pdf")
+    assert kept == "履" * 83 + ".pdf" and len(kept.encode()) <= 255
 
 
 @pytest.mark.asyncio

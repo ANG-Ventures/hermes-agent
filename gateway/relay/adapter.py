@@ -40,7 +40,7 @@ from gateway.relay.egress import (
 )
 from gateway.relay.holder_link import SendOnce, framed
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
-from gateway.relay.media import RelayMediaClient
+from gateway.relay.media import RelayMediaClient, document_name
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
 
@@ -1674,8 +1674,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             "reply_to": effective_reply_to,
             "metadata": self._with_scope(chat_id, media_metadata, platform),
         }
-        if filename:
-            action["filename"] = filename
+        if shown_name := filename or (document_name(source) if media_kind == "document" else ""):
+            action["filename"] = shown_name
         result = await self._gated_op(
             chat_id, action, platform=platform, surface_declines=True, surface_ambiguous=True,
         )

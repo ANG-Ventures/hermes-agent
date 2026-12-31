@@ -1,0 +1,414 @@
+"""A home the board moved to places cards by the first home's files, and only while they are fresh (t_91a5a276).
+
+Two kanban homes under ``tmp_path`` stand for the first home and the one the board moved to; what one sends
+(``bundle``) the other takes (``take``), as ``coordinator move`` and the first home's gateway carry it over ssh.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import socket
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_coordinator as kco
+from hermes_cli import kanban_headroom as kh
+from hermes_cli import kanban_home_files as khf
+from hermes_cli import kanban_worker_pool as kwp
+from hermes_cli.fleet_placement import placement
+
+pytestmark = pytest.mark.platforms("posix")
+
+READINESS = "state/loop-host-readiness.txt"
+ROLES = {"schema": 1, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}, "state": "active"}}}
+SIDECAR = {"schema": 1, "ssh_user": "ace", "ssh_identity": "/k/worker", "capacity_pct": 0.8, "priority": ["ace-ai"],
+           "profiles": ["alpha"], "studio_bound_skills": [], "hosts": {"ace-ai": {"enabled": True, "absence": "required"}}}
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    """``(first, moved, use)``: two kanban homes with one pool sidecar each; ``use(root)`` makes one this process's."""
+    def use(root: Path) -> Path:
+        monkeypatch.setenv("HERMES_HOME", str(root))
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+        return root
+
+    for name in ("first", "moved"):
+        fleet = tmp_path / name / "fleet"
+        fleet.mkdir(parents=True)
+        (fleet / kwp.SIDECAR_FILE).write_text(json.dumps(SIDECAR), encoding="utf-8")
+        (tmp_path / name / "config.yaml").write_text("", encoding="utf-8")
+    first, moved = tmp_path / "first", tmp_path / "moved"
+    (first / "fleet" / kwp.ROLES_FILE).write_text(json.dumps(ROLES), encoding="utf-8")
+    (first / "state").mkdir()
+    (first / READINESS).write_text("commit abc\n", encoding="utf-8")
+    profile = first / "profiles" / "alpha"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("model:\n  default: m\ntelegram:\n  home_channel: '1'\n", encoding="utf-8")
+    (profile / ".env").write_text("RIG_KEY=sk-rig\nTELEGRAM_BOT_TOKEN=123:abc\n", encoding="utf-8")
+    (profile / "SOUL.md").write_text("alpha's soul\n", encoding="utf-8")
+    (profile / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+    (moved / "config.yaml").write_text("kanban:\n  placement:\n    allocd: 'on'\n", encoding="utf-8")
+    monkeypatch.setattr(kh, "load_table", lambda root: object())       # the fleet home's host table is there
+    return first, moved, use
+
+
+def _pool(root: Path) -> kwp.PoolConfig:
+    return kwp.read_pool(root / "fleet")
+
+
+def test_a_moved_home_places_nothing_until_the_first_home_sent_its_files_and_again_when_they_go_stale(
+        homes, monkeypatch):
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    (moved / "fleet" / kwp.ROLES_FILE).write_text(json.dumps(ROLES), encoding="utf-8")     # a copy made by hand
+    refused = _pool(moved)
+    assert refused.refused == "unreadable" and not refused.pool_hosts
+    assert "was never sent the files its dispatcher reads" in refused.warnings[0]
+    assert "never sent" in kco.status(moved)["home_files"]["fault"]
+
+    assert khf.take(moved, sent)["want"] == {}
+    assert [h.name for h in _pool(moved).pool_hosts] == ["ace-ai"] and khf.fault(moved) == ""
+    assert (moved / READINESS).read_text(encoding="utf-8") == "commit abc\n"
+    assert "fault" not in kco.status(moved)["home_files"]
+
+    now = khf.time.time()
+    monkeypatch.setattr(khf.time, "time", lambda: now + khf.STALE_S + 1)
+    stale = _pool(moved)
+    assert stale.refused == "unreadable" and "last confirmed the files its dispatcher reads" in stale.warnings[0]
+    # the first home's next tick confirms them without sending a byte again
+    again = khf.bundle(first, khf.read_stamp(moved)["units"])
+    assert again["content"] == {} and khf.take(moved, again)["want"] == {} and khf.fault(moved) == ""
+
+
+def test_the_first_home_and_a_computer_without_the_board_are_never_held(homes):
+    first, moved, use = homes
+    use(first)
+    assert khf.fault(first) == "" and [h.name for h in _pool(first).pool_hosts] == ["ace-ai"]
+    kco.write_pointer(moved, kco.Pointer(kco.AWAY, "elsewhere", epoch=2, origin="the-studio"))
+    assert khf.fault(moved) == ""       # its dispatcher starts nothing anyway; the pool files are read by `fit`
+
+
+def test_a_file_the_first_home_lost_is_not_answered_from_an_old_copy(homes):
+    first, moved, use = homes
+    khf.take(moved, khf.bundle(use(first)))
+    (first / READINESS).unlink()
+    khf.take(moved, khf.bundle(first, khf.read_stamp(moved)["units"]))
+    assert not (moved / READINESS).exists() and READINESS not in khf.read_stamp(moved)["units"]
+
+
+def test_a_profile_arrives_without_its_channels_and_its_login_and_never_over_the_homes_own(homes):
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert khf.take(moved, sent)["want"] == {}
+    there = moved / "profiles" / "alpha"
+    assert (there / "SOUL.md").read_text(encoding="utf-8") == "alpha's soul\n"
+    assert (there / ".env").read_text(encoding="utf-8") == "RIG_KEY=sk-rig\n"
+    assert "telegram" not in (there / "config.yaml").read_text(encoding="utf-8")
+    assert not (there / "auth.json").exists()
+    assert (there / khf.MARK).read_text(encoding="utf-8").strip() == socket.gethostname()
+
+    (there / khf.MARK).unlink()         # a profile the operator made on this computer
+    (there / ".env").write_text("OWN=1\n", encoding="utf-8")
+    (first / "profiles" / "alpha" / ".env").write_text("RIG_KEY=sk-new\n", encoding="utf-8")
+    got = khf.take(moved, khf.bundle(use(first)))
+    assert "not written over" in got["want"]["profile:alpha"]
+    assert (there / ".env").read_text(encoding="utf-8") == "OWN=1\n"
+    use(moved)
+    assert "profile:alpha" in khf.fault(moved)
+
+
+@pytest.mark.parametrize("placement, why", [
+    ("allocd: 'off'", "kanban.placement.allocd is off"), ("allocd: 'shadow'", "kanban.placement.allocd is shadow"),
+    ("allocd: 'on'\n    read_signal: false", "kanban.placement.read_signal is false")])
+def test_a_moved_home_whose_takes_would_not_be_the_allocators_rows_places_nothing(homes, placement, why):
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert khf.take(moved, sent)["want"] == {}
+    (moved / "config.yaml").write_text(f"kanban:\n  placement:\n    {placement}\n", encoding="utf-8")
+    assert why in khf.fault(moved) and _pool(moved).refused == "unreadable"
+
+
+def test_a_move_is_refused_before_it_starts_when_the_new_home_would_book_outside_the_allocator(homes):
+    """Prism 93d2e20bd5a2, d49b5d5f274f: asked before the move the computer is not yet the board's home, so the
+    rule that will stop its dispatcher is reported apart from its pool and read for a home the board moves to."""
+    _first, moved, use = homes
+    use(moved)
+    kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=0))     # before a move: no origin
+    (moved / "config.yaml").write_text("", encoding="utf-8")                           # allocd is off by default
+    asked = kco.fit(moved)
+    assert asked["pool_off"] == "" and "kanban.placement.allocd is off" in asked["guest_off"]
+    old = {"host": "the-studio", "commit": "1" * 40, "pool_hosts": 1, "problems": []}
+    new = {"host": "gpu", "commit": "1" * 40, "pool_hosts": 1, "pool_off": "", "problems": []}
+    with pytest.raises(kco.MoveRefused, match="would place no card once the board is there: kanban.placement.allocd"):
+        kco._refuse_unfit(old, {**new, "guest_off": asked["guest_off"]})
+    kco._refuse_unfit(old, {**new, "guest_off": ""})
+    kco._refuse_unfit({**old, "host": "gpu"}, {**new, "host": "the-studio", "guest_off": asked["guest_off"]},
+                      "the-studio")                                                     # home again: its own ledger
+
+
+def test_a_file_the_first_home_dropped_from_a_profile_leaves_the_moved_home_too(homes):
+    """Prism 6082a14bf582: the moved home builds a loop's files from this directory."""
+    first, moved, use = homes
+    plugin = first / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    plugin.mkdir(parents=True)
+    (plugin / "legacy.py").write_text("old = 1\n", encoding="utf-8")
+    (plugin / "kept.py").write_text("kept = 1\n", encoding="utf-8")
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    (there / "made-here.log").write_text("a file of this home's own\n", encoding="utf-8")
+    assert (there / "legacy.py").is_file()
+    (plugin / "legacy.py").unlink()
+    assert khf.take(moved, khf.bundle(first))["want"] == {}
+    assert sorted(p.name for p in there.iterdir()) == ["kept.py", "made-here.log"]
+
+
+def test_a_carried_file_name_with_a_newline_in_it_deletes_no_file_of_the_homes_own(homes):
+    """Prism 6082a14bf582, round 2: the list of carried files is not split at a newline."""
+    first, moved, use = homes
+    lane = first / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    lane.mkdir(parents=True)
+    (lane / "local.py\nsuffix.py").write_text("one file\n", encoding="utf-8")
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    assert (there / "local.py\nsuffix.py").is_file()
+    (there / "local.py").write_text("made on the moved home\n", encoding="utf-8")
+    (first / "profiles" / "alpha" / "SOUL.md").write_text("changed\n", encoding="utf-8")
+    assert khf.take(moved, khf.bundle(first))["want"] == {}
+    assert (there / "local.py").is_file() and (there / "local.py\nsuffix.py").is_file()
+
+
+def test_a_profile_the_first_home_no_longer_has_is_no_pool_profile_of_the_moved_home(homes):
+    """Prism bcba47ffbbb1, round 2: under ``studio_only`` the pool's profiles are the directories with a
+    ``config.yaml``, so a carried one must go when the first home stops sending it."""
+    first, moved, use = homes
+    for root in (first, moved):
+        sidecar = {k: v for k, v in SIDECAR.items() if k != "profiles"}
+        (root / "fleet" / kwp.SIDECAR_FILE).write_text(json.dumps({**sidecar, "studio_only": []}), encoding="utf-8")
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha"
+    (there / "made-here.log").write_text("a file of this home's own\n", encoding="utf-8")
+    assert kwp.derived_profiles(moved / "profiles", []) == ("alpha",)
+    # a pool the first home cannot read is no proof that the profile is gone: the send fails, nothing is retired
+    (first / "fleet" / kwp.SIDECAR_FILE).write_text("{", encoding="utf-8")
+    with pytest.raises(OSError):
+        khf.bundle(first)
+    (first / "fleet" / kwp.SIDECAR_FILE).write_text(json.dumps({**sidecar, "studio_only": ["alpha"]}), encoding="utf-8")
+    got = khf.take(moved, khf.bundle(first))
+    assert got["want"] == {} and "profile:alpha" not in got["units"]
+    assert kwp.derived_profiles(moved / "profiles", []) == ()
+    assert sorted(p.name for p in there.iterdir()) == ["made-here.log"]
+
+
+def test_a_moved_home_without_a_host_table_places_nothing(homes, monkeypatch):
+    """Prism 2f8669e487ba, round 2: without the table a take falls back to slots and is booked nowhere."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert khf.take(moved, sent)["want"] == {} and khf.fault(moved) == ""
+    monkeypatch.setattr(kh, "load_table", lambda root: None)
+    assert "so a take has no host table" in khf.fault(moved) and _pool(moved).refused == "unreadable"
+
+
+def test_a_unit_this_module_does_not_carry_is_neither_written_nor_deleted(homes):
+    """Prism bcba47ffbbb1."""
+    _first, moved, _use = homes
+    (moved / "kanban").mkdir(exist_ok=True)
+    (moved / "kanban" / "unrelated.json").write_text("{}", encoding="utf-8")
+    khf.take(moved, {"from": "the-studio", "digests": {"kanban/unrelated.json": None, "config.yaml": None}, "content": {}})
+    assert (moved / "kanban" / "unrelated.json").is_file() and (moved / "config.yaml").is_file()
+
+
+def test_a_file_the_first_home_cannot_read_fails_the_send_and_the_homes_copy_stays(homes):
+    """Prism 2157581c6e2b: only a file that is not there is sent as gone."""
+    first, moved, use = homes
+    khf.take(moved, khf.bundle(use(first)))
+    (first / READINESS).unlink()
+    (first / READINESS).mkdir()                 # reads fail with an OSError that is not FileNotFoundError
+    with pytest.raises(OSError):
+        khf.bundle(first, khf.read_stamp(moved)["units"])
+    assert (moved / READINESS).read_text(encoding="utf-8") == "commit abc\n"
+
+
+def test_only_a_home_the_board_moved_to_from_the_sender_takes_what_is_sent(homes):
+    """Prism 16cd1b5c36e6: a route that ends on another computer writes none of the profiles there."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    with pytest.raises(RuntimeError, match="does not hold a board that moved here from"):
+        khf.taken(sent)                         # the board came from the-studio, not from this sender
+    kco.write_pointer(moved, kco.Pointer(kco.HERE, "moved", epoch=1))          # a home with a board of its own
+    with pytest.raises(RuntimeError, match="nothing was written"):
+        khf.taken({**sent, "from": "the-studio"})
+    assert not (moved / "profiles").exists() and not (moved / READINESS).exists()
+    kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+    assert khf.taken({**sent, "from": "the-studio"})["want"] == {}
+
+
+class _Ends:
+    """``kco.End.call`` answered from a table of statuses by ssh destination; "" is this computer."""
+
+    def __init__(self, monkeypatch, statuses: dict):
+        self.asked: list = []
+        ends = self
+
+        def call(end, *argv, sent=None):
+            ends.asked.append((end.ssh, *argv))
+            if argv[0] == "status":
+                host, origin, state = statuses[end.ssh]
+                return {"host": host, "root": "/r", "own_boards": [],
+                        "pointer": {"state": state, "origin": origin, "epoch": 1, "move": ""}}
+            raise kco.MoveRefused(f"asked: {argv[0]}")
+        monkeypatch.setattr(kco.End, "call", call)
+
+
+def test_a_route_that_is_not_the_one_the_board_is_copied_over_is_asked_before_anything_is_sent(homes, monkeypatch):
+    """Prism 16cd1b5c36e6: the old home sends worker profiles over ``--reach``."""
+    first, _moved, use = homes
+    use(first)
+    ends = _Ends(monkeypatch, {"": ("the-studio", "", kco.HERE), "b": ("gpu", "", kco.HERE)})
+    with pytest.raises(kco.MoveRefused, match="asked: reaches"):
+        kco.move(kco.MovePlan(to="b", reach="c"))
+    assert ends.asked[-1] == ("", "reaches", "--ssh", "c", "--remote-cmd", "hermes", "--home", "gpu")
+    assert not any(argv[1] == "files-out" for argv in ends.asked)
+
+
+def test_a_move_between_two_homes_that_are_not_the_first_needs_the_first_one_repointed(homes, monkeypatch):
+    """Prism 5f6940bb2a58: the first home sends; left pointing at the old home it would starve the new one."""
+    first, _moved, use = homes
+    use(first)
+    statuses = {"": ("gpu", "the-studio", kco.HERE), "c": ("ci", "", kco.HERE), "s": ("the-studio", "the-studio", kco.AWAY)}
+    ends = _Ends(monkeypatch, statuses)
+    with pytest.raises(kco.MoveRefused, match="first on the-studio.*Pass --also"):
+        kco.move(kco.MovePlan(to="c"))
+    assert all(argv[1] == "status" for argv in ends.asked)
+    with pytest.raises(kco.MoveRefused, match="asked: reaches"):        # repointed: the first home, which will send,
+        kco.move(kco.MovePlan(to="c", also=("s",)))                     # is asked whether it reaches the new one
+    assert ends.asked[-1] == ("s", "reaches", "--ssh", "c", "--remote-cmd", "hermes", "--home", "ci")
+
+
+def test_only_the_boards_first_home_sends(homes, monkeypatch):
+    first, _moved, _use = homes
+    away = kco.Pointer(kco.AWAY, "gpu", ssh="gpu-box", remote_cmd="hermes", epoch=1, origin=socket.gethostname())
+    assert khf.feeds(away, first)
+    assert not khf.feeds(kco.Pointer(kco.AWAY, "gpu", ssh="gpu-box", epoch=1, origin="the-studio"), first)
+    assert not khf.feeds(kco.Pointer(kco.AWAY, "gpu", epoch=1, origin=socket.gethostname()), first)     # no route
+    assert not khf.feeds(kco.Pointer(kco.MOVING, "gpu", ssh="gpu-box", origin=socket.gethostname()), first)
+
+    def silent(reader, pointer, **kw):
+        raise kco.KanbanBoardAway("no answer")
+    monkeypatch.setattr(kco, "at_home", silent)
+    khf.feed(away, first)               # never raises: the home goes stale and says so itself
+    assert "no answer" in kco.status(first)["home_files"]["sent"]["error"]
+
+
+def test_a_pin_is_booked_by_the_allocator_only_on_a_home_the_board_moved_to(homes, tmp_path, monkeypatch):
+    from hermes_cli.fleet_placement import alloc_client
+    first, moved, use = homes
+    use(moved)
+    here = []                           # whether this computer is the allocator's, as the host table would say
+    monkeypatch.setattr(alloc_client, "ledger_is_local", lambda table=None, **kw: bool(here))
+    asked, released = [], []
+    grant = SimpleNamespace(host="ace-ai", reservation_id="r-1", reason=None, source="allocd", detail={"unified": True},
+                            job_id="k")
+    monkeypatch.setattr(kh, "allocd_admit", lambda plan, names, job, job_id: asked.append(names) or grant)
+    monkeypatch.setattr(kh, "release_alloc", lambda rid, *a, **kw: released.append(rid) or True)
+    monkeypatch.setattr(kh, "unified_active", lambda plan: False)
+    table = SimpleNamespace(resolve=lambda name: name, footprint=lambda *a, **kw: placement.Footprint(ram_gb=1.0, threads=1.0))
+    ledger = tmp_path / "var" / "placement" / "headroom-reservations.json"
+    plan = SimpleNamespace(dry_run=False, _alloc={}, last_pick=None, signal=SimpleNamespace(
+        placement_table=table, placement_reservations=str(ledger), allocd=kh.ALLOCD_ON, clock=khf.time.time))
+
+    assert kh.book_pin(plan, "ace-ai", "t_1") == "r-1"
+    assert asked == [["ace-ai"]] and plan._alloc == {"r-1": True} and not ledger.exists()
+
+    grant.host = "ci-box"               # the allocator answered with a host that is not the pin: nothing is kept
+    with pytest.raises(kh.ClassRefusal, match="not the pin"):
+        kh.book_pin(plan, "ace-ai", "t_2")
+    assert released == ["r-1"]
+
+    monkeypatch.setattr(placement, "reserve", lambda *a, **kw: "local-row")
+    here.append(1)                      # a moved home that is the allocator's own computer: its file
+    assert kh.book_pin(plan, "ace-ai", "t_3") == "local-row" and len(asked) == 2
+    here.clear()
+    use(first)                          # a home that never moved, on a computer not known as the allocator's:
+    assert kh.book_pin(plan, "ace-ai", "t_4") == "local-row" and len(asked) == 2    # its own file, as before
+
+
+def test_the_old_home_is_asked_whether_it_reaches_the_new_one_before_anything_moves(monkeypatch):
+    answers = iter([SimpleNamespace(returncode=127, stdout="", stderr="sh: hermes: not found"),
+                    SimpleNamespace(returncode=0, stdout='{"host": "another"}\n', stderr=""),
+                    SimpleNamespace(returncode=0, stdout='log line\n{"host": "gpu"}\n', stderr="")])
+    monkeypatch.setattr(kco, "_run", lambda argv, **kw: next(answers))
+    with pytest.raises(kco.MoveRefused, match="hermes: not found"):
+        kco.reaches("gpu-box", "hermes", "gpu")
+    with pytest.raises(kco.MoveRefused, match="does not reach the board's new home gpu"):
+        kco.reaches("gpu-box", "hermes", "gpu")
+    assert kco.reaches("gpu-box", "/opt/v/hermes", "gpu") == {"host": "gpu"}
+
+
+def test_start_first_waits_for_the_new_homes_dispatcher_and_refuses_when_none_runs(homes, monkeypatch):
+    from gateway import kanban_pointer_fault
+    first, moved, use = homes
+    use(moved)
+    kco.write_pointer(moved, kco.Pointer(kco.AWAY, "the-studio", epoch=0, origin="the-studio"))
+    assert kco.status(moved)["dispatcher_waits_s"] is None          # no dispatcher has run here
+    monkeypatch.setattr(kanban_pointer_fault, "_here", False)       # its last tick found the board away
+    monkeypatch.setattr(kanban_pointer_fault, "_said_waiting", 0.0)
+    assert kanban_pointer_fault.arrived() is False
+    assert kco.status(moved)["dispatcher_waits_s"] < 10
+    kco._dispatcher_waits(kco.End("", "hermes"), "gpu", "start-gw")     # returns: a dispatcher waits
+    (moved / "kanban" / kco.WAITS).unlink()
+    monkeypatch.setattr(kco, "START_WAIT_S", 0)
+    with pytest.raises(kco.MoveRefused, match="no dispatcher there said"):
+        kco._dispatcher_waits(kco.End("", "hermes"), "gpu", "start-gw")
+    kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+    assert kanban_pointer_fault.arrived() is True                   # the board came: the tick's sleep ends
+    assert kanban_pointer_fault.arrived() is False                  # once: no tick ran since (`hermes pause`)
+
+
+def test_a_board_that_arrives_during_a_pause_ends_one_sleep_not_every_sleep(homes):
+    from agent import estop
+    from gateway import kanban_pointer_fault
+    from gateway.kanban_watchers_common import _kanban_dispatch_allowed
+    first, moved, use = homes
+    use(moved)
+    kco.write_pointer(moved, kco.Pointer(kco.AWAY, "the-studio", epoch=0, origin="the-studio"))
+    assert _kanban_dispatch_allowed() is False and kanban_pointer_fault.arrived() is False
+    assert estop.sentinel_path().parent == moved
+    estop.engage("pytest")
+    try:
+        kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
+        woke = []
+        for _ in range(5):              # the dispatcher loop: a sleep that ends at once, then a tick the pause stops
+            woke.append(kanban_pointer_fault.arrived())
+            assert _kanban_dispatch_allowed() is False
+        assert woke == [True, False, False, False, False]
+    finally:
+        estop.disengage()
+
+
+def test_the_tick_line_names_why_a_home_places_nothing(monkeypatch):
+    from gateway import kanban_pointer_fault
+    from gateway.kanban_watchers import _dispatch_starvation_reasons
+    res = SimpleNamespace(routes=[{"task_id": "t_1", "outcome": "waiting", "code": "local_full"}], claim_refusals={})
+    monkeypatch.setattr(kanban_pointer_fault, "_unfed", "the first home last confirmed its files 400 s ago")
+    assert _dispatch_starvation_reasons(res).endswith("board_gate=no card is placed: the first home last confirmed its files 400 s ago")
+    monkeypatch.setattr(kanban_pointer_fault, "_unfed", "")
+    assert "board_gate" not in _dispatch_starvation_reasons(res)
+
+
+def test_a_step_that_found_the_home_silent_says_so_quietly_and_any_other_failure_aloud(caplog):
+    from gateway.kanban_watchers_common import _tick_step_failed
+    log = logging.getLogger("test.home-silent")
+    with caplog.at_level(logging.DEBUG, logger=log.name):
+        _tick_step_failed(log, "tick failed: %s", kco.KanbanBoardAway("it did not answer gateway-wakes"))
+        _tick_step_failed(log, "tick failed: %s", ValueError("a bad row"))
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("DEBUG", "tick failed: it did not answer gateway-wakes"), ("WARNING", "tick failed: a bad row")]

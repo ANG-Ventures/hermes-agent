@@ -34,7 +34,7 @@ from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
-    _kanban_dispatch_allowed,
+    _board_arrived, _home_unfed, _kanban_dispatch_allowed, _tick_step_failed,
     _release_singleton_lock,
     _resolve_auto_decompose_settings,
     _to_thread_process_service,
@@ -492,7 +492,7 @@ def _dispatch_starvation_reasons(res) -> str:
             else:
                 reasons.setdefault(route["task_id"], "no_gate_reported")
     reasons.update(getattr(res, "claim_refusals", {}))
-    board_gate = (getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
+    board_gate = (_home_unfed() or getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
                   or ("budget_paused" if getattr(res, "budget_paused", False) else None)
                   or ("dispatch_lock_busy" if getattr(res, "skipped_locked", False) else None)
                   or ("memory_critical" if getattr(res, "memory_pressure", None) == "critical" else None))
@@ -3442,7 +3442,7 @@ class GatewayKanbanWatchersMixin:
 
                 await _owner_wake.tick(self)
             except Exception as exc:
-                logger.warning("kanban owner-wake tick failed: %s", exc)
+                _tick_step_failed(logger, "kanban owner-wake tick failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:
@@ -4644,6 +4644,6 @@ class GatewayKanbanWatchersMixin:
             # Sleep in 1s slices so shutdown is snappy — otherwise a stop()
             # waits up to `interval` seconds for the current sleep to finish.
             slept = 0.0
-            while slept < interval and self._running:
+            while slept < interval and self._running and not _board_arrived():
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0
