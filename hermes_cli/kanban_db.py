@@ -12582,7 +12582,7 @@ _REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "block
 _REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
 
 
-def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize):
+def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize, stamp: Optional[tuple] = None):
     """``(swaps, last_assignment_in_review)`` for the latest review cycle, from the event ORDER (not a payload
     field, so a reassignment written by any version counts; Prism 1953ce5049b5).
 
@@ -12592,20 +12592,19 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
     A card brought back to review keeps that answer: the trigger's ``review_requested`` of such a wake assigns nobody.
-    ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read."""
-    rr = conn.execute(
+    ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read.
+    ``stamp``: start at this event instead: ``(event, last_assignment_in_review, in review at the event)``."""
+    rr, last_in_review, in_review = stamp or (conn.execute(
         # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
         "SELECT COALESCE(max(CASE WHEN json_valid(payload) AND json_extract(payload, '$.source') = "
         "'lifecycle_entry_repair' THEN NULL ELSE id END), min(id)) FROM task_events "
         "WHERE task_id = ? AND +kind = 'review_requested' AND id < ?", (task_id, before),
-    ).fetchone()[0]
+    ).fetchone()[0], True, True)
     if rr is None:
         return None, True
     kinds = tuple(dict.fromkeys(("assigned", "review_requested", *_REVIEW_EXIT_KINDS, *_REVIEW_RESUME_KINDS)))
     marks = ",".join("?" for _ in kinds)
     swaps: list = []
-    in_review = True
-    last_in_review = True
     for row in conn.execute(
         f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id > ? AND id < ? AND kind IN ({marks}) ORDER BY id",
         (task_id, rr, before, *kinds),

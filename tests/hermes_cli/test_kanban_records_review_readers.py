@@ -525,6 +525,24 @@ def test_a_reviewer_named_while_nothing_was_recorded_gets_no_sendback(
     assert "field=assignment" not in caplog.text
 
 
+@pytest.mark.parametrize("then,gets_it", [
+    (None, "builder-c"),            # named while the review waited
+    ("reviewer-b", "worker"),       # and then a reviewer, in review
+])
+def test_a_builder_named_while_nothing_was_recorded_is_kept_when_the_hand_off_is_gone(conn, tmp_path, then, gets_it):
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, tid, "builder-b")
+    conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,))
+    rec.switch(tmp_path / ".hermes", reviews="off")
+    assert kb.assign_task(conn, tid, "builder-c") and kb.unblock_task(conn, tid)
+    if then:
+        assert kb.assign_task(conn, tid, then)
+    rec.switch(tmp_path / ".hermes", reviews="on")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == gets_it
+
+
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_a_review_with_no_assignment_stamp_goes_back_to_its_implementer(conn, tmp_path, caplog, mode):
     rec.switch(tmp_path / ".hermes", reviews=mode)

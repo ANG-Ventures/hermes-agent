@@ -182,7 +182,7 @@ def _undo(c, links):
         now = c.execute('SELECT * FROM review_cycles WHERE id=?', (row_id,)).fetchone()
         if now is None:
             continue
-        if _end(now) != _end(wrote) or _judged(c, row_id, was, wrote) or not was and c.execute('SELECT 1 FROM pr_verdicts WHERE cycle_id=?', (row_id,)).fetchone():
+        if _used(c, now, was, wrote):
             live.add(row_id)
         elif was:
             old = json.loads(was)
@@ -225,11 +225,16 @@ def _end(cycle):
     return row['closed_at'], row['close_event']
 
 
-def _judged(c, row_id, was, wrote):
-    """A rebuild reopened the cycle, and live work has posted a verdict in it since."""
-    return bool(was and _end(was)[0] is not None and _end(wrote)[0] is None and c.execute(
+def _used(c, cycle, was, wrote):
+    """Live work has ended or resumed the cycle since the rebuild that left the note, or posted a verdict in one that
+    this rebuild wrote or reopened. An older rebuild's note does not say which verdicts came later: none count."""
+    return _end(cycle) != _end(wrote) or (not was or _end(was)[0] is not None and _end(wrote)[0] is None) and c.execute(
         "SELECT 1 FROM pr_verdicts WHERE cycle_id=? AND id>? AND id NOT IN (SELECT row_id FROM records_rebuilt "
-        "WHERE tab='pr_verdicts')", (row_id, json.loads(wrote or '{}').get('verdicts', 0))).fetchone())
+        "WHERE tab='pr_verdicts')", (cycle['id'], json.loads(wrote or '{}').get('verdicts', None if was else 0))).fetchone() is not None
+
+
+def _cycle_note(c, row_id):
+    return c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (row_id,)).fetchone()
 
 
 def _note_cycle(c, tid, had):
@@ -241,10 +246,10 @@ def _note_cycle(c, tid, had):
     if now is None or had and tuple(now) == tuple(had):
         return
     was = dict(had) if had and had['id'] == now['id'] else None
-    noted = c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (now['id'],)).fetchone()
+    noted = _cycle_note(c, now['id'])
     if was and noted:
         first = json.loads(noted[0] or 'null')
-        ended = _end(noted[1]) != _end(had) or _judged(c, now['id'], *noted)
+        ended = _used(c, had, *noted)
         renamed = json.loads(noted[1] or '{}').get('reviewer', had['reviewer']) != had['reviewer']
         if first is None:   # the earlier rebuild wrote the row: it goes, unless live work has used it
             was = was if ended or renamed else None
@@ -342,11 +347,12 @@ def _review(c, tid, status, assignee, created):
     given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
     if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
-        was = _stamp(c, tid)
-        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
+        was, known = _stamp(c, tid), reviews.assignment_stamp(c, tid)
+        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1] if known is None else bool(known))
+        noted = had and _cycle_note(c, had['id'])   # an undo leaves the stamp live work has used, as it leaves the cycle
         c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
-                  'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was THEN was ELSE excluded.was END,wrote=excluded.wrote',
-                  (was, _stamp(c, tid), tid))
+                  'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was AND NOT ? THEN was ELSE excluded.was END,wrote=excluded.wrote',
+                  (was, _stamp(c, tid), tid, bool(noted and _used(c, had, *noted))))
         # A new row has its reviewer. An older one follows the hand-over the stamp is about.
         if had and had[0] == kb._last_cycle(c, tid)[0] and (reviewer := kb._event_reviewer(c, tid)):
             c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))

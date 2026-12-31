@@ -446,7 +446,7 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
 def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
     not inherit an older stamp. When the card was given to somebody after the stamp (the switch was off), the events
-    tell."""
+    tell: from the newest hand-off, or from the stamp when no hand-off came after it (its own may be gone)."""
     from hermes_cli.kanban_db import _review_cycle_scan
 
     row = conn.execute("SELECT a.in_review, a.event_id FROM review_cycles c LEFT JOIN review_assignments a "
@@ -454,10 +454,16 @@ def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
                        (task_id,)).fetchone()
     if row is None or row[0] is None:
         return None
-    given = conn.execute(f"SELECT 1 {_EVENTS} ('assigned', 'review_requested') AND id > ? AND NOT (json_valid(payload) "
-                         "AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair') LIMIT 1",
-                         (task_id, row[1])).fetchone()
-    return int(_review_cycle_scan(conn, task_id)[1]) if given else row[0]
+    handed = conn.execute(f"SELECT max(kind = 'review_requested') {_EVENTS} ('assigned', 'review_requested') AND id > ? "
+                          "AND NOT (json_valid(payload) AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair')",
+                          (task_id, row[1])).fetchone()[0]
+    if handed is None:
+        return row[0]
+    if handed:
+        return int(_review_cycle_scan(conn, task_id)[1])
+    # A rebuild can stamp the hand-off of a wake: the card is in review then, whoever was named before it.
+    woke = conn.execute("SELECT 1 FROM task_events WHERE id = ? AND kind = 'review_requested'", (row[1],)).fetchone()
+    return int(_review_cycle_scan(conn, task_id, stamp=(row[1], bool(row[0]), bool(row[0] or woke)))[1])
 
 
 def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:
