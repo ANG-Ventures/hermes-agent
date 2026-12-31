@@ -346,9 +346,10 @@ def test_a_works_on_correction_outlives_pr_opened_and_a_handback(conn, monkeypat
     assert _cli("records", "pr-link", tid, OWN, "--role", "works_on") == 0
     assert _cli(*opened) == 0
     _handback(conn, tid)
-    assert _rows(conn) == [_row(tid, 11, "works_on", "verb")]
+    was = _row(tid, 11, source="opened", end="reassigned")   # it implemented the PR once: that is not erased
+    assert _rows(conn) == [was, _row(tid, 11, "works_on", "verb")]
     assert _cli("records", "pr-link", tid, OWN, "--role", "implements") == 0
-    assert _rows(conn) == [_row(tid, 11, source="verb")]
+    assert _rows(conn) == [was, _row(tid, 11, source="verb")]
 
 
 def test_a_chat_sender_who_is_no_admin_writes_no_record(conn, monkeypatch, capsys):
@@ -391,8 +392,8 @@ def test_a_run_id_in_the_environment_does_not_own_the_run(conn, monkeypatch):
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, tid))
     assert _cli(*change) == 0
-    assert _rows(conn) == [_row(tid, 11, "works_on", "verb")]
-    assert conn.execute("SELECT run_id FROM card_prs").fetchone()[0] == run_id
+    assert _rows(conn)[1:] == [_row(tid, 11, "works_on", "verb")]
+    assert conn.execute("SELECT run_id FROM card_prs ORDER BY id DESC").fetchone()[0] == run_id
 
 
 def test_only_an_operator_takes_a_pr_or_declares_a_base(conn, monkeypatch, capsys):
@@ -411,7 +412,8 @@ def test_only_an_operator_takes_a_pr_or_declares_a_base(conn, monkeypatch, capsy
     last = [e.payload for e in kb.list_events(conn, b) if e.kind == "card_pr_linked"][-1]
     assert (last["proof"], last["taken_from"], last["base_ref"]) == ("operator", a, "release")
     assert _cli("records", "pr-link", b, OWN, "--role", "works_on") == 0
-    assert _rows(conn)[1] == _row(b, 11, "works_on", "verb")
+    assert _rows(conn)[1:] == [_row(b, 11, source="verb", end="reassigned"), _row(b, 11, "works_on", "verb")]
+    assert conn.execute("SELECT base_ref FROM card_prs ORDER BY id DESC").fetchone()[0] == "release"
 
 
 # --- reads ----------------------------------------------------------------------------------------

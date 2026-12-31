@@ -352,6 +352,21 @@ def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tu
     return row
 
 
+def _now(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tuple]:
+    """:func:`_current`, for a card at rest: one that has left review is in no cycle, also when no writer recorded it."""
+    cycle = _current(conn, task_id, seen)
+    if cycle is not None and (seen.status in OUT or _blocked(conn, task_id, cycle[1] or 0, seen.event)):
+        _close(conn, task_id, cycle, WITHDRAWN, seen, None, raw=True)
+        return None
+    return cycle
+
+
+def settle(conn: sqlite3.Connection, task_id: str) -> None:
+    """Close the card's open cycle when its review has ended with nothing recorded."""
+    if _open_row(conn, task_id):
+        _now(conn, task_id, _seen(conn, task_id))
+
+
 def _parked(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[int]:
     """The cycle a block took out of review, while the card still waits: nothing else happened to it since."""
     row = conn.execute("SELECT id, close_event, outcome FROM review_cycles WHERE task_id = ? AND closed_at IS NOT NULL "
@@ -704,11 +719,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Optional[Sai
         return
 
     def rows() -> None:
-        cycle = _current(conn, task_id, seen)
-        if cycle is not None and (seen.status in OUT or _blocked(conn, task_id, cycle[1] or 0, seen.event)):
-            # moved by a process that wrote no row
-            _close(conn, task_id, cycle, WITHDRAWN, seen, None, raw=True)
-            cycle = None
+        cycle = _now(conn, task_id, seen)
         common: dict[str, Any] = {"by": comment.author, "proof": comment.proof, "cycle_id": cycle[0] if cycle else None,
                                   "comment_id": comment_id, "grant_id": comment.grant_id, "run_id": comment.run_id}
         if comment.holds:

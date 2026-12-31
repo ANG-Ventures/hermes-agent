@@ -52,6 +52,18 @@ def test_restart_same_row(rig, monkeypatch):
     assert json.loads(state.archive_path.read_text())['outcome'] == 'approve'
 
 
+def test_a_closed_row_keeps_the_childs_text(request):
+    # t_bd061fc5: hermes-home's approve gate reads it from the board row, or from the archive file when there is no row
+    r = request.getfixturevalue('rig')
+    e = entry(r)
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e)
+    state.update_claim(e['key'], state='terminal', outcome='surfaced', surfaced_text=['whole'], wake_text='x')
+    claim = json.loads(r.sql('SELECT detail FROM owed_wakes')[0][0])['claim']
+    assert claim['surfaced_text'] == ['whole'] and 'wake_text' not in claim
+    assert json.loads(state.archive_path.read_text())['surfaced_text'] == ['whole']
+
+
 def test_import_once_after_crash(rig):
     state = bw.BoomerangWakeState()
     a, b, c = entry(rig), entry(rig, 2, 'terminal'), entry(rig, 3, 'deferred')

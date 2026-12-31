@@ -23,7 +23,7 @@ from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KI
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
-from gateway.inbound_record import share_as_stored
+from gateway.inbound_record import off_loop, share_as_stored
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.base_attachment_ledger import save_owed_attachments, sending_attachments, sending_image_batch
 from gateway.platforms.event import MessageEvent, MessageType
@@ -2271,7 +2271,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         from gateway.session_automation import completion_admission
                         try:
                             # The owning profile's authority, as on the delivery path.
-                            async with self._completion_event_scope(completion_evt):
+                            async with await off_loop(self, self._completion_event_scope, completion_evt):
                                 committed = completion_admission(self, completion_evt) is not None
                         except Exception:
                             # Failing open sends the notice; a dead watcher would send nothing.

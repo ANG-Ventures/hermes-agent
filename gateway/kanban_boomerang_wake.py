@@ -102,6 +102,7 @@ TERMINAL_FIELDS = frozenset({
     "blocked_budget_exhausted", "restart_redispatch", "redispatched_as", "tried_action",
     "merged_into",        # t_af5e0309: the newer wake that took this one over while both were queued
     "interrupt_reason",   # t_cc0f520a: why the first child was interrupted before its one re-run
+    "surfaced_text",      # t_bd061fc5: all a mechanical wake's child said, at most SURFACED_TEXT_MAX characters
 })
 #: Kill switch for the backoff, dead-letter and claim pruning (present = pre-t_827d5940 behaviour).
 BACKOFF_STOP_FILE = "boomerang-handback-backoff.disabled"
@@ -4215,9 +4216,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         # The pending row commits in the same state write as the terminal claim (Prism b967232e9f89).
         surfaced = f"the PR has merged ({result['merged']}); child surfaced" if result.get("merged") else "child surfaced"
         await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="surfaced",
-                                resurfaced=True, resurface_delivered=False,
-                                handback=handback_row(live, result,
-                                                      turn_text=finding_text(live, result, surfaced)))
+                                resurfaced=True, resurface_delivered=False, **_land_note.text_field(live, result, final),
+                                handback=handback_row(live, result, turn_text=finding_text(live, result, surfaced)))
         await asyncio.to_thread(_breadcrumb, live, result)
         await deliver_handbacks(runner, state, delegation_id=live["delegation_id"])
         return

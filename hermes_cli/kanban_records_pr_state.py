@@ -89,7 +89,7 @@ def active_holds(repo, number, head, *, carried_from=None, approval_kind):
                      WHERE repo=? AND number=? AND role='implements' AND ended_at IS NULL)) ORDER BY h.id''',
                                  (*key, slug == kb.DEFAULT_BOARD, *key))
                 for row in rows:
-                    h = Hold(**dict(row), board=slug)
+                    h = rec.typed(Hold, row.keys(), row, board=slug)
                     if h.blocks == 'derived' and approval_kind not in ('derived', 'pipeline', 'owner', 'verifier'):
                         continue
                     heads = (head, carried_from) if h.held_head else (head,)
@@ -113,7 +113,7 @@ def _default_rows(cls, table, tail, args):
         with kb.connect_closing(path, readonly=True) as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise rec.RecordsAbsent(f'{path}: no {table}')
-            return [cls(**dict(row), board=kb.DEFAULT_BOARD) for row in
+            return [rec.typed(cls, row.keys(), row, board=kb.DEFAULT_BOARD) for row in
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 
@@ -233,16 +233,15 @@ def _pr_key(text):
     return _key(m[1], m[2])
 
 
-def _link(c, source, target, by, proof, *, local=False):
+def links_db(c):
+    """The schema of ``c`` that holds every board's links: the default board's file, attached when ``c`` is another."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import _main_db_file
 
-    if source == target:
-        raise ValueError('a PR cannot land after itself')
     # Keep the edge in the comment transaction even on a named board. Never create a missing default DB.
     path = kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD).resolve()
     db = 'main'
-    if not local and _main_db_file(c) != str(path):
+    if _main_db_file(c) != str(path):
         db = 'records_default'
         attached = {name: file for _, name, file in c.execute('PRAGMA database_list')}
         if db not in attached:
@@ -257,12 +256,23 @@ def _link(c, source, target, by, proof, *, local=False):
             c.execute('ATTACH DATABASE ? AS records_default', (str(path),))
         elif attached[db] != str(path):
             raise ValueError('wrong default board attached')
-    return c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
+    return db
+
+
+def _link(c, source, target, by, proof, *, local=False):
+    """The id of the new link, or None when the board has it."""
+    if source == target:
+        raise ValueError('a PR cannot land after itself')
+    db = 'main' if local else links_db(c)
+    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
-                     (*source, *target, by, proof, int(time.time()))).rowcount
+                     (*source, *target, by, proof, int(time.time())))
+    return done.lastrowid if done.rowcount else None
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False):
+    """The ids of the links it made."""
+    made = []
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
@@ -283,7 +293,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local))
+    return [link for link in made if link is not None]
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
@@ -443,7 +454,7 @@ def _lands_after(c, args, who, proof):
         with kb.connect_closing(board=card.board, readonly=True) as board:
             if rec.own_run(board, card.task_id) is None:
                 raise ValueError('not the implementing run')
-    return _link(c, source, _pr_key(args.target), who, proof)
+    return int(_link(c, source, _pr_key(args.target), who, proof) is not None)
 
 
 def _default_board(args):
