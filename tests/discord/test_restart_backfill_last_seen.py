@@ -377,6 +377,33 @@ async def test_a_message_is_finished_when_the_transcript_holds_it_not_when_its_h
     assert _texts(adapter)[2:] == ["parked, killed before its turn began"]
 
 
+@pytest.mark.asyncio
+async def test_a_message_merged_into_one_that_waited_is_finished_with_it(home):
+    """Two messages that waited behind a long turn ran as one turn, whose row carries the first one's id. No row
+    named the second, and a start up to a day later ran it again (main does the same inside its 15 minutes)."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent, ProcessingOutcome
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987160)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(700), "waited behind a long turn"), chat.say(_id(690), "and so did this")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)  # the queue joins them into one turn
+    append_row(db, session_id, role="user", content="both", platform_message_id=str(first.id))
+    await adapter.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == [] and state.open_chats()[2] == []
+
+
 def _dealt_with_live(adapter, chat):
     """A command and a typed answer intake consumed, both heard live in ``chat``: neither leaves a transcript row."""
     command, answer = chat.say(_id(40), "/new"), chat.say(_id(30), "TYPEDANSWER the blue one")

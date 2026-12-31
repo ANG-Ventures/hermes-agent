@@ -5427,25 +5427,28 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """The gateway is done with ``event`` and no transcript row will say so: intake consumed it (a typed answer
         to a question, a typed approval). On disk at once, so no later start runs it again."""
         try:
-            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())]
+            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ()),
+                   *getattr(event, "merged_message_ids", ())]
             if self._restart_recovery.settled(ids):
                 asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
 
     async def _settle_recorded(self, event: Any) -> None:
-        """A turn's handler returned for ``event``: its messages are finished once the transcript holds them. One
-        that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row stays
-        unfinished, and a later start that finds no row runs it."""
+        """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
+        row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
+        stays unfinished, and a later start that finds no row runs it."""
         try:
-            raw_id = getattr(getattr(event, "raw_message", None), "id", None)
-            ids = self._restart_recovery.unfinished_of(
-                [raw_id, getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())])
-            if not ids or getattr(self, "_session_store", None) is None:
+            turn_id = getattr(event, "message_id", None)
+            ids = self._restart_recovery.unfinished_of([
+                getattr(getattr(event, "raw_message", None), "id", None), turn_id,
+                *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())])
+            if not ids or turn_id is None or getattr(self, "_session_store", None) is None:
                 return
-            stored = await asyncio.to_thread(
-                lambda: [mid for mid in ids if already_taken(self, None, str(mid)) == (True, True)])
-            self._restart_recovery.settled(stored)
+            if await asyncio.to_thread(already_taken, self, None, str(turn_id)) == (True, True):
+                self._restart_recovery.settled(ids)
+                if len(ids) > 1:  # no row names a message the turn was joined from: on disk at once
+                    asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not look up a finished turn's messages", self.name, exc_info=True)
 
