@@ -376,7 +376,13 @@ def migrate_holds(conn: sqlite3.Connection) -> None:
 def migrate(conn: sqlite3.Connection) -> None:
     """Add :data:`COLUMNS` to a board that predates them (caller's transaction). A partial board that lacks a
     whole table is left alone, like the rest of the additive migration."""
+    board = _columns(conn, "board_identity")
     _add_columns(conn, COLUMNS)
+    if board and "stamps_from" not in board and "actor_proof" in _columns(conn, "task_comments"):
+        # Comments were already stamped by a build that did not note where that began. After a backfill the oldest stamp
+        # can be too early; then an older ruling needs writing again, and none without proof gets through.
+        conn.execute("UPDATE board_identity SET stamps_from = "
+                     "(SELECT MIN(id) FROM task_comments WHERE actor_proof IS NOT NULL)")
     if "card_kind" in _columns(conn, "tasks"):
         _install_card_kind(conn)
 

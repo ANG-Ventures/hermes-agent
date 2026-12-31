@@ -290,6 +290,28 @@ def test_a_ruling_written_while_the_switch_is_back_off_needs_proof(home, monkeyp
             assert not policy.find_ruled_parent(conn, [during]) and not kb._ruled_since_block(conn, during)
 
 
+@pytest.mark.parametrize("stamped", [True, False])
+def test_a_board_that_was_already_stamped_keeps_its_boundary_on_upgrade(home, stamped):
+    """Prism fab873db33fe: shadow, then off, both on a build without ``stamps_from``."""
+    rec.switch(home, actors="off")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        before, during = (kb.create_task(conn, title=t, triage=True) for t in ("before", "during"))
+        kb.add_comment(conn, before, "ace", "go")
+        if stamped:
+            rec.switch(home, actors="shadow")
+            kb.add_comment(conn, before, "coder", "note")
+            rec.switch(home, actors="off")
+        kb.add_comment(conn, during, "ace", "go")
+        conn.execute("ALTER TABLE board_identity DROP COLUMN stamps_from")
+    kb._INITIALIZED_PATHS.clear()
+    rec.switch(home, actors="on")
+    with kb.connect_closing() as conn:
+        kb.add_comment(conn, before, "coder", "the first note on the new build")
+        assert policy.find_ruled_parent(conn, [before])
+        assert bool(policy.find_ruled_parent(conn, [during])) is not stamped
+
+
 @pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "- records", "[]", "records", "0", "one failed read"])
 def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, monkeypatch, outage):
     """Prism 4ec11789ed44, c24022210441, 3944fed65729: the switch reads off then, and with no stamp the comment read as
