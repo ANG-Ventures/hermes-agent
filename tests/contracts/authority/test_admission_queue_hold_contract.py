@@ -4,10 +4,12 @@ until a Resume or a person's new input."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from persistence import AuthorityRefusal, FenceStale, SessionId
-from persistence.authority.admissions import AdmissionHold, QueuedFold, QueuedReplacement
+from persistence.authority.admissions import AdmissionHold, GateRefusal, QueuedFold, QueuedReplacement
 from persistence.conversation.sessions import NewSession
 
 from tests.contracts._scopes import MEDIA_ROOT
@@ -209,20 +211,29 @@ def test_a_row_moved_from_a_held_session_stays_held_where_it_is_admitted(backend
     store = backend.open(scope_a)
     epoch = _seed(store)
     store.sessions.create(NewSession(session_id="sess-hold-new", source="contract"))
-    wake = _admit(store, epoch, "wake")
+    wake, other = _admit(store, epoch, "wake"), _admit(store, epoch, "other")
     store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["wake"])
-    store.admissions.cancel(epoch=epoch, admission_id=wake.admission_id)
 
-    def move(request_id, **extras):
-        record, created = store.admissions.admit(epoch=epoch, principal_id=PRINCIPAL, session_id="sess-hold-new",
-                                                 request_id=request_id, payload={"text": request_id}, **extras)
-        assert created
-        return record
-    # CONTRACT: ``inherits_hold_from`` names the session the row left: its hold of this request id joins the
-    # destination's hold in the admission's own write, so the destination's claim refuses it until a Resume.
-    move("wake", inherits_hold_from=SESSION)
-    move("other", inherits_hold_from=SESSION)  # a request id the source's hold does not name is not held
+    def move(row, **extras):
+        return store.admissions.admit(epoch=epoch, principal_id=PRINCIPAL, session_id="sess-hold-new", request_id=row.request_id,
+                                      payload={"text": row.request_id}, moves=row.admission_id, **extras)
+
+    def left():
+        return [row.request_id for row in store.admissions.list(session_id=SESSION)]
+    # CONTRACT: a refused move leaves the row queued where it was.
+    with pytest.raises(AuthorityRefusal, match="^runtime_draining$"):
+        move(wake, gate=GateRefusal("runtime_draining"))
+    assert left() == ["wake", "other"] and store.admissions.list(session_id="sess-hold-new") == []
+    # CONTRACT: ``moves`` names the queued row that leaves its session in this write: that session's hold of its request
+    # id joins the destination's, so the destination's claim refuses it until a Resume.
+    assert move(wake)[1] and left() == ["other"]
+    assert move(other)[1] and left() == []  # a request id the source's hold does not name is not held
+    assert store.admissions.get(admission_id=wake.admission_id).outcome == "cancelled"
+    # CONTRACT: a row no longer queued does not move, and nothing is admitted for it.
+    with pytest.raises(AuthorityRefusal, match="^stale_generation$"):
+        move(replace(other, request_id="again"))
     assert store.admissions.queue_hold(session_id="sess-hold-new") == frozenset({"wake"})
+    assert [row.request_id for row in store.admissions.list(session_id="sess-hold-new")] == ["wake", "other"]
     with pytest.raises(AuthorityRefusal, match="^queue_held$"):
         store.admissions.claim(epoch=epoch, session_id="sess-hold-new")
 

@@ -869,7 +869,6 @@ async def move_route_wakes(runner, session_key, old_session_id):
     import asyncio
     from functools import partial
     from gateway.session_authority import LiveSession, admission_row
-    from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
     from gateway.session_results import admission_facts
     from gateway.session_runtime_workers import tracked_write
@@ -881,17 +880,12 @@ async def move_route_wakes(runner, session_key, old_session_id):
     rows = await asyncio.to_thread(store.admissions.list, session_id=old.session_id)
     if any(row.status == 'unknown' for row in rows):
         return
-    actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in rows:
         automation = row.payload.get('native_text_v1', {}).get('automation', {})
         identity = json.loads(row.request_id) if automation and row.request_id.startswith('[') else None
         if (row.status != 'queued' or row.principal_id != 'automation:' + session_key
                 or not isinstance(identity, list) or identity[:1] not in ([p] for p in _ROUTE_WAKE_PRODUCERS)):
             continue
-        try:
-            await authority.cancel_queued(actor, old, row.admission_id)
-        except AuthorityRefusal:
-            continue  # claimed meanwhile: it runs where it is
         payload = deepcopy(row.payload)
         payload['native_text_v1']['automation']['owner'] = new.session_id
         # The old conversation left the route at its rotation (gateway/session_detached.py).
@@ -899,25 +893,31 @@ async def move_route_wakes(runner, session_key, old_session_id):
                                                                   session_key))
 
         def readmit(row=row, payload=payload):
-            # A wake the old session's Stop held stays held on the new one, in its own admission write.
+            # One write: the wake leaves the old session, keeps its Stop's hold and queues here, or stays as it was. No
+            # gate: this is no new input, and left on the closed conversation when a restart begins, it would never run.
             decision = AdmissionHold()
             moved = admission_row(store.admissions.admit(
                 epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-                request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
-                inherits_hold_from=old.session_id, hold_result=decision,
+                request_id=row.request_id, payload=payload, moves=row.admission_id, hold_result=decision,
                 facts=admission_facts(store, payload, principal_id=row.principal_id, request_id=row.request_id))[0])
             return moved, decision.held, decision.coalesced
 
-        async def readmitted(result):
+        async def readmitted(result, row=row):
             moved, held, coalesced = result
+            await _settle_coalesced(authority, old, [row.admission_id])
             await _settle_coalesced(authority, new, coalesced)
             # The old view's hold too: a Stop whose write failed (``hold_stored`` false) stored none.
             source = authority.sessions.get(old.session_id)
             held = held or (source is not None and moved['request_id'] in source.held_requests)
             session_queue_hold.inherit_stored(authority, new, moved['request_id'], held)  # before its drain
             return authority._admitted(new, None, moved)
-        await tracked_write(authority, readmit, then=readmitted, ordered=True,
-                            after=partial(authority._schedule_admitted, new))
+        try:
+            await tracked_write(authority, readmit, then=readmitted, ordered=True,
+                                after=partial(authority._schedule_admitted, new))
+        except AuthorityRefusal as exc:
+            if exc.reason != 'stale_generation':  # claimed meanwhile: it runs where it is
+                logger.warning('Wake %s stays queued on the closed session %s: its move to %s was refused (%s)',
+                               row.request_id, old.session_id, new.session_id, exc.reason)
 
 
 def _local_owner(authority, session_key):
@@ -1003,12 +1003,15 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             store.sessions.create(NewSession(session_id=new.session_id, source=chat_source.platform.value))
         # An admission that reserved the old route before this rotation commits after it.
         authority.rotated_owners[old.session_id] = session_key
-        # Only a queued row can be cancelled by the move; a started one may end meanwhile, settled by its own drain.
+        # The rows the move can cancel. One that runs or ends meanwhile is settled by its own drain.
         waiting = [row.admission_id for row in store.admissions.list(session_id=new.session_id) if row.status == 'queued']
         moved = store.admissions.rehome_queued(
             epoch=authority.epoch, old_session_id=old.session_id,
             new_session_id=new.session_id, principal_prefix='messaging:')
-        cancelled.extend(store.admissions.terminal_ids([*waiting, *moved]) if moved else ())
+        for admission_id in (*waiting, *moved) if moved else ():
+            row = store.admissions.get(admission_id=admission_id)
+            if row is not None and row.outcome == 'cancelled':
+                cancelled.append(admission_id)
         return entry, new, moved
 
     async def fence(result):

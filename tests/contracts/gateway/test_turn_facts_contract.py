@@ -338,3 +338,44 @@ def test_an_unreadable_record_table_costs_the_record_not_the_turn(backend, scope
     assert (claim.request_id, claim.status, claim.turn_id) == ("first", "started", None)
     assert ops.write_failures == before + 1
     assert _settle(store, epoch, claim).status == "terminal"
+
+
+@pytest.mark.parametrize("damage", ["DROP TABLE admission_facts", "ALTER TABLE admission_facts DROP COLUMN rank"],
+                         ids=["lost", "misshapen"])
+def test_an_unreadable_author_table_costs_the_order_not_the_queue(backend, scope_a, damage):
+    """Without who wrote what, the queue runs in admission order."""
+    store = backend.open(scope_a)
+    if not store.capabilities.physical_admin:
+        pytest.skip("a table is damaged only in a real database")
+    from persistence.sqlite.gateway import turn_facts as ops
+    epoch, before = _session(store), ops.read_failures
+    for name, author in (("wake", "wake"), ("hello", "person")):
+        _admit(store, epoch, name, author)
+    assert [row.author_kind for row in store.admissions.list(session_id="s")] == ["wake", "person"]
+
+    store.holder()._execute_write(lambda conn: conn.execute(damage))
+    assert [row.author_kind for row in store.admissions.list(session_id="s")] == [None, None]
+    _admit(store, epoch, "later", "person")
+    ran = []
+    while claim := store.admissions.claim(epoch=epoch, session_id="s", turn_cause="person"):
+        ran.append(claim.request_id)
+        _settle(store, epoch, claim)
+    assert ran == ["wake", "hello", "later"] and ops.read_failures > before
+
+
+@pytest.mark.parametrize("code", ["SQLITE_BUSY", "SQLITE_CORRUPT"])
+def test_only_a_lost_table_is_read_around(code):
+    """A busy store is retried and a damaged file halts the store's writes, as for every other table."""
+    import sqlite3
+
+    from persistence.sqlite.gateway import turn_facts as ops
+    asked = []
+
+    def fail(facts):
+        asked.append(facts)
+        exc = sqlite3.OperationalError(code)
+        exc.sqlite_errorcode = getattr(sqlite3, code)
+        raise exc
+    with pytest.raises(sqlite3.OperationalError):
+        ops.with_facts(fail)
+    assert len(asked) == 1

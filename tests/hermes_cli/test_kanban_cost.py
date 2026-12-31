@@ -168,3 +168,46 @@ def test_cost_verb_reads_the_card_from_the_board(tmp_path, monkeypatch):
         tid = kb.create_task(conn, title="x", assignee="coder")
     assert "no worker runs" in kc.run_slash(f"cost {tid}")
     assert "is on no board" in kc.run_slash("cost t_nope0000")
+
+
+def test_a_killed_run_under_a_claimed_turn_id_is_found_by_its_session(world, tmp_path, monkeypatch):
+    """A claimed id (``trn_`` + hex) names no session, and a killed worker leaves calls without a turn row."""
+    from agent.usage_pricing import CanonicalUsage
+    from plugins.blackbox.record import TurnRecord
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "coder"))
+    usage = CanonicalUsage(input_tokens=1000, output_tokens=100)
+
+    def call(turn_id, seq, ts, session_id):
+        store.insert_api_call(turn_id, seq, ts=ts, provider="anthropic", model=SONNET, usage=usage, sub_key=None,
+                              attribution="wire", session_id=session_id)
+    world.run(1, 1000)
+    world.session("s1", 1001, f"work kanban task {CARD}")
+    call("trn_00aa", 1, 1002, "s1")
+    call("trn_00aa", 2, 1003, "s1-compacted")  # the session rotated during the turn
+    call("trn_00bb", 1, 1002, "another")
+    world.turn("c1:a:1", 1003, "", parent="s1")  # its delegated child
+    world.call("c1:a:1", 1, 1003)
+    world.run(2, 2000)
+    call("trn_00cc", 1, 2001, "s2")
+    assert store.insert_turn(TurnRecord(turn_id="trn_00cc", session_id="s2", ts_start=2001, chat_id=CARD))  # it ended
+    world.turn("c2:a:1", 2002, "", parent="s2")
+    world.call("c2:a:1", 1, 2002)
+
+    one = _usd(SONNET, 1000, 100)
+    report = world.cost()
+    assert [r["cost"]["usd"] for r in report["runs"]] == pytest.approx([3 * one, 2 * one])
+    assert not report["outside"]["records"] and not report["unreadable"]
+
+
+def test_a_ledger_from_before_the_session_column_still_reads(world, tmp_path):
+    with sqlite3.connect(tmp_path / "profiles" / "coder" / "blackbox" / "turns.db") as old:
+        for table in ("turns", "turn_api_calls"):
+            old.execute(f"DROP INDEX IF EXISTS idx_blackbox_{table}_session")
+            if "session_id" in {row[1] for row in old.execute(f"PRAGMA table_info({table})")}:
+                old.execute(f"ALTER TABLE {table} DROP COLUMN session_id")
+    world.run(1, 1000, metadata={"worker_session_id": "s1"})
+    world.call("s1:a:1", 1, 1001)
+    world.turn("trn_00aa", 1002, CARD)
+    world.call("trn_00aa", 1, 1002)
+    report = world.cost()
+    assert report["runs"][0]["cost"]["usd"] == pytest.approx(2 * _usd(SONNET, 1000, 100)) and not report["unreadable"]
