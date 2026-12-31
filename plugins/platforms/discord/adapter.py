@@ -419,7 +419,7 @@ except ImportError:
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.restart_backfill_seen import SeenChatsState
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -5423,16 +5423,31 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if isinstance(earlier, SeenChatsState):
             self._restart_recovery.adopt(earlier)
 
-    def note_inbound_settled(self, event: Any, *, at_once: bool = True) -> None:
-        """The gateway is done with ``event``: intake consumed it with no transcript row (a typed answer to a
-        question, a typed approval), so it is on disk at once and no later start runs it again; or its turn ended
-        (``at_once`` False: the batched write will do, a transcript row says the same)."""
+    def note_inbound_settled(self, event: Any) -> None:
+        """The gateway is done with ``event`` and no transcript row will say so: intake consumed it (a typed answer
+        to a question, a typed approval). On disk at once, so no later start runs it again."""
         try:
             ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())]
-            if self._restart_recovery.settled(ids) and at_once:
+            if self._restart_recovery.settled(ids):
                 asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
+
+    async def _settle_recorded(self, event: Any) -> None:
+        """A turn's handler returned for ``event``: its messages are finished once the transcript holds them. One
+        that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row stays
+        unfinished, and a later start that finds no row runs it."""
+        try:
+            raw_id = getattr(getattr(event, "raw_message", None), "id", None)
+            ids = self._restart_recovery.unfinished_of(
+                [raw_id, getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())])
+            if not ids or getattr(self, "_session_store", None) is None:
+                return
+            stored = await asyncio.to_thread(
+                lambda: [mid for mid in ids if already_taken(self, None, str(mid)) == (True, True)])
+            self._restart_recovery.settled(stored)
+        except Exception:
+            logger.debug("[%s] could not look up a finished turn's messages", self.name, exc_info=True)
 
     def _apply_owner_only_visibility(self, tree) -> None:
         """Set default_member_permissions=0 on every registered slash command.

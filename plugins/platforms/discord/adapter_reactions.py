@@ -22,7 +22,7 @@ class DiscordReactionsMixin:
     _resolve_channel: Any
     _record_discord_processing_start: Any
     _record_discord_processing_complete: Any
-    note_inbound_settled: Any
+    _settle_recorded: Any
     _background_tasks: set
 
     def _turn_claims(self) -> dict[str, tuple[MessageEvent, asyncio.AbstractEventLoop]]:
@@ -104,13 +104,12 @@ class DiscordReactionsMixin:
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for final reaction and durable state."""
-        if outcome != ProcessingOutcome.CANCELLED:  # a cancelled turn may be given again: the transcript decides
-            self.note_inbound_settled(event, at_once=False)
         claims = self._turn_claims()
         if claims.get(message_id := _turn_message_id(event), (None,))[0] is event:
             claims.pop(message_id, None)
         await self._after_start_write(message_id)
         await asyncio.to_thread(self._record_discord_processing_complete, event, outcome)
+        await self._settle_recorded(event)
         if not self._reactions_enabled():
             return
         message = await self._reaction_target(event)
