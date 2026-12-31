@@ -43,7 +43,7 @@ from tools.registry import tool_error
 from .temporal_parse import created_at_in_window, local_now, parse_temporal_window
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
-from . import gbrain_recall
+from . import gbrain_recall, gbrain_tools
 from .turn_search import _TurnSearch
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
 from .rerank_guard import (
@@ -1582,6 +1582,7 @@ class Mem0MemoryProvider(MemoryProvider):
          self._gbrain_hidden) = gbrain_recall.leg_state(
             self._gbrain_block, gb_raw, self._gbrain_cfg, self._truthy,
             kwargs.get("chat_id"), kwargs.get("thread_id"))
+        gbrain_tools.track(self, kwargs.get("chat_id"), kwargs.get("thread_id"))
         # `mem0_history_hint` block (default OFF): an identifier-shaped memory_search query gets an
         # additive `history_hint` key pointing the model at lcm_grep. Off -> byte-identical reply.
         self._history_hint_cfg = history_hint.load_history_hint_config(
@@ -3838,6 +3839,7 @@ class Mem0MemoryProvider(MemoryProvider):
                            "irreversible": True})
 
     def shutdown(self) -> None:
+        gbrain_tools.forget(self)
         capture_pipeline = getattr(self, "_capture_pipeline", None)
         if capture_pipeline is not None:
             try:
@@ -3866,4 +3868,5 @@ class Mem0MemoryProvider(MemoryProvider):
 
 def register(ctx) -> None:
     """Register Mem0 as a memory provider plugin."""
+    gbrain_tools.register(ctx, _load_config)
     ctx.register_memory_provider(Mem0MemoryProvider())
