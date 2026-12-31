@@ -91,10 +91,10 @@ def test_a_provider_alias_records_the_account_and_keeps_its_label(codex, configu
     assert [(r["provider"], r["sub_key"]) for r in codex.rows] == [(configured, "codex:97ff9716")]
 
 
-def test_the_main_provider_is_the_one_the_call_ran_on_not_the_saved_one(codex):
+def test_the_main_provider_is_the_one_the_call_ran_on_not_the_saved_one(codex, monkeypatch, tmp_path):
     """``main`` resolves inside the call's own runtime; that runtime is gone when the row is written."""
-    from hermes_cli.config import get_hermes_home
-    (get_hermes_home() / "config.yaml").write_text("model:\n  provider: xai-oauth\n  default: grok-4\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("model:\n  provider: xai-oauth\n  default: grok-4\n")
     main = {"provider": "main", "model": "gpt-5.5", "main_runtime": {"provider": "openai-codex"}, "messages": MSG}
     ac.call_llm(task="title_generation", **main)
     asyncio.run(ac.async_call_llm(task="title_generation", **main))
