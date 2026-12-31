@@ -69,8 +69,15 @@ def test_boot_after_claim(home, clock, monkeypatch, started, offset):
     monkeypatch.setattr(jobs, '_claim_owner_is_dead', lambda *_: True)
     monkeypatch.setattr(executions, '_owner_is_live', lambda *_: False)
     monkeypatch.setattr(shutdown_replay, 'page_alerts', lambda *_: None)
-    assert shutdown_replay.release_orphaned_claims() == [jid]
-    assert shutdown_replay.release_orphaned_claims() == []
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    monkeypatch.setattr(executions, '_PROCESS_ID', 'new-gateway')
+    provider = InProcessCronScheduler()
+    assert provider.recover_interrupted() == 1
+    assert executions.get_execution(attempt['id'])['status'] == 'unknown'
+    assert provider.recover_interrupted() == 0
+    if not started:
+        assert jobs.get_job(jid)['next_run_at'] == clock['now'].isoformat()
     assert _dispatch() == ([] if started else [jid])
     if not started:
         assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))

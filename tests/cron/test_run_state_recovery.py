@@ -12,6 +12,8 @@ from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 
 def recover(home, backup, rescue):
     """Writers stopped and drained. rescue must be a fresh private directory outside cron."""
+    from cron.occurrences import scheduled_instant
+
     live = home / 'cron'
     # A backup cannot prove which live overrides changed after capture.
     if (runtime_state.overrides_mode() != '0' or
@@ -44,6 +46,14 @@ def recover(home, backup, rescue):
         print('Unreadable executions.db: repair separately before restart')
         records = []
     results = {(jid, at): (status, eid) for jid, at, status, eid in records}
+    finals = {(jid, at, eid): (status, eid) for jid, at, status, eid in records}
+
+    def receipt(row):
+        # A second intent can share a scheduled instant with a completed run.
+        if row.cause in ('manual', 'replay', 'requeue'):
+            return finals.get((row.job_id, row.due_at, row.execution_id))
+        return results.get((row.job_id, row.due_at))
+
     latest = {}
     for jid, at in results:
         latest[jid] = max(at, latest.get(jid, ''))
@@ -54,7 +64,7 @@ def recover(home, backup, rescue):
         with runtime_state.transaction(live) as conn:
             rows = occurrence_store.open_for(conn, None)
             pending = {r.job_id for r in rows if r.cause in ('manual', 'replay', 'requeue')
-                       and (r.job_id, r.due_at) not in results}
+                       and not receipt(r)}
             for row in rows:
                 jid = row.job_id
                 if jid not in by_id:
@@ -62,7 +72,14 @@ def recover(home, backup, rescue):
                 job = by_id[jid]
                 once = job['schedule']['kind'] == 'once'
                 manual = row.cause in ('manual', 'replay', 'requeue')
-                status, eid = results.get((jid, row.due_at), (None, None))
+                status, eid = receipt(row) or (None, None)
+                if once and not manual and row.due_at != scheduled_instant(job['schedule']['run_at']):
+                    # The live definition was re-armed after the snapshot.
+                    if not occurrence_store.move(conn, row.id, expect=row.state,
+                                                 to='done' if status else 'cancelled', execution_id=eid):
+                        raise RuntimeError(row.id)
+                    job['next_run_at'] = job['schedule']['run_at']
+                    continue
                 if not status and (once or manual):
                     job.update(enabled=False, state='paused', paused_reason='verify execution before resume')
                     held.append((jid, row.id))
@@ -202,3 +219,41 @@ def test_refuse_override_loss_before_moving_files(home, clock, tmp_path, monkeyp
     with pytest.raises(RuntimeError, match='override'):
         recover(home, backup, tmp_path / 'rescue')
     assert not (tmp_path / 'rescue').exists()
+
+
+def test_rearmed_once_keeps_live_slot(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'] + timedelta(hours=1)
+    jid = _job(schedule=at.isoformat())
+    backup = snapshot(home, tmp_path)
+    clock['now'] = at
+    owner = _claim(jid)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=at.isoformat())['id']
+    executions.finish_execution(eid, success=True)
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=owner)
+    later = at + timedelta(hours=1)
+    assert jobs.rearm_oneshot(jid, later)
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == []
+    assert jobs.get_job(jid)['next_run_at'] == later.isoformat()
+    clock['now'] = later
+    assert [j['id'] for j in jobs.get_due_jobs()] == [jid]
+
+
+def test_old_final_cannot_prove_replay(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'].isoformat()
+    jid = _job(schedule=at)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=at)['id']
+    executions.finish_execution(eid, success=True)
+    with runtime_state.transaction(home / 'cron') as conn:
+        original, = occurrence_store.open_for(conn, jid)
+        assert occurrence_store.move(conn, original.id, expect='due', to='done', execution_id=eid)
+        replay = occurrence_store.plan(conn, jid, at, 'replay', schedule_key=original.schedule_key,
+                                       retry_of=original.id)
+    backup = snapshot(home, tmp_path)
+    executions.create_execution(jid, source='builtin', scheduled_instant=at)
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == [(jid, replay.id)]
+    assert jobs.get_job(jid)['state'] == 'paused'
+    assert not jobs.get_due_jobs()
