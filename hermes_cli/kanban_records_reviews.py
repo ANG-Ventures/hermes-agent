@@ -294,6 +294,20 @@ def brought_back(conn: sqlite3.Connection, task_id: str, entry: int) -> bool:
     return then[0] in ("unblocked", "promoted", "reopened") if then else rec.resumed(task_id)
 
 
+def goes_on(conn: sqlite3.Connection, task_id: str, entry: sqlite3.Row, in_review: bool) -> bool:
+    """The trigger wrote the hand-off event ``entry`` for a review that goes on: :func:`brought_back`, or the retry of a
+    reviewer's run whose round had lost its own hand-off. ``in_review``: the events before it leave the card in review;
+    otherwise another round began after the last exit they tell of, and that round lost its hand-off."""
+    from hermes_cli.kanban_db import _json_dict
+
+    if brought_back(conn, task_id, entry["id"]):
+        return True
+    came = conn.execute("SELECT old_run_id FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
+                        "old_status != 'review' AND id > ? ORDER BY id LIMIT 1",
+                        (task_id, _json_dict(entry["payload"]).get("review_exit_id"))).fetchone() if in_review else None
+    return came is not None and review_run(conn, task_id, came[0])
+
+
 def parked_phase(conn: sqlite3.Connection, task_id: str) -> str:
     """The phase a blocked card goes back to, for one more block event on it. A review that only the events know (no
     cycle was written for it) stays one, or neither ``records rebuild`` nor a rollback could find it again."""

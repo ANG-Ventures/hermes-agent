@@ -150,15 +150,15 @@ def _trigger_definitions() -> dict[str, str]:
     # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review. With the
     # hand-off event gone as well, the name comes from the runs that were no review (t_4dbe4616). A hand-off that
     # names nobody still is the review's own: the retry must not make a name up. Only a hand-off of this round counts
-    # (t_2b287fad): it was written after the last exit from review before the round, and the round began with the last
-    # entry that no review run made.
+    # (t_2b287fad): it was written after the last exit from review before somebody could last build the card, in ready or
+    # in a run that was no review. A review that waited and goes on is the same round.
     review_claims = """SELECT c.run_id FROM task_events c WHERE c.task_id=NEW.id AND c.run_id IS NOT NULL
                          AND c.kind='claimed' AND json_valid(c.payload)
                          AND json_extract(c.payload, '$.source_status')='review'"""
     review_run = f"""({{0}} IN ({review_claims}) OR EXISTS (
                          SELECT 1 FROM task_runs r WHERE r.id={{0}} AND r.task_id=NEW.id AND r.role='review'))"""
     before_the_round = f"""AND id < (SELECT max(a.id) FROM task_status_audit a
-                     WHERE a.task_id=NEW.id AND a.new_status='review' AND a.old_status!='review'
+                     WHERE a.task_id=NEW.id AND a.old_status IN ('ready','running') AND a.new_status!=a.old_status
                      AND {review_run.format('a.old_run_id')} IS NOT 1)"""
     definitions["tasks_review_handoff"] = f"""
         CREATE TRIGGER tasks_review_handoff

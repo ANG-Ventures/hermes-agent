@@ -261,6 +261,50 @@ def test_retry_makes_up_no_implementer_the_hand_off_does_not_name(conn, tmp_path
     assert kb.get_task(conn, tid).status == "review"
 
 
+def _crash_review(conn, tid):
+    assert kb.claim_review_task(conn, tid)
+    assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=9, release_claim=True, end_run=True)
+    assert kb.get_task(conn, tid).status == "review"
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+@pytest.mark.parametrize("back", ["blocked", "blocked by its run"])
+def test_a_retry_after_a_wake_keeps_the_hand_off_that_names_nobody(conn, tmp_path, mode, back):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = kb.create_task(conn, title="t", assignee="reviewer-a")
+    board._review(conn, tid, reviewer="reviewer-a")
+    if back == "blocked by its run":
+        assert kb.claim_review_task(conn, tid)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.unblock_task(conn, tid)
+    assert conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='review_requested' AND "
+                        "json_extract(payload, '$.source')='lifecycle_entry_repair'", (tid,)).rowcount == 1
+    _crash_review(conn, tid)
+    assert [json.loads(e[0])["implementer"] for e in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,))] == [None]
+
+
+@pytest.mark.parametrize("mode,pruned", [
+    ("shadow", "wake"), ("on", "wake"),   # the hand-off event of the wake is gone
+    ("on", "all"),                        # the first one too: only the records tell
+])
+def test_a_review_retry_keeps_the_builder_named_while_the_review_waited(conn, tmp_path, caplog, mode, pruned):
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, tid, "builder-b")
+    rec.switch(tmp_path / ".hermes", reviews="off")
+    assert kb.assign_task(conn, tid, "builder-c") and kb.unblock_task(conn, tid)
+    first = conn.execute("SELECT min(id) FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,)).fetchone()[0]
+    assert conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='review_requested' AND id>=?",
+                        (tid, first + (pruned == "wake"))).rowcount == 1 + (pruned == "all")
+    _crash_review(conn, tid)
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    caplog.clear()
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "builder-c"
+    assert "field=assignment" not in caplog.text
+
+
 def _reopened_raw_review(conn):
     """A card whose last cycle has no implementer, reopened out of review."""
     tid = board._card(conn)

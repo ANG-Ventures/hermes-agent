@@ -12591,7 +12591,7 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     as in review again (2a08733c4d2a, 3ad3e981f866).
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
-    A card brought back to review keeps that answer: the trigger's ``review_requested`` of such a wake assigns nobody.
+    A review that goes on keeps that answer: the trigger's ``review_requested`` of a wake or a retry assigns nobody.
     ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read.
     ``stamp``: start at this event instead: ``(event, last_assignment_in_review, in review at the event)``."""
     rr, last_in_review, in_review = stamp or (conn.execute(
@@ -12611,8 +12611,8 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     ):
         kind = row["kind"]
         if kind == "review_requested":
+            last_in_review = last_in_review or not _krv.goes_on(conn, task_id, row, in_review)
             swaps, in_review = [], True
-            last_in_review = last_in_review or not _krv.brought_back(conn, task_id, row["id"])
             continue
         if kind == "assigned":
             last_in_review = in_review
