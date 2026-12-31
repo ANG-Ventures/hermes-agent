@@ -112,3 +112,58 @@ def test_a_next_runner_that_crashes_is_started_again_and_the_drain_is_left_alone
                             f"Path({str(done)!r}).touch()\ntime.sleep(1)\nsys.exit(78)")
     assert RunnerParent(command, _child_env(tmp_path)).run() == 78
     assert starts.read_text() == "xxx" and (tmp_path / "drained").exists()
+
+
+def _parent_knob(home, value):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(f"cron:\n  script_runner:\n    parent: {value}\n", encoding="utf-8")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = tmp_path / "home" / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home
+
+
+@pytest.mark.parametrize("value,parent", [
+    ("false", False), ("true", True), ("'false'", True), ("0", True), ("null", True), ("[", True)])
+def test_only_a_boolean_false_runs_the_runner_without_the_parent(home, monkeypatch, capfd, value, parent):
+    import hermes_cli.main as cli_main
+    from cron import script_runner
+
+    _parent_knob(home, value)
+    called = []
+    monkeypatch.setattr(cron_runner_parent.RunnerParent, "run", lambda self: called.append("parent") or 0)
+    monkeypatch.setattr(cron_runner_parent.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(script_runner, "main", lambda argv: called.append("runner") or 0)
+    monkeypatch.delenv(cron_runner_parent.LINK_ENV, raising=False)
+    monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner"])
+    assert _cli_rc(cli_main) in (0, None) and called == ["parent" if parent else "runner"]
+    assert "cron runner parent:" not in capfd.readouterr().err
+
+
+def test_a_drain_after_the_switch_is_off_starts_no_runner_and_ends_with_its_code(home, tmp_path, capfd):
+    """The knob is read at the drain, not at the parent's start."""
+    config = home / "config.yaml"
+    _parent_knob(home, "true")
+    off = (f"Path({str(config)!r}).write_text('cron: {{script_runner: {{parent: false}}}}')\n"
+           "link.draining()\ntime.sleep(1.5)\nsys.exit(7)")
+    command, starts = _fake(tmp_path, off, "sys.exit(1)")
+    assert RunnerParent(command, _child_env(home)).run() == 7
+    assert starts.read_text() == "x"
+    assert "no next runner" in capfd.readouterr().err
+
+
+def test_with_the_switch_off_an_older_drain_does_not_bring_a_runner_back(home, tmp_path, monkeypatch):
+    """The current runner ends while one from before the switch still finishes its scripts."""
+    monkeypatch.setattr(cron_runner_parent, "RESPAWN_S", 0.1)
+    config, second_ended = home / "config.yaml", tmp_path / "second"
+    _parent_knob(home, "true")
+    older = (f"link.draining()\nwhile not Path({str(second_ended)!r}).exists(): time.sleep(0.05)\n"
+             "time.sleep(2)")
+    second = (f"Path({str(config)!r}).write_text('cron: {{script_runner: {{parent: false}}}}')\n"
+              f"link.draining()\ntime.sleep(1)\nPath({str(second_ended)!r}).touch()\nsys.exit(7)")
+    command, starts = _fake(tmp_path, older, second, "sys.exit(1)")
+    assert RunnerParent(command, _child_env(home)).run() == 7
+    assert starts.read_text() == "xx"

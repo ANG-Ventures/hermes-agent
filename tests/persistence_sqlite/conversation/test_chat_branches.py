@@ -97,6 +97,37 @@ def test_no_write_of_a_branch_is_long_and_another_writer_gets_in_after_each_step
     assert len(got_in) >= (len(_rows(home, child)) - 1) // stepped_create._STEP_ROWS >= 1
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_one_claim_keeps_the_parents_files_from_the_first_step_to_the_last(home, monkeypatch, between, entry):
+    """And a branch whose parent is deleted meanwhile still has the file that a message not yet copied named."""
+    from persistence.sqlite.conversation import messages as repository
+    from session_retention import after_sessions_removed, finish_deletes
+    monkeypatch.setattr(repository, "parent_rows_kept", lambda *_a: pytest.fail("a second claim, by append_batch"))
+    (archive := home / "cache/spillover/own.txt").parent.mkdir(parents=True)
+    archive.write_text("the heron walked past")
+    source = seed_source(home, entry, [*_said(8), NewMessage(role="user", content=f"see <persisted-output> {archive}")])
+
+    def claims():
+        with closing(sqlite3.connect(home / "state.db")) as conn:
+            return [(key.partition(":")[2], value.split(" ", 1)[1]) for key, value in conn.execute(
+                "SELECT key, value FROM state_meta WHERE key GLOB 'create.rows.v1:*'")]
+
+    def delete_the_parent():
+        with open_persistence(profile_scope(home=home)) as store:
+            after_sessions_removed(store, home, store.sessions.delete(source, media_root=str(home / "media")), reason="delete")
+    seen = []
+    between.append(lambda: seen.append(claims()))
+    between.append(lambda: entry != "runtime" and len(seen) == 1 and delete_the_parent())
+    child = branch(home, entry, source)
+    assert seen == [[(child, source)]] * (len(_rows(home, child)) - 1)
+    assert claims() == []
+    with open_persistence(profile_scope(home=home)) as store:
+        assert (store.sessions.get(source) is None) == (entry != "runtime")
+        while finish_deletes(store) is False:
+            pass
+    assert archive.exists() and any(str(archive) in row["content"] for row in _rows(home, child))
+
+
 KILLED = """
     import os, signal, sys, time
     from pathlib import Path
@@ -286,3 +317,18 @@ def test_a_fork_boundary_that_could_not_be_written_is_written_at_the_next_prompt
     assert boundary() == history[-1]["_row_id"]
     assert len(calls) == 2
     assert [row["content"] for row in _rows(home, "seeded")] == ["hello", "hi"]
+
+
+def test_an_append_to_a_chat_that_is_still_being_copied_leaves_the_claim_of_the_copy(home, between):
+    """The chat has no row yet: the append is refused, and the copy goes on."""
+    source = seed_source(home, "tui", _said(8))
+    refused = []
+
+    def append():
+        with open_persistence(profile_scope(home=home)) as store, pytest.raises(Exception) as error:
+            store.messages.append_batch("child", _said(4), chunk_rows=2)
+        refused.append(error)
+    _once(between, append)
+    child = branch(home, "tui", source)
+    assert refused and _children(home, source) == [child]
+    _assert_sound(home, source, child)

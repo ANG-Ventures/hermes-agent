@@ -52,13 +52,17 @@ function noticeEnding(ctx: GatewayEventContext, cleared: AgentNoticePayload | un
   return scope === 'session' || scope === 'account' ? { owner: noticeOwner(ctx), scope } : undefined
 }
 
-/** Lifecycle text that announces the session left its selected model for a fallback. */
-export function isFallbackSwitchStatus(kind: string | undefined, text: string): boolean {
-  if (kind === 'fallback') {
-    return Boolean(text.trim())
-  }
+/** Status kinds that say which model or route answers: left the expected one, still off it, or back on it. */
+const ROUTE_STATUS_KINDS: ReadonlySet<string> = new Set(['fallback', 'route_change'])
 
-  return /model fallback|provider fallback|switched to fallback|switching to fallback/i.test(text)
+/** A finished switch as a backend without the `route_change` kind sends it. Newer ones never send it as `lifecycle`. */
+const OLDER_BACKEND_SWITCH = /^\S+ (?:model fallback|provider fallback|switched to fallback)\b/i
+
+/** A status that tells the user the answering model or route changed. */
+export function isRouteStatus(kind: string | undefined, text: string): boolean {
+  return ROUTE_STATUS_KINDS.has(kind ?? '')
+    ? Boolean(text.trim())
+    : kind === 'lifecycle' && OLDER_BACKEND_SWITCH.test(text)
 }
 
 /** The toast for a gateway `error`, raised only when the card can't fully say it: a session off
@@ -291,7 +295,7 @@ export function handleStatusEvent(ctx: GatewayEventContext): boolean {
       void refreshBackgroundProcesses(sessionId)
     } else if (sessionId && payload?.kind === 'goal') {
       applyGoalStatusText(sessionId, coerceGatewayText(payload?.text))
-    } else if (sessionId && isFallbackSwitchStatus(payload?.kind, coerceGatewayText(payload?.text))) {
+    } else if (sessionId && isRouteStatus(payload?.kind, coerceGatewayText(payload?.text))) {
       // A provider/model switch is durable: the TUI paints it on the status rail, but Desktop
       // used to swallow every non-compaction status.update, so the reply came from a different
       // model with no indication.

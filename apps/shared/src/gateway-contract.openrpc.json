@@ -59002,7 +59002,7 @@
     },
     {
       "name": "status.update",
-      "summary": "Transient status line (kind: status, lifecycle, compacting, goal, loop, heartbeat, process, \u2026).",
+      "summary": "Transient status line (kind: status, lifecycle, route_change, fallback, compacting, goal, loop, heartbeat, process, \u2026).",
       "params": [
         {
           "name": "payload",

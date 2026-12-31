@@ -40,6 +40,7 @@ from hermes_cli.kanban_output import (
 # ``_fmt_task_line`` / ``_task_to_dict`` are defined below, not imported: the fork
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
 # fields the handlers here render (FOLLOWUP: port into kanban_output, then import).
+from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
@@ -61,7 +62,7 @@ from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -3497,6 +3498,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
     return 0
 
 
+@ask_once()     # the label's check and the comment's proof ask the same
 def _cmd_comment(args: argparse.Namespace) -> int:
     """Append a comment, attributed to the session that invoked this CLI.
 
@@ -3540,8 +3542,6 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    from hermes_cli.kanban_identity import is_operator_label
-
     if claimed is not None and is_operator_label(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
@@ -3580,7 +3580,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
         from hermes_cli.kanban_live_comments import poster_receipt
 
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else ""))
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
     return 0
 
 
@@ -4374,7 +4374,7 @@ def _parse_wake_at(value: str) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_db_schedule import resolve_deadline
+    from hermes_cli.kanban_db_schedule import NothingWakes, resolve_deadline
 
     reason = _joined_words(args.reason)
     author = _profile_author()
@@ -4412,11 +4412,6 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 current is not None and current.status == "scheduled"
                 and wake_at is not None
             )
-            from hermes_cli.kanban_lifecycle_guards import has_event_gate
-            if wake_at is None and not (current and has_event_gate(current.body, conn, tid)):
-                failed.append(tid)
-                print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
-                continue
             # Provenance before the transition: scheduling ends the run.
             _run_id, _sess_ref = safe_comment_provenance(tid) if reason else (None, None)
 
@@ -4430,15 +4425,20 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                         run_id=_run_id, session_ref=_sess_ref,
                     )
 
-            if not already and not kb.SqliteRecordStore(conn).schedule_task(
-                tid,
-                reason=reason,
-                wait=getattr(args, "wait", None),
-                expected_run_id=_worker_run_id_for(tid),
-                wake_at=wake_at,
-            ):
+            why = ""
+            try:
+                parked = already or kb.SqliteRecordStore(conn).schedule_task(
+                    tid,
+                    reason=reason,
+                    wait=getattr(args, "wait", None),
+                    expected_run_id=_worker_run_id_for(tid),
+                    wake_at=wake_at,
+                )
+            except NothingWakes:
+                parked, why = False, ": needs --at, --now, --until or unblock_when: event:<name>"
+            if not parked:
                 failed.append(tid)
-                print(f"cannot schedule {tid}", file=sys.stderr)
+                print(f"cannot schedule {tid}{why}", file=sys.stderr)
                 continue
             if not already:
                 _status_comment()

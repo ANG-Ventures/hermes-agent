@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[일시 중지: 재시작 중 손실 · ↑ 선택, Ct
 canonical.queue.statusInputNotSaved: "입력 미저장"
 canonical.queue.unconfirmedPrefix: "[미확인 · Alt+K 재시도] "
 canonical.queue.unknownExecution: "실행 상태를 알 수 없어요 — 다시 시도하기 전에 Ctrl+X로 버리세요"
+canonical.queue.untypedNotRun: "텍스트로 보냈고 실행하지 않았어요: 여기서 직접 입력하지 않은 텍스트가 들어 있어요 — 실행하려면 입력란을 비우고 명령을 입력하세요"
 canonical.submit.admissionNotConfirmed: "접수가 확인되지 않았어요 — 입력은 유지돼요. Alt+K로 같은 ID로 다시 시도하세요"
 canonical.submit.busyTextOnly: "실행 중 수정은 텍스트만 받아요 — 이미지 입력은 유지돼요. /queue로 보내세요"
 canonical.submit.correction: "수정 {0}"

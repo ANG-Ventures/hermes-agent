@@ -82,7 +82,9 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
             raise AuthorityRefusal('not_found')
         revision = session['runtime_revision'] if session else 0
         if copy is not None and copy.claim is not None:
-            return commit(conn, session)  # a later write of a branch: the first one passed the fences below
+            # A later write of a branch: the first one passed the fences below. Not checked again, because every turn moves
+            # the revision and a busy chat could then never be branched.
+            return commit(conn, session)
         if revision != expected_revision:
             raise AuthorityRefusal('revision_conflict')
         if expected_generation is not None and (session is None or session['runtime_generation'] != expected_generation):

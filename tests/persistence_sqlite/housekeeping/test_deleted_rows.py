@@ -417,6 +417,145 @@ def test_what_the_context_engine_still_holds_goes_before_the_rows_are_all_gone(l
         assert _in_the_engine(lcm_home) == {"kept"} and _rows(store)["gone"] > 0
 
 
+# ── the files a deleted chat's messages point at ──────────────────────────────
+
+
+def _archive(home, name):
+    (path := home / "cache/spillover" / name).parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("the heron walked past")
+    return path
+
+
+def _points_at(*paths):
+    return "".join(f" <persisted-output> {path}" for path in paths)
+
+
+@pytest.fixture
+def slow_rows(monkeypatch):
+    """One message a call: the rows of a deleted chat stay for many ticks."""
+    import session_retention
+    monkeypatch.setattr(deleted_rows, "STEP_S", 0)
+    monkeypatch.setattr(session_retention, "CALLER_ROWS_BUDGET_S", 0)
+
+
+@pytest.mark.parametrize("delete", [_by_id, _in_bulk, _by_mutation])
+def test_the_files_of_a_deleted_chat_go_before_its_rows(store, tmp_path, monkeypatch, slow_rows, delete):
+    from gateway.session_ingress_media import native_inputs_root
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    own, shared = _archive(tmp_path, "own.txt"), _archive(tmp_path, "shared.txt")
+    (image := native_inputs_root() / ("a" * 64) / "heron.png").parent.mkdir(parents=True)
+    image.write_bytes(b"x")
+    store.messages.append("kept", NewMessage(role="user", content=f"see{_points_at(shared)}"))
+    _chat(store, "gone", "heron", tail=f"{_points_at(own, shared)} {image}")
+    store.admissions.record_retired_media([{"path": str(image), "sha256": "a" * 64, "size": 1}])  # as a retired admission leaves it
+    delete(store, tmp_path)
+    assert _rows(store)["gone"] >= 10 and store.maintenance.owed_deletes() == ()
+    assert not own.exists() and not image.exists() and shared.exists()
+    while store.maintenance.drop_deleted_rows(budget_s=60) is False:
+        pass
+    assert store.admissions.retired_candidates("spillover") == []  # the rows did not note them again: that costs a scan
+    _assert_whole(tmp_path)
+
+
+def test_the_next_tick_removes_the_files_a_killed_delete_did_not(store, tmp_path, slow_rows):
+    own = _archive(tmp_path, "own.txt")
+    _chat(store, "gone", "heron", tail=_points_at(own))
+    _delete(store, tmp_path)
+    assert own.exists() and finish_deletes(store, rows_budget_s=0) is False
+    assert not own.exists() and _rows(store)["gone"] >= 10
+
+
+def test_the_files_of_a_chat_that_took_the_id_again_stay(store, tmp_path):
+    own = _archive(tmp_path, "own.txt")
+    _chat(store, "gone", "heron")
+    removed = store.sessions.delete("gone", media_root=str(tmp_path / "media"))
+    assert store.maintenance.drop_deleted_rows(budget_s=60)
+    raw_holder(store)._execute_write(lambda conn: conn.execute("INSERT INTO sessions(id, source, started_at) VALUES('gone', 'api_server', 1)"))
+    store.messages.append("gone", NewMessage(role="user", content=_points_at(own)))
+    assert store.maintenance.retire_archives(removed) is False
+    after_sessions_removed(store, tmp_path, removed, reason="delete")
+    assert own.exists() and store.admissions.retired_candidates("spillover") == []
+
+
+@pytest.mark.parametrize("until", [60, -60])
+@pytest.mark.parametrize("written, copy_of", [("gone", ""), ("fork", "gone")])
+def test_the_files_of_a_chat_that_is_being_written_or_copied_stay(store, tmp_path, written, copy_of, until):
+    """Its rows carry a deleted chat's mark, and a claim is on them, which the writer of the chat or its copy can still renew."""
+    own = _archive(tmp_path, "own.txt")
+    _chat(store, "gone", "heron", tail=_points_at(own))
+    _delete(store, tmp_path)
+    raw_holder(store)._execute_write(lambda conn: conn.execute(
+        "INSERT INTO state_meta(key, value) VALUES(?, ?)", (f"create.rows.v1:{written}", f"{time.time() + until} {copy_of}")))
+    assert store.maintenance.retire_archives(["gone"])
+    assert store.admissions.retired_candidates("spillover") == []
+    assert len(list(store.messages.spillover_reference_rows())) == 12 and own.exists()
+
+
+def test_a_branch_keeps_the_files_of_messages_it_has_yet_to_copy_when_its_parent_is_deleted(store, tmp_path, monkeypatch, slow_rows):
+    from persistence.sqlite.conversation import messages as writes
+    own, other = _archive(tmp_path, "own.txt"), _archive(tmp_path, "other.txt")
+    said = [NewMessage(role="user", content=f"the heron {n}") for n in range(5)] + [NewMessage(role="user", content=_points_at(own))]
+    store.sessions.create(NewSession(session_id="gone", source="cli"))
+    store.messages.replace_transcript("gone", [*said, NewMessage(role="user", content=_points_at(other))], ReplaceMode.DESTRUCTIVE)
+    store.sessions.create(NewSession(session_id="branch", source="cli", parent_session_id="gone"))
+    append, chunks = writes._append_chunk, []
+
+    def then_deleted(*args, **kwargs):
+        written = append(*args, **kwargs)
+        chunks.append(written)
+        if len(chunks) == 1:
+            _by_id(store, tmp_path)
+        return written
+    monkeypatch.setattr(writes, "_append_chunk", then_deleted)
+    store.messages.append_batch("branch", said, chunk_rows=2)
+    assert chunks == [2, 2, 2] and _rows(store)["gone"] == 7 and own.exists()
+    while finish_deletes(store) is False:
+        pass
+    assert own.exists() and not other.exists() and _rows(store) == {"kept": 12, "branch": 6}
+    assert raw_holder(store)._read_all("SELECT key FROM state_meta WHERE key GLOB 'create.rows.*'") == []
+
+
+# ── a chat that goes without being deleted ────────────────────────────────────
+
+
+def _discard(store, home):
+    assert store.sessions.discard_unadmitted("gone", media_root=str(home / "media")) == ("gone",)
+
+
+def _leave(store, home):
+    from persistence_assembly import open_profile_repair
+    assert open_profile_repair(store.scope, read_only=False).delete_moved_session("gone")
+
+
+@pytest.mark.parametrize("remove", [_discard, _leave])
+def test_a_discarded_or_moved_chat_goes_in_short_writes_and_its_files_stay(store, tmp_path, monkeypatch, remove):
+    """The chat it was copied from, or the profile it is in now, names the same files."""
+    own = _archive(tmp_path, "own.txt")
+    _chat(store, "gone", "heron", tail=_points_at(own))
+    with monkeypatch.context() as patched:
+        patched.setattr(deleted_rows, "_steps", lambda *_a: (1, False))
+        remove(store, tmp_path)
+    rows = _rows(store)
+    assert sum(rows.values()) == 24  # none was deleted in the write itself
+    assert store.sessions.get("gone") is None and store.messages.count_all() == 12
+    assert store.messages.read_transcript("gone") == () and store.search.search_messages("heron", limit=5) == ()
+    if remove is _discard:  # the first prompt creates it again, and copies the whole seed
+        _chat(store, "gone", "heron", tail=_points_at(own))
+        assert store.maintenance.drop_deleted_rows(budget_s=60) and _rows(store) == {"kept": 12, "gone": 12}
+        remove(store, tmp_path)
+    finish_deletes(store)
+    assert _rows(store) == {"kept": 12} and own.exists() and store.admissions.retired_candidates("spillover") == []
+    _assert_whole(tmp_path)
+
+
+@pytest.mark.parametrize("remove", [_discard, _leave])
+def test_a_discarded_or_moved_chat_is_out_of_the_store_when_the_call_returns(store, tmp_path, remove):
+    _chat(store, "gone", "heron")
+    remove(store, tmp_path)
+    assert _rows(store) == {"kept": 12}
+    _assert_whole(tmp_path)
+
+
 # ── what stops a step ─────────────────────────────────────────────────────────
 
 
@@ -487,6 +626,33 @@ def test_no_step_runs_while_a_reader_keeps_a_long_log_from_being_emptied(store, 
         assert store.maintenance.drop_deleted_rows(budget_s=60) is False
         assert _rows(store)["gone"] == 12
     assert store.maintenance.drop_deleted_rows(budget_s=60) is True
+
+
+def test_no_step_runs_on_a_disk_that_is_nearly_full_but_the_first_ones(store, tmp_path, monkeypatch):
+    from persistence.sqlite.housekeeping import _index_scrub
+    monkeypatch.setattr(deleted_rows, "STEP_S", 0)
+    _chat(store, "gone", "heron", messages=2 * deleted_rows.CHECKPOINT_STEPS)
+    _chat(store, "small", "heron", messages=3)
+    for name in ("gone", "small"):
+        _delete(store, tmp_path, name)
+    with monkeypatch.context() as full:
+        full.setattr(_index_scrub.shutil, "disk_usage", lambda _path: SimpleNamespace(free=_index_scrub.FREE_BYTES_MIN - 1))
+        assert store.maintenance.drop_deleted_rows(budget_s=60) is False
+        assert "small" not in _rows(store) and _rows(store)["gone"] > deleted_rows.CHECKPOINT_STEPS
+    assert store.maintenance.drop_deleted_rows(budget_s=60) is True
+    _assert_whole(tmp_path)
+
+
+def test_a_moved_profile_home_leaves_the_text_of_a_deleted_chat_as_it_was_indexed(store, tmp_path):
+    """The rows leave the search indexes by their text: rewritten in between, they would leave other words than they took in."""
+    _chat(store, "gone", "heron", tail=" /homes/oldname/notes.txt")
+    store.messages.append("kept", NewMessage(role="user", content="see /homes/oldname/notes.txt"))
+    _delete(store, tmp_path)
+    assert store.profile_identity.rehome_paths({"/homes/oldname": "/homes/newname"}) == 1
+    assert "newname" in store.messages.read_transcript("kept")[-1].content
+    assert store.maintenance.drop_deleted_rows(budget_s=60)
+    _assert_whole(tmp_path)
+    _assert_whole(tmp_path, gone="oldname")
 
 
 def test_a_pass_that_ran_before_the_rows_went_is_due_again_after_them(store, tmp_path):

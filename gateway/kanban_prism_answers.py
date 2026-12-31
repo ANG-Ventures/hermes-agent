@@ -15,7 +15,7 @@ least one grammar line, and every open key is answered by its 12-hex key. False 
 key is unanswered or the text has no line. None when the round is unreadable (no home
 script, rc != 0, unknown state): the caller then surfaces.
 
-``finding_heads`` says at which heads of ONE PR Prism raised the findings the text answers
+``names_finding`` says whether the text answers a finding Prism raised on ONE PR
 (``scripts/prism-finding.py``), for a caller that must not count another PR's key (t_d9a2ed30).
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +87,12 @@ def answered_idents(texts: Iterable[Any]) -> Optional[set]:
     return out
 
 
-def finding_heads(repo: str, pr: int, idents: Iterable[str]) -> Iterator[set]:
-    """For each of ``idents`` that is a Prism finding of ``repo#pr``: the head shas it was raised at.
-    An unknown or unreadable one, and another PR's, yields nothing."""
+def names_finding(repo: str, pr: int, idents: Iterable[str]) -> bool:
+    """True when one of ``idents`` is a Prism finding of ``repo#pr``, raised at any head.
+    An unknown or unreadable one, and another PR's, does not count."""
     script = _scripts() / "prism-finding.py"
     if not script.is_file():
-        return
+        return False
     deadline = time.monotonic() + LOOKUP_BUDGET_S
     for ident in sorted(idents):
         try:
@@ -104,9 +104,9 @@ def finding_heads(repo: str, pr: int, idents: Iterable[str]) -> Iterator[set]:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             logger.debug("kanban prism answers: finding %s unread (%s)", ident, exc)
             continue
-        for e in entries:
-            if str(e.get("repo") or "").lower() == repo.lower() and e.get("pr") == int(pr):
-                yield {str(h.get("head") or "").lower() for h in e.get("heads") or []}
+        if any(str(e.get("repo") or "").lower() == repo.lower() and e.get("pr") == int(pr) for e in entries):
+            return True
+    return False
 
 
 def _default_open_keys(repo: str, pr: int, head: str, card: str) -> Optional[list]:
