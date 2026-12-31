@@ -119,6 +119,32 @@ def test_a_lone_surrogate_never_loses_the_claim(env):
     json.dumps(claim, ensure_ascii=False).encode("utf-8")   # what the owed_wakes row is written as
 
 
+def test_a_lone_surrogate_in_a_label_alone_never_loses_the_claim(env):
+    # Prism 04571096f603, second round: the label of a nested object is a string of its own
+    _, claim = _surface(env, summary="stopped", evidence=[], **{"\ud800": {"status": "HOLD"}})
+    assert claim["surfaced_text"] == ["stopped", "\\ud800", "status: HOLD"]
+    json.dumps(claim, ensure_ascii=False).encode("utf-8")
+
+
+def test_a_deep_verdict_never_loses_the_claim(env):
+    # Prism c7edb1b8fea6: json reads this depth, a recursive walk does not
+    deep = "HOLD"
+    for _ in range(600):
+        deep = {"k": deep}
+    _, claim = _surface(env, summary="stopped", evidence=[], details=deep)
+    assert claim["surfaced_text"] == ["stopped", "details", *["k"] * 599, "k: HOLD"]
+
+
+def test_the_walk_stops_at_the_bound(monkeypatch):
+    # Prism d7aa1da9fdb6, second round: a long label times many values is not built only to be thrown away
+    built = []
+    said = land_note._said
+    monkeypatch.setattr(land_note, "_said", lambda *a: (built.append(t) or t for t in said(*a)))
+    body = json.dumps({"action": "surface", "summary": "ok", "evidence": [], "n" * 8000: ["1"] * 8000})
+    message = f"<<<BOOMERANG-VERDICT nonce=ab12>>>\n{body}\n<<<END-VERDICT>>>"
+    assert land_note.surfaced_text("surface", message, "del-1") is None and len(built) == 2
+
+
 def test_a_key_written_twice_is_kept_twice():
     message = ('<<<BOOMERANG-VERDICT nonce=ab12>>>\n{"action": "surface", "summary": "HOLD", "summary": "ok", '
                '"evidence": []}\n<<<END-VERDICT>>>')

@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Optional
+from itertools import chain
+from typing import Any, Iterator, Optional
 
 #: The most characters of child text one claim keeps. A longer text is left out whole, never cut: the gate then treats the
 #: note as cut, as it does for a claim of an older gateway.
@@ -63,17 +64,24 @@ def is_whole(verdict: dict, comment: str, message: str, delegation_id: str) -> b
             and not verdict.get("evidence") and not verdict.get("findings"))
 
 
-def _said(value: Any, name: str = "") -> list[str]:
+def _said(value: Any, name: str = "") -> Iterator[str]:
     """Every value in a verdict value, one string each, under its own key (``name: value``). Two values are never joined:
-    ``["send", "back"]`` is no send-back (Prism 04571096f603). A pair of the block is a tuple (``_split``)."""
-    if isinstance(value, tuple):
-        return ([name] if name else []) + _said(value[1], value[0])
-    if isinstance(value, list) and value:
-        return [text for item in value for text in _said(item, name)]
-    text = "" if value is None or value == [] else str(value).strip()
-    # A lone surrogate stays escaped: stored as is, the claim and its handback would be lost (Prism d7aa1da9fdb6).
-    text = (f"{name}: {text}" if name and text else name or text).encode("utf-8", "backslashreplace").decode("utf-8")
-    return [text] if text.strip() else []
+    ``["send", "back"]`` is no send-back (Prism 04571096f603). A pair of the block is a tuple (``_split``); the key it sits
+    under is a string of its own. No recursion: json reads deeper than a recursive walk can go (Prism c7edb1b8fea6)."""
+    todo = [(value, name)]
+    while todo:
+        value, name = todo.pop()
+        if isinstance(value, list) and value:
+            todo += [(item, name) for item in reversed(value)]
+            continue
+        if isinstance(value, tuple):
+            todo.append((value[1], value[0].strip()))
+            value = None
+        text = "" if value is None or value == [] else str(value).strip()
+        text = f"{name}: {text}" if name and text else name or text
+        if text:
+            # A lone surrogate stays escaped: stored as is, the claim and its handback would be lost (Prism d7aa1da9fdb6).
+            yield text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def surfaced_text(action: str, message: str, delegation_id: str) -> Optional[list[str]]:
@@ -82,13 +90,16 @@ def surfaced_text(action: str, message: str, delegation_id: str) -> Optional[lis
     reader never joins words of two values into a phrase nobody wrote. None when it is longer than ``SURFACED_TEXT_MAX``. ``message`` has passed
     ``parse_verdict``."""
     pairs, outside = _split(message, delegation_id)
-    said = []
-    for key, value in sorted(pairs, key=lambda pair: pair[0] != "summary"):   # stable: the summary first
-        if key == "action" and value == action:
-            continue
-        said += _said(value, "" if key in ("summary", "evidence", "findings") else key)
-    said += _said(outside)
-    return said if said and sum(map(len, said)) <= SURFACED_TEXT_MAX else None
+    parts = [(value, "" if key in ("summary", "evidence", "findings") else key.strip())
+             for key, value in sorted(pairs, key=lambda pair: pair[0] != "summary")   # stable: the summary first
+             if key != "action" or value != action]
+    said, size = [], 0
+    for text in chain.from_iterable(_said(*part) for part in [*parts, (outside, "")]):
+        said.append(text)
+        size += len(text)
+        if size > SURFACED_TEXT_MAX:   # stop here: a long key over many values is large only once it is written out
+            return None
+    return said or None
 
 
 def text_field(entry: dict, result: dict, message: Any) -> dict[str, Any]:
