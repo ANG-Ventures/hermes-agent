@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state import gc_hold
 from persistence.sqlite._state.gc_hold import automatic_collection_held
 
 
@@ -62,6 +63,25 @@ def test_overlapping_writes_and_a_failed_one_leave_collection_on(db, collections
         with pytest.raises(ValueError):
             db._execute_write(fail)
         assert not gc.isenabled()  # the outer hold is still open
+    assert gc.isenabled()
+
+
+def test_writes_that_overlap_without_a_gap_do_not_keep_collection_off(collections, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(gc_hold.time, "monotonic", lambda: clock[0])
+    first, second, third, later = (automatic_collection_held() for _ in range(4))
+    first.__enter__()
+    clock[0] += gc_hold.MAX_OFF_S / 2
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert not gc.isenabled()
+    clock[0] += gc_hold.MAX_OFF_S
+    third.__enter__()
+    assert gc.isenabled()
+    second.__exit__(None, None, None)
+    third.__exit__(None, None, None)
+    with later:
+        assert not gc.isenabled()  # the overlap ended: the next write holds collection off again
     assert gc.isenabled()
 
 

@@ -4,6 +4,7 @@ A full collection stops every thread of the process. On a large gateway heap tha
 write transaction the lock stays held for all of it, so every other process waits too (t_ab37987a: on 2026-12-31 all 32
 ``_append_chunk`` holds of 5 s and more were one such pause each). A collection that falls due inside a hold runs right
 after it instead: the counters keep counting while collection is off. An explicit ``gc.collect()`` is not affected.
+Writes of several stores can overlap without a gap, so collection is off for at most about ``MAX_OFF_S`` at a time.
 """
 
 from __future__ import annotations
@@ -11,40 +12,47 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Optional
+
+MAX_OFF_S = 10.0  # then the next write turns collection on again, until no write is open
 
 _lock = threading.Lock()
 _holds = 0
-_turned_off = False  # by this module: a process that runs with collection off keeps it off
+_off_since: Optional[float] = None  # turned off by this module: a process that runs with collection off keeps it off
 
 
 @contextmanager
 def automatic_collection_held() -> Generator[None, None, None]:
     """Automatic collection is off inside the block, in every thread; blocks of several stores may overlap."""
-    global _holds, _turned_off
+    global _holds, _off_since
     with _lock:
         _holds += 1
         if _holds == 1 and gc.isenabled():
             gc.disable()
-            _turned_off = True
+            _off_since = time.monotonic()
+        elif _off_since is not None and time.monotonic() - _off_since > MAX_OFF_S:
+            _off_since = None
+            gc.enable()
     try:
         yield
     finally:
         with _lock:
             _holds -= 1
-            if _holds == 0 and _turned_off:
-                _turned_off = False
+            if _holds == 0 and _off_since is not None:
+                _off_since = None
                 gc.enable()
 
 
 def _reset_after_fork() -> None:
     """The holds of the parent's other threads do not exist in the child."""
-    global _lock, _holds, _turned_off
+    global _lock, _holds, _off_since
     _lock = threading.Lock()
-    if _turned_off:
+    if _off_since is not None:
         gc.enable()
-    _holds, _turned_off = 0, False
+    _holds, _off_since = 0, None
 
 
 if hasattr(os, "register_at_fork"):  # POSIX only
