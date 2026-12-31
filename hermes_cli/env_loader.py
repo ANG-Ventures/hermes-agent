@@ -1451,9 +1451,9 @@ def load_hermes_dotenv(
     # apply_onepassword_secrets() even in cron with no shell state; gitignored so the token never enters
     # the committed .env. override=False lets a systemd `EnvironmentFile=-…/.op.env` token win.
     op_env = home_path / ".op.env"
-    if not elsewhere and op_env.exists() and not os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
-        if _load_user_dotenv(op_env, load_pass=load_pass, override=False):
-            note_dotenv_values(op_env, load_env_file(op_env))
+    if not elsewhere and op_env.exists():
+        if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") or _load_user_dotenv(op_env, load_pass=load_pass, override=False):
+            note_dotenv_values(op_env, load_env_file(op_env))  # skipped or not: a launcher may have passed them in
 
     if project_env_path and project_env_path.exists():
         _load_dotenv_with_fallback(project_env_path, override=not has_user_env, load_pass=load_pass)

@@ -473,11 +473,17 @@ def test_reload_keeps_the_shell_value_given_back_after_a_move_to_inheritance(roo
     assert "OPENROUTER_API_KEY" not in env
 
 
-def test_reload_never_gives_back_a_line_deleted_from_the_profiles_op_env(root, monkeypatch):
-    home = _profile(root, "a", "[OPENROUTER_API_KEY]")
+@pytest.mark.parametrize("token", [False, True])  # with the launcher's token set, the load skips .op.env
+def test_reload_never_gives_back_a_line_deleted_from_the_profiles_op_env(root, monkeypatch, token):
+    home = _profile(root, "a", "[OPENROUTER_API_KEY]", "OPENROUTER_API_KEY=local\n" if token else "")
     (home / ".op.env").write_text("OPENROUTER_API_KEY=old\n")
     monkeypatch.setenv("OPENROUTER_API_KEY", "old")  # from a parent's load of that line
+    monkeypatch.setattr(env_loader, "_PROCESS_START_ENV", {"OPENROUTER_API_KEY": "old"})
+    if token:
+        monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "launcher")
     env = _load(home, monkeypatch)
+    reload_env()
+    (home / ".env").write_text("")
     (home / ".op.env").write_text("")
     reload_env()
     assert env["OPENROUTER_API_KEY"] == "root-or"
