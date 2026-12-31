@@ -459,6 +459,7 @@ def mark_merged(target: Any, *others: Any) -> None:
     event keeps its own record."""
     target._written = written.merged(target, others)
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
+        target._messages = tuple(m for e in (target, *others) for m in _messages(e))
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
         for files in ("_followup_files", "_update_files", "_spooled_updates"):
@@ -568,6 +569,29 @@ def _senders(event: Any) -> tuple:
     if name is None and sender_id is not None and sender_id == getattr(source, "user_id", None):
         name = getattr(source, "user_name", None) or None
     return (_sender(source, sender_id, name),)
+
+
+def _messages(event: Any) -> tuple:
+    """``(message id, whether it has words)`` of each platform message *event* holds, in order. One without an id counts
+    too: ``(None, True)`` in front says that the batch lost its list and its own id may be any of them."""
+    if batch := getattr(event, "_messages", None):
+        return tuple(map(tuple, batch))   # lists when the event was replayed after a restart
+    message_id, text = getattr(event, "message_id", None), getattr(event, "text", None)
+    own = (None if message_id is None else str(message_id), bool(isinstance(text, str) and text.strip()))
+    return ((None, True), own) if getattr(event, "inbound_merged", False) else (own,)
+
+
+def turn_message(api: Any, source: Any, message_id: Any) -> Optional[dict[str, Any]]:
+    """The chat messages that opened the turn this context runs, for memory provenance only: ``{"platform", "chat_id",
+    "messages"}`` (``_messages``). None for a turn that no message of a chat opened. *message_id* is the turn's own; an
+    event with another id is not this turn's."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    event = _SESSION_TURN_EVENT.get()
+    if api is not None or message_id is None or getattr(event, "internal", False):
+        return None
+    mine = event is not None and str(getattr(event, "message_id", None)) == str(message_id)
+    return {"platform": getattr(source.platform, "value", source.platform), "chat_id": source.chat_id,
+            "messages": _messages(event) if mine else ((str(message_id), True),)}
 
 
 def _sender(source: Any, sender_id: Any, name: Any) -> tuple:

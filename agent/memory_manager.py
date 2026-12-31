@@ -653,7 +653,8 @@ class MemoryManager:
                  turn_author: Optional[dict[str, Any]] = None,
                  turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
                  turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None,
-                 turn_labelled: Optional[bool] = None, turn_uncounted: Optional[bool] = None) -> None:
+                 turn_labelled: Optional[bool] = None, turn_uncounted: Optional[bool] = None,
+                 turn_message: Optional[dict[str, Any]] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
@@ -661,7 +662,8 @@ class MemoryManager:
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
         runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
-        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``:
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them, as does ``turn_message``
+        (``gateway.inbound_record.turn_message``: the chat messages the user side came from). ``turn_labelled``:
         whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
         ``turn_uncounted``: ``note_turn``.
 
@@ -689,7 +691,8 @@ class MemoryManager:
             clean_user_content, assistant_content, turn_author, turn_speakers = _redact_for_provider(
                 clean_user_content, assistant_content, unsent=messages, labels=labels)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
-                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared}
+                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared,
+                           "turn_message": turn_message}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: dict[str, Any] = {"session_id": session_id}

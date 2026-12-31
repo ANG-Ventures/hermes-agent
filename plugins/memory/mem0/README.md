@@ -126,6 +126,19 @@ can still write with another client. The store logs every search under the profi
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
 
+### Which message a fact came from
+
+Every fact captured from a turn that a Discord, Telegram or Matrix message opened keeps that message in its metadata (with
+`capture_provenance`, and always on Hindsight): `source_platform`, `source_chat_id`, `source_message_id`. The store writes several
+facts from one turn and does not say which message each is from, so `source_message_rule` says how the id was picked: `only` (the
+turn holds one message), `only_with_words` (one of several has text), `first` (the first of several, or of a turn corrected while
+it ran), `one_of_several` (a restart lost their order). With several, `source_message_ids` holds every known id. An automatic
+notice, a cron job, an API request and a text typed in a Desktop client name no message.
+
+| key | default | |
+|---|---|---|
+| `show_source_message` | `false` | `true`: the automatic recall shows `- <fact> [captured from Discord <id>]` (`Telegram msg <n>`, `matrix:<event id>`; `, one of several messages` after an id that may not be the one), `memory_search` adds the same as `captured_from`. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. `supersedes` takes a line with or without it |
+
 ### Whose words a captured turn holds
 
 | key | default | |

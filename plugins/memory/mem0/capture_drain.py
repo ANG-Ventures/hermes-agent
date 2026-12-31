@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 # Provenance metadata on auto-captured facts (capture_provenance switch): source_session_id (the
 # agent session of the turn), source_turn_at (ISO-8601 UTC, when the turn's own user message arrived)
 # and source_turn_at_defaulted (True when that time was unknown and sync time was used).
-PROVENANCE_KEYS = ("source_session_id", "source_turn_at", "source_turn_at_defaulted")
+# and the chat message the turn came from (source_message.metadata).
+PROVENANCE_KEYS = ("source_session_id", "source_turn_at", "source_turn_at_defaulted", "source_platform", "source_chat_id",
+                   "source_message_id", "source_message_rule", "source_message_ids")
 
 try:
     from .window import drain_paused as _drain_paused

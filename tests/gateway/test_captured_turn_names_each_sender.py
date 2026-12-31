@@ -112,7 +112,7 @@ def documents(monkeypatch, tmp_path, request):
                 event=event, source=event.source, history=[], session_key=KEY, session_id="s")
             with scoped_turn_actor(event, turn):
                 await runner._run_agent(message=text, context_prompt="", history=[], source=event.source,
-                                        session_id="s", session_key=KEY)
+                                        session_id="s", session_key=KEY, inbound_message_id=event.message_id)
             if after:
                 after, done = None, after(adapter)
                 if inspect.isawaitable(done):
