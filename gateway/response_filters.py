@@ -448,21 +448,23 @@ def _producer_card(event: Any) -> dict:
     return {}
 
 
-def display_metadata_for_event(event: Any, runner: Any = None) -> dict:
+def display_metadata_for_event(event: Any, runner: Any = None, turn: Any = "") -> dict:
     """``{"display_text": ...}`` for an internal event whose producer named an async-result card, plus the
     ``title_preview`` (titler-only) and quote a canonical admission committed for this exact event. Card numbers in
-    them are masked as in the row's content; a caller outside the turn's profile scope names the *runner*."""
+    them are masked as in the row's content; a caller outside the turn's profile scope names the *runner*. *turn*: the
+    text the turn runs with, which can show a number *event* does not (an attached file)."""
     from gateway.inbound_record import event_words
     from gateway.session_display import admission_display, row_display
     hide = partial(event_words, event=event, runner=runner)
-    return {**{name: hide(text) for name, text in _producer_card(event).items()}, **row_display(admission_display(event), hide)}
+    return {**{name: hide(text, turn=turn) for name, text in _producer_card(event).items()},
+            **row_display(admission_display(event), hide, turn)}
 
 
-def persisted_user_metadata_for_event(event: Any, runner: Any = None) -> dict:
+def persisted_user_metadata_for_event(event: Any, runner: Any = None, turn: Any = "") -> dict:
     """The user row's display metadata: ``display_metadata_for_event`` plus the canonical admission's
     ``submission_id``, which lets a client match a send whose ack it never received to its stored row."""
     from gateway.session_display import admission_submission
-    return {**display_metadata_for_event(event, runner), **admission_submission(event)}
+    return {**display_metadata_for_event(event, runner, turn), **admission_submission(event)}
 
 
 def is_machinery_display_kind(display_kind: Any) -> bool:

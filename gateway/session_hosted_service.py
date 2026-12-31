@@ -294,7 +294,7 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
         """Reconstruct the private producer from durable task state before claim."""
         import json
         from gateway.hosted_room_driver import list_tasks
-        from gateway.session_hosted_attachments import committed_submission_payload
+        from gateway.session_hosted_attachments import committed_submission_payload, is_committed
         from tui_gateway.hosted_room_driver import HostedRoomBinding
         try:
             if not row['request_id'].startswith('hosted:'):
@@ -325,7 +325,8 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
             except AuthorityRefusal as exc:
                 raise AuthorityRefusal('permission_denied') from exc
             if (getattr(rpc, 'ref', None) != ref
-                    or row['payload'] != committed_submission_payload(rpc, task['payload']['prompt'], task['payload'].get('attachments'))):
+                    or not is_committed(row['payload'], committed_submission_payload(
+                        rpc, task['payload']['prompt'], task['payload'].get('attachments')))):
                 raise ValueError('changed hosted binding')
             retired = attempt_retired(task, generation)
             # A retired attempt still needs a seated, served member: only the attempt check is skipped.

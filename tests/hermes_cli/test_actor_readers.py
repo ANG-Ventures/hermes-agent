@@ -198,8 +198,8 @@ def ruled_board(*comments, slug="default"):
     db.row_factory = sqlite3.Row
     db.executescript("CREATE TABLE tasks(id, status, assignee); CREATE TABLE task_events(id,task_id,kind,payload);"
                      "CREATE TABLE task_comments(id INTEGER PRIMARY KEY,task_id,author,actor_proof);"
-                     "CREATE TABLE board_identity(slug);")
-    db.execute("INSERT INTO board_identity VALUES (?)", (slug,))
+                     "CREATE TABLE board_identity(slug, stamps_from);")
+    db.execute("INSERT INTO board_identity VALUES (?, NULL)", (slug,))
     for parent, author, proof in comments:
         db.execute("INSERT INTO tasks SELECT ?,'triage','coder' WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)",
                    (parent, parent))
@@ -217,8 +217,8 @@ def test_a_ruling_from_before_the_switch_still_counts(home, monkeypatch):
             return policy.find_ruled_parent(conn, [tid]) is not None
 
         before, after, proven = (kb.create_task(conn, title=t, triage=True) for t in ("before", "after", "proven"))
-        rec.switch(home, actors="off")
-        kb.add_comment(conn, before, "default", "go")
+        with rec.older_build():
+            kb.add_comment(conn, before, "default", "go")
         rec.switch(home, actors="on")
         kanban_actors.backfill(conn, apply=True)
         kb.add_comment(conn, after, "default", "go")
@@ -241,7 +241,8 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
 
         before, after = asked("before"), asked("after")
         rec.switch(home, actors="off")
-        kb.add_comment(conn, before, "default", "APOLLO RULED: A")
+        with rec.older_build():
+            kb.add_comment(conn, before, "default", "APOLLO RULED: A")
         assert kb._ruled_since_block(conn, before)
         rec.switch(home, actors="on")
         kanban_actors.backfill(conn, apply=True)
@@ -260,44 +261,109 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
         assert not kb._ruled_since_block(conn, before)
 
 
-@pytest.mark.parametrize("outage", ["gone", "records: [", "records: []", "one failed read"])
-def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, monkeypatch, outage):
-    """Prism 4ec11789ed44, c24022210441, 3944fed65729: the switch reads off then, and with no stamp the comment read as
-    one from before it."""
+def ask(conn, author, **how):
+    """A card blocked on a question, answered by ``author``."""
+    tid = kb.create_task(conn, title="ask", assignee="coder")
+    assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
+    kb.add_comment(conn, tid, author, "APOLLO RULED: A", **how)
+    return tid
+
+
+def counts(conn, tid):
+    """Whether each reader takes the card's comment for a ruling."""
+    return bool(policy.find_ruled_parent(conn, [tid])), kb._ruled_since_block(conn, tid)
+
+
+@pytest.fixture
+def unproven(monkeypatch):
+    monkeypatch.setattr(kanban_actors, "_KEPT", {})
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "absent")
+    monkeypatch.setattr(ident, "_runs_under_operator_gateway", lambda name: False)
+
+
+@pytest.mark.parametrize("config", ["records: {actors: 'off'}", "gone", "records: [", "records: []", "- records", "[]",
+                                    "records", "0", "null", ""])
+def test_a_ruling_written_in_a_rollback_or_a_config_outage_needs_proof(home, monkeypatch, unproven, config):
+    """Prism a38f59802166, 4ec11789ed44, c24022210441, b7f93d688455. The row alone tells it from an old one, also on a
+    board whose switch was never on."""
+    path = home / "config.yaml"
     kb.init_db()
     with kb.connect_closing() as conn:
-        def answered(**how):
-            tid = kb.create_task(conn, title="ask", assignee="coder")
-            assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
-            kb.add_comment(conn, tid, "default", "APOLLO RULED: A", **how)
-            return tid
+        with rec.older_build():
+            old = ask(conn, "ace")
+        path.unlink() if config == "gone" else path.write_text(config)
+        terminal, dashboard = ask(conn, "ace"), ask(conn, "default", unproven_author=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(kb, "_operator_token_state", lambda: "ok")
+            proven = ask(conn, "default")
+        # Off: the name is still the rule, for each of them.
+        assert [counts(conn, tid) for tid in (old, terminal, dashboard, proven)] == [(True, True)] * 4
+        rec.switch(home, actors="on")
+        assert [counts(conn, tid) for tid in (old, terminal, dashboard, proven)] == [
+            (True, True), (False, False), (False, False), (True, True)]
 
-        config = home / "config.yaml"
-        written = config.read_text()
-        if outage == "gone":
-            config.unlink()
-        elif outage == "one failed read":
-            read, stamp = record_switch._board_owner_config, kanban_actors.stamp_comment
 
-            def torn(path):
-                monkeypatch.setattr(record_switch, "_board_owner_config", read)
-                raise OSError("torn read")
+def test_a_later_comment_without_a_stamp_is_not_an_old_one(home, unproven):
+    """Its stamp failed, or a gateway on an older build wrote it."""
+    rec.switch(home, actors="off")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        with rec.older_build():
+            old = ask(conn, "ace")
+        kb.add_comment(conn, old, "coder", "the first stamped one")
+        with rec.older_build():
+            later = ask(conn, "ace")
+        rec.switch(home, actors="on")
+        assert counts(conn, old) == (True, True) and counts(conn, later) == (False, False)
 
-            def stamp_during_it(*args, **how):
-                monkeypatch.setattr(kanban_actors, "stamp_comment", stamp)
-                monkeypatch.setattr(record_switch, "_board_owner_config", torn)
-                record_switch._CACHE.clear()
-                stamp(*args, **how)
 
-            monkeypatch.setattr(kanban_actors, "stamp_comment", stamp_during_it)
-        else:
-            config.write_text(outage)
-        during = answered(unproven_author=True)
-        rec.switch(home, actors="off")
-        before = answered(unproven_author=True)  # switched off on purpose: the label is still the rule
-        config.write_text(written)
-        assert not kb._ruled_since_block(conn, during) and policy.find_ruled_parent(conn, [during]) is None
-        assert kb._ruled_since_block(conn, before)
+@pytest.mark.parametrize("stamped", [True, False])
+def test_a_board_that_was_already_stamped_keeps_its_boundary_on_upgrade(home, unproven, stamped):
+    """Prism fab873db33fe: shadow, then off, both on a build that did not stamp in off and had no ``stamps_from``."""
+    rec.switch(home, actors="off")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        with rec.older_build():
+            before = ask(conn, "ace")
+        if stamped:
+            kb.add_comment(conn, before, "coder", "note")
+        with rec.older_build():
+            during = ask(conn, "ace")
+        conn.execute("ALTER TABLE board_identity DROP COLUMN stamps_from")
+    kb._INITIALIZED_PATHS.clear()
+    rec.switch(home, actors="on")
+    with kb.connect_closing() as conn:
+        kb.add_comment(conn, before, "coder", "the first note on the new build")
+        assert counts(conn, before) == (True, True) and counts(conn, during) == (not stamped,) * 2
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("surface", ["gateway slash", "browser", "terminal"])
+def test_a_recorded_ruling_needs_the_stamp_of_its_comment(home, monkeypatch, surface, mode):
+    """Prism 79b528f43ff7: the decision row has the proof of the process, which a person in a chat borrows."""
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "ok")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    rec.switch(home, actors="off", decisions="on")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        with monkeypatch.context() as patch:
+            if surface == "browser":
+                patch.setenv(kanban_actors.WEB_CHAT_ENV, "1")
+            elif surface == "gateway slash":
+                patch.setattr(kb, "_process_is_gateway", lambda: True)
+            hand_typed = kb.HAND_TYPED_SLASH.set(surface == "gateway slash")
+            try:
+                tid = ask(conn, "default")
+            finally:
+                kb.HAND_TYPED_SLASH.reset(hand_typed)
+        assert [r[0] for r in conn.execute("SELECT proof FROM decisions WHERE task_id=?", (tid,))] == ["operator"]
+        rec.switch(home, actors=mode, decisions="on")
+        assert kb._ruled_since_block(conn, tid) == (mode != "on" or surface == "terminal")
+        if mode == "on":    # an unproven later line neither answers nor hides the proven one
+            kb.add_comment(conn, tid, "default", "APOLLO RULED: B", unproven_author=True)
+            assert kb._ruled_since_block(conn, tid) == (surface == "terminal")
 
 
 def test_an_imported_board_brings_no_ruling(home):
@@ -307,7 +373,8 @@ def test_an_imported_board_brings_no_ruling(home):
     kb.init_db()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="ruled at home", triage=True)
-        kb.add_comment(conn, tid, "default", "go")
+        with rec.older_build():
+            kb.add_comment(conn, tid, "default", "go")
     target = transfer.import_board(transfer.export_board("default", str(home / "export"))["archive"])["board"]
     rec.switch(home, actors="on")
     with kb.connect_closing() as own, kb.connect_closing(board=target) as copy:
@@ -491,6 +558,19 @@ def test_a_childs_note_on_another_card_wakes_its_owner(home, monkeypatch):
         for mode in ("off", "shadow", "on"):
             assert not owner_wake.machine_comment(
                 "coder (subagent)", "another-session", conn=conn, task_id=tid, comment_id=cid, mode=mode)
+
+
+def test_a_note_by_a_child_of_a_machine_wakes_the_owner(home):
+    """Prism 764a11af9dca: ``kanban (subagent)`` is not the kernel's own note."""
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="parked")
+        for author, quiet in (("kanban (subagent)", False), ("[grant:g-0123456789abcdef] kanban (subagent)", False),
+                              ("unverified:kanban (subagent)", True), ("kanban", True)):
+            cid = kb.add_comment(conn, tid, author, "note")
+            assert conn.execute("SELECT actor_kind FROM task_comments WHERE id=?", (cid,)).fetchone()[0] == "automation"
+            assert [owner_wake.machine_comment(author, "another-session", conn=conn, task_id=tid, comment_id=cid, mode=mode)
+                    for mode in ("off", "shadow", "on")] == [quiet] * 3, author
 
 
 def stamped_comment(conn, author, kind, proof, run_id=None):

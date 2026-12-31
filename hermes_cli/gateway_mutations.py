@@ -1,7 +1,7 @@
 """Prepared native controls retain their identity across ambiguous RPC replies."""
 import json
 import uuid
-from hermes_cli.gateway_client import COMPRESS_RPC_TIMEOUT, GatewayClientError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, COMPRESS_RPC_TIMEOUT, GatewayClientError
 
 
 class PreparedMutations:
@@ -37,10 +37,10 @@ class PreparedMutations:
         entry = self.pending[key]
         while 'result' not in entry:
             try:
-                # A compression answers after its summary + commit; the default budget would report
-                # a timeout while the owner (which shields the mutation) still commits it.
-                budget = {'_timeout': COMPRESS_RPC_TIMEOUT} if operation == 'compress' else {}
-                entry['result'] = await client.rpc('session.mutate', **budget, **entry['params'])
+                # A compression answers after its summary + commit, a branch after its copy; the default budget
+                # would report a timeout while the owner (which shields the mutation) still commits it.
+                budget = {'compress': COMPRESS_RPC_TIMEOUT, 'branch': BRANCH_RPC_TIMEOUT}.get(operation)
+                entry['result'] = await client.rpc('session.mutate', **({'_timeout': budget} if budget else {}), **entry['params'])
             except GatewayClientError as exc:
                 # A disconnect is not a definitive authority refusal. Preserve
                 # the tuple; never refresh its preconditions behind the user.

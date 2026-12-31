@@ -2052,6 +2052,7 @@ Subcommands:
 | `import [path] [--from claude-code\|codex]` | Import a Claude Code or Codex CLI session into Hermes. |
 | `stats` | Show session-store statistics. |
 | `rename <session-id> <title>` | Set or change a session title. |
+| `set-model [<session>...]` | Move many live chats of the running gateway to another model, lane or seat at once, and back. See [Sessions → Move Many Chats to Another Model](../user-guide/sessions.mdx#move-many-chats-to-another-model). |
 | `optimize` | Reclaim disk space: merge FTS5 index segments + VACUUM. Non-destructive — no session data changes. |
 | `optimize-storage` | Migrate the full-text search index to the compact v23 external-content layout; on large databases this reclaims a large fraction of `state.db`. |
 | `repair` | Repair a malformed `state.db` schema (e.g. `table messages_fts already exists`) so hidden sessions reappear; a backup is made first. |

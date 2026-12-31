@@ -121,9 +121,9 @@ def _new_wake_digest(event: Any) -> MessageEvent:
     return digest
 
 
-def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
+def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
-    returns the card id, if any."""
+    returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
     from gateway.wake_kind import CARD_ID_KEY
     state = digest._wake_digest
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
@@ -134,7 +134,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-        line["full"] = wake_digest.join_reads(line.get("full"), wake_digest.child_reads(event))
+        line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -177,7 +177,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest._wake_digest["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
-            _add_to_wake_digest(digest, e)
+            _add_to_wake_digest(digest, e, released=True)
     return out
 
 
@@ -1557,12 +1557,12 @@ class GatewayBusySessionMixin:
                 self._note_deadman_suppressed(session_key, old, event, card, kinds)
                 return True
             kinds += meta.get(WAKE_FOLDED_KINDS) or []   # its own, if a restart queued a folded wake again
+            event._wake_base_text = base = wake_digest.base_text(event)   # before the fold is stamped: Prism 8ac0f149226e
             event.metadata = {**meta, WAKE_FOLDED_KINDS: kinds, "wake_folded": len(kinds)}
             if both:   # Prism 63b1808fb7c3: a FAILSAFE replacing a queued tier-1 page is still escalated
                 if old_meta.get("deadman_suppressed"):
                     event.metadata["deadman_suppressed"] = old_meta["deadman_suppressed"]
                 self._record_deadman_episode(session_key, card, event.metadata, event, "review deadman")
-            event._wake_base_text = base = wake_digest.base_text(event)
             reads = wake_digest.keep_reads(event.metadata, old, base)
             event.text = wake_digest.with_reads(_with_folded_note(base, kinds), card, reads)
             store[idx] = event
@@ -1579,12 +1579,12 @@ class GatewayBusySessionMixin:
         queued wake's folded-kinds line, logged once per episode (the episode is the queued slot),
         and a tier-2 page files one agent-inbox item per episode: the card has waited past tier 2
         and the session has taken no turn for it, so a session that cannot take turns stays visible."""
+        base = queued._wake_base_text = wake_digest.base_text(queued)   # before the fold is stamped, as above
         qmeta = dict(getattr(queued, "metadata", None) or {})
         qmeta[WAKE_FOLDED_KINDS] = kinds
         qmeta["wake_folded"] = len(kinds)
         self._record_deadman_episode(session_key, card, qmeta, page, _wake_notice_kind(queued))
         queued.metadata = qmeta
-        base = queued._wake_base_text = wake_digest.base_text(queued)
         queued.text = wake_digest.with_reads(
             _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True
@@ -2674,7 +2674,7 @@ class GatewayBusySessionMixin:
     _PLAIN_COMMANDS = (
         "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
-        "profile", "login", "update", "version", "autoprune",
+        "profile", "login", "update", "version", "autoprune", "model-batch",
         "overview",   # fork-only (t_66ffcd4f): handler in gateway/slash_commands.py
     )
     # Dispatched only on the idle path (busy dispatch has its own allowlist).
@@ -3463,11 +3463,11 @@ class GatewayBusySessionMixin:
         return result
 
     async def _request_slash_confirm(
-        self, *, event: MessageEvent, command: str, title: str, message: str, handler
+        self, *, event: MessageEvent, command: str, title: str, message: str, handler, requester_only: bool = False
     ) -> Optional[str]:
         """Ask the user to confirm a slash command; ``handler(choice)`` runs on "once"/"always"/
         "cancel" and its return is sent as a message. Returns None if buttons rendered, else the
-        text-fallback message (which IS the ack)."""
+        text-fallback message (which IS the ack). ``requester_only``: nobody else may answer."""
         from approval import slash_confirm as _slash_confirm_mod
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -3483,7 +3483,7 @@ class GatewayBusySessionMixin:
         from approval.context import prompt_authority
         actor = event if event.user_id is not None else source  # as session_context binds it
         _slash_confirm_mod.register(session_key, confirm_id, command, handler, authority=prompt_authority(
-            str(event.sender_id() or ""), str(actor.user_name or ""), str(getattr(source, "chat_type", None) or "")))
+            str(event.sender_id() or ""), str(actor.user_name or ""), str(getattr(source, "chat_type", None) or "")) | {"requester_only": requester_only})
 
         adapter = self._delivery_adapter_for(source)
         metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))

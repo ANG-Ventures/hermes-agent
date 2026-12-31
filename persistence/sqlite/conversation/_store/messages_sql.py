@@ -278,3 +278,14 @@ def _stale_holder(row, now: float) -> bool:
     """A lock/lease row whose holder is expired or a provably dead local process."""
     from process_identity import holder_process_is_dead
     return float(row["expires_at"]) <= now or holder_process_is_dead(row["holder"])
+
+
+def clone_rows_sql(columns: list[str], where: str, *, retarget: bool) -> str:
+    """The INSERT that clones the ``messages`` rows matching *where*; *retarget*: its first parameter is their session."""
+    # A clone is a newly positioned display generation. Copy its indexed
+    # identity, but let the insert trigger assign order from rows that are
+    # still display-visible (the source may just have become rewind-only).
+    skip = ("id", "active", "compacted", "display_order") + (("session_id",) if retarget else ())
+    col_list = ", ".join(c for c in columns if c not in skip)
+    return (f"INSERT INTO messages ({col_list}, {'session_id, ' if retarget else ''}active, compacted) "
+            f"SELECT {col_list}, {'?, ' if retarget else ''}1, 0 FROM messages WHERE {where} ORDER BY id")

@@ -282,6 +282,24 @@ def test_e2e_merged_survivor_pr_completes_without_override(board, origin, tmp_pa
         assert ev and f"ANG-Ventures/hermes-agent#7 @ {_squash_sha(origin)[:12]}" in ev[0]
 
 
+def test_e2e_merged_survivor_pr_does_not_excuse_a_scope_that_cannot_be_read(board, origin, tmp_path, monkeypatch):
+    """Prism c97bb33d5b4a: the merge shows what landed, not that it was in the card's scope."""
+    from hermes_cli import kanban_open_pr as op, kanban_survivor as ks
+    monkeypatch.setattr(ks, "preserve", lambda *a, **k: None)
+    work, _ = _squash_merged_branch(origin, tmp_path, n_commits=2)
+    monkeypatch.setattr(op, "_default_query", _states(_git(work, "rev-parse", "HEAD"),
+                                                      _squash_sha(origin), n7="MERGED"))
+    with kb.connect() as conn:
+        tid, run = _card(conn, work.parent)
+        conn.execute("UPDATE tasks SET body=? WHERE id=?", ("## Declared file scope\n- docs/x.md\n", tid))
+        conn.commit()
+        monkeypatch.setattr("markdown_it.parser_block.ParserBlock.parse", lambda *a: 1 / 0)
+        with pytest.raises(bb.StaleBaseError, match="declared scope cannot be read here"):
+            kb.complete_task(conn, tid, summary="done", expected_run_id=run,
+                             survivor_pr="ANG-Ventures/hermes-agent#7")
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "running"
+
+
 def test_e2e_open_survivor_pr_with_foreign_commit_still_refuses(board, origin, tmp_path, monkeypatch):
     from hermes_cli import kanban_open_pr as op
     monkeypatch.setattr(op, "_default_query", _states(n7="OPEN"))

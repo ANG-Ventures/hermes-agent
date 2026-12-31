@@ -14,7 +14,7 @@ from typing import Any, Generator, Mapping, Optional, Sequence
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
-from persistence.conversation.messages import NewMessage
+from persistence.conversation.messages import BatchAppendResult, NewMessage
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, BotChatHead, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
     ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
@@ -69,7 +69,7 @@ from ._store.titles import (
 )
 from ._errors import refusals
 from ._store.retirement import create_conflict
-from .messages import _message_dict
+from .messages import _message_dict, _row_outcomes
 
 __all__ = ["SQLiteSessionRepository", "session_record"]
 
@@ -406,11 +406,13 @@ class SQLiteSessionRepository:
             create_session(holder, **_row_of(spec))
         return SessionId(spec.session_id)
 
-    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage], *,
+                               parent_place: Optional[tuple[Optional[str], Optional[str]]] = None) -> BatchAppendResult:
         holder = self._store.holder()
+        dicts = [_message_dict(m) for m in messages]
         with refusals(holder, spec.session_id), _retired(spec.session_id):
-            create_session_with_messages(holder, [_message_dict(m) for m in messages], **_row_of(spec))
-        return SessionId(spec.session_id)
+            create_session_with_messages(holder, dicts, parent_place=parent_place, **_row_of(spec))
+        return BatchAppendResult(outcomes=_row_outcomes(dicts, len(dicts)))
 
     def end(self, session_id: SessionId, reason: str) -> None:
         holder = self._store.holder()

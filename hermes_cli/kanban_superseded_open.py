@@ -338,6 +338,7 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
     event + the route comment."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
+    from hermes_cli import kanban_ran_on
     from hermes_cli import kanban_records as _krec
     from hermes_cli import kanban_records_prs as _krp
     from hermes_cli import kanban_records_reviews as _krv
@@ -378,11 +379,13 @@ def park(conn: sqlite3.Connection, task_id: str, targets: list, *, expected_run_
                                      + ([str(a) for a in mine] if isinstance(mine, list) else [])))
         if carried:
             meta["routed_artifacts"] = carried
+        text, ran_on = kanban_ran_on.add_to_handback(conn, trow["current_run_id"], text)
         run_id = kb._end_or_synthesize_run(conn, task_id, outcome="review_requested", status="review",
                                            summary=text, metadata=meta, synthesize=True, profile=implementer)
         _krp.record_handback(conn, task_id, meta, run_id=run_id, superseded=closed)
         kb._append_event(conn, task_id, "review_requested",
-                         {"summary": note[:400], "implementer": implementer, "reviewer": reviewer}, run_id=run_id)
+                         {"summary": note[:400], **ran_on, "implementer": implementer, "reviewer": reviewer},
+                         run_id=run_id)
         _krv.record_review(conn, task_id, implementer, reviewer, status=trow["status"], run_id=trow["current_run_id"])
         kb._append_event(conn, task_id, "routed_pr_superseded", {"targets": targets, "own_prs": own})
     kb.add_comment(conn, task_id, "kanban", _open_pr.route_comment(refs))

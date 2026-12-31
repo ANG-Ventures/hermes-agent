@@ -703,7 +703,7 @@ def test_every_message_insert_path_is_effective_last_active_adjacent():  # noqa:
     # writer that executes it is a message INSERT path exactly like an inline literal.
     insert_functions = {
         name: src for name, src in all_functions.items()
-        if "INSERT INTO messages (" in src or "execute(_INSERT_MESSAGE_SQL" in src
+        if "INSERT INTO messages (" in src or "execute(_INSERT_MESSAGE_SQL" in src or "clone_rows_sql(" in src
     }
     maintained = {
         "conversation/_store/messages:append_message",
@@ -719,6 +719,10 @@ def test_every_message_insert_path_is_effective_last_active_adjacent():  # noqa:
         "_state/repair:_db_opens_cleanly",
         # Rewrites rows the transcript already has; the twin keeps its source's timestamp.
         "conversation/_store/prune_rewrite:rewrite_pruned_rows",
+        # Builds the clone statement and runs nothing; the two that run it are censused.
+        "conversation/_store/messages_sql:clone_rows_sql",
+        # A step of a new session's copy: the session has no row until the last step, which recomputes (below).
+        "conversation/_store/stepped_create:RowCopy.write_rows",
     }
     transcript_writers = {name for name in insert_functions if not name.startswith("admin/")}
     assert transcript_writers == maintained | exempt
@@ -729,7 +733,7 @@ def test_every_message_insert_path_is_effective_last_active_adjacent():  # noqa:
     ] == []
     assert [
         name for name in ("messages:replace_messages_in_transaction", "messages:_archive_and_compact_on_conn",
-                          "sessions:update_session_meta")
+                          "sessions:update_session_meta", "stepped_create:SteppedCopy.step")
         if "_recompute_effective_last_active_for_session" not in all_functions[f"conversation/_store/{name}"]
     ] == []
 

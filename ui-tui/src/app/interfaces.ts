@@ -459,13 +459,16 @@ export interface ComposerActions {
   setComposerTokens: StateSetter<ComposerToken[]>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
+  /** Make `text`, which the user did not type, the line being edited: the draft is never read for shell. */
+  setUntypedInput: (text: string) => void
   /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
    *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
   /** `data`: the edited text is not all typed, so the row is no longer read for shell. */
   takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[], data?: boolean) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
-  syncTokens: (value: string) => void
+  /** `undone`: the edit is an undo or redo, so `value` can hold text from before the line was emptied. */
+  syncTokens: (value: string, undone?: boolean) => void
   /** Fold an expanded paste back into its chip; returns the composer text after the fold. */
   collapsePaste: (value?: string) => string
   /** Ctrl+P: expand the paste chip at `cursor` / collapse the expanded one. False = nothing to toggle. */
@@ -708,7 +711,7 @@ export interface AppLayoutComposerProps {
   submit: (value: string) => void
   /** The next-prompt ghost to paint in the empty composer, or null. */
   suggestion?: null | string
-  updateInput: StateSetter<string>
+  updateInput: (value: string, undone?: boolean) => void
   voiceRecordKey: ParsedVoiceRecordKey
 }
 

@@ -19,6 +19,7 @@ from gateway.deferred_restart import (
     DeferredRestartCoordinator,
     DeferredRestartRequest,
     reconcile_deferred_restarts_at_boot,
+    submit_deferred_restart,
 )
 from gateway.session import SessionSource, SessionStore
 from gateway.session_context import clear_session_vars, set_session_vars
@@ -335,6 +336,126 @@ def test_the_next_boot_drops_a_request_whose_approval_was_never_settled(tmp_path
     assert _boot(tmp_path, marked) == 0
     assert marked == [] and list(coordinator.requests_dir.iterdir()) == []
     assert held.request_id in caplog.text
+
+
+def _goes_away_in_the_spend(chat, gate_file, monkeypatch, dies):
+    """The gateway's process ends inside the spending call: *dies* says on which side of the spend."""
+    from tools import gateway_restart_tool as tool
+
+    (gate_file.dir / "dies").write_text(dies, encoding="utf-8")
+    ask = tool._gate_check
+
+    def gone(*args, **kw):
+        answer = ask(*args, **kw)
+        if "--peek" not in args:
+            raise SystemExit
+        return answer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tool, "_gate_check", gone)
+        with pytest.raises(SystemExit):
+            chat.call()
+    [held] = chat.requests()
+    assert held.state == "held"
+    return held
+
+
+def _next_boot(chat):
+    """The runner's own boot step, in a process that remembers no approval. Returns the chat's session entry."""
+    chat.runner._deferred_restart_coordinator = None
+    chat.runner._boot_started_at = time.time() + 1
+    chat.runner._reconcile_deferred_restarts_at_boot()
+    assert chat.requests() == []
+    return chat.runner.session_store._entries[chat.key]
+
+
+@pytest.mark.parametrize("newer_word", [False, True])
+def test_the_next_boot_is_the_restart_his_word_was_already_spent_for(tmp_path, monkeypatch, newer_word):
+    """The gate spent his word, then the gateway went away before it could mark the request approved."""
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    held = _goes_away_in_the_spend(chat, gate_file, monkeypatch, "after")
+    assert gate_file.consumed() == ["default"]
+    if newer_word:  # the gate shows one record per gateway, an unspent one first, unless a check names another
+        script = gate_file.dir / "restart-approval.py"
+        script.write_text(_GATE.replace("rec = json.load(open(path))", "rec = json.load(open(path))\n"
+                          "if '--expect-id' not in args: rec.update(consumed=[], by=None)"), encoding="utf-8")
+    entry = _next_boot(chat)
+    assert (entry.resume_pending, entry.resume_request_id) == (True, held.request_id)
+    assert "load the new config" in entry.resume_handoff
+    assert len(gate_file.spends()) == 1  # the boot only looked
+
+
+_BROKEN_GATES = {"dead": "raise SystemExit(1)", "empty": "print('{}')",
+                 "odd": """print('{"approved": false, "records": [null]}')"""}
+
+
+@pytest.mark.parametrize("gate_after,logged", [
+    ("unspent", "shows no spend of record.json"),
+    ("another request's", "shows no spend of record.json"),
+    ("dead", "gave no answer"),
+    ("empty", "shows no spend of record.json"),
+    ("gone", "has no restart gate"),
+    ("odd", "could not be used (AttributeError"),
+])
+def test_the_next_boot_drops_a_held_request_the_gate_shows_no_spend_for(tmp_path, monkeypatch, caplog, gate_after, logged):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    held = _goes_away_in_the_spend(chat, gate_file, monkeypatch, "before" if gate_after == "unspent" else "after")
+    script = gate_file.dir / "restart-approval.py"
+    if gate_after == "another request's":
+        record = json.loads(gate_file.record.read_text(encoding="utf-8"))
+        record["by"]["caller"] = "gateway_restart:another"
+        gate_file.record.write_text(json.dumps(record), encoding="utf-8")
+    elif gate_after in _BROKEN_GATES:
+        script.write_text(_BROKEN_GATES[gate_after], encoding="utf-8")
+    elif gate_after == "gone":
+        script.unlink()
+    entry = _next_boot(chat)
+    assert not entry.resume_pending and not entry.resume_handoff
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Dropping restart request")]
+    assert held.request_id in line and logged in line
+
+
+def test_a_gate_that_hangs_holds_the_next_boot_up_once_and_briefly(tmp_path, monkeypatch, caplog):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    monkeypatch.setattr("gateway.deferred_restart.BOOT_GATE_BUDGET_S", 1.0)
+    coordinator = chat.runner._get_deferred_restart_coordinator()
+    held = [coordinator.submit_held(session_key=chat.key, reason="r", requester="Ace", approval_record="record.json")
+            for _ in range(3)]
+    asked = gate_file.dir / "asked"
+    (gate_file.dir / "restart-approval.py").write_text(
+        f"import time\nopen({str(asked)!r}, 'a').write('x')\ntime.sleep(60)", encoding="utf-8")
+    start = time.monotonic()
+    entry = _next_boot(chat)
+    assert time.monotonic() - start < 20  # not the gate's 60 s, nor the 90 s a chat turn gives it
+    assert asked.read_text(encoding="utf-8") == "x"
+    assert not entry.resume_pending
+    dropped = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Dropping restart request")]
+    assert len(dropped) == 3 and all("TimeoutExpired" in line for line in dropped)
+    assert all(any(request.request_id in line for line in dropped) for request in held)
+
+
+def test_a_request_first_filed_in_another_profiles_turn_is_found_by_the_next_boot(tmp_path, monkeypatch):
+    """The coordinator is the gateway's, whichever served profile's turn is the first to need it."""
+    chat = _Chat(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_run, "_IMPORT_HERMES_HOME", tmp_path)  # the launch home, not a re-pointed one
+    work = tmp_path / "profiles" / "work"
+    work.mkdir(parents=True)
+    with gateway_run._profile_runtime_scope(work):
+        filed = chat.runner._get_deferred_restart_coordinator().submit_approved(
+            session_key=chat.key, reason="load the new config", requester="Ace")
+    entry = _next_boot(chat)
+    assert (entry.resume_pending, entry.resume_request_id) == (True, filed.request_id)
+
+
+@pytest.mark.parametrize("state", ["approved", "", "../held"])
+def test_a_request_in_no_known_state_is_not_written(tmp_path, state):
+    home = tmp_path / "home"
+    with pytest.raises(ValueError, match="invalid deferred restart state"):
+        submit_deferred_restart(home, session_key="k", handoff="h", boot_id="1:2", state=state)
+    assert not home.exists()
 
 
 @pytest.mark.parametrize("disk_fails", [False, True])

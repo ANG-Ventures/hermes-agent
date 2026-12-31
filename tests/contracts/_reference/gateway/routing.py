@@ -211,6 +211,10 @@ class InMemoryRoutingRepository:
     def load_routing_entries(self, *, routing_scope: str = "") -> dict[str, str]:
         return {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
 
+    def routes_of_key(self, session_key: str) -> dict[str, str]:
+        return {routing_scope: _entry_text(session_key, entries[session_key])
+                for routing_scope, entries in self._index().items() if session_key in entries}
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         for entries in self._index().values():
             for key, route in entries.items():
