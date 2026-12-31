@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from agent.redact_cards import mask_user_message_content
+from agent.redact_cards import mask_user_message_content, same_but_masked
 from gateway import fabric_turn, inbound_record, written
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.fork_ext import restart_followups
@@ -156,6 +156,70 @@ async def test_with_the_setting_off_a_changed_cvc_is_another_message(tmp_path, m
             close_stores_under(authority.persistence.scope.profile_dir)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+async def test_with_the_setting_off_typed_mask_characters_are_words(tmp_path, monkeypatch):
+    """Prism 1165523750d8: a changed request is no redelivery because the first one was typed with X's."""
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+        try:
+            with _setting(False):
+                await authority.admit_native(message(f"pay XXXX XXXX XXXX {LAST}"))
+                with pytest.raises(AuthorityRefusal):
+                    await authority.admit_native(message(f"pay {HALVES[0]} {HALVES[1]}"))
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+
+
+OTHER = "5425233430109903"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+@pytest.mark.parametrize("contexts", [(VISA, None), (None, VISA), (VISA, OTHER)], ids=["gone", "new", "another"])
+async def test_a_redelivery_is_the_same_message_when_the_context_marked_one_of_its_two_numbers(
+        tmp_path, monkeypatch, contexts):
+    """Prism 56b21081cede."""
+    text = f"ref {GLUED} and {OTHER}x"
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+        try:
+            with _setting(True):
+                first, again = [await authority.admit_native(message(text, channel_context=one)) for one in contexts]
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+    assert again.admission_id == first.admission_id
+
+
+@pytest.mark.parametrize("one, other, same", [
+    (f"{GLUED} {OTHER}x", f"XXXXXXXXXXXX{LAST}x {OTHER}x", True),
+    ('{"cvc":817}', '{"cvc":"XXX"}', True),
+    (f"{GLUED} CVC: 817", f"XXXXXXXXXXXX{LAST}x CVC: 818", False),
+    ("size X", "size L", False),
+    ("size X", "size 5", False),
+])
+def test_two_texts_are_the_same_only_when_the_mask_made_every_difference(one, other, same):
+    assert same_but_masked(one, other) is same_but_masked(other, one) is same
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("durable_chat_queue")
+@pytest.mark.parametrize("fields", [
+    {"text": f"pay XXXX XXXX XXXX {LAST}\nCVC: 817"},
+    {"text": "CVC: 817", "reply_to_text": f"Card: XXXXXXXXXXXX{LAST}"},
+], ids=["5ed4a4879681", "masked in the quote"])
+async def test_the_admission_hides_a_cvc_beside_an_already_masked_card(tmp_path, monkeypatch, fields):
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message):
+        authority = await initialize_session_authority(runner, profile_id="default", instance_id="wa")
+        try:
+            with _setting(True):
+                receipt = await authority.admit_native(message(**fields))
+            [row] = authority.persistence.admissions.list(session_id=receipt.ref.session_id, pending_only=False)
+        finally:
+            close_stores_under(authority.persistence.scope.profile_dir)
+    assert "817" not in row.payload["text"] and "CVC: XXX" in row.payload["text"]
+
+
 @pytest.mark.parametrize("text", [SAID, MASKED, "-".join("X" * 12 + LAST), "378" + "0" * 12])
 def test_the_quick_look_lets_no_card_number_past(text):
     assert inbound_record.may_hold_card(MessageEvent(text=text))
@@ -204,6 +268,26 @@ def test_a_number_one_copy_of_a_placed_turn_shows_is_hidden_in_all(sent, shown):
     with _setting(True):
         entry = fabric_turn._entry("s", sent, "m", {"message": shown})
     assert VISA not in json.dumps(entry) and LAST in json.dumps(entry)
+
+
+def test_a_number_split_inside_a_group_over_two_text_parts_is_hidden_in_both():
+    with _setting(True):
+        kept = inbound_record.row_content([{"type": "text", "text": one} for one in (f"pay {VISA[:6]}", VISA[6:])])
+    assert [part["text"] for part in kept] == ["pay XXXXXX", f"XXXXXX{LAST}"]
+
+
+@pytest.mark.parametrize("copies", [("message",), ("persist",), ("message", "persist")])
+def test_a_number_split_over_two_text_parts_of_a_placed_turn_is_hidden_in_both(copies):
+    """Prism 0dd7c68c27c5."""
+    image = {"type": "image_url", "image_url": {"url": "data:,"}}
+    split = [{"type": "text", "text": f"pay {HALVES[0]}"}, image, {"type": "text", "text": f"{HALVES[1]} now"}]
+    sent, shown = (split if one in copies else "pay" for one in ("message", "persist"))
+    with _setting(True):
+        entry = fabric_turn._entry("s", sent, "m", {"message": shown})
+    hidden = [{"type": "text", "text": "pay XXXX XXXX"}, image, {"type": "text", "text": f"XXXX {LAST} now"}]
+    assert [entry["message"], entry["row"]["content"]] == [hidden if one in copies else "pay" for one in ("message", "persist")]
+    with _setting(False):
+        assert fabric_turn._entry("s", split, "m", None)["message"] is split
 
 
 # -- a voice note stopped while it is transcribed -----------------------------------------------------------------
@@ -270,6 +354,26 @@ async def test_the_row_of_a_failed_desktop_turn_holds_no_number_beside_its_text(
         assert meta["reply_to"] == {"author": "user", "excerpt": MASKED if masking else SAID, "row_id": 7}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shown", [
+    {"reply_to": {"author": "user", "excerpt": f"Card: {VISA}", "row_id": 7}}, {"title_preview": f"Card: {VISA}"},
+], ids=["quote", "preview"])
+async def test_a_failed_desktop_turn_hides_a_number_its_quote_shows(monkeypatch, tmp_path, shown):
+    """Prism a12227e366f3."""
+    runner = _runner()
+    runner.session_store = store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    monkeypatch.setattr(runner, "_hmwa_stop_typing_for_turn", AsyncMock())
+    event = MessageEvent(text=f"ref {GLUED}", message_id="a1",
+                         source=SessionSource(platform=Platform.LOCAL, chat_id="c", user_id="u"))
+    entry = store.get_or_create_session(event.source)
+    prepared = runner._PreparedTurn([], "", event.text, None, None, None, entry.session_id, "owner")
+    [display] = admit_display(shown).values()
+    with _setting(True), display_turn_scope("a1", display):
+        await runner._hmwa_agent_error_reply(RuntimeError("boom"), event, event.source, entry, entry.session_key, prepared)
+    [row] = [r for r in store.load_transcript_rows(entry.session_id) if r["role"] == "user"]
+    assert row["content"] == f"ref XXXXXXXXXXXX{LAST}x" and VISA not in json.dumps(row, default=str)
+
+
 def test_a_managed_worker_hides_in_the_preview_a_number_its_prompt_shows():
     """Prism 8b899bba6401."""
     [display] = admit_display({"title_preview": GLUED, "reply_to": {"author": "user", "excerpt": GLUED, "row_id": 7}}).values()
@@ -313,20 +417,40 @@ async def test_the_restart_spool_holds_no_number(monkeypatch, tmp_path, text, fi
 
 
 @pytest.mark.asyncio
-async def test_the_restart_spool_hides_a_number_split_over_two_merged_messages(monkeypatch, tmp_path):
+@pytest.mark.parametrize("halves, hidden", [
+    (HALVES, ("XXXX XXXX", f"XXXX {LAST}")),
+    *(((VISA[:cut], VISA[cut:]), ("X" * cut, "X" * (12 - cut) + LAST)) for cut in (4, 8, 12)),
+], ids=["groups", "4", "8", "12"])
+async def test_the_restart_spool_hides_a_number_split_over_two_merged_messages(monkeypatch, tmp_path, halves, hidden):
     """Prism 5ed4a4879681: the text debounce joins them with a line break."""
     monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1")
-    first, second = (MessageEvent(text=text, source=source) for text in (f"pay {HALVES[0]}", HALVES[1]))
+    first, second = (MessageEvent(text=text, source=source) for text in (f"pay {halves[0]}", halves[1]))
     for event in (first, second):
         event.record_said(event.text)
     first.absorb_debounced_text(second)
     inbound_record.mark_merged(first, second)
     with _setting(True):
         record, turn = await _spool(_runner(), first, None)
+    assert not [half for half in halves if half != LAST and half in json.dumps(record)]
+    assert turn.text == f"pay {hidden[0]}\n{hidden[1]}"
+    assert inbound_record.sender_words(turn) == (f"pay {hidden[0]}", hidden[1])
+
+
+@pytest.mark.asyncio
+async def test_a_number_split_over_a_caption_and_its_transcript_costs_no_other_words(monkeypatch, tmp_path):
+    """Prism 07774e8abbfb: his "stop" and the clip stay readable, in his words and in the record."""
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    caption, heard = f"stop. {HALVES[0]}", HALVES[1]
+    event = MessageEvent(text=f"{caption} {heard}", source=SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="1"),
+                         _said=((caption, ("voice.ogg",), (heard,)),),
+                         metadata={inbound_record.KEY: {"text": caption, "transcript": heard}})
+    with _setting(True):
+        record, turn = await _spool(_runner(), event, None)
     assert not [half for half in HALVES if half in json.dumps(record)]
-    assert turn.text == f"pay XXXX XXXX\nXXXX {LAST}"
-    assert inbound_record.sender_words(turn) == ("pay XXXX XXXX", f"XXXX {LAST}")
+    assert record["event"]["_said"] == [["stop. XXXX XXXX", ["voice.ogg"], [f"XXXX {LAST}"]]]
+    assert turn.metadata[inbound_record.KEY] == {
+        "text": "stop. XXXX XXXX", "transcript": f"XXXX {LAST}", "redacted": True, "edited": True}
 
 
 @pytest.mark.asyncio

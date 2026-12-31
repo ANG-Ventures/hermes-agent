@@ -684,9 +684,11 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event, runner), **_event_meta}
         from agent.session_persistence import record_origin_parts
         from gateway import written
+        from gateway.session_display import admission_display, display_words
         from session_rules.origin import stamp
         content = _user_entry["content"]
-        _user_entry["content"] = inbound_record.row_content(content, runner, getattr(event, "source", None), prepared.message_text)
+        _user_entry["content"] = inbound_record.row_content(
+            content, runner, getattr(event, "source", None), prepared.message_text, display_words(admission_display(event)))
         origin, parts = written.fitted(event)
         if origin:
             stamp(_user_entry, origin)

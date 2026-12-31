@@ -363,10 +363,16 @@ def holds_masked_card(text: str) -> bool:
     return bool(_MASKED_CARD.search(text))
 
 
+_QUOTING = re.compile(r'[\\"]')
+
+
 def same_but_masked(one: str, other: str) -> bool:
-    """Whether one of two texts is the other with every number and labelled CVC/expiry in it hidden."""
+    """Whether two texts differ only in which of their numbers and labelled CVC/expiry values are hidden."""
+    bare = [_QUOTING.sub("", t) for t in (one, other)]   # the mask quotes a bare JSON number it hides
+    if len(bare[0]) != len(bare[1]) or any(a != b and "X" not in (a, b) for a, b in zip(*bare)):
+        return False
     hidden = [mask_alike(t, "", numbers=shown_numbers(t), all_values=True, json_quoting=True) for t in (one, other)]
-    return hidden[0] == hidden[1] and hidden[0] in (one, other)
+    return hidden[0] == hidden[1]
 
 
 def shown_numbers(text: str) -> set[str]:

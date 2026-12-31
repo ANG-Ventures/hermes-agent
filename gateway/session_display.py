@@ -101,11 +101,16 @@ def admission_display(event):
     return bound[1]
 
 
+def display_words(committed):
+    """The words of a committed ``display_v1`` that a user row shows beside its content."""
+    return f"{committed.get('title_preview') or ''}\n\n{(committed.get('reply_to') or {}).get('excerpt', '')}"
+
+
 def row_display(committed, hide, text=''):
     """What the user row keeps of a committed ``display_v1``; *hide* masks its words as the row's own are
     (``inbound_record.row_content``). *text*: the admitted prompt, where *hide* does not know it."""
     preview, reply = committed.get('title_preview') or '', committed.get('reply_to') or {}
-    hide = partial(hide, turn=f"{text}\n\n{preview}\n\n{reply.get('excerpt', '')}")
+    hide = partial(hide, turn=f"{text}\n\n{display_words(committed)}")
     return {**({'title_preview': hide(preview)} if preview else {}),
             **({'reply_to': {**reply, 'excerpt': hide(reply['excerpt'])}} if reply else {})}
 
