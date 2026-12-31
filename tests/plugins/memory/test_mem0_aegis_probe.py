@@ -4,6 +4,7 @@ import json
 import pytest
 
 from plugins.memory.mem0 import aegis_probe
+from plugins.memory.mem0.hindsight_backend import NOT_FOUND, HindsightClient
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
 from tests.plugins.memory.test_mem0_hindsight_atomic_batch import LINKED
 from tests.plugins.memory.test_mem0_hindsight_atomic_delete import RETIRE, ROUTE
@@ -257,6 +258,58 @@ def test_a_save_that_lands_after_its_lost_answer_is_erased_too(chained, monkeypa
     monkeypatch.setattr(aegis_probe.time, "sleep", lambda s: None)
     rc, steps, _ = _probe_chain(hs, capsys)
     assert rc == 1 and steps == ["PASS", "FAIL", "PASS"] and len(late) == 3 and set(hs.docs) == {"real"}
+
+
+@pytest.mark.parametrize("lands", [True, False])
+def test_a_correction_that_lands_later_under_another_id_is_erased_or_named(chained, monkeypatch, capsys, lands):
+    """remember() did not find the old text: it saves the correction in other words and does not wait."""
+    hs, _ = chained
+    queued, asked = [], []
+
+    def answer(method, path, body):
+        if path.endswith("/memories") and method == "POST" and body["async"]:
+            queued.append(body["items"][0])
+            return 200, {}
+        if path == ROUTE and queued and body["id"] == queued[0]["document_id"]:
+            asked.append(1)
+            if lands and len(asked) == 3:
+                hs.retain(queued[0])
+        return None
+    hs.fault = answer
+    monkeypatch.setattr(HindsightClient, "find_superseded", lambda self, text: ([], NOT_FOUND))
+    if lands:
+        monkeypatch.setattr(aegis_probe, "_LATE_S", 60)
+        monkeypatch.setattr(aegis_probe.time, "sleep", lambda s: None)
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["PASS", "PASS", "FAIL", "PASS" if lands else "FAIL"] and set(hs.docs) == {"real"}
+    assert lands or queued[0]["document_id"] in out.split("MAY STILL LAND")[1]
+
+
+def test_a_document_that_only_quotes_the_label_is_named_and_kept(chained, capsys):
+    hs, _ = chained
+
+    def answer(method, path, body):
+        if path.endswith("/memories") and method == "POST" and "quotes" not in hs.docs:
+            label = next(w for w in body["items"][0]["content"].split() if w.startswith("zq")).strip(":")
+            hs.retain({"document_id": "quotes", "content": f"the operator ran the probe {label}", "tags": ["agent_id:aegis"]})
+        return None
+    hs.fault = answer
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and steps == ["PASS"] * 8 + ["FAIL"] and set(hs.docs) == {"real", "quotes"}
+    assert "NOT ERASED" in out and out.splitlines()[-2].endswith(" quotes")
+
+
+def test_a_failed_search_for_the_label_does_not_stop_the_cleanup(chained, capsys):
+    hs, _ = chained
+
+    def answer(method, path, body):
+        if path == ROUTE and body["action"] == "erase" and body.get("version"):
+            hs.fault = lambda method, path, body: (503, {"detail": "quoted"}) if path.endswith("/documents") else None
+            return 409, {"detail": "not applied: this memory is live", "reason": "live"}
+        return None
+    hs.fault = answer
+    rc, steps, out = _probe_chain(hs, capsys)
+    assert rc == 1 and steps[-2:] == ["FAIL", "FAIL"] and "the search for the label failed" in out and set(hs.docs) == {"real"}
 
 
 def test_a_chain_that_cannot_be_cleaned_up_names_what_is_left(chained, capsys):

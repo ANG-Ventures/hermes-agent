@@ -246,26 +246,29 @@ class _Chain:
         self.beside = f"{about} ferry model {self.label} gets a blue hull."
         self.ids = [self._id(t) for t in self.texts]
         self.other = self._id(self.beside)
-        self.unanswered = ""   # the document whose save was sent and not answered
+        # What remember() saves, without waiting, when it does not find the text that wording 1 or 2 replaces.
+        self.unlinked = [self._id(f'{new} (Supersedes: "{old}")') for old, new in zip(self.texts, self.texts[1:])]
+        self.sent = ()        # a save that was not seen to land has one of these ids
+        self.taken = False    # the store, or the queue of a maintenance window, said it has that save
 
     def _id(self, text):
         scope = self.p._write_filters("deliberate")
         return capture_queue.conclude_idem_key(scope["user_id"], scope["agent_id"], text, self.client._target)
 
     def save(self, text):
-        self.unanswered = self._id(text)
+        self.sent = mid, = (self._id(text),)
         self.client.add([{"role": "user", "content": text}], **self.p._write_filters("deliberate"), infer=False, wait=True)
-        snap = _settled(self.client, self.unanswered)
-        self.unanswered = ""
+        snap = _settled(self.client, mid)
+        self.sent = ()
         _check(snap["stored"] and snap["live"] == snap["facts"] >= 1, "the store kept no fact of a save")
 
     def correct(self, n):
         """Wording ``n`` replaces the one before it."""
-        old, self.unanswered = self.ids[n - 1], self.ids[n]
+        old, self.sent = self.ids[n - 1], (self.ids[n], self.unlinked[n - 1])
         said = self.p.remember(self.texts[n], supersedes=self.texts[n - 1])
-        if "error" not in said:
-            self.unanswered = ""
+        self.taken = "error" not in said
         _check((said.get("retired") or {}).get("id") == old, f"the correction did not replace the old text (verdict {said['verdict']})")
+        self.sent = ()
         new, was = _settled(self.client, self.ids[n]), _settled(self.client, old)
         _check(new["live"] >= 1 and was["stored"] and not was["live"], "not the new text alone is live")
 
@@ -292,26 +295,41 @@ class _Chain:
                and not any("warning" in r for r in rows), "not all three were confirmed as deleted; check ledger")
         _check((said["deleted"], said["linked_deleted"]) == (3, 2), "wrong counts in the reply")
 
-    def _stored(self):
-        """Every document with the made-up label, also one that a correction saved under an id that was not foreseen."""
+    def _landed(self):
+        with contextlib.suppress(Exception):  # a failed read is no answer: asked again until the time is over
+            return any(snap["stored"] or snap["queued"] for snap in (_inspect(self.client, i) for i in self.sent))
+        return False
+
+    def _others(self, known):
+        """Documents with the made-up label that this probe did not write, as far as it knows: named, never erased."""
         page = self.client._request("GET", f"{self.client._bank_path}/documents", params={"q": self.label, "limit": 50})
-        return [d["id"] for d in page["items"]]
+        return [d["id"] for d in page["items"] if d["id"] not in known]
+
+    def _erase(self, mid):
+        """True when nothing is left of ``mid``."""
+        try:
+            snap = _settled(self.client, mid)
+            if snap["stored"]:
+                _change(self.p, self.client, mid, "erase", snap["facts"])
+            return _is_gone(self.client, mid)
+        except Exception:  # health: allow BLE001 -- the others are erased all the same; this one is named by the caller
+            return False
 
     def erase_rest(self):
         until = time.monotonic() + _LATE_S
-        while self.unanswered and not _inspect(self.client, self.unanswered)["stored"] and time.monotonic() < until:
+        while self.sent and not (landed := self._landed()) and time.monotonic() < until:
             time.sleep(1)
-        left = []
-        for mid in dict.fromkeys((*self.ids, self.other, *self._stored())):
-            try:
-                snap = _settled(self.client, mid)
-                if snap["stored"]:
-                    _change(self.p, self.client, mid, "erase", snap["facts"])
-                gone = _is_gone(self.client, mid)
-            except Exception:  # health: allow BLE001 -- the others are erased all the same; this one is named below
-                gone = False
-            left += [] if gone else [mid]
-        _check(not left and not self._stored(), f"LEFT BEHIND {' '.join(left) or 'a document with the label'}")
+        known = (*self.ids, self.other, *self.unlinked)
+        left = [mid for mid in known if not self._erase(mid)]
+        why = [f"LEFT BEHIND {' '.join(left)}"] if left else []
+        if self.sent and self.taken and not landed:
+            why.append(f"A SAVE MAY STILL LAND as one of {' '.join(self.sent)}")
+        try:
+            if others := self._others(known):
+                why.append(f"NOT ERASED, the label is in it but it may not be the probe's: {' '.join(others)}")
+        except Exception as exc:  # health: allow BLE001 -- what is known to be left must be named all the same
+            why.append(f"the search for the label failed ({type(exc).__name__})")
+        _check(not why, "; ".join(why))
 
 
 def _start_chain():
