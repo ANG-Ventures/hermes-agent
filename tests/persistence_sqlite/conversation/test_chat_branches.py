@@ -279,7 +279,7 @@ def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
     from persistence.sqlite.conversation._store.media import drop_gone_files
     from session_rules.media import FILE_GONE
     spill, inputs = home / "cache/spillover", home / "cache/documents/native-inputs" / ("a" * 64)
-    for file in (spill / "kept.txt", inputs / "b.png", inputs / "my photo.png"):
+    for file in (spill / "kept.txt", inputs / "b.png", inputs / "my photo.png", inputs / "report", inputs / "v1. final.pdf"):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("x")
     kept, gone = spill / "kept.txt", spill / "gone.txt"
@@ -287,6 +287,14 @@ def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
                        (f"at: {inputs}/a.png]", f"at: {FILE_GONE}]"), (f"at: {inputs}/b.png.", f"at: {inputs}/b.png."),
                        (f"at: {inputs}/b.png,{gone}", f"at: {inputs}/b.png,{FILE_GONE}"),
                        (f"at: {inputs}/my photo.png]", f"at: {inputs}/my photo.png]"),
+                       # 77c2a91b9840: another folder, whose name only ends like ours
+                       (f"see /tmp/backup-native-inputs/{'a' * 64}/x.pdf",) * 2, ("see /tmp/old_spillover/gone.txt",) * 2,
+                       ("see /tmp/my-cache/pruned/gone.json",) * 2,
+                       # 6f33252fffcb: a longer name that begins with a kept one
+                       (f"[It is saved at: {inputs}/report final.pdf. Its", f"[It is saved at: {FILE_GONE}. Its"),
+                       (f'open "{inputs}/report final.pdf" now', f'open "{FILE_GONE}" now'),
+                       (f"[It is saved at: {inputs}/report. Its content",) * 2, (f"[Image attached at: {inputs}/v1. final.pdf]",) * 2,
+                       (f"compare {inputs}/report and notes.txt",) * 2, (f'"{inputs}/b.png: PNG image data"',) * 2,
                        ("https://example.org/cache/spillover/report.txt",) * 2):
         message = {"content": text}
         drop_gone_files(message, home)
