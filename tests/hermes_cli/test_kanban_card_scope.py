@@ -418,6 +418,27 @@ def test_an_underline_does_not_end_a_section_that_has_no_entry_yet(rule):
         assert kb.card_declared_scope(f"{mark} Declared file scope\nMakefile\n{rule}\n") == (["Makefile"], "heading")
 
 
+@pytest.mark.parametrize("label", ["Files:", "The parser", "Any of"])
+def test_a_rule_is_judged_by_the_line_right_above_it(label):
+    """Prism 19baad2fbbed: the label over the path read as a heading, so the path and what follows were dropped."""
+    body = f"## Declared file scope\n- src/a.py\n\n{label}\nsrc/b.py\n---\n- src/c.py\n"
+    scope, source = kb.card_declared_scope(body)
+    assert {"src/a.py", "src/b.py", "src/c.py"} <= set(scope) and source == "heading"
+    assert kb.card_declared_scope(body + "\nany\n") == (scope, source)
+
+
+@pytest.mark.parametrize("first", ["Makefile\n===", "Makefile\nREADME\n===", "Makefile\nREADME\n---"])
+def test_the_underline_of_the_first_entries_does_not_end_the_section(first):
+    """Prism 800b618e0893: the entry was taken, then its own underline ended the section."""
+    names = first.split("\n")[:-1]
+    body = f"## Declared file scope\n{first}\n- src/a.py\n"
+    assert kb.card_declared_scope(body) == (sorted([*names, "src/a.py"]), "heading")
+    # the next underlined heading does end it, also right below
+    assert kb.card_declared_scope(body + "\nAny options\n===\n- docs/x.md\n") == kb.card_declared_scope(body)
+    assert kb.card_declared_scope(f"## Declared file scope\n{first}\nAny options\n===\n- docs/x.md\n- any\n") == (
+        sorted(names), "heading")
+
+
 @pytest.mark.parametrize("heading", ["Any options\n===", "Any options\n---", "Options:\n==="])
 def test_no_any_below_a_heading_that_comes_before_the_first_entry_lifts_the_limit(heading):
     """Prism e04899409601: the section stays open there, so a bullet of the next section lifted the limit."""

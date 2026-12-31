@@ -19,7 +19,7 @@ import sqlite3
 import textwrap
 import time
 from dataclasses import dataclass, field, replace
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from typing import Callable, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as records, record_switch
@@ -163,8 +163,15 @@ _HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
 _ENTRY_TEXT = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
-def _begins_with_path(tokens: list[str], is_path: Callable[[str], object]) -> bool:
+def _words(line: str) -> list[str]:
+    return line.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
+
+
+def _begins_with_path(line: str, is_path: Callable[[str], object]) -> bool:
     """Whether a line reads as a scope entry, not as a heading that mentions a path (``Any src/x.py``)."""
+    tokens = _words(line)
+    if not tokens:
+        return False
     first = tokens[1] if tokens[0].endswith(":") and len(tokens) > 1 else tokens[0]
     # ``is_path`` is made for prose: it knows no ``scripts/`` and no ``evals/**``
     return bool(is_path(first)) or first.endswith("/") or "/*" in first
@@ -176,6 +183,10 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
     entries: list[str] = []
     nested = False   # below another heading, also one inside a bullet or a quote: a bare ``any`` there declares nothing
     past = False     # below a heading that would have ended the section, had it an entry: no ``any`` there does
+    # an underlined heading may span lines, and is judged once: by the line right above its underline (the last write
+    # per heading wins here), and by whether the section had an entry where it begins
+    above_rule = {line.headings: before.text for before, line in pairwise(section) if line.underlined}
+    judged, had_entry = 0, False
     for ln, top, bullet, example, underlined, headings in section[1:]:
         nested = nested or headings > section[0].headings
         if example and not top:
@@ -185,15 +196,18 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
                 break
             nested = True
             continue  # a nested sub-heading (``### repo``) stays inside the section
-        tokens = ln.strip().lstrip("-*+").strip().replace("`", " ").replace(",", " ").split()
+        if underlined and headings != judged:
+            judged, had_entry = headings, bool(entries)
+        tokens = _words(ln)
         if not tokens:
             continue
-        # a heading too, but ``---`` right under a path was meant as a rule: the path stays an entry;
+        # a heading too, but ``---`` right under a path was meant as a rule: the lines above it stay entries;
         # and an empty scope is unrestricted, so a section does not end before its first entry
-        if underlined and not (underlined == 2 and _begins_with_path(tokens, is_path)):
-            if entries and underlined <= level:
+        if underlined and not (
+                underlined == 2 and any(_begins_with_path(text, is_path) for text in (ln, above_rule[headings]))):
+            if had_entry and underlined <= level:
                 break
-            if entries or not ln.strip("= \t"):
+            if had_entry or not ln.strip("= \t"):
                 continue   # ``===`` itself is no entry
             past = past or underlined <= level
         if tokens[0].endswith(":"):
