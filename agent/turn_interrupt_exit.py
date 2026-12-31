@@ -1,7 +1,8 @@
-"""Shared interrupt-exit and interruptible-backoff helpers for the turn loop.
+"""Shared turn-exit and interruptible-backoff helpers for the turn loop.
 
-Leaf module every caller imports directly, so interrupt handling lives in one place without an
-import cycle between the recovery and overflow modules.
+Leaf module every caller imports directly, so interrupt handling, and what an exit that skips
+``finalize_turn`` owes an unread steer (``save_unfinalized_turn`` / ``unfinalized_result``), live in one
+place without an import cycle between the recovery and overflow modules.
 """
 
 from __future__ import annotations
@@ -50,6 +51,30 @@ def _steer_wiped_log_args(agent: Any, abort_message: str) -> Optional[tuple]:
         return None
 
 
+def save_unfinalized_turn(agent: Any, messages: list[dict[str, Any]], conversation_history: Any) -> None:
+    """``_persist_session`` for an exit that skips ``finalize_turn``: a steer row no request carried goes back
+    to the buffer first, or it is saved, and its ticket reads, as sent."""
+    from agent.interrupt_control import take_back_undispatched_steers
+    take_back_undispatched_steers(agent, messages)
+    agent._persist_session(messages, conversation_history)
+
+
+def unfinalized_result(agent: Any, messages: list[dict[str, Any]], result: dict[str, Any]) -> dict[str, Any]:
+    """``result`` for a turn that ends without ``finalize_turn``. Every such exit builds its result through this
+    (``tests/agent/test_unfinalized_turn_exits.py`` refuses one that does not): an unread steer leaves
+    ``messages``, a plain one is named in ``pending_steer`` and a ticketed one stays withdrawable. Steering
+    closes, so a later steer is refused and its surface queues it. With no steer waiting, a pending interrupt
+    is left as it is. Call it only where the turn really ends: a result dropped later loses the steer."""
+    from agent.interrupt_control import InterruptControlMixin, take_back_undispatched_steers
+    take_back_undispatched_steers(agent, messages)
+    if isinstance(agent, InterruptControlMixin):  # a stand-in has no steering
+        agent._close_steer()
+    if isinstance(vars(agent).get("_pending_steer"), str):
+        from agent.turn_finalizer import _settle_leftover_steer
+        _settle_leftover_steer(agent, result)
+    return result
+
+
 def abort_turn_on_interrupt(
     agent: Any, messages: list[dict[str, Any]], conversation_history: Any, api_call_count: int, *,
     abort_message: str, interrupt_text: str,
@@ -67,8 +92,8 @@ def abort_turn_on_interrupt(
     close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
     from agent.turn_usage import flush_pending_moa_usage
     flush_pending_moa_usage(agent, interrupt=True)
-    agent._persist_session(messages, conversation_history)
-    result = {
+    save_unfinalized_turn(agent, messages, conversation_history)
+    result = {  # steer-exit: exempt -- settle_turn_end below, steer or not
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
         "completed": False, "interrupted": True,
     }

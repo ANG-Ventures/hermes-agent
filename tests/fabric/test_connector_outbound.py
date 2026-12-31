@@ -7,6 +7,7 @@ same action, the test runs both and compares what Discord was left with.
 import asyncio
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from contextlib import suppress
@@ -25,6 +26,7 @@ from tests.gateway.conftest import _ensure_discord_mock
 _ensure_discord_mock()
 
 import plugins.platforms.discord.adapter as discord_platform
+from fabric.connector.buffer import Buffer
 from fabric.connector.core import ConnectorServer
 from fabric.connector.discord import outbound as outbound_module
 from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
@@ -42,7 +44,7 @@ from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from persistence_assembly import profile_scope
 from tests.fabric import test_connector_inbound as inbound_tests
-from tests.fabric.test_connector_inbound import BOT, HOST, SECRET, Channel, Thread, message
+from tests.fabric.test_connector_inbound import BOT, HOST, SECRET, Channel, DMChannel, Thread, message
 from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep as _ReplayHarness, _execute, _holder
 from tests.waiting import async_wait_until
 
@@ -174,7 +176,9 @@ async def server(held):
         await link.send({"type": "going_idle_ack"})
     made.handlers["going_idle"] = idle
     made.clock = [1000.0]
-    made.out = DiscordOutbound(held, made, now=lambda: made.clock[0])
+    made.chats = Buffer()  # the chats a message came from: the channel and its thread
+    made.chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    made.out = DiscordOutbound(held, made, now=lambda: made.clock[0], chats=made.chats)
 
     async def deliver(event):
         assert await made.deliver(HOST, event.wire)
@@ -990,3 +994,363 @@ async def test_a_reply_sent_again_under_its_key_is_posted_once_and_one_that_fail
     assert not (await send("k3", "third"))["success"]
     assert (await send("k3", "third"))["success"]
     assert [one["text"] for one in held._client.shown()].count("third") == 1
+
+
+# ---- the reader's findings H2, H3 and H5 (card t_d639a3d8) ---------------------------------------------------------
+
+def _raw(host, **action):
+    """One action on the host's real link, as the holder's answer to it."""
+    return host._transport.send_outbound({"chat_id": CHAT, **action})
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_a_newer_one_overtook_does_not_land_after_it(held, host, server, monkeypatch):
+    """H2. Each frame is its own task at the holder: a stream's edit that Discord answers late landed after the
+    edit that finished the reply, which then showed its own beginning."""
+    sent = await host.send(CHAT, "k0")
+    late, plain = asyncio.Event(), Posted.edit
+
+    async def edit(self, *, content=None, **rest):
+        if content == "the beginning":
+            await late.wait()
+        await plain(self, content=content, **rest)
+    monkeypatch.setattr(Posted, "edit", edit)
+    arrived, handle = [], server.outbound
+
+    async def counted(link, frame):
+        arrived.append(frame["action"].get("edit_seq"))
+        return await handle(link, frame)
+    server.outbound = counted
+    old = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the beginning", edit_seq=5))
+    await async_wait_until(lambda: late._waiters, what="the old edit at Discord")
+    older = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the middle", edit_seq=7))
+    new = asyncio.ensure_future(_raw(host, op="edit", message_id=sent.message_id, content="the whole reply",
+                                     edit_seq=9))
+    await async_wait_until(lambda: arrived == [5, 7, 9], what="both later edits at the holder")
+    late.set()
+    older, newest, _ = await asyncio.gather(older, new, old)
+    assert newest["success"] and not older["success"] and "newer edit" in older["error"], (newest, older)
+    assert [m["text"] for m in held._client.shown()] == ["the whole reply"]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_from_a_link_that_a_newer_one_replaced_is_refused_and_logged(held, host, server, caplog):
+    """H2. The edits written into a link that went dark arrive when it is back, and a newer link is there."""
+    sent = await host.send(CHAT, "the whole reply")
+    stale = outbound_module.Link(HOST, None, generation=1, remote="127.0.0.1")
+    frame = {"action": {"op": "edit", "chat_id": CHAT, "message_id": sent.message_id, "content": "the beginning"}}
+    assert not server.is_current(stale) and server.is_current(server.link_for(HOST))
+    answer = await server.out.handle(stale, frame)
+    assert not answer["success"] and "replaced" in answer["error"]
+    assert [m["text"] for m in held._client.shown()] == ["the whole reply"]
+    assert f"{HOST}#1@127.0.0.1" in caplog.text
+    assert (await server.out.handle(server.link_for(HOST), frame))["success"]
+
+
+def _refuse_part(held, monkeypatch, number, times):
+    """Discord refuses the *number*-th message posted to the thread, *times* times."""
+    there, posts, refused = held._client.channels[13], [0], [0]
+    plain = there.send
+
+    async def send(content=None, **rest):
+        posts[0] += 1
+        if content != outbound_module.INCOMPLETE_LINE and posts[0] >= number and refused[0] < times:
+            refused[0] += 1
+            raise RuntimeError("403 Forbidden (error code: 50001): Missing Access")
+        return await plain(content, **rest)
+    monkeypatch.setattr(there, "send", send)
+    monkeypatch.setattr(outbound_module, "_PART_AGAIN_S", (0, 0, 0))
+
+
+@pytest.mark.asyncio
+async def test_a_part_discord_refused_once_is_posted_again_and_the_reply_is_whole(held, host, monkeypatch):
+    """H3. The reply stopped at its first part and was sent again cut at 3,500 characters, counted as delivered."""
+    reply = " ".join(f"k{n:04d}" for n in range(900))
+    _refuse_part(held, monkeypatch, 2, times=1)
+    result = await host._send_with_retry(CHAT, reply)
+    assert result.success
+    shown = " ".join(m["text"] for m in held._client.shown()).split()
+    assert [word for word in shown if word.startswith("k")] == reply.split()
+
+
+@pytest.mark.asyncio
+async def test_a_part_that_cannot_be_posted_is_said_in_the_chat_and_the_reply_is_not_delivered(
+        held, host, monkeypatch):
+    """H3. Not delivered to the gateway, a line to the person, and no cut copy of the reply."""
+    reply = " ".join(f"k{n:04d}" for n in range(900))
+    _refuse_part(held, monkeypatch, 2, times=99)
+    result = await host._send_with_retry(CHAT, reply)
+    assert not result.success and result.raw_response["partial_overflow"]
+    shown = [m["text"] for m in held._client.shown()]
+    assert shown[1:] == [outbound_module.INCOMPLETE_LINE] and reply.startswith(shown[0].rsplit(" (1/", 1)[0])
+
+
+@pytest.mark.asyncio
+async def test_the_holder_acts_only_in_a_chat_a_message_came_from_or_the_config_names(
+        held, host, server, caplog):
+    """H5. Whoever has the link secret posted wherever the token reaches: another guild, a stranger's DM."""
+    client = held._client
+    client.channels[50] = fake_channel(client, Channel, 50)       # no message ever came from it
+    client.channels[60] = fake_channel(client, DMChannel, 60)     # a stranger's DM
+    client.channels[60].recipient = SimpleNamespace(id=4242)
+    client.channels[70] = fake_channel(client, Channel, 70)       # the config names it
+    held.config.extra["free_response_channels"] = "70"
+    refused = [await _raw(host, op="send", chat_id="50", content="x"),
+               await _raw(host, op="send", chat_id="60", content="x"),
+               await _raw(host, op="send", content="x", metadata={"thread_id": "50"}),
+               await _raw(host, op="thread_create", chat_id="50", thread_name="made"),
+               await _raw(host, op="typing", chat_id="50")]
+    assert [answer["success"] for answer in refused] == [False] * 5, refused
+    assert held._client.shown() == [] and 77 not in client.channels and client.requests == []
+    assert "send to chat 50 refused" in caplog.text and f"link {HOST}#" in caplog.text
+    allowed = [await _raw(host, op="send", content="in the thread a message came from"),
+               await _raw(host, op="send", chat_id="12", content="in its channel"),
+               await _raw(host, op="send", chat_id="70", content="where the config says")]
+    assert [answer["success"] for answer in allowed] == [True] * 3, allowed
+    server.chats.add(("discord", "1", "60"), {"source": {"chat_id": "60"}})  # the stranger writes to the bot
+    assert (await _raw(host, op="send", chat_id="60", content="an answer"))["success"]
+
+
+# ---- Prism round 1 on #2587 ------------------------------------------------------------------------------------------
+
+def test_a_file_from_before_the_chat_table_knows_the_chats_of_what_it_holds(tmp_path):
+    """Its pending messages are given to the gateway, and the replies to their chats were refused."""
+    old = Buffer(path=tmp_path / "holder.db")
+    old.add(("discord", "1", "50"), {"source": {"chat_id": "50", "thread_id": "51"}})
+    old._db.execute("DROP TABLE chat")
+    old._db.commit()
+    old._db.close()
+    again = Buffer(path=tmp_path / "holder.db")
+    assert again.knows_chat("50") and again.knows_chat("51") and not again.knows_chat("52")
+
+
+def test_a_files_note_a_locked_file_refused_is_written_with_its_event(tmp_path):
+    """The note is written before the event is: refused after sqlite's 5 s, it cost the whole message."""
+    buffer = Buffer(path=tmp_path / "holder.db")
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    buffer.note_file("abc", "/cache/notes.png")
+    assert buffer.file("abc") == "/cache/notes.png"
+    other.execute("ROLLBACK")
+    other.close()
+    buffer.add(("discord", "1", "13"), {"source": {"chat_id": "13"}, "media": [{"url": "x/relay/media/abc"}]})
+    assert Buffer(path=tmp_path / "holder.db").file("abc") == "/cache/notes.png"
+
+
+def test_a_files_note_written_after_a_refused_one_is_the_one_kept(tmp_path):
+    """A note the locked file refused stayed owed after a later note for that file was written: the owed path
+    was the one read, and the next event wrote it over the later one."""
+    buffer = Buffer(path=tmp_path / "holder.db")
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    buffer.note_file("abc", "/cache/old.png")
+    other.execute("ROLLBACK")
+    other.close()
+    buffer.note_file("abc", "/cache/new.png")
+    assert buffer.file("abc") == "/cache/new.png"
+    buffer.add(("discord", "1", "13"), {"source": {"chat_id": "13"}})
+    assert Buffer(path=tmp_path / "holder.db").file("abc") == "/cache/new.png"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_takes_the_place_of_its_own_cut_beginning_not_of_one_it_begins_with(host):
+    """Two cut replies in one chat, the earlier the start of the later. The later reply, sent whole, removed
+    the earlier one's beginning and left its own."""
+    host._cut_beginnings[CHAT] = {"1": "Done.", "2": "Done. More details."}
+    assert host._cut_beginning_of(CHAT, "Done. More details.") == "2"
+    assert host._cut_beginning_of(CHAT, "Done.\n(a line more)") == "1"
+
+
+@pytest.mark.asyncio
+async def test_an_archived_threads_receipt_is_posted_only_in_a_chat_of_ours(held, server, caplog):
+    """The adapter posts it in the thread's parent, which the holder's check of the send did not see."""
+    client, posted = held._client, []
+    thread = client.channels[13]
+    for parent_id in (60, 12):  # a parent no message came from, then the fixture's
+        client.channels[parent_id] = thread.parent = parent = fake_channel(client, Channel, parent_id)
+        plain = parent.send
+        parent.send = AsyncMock(wraps=plain)
+        await held._archived_thread_receipt(thread, "13", f"reply {parent_id}", None, {"notify": True})
+        posted.append(parent.send.await_count)
+    assert posted == [0, 1], caplog.text
+    assert "no receipt in chat 60" in caplog.text, caplog.text
+
+
+# ---- the reader's findings M1, M2, M4, M5, M6 and M9 (card t_d639a3d8) ---------------------------------------------
+
+def _posts_a_nonce_once(held):
+    """As Discord does: a message whose nonce it has is not posted again, the first one is the answer."""
+    there, by_nonce = held._client.channels[13], {}
+    plain = there.send
+
+    async def send(content=None, *, nonce=None, **rest):
+        if nonce is not None and nonce in by_nonce:
+            return by_nonce[nonce]
+        posted = await plain(content, **rest)
+        if nonce is not None:
+            by_nonce[nonce] = posted
+        return posted
+    there.send = send
+
+
+@pytest.mark.asyncio
+async def test_a_last_edit_made_again_after_the_holder_restarted_posts_no_continuation_twice(held, host, server):
+    """M1. The holder forgot the edit's key with its process, and the continuations carried no nonce."""
+    _posts_a_nonce_once(held)
+    begun = await host.send(CHAT, "the beginning")
+    lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
+    edit = dict(op="edit", message_id=begun.message_id, content="".join(lines), finalize=True, send_key="k" * 32)
+    assert (await _raw(host, **edit))["success"]
+    server.out._sent.clear()  # what a restart of the holder leaves of its memory
+    assert (await _raw(host, **edit))["success"]
+    shown = [m["text"] for m in held._client.shown()]
+    assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), len(shown)
+
+
+@pytest.mark.asyncio
+async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_reply(server, held, host, monkeypatch):
+    """M2. The note was one per chat and tied to the reply by its first 80 characters: another turn's reply with
+    the same opening removed the beginning, and of two cut replies one beginning stayed for good."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    transport, opening = host._transport, "Here is the summary you asked for, with the open points first and the numbers: "
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    first, second = await host.send(CHAT, "beginning of A"), await host.send(CHAT, "beginning of C")
+    transport.hold_redial()
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not transport.is_platform_ready("discord"), what="the link gone")
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    assert not (await _finishing_edit(host, first.message_id, opening + "A")).success
+    assert not (await _finishing_edit(host, second.message_id, opening + "C")).success
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 240.0)
+    transport.release_redial()
+    assert (await host._send_with_retry(CHAT, opening + "B, another turn's")).success
+    assert [m["text"] for m in held._client.shown()][:2] == ["beginning of A", "beginning of C"]
+    assert (await host._send_with_retry(CHAT, opening + "C")).success
+    assert (await host._send_with_retry(CHAT, opening + "A")).success
+    assert [m["text"][len(opening):] for m in held._client.shown()] == ["B, another turn's", "C", "A"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["a link", "no link"])
+async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch, then):
+    """M4. Taken for "no buttons here", the question was asked again as text and the card had dead buttons."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    carry_out, lost = server.outbound, []
+
+    async def answer_lost(link, frame):
+        answer = await carry_out(link, frame)
+        if not lost:
+            lost.append(frame)
+            await link.ws.close()
+        return answer
+    server.outbound = answer_lost
+    write, tries = host._transport.send_outbound, []
+
+    async def send_outbound(action, **more):  # the second try may find that the new link went as well
+        tries.append(action["op"])
+        if then == "no link" and len(tries) == 2:
+            return {"success": False, "error": "relay transport not connected"}
+        return await write(action, **more)
+    monkeypatch.setattr(host._transport, "send_outbound", send_outbound)
+    asked = await host._send_prompt(CHAT, prompt_kind="clarify", text="Which colour?", prompt_id="owner.1a2b",
+                                    options=[{"id": "c0", "label": "red"}, {"id": "other", "label": "Other"}])
+    assert lost and asked is not None and asked.success
+    cards = [m for m in held._client.channels[13].posted.values() if m.view is not None]
+    assert len(cards) == 1 and asked.message_id == str(cards[0].id)
+
+
+@pytest.mark.asyncio
+async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(held, host, monkeypatch):
+    """M5. The new process took the press for another gateway's and said nothing; behind a holder there is none."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    press = turn()
+    press.prompt_response = {"prompt_id": "elsewhere.1a2b", "option_id": "once", "prompt_message_id": None}
+    assert await host._consume_prompt_response(press)
+    await async_wait_until(lambda: any("no longer waiting" in (m["text"] or "") for m in held._client.shown()),
+                           what="the presser told that the card expired")
+
+
+@pytest.mark.asyncio
+async def test_an_attachment_with_no_answer_from_the_holder_is_said_to_be_unconfirmed(held, host, monkeypatch, tmp_path):
+    """M6: written into a link that had gone dark, it was lost and reported as sent. The second reader's N5: it was
+    then said to be not delivered, also when it is in the chat and only the answer was lost."""
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    carry_out = host._gated_op
+
+    async def answer_lost(chat_id, action, **more):
+        answer = await carry_out(chat_id, action, **more)
+        return {"success": False, "ambiguous": True, "error": "relay transport connection lost"} \
+            if action["op"] == "send_media" else answer
+    monkeypatch.setattr(host, "_gated_op", answer_lost)
+    (tmp_path / "report.txt").write_text("data")
+    result = await host.send_document(CHAT, str(tmp_path / "report.txt"), caption="the report")
+    file, said = held._client.shown()
+    assert file["files"] == [("report.txt", b"data")]
+    assert "(report.txt), and could not confirm that it arrived" in said["text"] and "deliver" not in said["text"]
+    assert result.raw_response["ambiguous"] and result.raw_response["failure_notice_sent"]
+    assert "may be in the chat" in result.raw_response["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_goes_on_after_an_attachment_the_holder_did_not_answer_for(held, host, monkeypatch, tmp_path):
+    """Prism 9bb71d1ee631: the unconfirmed file was a failure to ``send_message``, which then sent no later file
+    and told the model the send had failed, so that it sent the first one again."""
+    from gateway.outbound.send import _send_live_adapter_media
+
+    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    carry_out = host._gated_op
+
+    async def first_answer_lost(chat_id, action, **more):
+        answer = await carry_out(chat_id, action, **more)
+        return {"success": False, "ambiguous": True, "error": "relay transport connection lost"} \
+            if action["op"] == "send_media" and action.get("filename") == "one.txt" else answer
+    monkeypatch.setattr(host, "_gated_op", first_answer_lost)
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).write_text(name)
+    result = await _send_live_adapter_media(
+        host, CHAT, "", [(str(tmp_path / "one.txt"), False), (str(tmp_path / "two.txt"), False)])
+    assert [name for shown in held._client.shown() for name, _ in shown.get("files") or ()] == ["one.txt", "two.txt"]
+    assert result.get("success") and "[1] of 2" in result["delivery_unconfirmed"], result
+
+
+# ---- the second reader's finding N1 (card t_d639a3d8) ----------------------------------------------------------------
+
+LONG = " ".join(f"k{n:04d}" for n in range(1200))
+
+
+def _missing(held):
+    shown = " ".join(m["text"] or "" for m in held._client.shown())
+    return sum(word not in shown for word in LONG.split())
+
+
+@pytest.mark.asyncio
+async def test_a_reply_is_whole_while_another_process_has_the_holders_file(held, host, server, tmp_path):
+    """Whose chat it is was read from the file: refused, the reply went out as one plain-text message cut at 3,500
+    characters and counted as delivered."""
+    chats = server.out._chats = Buffer(path=tmp_path / "holder.db")
+    chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    try:
+        assert (await host._send_with_retry(CHAT, LONG)).success
+    finally:
+        other.close()
+    assert _missing(held) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reply_waits_when_discord_cannot_say_whose_chat_it_is(held, host, monkeypatch):
+    """The other answer that can be missing: the look-up of a thread the holder has not seen a message from."""
+    client, asked = held._client, []
+    there = fake_channel(client, Thread, 99)
+
+    async def fetch_channel(_id):
+        asked.append(_id)
+        if len(asked) == 1:
+            raise ConnectionResetError("Discord went away")
+        client.channels[99] = there
+        return there
+    client.fetch_channel = fetch_channel
+    assert (await host._send_with_retry("99", LONG, base_delay=0.01)).success
+    assert len(asked) == 2 and _missing(held) == 0

@@ -5997,7 +5997,7 @@ class GatewayRunner(
             "source": src_dict,
             "reason": reason or self._status_action_label(),
             # Masked by the call that writes it: a cancel between the two would lose the follow-up.
-            "event": lambda: inbound_record.spooled_fields(self, fields, text, src),
+            "event": lambda text: inbound_record.spooled(self, fields, src, text),
             # Adapter-granted admission (is_bot / role_authorized /
             # relay) that SessionSource.to_dict never serialises;
             # MAC-bound so a forged record cannot assert it (t_43e058b7).

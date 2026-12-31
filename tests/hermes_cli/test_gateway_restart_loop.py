@@ -738,7 +738,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         result = json.loads(tt.terminal_tool(command=command))
 
         assert result["exit_code"] == 1
-        assert "KeepAlive" in result["error"]
+        assert " ".join(command.split()[:2]) in result["error"]  # the launchctl refusal, not the general one
 
     @pytest.mark.parametrize("command", [
         "launchctl submit -l com.foo -- /path/gateway",

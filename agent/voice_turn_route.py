@@ -177,7 +177,7 @@ def spoken_steer_row(agent: Any, steer_text: str) -> dict[str, Any]:
         row["api_content"] = format_steer_marker(framed_steer_text(parts)).lstrip()
     if spoken_mode(mode for _, mode in parts):  # merged: the row may already carry the gateway's record
         row["display_metadata"] = {**(row.get("display_metadata") or {}), VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
-    stage_steer_row(agent, steer_text, row)  # a ticketed one is sent only once a request carries it
+    stage_steer_row(agent, steer_text, row)  # it is sent only once a request carries it
     return row
 
 

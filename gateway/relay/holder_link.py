@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from fabric.contracts import wire
 from fabric.lease import HolderWord, sleep_counting_clock
 from gateway.relay.holder_switch import discord_holder
+from gateway.relay.prompt_resolvers import close_prompt
 from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 
 HOLD_OP = "fabric_hold"
@@ -92,6 +93,8 @@ _send_key: ContextVar[Optional[str]] = ContextVar("relay_send_key", default=None
 #: For how long a reply whose outcome is not known is tried again under its key. Discord remembers a nonce
 #: for "a few minutes"; the holder remembers the key for as long as it runs.
 SEND_AGAIN_S = 240.0
+UNCONFIRMED_LINE = ("⚠️ I sent a file attachment{name}, and could not confirm that it arrived. "
+                    "If it is not in this chat, please ask for it again.")
 
 
 class SendOnce:
@@ -113,9 +116,10 @@ class SendOnce:
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        #: chat id -> the message that holds the cut beginning of a streamed reply and how that reply starts,
-        #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``).
-        self._cut_beginnings: dict[str, tuple[str, str]] = {}
+        #: chat id -> {the message that holds the cut beginning of a streamed reply: that reply's whole text},
+        #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``). By message:
+        #: two cut replies in one chat are two notes, and each is spent by its own reply only.
+        self._cut_beginnings: dict[str, dict[str, str]] = {}
 
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
         send = super()._send_with_retry  # ty: ignore[missing-attribute]  # the adapter's, after this mixin
@@ -176,16 +180,25 @@ class SendOnce:
         finally:
             _send_key.reset(token)
         if not result.success and (_not_connected(result.error) or _no_answer(result.error) or _part_shown(result)):
-            self._cut_beginnings[str(chat_id)] = (str(message_id), _start(content))  # the reply is sent whole next
+            noted = self._cut_beginnings.setdefault(str(chat_id), {})  # the reply is sent whole next
+            noted[str(message_id)] = _whole(content)
+            while len(noted) > _CUT_BEGINNINGS_KEPT:
+                del noted[next(iter(noted))]
         return result
 
     def _cut_beginning_of(self, chat_id: Any, content: Any) -> Optional[str]:
         """The noted message the reply *content*, now sent to *chat_id*, takes the place of: its note is spent,
         posted or not. Another reply to that chat (another turn's, a notice) is not that reply and takes none."""
-        message_id, start = self._cut_beginnings.get(str(chat_id), (None, ""))
-        if message_id is None or _start(content) != start:
-            return None
-        del self._cut_beginnings[str(chat_id)]
+        noted, reply = self._cut_beginnings.get(str(chat_id), {}), _whole(content)
+        # The whole text, not how it starts: another turn's reply with the same opening removed this one's
+        # beginning. The reply sent whole may carry a line more at its end than the edit had: of two noted
+        # replies where one begins with the other, the longer is the nearer.
+        message_id = max((one for one, whole in noted.items() if whole and reply.startswith(whole)),
+                         key=lambda one: len(noted[one]), default=None)
+        if message_id is not None:
+            del noted[message_id]
+            if not noted:
+                del self._cut_beginnings[str(chat_id)]
         return message_id
 
     async def _cut_beginning_removed(self, chat_id: Any, cut: Optional[str], result: Any) -> Any:
@@ -209,6 +222,70 @@ class SendOnce:
         return (_send_key.get() is not None and (_no_answer(error) or _not_connected(error))
                 ) or BasePlatformAdapter._is_timeout_error(error)
 
+    async def _again_while_unknown(self, result: Optional[dict], again: Callable[[], Awaitable[Optional[dict]]],
+                                   ) -> Optional[dict]:
+        """*result*, a holder's answer to an action the holder carries out once for its id. While it says
+        the frame was written and no answer came, the action is made *again* each time the link is there,
+        for ``SEND_AGAIN_S``."""
+        until, may_be_posted = time.monotonic() + SEND_AGAIN_S, answer_unknown(result)
+        # A later try that found no link says nothing of the first one.
+        while (may_be_posted and answer_missing(result) and time.monotonic() < until
+               and await self._link_again(until - time.monotonic())):
+            result = await again()
+            if result is not None and not result.get("success"):
+                await asyncio.sleep(1.0)  # no answer again, with the link said to be there: no spin
+        return result
+
+    async def _card_asked_once(self, chat_id: str, action: dict) -> Optional[dict]:
+        """The answer to the prompt *action*. Behind a holder, a card whose answer was lost with the link is
+        asked for again under the same prompt id, which the holder posts once: taken for "no buttons here", the
+        question was asked a second time as text, and the card Discord already showed had dead buttons. None
+        while the answer is still not known."""
+        behind_holder = discord_holder() is not None
+
+        def ask() -> Awaitable[Optional[dict]]:
+            return self._gated_op(  # ty: ignore[unresolved-attribute]  # the adapter's
+                chat_id, action, surface_declines=True, surface_ambiguous=behind_holder)
+        result = await ask()
+        if behind_holder:
+            result = await self._again_while_unknown(result, ask)
+            if answer_missing(result):
+                return None
+        return result
+
+    async def _attachment_unconfirmed(self, chat_id: str, action: Mapping[str, Any], answer: Mapping[str, Any],
+                                      caption: Optional[str], reply_to: Optional[str],
+                                      metadata: Optional[dict[str, Any]]) -> Any:
+        """The result of the ``send_media`` *action* whose answer was lost with the link: the file is in the chat, or
+        it was lost too and nothing sends it again. Counted as sent, a lost one was told to nobody; said to be not
+        delivered, one that is in the chat was. So the chat is told what is known, once there is a link to say it on.
+        The result is the relay's for a lost answer, a success marked ``ambiguous``: ``send_message`` and cron read
+        the mark only there, and a failure ended a batch at this file and was sent again."""
+        from gateway.platforms.base import SendResult
+
+        await self._link_again(SEND_AGAIN_S)
+        name = f" ({action['filename']})" if action.get("filename") else ""
+        shown = await self.emit_media_warning(  # ty: ignore[unresolved-attribute]  # the adapter's
+            chat_id, UNCONFIRMED_LINE.format(name=name), caption=caption, reply_to=reply_to, metadata=metadata,
+            shown_metadata=metadata)
+        return SendResult(success=True, message_id=shown.message_id, raw_response={
+            "failure_notice_sent": bool(shown.success), "ambiguous": True,
+            "error": f"attachment not confirmed, it may be in the chat: no answer from the holder ({answer.get('error')})"})
+
+    async def _press_of_a_card_not_minted_here(self, event: Any, prompt_id: str, option_id: str) -> bool:
+        """A button of a card this gateway process did not post was pressed: True, the press is spent. Behind a
+        holder there is no other gateway: the card is this one's, from before its restart, and the presser is
+        told that it expired. The press did nothing and said nothing, and the buttons stayed on."""
+        if discord_holder() is None:
+            logger.debug("relay prompt_response %s (option=%s) belongs to another gateway instance — ignoring",
+                         prompt_id, option_id)
+            return True
+        logger.info("relay prompt_response %s (option=%s) is of this gateway before its restart: expired",
+                    prompt_id, option_id)
+        await self._notify_prompt_expired(event)  # ty: ignore[unresolved-attribute]  # the adapter's
+        close_prompt(self, event, str(getattr(event.source, "chat_id", "") or ""))
+        return True
+
     async def _link_again(self, wait_s: float) -> bool:
         """Whether Discord has a link on this adapter's transport, waiting at most *wait_s* for one."""
         transport = getattr(self, "_transport", None)
@@ -225,6 +302,24 @@ def _no_answer(error: Optional[str]) -> bool:
     return any(words in said for words in ("timed out", "connection lost", "transport closed"))
 
 
+def answer_unknown(result: Optional[Mapping[str, Any]]) -> bool:
+    """A holder's answer that says the frame was written and no answer came: it may have been carried out."""
+    return result is not None and not result.get("success") and bool(
+        result.get("ambiguous") or _no_answer(result.get("error")))
+
+
+def answer_missing(result: Optional[Mapping[str, Any]]) -> bool:
+    """No answer from the holder: ``answer_unknown``, or there was no link to write the frame to."""
+    return answer_unknown(result) or (result is not None and _not_connected(result.get("error")))
+
+
+def part_posted(result: Mapping[str, Any]) -> dict[str, Any]:
+    """What a send's result carries beside *result*'s own fields: *result* itself when it is a holder's "some
+    parts are posted, the rest is not". Without it the reply was sent again as one plain-text message cut at
+    3,500 characters, and counted as delivered."""
+    return {"raw_response": result} if result.get("partial_overflow") else {}
+
+
 def _not_connected(error: Optional[str]) -> bool:
     """The transport's words for a send with no link: nothing was written."""
     return "relay transport not connected" in str(error or "").lower()
@@ -236,9 +331,13 @@ def _part_shown(result: Any) -> bool:
     return isinstance(raw, Mapping) and bool(raw.get("partial_overflow"))
 
 
-def _start(content: Any) -> str:
-    """How a reply starts: what ties the whole reply being sent to the cut beginning noted for it."""
-    return str(content or "").lstrip()[:80]
+#: Cut beginnings noted for one chat, oldest dropped first.
+_CUT_BEGINNINGS_KEPT = 8
+
+
+def _whole(content: Any) -> str:
+    """A reply's text: what ties the whole reply being sent to the cut beginning noted for it."""
+    return str(content or "").strip()
 
 
 def _no_link(result: Any) -> bool:
@@ -251,12 +350,27 @@ def _outcome_unknown(result: Any) -> bool:
     return not result.success and ((isinstance(raw, Mapping) and bool(raw.get("ambiguous"))) or _no_answer(result.error))
 
 
+_edits_made = [0]
+
+
+def _edit_seq() -> int:
+    """A number for the next edit this gateway makes: higher than every one before it, of this process and of
+    the one before (it starts at the clock, in microseconds)."""
+    _edits_made[0] = max(_edits_made[0] + 1, time.time_ns() // 1000)
+    return _edits_made[0]
+
+
 def framed(adapter: Any, action: dict) -> dict:
     """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one, ``finalize``
-    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), and with the frame header
-    when the adapter has a holder link."""
+    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), ``edit_seq`` on every edit
+    behind a holder (the holder carries out no edit older than the newest it has for that message: an edit
+    written into a link that went dark arrives when the link is back, after the edit that finished the reply),
+    and with the frame header when the adapter has a holder link."""
     key, op = _send_key.get(), action.get("op")
-    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and discord_holder() is not None
+    behind_holder = discord_holder() is not None
+    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and behind_holder
+    if op == "edit" and behind_holder:
+        action = {**action, "edit_seq": _edit_seq()}
     if key is not None and (op == "send" or finishing):
         action = {**action, "send_key": key}
     if finishing:
