@@ -21,7 +21,7 @@ from agent.i18n import t
 from gateway import owner_reach, owner_receipts
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
-from gateway.drain_notice import drop_unwanted_notices, hand_over, restart_notices_off
+from gateway.drain_notice import drop_unwanted_notices, hand_over, restart_notices_off, stays_until_answered
 from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
@@ -336,7 +336,7 @@ class GatewayStartupMixin:
                 continue
             queue.pop(0)
             spool_path = getattr(event, "_hermes_restart_followup_path", None)
-            if spool_path and not restart_notices_off(self, source):  # else it stays until it is answered
+            if spool_path and not stays_until_answered(self, event):  # else it stays until it is answered
                 from gateway.fork_ext.restart_followups import acknowledge_followup
                 await asyncio.to_thread(acknowledge_followup, spool_path)
             last_warning_at.pop(id(event), None)

@@ -8688,7 +8688,7 @@ def call_llm(
         _record_aux_call_cost(response, route_info, streamed=bool(stream))
         if not stream:
             from agent.aux_accounting import record_aux_api_call
-            record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
+            record_aux_api_call(response, task, aux_route.served_route(route_info),
                                 route_id=aux_route.id_for(route_info.get("provider")),
                                 pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response
@@ -9028,7 +9028,7 @@ async def async_call_llm(
             )
         outcome = "ok"
         from agent.aux_accounting import record_aux_api_call
-        record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
+        record_aux_api_call(response, task, aux_route.served_route(route_info),
                             route_id=aux_route.id_for(route_info.get("provider")),
                             pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response

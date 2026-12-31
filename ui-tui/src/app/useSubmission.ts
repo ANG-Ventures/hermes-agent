@@ -14,7 +14,7 @@ import type { Msg } from '../types.js'
 
 import { cancelPendingRewind, sendPendingRewind } from './backtrackStore.js'
 import { reportSlashCommand } from './createSlashHandler.js'
-import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler } from './interfaces.js'
+import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler, SlashSubmission } from './interfaces.js'
 import { stagePastes } from './pasteStore.js'
 import { applyQueuePlan, planQueueSlash } from './queueSlash.js'
 import { findSlashCommand } from './slash/registry.js'
@@ -45,6 +45,73 @@ export const queueItemFromSlash = (displayCommand: string, expandedCommand: stri
 
   return queueItem(slashArgument(expandedCommand), display)
 }
+
+/**
+ * How Enter treats a slash command typed while queued row `label` is being edited. The row holds
+ * the command's expansion, so `edit` (text added after the label, or the row was never expanded)
+ * edits the row like any other; `rerun` (same command, new argument) needs a new expansion, sent
+ * in place of the row. Undefined: another command, which runs and leaves the row queued.
+ */
+export const queuedCommandEdit = (typed: string, label: string, row?: QueueItem): 'edit' | 'rerun' | undefined => {
+  if (!looksLikeSlashCommand(label) || parseSlashCommand(typed).name !== parseSlashCommand(label).name) {
+    return undefined
+  }
+
+  const extended = typed.startsWith(label) && !/\S/.test(typed[label.length] ?? '')
+
+  if (extended || !row || row.text === row.display) {
+    return 'edit'
+  }
+
+  return 'rerun'
+}
+
+/**
+ * Enter on `typed`: `editIdx` is the queue slot being edited, `runsCommand` whether it runs as a slash
+ * command, `replaced` the row that command's prompt replaces, `locked` a row already being sent.
+ */
+const readQueueEdit = (typed: string, unbound: boolean, refs: ComposerRefs, actions: ComposerActions) => {
+  const editIdx = refs.queueEditRef.current
+  const row = editIdx === null ? undefined : refs.queueRef.current[editIdx]
+  const isSlash = looksLikeSlashCommand(typed)
+  const edit = isSlash && !unbound && editIdx !== null ? queuedCommandEdit(typed, actions.queueDraft(editIdx), row) : undefined
+  const locked = Boolean(row?.inFlight)
+
+  return {
+    editIdx,
+    locked,
+    replaced: edit === 'rerun' ? row : undefined,
+    runsCommand: isSlash && edit !== 'edit' && !(edit === 'rerun' && locked)
+  }
+}
+
+/** What a slash command sends with its prompt; `replaced` is the queued row that prompt stands in for. */
+const slashSubmission = (
+  attachments: SlashSubmission['attachments'],
+  tokens: ComposerToken[],
+  replaced: QueueItem | undefined,
+  refs: ComposerRefs,
+  actions: ComposerActions,
+  restore: (error: Error) => boolean
+): SlashSubmission => ({
+  attachments: [...(replaced?.attachments ?? []), ...attachments],
+  expand: expandTokens(tokens),
+  // Only now: a command that fails or sends nothing leaves the row queued.
+  saved: () => {
+    const at = replaced ? refs.queueRef.current.indexOf(replaced) : -1
+
+    if (at >= 0) {
+      actions.removeQueue(at)
+    }
+  },
+  unsaved: error => {
+    const at = restore(error) && replaced ? refs.queueRef.current.indexOf(replaced) : -1
+
+    if (at >= 0) {
+      actions.setQueueEdit(at)
+    }
+  }
+})
 
 export const prepareSubmission = (display: string, tokens: ComposerToken[]) => ({
   display,
@@ -253,16 +320,20 @@ export function useSubmission(opts: UseSubmissionOptions) {
         return send(text, true, item.display, value => value, { destination, queueItem: item, skipDetectDrop: true })
       }
 
-      if (text.startsWith('!')) {
-        return shellExec(text.slice(1).trim(), destination, item)
+      // A paste added by a queue edit is data, as in a fresh submit: only the typed text is read for markers.
+      const typed = item?.typed?.text ?? text
+      const expand = item?.typed?.expand ?? ((value: string) => value)
+
+      if (typed.startsWith('!')) {
+        return shellExec(typed.slice(1).trim(), destination, item)
       }
 
-      if (hasInterpolation(text)) {
+      if (hasInterpolation(typed)) {
         patchUiState({ busy: true })
 
         return interpolate(
-          text,
-          result => send(result, true, undefined, value => value, { destination, queueItem: item }),
+          typed,
+          result => send(expand(result), true, undefined, value => value, { destination, queueItem: item }),
           destination,
           item
         )
@@ -386,7 +457,16 @@ export function useSubmission(opts: UseSubmissionOptions) {
         }
       }
 
-      if (looksLikeSlashCommand(full)) {
+      const live = getUiState()
+
+      // No session yet (boot, or the socket is down): the input joins the local queue and the
+      // sid/connected drain effect sends it once the session is bound. On an attached gateway
+      // the first session.create lands seconds after the composer accepts input, so an Enter
+      // in that window must not be refused.
+      const unbound = !live.sid || live.gatewayConnected === false
+      const { editIdx, locked, replaced, runsCommand } = readQueueEdit(full, unbound, composerRefs, composerActions)
+
+      if (runsCommand) {
         const slash = prepareSlashSubmission(full, submissionTokens)
 
         appendMessage({ kind: 'slash', role: 'system', text: slash.display })
@@ -426,7 +506,19 @@ export function useSubmission(opts: UseSubmissionOptions) {
           composerActions.clearIn()
           // Image tokens are labels in the command; the descriptors and their
           // expander ride along so a skill/alias send still carries the image.
-          slashRef.current(slash.command, { attachments: submission.attachments, expand: expandTokens(submissionTokens) })
+          slashRef.current(
+            slash.command,
+            slashSubmission(submission.attachments, submissionTokens, replaced, composerRefs, composerActions, error => {
+              // Another row picked while the command ran owns the composer now.
+              const kept =
+                composerRefs.queueEditRef.current === null && composerActions.restoreDraft(full, submissionTokens, destination)
+
+              sys(kept ? t('canonical.queue.notSavedDraftKept', error.message) : `error: ${error.message}`)
+              patchUiState({ status: t('canonical.queue.statusInputNotSaved') })
+
+              return kept
+            })
+          )
         }
 
         return
@@ -441,14 +533,6 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // The user row shows each chip and expands it from these payloads.
       stagePastes(full, submission.text, submissionTokens)
 
-      const live = getUiState()
-
-      // No session yet (boot, or the socket is down): the input joins the local queue and the
-      // sid/connected drain effect sends it once the session is bound. On an attached gateway
-      // the first session.create lands seconds after the composer accepts input, so an Enter
-      // in that window must not be refused.
-      const unbound = !live.sid || live.gatewayConnected === false
-
       if (unbound) {
         composerActions.pushHistory(toHistory)
         journaled(() => composerActions.enqueue(submission.text, submission.display, destination, submission.attachments))
@@ -456,10 +540,13 @@ export function useSubmission(opts: UseSubmissionOptions) {
         return
       }
 
-      const editIdx = composerRefs.queueEditRef.current
-
       if (editIdx !== null) {
-        const picked = journaled(() => composerActions.takeQueue(editIdx, full))?.value
+        // Already being sent, so it cannot change: the draft and the selection stay.
+        if (locked) {
+          return
+        }
+
+        const picked = journaled(() => composerActions.takeQueue(editIdx, full, submissionTokens))?.value
         composerActions.setQueueEdit(null)
 
         if (!picked || !live.sid) {

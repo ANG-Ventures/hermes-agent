@@ -16,6 +16,7 @@ from typing import Any, Mapping, Optional, Protocol, Sequence, TypeAlias, runtim
 from ..authority.vocabulary import OwnerRule
 from ..core.errors import Conflict, TransientStoreError
 from ..core.identity import JsonValue, SessionId
+from .messages import NewMessage
 from .search import SenderScope
 
 __all__ = [
@@ -958,6 +959,10 @@ class SessionRepository(Protocol):
 
     def create(self, spec: NewSession) -> SessionId:
         """Upsert the row and return its id. An existing row keeps every column an earlier writer set (a placeholder ``unknown`` source takes the spec's; ``user_id`` is never filled later) and fills the unset ones; a config holding only a ``_reset_from`` marker takes the spec's config with the marker kept. A child fills unset cwd and git columns from its parent, and its owner within the same ``agent:<ns>:`` key namespace; a compression continuation (parent ended by compression, not a delegate or branch fork of it) also fills its routing and peer columns. A retired absent id raises ``RetiredSessionError('not_found')``."""
+        ...
+
+    def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage]) -> SessionId:
+        """Create a new session that holds ``messages``, its counters set to them; returns its id. A long transcript is written in several short writes and other writers get in between them, but no read finds the session or its messages before the last one, and a writer that dies leaves no session. An id that has a row, or whose messages are still being written or removed, raises ``Conflict`` with nothing written; a retired id ``RetiredSessionError('not_found')``."""
         ...
 
     def create_exclusive(

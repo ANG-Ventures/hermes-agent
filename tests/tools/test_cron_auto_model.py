@@ -51,6 +51,15 @@ def test_auto_that_cannot_resolve_degrades_to_unpinned():
     assert provider is None  # provider dropped too — no half-pinned job
 
 
+def test_explicit_auto_ignores_the_provider_beside_it_when_the_agent_has_none():
+    """Prism c77f633698e1: an agent on an unnamed endpoint publishes a model and no provider."""
+    ct.set_current_agent_model(None, "claude-opus-5-5")
+    try:
+        assert ct._resolve_cron_llm_model("auto", "claude-apr") == ("claude-opus-5-5", None)
+    finally:
+        _clear_agent_model()
+
+
 def test_resolve_model_override_passes_auto_through():
     # The object→string flattener must NOT pin a config provider onto "auto";
     # that would half-pin the job before the live-agent resolver runs.
