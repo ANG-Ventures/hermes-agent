@@ -262,9 +262,12 @@ class ModelBatches:
             commands.append(f"/reasoning {batch.effort}")
         done = await self._run(key, source, commands)
         now, revision = await self._saved(key)
-        # What /model saved is the truth, also when it spells the route in another way than was foreseen.
-        if now is None or not ("/model" in done["landed"]
-                               or same_route(now, {"model": row.to_model, "provider": row.to_provider})):
+        # What /model saved is the truth, also when it spells the route in another way than was foreseen. One that
+        # landed before a restart wrote the pin; the target alone proves nothing, a chat on its fallback had it before.
+        landed = "/model" in done["landed"] or (
+            same_route(now, {"model": row.to_model, "provider": row.to_provider})
+            and (now, revision) != (row.prior, row.prior_revision))
+        if now is None or not landed:
             await self._settle(batch, row, "failed", _first_line(done["replies"]))
             return
         row.to_model, row.to_provider = now["model"], now["provider"]
@@ -278,11 +281,12 @@ class ModelBatches:
     async def _put_back(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
         now, revision = await self._saved(key)
-        landed = same_route(now, {"model": row.to_model, "provider": row.to_provider})
+        landed = _same_choice(now, {"model": row.to_model, "provider": row.to_provider, "alias": row.to_alias})
         # The same model again, set by a later batch or /model, is a newer choice.
         newer = bool(row.landed_revision) and revision != row.landed_revision
-        if not landed or newer or (now or {}).get("alias", "") != row.to_alias:
-            back = same_route(now, row.prior)
+        if not landed or newer:
+            # A batch that only took the chat off its fallback landed on the prior choice: having it is no revert.
+            back = not landed and _same_choice(now, row.prior)
             await self._settle(batch, row, "reverted" if back else "kept",
                                "" if back else "its model was changed after the batch; left as it is")
             return
@@ -372,6 +376,11 @@ def named_rows(rows: list[Row], names: tuple[str, ...], why_not: str) -> list[Ro
     if missing := set(names) - {name for row in chosen for name in (row.session_id, row.session_key)}:
         raise BatchRefused(f"{why_not} {', '.join(sorted(missing))}")
     return chosen
+
+
+def _same_choice(a: Optional[dict[str, Any]], b: Optional[dict[str, Any]]) -> bool:
+    """The same route through the same alias, which can name another endpoint of the lane."""
+    return same_route(a, b) and (a or {}).get("alias", "") == (b or {}).get("alias", "")
 
 
 def _restore_command(prior: Optional[dict[str, Any]]) -> str:

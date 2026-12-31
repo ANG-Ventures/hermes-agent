@@ -73,8 +73,11 @@ def route_line(model: str, provider: str) -> str:
 
 def _on_fallback(agent: Any) -> bool:
     """Whether the chat's live agent left the chat's own lane, or was built off it. The lane names alone do not
-    tell: an agent can spell its own lane in another way."""
-    return any(getattr(agent, flag, False) is True for flag in ("_fallback_activated", "_pre_agent_fallback"))
+    tell: an agent can spell its own lane in another way. A voice turn's own route sets the flag too, and keeps
+    the chat's in its state until the turn ends."""
+    voice = getattr(agent, "_voice_route_state", None) or {}
+    activated = voice.get("_fallback_activated", getattr(agent, "_fallback_activated", False))
+    return activated is True or getattr(agent, "_pre_agent_fallback", False) is True
 
 
 @dataclass(frozen=True)
