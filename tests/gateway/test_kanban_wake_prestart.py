@@ -12,7 +12,7 @@ from gateway import kanban_wake_queue as wq
 from gateway.kanban_wake_disposition import AUTO, Disposition
 from hermes_cli import kanban_db as kb
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    WORKER_SID, _card, _claims, _green, _human_handback, _raw_event, _verdict, ah, env as wake_env,
+    REPO, WORKER_SID, _card, _claims, _green, _human_handback, _raw_event, _verdict, ah, env as wake_env,
 )
 from tests.gateway.test_kanban_wake_queue import _comments, _crashed, _requeued, _wake, children, executor  # noqa: F401
 
@@ -176,16 +176,110 @@ def test_a_wake_is_not_merged_into_one_whose_child_runs(wakes, state, merged):
         return await wq._merged_into_newer(old, claims)
 
     assert asyncio.run(go()) is merged
-    assert ("old" in claims.get_claim("new")["wake_text"]) is merged is ("old" in new["wake_text"])
+    assert ("old" in claims.get_claim("new")["wake_text"]) is merged
     assert claims.get_claim("old")["state"] == (ah.STATE_TERMINAL if merged else ah.STATE_CLAIMED)
+
+
+def _claim_rows(claims, *rows):
+    """Claimed wakes of one card, oldest first: key -> entry."""
+    out = {}
+    for n, (key, row, status) in enumerate(rows, 1):
+        out[key] = {"key": key, "task_id": "t_1", "event_id": n, "row": row, "status": status, "home_key": "h",
+                    "delegation_id": key, "wake_text": f"<{key}>", "state": ah.STATE_CLAIMED, "queued_at": float(n)}
+        claims.claim(key, dict(out[key]))
+    return out
+
+
+def test_two_merges_at_once_lose_no_text(wakes, monkeypatch):
+    """B goes into C while A goes into B: whichever write is first, C's child or A's own still has A's text."""
+    claims = ah.BoomerangWakeState()
+    rows = _claim_rows(claims, ("a", "completed", "review"), ("b", "completed", "blocked"), ("c", "crash", "review"))
+    real = wq._write_wait
+
+    def write(entry, absorbed, *rest):
+        if absorbed[0]["key"] == "b":   # A's merge into B lands between B's choice of C and its write
+            real(rows["b"], [rows["a"]], claims, False, True)
+        return real(entry, absorbed, *rest)
+
+    monkeypatch.setattr(wq, "_write_wait", write)
+
+    async def go():
+        for key in ("b", "c"):
+            wq.QUEUE.enter(rows[key])
+        return await wq._merged_into_newer(rows["b"], claims)
+
+    assert asyncio.run(go()) is True
+    assert [claims.get_claim(k)["state"] for k in "ab"] == [ah.STATE_TERMINAL] * 2
+    text = claims.get_claim("c")["wake_text"]
+    assert all(text.count(f"<{k}>") == 1 for k in "abc"), text
+
+
+def test_a_started_wake_does_not_hide_an_older_one_that_can_still_take_the_text(wakes):
+    claims = ah.BoomerangWakeState()
+    rows = _claim_rows(claims, *((k, "completed", "review") for k in "abc"))
+    claims.update_claim("c", state=ah.STATE_RUNNING)
+
+    async def go():
+        for key in ("b", "c"):   # both have their slot
+            wq.QUEUE._running[key] = wq._Ticket(rows[key])
+        return await wq._merged_into_newer(rows["a"], claims)
+
+    assert asyncio.run(go()) is True
+    assert claims.get_claim("a")["merged_into"] == "b" and "<a>" in claims.get_claim("b")["wake_text"]
+
+
+def test_the_read_before_the_start_gives_the_child_no_new_action(wakes):
+    """A park return may never approve, also when its row's stop file appears while the parent is resolved."""
+    tid, _event_id = _review(wakes)
+    event_id = _raw_event(tid, "review_requested", {"source": ah.PARK_RETURN_SOURCE, "reviewer": "human:apollo",
+                                                    "summary": f"PR {REPO}#3401"})
+
+    def stop_the_row():
+        ah.park_return_stop_file_path().parent.mkdir(parents=True, exist_ok=True)
+        ah.park_return_stop_file_path().touch()
+
+    wakes["action"], wakes["before"] = "approve", stop_the_row
+    [claim] = _run(wakes, tid, (event_id, "review_park_return", "review_requested", "back from its park"))
+    [goal] = wakes["goals"]
+    assert claim["row"] == "review_park_return" and "allowed actions: comment_why_waits, surface" in goal
+    assert claim["outcome"] not in ("approve", "approved")
+
+
+@pytest.mark.parametrize("kind", ["home_moved", "session_restamped"])
+def test_a_card_that_got_a_new_home_takes_no_write_from_the_old_homes_child(wakes, kind):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "request_changes", lambda: _event(tid, kind, {"session_id": "s2"}, WORKER_SID)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved") and "refuses a write" in goal
+
+
+def test_a_push_before_the_start_takes_no_write_made_for_the_old_head(wakes):
+    """The push writes no board event."""
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "request_changes", lambda: _green(wakes, 3401, head="d" * 40)
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved")
+    assert "d" * 40 in goal and "refuses a write" in goal
+
+
+@pytest.mark.parametrize("bodies", [["x" * 5000], [f"note {n}" for n in range(6)]])
+def test_a_comment_the_child_was_not_shown_whole_still_refuses_its_write(wakes, bodies):
+    tid, event_id = _review(wakes)
+    wakes["action"], wakes["before"] = "request_changes", lambda: [_owner_comment(wakes, tid, b) for b in bodies]
+    [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
+    [goal] = wakes["goals"]
+    assert "Not all of the new text is shown here" in goal and "refuses a write" in goal
+    assert (claim["outcome"], claim["reason"]) == ("superseded", "state moved")
 
 
 def test_a_comment_before_the_start_is_shown_to_the_child_whose_answer_counts(wakes):
     tid, event_id = _review(wakes)
-    wakes["action"], wakes["before"] = "request_changes", lambda: _owner_comment(wakes, tid, "check the lint first")
+    wakes["action"], wakes["before"] = "request_changes", lambda: _owner_comment(wakes, tid, "seen\ncheck the lint first")
     [claim] = _run(wakes, tid, (event_id, "own_repo_review_human", "review_requested", "handback"))
     [goal] = wakes["goals"]
-    assert "> comment by default: check the lint first" in goal and "refuses a write" not in goal
+    assert "> comment by default: seen\n> check the lint first" in goal and "refuses a write" not in goal
     assert claim["outcome"] == "request_changes"
 
 

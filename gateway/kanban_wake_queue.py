@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,7 @@ _SETTING = "delegation.boomerang.wake_child.max_concurrent"
 _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "review_deadman",
                        "boomerang_wake_executed",   # another wake child's receipt, beside the event of its write
                        "session_restamped", "home_moved"})   # a new home: start_check reads it
+_REHOMED = frozenset({"session_restamped", "home_moved"})   # not passable at the child: its parent is the old home's
 #: Board events the moved check never counts, whichever session wrote them (t_18dd13a8): each says how the board or a
 #: host runs the card, never what the card is, asks or got. A kind that could bear on a verdict stays out.
 HOUSEKEEPING_KINDS = frozenset({
@@ -326,7 +328,8 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, uns
     """One state write: ``entry``'s place and text, and the end of the claims it absorbed. A kill leaves both
     or neither, so no wake is lost and none runs twice. Returns the entries closed. An ``entry`` that was
     itself stopped meanwhile closes nothing: ``reconcile`` puts the absorbed wakes back in line. ``unstarted``: nor
-    does one whose child has started, because that child no longer reads the text."""
+    does one whose child has started, because that child no longer reads the text. The text is built here, from the
+    claims on disk, so two merges at the same time lose none of it."""
     from gateway import kanban_boomerang_wake as ah
 
     closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
@@ -336,12 +339,14 @@ def _write_wait(entry: dict, absorbed: list[dict], state: Any, waited: bool, uns
         live = claims.get(entry["key"]) or {}
         if unstarted and live.get("state") != ah.STATE_CLAIMED:
             return []
+        done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") not in closed]
         if live.get("state") not in closed:
-            claims[entry["key"]] = {**live, "wake_text": entry["wake_text"], "queued_at": entry["queued_at"],
+            for old in done:
+                live = {**live, "wake_text": _merged_text(live, claims[old["key"]])}
+            claims[entry["key"]] = {**live, "queued_at": entry["queued_at"],
                                     **({"slot_at": None} if waited else {})}
         elif live.get("outcome") != "merged":
             return []
-        done = [old for old in absorbed if (claims.get(old["key"]) or {}).get("state") not in closed]
         for old in done:
             claims[old["key"]] = {**claims[old["key"]], "state": ah.STATE_TERMINAL, "outcome": "merged",
                                   "merged_into": entry["key"], "finished_at": time.time()}
@@ -531,11 +536,15 @@ def start_check(runner: Any, claim: dict, state: Any, at_child: bool = False) ->
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)
     since = [e for e in card.events if e.id > cursor]
     snap = ah.card_snapshot(board, tid)
-    moved = (snap["status"], snap["assignee"]) != (claim.get("status"), claim.get("assignee")) or any(
-        e.kind not in _PASSABLE and not _is_noise(e) for e in since)
+    passable = _PASSABLE - _REHOMED if at_child else _PASSABLE
+    keep = owners or (snap["status"], snap["assignee"]) != (claim.get("status"), claim.get("assignee")) or any(
+        e.kind not in passable and not _is_noise(e) for e in since)
     if at_child:
-        home = {"card_now": _card_now(claim, card, refused=moved or owners)}   # the parent is the claimed home's
-    if moved or owners:
+        told, whole = _card_now(claim, card, ev, snap)
+        # The child answers with what the claim allowed, for the revision it was made for, and only for what it reads.
+        keep = keep or not whole or (disp.row, snap["pr"], snap["head"]) != tuple(claim.get(k) for k in ("row", "pr", "head"))
+        home = {"card_now": told + (_REFUSED if keep and _refuses(claim) else "")}   # the parent is the claimed home's
+    if keep:
         return StartCheck("start", fields=home)   # the card moved: the old, stricter snapshot refuses a write on it
     return StartCheck("start", fields={
         **home, "row": disp.row, "mode": disp.mode, "pr": snap["pr"], "head": snap["head"],
@@ -543,7 +552,8 @@ def start_check(runner: Any, claim: dict, state: Any, at_child: bool = False) ->
         "assessed_card_digest": ah._card_digest(snap["card_text"]), "assessed_last_comment": snap["last_comment"]})
 
 
-_BRIEF_BODY_MAX = 4000   # characters of an edited card's body in the brief; the child reads the rest on the card
+_BRIEF_TEXT_MAX, _BRIEF_COMMENTS = 4000, 5   # characters of one text (the card's body, a comment), comments in the brief
+_REFUSED = "\nThe board refuses a write for this wake now. What the owner still needs goes in a `surface`."
 
 
 def _is_noise(event: Any) -> bool:
@@ -552,26 +562,38 @@ def _is_noise(event: Any) -> bool:
     return ah._moved_noise((event.actor_session_id, event.kind, json.dumps(event.payload), event.created_at), None)
 
 
-def _card_now(claim: dict, card: Any, *, refused: bool) -> str:
-    """What the child is told about the card when it changed after the wake's event, else "". ``refused``: the executor
-    will refuse a write for this wake."""
+def _refuses(claim: dict) -> bool:
+    """The executor's own answer, now, to a write for ``claim`` as it stands."""
+    from gateway import kanban_boomerang_wake as ah
+    from hermes_cli import kanban_db as kb
+
+    with closing(ah._readonly(kb, claim.get("board"))) as conn:
+        return ah._moved(claim, kb, conn) is not None
+
+
+def _card_now(claim: dict, card: Any, ev: Any, snap: dict) -> tuple[str, bool]:
+    """What the child is told about the card when it changed after the wake's event ``ev``, else ""; and whether that
+    is the whole of the new text."""
     from gateway import kanban_boomerang_wake as ah
 
-    event_id, task = int(claim["event_id"]), card.task
-    event = next((e for e in card.events if e.id == event_id), None)
-    at = event.created_at if event else claim.get("claimed_at") or 0
-    kinds = [e.kind for e in card.events if e.id > event_id and e.kind != ah.RECEIPT_KIND and not _is_noise(e)]
+    task, at = card.task, getattr(ev, "created_at", None) or claim.get("claimed_at") or 0
+    kinds = [e.kind for e in card.events
+             if e.id > int(claim["event_id"]) and e.kind != ah.RECEIPT_KIND and not _is_noise(e)]
     edited = "edited" in kinds or ah._card_digest([task.title, task.body]) != claim.get("assessed_card_digest")
-    if not kinds and not refused and not edited:
-        return ""
-    said = [f"{c.author}: {ah._first_line(c.body)}" for c in card.comments if c.created_at >= at and c.author != ah.AUTHOR]
-    lines = ["", "[the card has changed since; read again right before you started]",
-             f"status {task.status} (at the claim: {claim.get('status')}), assignee {task.assignee}",
-             f"events since: {', '.join(kinds[-12:]) or 'none'}", *(f"comment by {line}" for line in said[-3:])]
+    pushed = (snap["pr"], snap["head"]) != (claim.get("pr"), claim.get("head"))
+    if not (kinds or edited or pushed or task.status != claim.get("status")):
+        return "", True
+    said = [c for c in card.comments if c.created_at >= at and c.author != ah.AUTHOR]
+    texts = [(f"comment by {c.author}: ", str(c.body or "")) for c in said[-_BRIEF_COMMENTS:]]
     if edited:
-        lines.append(f"its text was edited: {task.title}\n{str(task.body or '')[:_BRIEF_BODY_MAX]}")
-    return "\n".join(lines) + ("\nThe board refuses a write for this wake now. What the owner still needs goes in a "
-                              "`surface`." if refused else "")
+        texts.append((f"its text was edited: {task.title}\n", str(task.body or "")))
+    whole = len(said) <= _BRIEF_COMMENTS and all(len(text) <= _BRIEF_TEXT_MAX for _, text in texts)
+    return "\n".join([
+        "", "[the card has changed since; read again right before you started]",
+        f"status {task.status} (at the claim: {claim.get('status')}), assignee {task.assignee}",
+        *([f"PR {snap['pr']} at {snap['head']} (at the claim: {claim.get('pr')} at {claim.get('head')})"] if pushed else []),
+        f"events since: {', '.join(kinds[-12:]) or 'none'}", *(label + text[:_BRIEF_TEXT_MAX] for label, text in texts),
+        *([] if whole else ["Not all of the new text is shown here: read the card."])]), whole
 
 
 async def _checked(runner: Any, entry: dict, state: Any, **at: bool) -> Optional[StartCheck]:
@@ -636,15 +658,9 @@ async def begin(runner: Any, entry: dict, state: Any, **running: Any) -> dict:
 
 async def _merged_into_newer(entry: dict, state: Any) -> bool:
     """The merge rule for a wake that already has its slot: a newer wake whose child has not started takes its text."""
-    newer = next((t.entry for t in QUEUE.tickets() if supersedes(t.entry, entry)), None)
-    if newer is None:
-        return False
-    before = newer["wake_text"]
-    newer["wake_text"] = text = _merged_text(newer, entry)   # first: a third wake may absorb the newer one meanwhile
-    if await _record_wait(newer, [entry], state, waited=False, unstarted=True):
-        return True
-    if newer["wake_text"] == text:
-        newer["wake_text"] = before
+    for newer in [t.entry for t in QUEUE.tickets() if supersedes(t.entry, entry)]:
+        if await _record_wait(newer, [entry], state, waited=False, unstarted=True):
+            return True
     return False
 
 
