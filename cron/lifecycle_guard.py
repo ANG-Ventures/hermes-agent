@@ -4366,10 +4366,8 @@ def _contains_unsafe_gateway_action(
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
     written = _collect_heredoc_written_scripts(command, cwd, written)
 
-    from approval.detection.shell_heredoc import (
-        inert_python_heredoc_bodies,
-        strip_inert_heredoc_bodies,
-    )
+    from approval.detection.shell_heredoc import inert_python_heredoc_bodies, strip_inert_heredoc_bodies
+    from cron.lifecycle_read_only_bodies import without_read_only_python_bodies
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
@@ -4417,7 +4415,9 @@ def _contains_unsafe_gateway_action(
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
     # oversized data file mentioned there otherwise fails closed as a "script".
-    shell_command = strip_inert_heredoc_bodies(command, python_semicolon_chain=True)
+    walked = without_read_only_python_bodies(command)
+    python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
+    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
     masked_bodies = [_mask_read_only_python_paths(body) for body in python_bodies]
 
     for payload in _iter_shell_command_payloads(shell_command):
@@ -4436,7 +4436,7 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
-        command, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only

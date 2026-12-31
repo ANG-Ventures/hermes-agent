@@ -1,0 +1,149 @@
+"""Python heredoc bodies that only read files, for the gateway lifecycle guard's referenced-script walk (t_b61420c5).
+
+A file such a body opens is data: the body runs nothing, writes nothing, and its output reaches only the terminal or a
+text filter, so a launchctl line in that file never runs. Everything here fails toward the scan."""
+
+import ast
+import re
+from typing import Iterator, Optional
+
+from approval.detection.bounded_scan import parse_python
+from approval.detection.shell_heredoc import _PIPE_FILTER_RE, _find_heredoc_close, _scan_heredoc_command_unit
+from cron.lifecycle_guard import (
+    _LEX_COMPOUND_CLOSERS,
+    _LEX_COMPOUND_OPENERS,
+    _LEX_LEAD_WORDS,
+    _dotted_name,
+    _executable_name,
+    _executed_command_index,
+    _lex_shell,
+    _python_body_is_mask_safe,
+    _python_written_paths,
+)
+
+_Token = tuple[str, str]
+
+# Around these a body's output can go somewhere its own command line does not show (`{ …; } | sh`, `exec > x.sh`).
+_REDIRECTING_WORDS = (_LEX_COMPOUND_OPENERS | _LEX_COMPOUND_CLOSERS | _LEX_LEAD_WORDS | {"function", "exec", "coproc"})
+_PYTHON_RE = re.compile(r"python(?:3(?:\.\d+)*)?")
+_PYTHON_FLAG_RE = re.compile(r"-[BEIOPSqsu]+")  # not -c, -m, -i, -x: the heredoc must be the program
+
+# Calls whose result is plain data, as the call of the same kind that `_python_body_is_mask_safe` already knows.
+_DATA_CALLS = {
+    **{f"os.path.{name}": "str" for name in (
+        "abspath", "basename", "dirname", "exists", "expanduser", "getmtime", "getsize", "isdir", "isfile", "join",
+        "realpath")},
+    "collections.Counter": "dict",
+}
+_DATA_METHODS = {"index": "find", "rindex": "find", "rfind": "find", "most_common": "items"}
+
+
+def without_read_only_python_bodies(command: str) -> str:
+    """*command* with every python heredoc body that only reads files blanked, line count kept."""
+    if "<<" not in command:
+        return command
+    for start, end in reversed(list(_terminal_python_bodies(command))):
+        if _only_reads(command[start:end]):
+            command = command[:start] + "\n" * command.count("\n", start, end) + command[end:]
+    return command
+
+
+def _terminal_python_bodies(command: str) -> Iterator[tuple[int, int]]:
+    """Span of each quoted heredoc body that is the program of a plain ``python3`` command whose output reaches only
+    the terminal, /dev/null or text filters. None when the command has a group, a compound or an ``exec``."""
+    openers: list[tuple[int, int]] = []
+    tokens = _lex_shell(command, openers)
+    for k, (kind, value) in enumerate(tokens):
+        at_command = k == 0 or tokens[k - 1][0] == "op"
+        if value in {"(", ")"} if kind == "op" else at_command and value in _REDIRECTING_WORDS:
+            return
+    previous_end = -1
+    for offset, index in openers:
+        end, specs, unknown, _operators, _owner = _scan_heredoc_command_unit(command, offset)
+        shares_line = end == previous_end
+        previous_end = end
+        if unknown or shares_line or len(specs) != 1 or not _runs_python_to_terminal(tokens, index):
+            continue
+        delimiter, strip_tabs, quoted, _opener = specs[0]
+        close = _find_heredoc_close(command, end + 1, delimiter, strip_tabs) if quoted else None
+        if close is not None:
+            yield end + 1, max(end + 1, command.rfind("\n", 0, close - 1) + 1)
+
+
+def _runs_python_to_terminal(tokens: list[_Token], opener: int) -> bool:
+    start = opener
+    while start and tokens[start - 1][0] != "op":
+        start -= 1
+    words, end = _simple_command(tokens, start)
+    index = _executed_command_index(words) if words else None
+    if words is None or index is None or not _PYTHON_RE.fullmatch(_executable_name(words[index])):
+        return False
+    options = words[index + 1:]
+    while options and _PYTHON_FLAG_RE.fullmatch(options[0]):
+        options = options[1:]
+    if options and options[0] != "-":
+        return False  # a script file or -c is the program, and this heredoc is its input
+    while end < len(tokens) and tokens[end][1] in {"|", "|&"}:
+        words, end = _simple_command(tokens, end + 1)
+        if not words or not _PIPE_FILTER_RE.search(words[0]):
+            return False
+    return True
+
+
+def _simple_command(tokens: list[_Token], start: int) -> tuple[Optional[list[str]], int]:
+    """Words of the simple command at *start* and the index of the operator that ends it. Words are None when it
+    redirects anything but its one heredoc, ``2>&1`` or /dev/null."""
+    words: Optional[list[str]] = []
+    heredocs, i = 0, start
+    while i < len(tokens) and tokens[i][0] != "op":
+        kind, value = tokens[i]
+        if kind == "redir":
+            i += 1
+            target = tokens[i][1] if i < len(tokens) else ""
+            operator = value.lstrip("0123456789")
+            heredocs += operator in {"<<", "<<-"}
+            harmless = target in {"1", "2"} if operator == ">&" else target == "/dev/null"
+            if heredocs > 1 or not (harmless or operator in {"<<", "<<-"}):
+                words = None
+        elif words is not None:
+            words.append(value)
+        i += 1
+    return words, i
+
+
+def _only_reads(body: str) -> bool:
+    """*body* runs nothing and writes nothing: every node is on the guard's allowlist once the data calls above are
+    spelled as ones it knows, no process is started and no file is opened for writing."""
+    try:
+        tree = parse_python(body)
+    except (SyntaxError, ValueError):
+        return False
+    if _python_written_paths(body) != set():
+        return False
+    return _python_body_is_mask_safe(_KnownSpellings().visit(tree))
+
+
+class _KnownSpellings(ast.NodeTransformer):
+    """Rewrites the extra data forms for ``_python_body_is_mask_safe``. It drops ``import os`` / ``collections`` but
+    not their names, so any other use of the module is left as a name the allowlist refuses."""
+
+    def visit_Import(self, node: ast.Import) -> Optional[ast.Import]:
+        # `subprocess` stays, renamed to a module the allowlist refuses: this body may start no process.
+        names = [ast.alias("os" if alias.name == "subprocess" else alias.name, alias.asname)
+                 for alias in node.names if alias.asname or alias.name not in {"os", "collections"}]
+        return ast.Import(names) if names else None
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        known = _DATA_CALLS.get(_dotted_name(node.func) or "")
+        if known:
+            node.func = ast.Name(known, ast.Load())
+        elif isinstance(node.func, ast.Attribute):
+            node.func.attr = _DATA_METHODS.get(node.func.attr, node.func.attr)
+        self.generic_visit(node)
+        return node
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.Subscript:
+        if isinstance(node.ctx, ast.Store):  # `counts[k] = v` changes data only: no callable is a value here
+            node.ctx = ast.Load()
+        self.generic_visit(node)
+        return node

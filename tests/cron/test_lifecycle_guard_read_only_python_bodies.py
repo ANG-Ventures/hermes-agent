@@ -1,0 +1,83 @@
+"""A file that a python heredoc body only reads is data, not a script (t_b61420c5).
+
+Two operator commands were refused on 2026-12-31 with "Tripped by `launchctl submit ...` in a referenced script, depth
+1": the heredoc only opened a saved card dump that quoted such a line. The dump was scanned because a ``$(...)`` stood
+earlier on the heredoc's command line. The command lines below are shortened from those and from other refused calls.
+"""
+
+import pytest
+
+from cron.lifecycle_guard import scan_gateway_lifecycle_detail
+
+LINE = "launchctl sub" + "mit -l com.x.y -- /bin/sync"
+READ = "t = open('{f}').read()\ni = t.find('summary')\nprint(t[i:][:2600])\n"
+
+
+@pytest.fixture
+def refused(tmp_path):
+    """Whether the guard refuses a command; ``{f}`` in it is a file that holds a launchctl line."""
+    dump = tmp_path / "card.out"
+    dump.write_text(f"summary\n{LINE}\n")
+
+    def scan(command: str) -> bool:
+        return scan_gateway_lifecycle_detail(command.replace("{f}", str(dump)), cwd=str(tmp_path))[0]
+
+    return scan
+
+
+def _heredoc(body: str, before: str = "", owner: str = "python3 -I - <<'P'", after: str = "\n") -> str:
+    return f"{before}{owner}\n{body}P{after}"
+
+
+@pytest.mark.parametrize("before,owner,after", [
+    ("export TOKEN=$(cat token); T=/tmp; H=$(gh pr view 1 | head -1); ", "python3 -I - <<'P'", "\ngrep -c '' x | head -9\n"),
+    ('export TOKEN="$(cat token)"; hermes kanban show t_1 > card.out; ', "python3 - <<'P'", "\n"),
+    ("", "python3 - <<'P' 2>&1 | head -40", "\n"),
+    ("echo \"$(date)\"\n", "python3 - <<'P' 2>/dev/null && echo done", "\n"),
+])
+def test_command_line_around_a_reading_body(refused, before, owner, after):
+    assert not refused(_heredoc(READ, before, owner, after))
+
+
+@pytest.mark.parametrize("body", [
+    "import json, os\nprint(json.load(open(os.path.expanduser('{f}'))))\n",
+    "from pathlib import Path\np = '{f}'\nprint(Path(p).read_text())\n",
+    "t = open('{f}').read()\nprint(t[t.index('a'):t.rfind('b')])\n",
+    "import collections\nn = collections.Counter(open('{f}').read().split())\nn['x'] = 1\nprint(n.most_common(3))\n",
+])
+def test_reading_bodies(refused, body):
+    assert not refused(_heredoc(body))
+
+
+@pytest.mark.parametrize("body", [
+    "import subprocess\nsubprocess.run('{f}')\n",
+    "import os\nos.system('{f}')\n",
+    "import os\nos.system(open('{f}').read())\n",
+    "import os\nprint(os.path.getsize('{f}'))\nos.execv('{f}', ['x'])\n",
+    "from os import path as p, system\nsystem('{f}')\n",
+    "import os.path as q\nq.os.system('{f}')\n",
+    "import subprocess as collections\ncollections.Counter = collections.run\ncollections.Counter('{f}')\n",
+    "import runpy\nrunpy.run_path('{f}')\n",
+    "exec(open('{f}').read())\n",
+    "import os\nlist(map(os.system, open('{f}')))\n",
+])
+def test_a_body_that_runs_the_file_is_refused(refused, body):
+    assert refused(_heredoc(body))
+    assert refused(_heredoc(body, "X=$(date); "))
+
+
+@pytest.mark.parametrize("command", [
+    _heredoc(READ, "X=$(date); ", "python3 - <<'P' | sh"),
+    _heredoc(READ, "X=$(date); ", "python3 - <<'P' | ./grep x"),
+    _heredoc(READ, "X=$(date); ", "python3 - <<'P' | cat > y.sh", "\nbash y.sh\n"),
+    _heredoc(READ, "X=$(date); ", "python3 - <<'P' > y.sh", "\nbash y.sh\n"),
+    _heredoc(READ, "X=$(date); { ", "python3 - <<'P'", "\n} | sh\n"),
+    _heredoc(READ, "X=$(date); for i in 1; do ", "python3 - <<'P'", "\ndone | sh\n"),
+    _heredoc(READ, "exec > y.sh; X=$(date); ", "python3 - <<'P'", "\nbash y.sh\n"),
+    _heredoc(READ, "X=$(date); ", "python3 run_stdin.py <<'P'"),
+    _heredoc(READ, "X=$(date); ", "bash <<'P'").replace("t = open('{f}').read()", "bash {f}"),
+    _heredoc("s = open('{f}').read()\nopen('y.sh', 'w').write(s[s.index('l'):])\n", after="\nbash y.sh\n"),
+    _heredoc(READ, "X=$(date); ", after="\nbash {f}\n"),
+])
+def test_a_file_whose_text_can_reach_a_shell_is_refused(refused, command):
+    assert refused(command)
