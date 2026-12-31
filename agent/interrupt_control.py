@@ -403,10 +403,11 @@ def note_model_response(agent) -> None:
 
 
 def _undispatched_steer_rows(agent) -> list:
-    """``[(stage_id, row, parts)]``: transcript rows built from a drain that carried a ticketed steer,
-    appended to ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch``
-    clears it). ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies
-    made by pre-dispatch pruning still match."""
+    """``[(stage_id, row, parts)]``: transcript rows built from a steer drain, or from a redirect drain that
+    carried a ticket (a plain redirect is saved at once, with the draft it corrects), appended to
+    ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch`` clears it).
+    ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies made by
+    pre-dispatch pruning still match."""
     return vars(agent).setdefault("_steer_undispatched_rows", [])
 
 
@@ -469,12 +470,12 @@ def _join_shared_words(agent, row: Optional[dict] = None) -> None:
     agent._opener_mark = True
 
 
-def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:
+def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict, *, plain: bool) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).get(drain_attr, (None, None))
         if drained == expected_text and any(part.shared for part in parts or ()):
             _join_shared_words(agent, row)
-        if drained == expected_text and parts and any(part.ticket is not None for part in parts):
+        if drained == expected_text and parts and (plain or any(part.ticket is not None for part in parts)):
             seq = vars(agent).get("_steer_stage_seq", 0) + 1
             vars(agent)["_steer_stage_seq"] = seq
             row[_STEER_STAGE_KEY] = seq
@@ -482,25 +483,28 @@ def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) ->
 
 
 def stage_steer_row(agent, steer_text: str, row: dict) -> None:
-    """Record the row a drain of *steer_text* became, when that drain held a ticketed steer: until a
-    request carrying it is dispatched, ``take_back_undispatched_steers`` can still return it unread."""
-    _stage_drained_row(agent, "_steer_last_drain", steer_text, row)
+    """Record the row a drain of *steer_text* became: until a request carrying it is dispatched,
+    ``take_back_undispatched_steers`` can still return it unread."""
+    _stage_drained_row(agent, "_steer_last_drain", steer_text, row, plain=True)
 
 
 def stage_redirect_row(agent, redirect_text: str, row: dict) -> None:
-    """Record the row a redirect drain of *redirect_text* became, using its own drain slot so a
-    subsequent tool-tail steer drain cannot clobber it."""
-    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row)
+    """Record the row a redirect drain of *redirect_text* became, when it held a ticket, using its own
+    drain slot so a subsequent tool-tail steer drain cannot clobber it."""
+    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row, plain=False)
 
 
-def detach_undispatched_steer_rows(agent, messages: list) -> list[dict]:
+def detach_undispatched_steer_rows(agent, messages: list, *, ticketed_only: bool = False) -> list[dict]:
     """Temporarily pull the trailing unpersisted suffix starting at the first staged steer/redirect
     row out of ``messages`` before compaction, pruning, or intermediate checkpoint flushes, so
     rotating compaction neither persists an unsent correction prematurely nor reorders simultaneous
-    steer + redirect rows."""
+    steer + redirect rows. ``ticketed_only`` starts at the first row an owner can still withdraw: a
+    plain steer ahead of a plain redirect must not hold the redirect's save back."""
     detached: list[dict] = []
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
+        if ticketed_only:
+            staged = [entry for entry in staged if any(part.ticket is not None for part in entry[2])]
         if not staged:
             return detached
         stage_ids = {sid for sid, row, _parts in staged if _is_row_unpersisted(row)}
@@ -542,10 +546,12 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
     budget exit, preflight break, or rate-limit exit landed after the drain): take the row out of
     ``messages`` and put its steers back in the buffer, tickets unread, so the owner's settlement
     returns each transfer to its queue place and it runs once. A row already persisted stays (its
-    text is in the transcript; re-running it would duplicate it). Returns the number of rows taken
-    back."""
+    text is in the transcript; re-running it would duplicate it). So does a row with no ticket when the
+    user's Stop is pending: the Stop drops the buffer, and nobody could withdraw the text from there.
+    Returns the number of rows taken back."""
     taken = 0
     with _ic_lock(agent, "_pending_steer_lock"):
+        stopped = is_user_stop(agent)  # under the lock: a Stop that landed while this waited for it counts
         staged = _undispatched_steer_rows(agent)
         restored: list = []
         for stage_id, row, parts in staged:
@@ -554,8 +560,11 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
                  if isinstance(m, dict) and (m is row or m.get(_STEER_STAGE_KEY) == stage_id)),
                 None,
             )
-            if index is None or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
+            stays = stopped and all(part.ticket is None for part in parts)
+            if index is None or stays or not _is_row_unpersisted(messages[index]) or not _is_row_unpersisted(row):
                 row.pop(_STEER_STAGE_KEY, None)
+                if index is not None:
+                    messages[index].pop(_STEER_STAGE_KEY, None)
                 continue
             messages[index].pop(_STEER_STAGE_KEY, None)
             row.pop(_STEER_STAGE_KEY, None)

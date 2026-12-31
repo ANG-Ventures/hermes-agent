@@ -38,7 +38,8 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
-from gateway.relay.holder_link import SendOnce, framed
+from gateway.relay.holder_link import SendOnce, answer_missing, framed, part_posted
+from gateway.relay.holder_switch import discord_holder
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient, document_name
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
@@ -454,7 +455,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             logger.debug("relay %s transport failure", op, exc_info=True)
             return None
         if not result.get("success"):
-            if surface_ambiguous and result.get("ambiguous"):  # frame sent, outcome unknown
+            # Frame sent, outcome unknown. A card's lost link carries no flag (only a holder's host asks).
+            if surface_ambiguous and (result.get("ambiguous") or (op == "prompt" and answer_missing(result))):
                 return result
             # P5(b): an AUTHORIZATION decline is not lane unavailability. This
             # helper's `None` means "lane absent — do your fallback", and the
@@ -1340,7 +1342,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         waiter = self._auto_thread_waiters.get(str(chat_id))
         if waiter is not None:
             waiter.set()
-        return _send_result(result)
+        return _send_result(result, **part_posted(result))
 
     def auto_thread_info_for_chat(self, chat_id: str) -> Optional[tuple[str, str]]:
         """(thread_id, initial_name) of the connector-created auto-thread for the most
@@ -1683,6 +1685,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             return _MediaNotDelivered("connector did not deliver the attachment") if source_is_path else None
         if result.get("ambiguous"):  # ack lost: possibly delivered (as cron's live-send timeout); no notice/re-send
             logger.warning("relay send_media to %s unconfirmed (ack lost): %s", chat_id, result.get("error"))
+            if discord_holder() is not None:
+                return await self._attachment_unconfirmed(chat_id, action, result, caption, reply_to, metadata)
             return SendResult(success=True, raw_response={"ambiguous": True, "error": result.get("error")})
         if not result.get("success"):
             # An AUTHORIZATION refusal, surfaced by _gated_op. Returning None
@@ -1833,7 +1837,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         }
         if timeout_s is not None:
             action["timeout_s"] = int(timeout_s)
-        result = await self._gated_op(chat_id, action, surface_declines=True)
+        result = await self._card_asked_once(chat_id, action)
         if result is None:
             return None
         if not result.get("success"):
@@ -1958,12 +1962,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         if not prompt_id or not option_id:
             return False
         if not self._minted_here(prompt_id):
-            logger.debug(
-                "relay prompt_response %s (option=%s) belongs to another gateway instance — ignoring",
-                prompt_id,
-                option_id,
-            )
-            return True
+            return await self._press_of_a_card_not_minted_here(event, prompt_id, option_id)
         if prompt_id in self._resolved_prompts:
             logger.debug(
                 "relay prompt_response %s (option=%s) already resolved — ignoring repeat", prompt_id, option_id

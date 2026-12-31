@@ -376,7 +376,7 @@ def transfer(dashboard: AgentDashboard, name: str, progress: Progress,
     Nous sign-in's home, not necessarily the Hermes home this command was run for."""
     status = wait_reachable(dashboard, progress, sleep=sleep)
     check_receivable(status, name)
-    from hermes_cli.backup_restore import print_left_out
+    from hermes_cli.backup_leave_out import print_left_out
 
     archive, paused = source.run(back_up, progress)
     try:

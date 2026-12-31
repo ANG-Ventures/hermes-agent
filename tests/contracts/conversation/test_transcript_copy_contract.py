@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from persistence import CompressionClosed, ProfileScope, RowVisibility
+from persistence import CompressionClosed, Conflict, ProfileScope, RetiredSessionError, RowVisibility
 from persistence.core.identity import MessageId, SessionId
 from persistence.conversation.messages import NewMessage, ReplaceMode, ReplaceResult, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
@@ -285,3 +285,34 @@ def test_copy_is_scope_isolated(backend, scope_a, scope_b):
     fork(backend, scope_b, SOURCE, DEST)
     assert [r.content for r in _page(backend, scope_b, DEST)] == ["other profile source"]
     assert _all(backend, scope_a, DEST) == ()
+
+
+def test_a_session_created_with_a_transcript_equals_a_create_and_a_copy(backend, scope_a):
+    _seed_rich_source(backend, scope_a)
+    store = backend.open(scope_a)
+    copied = [_replayed(r) for r in _page(backend, scope_a, SOURCE)]
+    _create(backend, scope_a, DEST)
+    fork(backend, scope_a, SOURCE, DEST)
+    whole = SessionId("copy-whole")
+
+    assert store.sessions.create_with_transcript(NewSession(session_id=whole, source="cli"), copied) == whole
+
+    assert [_payload(r) for r in _all(backend, scope_a, whole)] == [_payload(r) for r in _all(backend, scope_a, DEST)]
+    assert totals(backend, scope_a, whole) == totals(backend, scope_a, DEST)
+    empty = SessionId("copy-empty")
+    store.sessions.create_with_transcript(NewSession(session_id=empty, source="cli"), [])
+    assert store.sessions.get(empty) is not None and _all(backend, scope_a, empty) == ()
+
+
+def test_a_create_with_a_transcript_refuses_a_taken_or_retired_id(backend, scope_a):
+    _create(backend, scope_a, SOURCE, DEST)
+    store = backend.open(scope_a)
+    store.messages.append(DEST, msg("mine", 0))
+    before = _state(backend, scope_a, DEST)
+    with pytest.raises(Conflict):
+        store.sessions.create_with_transcript(NewSession(session_id=DEST, source="cli"), [msg("other", 0)])
+    assert _state(backend, scope_a, DEST) == before
+    store.sessions.delete(SOURCE, media_root=MEDIA_ROOT)
+    with pytest.raises(RetiredSessionError) as refused:
+        store.sessions.create_with_transcript(NewSession(session_id=SOURCE, source="cli"), [msg("other", 0)])
+    assert refused.value.reason == "not_found" and store.sessions.get(SOURCE) is None

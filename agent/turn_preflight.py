@@ -32,7 +32,7 @@ from agent.turn_context_compaction import (
     _apply_grown_window, _blocked_compress_reason, _clear_overflow_warn, _refund_api_call,
     _reanchor, _reset_retry_state_after_compaction,
 )
-from agent.turn_interrupt_exit import is_interrupt_requested
+from agent.turn_interrupt_exit import is_interrupt_requested, save_unfinalized_turn
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -81,7 +81,6 @@ def run_preflight_compression(
         _compression_deferred_result, _maybe_grow_local_window, _provider_overflow_exhausted_result,
         _should_skip_model_call_for_reference_handoff, _sync_failover_system_message,
     )
-    from agent.interrupt_control import take_back_undispatched_steers
     from agent.turn_finalizer import _settle_leftover_steer
     from agent.turn_overflow import kept_unsent_result, leave_refusing_route, refusal_keeps_session
 
@@ -105,8 +104,7 @@ def run_preflight_compression(
             if request_exceeds_model_window(agent, tokens) is not True:
                 v.pending_moa_prepared_request, v._provider_overflow_recovery_pending = None, False
                 return _done("continue")
-        take_back_undispatched_steers(agent, v.messages)  # this exit skips the finalizer, which does it
-        agent._persist_session(v.messages, v.conversation_history)
+        save_unfinalized_turn(agent, v.messages, v.conversation_history)
         return _done("return", kept_unsent_result(agent, v.messages, v.api_call_count))
 
     def _timed_out_stop() -> PreflightGateVerdict:
@@ -123,7 +121,6 @@ def run_preflight_compression(
         kept = _leave_or_keep()
         if kept is not None:
             return kept
-        take_back_undispatched_steers(agent, v.messages)  # before the result persists: no finalizer here either
         return _done("return", _provider_overflow_exhausted_result(
             agent, v.messages, v.conversation_history, v.api_call_count, request_pressure_tokens,
             max_compression_attempts,
@@ -291,8 +288,7 @@ def run_preflight_compression(
     elif provider_overflow_preflight and _compression_cooldown:
         # Provider proved the request cannot fit and the compressor is unavailable:
         # don't resend; let the next user turn retry after cooldown.
-        take_back_undispatched_steers(agent, v.messages)  # this exit skips the finalizer, which does it
-        agent._persist_session(v.messages, v.conversation_history)
+        save_unfinalized_turn(agent, v.messages, v.conversation_history)
         return _done("return", _compression_deferred_result(
             agent, v.messages, v.api_call_count, reason="transient_block"
         ))

@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
+from fabric.connector import ownership
 from fabric.connector.buffer import KEEP_S, Buffer
 from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
@@ -38,6 +39,7 @@ from gateway.relay.adapter import RelayAdapter
 from gateway.relay.auth import make_upgrade_token
 from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
 from gateway.relay.holder_link import HOLDER_LOST_S, HolderLink, holder_link
+from tests.fabric.test_connector_inbound import prove
 from tests.waiting import async_wait_until
 
 A, B, SECRET = "msa2-3", "msa2-4", "s" * 64
@@ -53,7 +55,7 @@ class Rig:
 
     def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None, **options):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
-        self.sent, self.said, self.platform_result = [], [], {"success": True}
+        self.sent, self.said, self.says, self.platform_result = [], [], True, {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
@@ -66,6 +68,7 @@ class Rig:
 
     async def _say(self, event, line):
         self.said.append((event["source"]["chat_id"], line))
+        return self.says
 
     async def _coordinator_up(self):
         if self.coordinator is None:
@@ -77,11 +80,11 @@ class Rig:
                                 "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
                                 "held_until_ms": 0, "hold_reason": ""}, key_id, key)
 
-    async def message(self, number, chat_id="13", session_key="1"):
+    async def message(self, number, chat_id="13", session_key="1", **more):
         """One message from the platform, as the inbound adapter hands it over."""
         await self.own.take(SimpleNamespace(session_key=session_key, wire={
             "text": f"message {number}", "message_type": "text", "message_id": str(number),
-            "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
+            "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}, **more))
 
 
 class Host:
@@ -97,6 +100,7 @@ class Host:
         http = aiohttp.ClientSession()
         ws = await http.ws_connect(f"{rig.server.public_url}/relay",
                                    headers={"Authorization": f"Bearer {make_upgrade_token(host_id, SECRET)}"})
+        await prove(ws)
         host = cls(host_id, http, ws)
         await host._write({"type": "hello", "platform": "discord", "botId": "999"})
         await async_wait_until(lambda: host.described, what="the descriptor")
@@ -1293,3 +1297,69 @@ async def test_the_homes_own_session_whose_grant_no_longer_verifies_does_not_spe
     assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
     await home.close()
     await rig.server.stop()
+
+
+# ---- the reader's finding H4: a file that refuses the write (card t_d639a3d8) --------------------------------------
+
+@pytest_asyncio.fixture
+async def locked(tmp_path):
+    """A holder on a file that another process has locked, as a backup or an open ``sqlite3`` shell does."""
+    made = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"))
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    yield made, other
+    other.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_waits_for_a_locked_file_and_is_kept_in_the_order_it_came(locked):
+    rig, other = locked
+    first, second = asyncio.ensure_future(rig.message(1)), asyncio.ensure_future(rig.message(2))
+    done, _ = await asyncio.wait({first, second}, timeout=1.5)
+    assert not done, "dropped, or the loop was held, while the file was locked"
+    other.execute("ROLLBACK")
+    await asyncio.gather(first, second)
+    assert [entry.event["message_id"] for entry in rig.own.buffer.unacked(rig.own.buffer.chats())] == ["1", "2"]
+    assert rig.said == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_locked_past_the_stated_time_costs_the_message_and_its_sender_is_told(locked):
+    rig, _other = locked
+    taking = asyncio.ensure_future(rig.message(1))
+    done, _ = await asyncio.wait({taking}, timeout=1.5)
+    assert not done
+    rig.clock += ownership.KEEP_WAIT_S
+    with pytest.raises(sqlite3.OperationalError):
+        await taking
+    assert rig.said == [("13", ownership.NOT_KEPT_LINE)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [True, False])
+async def test_a_message_its_sender_was_told_to_send_again_is_not_run_by_the_next_holder(locked, tmp_path, told):
+    """The second reader's N3: the next start found it in the chat's history and ran it; whoever had sent it again
+    got it run twice. When the line was not posted nobody sends it again, and the next start does run it."""
+    rig, other = locked
+    rig.says = told
+    taking = asyncio.ensure_future(rig.message(1, message_ids=["1"]))
+    await asyncio.wait({taking}, timeout=1.0)
+    rig.clock += ownership.KEEP_WAIT_S
+    with pytest.raises(sqlite3.OperationalError):
+        await taking
+    assert rig.own.buffer.has_taken("1") is told
+    other.execute("ROLLBACK")                      # the lock outlives this holder: it never wrote to the file
+    for _ in range(2):                             # and the start after the next
+        assert Buffer(path=tmp_path / "holder.db").has_taken("1") is told
+    assert [one.name for one in tmp_path.glob("holder.db*")] == ["holder.db"]
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_dials_while_its_link_is_open_is_told_to_whoever_listens(rig, dial):
+    """M8. Two gateways with one identity swap the link back and forth; nothing said so."""
+    replaced = []
+    rig.server.on_link_replaced = lambda older, newer: replaced.append((older.generation, newer.generation))
+    await dial(A)
+    await dial(A)
+    await dial(B)
+    assert replaced == [(1, 2)]

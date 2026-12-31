@@ -282,11 +282,14 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_
                   task_id=None, session_ref=None, send_back=False, held_run=None):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
 
+    An explicit 'none' is written also while the switch cannot be read: with no stamp the comment would later count as
+    one from before the switch.
+
     These are fields of the inserted row itself, not a side table: deferring a shadow
     write past commit would expose unstamped comments and outlive a rolled-back probe.
     """
-    mode = record_switch.mode("actors")
-    if mode == "off":
+    mode = record_switch.mode_if_read("actors")
+    if mode == "off" or (mode is None and proof != "none"):
         return
     try:
         actor = resolve(author)

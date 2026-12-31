@@ -20,7 +20,7 @@ so: a check that did not run is not a pass. pytest is started here and not throu
 provision an environment for each snapshot the push hook makes.
 
 One line per red test, its message as ``note:`` lines, then one line per name in that message, and when the message counts
-a site's calls, one line with the site for each call after the first. ``scripts/prepush-lints.py``
+a site's calls, one line with the site for each call after the first, or for each call off its baseline. ``scripts/prepush-lints.py``
 compares the lines that are not notes with the merge-base's: a second offender in a test main already has red is a new
 line, and fixing one of two is only a line less.
 """
@@ -85,8 +85,8 @@ GROUPS: tuple[tuple[str, ...], ...] = (
 _TIMEOUT_S = 600  # limit-reason: 20 times the slowest group on a loaded pool host; a hang ends as a red, not a stuck push
 _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the whole map after the line that says what to do
 # A quoted word, or one with a separator in it: code, a path. Or how many calls the name before it has:
-# ``(('a.py', 'f'), 3)``, ``a.py f (x3, baseline x1)``, ``'count': 3``.
-_NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
+# ``(('a.py', 'f'), 3)``, ``a.py f (x3)``, ``'count': 3``. With ``, baseline x1`` the finding is how far off that it is.
+_NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b(?:, baseline x(?P<baseline>\d+))?|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
 _OPENS_LIST = re.compile(r"'([^'\s]+)': \[$")  # in pytest's diff of a map: the function whose calls the next lines give
 _WORD = re.compile(r"[^\s'\"()\[\]{},]+")
 _MAX_CALLS = 100  # limit-reason: the call-site map's highest count is 8; a time or a size read as a count prints no more
@@ -135,7 +135,11 @@ def _mentions(lines: list[str]) -> Counter:
                 found[name] += 1
                 continue
             site = " ".join(_WORD.findall(line[start:match.start()].rpartition(": ")[2])) or name
-            found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
+            if match["baseline"] is None:
+                found[site] += max(0, min(int(match["count"]), _MAX_CALLS) - 1)
+            elif off := int(match["count"]) - int(match["baseline"]):
+                # A baseline too high is a finding too, and there one more call is a step nearer to it.
+                found[f"{site} {'over' if off > 0 else 'under'} baseline"] += min(abs(off), _MAX_CALLS)
             start = match.end()
         if opens := _OPENS_LIST.search(line):
             key = f"{opens[1]} "

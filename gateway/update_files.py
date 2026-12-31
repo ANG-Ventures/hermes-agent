@@ -35,6 +35,7 @@ class OpenUpdate(drain_notice._InWork):
 
     path: str = ""
     key: tuple[int, int] = (0, 0)  # bot, update
+    message_id: Optional[str] = None  # its own: an event that others were joined to has only the first one's
     leftover: bool = False  # a process that died had it
     dispatched: bool = False
     entering: int = 0  # calls that are handing it to the gateway now
@@ -109,6 +110,7 @@ class UpdateFiles:
         """*event* is made from that update: it carries the file's name through joins and queues."""
         work = self._find(update_id) if update_id is not None else None
         if work is not None:
+            work.message_id = _message_id(event)
             event._update_files = (work.path,)
             event._maybe_answered = event._maybe_answered or work.leftover
 
@@ -205,7 +207,7 @@ class UpdateFiles:
         """The model took the message up before the other process died: it was answered, or the resume does it."""
         work.entering += 1  # it is in no lane yet, and a long transcript takes longer than two looks of the sweep
         try:
-            return await asyncio.to_thread(_taken, self.runner, work.path, {self._route(event)}, event)
+            return await asyncio.to_thread(_taken, self.runner, work.path, {self._route(event)}, _message_id(event))
         finally:
             work.entering -= 1
 
@@ -248,10 +250,15 @@ async def forget(state: Any, path: str) -> None:
         state.updates.pop(path, None)
 
 
-def _taken(runner: Any, path: str, routes: set[str], event: Any) -> bool:
-    """The transcript shows that the model took the message up. One that cannot be read shows nothing."""
-    # An edit has the id of the message it changes: only the file's own id tells the two apart.
-    message_id = None if getattr(event, "edit_revision", None) else getattr(event, "message_id", None)
+def _message_id(event: Any) -> Optional[str]:
+    """The id by which a transcript row names the message of *event*, which is made from one update. None for an
+    edit: it has the id of the message it changes, and only the file's own id tells the two apart."""
+    return None if getattr(event, "edit_revision", None) else getattr(event, "message_id", None)
+
+
+def _taken(runner: Any, path: str, routes: set[str], message_id: Optional[str]) -> bool:
+    """The transcript shows that the model took the message up. One that cannot be read shows nothing.
+    *message_id*: that of the file's own message."""
     try:
         return any(drain_notice._taken_up(runner, r, drain_notice.followup_id(path), message_id) for r in routes)
     except Exception:  # health: allow BLE001 -- whatever failed: answered twice, and marked so, beats lost
@@ -266,7 +273,8 @@ def offered_again(event: Any) -> bool:
 def answered_meanwhile(runner: Any, event: Any) -> bool:
     """A leftover is about to become a turn. The resume of the cut turn may have answered it since it was read."""
     route = runner._session_key_for_source(event.source)
-    return all(_taken(runner, p, {route}, event) for p in event._update_files)
+    updates = drain_notice.kept(runner).updates
+    return all(_taken(runner, p, {route}, getattr(updates.get(p), "message_id", None)) for p in event._update_files)
 
 
 async def _sweep(runner: Any) -> None:
@@ -292,6 +300,6 @@ async def _sweep_once(runner: Any, state: Any) -> None:
         if not (was_idle and work.idle):  # twice: a message may be between two of its owners
             continue
         if (runner._draining and work.event is not None and not work.replied
-                and not await asyncio.to_thread(_taken, runner, path, work.routes, work.event)):
+                and not await asyncio.to_thread(_taken, runner, path, work.routes, work.message_id)):
             continue  # the shutdown empties the lanes: that is no answer
         await forget(state, path)

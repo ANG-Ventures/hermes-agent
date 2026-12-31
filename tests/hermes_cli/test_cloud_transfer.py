@@ -176,7 +176,7 @@ def test_a_transfer_names_the_agents_whose_chats_it_leaves_behind(tmp_path, monk
     import sqlite3
     import zipfile
 
-    from hermes_cli import backup_restore
+    from hermes_cli import backup_leave_out
     from hermes_cli.cloud_agents import transfer
 
     home = tmp_path / ".hermes"
@@ -202,7 +202,7 @@ def test_a_transfer_names_the_agents_whose_chats_it_leaves_behind(tmp_path, monk
     monkeypatch.setattr(transfer, "copy_archive", copy)
     monkeypatch.setattr(transfer, "restore", lambda *_a, **_kw: transfer.TransferResult("", (), 0, False))
     if not stdout_open:
-        monkeypatch.setattr(backup_restore, "print_left_out", closed_pipe)
+        monkeypatch.setattr(backup_leave_out, "print_left_out", closed_pipe)
 
     with contextlib.nullcontext() if stdout_open else pytest.raises(BrokenPipeError):
         transfer.transfer(None, "vps", lambda _line: None, lambda _f: None, source=contextvars.copy_context())

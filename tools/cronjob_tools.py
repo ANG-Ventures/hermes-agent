@@ -157,7 +157,7 @@ def _resolve_cron_llm_model(
         a_provider, a_model = get_current_agent_model()
         if a_model:
             named = None if explicit_auto else provider
-            return (a_model, named or _pool_for_single_sub(a_provider) or a_provider or provider)
+            return (a_model, named or _pool_for_single_sub(a_provider) or a_provider)
         # Could not resolve "auto" → leave the job UNPINNED rather than guess.
         # Drop both the "auto" sentinel and any provider that rode along with it
         # (a config-pinned provider glued to an unresolved model is worse than
