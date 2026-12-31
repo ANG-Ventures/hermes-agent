@@ -34,7 +34,7 @@ def tools(monkeypatch, tmp_path):
     replies = {SEARCH: MCP_ROWS, FLEET: FLEET_ROWS, THINK: CITES_PRIVATE}
 
     class Tools:
-        reply, ran = replies, []
+        reply, ran, providers = replies, [], []
 
         def config(self, private):
             (tmp_path / "mem0.json").write_text(private if isinstance(private, str) else json.dumps({
@@ -45,6 +45,7 @@ def tools(monkeypatch, tmp_path):
             provider = load_memory_provider("mem0")
             assert provider is not None
             provider.initialize(session_id, **chat)
+            self.providers.append(provider)
             return provider
 
         def call(self, tool, session_id):
@@ -63,6 +64,8 @@ def tools(monkeypatch, tmp_path):
                           schema={"name": name, "description": "", "parameters": {"type": "object", "properties": {}}})
     t.config({"private_slug_prefixes": KEY})
     yield t
+    for provider in t.providers:
+        provider.shutdown()
     for name in replies:
         registry.deregister(name)
     manager.unload()
@@ -98,6 +101,8 @@ def test_the_listed_chat_gets_everything_unchanged(tools, chat):
 
 def test_a_session_moved_to_another_chat_loses_the_pages(tools):
     old = tools.session("s1", chat_id="111")
+    assert tools.call(SEARCH, "s1") == json.dumps(MCP_ROWS)
+    tools.session("s1")  # a helper agent on the same session knows no chat: that is not a move
     assert tools.call(SEARCH, "s1") == json.dumps(MCP_ROWS)
     new = tools.session("s1", chat_id="222")
     assert old._session_id == new._session_id and "secret" not in tools.call(SEARCH, "s1")
@@ -184,7 +189,7 @@ def test_a_forced_plugin_reload_loses_the_filter_for_no_later_turn(tools):
 def test_the_agent_loop_hands_the_model_the_filtered_result(tools, path, chat, listed):
     agent = AIAgent(api_key="k", base_url="https://example.invalid/v1", model="fixture/model", quiet_mode=True,
                     enabled_toolsets=["gbrain-test"], skip_context_files=True, skip_memory=True)
-    provider = tools.session(agent.session_id, chat_id=chat)
+    tools.session(agent.session_id, chat_id=chat)
     try:
         call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=SEARCH, arguments="{}"))
         messages = []
@@ -192,5 +197,4 @@ def test_the_agent_loop_hands_the_model_the_filtered_result(tools, path, chat, l
         assert tools.ran == [SEARCH] and "Public Note" in str(messages)
         assert ("secret" in str(messages)) is listed
     finally:
-        provider.shutdown()
         agent.close()

@@ -35,7 +35,7 @@ _installed: Dict[str, Tuple[Any, Callable[[], Any]]] = {}  # profile home -> (li
 def track(provider: Any, *chat_ids: Any) -> None:
     """Remember the chat an initialized provider serves; its `_session_id` names the session."""
     with _lock:
-        _chats[provider] = chat_ids
+        _chats[provider] = tuple(i for i in chat_ids if i)
 
 
 def forget(provider: Any) -> None:
@@ -44,13 +44,14 @@ def forget(provider: Any) -> None:
 
 
 def _hidden(config: Dict[str, Any], session_id: str) -> Tuple[str, ...]:
-    """Prefixes the session may not see. A session no provider serves with a chat id is on no list. Two providers
-    for one session (it moved to another chat) must both be listed. ValueError when the setting cannot be read."""
+    """Prefixes the session may not see. A session no provider serves with a chat id is on no list. When a session
+    moved to another chat and the old provider still lives, both chats must be listed. ValueError when the setting
+    cannot be read."""
     if config.get("_config_unreadable"):
         raise ValueError("mem0.json cannot be read")
     block, raw = gbrain_recall.gbrain_block(config)
     with _lock:
-        chats = [ids for p, ids in _chats.items() if session_id and p._session_id == session_id]
+        chats = [ids for p, ids in _chats.items() if ids and session_id and p._session_id == session_id]
     try:
         return tuple({p for ids in chats or [()] for p in gbrain_recall.hidden_prefixes(raw, *ids)})
     except ValueError as e:
