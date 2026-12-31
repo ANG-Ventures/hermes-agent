@@ -165,7 +165,7 @@ def _claim_with_receipt(conn, payload):
 
 @pytest.mark.parametrize("exit_class,label", [
     (EXIT_CLASS_UPSTREAM_CAPACITY, "provider capacity overload"),
-    (EXIT_CLASS_POOL_EXHAUSTED, "sub pool capped"),
+    (EXIT_CLASS_POOL_EXHAUSTED, "every account is out of quota"),
     (EXIT_CLASS_QUOTA, "quota wall"),
     (None, "quota wall"),  # legacy #655 receipt without a class
 ])

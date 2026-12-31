@@ -411,7 +411,7 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         dicts = [_message_dict(m) for m in messages]
         with refusals(holder, spec.session_id), _retired(spec.session_id):
-            create_session_with_messages(holder, dicts, parent_place=parent_place, **_row_of(spec))
+            create_session_with_messages(holder, self._store.scope.profile_dir, dicts, parent_place=parent_place, **_row_of(spec))
         return BatchAppendResult(outcomes=_row_outcomes(dicts, len(dicts)))
 
     def end(self, session_id: SessionId, reason: str) -> None:

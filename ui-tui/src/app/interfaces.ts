@@ -435,7 +435,8 @@ export interface ComposerActions {
   attachImagePath: (path: string) => Promise<void> | void
   /** Attach several images in order to the destination current at the call; stops on any change. */
   attachImagePaths: (paths: readonly string[], options?: { followTyping?: boolean }) => Promise<void>
-  clearIn: () => void
+  /** Empty the composer. `discard`: the draft was not sent, so its attachments are detached. */
+  clearIn: (discard?: boolean) => void
   stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem
   dequeue: (retry?: boolean) => QueueItem | undefined
   enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem | void
@@ -450,6 +451,8 @@ export interface ComposerActions {
   /** Whether `text` in the composer came from something the user did not type (a queued row, a history entry, an
    *  earlier prompt): it is never read for shell. */
   isRowData: (text: string) => boolean
+  /** The input line's undo history ended: no earlier text can come back. */
+  lineUndoReset: () => void
   /** Composer text for queue-edit slot `index` (local items first, then server-queued rows). */
   queueDraft: (index: number) => string
   /** Show history entry `index` with its chips; null brings back the draft that was there before. */
@@ -479,6 +482,8 @@ export interface ComposerRefs {
   inputGeneration: MutableRefObject<number>
   deferRestoreSubmit: MutableRefObject<null | ((value: string) => boolean)>
   historyRef: MutableRefObject<HistoryEntry[]>
+  /** The `\`+Enter lines, ahead of the render when several keys arrive in one read. */
+  inputBufRef: MutableRefObject<string[]>
   queueEditRef: MutableRefObject<null | number>
   queueRef: MutableRefObject<QueueItem[]>
   submitRef: MutableRefObject<(value: string) => void>
@@ -701,6 +706,7 @@ export interface AppLayoutComposerProps {
   handleTextPaste: (event: PasteEvent) => MaybePromise<ComposerPasteResult | null>
   input: string
   inputBuf: string[]
+  lineUndoReset?: ComposerActions['lineUndoReset']
   /** Live TextInput buffer ref shared with global key handlers (same-read typing vs Tab/Right). */
   liveInputRef?: MutableRefObject<string>
   pagerPageSize: number

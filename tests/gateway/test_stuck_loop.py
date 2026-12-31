@@ -21,6 +21,7 @@ from tests.waiting import wait_until
 @pytest.fixture
 def runner_with_home(tmp_path, monkeypatch):
     """Create a runner with a writable HERMES_HOME."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, _adapter = make_restart_runner()
     return runner, tmp_path
@@ -249,6 +250,7 @@ async def test_a_turn_stuck_at_shutdown_counts_exactly_once(tmp_path, monkeypatc
     from gateway.stuck_loop_counts import read_restart_failure_counts
     from tests.gateway.restart_test_helpers import make_restart_source
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, adapter = make_restart_runner()
     runner._restart_drain_timeout = 0.01
@@ -276,4 +278,31 @@ async def test_a_turn_stuck_at_shutdown_counts_exactly_once(tmp_path, monkeypatc
     clean_runner.session_store = runner.session_store
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
         await clean_runner.stop()
+    assert read_restart_failure_counts(tmp_path / runner._STUCK_LOOP_FILE) == {}
+
+
+def test_a_turn_finished_in_another_profile_clears_the_count_the_next_boot_reads(tmp_path, monkeypatch):
+    """The counts file is the gateway's: a served profile's turn must clear the launch home's count."""
+    from gateway import run as gateway_run
+    from gateway.stuck_loop_counts import read_restart_failure_counts
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_IMPORT_HERMES_HOME", tmp_path)  # the launch home, not a re-pointed one
+    work = tmp_path / "profiles" / "work"
+    work.mkdir(parents=True)
+    runner, _adapter = make_restart_runner()
+    TestSuccessfulTurnResetsStuckLoopCount()._gate_runner(runner)
+    key = "agent:work:telegram:dm:u2"
+    entry = MagicMock(suspended=False)
+    runner.session_store._entries = {key: entry}
+    runner.session_store._save = MagicMock()
+
+    for _ in range(runner._STUCK_LOOP_THRESHOLD):
+        runner._increment_restart_failure_counts({key})  # shutdown, outside any turn
+        assert runner._suspend_stuck_loop_sessions() == 0  # next startup
+        with gateway_run._profile_runtime_scope(work):
+            runner._apply_post_turn_resume_gate(key)  # the turn finishes in its own profile
+
+    assert entry.suspended is False
     assert read_restart_failure_counts(tmp_path / runner._STUCK_LOOP_FILE) == {}

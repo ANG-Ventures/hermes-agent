@@ -145,7 +145,7 @@ def test_rider_names_our_bridge_not_anthropic():
            "from_provider": "claude-btpr", "attempts": 1, "first_err_ts": _ts(13, 27, 47),
            "err_head": TOOLS_BODY["error"]["message"]}
     rider = fp.format_cause_rider(row, tz=_dt.timezone.utc)
-    assert rider.startswith("lane cannot serve tools")
+    assert rider.startswith("this route cannot serve tools")
     assert "400 tui_tools_unsupported at the bridge" in rider
     assert "not Anthropic" in rider and "on sub-vps-24" in rider
     assert "(Anthropic 400)" not in rider and "unclassified" not in rider

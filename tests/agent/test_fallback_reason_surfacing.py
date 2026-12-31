@@ -56,14 +56,14 @@ class TestReasonLabel:
         assert _fallback_reason_label(FailoverReason.timeout) == "connection dropped"
 
     def test_ssl_cert_maps(self):
-        assert _fallback_reason_label(FailoverReason.ssl_cert_verification) == "TLS error"
+        assert _fallback_reason_label(FailoverReason.ssl_cert_verification) == "the provider's security certificate was not accepted"
 
     def test_unmapped_reason_falls_to_generic_floor(self):
         # A classified-but-unmapped reason must STILL surface a rider so the
         # announce is never silent about WHY (the 2026-07-10 peer-closed
-        # stream-drop that failed over with a bare line). "connection issue" is
-        # the honest floor.
-        assert _fallback_reason_label(FailoverReason.unknown) == "connection issue"
+        # stream-drop that failed over with a bare line). The
+        # generic floor claims no cause.
+        assert _fallback_reason_label(FailoverReason.unknown) == "unexplained provider failure"
 
     def test_none_reason_is_still_none(self):
         # A genuine no-op call (no reason object at all) renders no suffix.
@@ -87,10 +87,10 @@ class TestAnnounceRendersReason:
         assert "(" not in out[0].split(":")[0]  # no suffix in the verb segment
 
     def test_unmapped_reason_shows_generic_floor(self):
-        # A classified-but-unmapped reason renders the "(connection issue)" floor
+        # A classified-but-unmapped reason renders the "(unexplained provider failure)" floor
         # rather than a bare line — the announce always says WHY.
         out = _announce(reason=FailoverReason.unknown)
-        assert "🔄 Model fallback (connection issue): " in out[0]
+        assert "🔄 Model fallback (unexplained provider failure): " in out[0]
 
     def test_timeout_shows_connection_dropped(self):
         # The exact 2026-07-10 class: a peer-closed stream drop (→ timeout) now

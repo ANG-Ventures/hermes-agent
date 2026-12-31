@@ -582,7 +582,9 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
     """The recorded rename *old* -> *new* that a repeated migration repeats: one that moved the profile now at *home*.
     None when no record can be tied to it (an older rename of the same two names may have one), and with the switch
     off. Raises ``OSError`` when a record that may be of these two names cannot be read, and when none that is finished
-    can be tied while a profile has the name *old* again: a migration would take that one's routes."""
+    can be tied while a profile has the name *old* again: a migration would take that one's routes. A finished one is
+    not tied when the profile went back to *old* after it (:func:`_went_back`).
+    """
     if _off():
         return None
     renames, damaged = _renames()
@@ -602,10 +604,33 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
         name = rename and rename.new
     if name != new:  # a later rename gave the profile its name, and was not recorded
         found = None
-    if not (found and found.moved) and named_profile_is_live(home.with_name(old)):
-        raise OSError(f"{renames_path()} and {home / _HOME_RENAMES} do not say that this rename was finished, and there "
-                      f"is a profile {old} again, whose routes would move too")
+    if named_profile_is_live(home.with_name(old)):
+        why = (f"{renames_path()} and {home / _HOME_RENAMES} do not say that this rename was finished"
+               if not (found and found.moved) else _went_back(old, new, home, known))
+        if why:
+            raise OSError(f"{why}, and there is a profile {old} again, whose routes would move too")
     return found
+
+
+def _went_back(old: str, new: str, home: Path, known: Mapping[str, Rename]) -> str:
+    """What says that the profile at *home* had the name *old* once more after its last recorded rename to *new*; ''
+    when nothing does. With the switch off a rename leaves no record, but it does list the name it took away in
+    ``profile.yaml``, once however often, and it does rename the profile's own sessions."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_profile_repair, profile_scope
+    from hermes_cli.profiles import read_profile_meta  # here: it needs yaml, as in record_rename
+    been = [known[rename_id] for rename_id in _renames_of(home) if rename_id in known]
+    left = {rename.old for rename in been} | {rename.new for rename in been[:-1]}
+    if new in read_profile_meta(home)["previous_names"] and new not in left:
+        return f"{home / 'profile.yaml'} lists {new} as a former name, and no record says when the profile left it"
+    repair = open_profile_repair(profile_scope(home=home), read_only=True)
+    if isinstance(repair, AdminUnsupported):
+        return ""
+    try:
+        foreign = repair.find_crossed_profile_sessions(new)["foreign"]
+    except PersistenceError as exc:
+        raise OSError(f"the sessions of {new}: {exc}") from exc
+    return f"sessions of {new} still have the name {old}" if any(row["key_profile"] == old for row in foreign) else ""
 
 
 def _off() -> bool:

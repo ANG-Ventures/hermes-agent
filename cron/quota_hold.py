@@ -79,7 +79,12 @@ def is_recovery_fire(job: dict[str, Any], next_run: str) -> bool:
     The expression fingerprint keeps a direct ``jobs.json`` schedule edit from inheriting the
     exception: edited schedules must still re-anchor without firing.
     """
+    from cron.occurrence_store import active_row
+
     schedule = job.get("schedule") or {}
+    row = active_row(job, state="held", at=next_run)
+    if row and row.hold_reason == "quota":
+        return schedule.get("kind") == "cron" and row.cause == "retry" and row.schedule_key == schedule.get("expr")
     return (
         schedule.get("kind") == "cron"
         and job.get(STATE_KEY) == next_run
