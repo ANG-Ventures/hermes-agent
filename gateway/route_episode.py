@@ -8,6 +8,9 @@ route again:
 * ``⚠️ still replying on B, not A — ...`` follows only when a repeat refusal moved the return time;
 * ``✅ back on A`` closes it, only when the chat saw the opening line.
 
+Any turn whose reply is delivered counts, whoever started it: a wake's reply is read in the chat too. A turn
+that delivers nothing posts nothing, and the next delivered one tells what is still true (t_8e149401).
+
 The open episode is stored on the session entry, so an agent rebuild or a gateway restart neither repeats
 the first line nor loses the last one. ``model.announce_route_episodes: false`` switches every line of this
 module off. The per-hop 🔄 lines (``model.announce_route_change`` / ``announce_recovery``) are separate.
@@ -33,7 +36,7 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
     """Turn end: tell the chat when the route that gave this reply is not the expected one. Never raises."""
     from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
     ctx = turn._ctx
-    machinery = is_machinery_display_kind(ctx.persist_user_display_kind)
+    machinery = is_machinery_display_kind(ctx.effective_display_kind)
     if not final_response or is_intentional_silence_agent_result(result, final_response, internal=machinery):
         return
     store = getattr(turn._runner, "session_store", None)
@@ -41,6 +44,7 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         return
     try:
         from agent.chat_completion_helpers import chat_pin_is_own, format_chat_pin_notice
+        from agent.conversation_loop import is_interrupt_placeholder
         from gateway.session_cli_turn import turn_selects_route
         agent = (ctx.agent_holder or [None])[0]
         _, pin = store.lookup_chat_model_pin(ctx.source)  # ty: ignore[missing-union-attribute]  # checked store
@@ -50,9 +54,11 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
             if notice:
                 turn._status_callback_sync("info", notice)
             return
-        # A background wake is nobody's question, a failed turn is no route's reply, and a route the
-        # turn itself asked for is the expected one.
-        if agent is None or machinery or result.get("failed") or turn_selects_route(turn):
+        # A failed turn is no route's reply, and a route the turn itself asked for is the expected one.
+        if agent is None or result.get("failed") or turn_selects_route(turn):
+            return
+        # A wake whose text the chat never gets: a muted diagnostic, or the placeholder of a cut turn.
+        if machinery and (ctx.mute_notification_reply or is_interrupt_placeholder(final_response)):
             return
         _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin)).step(
             {"provider": provider, "model": model, "requested_provider": getattr(agent, "requested_provider", None),
@@ -169,6 +175,9 @@ class _Episode:
         shown = not line or self._post(line)
         if still and not shown:
             return  # nothing was sent: the next reply off the route says it
+        if shown:
+            # A wake turn holds the "A unavailable; using B" line back for the next person's turn: told now.
+            self.agent._pending_fallback_notice = self.agent._hidden_fallback_notice = None
         # A line without a time promised nothing later than the moment it was posted.
         self._save({"expected": opened["expected"] if opened else self.expected, "shown": shown, "back_at": back_at or now,
                     "line": opened["line"] if still else line})

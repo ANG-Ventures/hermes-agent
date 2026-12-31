@@ -206,12 +206,7 @@ def test_failed_hot_write_on_archive_to_hot_move_keeps_the_claim(tmp_path, monke
     assert fresh.has_claim(_key(10)) and fresh.get_claim(_key(10))["state"] == T
 
 
-def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
-    """t_281d31ff: a wake tick reads the state a dozen times; the archive changes only when a claim ends."""
-    state = ah.BoomerangWakeState(tmp_path / ah.STATE_FILENAME)
-    for i in range(20):
-        state.claim(_key(i), _full(_key(i), i))
-        state.update_claim(_key(i), state=T, outcome="surfaced")
+def _count_parsed_lines(monkeypatch) -> list:
     lines = []
 
     def loads(text, *a, **k):
@@ -219,6 +214,16 @@ def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
         return json.loads(text, *a, **k)
 
     monkeypatch.setattr(jsonl, "json", SimpleNamespace(loads=loads))
+    return lines
+
+
+def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
+    """t_281d31ff: a wake tick reads the state a dozen times; the archive changes only when a claim ends."""
+    state = ah.BoomerangWakeState(tmp_path / ah.STATE_FILENAME)
+    lines = _count_parsed_lines(monkeypatch)
+    for i in range(20):
+        state.claim(_key(i), _full(_key(i), i))
+        state.update_claim(_key(i), state=T, outcome="surfaced")
     for _ in range(10):
         state.get_claim(_key(3))["outcome"] = "changed by a caller"
         assert ah.BoomerangWakeState(state.path).get_claim(_key(3))["outcome"] == "surfaced"
@@ -294,3 +299,35 @@ def test_no_reader_hands_out_or_changes_a_cached_archive_record(tmp_path, monkey
                 assert got["outcome"] == "surface"
                 got["outcome"] = "changed by a caller"
     assert jsonl.read_keyed_jsonl(state.archive_path, "key") == {r["key"]: r for r in records}
+
+
+def test_a_closed_claim_costs_one_parsed_line_and_every_wake_shares_the_records(tmp_path, monkeypatch):
+    """t_460611e3: each closed claim made the next read parse all 17,400 lines again, into records of its own."""
+    path = tmp_path / ah.STATE_FILENAME
+    first = ah.BoomerangWakeState(path)
+    first.archive_path.write_text("".join(
+        json.dumps({"key": _key(i), "task_id": f"t_{i:08x}", "state": T}) + "\n" for i in range(500)))
+    lines = _count_parsed_lines(monkeypatch)
+    wakes = []
+    for i in range(500, 510):
+        wakes.append(ah.BoomerangWakeState(path))
+        wakes[-1].claim(_key(i), _full(_key(i), i))
+        wakes[-1].update_claim(_key(i), state=T, outcome="surface")
+        assert first.get_claim(_key(i))["outcome"] == "surface"
+    assert len(lines) == 510
+    assert len({id(w._archived[_key(3)]) for w in (first, *wakes)}) == 1
+
+
+def test_what_one_wake_does_to_a_shared_record_does_not_reach_another(tmp_path):
+    path = tmp_path / ah.STATE_FILENAME
+    path.write_text("{}")
+    one, other = ah.BoomerangWakeState(path), ah.BoomerangWakeState(path)
+    one.archive_path.write_text("".join(
+        json.dumps({"key": _key(i), "task_id": f"t_{i:08x}", "state": T, "outcome": "surface"}) + "\n" for i in (3, 4)))
+    assert len(other.claims()) == 2
+    for got in (one.get_claim(_key(3)), one.claims()[_key(3)], one._read()["claims"][_key(3)]):
+        got["outcome"] = "changed by a reader"
+    one.update_claim(_key(4), outcome="lost")
+    one._archived.clear()
+    assert other._archived[_key(4)]["outcome"] == "surface"           # what it read before the write
+    assert {k: c["outcome"] for k, c in other.claims().items()} == {_key(3): "surface", _key(4): "lost"}

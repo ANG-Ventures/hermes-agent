@@ -92,6 +92,8 @@ async def add_history(connection, ref, params):
         raise AuthorityRefusal('invalid_params')
     path = _history_file(connection, params)
     # `remembered: False` tells the sender to drop the prompt it already cached for instant completion.
+    from gateway.session_commands import _masked
+    text = (await _masked(connection.authority, params, 'text'))['text']
     remembered = bool(text.strip()) and await asyncio.to_thread(_append, path, text.strip())
     return {'ok': True, 'remembered': remembered}
 

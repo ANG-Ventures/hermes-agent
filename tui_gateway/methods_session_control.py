@@ -372,6 +372,9 @@ def _dispatch_command(rid, *, session_id: str, name: str, arg: str) -> dict:
 
 def _execute_manager_action(session_key: str, action: str, args: dict) -> dict:
     """Use manager APIs for controls that have no TUI command handler."""
+    if "text" in args:
+        from agent.redact_cards import mask_user_message_content
+        args = {**args, "text": mask_user_message_content(args["text"])}
     if action == "goal.edit":
         from hermes_cli.goals import GoalManager
 

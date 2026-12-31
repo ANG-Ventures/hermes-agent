@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import MessageType
+from gateway.run_turn_runner_clarify_delivery import ask_poster
 from gateway.session import SessionSource
 from plugins.platforms.telegram import adapter as telegram_adapter
 
@@ -119,6 +120,22 @@ async def test_only_the_first_message_of_a_form_pings(questions, silent):
     adapter = _adapter()
     adapter._notifications_mode = "all"
     await _ask(adapter, *questions, metadata={"notify": True})
+    assert [post.get("disable_notification") for post in _posts(adapter)] == silent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("questions, silent", [
+    ([_question("Pay?", irreversible=True)], [None]),
+    ([_question()], [None]),
+    ([_question("Pay?", irreversible=True, prefix="1. "), _question("Q2?", prefix="2. ")], [None, True]),
+])
+async def test_a_form_pings_once_in_the_default_mode_with_the_metadata_a_turn_gives_it(questions, silent):
+    """Through the turn's own poster: only a typed question goes by the ordinary send, which "important" makes silent."""
+    adapter, source = _adapter(), _source()
+    assert adapter._notifications_mode == "important"
+    ctx = SimpleNamespace(_status_chat_id=source.chat_id, source=source, _status_thread_metadata=None,
+                          session_key=adapter._source_session_key(source))
+    await ask_poster(SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: adapter), adapter, questions)()
     assert [post.get("disable_notification") for post in _posts(adapter)] == silent
 
 

@@ -2571,8 +2571,7 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             raise ValueError(f"job_local {job_id!r} does not match its definition id; nothing written")
         listed = [j for j in disk if isinstance(j, dict) and str(j.get("id")) == job_id]
         if kept is None and not listed:  # cleared, it would be a job nothing defines: every load would refuse
-            raise RuntimeError(f"nothing to restore: no definition of job {job_id} is left here, it is only in git. "
-                               "Put it back in jobs.json first; the retirement stands and nothing was written")
+            raise RuntimeError(_rs.no_definition_message(job_id, _current_cron_store().jobs_file))
         if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
             if not _write_shown_file(
                     [kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk], stamp):
@@ -2929,9 +2928,12 @@ def _mirror_stamp(jobs_file: Path) -> Optional[tuple[float, float, float]]:
     """``(inode, size, mtime_ns)`` of jobs.json: an equal-length in-place rewrite keeps inode and
     size, only the mtime moves (Prism a131d31922ac)."""
     try:
-        st = jobs_file.stat()
+        return _mirror_stamp_of(jobs_file.stat())
     except OSError:
         return None
+
+
+def _mirror_stamp_of(st: os.stat_result) -> tuple[float, float, float]:
     return float(st.st_ino), float(st.st_size), float(st.st_mtime_ns)
 
 
@@ -4961,8 +4963,13 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
             _rs.mark_published(conn, own_gen)
     # Prism 82966426a22c: remember the identity of the file WE publish (inode, size and mtime
     # survive the rename) so certification can bind to it, never to a later occupant of the path.
+    # A copy (EBUSY on a bind-mounted file, EXDEV) or in-place rewrite keeps jobs.json's own inode,
+    # so there the identity is the written file's (Prism 7109b0eba010).
     _jobs_lock_state.published_stamp = _mirror_stamp(Path(tmp_path))
-    landed = Path(atomic_replace(tmp_path, jobs_file))
+
+    def rewritten(written: os.stat_result) -> None:
+        _jobs_lock_state.published_stamp = _mirror_stamp_of(written)
+    landed = Path(atomic_replace(tmp_path, jobs_file, on_rewrite=rewritten))
     if not _rs.definitions_only():
         # t_3c8fa4d6: jobs.json carries the merged view again (switch off / json mode / export):
         # drop the untracked mirror so an out-of-process reader falls back to jobs.json (I5)

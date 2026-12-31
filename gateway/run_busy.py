@@ -131,7 +131,8 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
-        if not line["text"] or not _is_deadman_wake(event):
+        # A page that repeats a card adds no text, except out of the wake window: no other turn carries it.
+        if not line["text"] or not _is_deadman_wake(event) or (released and state.get("waited")):
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             wake_digest.set_line(line, event, keep_older=state.get("waited"))

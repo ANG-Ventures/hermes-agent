@@ -24,8 +24,8 @@ def reply_reached_turn(runner: Any, event: Any) -> None:
             adapter.close_replied_ask(event)
 
 
-# A form of several messages pings once: the ones after the first carry ``metadata["silent"]``, which Telegram sends
-# without a notification. False = every question pings.
+# A form pings once: its first message carries ``metadata["is_approval_prompt"]``, which Telegram's "important" mode lets
+# ring, the later ones ``metadata["silent"]``, sent without a notification. False = every question pings.
 LATER_QUESTIONS_SILENT = True
 
 
@@ -45,9 +45,9 @@ class AsksMixin:
         Returns the first failure, else the first message, whose ``raw_response["questions"]`` are the questions it holds."""
         typed, results = [], []
 
-        def routed() -> Optional[dict[str, Any]]:
+        def routed() -> dict[str, Any]:
             reached = LATER_QUESTIONS_SILENT and any(sent.success for sent, _held in results)
-            return {**(metadata or {}), "silent": True} if reached else metadata
+            return {**(metadata or {}), "silent" if reached else "is_approval_prompt": True}
 
         for question in questions:
             sent = await self._ask_cards.send(

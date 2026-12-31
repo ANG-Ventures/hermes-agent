@@ -9,7 +9,7 @@ def test_classified_reason_replaces_raw_exception_text():
     line = format_subagent_failure_line(
         "research pricing", "failed", error="Error code: 429 - {'error': 'rate limited'}",
         duration_seconds=12, failure_reason="rate_limit")
-    assert "rate-limited" in line
+    assert ": rate limit. " in line
     assert "Error code" not in line and "429" not in line
     assert "/agents" in line
 
