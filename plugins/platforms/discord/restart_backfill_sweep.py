@@ -159,6 +159,8 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, unfinished: list[int]
     sweep.after = 0
     for mid in unfinished:
         answered, present = already_taken(sweep.adapter, None, str(mid))
+        if answered and not present and (turn := sweep.state.turn_of(mid)):
+            answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
         if answered and (present or mid <= sweep.oldest):
             sweep.left_out += not present
             sweep.state.settled([mid])

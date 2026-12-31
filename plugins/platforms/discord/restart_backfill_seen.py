@@ -94,6 +94,7 @@ class SeenChatsState:
         self._known: set[str] = set()         # the chats with an entry when the newest gap opened
         self._held: dict[int, str] = {}       # message id -> chat: heard or run by this process, not finished
         self._taken: OrderedDict[int, None] = OrderedDict()  # every id this process heard live or ran
+        self._joined: dict[int, int] = {}     # an unfinished message id -> the id its turn's row carries
 
     def _load_seen(self, raw: Any, now: float) -> None:
         if not isinstance(raw, dict):
@@ -112,6 +113,9 @@ class SeenChatsState:
                 if rec.get(key):
                     entry[key] = str(rec[key])
             self._seen[str(cid)] = entry
+        joined = raw.get("joined")
+        self._joined = {_as_id(mid): _as_id(turn) for mid, turn in (joined.items() if isinstance(joined, dict) else ())
+                        if _as_id(mid) and _as_id(turn)}
         self._seen_max = min(_as_id(raw.get("max")), limit)
         self._floor = min(_as_id(raw.get("floor")), limit)
         self._first = min(_as_id(raw.get("first")), limit)
@@ -131,7 +135,11 @@ class SeenChatsState:
         for mid, cid in self._held.items():
             if cid in chats:
                 chats[cid]["h"] = sorted({*chats[cid].get("h", ()), mid})
-        return {"seen": {"chats": chats, "max": self._seen_max, "floor": self._floor, "first": self._first}}
+        seen = {"chats": chats, "max": self._seen_max, "floor": self._floor, "first": self._first}
+        open_ids = {mid for rec in chats.values() for mid in rec.get("h", ())}
+        if joined := {str(mid): turn for mid, turn in self._joined.items() if mid in open_ids}:
+            seen["joined"] = joined
+        return {"seen": seen}
 
     def _open_gaps_locked(self) -> None:
         self._gap_gen += 1
@@ -290,6 +298,21 @@ class SeenChatsState:
             return sorted(mid for mid in ids
                           if mid in self._held or any(mid in rec["o"] for rec in self._seen.values()))
 
+    def joined(self, turn_id: Any, message_ids: Iterable[Any]) -> bool:
+        """These unfinished messages run as one turn whose transcript row will carry ``turn_id`` only. True when
+        that is news: the caller writes it to disk before the row can exist."""
+        turn, new = _as_id(turn_id), False
+        for mid in self.unfinished_of(message_ids):
+            with self._lock:
+                if turn and mid != turn and self._joined.get(mid) != turn:
+                    self._joined[mid], new = turn, True
+        return new
+
+    def turn_of(self, message_id: Any) -> int:
+        """The id of the turn's row an unfinished message was joined into; 0 when it ran by itself."""
+        with self._lock:
+            return self._joined.get(_as_id(message_id), 0)
+
     def settled(self, message_ids: Iterable[Any]) -> bool:
         """These messages are finished (a transcript row, an answer intake consumed, a gate's refusal): no later
         start runs them. True when one of them was open."""
@@ -298,6 +321,7 @@ class SeenChatsState:
             found = False
             for mid in ids:
                 found = self._held.pop(mid, None) is not None or found
+                self._joined.pop(mid, None)
             for rec in self._seen.values():
                 if rec["o"] & ids:
                     rec["o"] -= ids

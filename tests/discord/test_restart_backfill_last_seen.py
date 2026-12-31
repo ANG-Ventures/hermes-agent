@@ -404,6 +404,35 @@ async def test_a_message_merged_into_one_that_waited_is_finished_with_it(home):
     assert _texts(adapter)[2:] == [] and state.open_chats()[2] == []
 
 
+@pytest.mark.parametrize("row_written", [True, False])
+@pytest.mark.asyncio
+async def test_a_kill_during_a_joined_turn_runs_its_messages_again_only_when_the_turn_left_no_row(home, row_written):
+    """The row carries the first message's id. With a row for each other message written as the turn was prepared,
+    a kill before the model call lost them (11 of 111); with none, a kill after the row ran them again (6 of 170)."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987162)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(700), "one line"), chat.say(_id(690), "and the next")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)
+    await adapter.on_processing_start(turn)
+    if row_written:
+        append_row(db, session_id, role="user", content="both", platform_message_id=str(first.id))
+    _restarted(adapter)  # the kill, during the turn
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == ([] if row_written else ["one line", "and the next"])
+
+
 @pytest.mark.asyncio
 async def test_a_dm_steered_into_a_running_turn_is_not_run_again(home):
     """Typed while a turn ran, it was steered into that turn: its row has no message id column, only the steer
