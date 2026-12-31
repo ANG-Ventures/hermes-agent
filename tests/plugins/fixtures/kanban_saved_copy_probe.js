@@ -22,7 +22,7 @@ const board = (cards, more) => Object.assign({
   columns: ["todo", "ready", "done"].map((name) => ({ name, tasks: cards.filter((c) => c.status === name) })),
 }, more);
 const server = {
-  user: "ann", config: {}, boards: [{ slug: "default", total: 2 }, { slug: "ops", total: 1 }],
+  user: "ann", provider: "basic", base: "", config: {}, lists: () => Promise.resolve({ boards: server.boards }), boards: [{ slug: "default", total: 2 }, { slug: "ops", total: 1 }],
   board: () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")])),
 };
 
@@ -56,11 +56,11 @@ function open(search) {
     calls.push({ method, path, url, body: init && init.body });
     if (method !== "GET") return Promise.resolve({ results: [] });
     if (path === "/api/auth/me") {
-      return server.user ? Promise.resolve({ provider: "basic", org_id: "", user_id: server.user })
+      return server.user ? Promise.resolve({ provider: server.provider, org_id: "", user_id: server.user })
         : Promise.reject(Object.assign(new Error("401"), { status: 401 }));
     }
     if (path === "/config") return Promise.resolve(server.config);
-    if (path === "/boards") return Promise.resolve({ boards: server.boards });
+    if (path === "/boards") return server.lists();
     if (path === "/board") return server.board(u.searchParams);
     if (path.startsWith("/tasks/")) {
       return u.searchParams.get("board") === "ops" ? Promise.resolve({ task: { id: "t_9" } })
@@ -74,7 +74,7 @@ function open(search) {
   global.window = {
     location: { search: search || "", href: "http://x/kanban" + (search || "") }, innerWidth: 1440, localStorage,
     addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); }, removeEventListener() {},
-    dispatchEvent() {}, history: { state: null, replaceState() {} },
+    dispatchEvent() {}, history: { state: null, replaceState() {} }, __HERMES_BASE_PATH__: server.base,
     __HERMES_PLUGIN_SDK__: {
       React, hooks, fetchJSON, api, buildWsUrl: () => new Promise(() => {}),
       components: Object.fromEntries(["Card", "CardContent", "Badge", "Button", "Input", "Label", "Select", "SelectOption",
@@ -106,7 +106,12 @@ function open(search) {
     },
     text: (n) => (Array.isArray(n) ? n.map(page.text).join("") : n && typeof n === "object" ? page.text(n.kids) : n == null || n === false ? "" : String(n)),
     // What one component shows on its own at its first render (the page is done with after this).
-    first(n) { cells = []; at = 0; return n.type(n.props); },
+    first(n) { cells = []; return page.again(n); },
+    again(n) { at = 0; return n.type(n.props); },
+    named(name, from) { return page.node((x) => x.type && x.type.name === name, from); },
+    writes: () => calls.filter((c) => c.method !== "GET"),
+    // Answers the open question with yes.
+    async yes() { page.named("KanbanDialogs").props.dialogProps.onConfirm(); await page.render(); },
     columns() { const n = page.node((x) => x.type && x.type.name === "BoardColumns"); return n && n.props; },
     ids() { const c = page.columns(); return c && c.board.columns.flatMap((col) => col.tasks.map((t) => t.id)); },
     mark() { const n = page.node((x) => x.props["data-kanban-old"]); return n && n.props["data-kanban-old"]; },
@@ -187,15 +192,18 @@ const cases = {
     await other.render();
     await p.api.logout();
     assert.deepStrictEqual(copies(), [], "sign-out deletes it");
+    assert.deepStrictEqual(other.ids(), ["t_1", "t_2"]);
     assert.ok(p.calls.some((c) => c.path === "/auth/logout"), "and still signs out");
     other.listeners.storage.forEach((fn) => fn({ key: "hermes.kanban.signedOut" }));
+    await other.render();
+    assert.strictEqual(other.columns(), null, "the other tab takes its copy off the screen");
     answer.res(board([card("t_1", "todo")]));
     await other.render();
     assert.deepStrictEqual(copies(), [], "an answer that lands later writes none");
   },
 
   async actions_wait_for_the_server_board() {
-    const writes = (p) => p.calls.filter((c) => c.method !== "GET");
+    const writes = (p) => p.writes();
     await opened();
     let answer = later();
     server.board = () => answer;
@@ -224,6 +232,126 @@ const cases = {
     await p.render();
     assert.deepStrictEqual(writes(p), []);
     assert.match(p.notDone(), /could not be loaded/);
+  },
+
+  async no_copy_without_a_sign_in() {
+    await opened();
+    server.user = "local";
+    server.provider = "loopback";  // what the server answers for a dashboard nobody signs in to
+    await opened();
+    assert.deepStrictEqual(copies(), []);
+  },
+
+  async copy_is_of_one_dashboard() {
+    server.base = "/team-a";
+    await opened();
+    server.base = "/team-b";
+    server.board = () => new Promise(() => {});
+    assert.strictEqual((await open().render()).columns(), null, "same name, same origin, another dashboard");
+  },
+
+  async copy_that_never_fits_leaves_the_others() {
+    await opened();
+    disk.set("hermes.kanban.selectedBoard", "ops");
+    server.board = () => Promise.resolve(board([Object.assign(card("t_1", "todo"), { title: "x".repeat(2000001) })]));
+    await opened();
+    assert.deepStrictEqual(copies().map((k) => k.split("|")[1]), ["default"]);
+  },
+
+  async selection_from_an_old_board_is_checked() {
+    await opened();
+    let answer = later();
+    server.board = () => answer;
+    let p = await open().render();
+    p.columns().toggleSelected("t_1", true);
+    p.columns().toggleSelected("t_2", true);
+    answer.res(board([card("t_2", "ready")]));  // t_1 was archived since the copy
+    await p.render();
+    assert.deepStrictEqual([...p.columns().selectedIds], ["t_2"]);
+
+    // Picked, then hidden by a filter, then the refresh fails: nothing is known about the card.
+    server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+    p = await opened();
+    p.columns().toggleSelected("t_1", true);
+    server.board = () => Promise.resolve(board([card("t_2", "ready")]));
+    p.named("BoardToolbar").props.setAssigneeFilter("bob");
+    await p.render();
+    assert.deepStrictEqual([...p.columns().selectedIds], ["t_1"], "a filter keeps the selection");
+    server.board = () => Promise.reject(new Error("502"));
+    p.named("BoardToolbar").props.onRefresh();
+    await p.render();
+    server.board = () => Promise.resolve(board([card("t_2", "ready")]));
+    p.named("BulkActionBar").props.onDelete(1);
+    await p.render();
+    assert.strictEqual(p.named("KanbanDialogs").props.dialogState, null, "it does not even ask");
+    assert.match(p.notDone(), /Nothing was changed/);
+  },
+
+  async card_is_checked_again_after_the_question() {
+    const ask = async (start) => {
+      server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+      const p = await opened();
+      p.columns().toggleSelected("t_1", true);
+      await p.render();
+      start(p);
+      await p.render();
+      assert.ok(p.named("KanbanDialogs").props.dialogState, "it asks");
+      return p;
+    };
+    for (const start of [(p) => p.columns().onDelete("t_1"), (p) => p.columns().onDeleteSelected(1),
+      (p) => p.columns().onMove("t_1", "archived"), (p) => p.named("BulkActionBar").props.onApply({ archive: true }, "Archive?")]) {
+      let p = await ask(start);
+      server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));
+      p.named("BoardToolbar").props.onRefresh();
+      await p.render();
+      await p.yes();
+      assert.deepStrictEqual(p.writes(), [], "it was finished while the question was open");
+      assert.match(p.notDone(), /t_1/);
+      p = await ask(start);
+      await p.yes();
+      assert.strictEqual(p.writes().length, 1, "and unchanged it goes through");
+    }
+  },
+
+  async forms_wait_for_the_board_settings() {
+    server.boards = [{ slug: "default", name: "Main", default_workdir: "/srv/repo", default_workspace_kind: "worktree", project_id: "p1" }];
+    await opened();
+    server.board = () => new Promise(() => {});
+    server.lists = () => Promise.reject(new Error("502"));
+    const p = await open().render();
+    const settings = async () => { p.named("BoardSwitcher").props.onSettingsClick(); await p.render(); };
+    await settings();
+    assert.strictEqual(p.named("BoardSettingsDialog"), null, "no form of blanks");
+    assert.ok(p.node((x) => /Could not load this board's settings/.test(p.text(x))));
+    const list = later();
+    server.lists = () => list;
+    await settings();
+    assert.strictEqual(p.asked("/boards").length, 2, "asked again, once");
+    await settings();
+    assert.strictEqual(p.asked("/boards").length, 2);
+    const column = () => p.named("Column", p.first(p.named("BoardColumns")));
+    const early = column(), add = p.node((x) => x.props.className === "hermes-kanban-column-add", p.first(early));
+    add.props.onClick();
+    assert.strictEqual(p.named("InlineCreate", p.again(early)), null);
+  },
+
+  async forms_start_from_the_board_settings() {
+    server.boards = [{ slug: "default", name: "Main", default_workdir: "/srv/repo", default_workspace_kind: "worktree", project_id: "p1" }];
+    await opened();
+    const list = later();
+    server.board = () => new Promise(() => {});
+    server.lists = () => list;
+    const p = await open().render();
+    p.named("BoardSwitcher").props.onSettingsClick();
+    await p.render();
+    assert.strictEqual(p.named("BoardSettingsDialog"), null);
+    list.res({ boards: server.boards });
+    await p.render();
+    assert.strictEqual(p.named("BoardSettingsDialog").props.board.default_workdir, "/srv/repo", "it opens by itself");
+    const column = p.named("Column", p.first(p.named("BoardColumns")));
+    p.node((x) => x.props.className === "hermes-kanban-column-add", p.first(column)).props.onClick();
+    const form = p.named("InlineCreate", p.again(column));
+    assert.deepStrictEqual([form.props.defaultWorkspaceKind, form.props.defaultWorkspacePath], ["worktree", "/srv/repo"]);
   },
 
   // A card away from the screen has no inner elements, and still everything a person or a script finds it by.

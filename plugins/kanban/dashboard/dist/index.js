@@ -402,6 +402,7 @@
   const COPY_FIELDS = ["id", "title", "status", "priority", "tenant", "assignee", "session_id", "home_channel",
     "comment_count", "link_counts", "progress", "warnings", "created_at", "age", "in_viewer_home", "worker_created"];
   let signedOut = false;
+  let onSignedOut = null;  // the open board page's: takes its copy off the screen
 
   function savedCopyKeys() {
     const keys = [];
@@ -443,6 +444,7 @@
     }) });
     try {
       window.localStorage.removeItem(key);
+      if (text.length > COPY_MAX_CHARS) return;  // never fits: leave the other boards' copies alone
       // Oldest copies go first (each text starts with its time) until this one fits.
       const others = savedCopyKeys().map(function (k) {
         const v = window.localStorage.getItem(k) || "";
@@ -454,16 +456,18 @@
         window.localStorage.removeItem(oldest.key);
         total -= oldest.size;
       }
-      if (total <= COPY_MAX_CHARS) window.localStorage.setItem(key, text);
+      window.localStorage.setItem(key, text);
     } catch (_e) { /* storage full or off: the next open starts without a copy */ }
   }
 
-  // Who is signed in, as a copy's key. Null (no copy is shown or saved) when the
-  // server does not say: a copy must never reach somebody else's screen.
+  // Who is signed in to which dashboard (one origin can serve several, each under
+  // its own path), as a copy's key. Null (no copy is shown or saved) when the
+  // server does not say, or has no sign-in ("loopback", so no sign-out either):
+  // a copy must never reach somebody else's screen.
   function fetchViewer() {
     return SDK.fetchJSON("/api/auth/me", undefined, { allowUnauthorized: true }).then(function (me) {
-      if (!me || !me.user_id) return null;
-      const viewer = [me.provider, me.org_id, me.user_id].map(function (v) { return encodeURIComponent(v || ""); }).join("/");
+      if (!me || !me.user_id || me.provider === "loopback") { wipeSavedCopies(); return null; }
+      const viewer = [window.__HERMES_BASE_PATH__, me.provider, me.org_id, me.user_id].map(function (v) { return encodeURIComponent(v || ""); }).join("/");
       wipeSavedCopies(viewer);
       return viewer;
     }).catch(function (err) {
@@ -473,7 +477,8 @@
   }
 
   // This bundle runs on every dashboard page, so the copies go wherever the
-  // sign-out button is pressed; other open tabs hear of it and save no more.
+  // sign-out button is pressed; other open tabs hear of it, save no more, and
+  // take down a copy they show (KanbanPage).
   if (SDK.api && typeof SDK.api.logout === "function") {
     const logout = SDK.api.logout;
     SDK.api.logout = function () {
@@ -483,7 +488,9 @@
       return logout.apply(SDK.api, arguments);
     };
     window.addEventListener("storage", function (e) {
-      if (e.key === SIGNED_OUT_KEY) signedOut = true;
+      if (e.key !== SIGNED_OUT_KEY) return;
+      signedOut = true;
+      if (onSignedOut) onSignedOut();
     });
   }
 
@@ -902,6 +909,8 @@
     const boardNowRef = useRef(board);
     const selectedNowRef = useRef(null);
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
+    const [boardListError, setBoardListError] = useState(null);
+    const boardMeta = boardList.find(function (item) { return item.slug === board; }) || null;
     const [showNewBoard, setShowNewBoard] = useState(false);
     const [showBoardSettings, setShowBoardSettings] = useState(false);
 
@@ -996,6 +1005,8 @@
     copyRef.current = { viewer: viewer, openUrl: openUrl, savedAt: copyRef.current ? copyRef.current.savedAt : {} };
     const boardRequestRef = useRef(null);  // {url, answer, next}: the request on its way
     const waitingRef = useRef([]);         // actions that need the current board: called with it, or null
+    // What the page shows, for an action that runs between two renders.
+    const shownRef = useRef({ data: null, current: false });
 
     const requestBoard = useCallback(function (url, slug) {
       // An answer to a query the page has moved on from is dropped.
@@ -1009,6 +1020,15 @@
         .then(function (data) {
           if (!current()) return;
           const now = Date.now();
+          const before = shownRef.current;
+          if (before.data && !before.current) {
+            // Cards picked on an old board stay picked only where they still are.
+            const was = statusById(before.data), is = statusById(data);
+            setSelectedIds(function (prev) {
+              return new Set(Array.from(prev).filter(function (id) { return id in is && is[id] === was[id]; }));
+            });
+          }
+          shownRef.current = { data: data, current: true };
           setBoardData(data);
           setLoadedAt(now);
           setLoadError(null);
@@ -1024,6 +1044,7 @@
         .catch(function (err) {
           if (!current()) return;
           setLoadError(parseApiErrorMessage(err));
+          shownRef.current = { data: shownRef.current.data, current: false };
           settle(null);
         })
         .finally(function () {
@@ -1057,11 +1078,13 @@
     // --- load list of boards for the switcher ------------------------------
     const boardListRequestRef = useRef(null);
     const loadBoardList = useCallback(function () {
-      boardListRequestRef.current = SDK.fetchJSON(withBoard(`${API}/boards`, boardNowRef.current));
-      return boardListRequestRef.current
+      const request = SDK.fetchJSON(withBoard(`${API}/boards`, boardNowRef.current));
+      boardListRequestRef.current = request;
+      return request
         .then(function (data) {
           const boards = (data && data.boards) || [];
           setBoardList(boards);
+          setBoardListError(null);
           // If the stored slug isn't in the list any longer (board was
           // deleted in the CLI while dashboard was open), fall back to
           // default so the UI doesn't hang on a 404.
@@ -1071,8 +1094,19 @@
             writeSelectedBoard("default");
           }
         })
-        .catch(function () { /* non-fatal */ });
+        .catch(function (err) {  // non-fatal; asked again when it is needed
+          if (boardListRequestRef.current === request) boardListRequestRef.current = null;
+          setBoardListError(parseApiErrorMessage(err));
+        });
     }, []);
+    // The settings and new-task forms start from the board's own settings, so they wait for them: a form
+    // opened without them would save blanks over the project directory, or pick a temporary workspace.
+    const needBoardMeta = function () {
+      if (!boardMeta && !boardListRequestRef.current) loadBoardList();
+    };
+    const boardMetaNote = boardListError
+      ? tx(t, "boardMetaFailed", "Could not load this board's settings: {error}", { error: boardListError })
+      : tx(t, "boardMetaLoading", "Loading this board's settings…");
 
     // Once per load, and after the board: the server opens every board's file for it, and the board's own
     // answer waited for that. A failed board load asks too: the stored board may be gone (above).
@@ -1105,6 +1139,11 @@
       const copy = readSavedCopy(viewer, board, openUrl);
       if (copy) setSavedCopy(Object.assign(copy, { board: board }));
     }, [viewer, board, openUrl]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+    useEffect(function () {
+      onSignedOut = function () { setSavedCopy(null); };
+      return function () { onSignedOut = null; };
+    }, []);
 
     // --- WebSocket ---------------------------------------------------------
     useEffect(function () {
@@ -1209,30 +1248,43 @@
     }, [shownBoard, tenantFilter, assigneeFilter, homeFilter, search]);
 
     // --- actions ------------------------------------------------------------
-    // Runs ``act`` on cards ``ids`` once the page holds the server's board. On
-    // the saved copy, or after a failed refresh, that means waiting for it, and
-    // doing nothing when the board cannot be had or a card is no longer where
-    // the page showed it.
     const isCurrent = !!boardData && !loadError;
-    const whenCurrent = function (ids, act) {
-      if (isCurrent) return act();
-      const seen = statusById(shownBoard);
-      setNotDone(null);
-      waitingRef.current.push(function (data) {
+    shownRef.current = { data: shownBoard, current: isCurrent };
+    const look = function () {
+      return { status: statusById(shownRef.current.data), current: shownRef.current.current };
+    };
+    // Runs ``act`` on cards ``ids`` if they are still where the page showed them
+    // when the person looked (``seen``). On the saved copy, or after a failed
+    // refresh, it first waits for the server's board, and does nothing when that
+    // cannot be had.
+    const whenCurrent = useCallback(function (ids, seen, act) {
+      const check = function (data) {
         if (!data) {
           setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
           return;
         }
         const now = statusById(data);
-        const moved = ids.filter(function (id) { return now[id] !== seen[id]; });
+        // A picked card can be hidden by a filter. That is no news on a current board; on an old one nothing
+        // is known about it.
+        const moved = ids.filter(function (id) { return now[id] !== seen.status[id] || !(seen.current || id in now); });
         if (!moved.length) { act(); return; }
         setNotDone(tx(t, "savedCopy.moved",
-          "Nothing was changed: {ids} changed since this board was saved. Look at the current board and try again.",
+          "Nothing was changed. No longer where this page showed it: {ids}. Look at the current board and try again.",
           { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
-      });
+      };
+      setNotDone(null);
+      if (shownRef.current.current) { check(shownRef.current.data); return; }
+      waitingRef.current.push(check);
       if (!boardRequestRef.current) loadBoard();
-      return undefined;
-    };
+    }, [loadBoard, t]);
+    // Asks first. The board goes on changing behind the question, so the cards are checked again after the yes.
+    const confirmFor = useCallback(function (ids, req) {
+      const seen = look();
+      return kanbanDialogs.request(req).then(function (r) {
+        if (!r.confirmed) return r;
+        return new Promise(function (resolve) { whenCurrent(ids, seen, function () { resolve(r); }); });
+      });
+    }, [kanbanDialogs, whenCurrent]);
 
     // Performs the actual move (optimistic UI + PATCH) once any required
     // confirmation and/or completion summary has been collected by the
@@ -1336,17 +1388,17 @@
     //      dialog (chained via Promise).
     //   3. On confirm of all steps, call performMoveTask.
     //   4. On cancel anywhere, do nothing.
-    const requestMoveConfirm = useCallback(function (newStatus, count) {
-      const confirmMsg = getDestructiveConfirm(t, newStatus, count);
+    const requestMoveConfirm = useCallback(function (newStatus, ids) {
+      const confirmMsg = getDestructiveConfirm(t, newStatus, ids.length);
       if (!confirmMsg) return Promise.resolve({ confirmed: true });
-      return kanbanDialogs.request({
+      return confirmFor(ids, {
         kind: "confirm",
         title: tx(t, "confirmStatusTitle." + newStatus, "Confirm status change"),
         description: confirmMsg,
         confirmLabel: tx(t, "confirmStatusLabel." + newStatus, "Confirm"),
         destructive: true,
       });
-    }, [kanbanDialogs, t]);
+    }, [confirmFor, t]);
 
     const requestCompletionSummary = useCallback(function (count) {
       const label = dialogLabelForCount(count, t);
@@ -1375,7 +1427,7 @@
     // Single-task card move. Drives confirmation + completion summary
     // dialogs via the hook, then dispatches via performMoveTask.
     const moveTask = useCallback(function (taskId, newStatus) {
-      requestMoveConfirm(newStatus, 1)
+      requestMoveConfirm(newStatus, [taskId])
         .then(function (r1) {
           if (!r1.confirmed) return null;
           if (newStatus !== "done") {
@@ -1399,7 +1451,7 @@
       if (selectedIds.size === 0) return;
       const count = selectedIds.size;
       const taskId = Array.from(selectedIds)[0]; // representative id for performMoveTask's single-task branch
-      requestMoveConfirm(newStatus, count)
+      requestMoveConfirm(newStatus, Array.from(selectedIds))
         .then(function (r1) {
           if (!r1.confirmed) return null;
           if (newStatus !== "done") {
@@ -1566,7 +1618,7 @@
         run();
         return;
       }
-      kanbanDialogs.request({
+      confirmFor(Array.from(selectedIds), {
         kind: "confirm",
         title: tx(t, "bulkConfirmTitle", "Apply bulk change"),
         description: confirmMsg,
@@ -1575,7 +1627,7 @@
       }).then(function (r) {
         if (r.confirmed) run();
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, loadBoard, board, t, kanbanDialogs]);
+    }, [selectedIds, loadBoard, board, t, confirmFor]);
 
     // --- board switching ----------------------------------------------------
     const switchBoard = useCallback(function (nextSlug) {
@@ -1586,6 +1638,7 @@
       setBoardData(null);
       setLoadError(null);
       setNotDone(null);
+      setShowBoardSettings(false);
       waitingRef.current = [];
       cursorRef.current = 0;
       setLoading(true);
@@ -1698,7 +1751,7 @@
     }, [board, loadBoard, t, kanbanDialogs]);
 
    const deleteTask = useCallback(function (taskId) {
-     return kanbanDialogs.request({
+     return confirmFor([taskId], {
        kind: "confirm",
        title: tx(t, "trash.confirmTitle", "Delete task?"),
        description: tx(t, "trash.confirm", FALLBACK_TRASH.confirm),
@@ -1720,11 +1773,11 @@
          setError(String(e.message || e));
        });
      }).catch(function () { /* cancelled */ });
-   }, [board, loadBoard, t, kanbanDialogs, offerArchive]);
+   }, [board, loadBoard, t, confirmFor, offerArchive]);
 
     const deleteSelected = useCallback(function (count) {
       if (selectedIds.size === 0) return Promise.resolve();
-      kanbanDialogs.request({
+      confirmFor(Array.from(selectedIds), {
         kind: "confirm",
         title: tx(t, "trash.confirmManyTitle", "Delete {n} tasks?", { n: count }),
         description: tx(t, "trash.confirmMany", "Permanently delete {n} selected tasks? This cannot be undone.", { n: count }),
@@ -1743,7 +1796,7 @@
           setError(String(e.message || e));
         });
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, board, loadBoard, t, kanbanDialogs, offerArchive]);
+    }, [selectedIds, board, loadBoard, t, confirmFor, offerArchive]);
 
     // --- render -------------------------------------------------------------
     const renderMd = !config || config.render_markdown !== false;
@@ -1809,7 +1862,7 @@
     }
 
     const deleteSelectedNow = function (count) {
-      whenCurrent(Array.from(selectedIds), function () { deleteSelected(count); });
+      whenCurrent(Array.from(selectedIds), look(), function () { deleteSelected(count); });
     };
     // Anything but the server's latest answer says so: the saved copy from the
     // moment it shows, and a board whose refresh failed.
@@ -1839,7 +1892,7 @@
           boardList: boardList,
           onSwitch: function (slug) { switchBoard(slug); loadBoardList(); },
           onNewClick: function () { setShowNewBoard(true); },
-          onSettingsClick: function () { setShowBoardSettings(true); },
+          onSettingsClick: function () { needBoardMeta(); setShowBoardSettings(true); },
           onUnbindProject: function () {
             updateBoard(board, { project_id: "" })
               .catch(function (e) { setError(String(e.message || e)); });
@@ -1853,9 +1906,9 @@
             return createNewBoard(payload).then(function () { setShowNewBoard(false); });
           },
         }) : null,
-        showBoardSettings ? h(BoardSettingsDialog, {
-          board: boardList.find(function (item) { return item.slug === board; })
-            || { slug: board },
+        showBoardSettings && !boardMeta ? h("div", { className: "text-xs px-2", role: "status" }, boardMetaNote) : null,
+        showBoardSettings && boardMeta ? h(BoardSettingsDialog, {
+          board: boardMeta,
           onCancel: function () { setShowBoardSettings(false); },
           onSave: function (payload) {
             return updateBoard(board, payload).then(function () { setShowBoardSettings(false); });
@@ -1885,7 +1938,7 @@
          count: selectedIds.size,
          assignees: (boardData && boardData.assignees) || [],
          onApply: function (patch, confirmMsg) {
-           whenCurrent(Array.from(selectedIds), function () { applyBulk(patch, confirmMsg); });
+           whenCurrent(Array.from(selectedIds), look(), function () { applyBulk(patch, confirmMsg); });
          },
          onClear: clearSelected,
          onSelectAllVisible: selectAllVisible,
@@ -1914,7 +1967,9 @@
         dialogs,
         h(BoardColumns, {
           board: filteredBoard,
-          boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
+          boardMeta: boardMeta,
+          boardMetaNote: boardMetaNote,
+          needBoardMeta: needBoardMeta,
           laneByProfile,
           selectedIds,
           failedIds,
@@ -1924,14 +1979,14 @@
           toggleSelected,
           toggleRange,
           selectAllInColumn,
-          onMove: isCurrent ? moveTask : function (id, status) {
-            whenCurrent([id], function () { moveTask(id, status); });
+          onMove: function (id, status) {
+            whenCurrent([id], look(), function () { moveTask(id, status); });
           },
-          onMoveSelected: isCurrent ? moveSelected : function (status) {
-            whenCurrent(Array.from(selectedIds), function () { moveSelected(status); });
+          onMoveSelected: function (status) {
+            whenCurrent(Array.from(selectedIds), look(), function () { moveSelected(status); });
           },
-          onDelete: isCurrent ? deleteTask : function (id) {
-            whenCurrent([id], function () { deleteTask(id); });
+          onDelete: function (id) {
+            whenCurrent([id], look(), function () { deleteTask(id); });
           },
           onDeleteSelected: deleteSelectedNow,
           onOpen: setSelectedTaskId,
@@ -3641,6 +3696,8 @@
           offScreen: i * COLUMN_PX > window.innerWidth,
           column: col,
           boardMeta: props.boardMeta,
+          boardMetaNote: props.boardMetaNote,
+          needBoardMeta: props.needBoardMeta,
           laneByProfile: props.laneByProfile,
           selectedIds: props.selectedIds,
           failedIds: props.failedIds,
@@ -3803,17 +3860,18 @@
           type: "button",
           className: "hermes-kanban-column-add",
           title: tx(t, "createTask", "Create task in this column"),
-          onClick: function () { setShowCreate(function (v) { return !v; }); },
+          onClick: function () { props.needBoardMeta(); setShowCreate(function (v) { return !v; }); },
         }, showCreate ? "×" : "+"),
       ),
       h("div", { className: "hermes-kanban-column-sub" },
         colHelp || ""),
-      showCreate ? h(InlineCreate, {
+      showCreate && !props.boardMeta ? h("div", { className: "text-xs px-2", role: "status" }, props.boardMetaNote) : null,
+      showCreate && props.boardMeta ? h(InlineCreate, {
         columnName: props.column.name,
         allTasks: props.allTasks,
         linkTasksUrl: props.linkTasksUrl,
-        defaultWorkspaceKind: (props.boardMeta && props.boardMeta.default_workspace_kind) || "scratch",
-        defaultWorkspacePath: (props.boardMeta && props.boardMeta.default_workdir) || "",
+        defaultWorkspaceKind: props.boardMeta.default_workspace_kind || "scratch",
+        defaultWorkspacePath: props.boardMeta.default_workdir || "",
         onSubmit: function (body) {
           props.onCreate(body).then(function () { setShowCreate(false); });
         },

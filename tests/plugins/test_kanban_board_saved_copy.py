@@ -18,6 +18,13 @@ ROOT = Path(__file__).resolve().parents[2]
     "failed_refresh_keeps_the_mark",
     "sign_out_wipes_the_copy",
     "actions_wait_for_the_server_board",
+    "no_copy_without_a_sign_in",
+    "copy_is_of_one_dashboard",
+    "copy_that_never_fits_leaves_the_others",
+    "selection_from_an_old_board_is_checked",
+    "card_is_checked_again_after_the_question",
+    "forms_wait_for_the_board_settings",
+    "forms_start_from_the_board_settings",
     "undrawn_card_can_be_found_focused_and_dragged",
 ])
 def test_saved_copy(case):
