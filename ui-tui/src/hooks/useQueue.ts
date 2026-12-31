@@ -36,6 +36,7 @@ export interface QueueItem {
   controlMethod?: 'session.steer' | 'session.redirect'
   executionGeneration?: number
   preparedText?: string
+  goalResume?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
   /** In memory only: an edit's text before `expand` fills in the pastes it added. */
@@ -83,6 +84,7 @@ export function takeQueueItem(
   // user queued it with: attachments, destination and the busy-control intent.
   const {
     failed: _f,
+    goalResume: _g,
     inFlight: _i,
     legacyAttempted: _l,
     preparedText: _p,
