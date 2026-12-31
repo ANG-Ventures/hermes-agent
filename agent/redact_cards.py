@@ -150,6 +150,21 @@ def unfinished_card_start(text: str) -> int:
     return len(text)
 
 
+def card_numbers(text: str) -> set[str]:
+    """The numbers ``mask_card_numbers`` masks in *text*, as ASCII digits."""
+    return {_ascii_digits("".join(text[s:e] for s, e in groups)) for groups in _card_spans(text, strict=True)}
+
+
+def holds_only_masked(text: str, numbers: set[str]) -> bool:
+    """Whether *text* shows each of *numbers* masked, and none of them in full, whatever stands between the digits."""
+    shown = _ascii_digits("".join(c for c in text if c == "X" or c.isdecimal()))
+    return all("X" * (len(n) - 4) + n[-4:] in shown and n not in shown for n in numbers)
+
+
+def _ascii_digits(text: str) -> str:
+    return "".join(str(int(c)) if c.isdecimal() else c for c in text)
+
+
 def count_card_numbers(text: str) -> int:
     """How many card numbers *text* shows, by the hook gate's rule (per line, no prefix requirement)."""
     return sum(1 for line in (text or "").splitlines() for _ in _card_spans(line, strict=False))
@@ -533,14 +548,18 @@ _KNOB_DEFAULTS = {
 }
 
 
-def card_knob(name: str) -> bool:
-    """``security.<name>`` from config.yaml, or its default when unset or unreadable."""
+def card_knob(name: str, *, unreadable: Optional[bool] = None) -> bool:
+    """``security.<name>`` from config.yaml, or its default when unset or unreadable. ``unreadable``: the answer for a
+    config that could not be read instead, also when the loader serves a fallback for it (``FailedConfigRead``)."""
     default = _KNOB_DEFAULTS[name]
     try:
-        from hermes_cli.config import load_config_readonly
-        value = (load_config_readonly().get("security") or {}).get(name)
+        from hermes_cli.config import FailedConfigRead, load_config_readonly
+        config = load_config_readonly()
+        if unreadable is not None and isinstance(config, FailedConfigRead):
+            return unreadable
+        value = (config.get("security") or {}).get(name)
     except (Exception, SystemExit):  # ConfigBackendUnavailable is a SystemExit: a refused read keeps the default
-        return default
+        return default if unreadable is None else unreadable
     if value is None:
         return default
     if isinstance(value, bool):

@@ -131,9 +131,13 @@ def seal_normalized(rec: Any, turn_text: Any) -> Any:
 
 def _masked(rec: dict, turn_text: Any) -> dict:
     """*rec* with no card number the turn text masks; *rec* itself when it holds none. A masked record keeps its other
-    words: a purchase gate still reads "stop" in them. Only a number the record's own text hides drops them."""
+    words: a purchase gate still reads "stop" in them. Only a number the record's own text hides (glued to a letter)
+    drops them, also when another number in it was masked."""
+    from agent.redact_cards import card_numbers, holds_only_masked
     masked = redact_record(rec)
-    return masked if masked.get("redacted") else seal_normalized(rec, turn_text)
+    said = "\n".join(v for k in _SAID if isinstance(v := masked.get(k), str))
+    numbers = card_numbers(turn_text) if isinstance(turn_text, str) else set()
+    return masked if holds_only_masked(said, numbers) else seal_normalized(masked, turn_text)
 
 
 def _masking_on(runner: Any = None, source: Any = None) -> bool:
@@ -142,7 +146,7 @@ def _masking_on(runner: Any = None, source: Any = None) -> bool:
     from agent.redact_cards import card_knob
     try:
         with runner._profile_scope_for_source(source) if runner is not None else nullcontext():
-            return card_knob("mask_card_numbers_user_messages")
+            return card_knob("mask_card_numbers_user_messages", unreadable=True)
     except Exception:  # health: allow BLE001 -- the turn or the restart spool goes on, with the record masked
         logger.warning("card mask setting unreadable; the inbound record is masked", exc_info=True)
         return True
@@ -157,12 +161,12 @@ def _stored(rec: dict, turn_text: Any, runner: Any = None, source: Any = None) -
     return dict(rec if masked is rec or not _masking_on(runner, source) else masked)
 
 
-async def spooled_fields(runner: Any, fields: Any, text: str, source: Any) -> Any:
-    """The event *fields* a restart spools, their record as a row may hold it."""
+def spooled_fields(runner: Any, fields: Any, text: str, source: Any) -> Any:
+    """The event *fields* a restart spools, their record as a row may hold it. Reads the config: off the loop."""
     meta = fields.get("metadata") if isinstance(fields, dict) else None
     if not isinstance(meta, dict) or not isinstance(rec := meta.get(KEY), dict):
         return fields
-    return {**fields, "metadata": {**meta, KEY: await asyncio.to_thread(_stored, rec, text, runner, source)}}
+    return {**fields, "metadata": {**meta, KEY: _stored(rec, text, runner, source)}}
 
 
 def mark_merged(target: Any, *others: Any) -> None:

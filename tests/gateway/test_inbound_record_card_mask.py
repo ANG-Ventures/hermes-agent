@@ -5,7 +5,9 @@ row's ``display_metadata.inbound_record``, and in the restart spool. The number 
 published sample numbers (4111 1111 1111 1111) are never masked.
 """
 
+import asyncio
 import json
+import threading
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -17,7 +19,8 @@ from gateway.fork_ext import restart_followups
 from gateway.platforms.event import MessageEvent
 from gateway.run_busy import leftover_steer_display_metadata
 from gateway.session import SessionEntry, SessionSource
-from tests.agent.test_redact_cards import VISA, _cfg
+from tests.agent.test_redact_cards import MC, VISA, _cfg
+from hermes_cli.config import FailedConfigRead
 from tests.gateway.test_inbound_record import _event, _voice_event
 from tests.gateway.test_steer_inbound_record import (
     _agent, _busy, _correction_row, _gate_reads, _redirect, _runner, _steer, _steer_row)
@@ -202,6 +205,70 @@ async def test_a_setting_that_cannot_be_read_masks_and_still_spools(monkeypatch,
     with patch.object(runner, "_profile_scope_for_source", side_effect=RuntimeError("no such profile")):
         record, _turn = await _spool(runner, _event(text=SAID)[1], None)
     assert VISA not in json.dumps(record["event"]["metadata"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [
+    {"side_effect": OSError("EMFILE")},
+    {"side_effect": SystemExit("config backend unavailable")},
+    {"return_value": FailedConfigRead({"security": {KNOB: False}}, error=OSError("EIO"), fallback="defaults")}],
+    ids=["read error", "backend refused", "fallback served"])
+async def test_a_config_that_cannot_be_read_masks_what_is_spooled_and_stored(monkeypatch, tmp_path, read):
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=SAID)
+    with patch("hermes_cli.config.load_config_readonly", **read):
+        record, _turn = await _spool(runner, ev, None)
+        meta = inbound_record.display_metadata(ev, runner)
+    assert VISA not in json.dumps([record["event"]["metadata"], meta])
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_record_is_masked_does_not_lose_the_follow_up(monkeypatch, tmp_path):
+    runner, masking, go = _runner(), threading.Event(), threading.Event()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=SAID)
+    real = inbound_record._stored
+
+    def slow(*args):
+        masking.set()
+        assert go.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(inbound_record, "_stored", slow)
+    task = asyncio.create_task(runner._preserve_followup_across_restart(
+        "key", None, MASKED, ev.source, writers={"metadata": dict(ev.metadata)}))
+    assert await asyncio.to_thread(masking.wait, 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    go.set()
+    await asyncio.get_running_loop().shutdown_default_executor()   # the worker finishes what it began
+    assert [r["text"] for r in restart_followups.take_followups()[0]] == [MASKED]
+
+
+# -- a number the raw text hides (glued to a letter) that the turn text shows ------------------------------------
+
+@pytest.mark.parametrize("said, turn", [
+    (f"{VISA}x and {MC}", f"{VISA} (https://e.example/) x and {MC}"),
+    (f"{VISA}x and {VISA}", f"{VISA} (https://e.example/) x and {VISA}"),
+    (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}",
+     f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}")],
+    ids=["hidden link", "same number twice", "stripped mention"])
+def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
+    _, ev = _event(text=said)
+    ev.text = turn
+    with _cfg(**{KNOB: True}):
+        rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
+    assert "text" not in rec and rec["redacted"] is True and rec["edited"] is True
+    assert rec["from_id"] == ev.metadata[inbound_record.KEY]["from_id"]
+
+
+def test_a_masked_record_keeps_its_words_when_it_is_stored_again():
+    _, ev = _event(text=SAID)
+    with _cfg(**{KNOB: True}):
+        ev.metadata = inbound_record.display_metadata(ev)
+        assert inbound_record.display_metadata(ev)[inbound_record.KEY]["text"] == MASKED
 
 
 # -- a carried-over steer keeps its record: one case per caller of ``_carry_over_event`` that has one -------------

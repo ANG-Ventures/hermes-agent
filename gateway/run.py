@@ -5974,15 +5974,14 @@ class GatewayRunner(
             src_dict = None
         path = None
         if src_dict:
-            fields = await inbound_record.spooled_fields(self, fields, text, src)
             try:
-                path = await asyncio.to_thread(
-                    spool_followup,
+                # One worker call masks and writes: a cancel between the two would lose the follow-up.
+                path = await asyncio.to_thread(lambda: spool_followup(
                     session_key or "",
                     text,
                     src_dict,
                     reason=reason or self._status_action_label(),
-                    event=fields,
+                    event=inbound_record.spooled_fields(self, fields, text, src),
                     # Adapter-granted admission (is_bot / role_authorized /
                     # relay) that SessionSource.to_dict never serialises;
                     # MAC-bound so a forged record cannot assert it (t_43e058b7).
@@ -5991,7 +5990,7 @@ class GatewayRunner(
                     # runtime profile does not name it, so a bot_profile route's
                     # replay would look for the runtime profile's bot (Prism efa8beb427b3).
                     transport_profile=transport_profile_of(src),
-                )
+                ))
             except Exception:
                 logger.debug("restart follow-up spool failed", exc_info=True)
         if path is not None:
