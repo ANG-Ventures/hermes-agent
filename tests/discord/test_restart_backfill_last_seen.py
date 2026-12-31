@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in place before the plugin is imported
 import discord
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
@@ -349,24 +350,234 @@ async def test_a_message_a_gate_refused_live_is_not_run_by_a_later_start(home):
     assert _texts(adapter) == ["not on the list"], "given to the gates once, when it was heard"
 
 
+@pytest.mark.parametrize("outcome", ["SUCCESS", "FAILURE", "CANCELLED"])
 @pytest.mark.asyncio
-async def test_a_turn_that_ended_is_settled_and_a_cancelled_one_is_left_to_the_transcript(home):
+async def test_a_message_is_finished_when_the_transcript_holds_it_not_when_its_handler_returned(home, outcome):
+    """A message parked while the gateway starts, or queued behind a turn, has its handler return at once. It was
+    recorded as finished there, and a kill before its turn began lost it for good (27 of 36)."""
     from gateway.platforms.event import ProcessingOutcome
 
-    adapter, _store, _db = _build_adapter_with_store(home)
+    adapter, store, db = _build_adapter_with_store(home)
     adapter._reactions_enabled = lambda: False
-    dm = _Chat(987150, dm_with=PERSON)
+    chat = _Chat(987150)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
     _admits(adapter)
-    failed, cancelled = dm.say(_id(700), "the turn failed"), dm.say(_id(600), "the turn was cancelled")
-    for message, outcome in ((failed, ProcessingOutcome.FAILURE), (cancelled, ProcessingOutcome.CANCELLED)):
+    parked, stored = chat.say(_id(700), "parked, killed before its turn began"), chat.say(_id(600), "its turn ran")
+    for message in (parked, stored):
         await adapter._heard_message(message)
-        await adapter.on_processing_complete(SimpleNamespace(message_id=str(message.id), raw_message=message), outcome)
+    append_row(db, session_id, role="user", content=stored.content, platform_message_id=str(stored.id))
+    for message in (parked, stored):
+        await adapter.on_processing_complete(
+            SimpleNamespace(message_id=str(message.id), raw_message=message), ProcessingOutcome[outcome])
+    _restarted(adapter)  # the kill
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == ["parked, killed before its turn began"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_merged_into_one_that_waited_is_finished_with_it(home):
+    """Two messages that waited behind a long turn ran as one turn, whose row carries the first one's id. No row
+    named the second, and a start up to a day later ran it again (main does the same inside its 15 minutes)."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent, ProcessingOutcome
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987160)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(700), "waited behind a long turn"), chat.say(_id(690), "and so did this")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)  # the queue joins them into one turn
+    append_row(db, session_id, role="user", content="both", platform_message_id=str(first.id))
+    await adapter.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+    state = _restarted(adapter)
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == [] and state.open_chats()[2] == []
+
+
+@pytest.mark.asyncio
+async def test_what_a_sweep_read_is_on_disk_when_it_ends(home):
+    """The state is written at most every 10 s. A gateway killed sooner than that after each start read the same
+    messages again at every start: 786 given again at the 13th start of a kill run, 60 more each time."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987163)
+    _admits(adapter)
+    await adapter._heard_message(chat.say(_id(700), "heard before the kill"))
+    adapter._restart_recovery.flush()
+    state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    state.flush()  # the writer's interval starts here
+    chat.say(_id(600), "typed while the gateway was down")
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    on_disk = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # the next process, after a kill right now
+    assert on_disk.open_chats()[2][0][1]["c"] == chat.last_message_id
+
+
+@pytest.mark.parametrize("row_written", [True, False])
+@pytest.mark.asyncio
+async def test_a_kill_during_a_joined_turn_runs_its_messages_again_only_when_the_turn_left_no_row(home, row_written):
+    """The row carries the first message's id. With a row for each other message written as the turn was prepared,
+    a kill before the model call lost them (11 of 111); with none, a kill after the row ran them again (6 of 170)."""
+    from gateway import inbound_record
+    from gateway.platforms.event import MessageEvent
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987162)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(700), "one line"), chat.say(_id(690), "and the next")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)
+    await adapter.on_processing_start(turn)
+    if row_written:
+        append_row(db, session_id, role="user", content="both", platform_message_id=str(first.id))
+    _restarted(adapter)  # the kill, during the turn
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == ([] if row_written else ["one line", "and the next"])
+
+
+@pytest.mark.asyncio
+async def test_a_dm_steered_into_a_running_turn_is_not_run_again(home):
+    """Typed while a turn ran, it was steered into that turn: its row has no message id column, only the steer
+    header. The sweep looked for it in a group session a DM does not have and ran it again (1 of 1; main too)."""
+    from datetime import datetime
+
+    from agent.prompt_builder import steer_user_row
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionEntry, SessionSource
+    from tests.fixtures.storage_seed import seed_session
+
+    adapter, store, db = _build_adapter_with_store(home)
+    dm = _Chat(987161, dm_with=PERSON)
+    source = adapter.build_source(chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), user_name="alice")
+    key = store._generate_session_key(source)
+    seed_session(db, "sess-dm", "discord")
+    store._entries[key] = SessionEntry(session_key=key, session_id="sess-dm", created_at=datetime.now(),
+                                       updated_at=datetime.now(), origin=source)
+    _admits(adapter)
+    steered = dm.say(_id(600), "and one more thing")
+    await adapter._heard_message(steered)
+    event = MessageEvent(text=steered.content, message_id=str(steered.id), source=SessionSource(
+        platform=Platform.DISCORD, chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), message_id=str(steered.id)))
+    row = steer_user_row(GatewayRunner(config=GatewayConfig())._steer_text_with_origin(steered.content, event), agent=None)
+    append_row(db, "sess-dm", role="user", content=row["content"], display_kind=row["display_kind"])
     _restarted(adapter)
     _client(adapter, [], dms=[dm])
 
     await adapter._backfill_missed_messages()
 
-    assert _texts(adapter)[2:] == ["the turn was cancelled"]
+    assert _texts(adapter) == ["and one more thing"], "given once, when it was heard"
+
+
+def _dealt_with_live(adapter, chat):
+    """A command and a typed answer intake consumed, both heard live in ``chat``: neither leaves a transcript row."""
+    command, answer = chat.say(_id(40), "/new"), chat.say(_id(30), "TYPEDANSWER the blue one")
+    adapter._note_heard(command)
+    adapter._note_heard(answer)
+    adapter.note_inbound_settled(SimpleNamespace(message_id=str(answer.id)))
+
+
+async def _a_start_that_does_not_read(adapter, dm, how):
+    """A start with a message typed while away, whose read of the chat fails or never begins; then a command and a
+    typed answer are heard live and dealt with, and the process is killed."""
+    _finished(adapter._restart_recovery, dm.say(_id(900), "seen"))
+    dm.say(_id(300), "typed while the gateway was down")
+    state = _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+    state.open_gaps(time.time())  # Discord's session begins
+    if how == "fails":
+        history = dm.history
+
+        def refused(**_kwargs):
+            raise OSError("400 from Discord")
+        dm.history = refused
+        await adapter._backfill_missed_messages()
+        dm.history = history
+        assert _texts(adapter) == []
+    _dealt_with_live(adapter, dm)
+    return _restarted(adapter)  # the kill, before any sweep read the chat
+
+
+@pytest.mark.parametrize("how", ["fails", "is cut"])
+@pytest.mark.asyncio
+async def test_what_was_dealt_with_live_is_not_run_again_when_the_starts_read_of_the_chat_failed_or_was_cut(home, how):
+    """The chat's unread part began before those messages, and the next start ran all of it: quick commands ran a
+    second time (6 of 6), a typed answer and a typed yes came back as new requests (2 of 2)."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987157, dm_with=PERSON)
+    _admits(adapter)
+    await _a_start_that_does_not_read(adapter, dm, how)
+    dm.say(_id(5), "typed while the gateway was down again")
+
+    for _start in range(2):
+        await adapter._backfill_missed_messages()
+        state = _restarted(adapter)
+
+    assert _texts(adapter)[:2] == ["typed while the gateway was down", "typed while the gateway was down again"]
+    assert not {"/new", "TYPEDANSWER the blue one"} & set(_texts(adapter))
+    assert [entry["holes"] for _chat_id, entry in state.open_chats()[2]] == [[(dm.last_message_id, 0)]]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda entry: entry.update(g=1),                       # an earlier format's reading point, set back
+    lambda entry: entry.update(r=[[1, 1]]),
+    lambda entry: entry.update(r=[[1, entry["c"]]]),
+    lambda entry: entry.update(r="junk"),
+    lambda entry: entry.pop("r"),
+])
+@pytest.mark.asyncio
+async def test_a_state_file_with_its_reading_point_set_back_does_not_run_what_was_dealt_with_live(home, damage):
+    import json
+
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987158, dm_with=PERSON)
+    _admits(adapter)
+    state = await _a_start_that_does_not_read(adapter, dm, "is cut")
+    stored = json.loads(state._state_path().read_text())
+    damage(stored["seen"]["chats"][str(dm.id)])
+    stored["seen"].update(floor=1, first=0)
+    state._state_path().write_text(json.dumps(stored))
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)
+
+    await adapter._backfill_missed_messages()
+
+    assert not {"/new", "TYPEDANSWER the blue one"} & set(_texts(adapter))
+
+
+def test_a_read_that_stopped_part_way_goes_on_from_there_and_not_over_what_was_heard_live(home):
+    state = _DiscordRestartRecoveryState(persist_interval_s=0.0)
+    seen, read, live, newest = _id(900), _id(500), _id(100), _id(90)
+    state.note_seen(987159, seen)
+    state.open_gaps(time.time())
+    state.note_seen(987159, live)  # heard live before any sweep read the chat
+    state.note_seen(987159, newest)
+    _generation, _floor, [(_chat_id, entry)] = state.open_chats()
+    assert entry["holes"] == [(seen, live)]
+
+    state.read(987159, seen, read)  # a sweep got as far as this message, then the process died
+    state.flush()
+    _generation, _floor, [(_chat_id, entry)] = _DiscordRestartRecoveryState(persist_interval_s=0.0).open_chats()
+
+    assert entry["holes"] == [(read, live), (newest, 0)]
 
 
 @pytest.mark.asyncio
@@ -432,7 +643,7 @@ def test_a_stored_id_later_than_now_is_read_as_now(home):
 
     generation, floor, [(_chat_id, entry)] = _DiscordRestartRecoveryState(persist_interval_s=0.0).open_chats()
 
-    assert max(floor, entry["c"], entry["g"]) <= _id(-1)
+    assert max(floor, entry["c"], *entry["holes"][0]) <= _id(-1)
 
 
 @pytest.mark.asyncio
@@ -458,9 +669,10 @@ async def test_a_gap_left_open_a_week_ago_is_read_from_a_day_ago_on(home):
     adapter, _store, _db = _build_adapter_with_store(home)
     dm = _Chat(987122, dm_with=PERSON)
     state = adapter._restart_recovery
-    state.note_message(dm.say(_id(8 * 86400), "heard eight days ago, never finished"))
-    state.settle(dm.id, 0, through=dm.last_message_id, gap=_id(8 * 86400 + 60))
     _finished(state, _Chat(987141).say(_id(10), "the last message seen anywhere"))
+    state.note_seen(dm.id, _id(8 * 86400 + 60))
+    state.open_gaps(time.time())  # a session whose read of this chat never happened
+    state.note_message(dm.say(_id(8 * 86400), "heard eight days ago, never finished"))
     dm.say(_id(4), "typed while the gateway was down")
     state = _restarted(adapter)
     _client(adapter, [], dms=[dm])
@@ -666,9 +878,11 @@ async def test_a_new_discord_session_reopens_every_chat_at_its_last_heard_messag
     state.open_gaps(time.time())
 
     generation, floor, [(chat_id, entry)] = state.open_chats()
-    assert (chat_id, entry["g"], floor) == (str(chat.id), seen.id, seen.id)
-    state.settle(chat.id, generation - 1, through=seen.id)  # a sweep that began before this session
+    assert (chat_id, entry["holes"], floor) == (str(chat.id), [(seen.id, 0)], seen.id)
+    state.read_to_present(chat.id, generation - 1, seen.id)  # a sweep that began before this session
     assert state.open_chats()[2], "what the new session lost is still to be read"
+    state.read_to_present(chat.id, generation, seen.id)
+    assert state.open_chats()[2] == []
 
 
 @pytest.mark.asyncio

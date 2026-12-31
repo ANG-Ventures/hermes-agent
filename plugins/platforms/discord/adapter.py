@@ -419,7 +419,7 @@ except ImportError:
 from plugins.platforms.discord import restart_backfill_sweep
 from plugins.platforms.discord.restart_backfill_seen import SeenChatsState
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -5423,16 +5423,44 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if isinstance(earlier, SeenChatsState):
             self._restart_recovery.adopt(earlier)
 
-    def note_inbound_settled(self, event: Any, *, at_once: bool = True) -> None:
-        """The gateway is done with ``event``: intake consumed it with no transcript row (a typed answer to a
-        question, a typed approval), so it is on disk at once and no later start runs it again; or its turn ended
-        (``at_once`` False: the batched write will do, a transcript row says the same)."""
+    def note_inbound_settled(self, event: Any) -> None:
+        """The gateway is done with ``event`` and no transcript row will say so: intake consumed it (a typed answer
+        to a question, a typed approval). On disk at once, so no later start runs it again."""
         try:
-            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ())]
-            if self._restart_recovery.settled(ids) and at_once:
+            ids = [getattr(event, "message_id", None), *(getattr(event, "_constituent_message_ids", None) or ()),
+                   *getattr(event, "merged_message_ids", ())]
+            if self._restart_recovery.settled(ids):
                 asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a settled message", self.name, exc_info=True)
+
+    async def _note_joined(self, event: Any) -> None:
+        """A turn begins for ``event``: when it stands for several messages, which ones is on disk before its row
+        can be, or a kill during the turn has the next start run the others again (6 of 170 in a kill run)."""
+        try:
+            ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
+            if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
+                await asyncio.to_thread(self._restart_recovery.flush)
+        except Exception:
+            logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)
+
+    async def _settle_recorded(self, event: Any) -> None:
+        """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
+        row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
+        stays unfinished, and a later start that finds no row runs it."""
+        try:
+            turn_id = getattr(event, "message_id", None)
+            ids = self._restart_recovery.unfinished_of([
+                getattr(getattr(event, "raw_message", None), "id", None), turn_id,
+                *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())])
+            if not ids or turn_id is None or getattr(self, "_session_store", None) is None:
+                return
+            if await asyncio.to_thread(already_taken, self, None, str(turn_id)) == (True, True):
+                self._restart_recovery.settled(ids)
+                if len(ids) > 1:  # no row names a message the turn was joined from: on disk at once
+                    asyncio.get_running_loop().run_in_executor(None, self._restart_recovery.flush)
+        except Exception:
+            logger.debug("[%s] could not look up a finished turn's messages", self.name, exc_info=True)
 
     def _apply_owner_only_visibility(self, tree) -> None:
         """Set default_member_permissions=0 on every registered slash command.
@@ -6077,7 +6105,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if is_thread:
             parent_chat_id = self._get_parent_channel_id(channel)
         effective_channel = channel
-        chat_type = "thread" if is_thread else "group"
+        chat_type = self._session_chat_type(channel)  # a DM's session is not a group's: its steered rows live there
         guild = getattr(msg, "guild", None) or getattr(channel, "guild", None)
         author = getattr(msg, "author", None)
         source = self.build_source(
