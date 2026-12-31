@@ -437,14 +437,12 @@ def test_owner_stop_on_the_live_supervisor_runs_one_child_and_keeps_the_wake(env
     assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
 
 
-def test_a_wake_childs_own_turn_runs_its_commands_at_normal_priority_with_the_key_on(env, tmp_path):
+def test_a_wake_childs_own_turn_runs_its_commands_at_normal_priority_with_the_key_on(env):
     """t_a915cd39: the mark crosses every thread between the wake's dispatch and the child's own turn."""
     from terminal_backends import delegated_child_qos as qos
 
-    home = tmp_path / ".hermes" / "profiles" / "qa"
-    home.mkdir(parents=True)
-    (home / "config.yaml").write_text("delegation: {boomerang: {wake_child: {normal_priority: true}}}", encoding="utf-8")
-    env["monkeypatch"].setenv("HERMES_HOME", str(home))
+    env["monkeypatch"].setattr("gateway.kanban_wake_child_route._delegation_cfg",
+                               lambda: {"boomerang": {"wake_child": {"normal_priority": True}}})
     env["monkeypatch"].setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     env["monkeypatch"].setattr(qos, "_IS_DARWIN", True)
     env["monkeypatch"].setattr(qos.os, "access", lambda path, mode: True)
