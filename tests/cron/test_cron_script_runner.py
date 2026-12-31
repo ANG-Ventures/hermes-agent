@@ -2291,7 +2291,7 @@ def test_replay_skips_a_job_that_succeeded_before_the_trip_snapshot(root):
         with _profile_cron_scope(root):
             mark_job_run(j["id"], True)  # T: exits 0, worker not yet released
         time.sleep(0.05)
-        ScriptRunner._requeue_inflight()  # T+5: the trip snapshot still lists J
+        ScriptRunner._requeue_inflight().join(30)  # T+5: the trip snapshot still lists J
     finally:
         sched.release_running_job(j["id"], home=root)
     assert rr.apply_pending_requeues() == 0
@@ -2321,7 +2321,7 @@ def test_requeue_inflight_stamps_before_the_snapshot(root, monkeypatch):
 
     monkeypatch.setattr(rr, "record_pending_requeues", finish_then_record)
     try:
-        ScriptRunner._requeue_inflight()
+        ScriptRunner._requeue_inflight().join(30)
     finally:
         sched.release_running_job(j["id"], home=root)
     assert rr.apply_pending_requeues() == 0

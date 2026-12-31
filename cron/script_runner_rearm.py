@@ -209,10 +209,17 @@ def _append_spill(rows: List[list]) -> None:
                       tmp_prefix=".script_runner_requeue_spill_", mode=0o600)
 
 
+def _set_aside(path: Path) -> None:
+    bad = path.with_name(path.name + ".bad")
+    path.replace(bad)
+    logger.error("script runner: pending re-queue file is not JSON; moved to %s", bad)
+
+
 def _fold_spill(path: Path) -> None:
     """Merge spilled rows into ``path``. Caller holds ``_file_lock(path)``. Only the spill files
     read here are removed, and only after the merged file is written, so a failed write leaves them
-    for the next start and a spill that appears mid-fold waits for the next one."""
+    for the next start and a spill that appears mid-fold waits for the next one. A corrupt ``path``
+    is set aside first, so it does not hold the spilled rows back (Prism c311b77d744f)."""
     drains = sorted(path.parent.glob(SPILL_NAME + ".*"))
     if not drains:
         return
@@ -221,7 +228,11 @@ def _fold_spill(path: Path) -> None:
         for line in drain.read_text(encoding="utf-8-sig").splitlines():
             with contextlib.suppress(ValueError):
                 rows.append(json.loads(line))
-    pending = _read_pending(path)
+    try:
+        pending = _read_pending(path)
+    except ValueError:
+        _set_aside(path)
+        pending = {}
     for key, epoch in _pending_items(rows).items():
         pending[key] = max(pending.get(key, 0.0), epoch)
     if pending:
@@ -295,10 +306,8 @@ def apply_pending_requeues() -> int:
     try:
         pending = _pending_items(json.loads(text))
     except ValueError:
-        bad = path.with_name(path.name + ".bad")
-        logger.error("script runner: pending re-queue file is not JSON; moved to %s", bad)
         with contextlib.suppress(OSError):
-            path.replace(bad)
+            _set_aside(path)
         return 0
     from cron.jobs import request_restart_requeue
     from cron.scheduler_provider import _profile_cron_scope

@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -46,6 +47,8 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
     procs.append(child)
     assert child.stdout.readline() == b"up\n"
     pgid = os.getpgid(child.pid)
+    # The live-system guard lists every process of the host at a test's first signal (1 s on a busy one): not in the trip.
+    os.killpg(pgid, signal.SIGCONT)
     monkeypatch.setitem(sched._active_script_procs, id(child), child)
     key = (str(root), j["id"])
     with sched._running_lock:
@@ -100,15 +103,54 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
 
 
 def test_a_corrupt_pending_file_costs_no_killed_job_its_row(root):  # health: allow F811 -- pytest fixtures
-    """Merging into the pending file at the trip raised on a corrupt one, and the row was lost."""
+    """Merging into the pending file at the trip raised on a corrupt one, and the row was lost. The start that sets the
+    file aside also replays the row (Prism c311b77d744f)."""
     from cron import script_runner_rearm as rr
 
     j = _job(root, "K", "k.sh")
     path = root / "cron" / rr.REQUEUE_NAME
     path.write_text("{not json", encoding="utf-8")
     rr.record_pending_requeues([(str(root), j["id"])])
-    assert rr.apply_pending_requeues() == 0  # this start sets the corrupt file aside
     assert rr.apply_pending_requeues() == 1
+    assert path.with_name(path.name + ".bad").read_text(encoding="utf-8") == "{not json"
+    assert _pending(root) == []
+
+
+def test_a_job_released_by_the_kill_is_requeued_when_the_write_starts_late(root, monkeypatch, procs):  # health: allow F811 -- pytest fixtures
+    """Prism a7665f031441: the write's thread also read the running set, so one that started after the kill missed the
+    job the kill had just released."""
+    import cron.scheduler as sched
+    from cron import lanes, script_runner
+
+    monkeypatch.setattr(lanes, "RUNNER_WATCHDOG_KILL_GRACE_S", 6)
+    j = _job(root, "K", "k.sh")
+    key, started = (str(root), j["id"]), time.time() - 60
+    child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    procs.append(child)
+    monkeypatch.setitem(sched._active_script_procs, id(child), child)
+    monkeypatch.setitem(sched._running_since, key, started)
+    with sched._running_lock:
+        sched._running_job_ids.add(key)
+    released, real_beside = threading.Event(), script_runner.ScriptRunner._beside
+
+    def worker():
+        child.wait()
+        with sched._running_lock:
+            sched._running_job_ids.discard(key)
+            sched._running_since.pop(key, None)
+        released.set()
+
+    def late(write, *args):
+        return real_beside(lambda: (released.wait(10), write(*args)))
+
+    monkeypatch.setattr(script_runner.ScriptRunner, "_beside", staticmethod(late))
+    threading.Thread(target=worker, daemon=True).start()
+    r = script_runner.ScriptRunner(profile_homes=lambda: [("default", root)], exit_fn=lambda _c: None)
+    r.enumerate_homes()
+    r._watchdog_fire(root, _now_iso())
+    r.cancel_deadline()
+    assert released.is_set()
+    assert _pending(root) == [[str(root), j["id"], started]]
 
 
 def test_pending_requeue_keeps_the_newest_trip_stamp(root):  # health: allow F811 -- pytest fixtures

@@ -931,7 +931,8 @@ class ScriptRunner:
 
                 sched.signal_shutdown()  # a reason would be logged on this thread
             # Before the kill: snapshot what was in flight while the pool still lists it.
-            writes.append(self._beside(self._requeue_inflight))
+            with contextlib.suppress(Exception):
+                writes.append(self._requeue_inflight())
             # Stalled writes shorten the grace, so the SIGKILL also comes before the hard deadline.
             self._tree_kill(min(grace, hard_exit_at - 1 - time.monotonic()))
             self._await_inflight(min(time.monotonic() + 1.5, hard_exit_at - 0.5))
@@ -992,13 +993,14 @@ class ScriptRunner:
             logger.error("script runner: trip record/notify failed", exc_info=True)
 
     @staticmethod
-    def _requeue_inflight() -> None:
+    def _requeue_inflight() -> threading.Thread:
         """Record every job in flight at the trip for one re-fire (t_302ab1e8). Not written to
         jobs.json here: the trip usually means the tick is stuck inside a ``_jobs_lock`` section
         waiting on the ledger, so the restarted runner applies the file
-        (``script_runner_rearm.apply_pending_requeues``)."""
+        (``script_runner_rearm.apply_pending_requeues``). The snapshot is taken on the calling
+        thread, so no kill can release a job before it (Prism a7665f031441); the returned
+        ``_beside`` thread only writes."""
         import cron.scheduler as sched
-        from cron import script_runner_rearm as rearm_policy
 
         # Stamped BEFORE the snapshot (Prism 29502ffb3d71), and each row carries its run's start
         # (Prism dbe5fc2fa076): a worker that already marked ``ok`` is still listed until its
@@ -1015,9 +1017,14 @@ class ScriptRunner:
         finally:
             if got:
                 sched._running_lock.release()
-        rearm_policy.record_pending_requeues(
-            [(str(sched._inflight_home_path(key[0])), key[1], since.get(key)) for key in keys],
-            trip_epoch=trip_epoch)
+        items = [(str(sched._inflight_home_path(key[0])), key[1], since.get(key)) for key in keys]
+
+        def write():
+            from cron import script_runner_rearm as rearm_policy
+
+            rearm_policy.record_pending_requeues(items, trip_epoch=trip_epoch)
+
+        return ScriptRunner._beside(write)
 
     @staticmethod
     def _await_inflight(deadline: float) -> None:

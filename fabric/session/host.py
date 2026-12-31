@@ -54,6 +54,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -584,9 +585,16 @@ def install_views(start: Mapping[str, Any]) -> None:
 
 def _replace(path: Path, text: str) -> None:
     """``path`` becomes a file of its own. A link there is replaced, never written through: it can lead to this
-    computer's own catalog (Prism 9d1d2f2b5e86). ``utils.atomic_write_text`` keeps the link and writes its target."""
+    computer's own catalog (Prism 9d1d2f2b5e86). ``utils.atomic_write_text`` keeps the link and writes its target.
+    It keeps the mode of the file it replaces; a new one, or one in a link's place, is 0600 (Prism 5cb84b1b537e)."""
+    mode = 0o600
+    with contextlib.suppress(FileNotFoundError):
+        old = path.lstat().st_mode
+        mode = stat.S_IMODE(old) if stat.S_ISREG(old) else mode
     fresh = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-    fresh.write_text(text, encoding="utf-8")
+    with open(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+        out.write(text)
+    fresh.chmod(mode)
     os.replace(fresh, path)
 
 
