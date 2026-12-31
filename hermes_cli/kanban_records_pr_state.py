@@ -277,26 +277,48 @@ def links_db(c):
     return db
 
 
-def _link(c, source, target, by, proof, *, local=False):
-    """The id of the new link, or None when the board has it."""
+def _link(c, source, target, by, proof, *, local=False, again=True):
+    """The id of the new link, or None when the board has it. ``again=False``: or had it, and it was ended."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
+    if not again and c.execute(f"SELECT 1 FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' "
+                               'AND to_repo=? AND to_number=?', (*source, *target)).fetchone():
+        return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
                      (*source, *target, by, proof, int(time.time())))
     return done.lastrowid if done.rowcount else None
 
 
-def _comment_links(c, tid, body, by, proof, *, local=False):
+# What workers write (kanban-worker references/stacked-on-open-parent-pr.md): the parent, the head the branch was cut
+# from, and often a note after it.
+_PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@[0-9a-f]{7,40}\b.*', re.I)
+
+
+def _stacked(parent, sources):
+    """``(child, parent)`` for the card's PRs that a ``#N@sha`` line is about: those in the parent's repo, because a
+    branch is cut from its own repo. When the parent is the card's PR too, only the later ones: a pair of lines in a
+    chain of PRs must not make two PRs wait for each other."""
+    for child in sources:
+        target = _key(parent[1] or child[0], parent[2])
+        if child[0] == target[0] and child != target and (target not in sources or child[1] > target[1]):
+            yield child, target
+
+
+def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
     """The ids of the links it made."""
     made = []
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
-        parts = value.split()
-        if not sources and (len(parts) == 1 or proof != 'operator'):
+        parts, parent = value.split(), _PARENT_AT.fullmatch(value)
+        if not sources and (parent or len(parts) == 1 or proof != 'operator'):
             _missing_owner(tid)
+            continue
+        if parent:
+            made += [_link(c, *pair, by, rec._link_proof.get() or proof, local=local, again=again)
+                     for pair in _stacked(parent, sources)]
             continue
         try:
             if len(parts) == 2:
@@ -311,7 +333,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local))
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, again=again))
     return [link for link in made if link is not None]
 
 
@@ -361,15 +383,45 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
 
     actor = rec.prepare('links', implementer)
     if actor:
-        from hermes_cli.kanban_db_connect import on_commit
+        _write_links(c, lambda: _comment_links(c, tid, body, author, actor))
 
-        def detach():
-            # Run after the link writer in either mode: don't lock default on unrelated transactions.
-            if any(row[1] == 'records_default' for row in c.execute('PRAGMA database_list')):
-                c.execute('DETACH DATABASE records_default')
 
-        rec.write(c, 'links', lambda: _comment_links(c, tid, body, author, actor))
-        on_commit(c, detach)
+def _write_links(c, fn, when=None):
+    from hermes_cli.kanban_db_connect import on_commit
+
+    def detach():
+        # Run after the link writer in either mode: don't lock default on unrelated transactions.
+        if any(row[1] == 'records_default' for row in c.execute('PRAGMA database_list')):
+            c.execute('DETACH DATABASE records_default')
+
+    rec.write(c, 'links', fn, when=when)
+    on_commit(c, detach)
+
+
+def link_declared(c, tid):
+    """The card was given a PR: write the links its earlier comments declare. A worker names the parent when it cuts the
+    branch, before its own PR exists. Call it after the write of the ``card_prs`` row."""
+    from hermes_cli import record_switch
+
+    if record_switch.mode('links') == 'off':
+        return
+
+    def lines():
+        return c.execute("SELECT * FROM task_comments WHERE task_id=? AND (body LIKE '%lands-after:%' OR "
+                         "body LIKE '%stacked-on:%') ORDER BY id", (tid,)).fetchall()
+
+    def declared():
+        from hermes_cli.kanban_records_rebuild import _author
+
+        if not c.execute("SELECT 1 FROM card_prs WHERE task_id=? AND role='implements' AND ended_at IS NULL",
+                         (tid,)).fetchone():
+            return
+        for row in map(dict, lines()):
+            by, proof, _ = _author(c, row)
+            if proof == 'operator' or proof == 'worker_run' and implements(c, tid, row['run_id']):
+                _comment_links(c, tid, row['body'], by, proof, again=False)
+
+    _write_links(c, declared, when=lines)
 
 
 # --- PR-only verbs -------------------------------------------------------------------------------
