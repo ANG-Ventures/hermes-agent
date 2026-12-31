@@ -39,7 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # stalled model for the first lane on another model (t_452c6ead). 600 s sits above every
     # lane's healthy p99, so it ends dead air, not slow turns (Apollo ruling 2026-10-11). 0 = off.
     # still_waiting_notice_seconds: post "still waiting, N lanes tried; ahead: ..." to the chat
-    # this often during that wait. 0 = off.
+    # this often during that wait. 0 = off. context_rejection_fallback: see FallbackSection.
     "fallback": FallbackSection.defaults(),
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],

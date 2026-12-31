@@ -40,6 +40,13 @@ def _add_wrap_response(parser, *, allow_inherit: bool = False) -> None:
             help="Remove this job's override so it follows the global cron.wrap_response again.")
 
 
+def _add_pin_sub(parser) -> None:
+    parser.add_argument(
+        "--pin-sub", dest="pin_sub", metavar="REASON",
+        help="Why this job runs on ONE Claude seat (--provider claude-alx-N, claude-bpx-N, ...). Such a "
+             "provider is refused without a reason; a pool provider needs none.")
+
+
 def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     """Attach the ``cron`` subcommand (and its sub-actions) to ``subparsers``."""
     cron_parser = subparsers.add_parser(
@@ -122,6 +129,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "id is stored as the slot and follows it), and pin an id the provider's live model "
             "list does not know (normally refused with the valid list; incident t_d564a8dd). "
             "Requires a reason.")
+    _add_pin_sub(cron_create)
     cron_create.add_argument("--interpreter",
         help="Absolute or ~ path to a Python in your own venv (e.g. ~/venvs/report/bin/python) "
             "for a .py --script / --monitor-script, so it can import packages Hermes does not "
@@ -215,6 +223,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "id is stored as the slot and follows it), and pin an id the provider's live model "
             "list does not know (normally refused with the valid list; incident t_d564a8dd). "
             "Requires a reason.")
+    _add_pin_sub(cron_edit)
     cron_edit.add_argument("--interpreter",
         help="Absolute or ~ path to a Python for a .py script / monitor script. "
             "Pass empty string to clear (back to Hermes' Python).")

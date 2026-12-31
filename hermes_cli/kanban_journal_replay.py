@@ -23,6 +23,10 @@ What replay restores, and what it deliberately does not:
   row as committed. Nothing is read out of a comment. A settlement made under a
   grant that the snapshot lacks reads as unreadable, never as settled. For which
   time a journal has them all: :mod:`hermes_cli.kanban_journal`.
+* **PR links** (``lands-after:``, ``stacked-on:``) of every board live on the default
+  board. A restore of the default board writes them; a restore of a named board has no
+  default board to write to, so it lists those comments in ``links_not_restored`` and
+  the operator posts the lines again once the restored board is in place.
 * It does **not** attempt to synthesise task ROWS that never existed in the
   snapshot from event records alone. An event says a task was created; it does
   not carry the full row. Such tasks are reported as ``orphan_events`` for an
@@ -44,12 +48,13 @@ matched on those four alone.
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import kanban_journal, kanban_records_close
+from hermes_cli import kanban_db, kanban_journal, kanban_records_close
 
 __all__ = ["replay_into", "ReplayResult"]
 
@@ -64,6 +69,7 @@ class ReplayResult:
         self.comments_restored = 0
         self.comment_record_failures = 0
         self.comments_already_present = 0
+        self.links_not_restored: list = []
         self.events_restored = 0
         self.orphan_events = 0
         self.orphan_task_ids: set = set()
@@ -80,6 +86,7 @@ class ReplayResult:
             "comments_restored": self.comments_restored,
             "comment_record_failures": self.comment_record_failures,
             "comments_already_present": self.comments_already_present,
+            "links_not_restored": self.links_not_restored,
             "events_restored": self.events_restored,
             "orphan_events": self.orphan_events,
             "orphan_task_ids": sorted(self.orphan_task_ids),
@@ -102,7 +109,14 @@ class ReplayResult:
             + str(len(self.orphan_task_ids)) + " unknown task(s), "
             + str(self.closes_restored) + " close conditions restored ("
             + str(self.closes_dropped) + " dropped)"
+            + "".join(f"\nPR link not restored, post it again on {task_id}: {line}"
+                      for task_id, line in self.links_not_restored)
         )
+
+
+def _links_left_out(own_links: bool, task_id: Optional[str], body: str) -> list:
+    return [] if own_links else [(task_id, line.strip()) for line in body.splitlines()
+                                 if re.search(r"\b(?:lands-after|stacked-on):", line, re.I)]
 
 
 def _snapshot_watermark(conn: sqlite3.Connection) -> float:
@@ -268,12 +282,14 @@ def replay_into(
                     from hermes_cli.kanban_actors import stamp_comment
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
+                own_links = board in (None, "", kanban_db.DEFAULT_BOARD)
+                result.links_not_restored += _links_left_out(own_links, task_id, body)
                 # Derived records must never cost recovery the original comment.
                 conn.execute("SAVEPOINT comment_records")
                 try:
                     from hermes_cli.kanban_records_rebuild import restored
 
-                    restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"))
+                    restored(conn, cur.lastrowid, actor_proof=payload.get("actor_proof"), links=own_links)
                 except Exception as exc:
                     conn.execute("ROLLBACK TO comment_records")
                     result.comment_record_failures += 1

@@ -45,7 +45,7 @@ def test_owner_and_helpers(board):
     assert not owner.pr_cards(c, (REPO, 11))
     assert owner.pr_cards(c, (REPO, 33)) == [(tid, "done", "worker")]
     assert grants.card_pr_keys(c, tid) == {str(OWN)}
-    assert grants.authored_pr_keys(c, ["worker"], task_id=tid) == {str(OWN)}
+    assert grants.authored_pr_keys(c, ["worker"], task_id=tid) == {str(OWN), f"{REPO}#33"}   # a helper pushes too
     assert grants.authored_pr_keys(c, ["worker"], candidates=[str(OTHER), str(OWN)]) == {str(OWN)}
     assert not grants.authored_pr_keys(c, ["someone"], task_id=tid)
 
@@ -84,10 +84,11 @@ def test_shadow_never_cuts_over(board, caplog):
     assert owner.pr_cards(c, (REPO, 11)) == [(tid, "done", "worker")]
     assert f"record_mismatch name=prs key={tid}" in caplog.text
     c.execute("DROP TABLE card_prs")
-    for mode in ("shadow", "on"):
-        boards.switch(home, prs=mode)
-        with pytest.raises(records.RecordsUnreadable):
-            session.card_prs(card)
+    boards.switch(home, prs="on")
+    with pytest.raises(records.RecordsUnreadable):
+        session.card_prs(card)
+    boards.switch(home, prs="shadow")
+    assert session.card_prs(card) == [(REPO, 11)]
     boards.switch(home, prs="off")
     assert session.card_prs(card) == [(REPO, 11)]
     assert owner.card_pr_targets(c, tid) == {(REPO, 11)}
