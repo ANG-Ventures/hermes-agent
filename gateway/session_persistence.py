@@ -151,15 +151,6 @@ def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
     return _with_platform({**data, **entry.to_dict()}, data["origin"]["platform"])
 
 
-def _same_file(path: Path) -> Optional[tuple[int, int]]:
-    """Identity of the file at *path*, None when there is none."""
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_dev, stat.st_ino
-
-
 def _signature(path: Path) -> Optional[tuple]:
     try:
         return file_signature(path.stat())
@@ -367,7 +358,7 @@ class ConversationWriter:
             self._first = {key: told for key, told in self._first.items() if key in known}
             first = dict(self._first)  # a save adds to the other one
         path = conversations.conversations_db_path()
-        found = _same_file(path)
+        found = conversations.same_file(path)
         if found is None and not waiting and not routes:
             return  # nothing to write: no file
         if fresh := found is None or found != self._file:
@@ -378,20 +369,24 @@ class ConversationWriter:
         if fresh:
             self._find_rows()
         now = conversations.renamed_keys(self._recorded, first, routes, self._asked)
+        # The gateway that made the rename saved the chat's route under its new key: that one says what the chat runs.
+        theirs = self._saved_keys() if now else set()
+        stale = {new for new in now.values() if new not in routes and new in theirs}
         if now:
             routes, self._written = conversations.rekeyed(routes, now), conversations.rekeyed(self._written, now)
             saved = {now.get(key, key) for key in saved}
         told = [(item, conversations.told_now(item, now)) for item in waiting]
         skip = self._backfill_skips(routes, [item for _, item in told], saved)
-        self._write_list(told, routes, skip)
+        self._write_list(told, routes, skip, theirs)
         due = [(key, route) for key, route in routes.items()
                if key in saved and key not in skip and route is not None and self._written.get(key) != route.row()]
         for key, route in sorted(due, key=lambda item: item[1].used_at, reverse=True):  # as in _list_sessions
-            self._attempt(self._record, key, route, routes)
-        self._file = _same_file(path)
+            self._attempt(self._record, key, route, routes, key in stale)
+        self._file = conversations.same_file(path)
         gone = self._written.keys() - routes.keys()
-        if gone & self._found:  # what another process, or a save still running, has in state.db is not gone
-            gone -= self._found & self._saved_keys()
+        if found := gone & self._found:  # what another process, or a save still running, has in state.db is not gone
+            in_db = self._saved_keys()
+            gone -= {key for key in found if key in in_db or self._in_another_scope(key)}
         for key in gone:
             self._attempt(self._release, key)
             del self._written[key]
@@ -418,6 +413,12 @@ class ConversationWriter:
             return self._found  # not known
         return set(persistence.routing.load_routing_entries(routing_scope=self._store._routing_scope()))
 
+    def _in_another_scope(self, key: str) -> bool:
+        """Whether a gateway with another sessions directory has this route in the same state.db."""
+        persistence = self._store._routing_persistence
+        entry = persistence and persistence.routing.routing_entry_for_session(self._written[key][0])
+        return bool(entry) and entry.get("session_key") == key
+
     def _backfill_skips(self, routes, waiting, saved) -> set[str]:
         home = getattr(self._store, "_routing_home", None)
         if not home or record_switch.mode("conversation_address") == "off":
@@ -431,20 +432,21 @@ class ConversationWriter:
         return self._preflight.skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
 
     def _write_list(self, waiting: list[tuple[Transition, Transition]], routes: dict[str, Optional[Route]],
-                    skip: set[str]) -> None:
-        """Each of *waiting* is the item on the list, and how it reads now."""
+                    skip: set[str], theirs: set[str]) -> None:
+        """Each of *waiting* is the item on the list, and how it reads now. *theirs*: see :meth:`_sync`."""
         for listed, item in waiting:
             with self._cv:
                 if listed not in self._waiting:
                     continue  # dropped from a full list, or told anew under a new name: the next pass has that one
+            stale = item is not listed
             if isinstance(item, Moved):
                 if item.new_key in skip:
                     continue  # it waits: no later pass can tell from the routes which rows are one conversation
-                self._attempt(self._fold, item, routes)
+                self._attempt(self._fold, item, routes, stale and item.new_key in theirs)
             elif isinstance(item, Renamed):
                 self._attempt(self._rename, item.rename, True)
             elif isinstance(item, Installed) and item.key not in skip and self._written.get(item.key) != item.route.row():
-                self._attempt(self._record, item.key, item.route, routes)
+                self._attempt(self._record, item.key, item.route, routes, stale and item.key in theirs)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
                 self._waiting.remove(listed)
 
@@ -471,7 +473,7 @@ class ConversationWriter:
         conversation has it either."""
         conversations.release(key, profile=self._profile_of(key), session_id=self._written[key][0])
 
-    def _fold(self, move: Moved, routes: dict[str, Optional[Route]]) -> None:
+    def _fold(self, move: Moved, routes: dict[str, Optional[Route]], stale: bool) -> None:
         new_key = move.new_key
         self._written.pop(new_key, None)
         profile = self._profile_of(new_key)
@@ -486,7 +488,7 @@ class ConversationWriter:
             conversations.rekey(survivor, new_key)
         for _, route in reversed(move.old):  # the newest last: that is the one the chat runs now
             if route is not None:
-                self._record(new_key, route, routes)
+                self._record(new_key, route, routes, stale)
 
     def _rename(self, rename: conversations.Rename, own: bool = False,
                 first: Mapping[str, tuple[str, float]] = MappingProxyType({})) -> None:
@@ -514,8 +516,13 @@ class ConversationWriter:
                 self._attempt(self._rename, rename, False, first)
         self._renames_read = read
 
-    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]]) -> None:
+    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]], stale: bool = False) -> None:
+        """A *stale* route is one that another gateway's rename has passed by: its session is one the chat has run."""
         profile = self._profile_of(key)
+        if stale and conversations.also_ran(key, route.session_id, profile=profile):
+            if (live := routes.get(key)) and live.row() == route.row():
+                self._written[key] = route.row()
+            return
         upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
                                    session_id=route.session_id, transport_profile=route.transport_profile)
         try:

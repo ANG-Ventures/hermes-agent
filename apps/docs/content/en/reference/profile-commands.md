@@ -279,7 +279,8 @@ while the other succeeds), naming the database and error.
 
 With [`records.conversations`](../user-guide/configuration.mdx) in `shadow` or `on`, a rename that is on
 record as finished is not migrated again, so a later profile named `<old>` keeps its routes. The
-command also exits non-zero, and moves nothing, when the record of the rename is damaged.
+command also exits non-zero, and moves nothing, when the record of the rename is damaged, or when a
+profile named `<old>` exists again and the record cannot be tied to this rename.
 
 **Example:**
 

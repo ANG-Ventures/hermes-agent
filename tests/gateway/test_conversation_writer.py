@@ -850,6 +850,7 @@ def test_a_repeated_identity_migration_moves_nothing_of_a_later_profile(home, mo
     cid = _id(store, first.session_key, "red")
     migrate(again=False)
     assert conversations.get(cid).profile == "blue"
+    _profile(home, "red")
     second = store.get_or_create_session(_discord("C2", profile="red"))
     theirs = _id(store, second.session_key, "red")
     release = _paused(store) if live else None

@@ -108,6 +108,15 @@ class Conversation:
 _COLUMNS = ", ".join(f"c.{field.name}" for field in fields(Conversation))
 
 
+def same_file(path: Path) -> Optional[tuple[int, int]]:
+    """Identity of the file at *path*, None when there is none."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
 def conversations_db_path() -> Path:
     # Not get_default_hermes_root: it sends a scratch home below ~/.hermes to the live store.
     return fleet_home_for(get_process_hermes_home()) / "gateway" / "conversations.db"
@@ -570,7 +579,8 @@ def last_rename(old: str, new: str) -> Optional[Rename]:
 def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
     """The recorded rename *old* -> *new* that a repeated migration repeats: one that moved the profile now at *home*.
     None when no record can be tied to it (an older rename of the same two names may have one), and with the switch
-    off. Raises ``OSError`` when a record that may be of these two names cannot be read."""
+    off. Raises ``OSError`` when a record that may be of these two names cannot be read, and when a finished one cannot
+    be tied while a profile has the name *old* again: a migration would take that one's routes."""
     if _off():
         return None
     renames, damaged = _renames()
@@ -588,7 +598,12 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
         elif rename is None or rename.old != name:
             found = None
         name = rename and rename.new
-    return found if name == new else None  # else a later rename gave the profile its name, and was not recorded
+    if name != new:  # a later rename gave the profile its name, and was not recorded
+        found = None
+    if found is None and home.with_name(old).is_dir() and any(r.moved and (r.old, r.new) == (old, new) for r in renames):
+        raise OSError(f"{renames_path()} has a finished rename of these names, {home / _HOME_RENAMES} does not say that "
+                      f"it was this one, and there is a profile {old} again, whose routes would move too")
+    return found
 
 
 def _off() -> bool:
@@ -596,7 +611,8 @@ def _off() -> bool:
 
 
 def _renames_of(home: Path) -> list[str]:
-    """The ids of the recorded renames that this very directory went through; none for a copy of it."""
+    """The ids of the recorded renames that this very directory went through; none for a copy of it, or when the file
+    is damaged."""
     try:
         kept = json.loads((home / _HOME_RENAMES).read_bytes())
         return list(kept["renames"]) if kept["directory"] == home.stat().st_ino else []
@@ -657,6 +673,8 @@ def _renames() -> tuple[list[Rename], list[tuple[int, bytes]]]:
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line.decode("utf-8"))  # strict: a replaced byte in an id would make it another rename
+            if not isinstance(row, dict):
+                raise ValueError("not an object")
             # The release before this one wrote these five and no crc: anything else has a damaged one.
             if row.keys() != {f.name for f in fields(Rename)} and row.pop("crc") != _crc(row):
                 raise ValueError("crc")
@@ -826,6 +844,17 @@ def has_run(session_key: str, session_id: str, *, profile: str) -> bool:
             (profile, session_key, session_id)).fetchone() is not None
 
 
+def also_ran(session_key: str, session_id: str, *, profile: str) -> bool:
+    """Record that the conversation of *session_key* has run *session_id*, and leave what it runs now; False without
+    such a conversation."""
+    with _write() as conn:
+        row = conn.execute("SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
+                           (profile, session_key)).fetchone()
+        if row:
+            _list_session(conn, profile, session_id, row[0])
+        return row is not None
+
+
 def live(profile: Optional[str] = None) -> list[Conversation]:
     """Every live conversation, of *profile* when it is given."""
     with _read() as conn:
@@ -947,7 +976,9 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
     *first* has the first session the index had for each key, and since when. A later profile of the old name has the
     same keys: its routes are younger than the rename, and none began with a session of the renamed chat. Where the
     index (*routes*) has the chat under both keys, a session in common does not tell, and an existing profile of the
-    old name keeps its own. *asked* keeps the store's answers.
+    old name keeps its own. While no profile has the old name, a route there without a row is the renamed chat's: a
+    gateway that had not heard of the rename saved it, and ended before it wrote the row. *asked* keeps the store's
+    answers.
     """
     from gateway.session import named_profile_key_prefix
     profiles = conversations_db_path().parent.parent / "profiles"
@@ -961,10 +992,13 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
             for _, _, name, old, new in steps[start:]:
                 if now.startswith(old):
                     now, owner = new + now[len(old):], name
-            if now == key or (since >= at and now in routes and (profiles / former).is_dir()):
+            if now == key:
+                continue
+            reused = (profiles / former).is_dir()
+            if since >= at and now in routes and reused:
                 continue
             if since >= at and (now, session) not in asked:
                 asked[now, session] = has_run(now, session, profile=owner)
-            if since < at or asked[now, session]:
+            if since < at or asked[now, session] or not (reused or of_key(key, profile=former)):
                 found[key] = now
     return found
