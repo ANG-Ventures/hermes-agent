@@ -563,13 +563,15 @@ def main() -> None:
 
 
 def install_views(start: Mapping[str, Any]) -> None:
-    """The gateway's model slots and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
+    """The gateway's model slots, model facts and usage registry, where this process's resolver reads them (``HERMES_HOME`` is
     set)."""
     from hermes_cli.kanban_loop_remote import REGISTRY
     from hermes_constants import get_default_hermes_root
     config = get_default_hermes_root() / "config"
     config.mkdir(exist_ok=True)
     (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if start.get("meta"):
+        (config / "model-meta.json").write_text(json.dumps({"models": start["meta"]}), encoding="utf-8")
     if start["registry"]:
         (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)

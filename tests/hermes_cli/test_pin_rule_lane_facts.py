@@ -250,6 +250,39 @@ def test_auto_beside_a_pin_reason_is_refused(cron_store, capsys):
     assert jobs.load_jobs() == []
 
 
+@pytest.mark.parametrize("live", [(None, None), ("claude-bpr", OPUS)])
+def test_an_edit_to_auto_beside_a_provider_answers_as_create_does(cron_store, capsys, live):
+    job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
+    auto = ["edit", job["id"], "--model", "auto", "--provider", "claude-alx-7"]
+    ct.set_current_agent_model(*live)
+    try:
+        assert _cron_cli(*auto, "--pin-sub", "seat test") == 1
+        assert "name the model" in capsys.readouterr().out
+        kept = jobs.get_job(job["id"])
+        assert (kept["model"], kept["provider"]) == (OPUS, "claude-alr")
+        # Without a reason ``auto`` ignores the provider: the job never lands on that seat.
+        assert _cron_cli(*auto) == 0
+    finally:
+        ct.set_current_agent_model(None, None)
+    moved = jobs.get_job(job["id"])
+    assert (moved["provider"], moved["model"]) == live
+
+
+def test_a_job_on_the_owners_seat_needs_a_reason_that_names_the_ruling(cron_store, capsys):
+    """The rule cards have (t_7a440fc1), for the job's own route and for its fallback chain."""
+    seat, good = ["--model", OPUS, "--provider", "claude-apx-0"], "Ace Discord 1580367843327873079: seat 0 test"
+    assert _cron_cli("create", "every 2h", "Check", *seat, "--pin-sub", "last resort") == 1
+    assert "owner's personal seat" in capsys.readouterr().out
+    assert jobs.load_jobs() == []
+    assert _cron_cli("create", "every 2h", "Check", *seat, "--pin-sub", good) == 0
+    job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
+    assert _cron_cli("edit", job["id"], *seat, "--pin-sub", "last resort") == 1
+    spare = {"fallback": [{"provider": "claude-apx-0", "model": OPUS}]}
+    with pytest.raises(ValueError, match="owner's personal seat"):
+        jobs.update_job(job["id"], {**spare, "model_repin_reason": "spare"})
+    assert jobs.update_job(job["id"], {**spare, "model_repin_reason": good})["fallback"] == spare["fallback"]
+
+
 def test_moving_a_job_onto_a_pin_needs_a_reason(cron_store):
     job = jobs.create_job(prompt="x", schedule="every 2h", model=OPUS, provider="claude-alr")
     move = {"action": "update", "job_id": job["id"], "model": {"model": OPUS, "provider": "claude-alx-7"}}

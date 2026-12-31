@@ -498,9 +498,10 @@ def slot_store_note(requested: Optional[str], stored: Optional[str],
 #: Every word a row's ``tier`` may be. Only ``flagship`` bans; ``standard`` is how a row says it is not one.
 MODEL_TIERS = frozenset({"flagship", "standard"})
 
-#: ``home root -> {row key: tier}``, the last tiers read well. Unlike ``_view_memo`` a missing or misshapen file
-#: leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
-_tier_memo: dict[str, dict[str, str]] = {}
+#: ``home root -> ({row key: tier}, the row keys of the last good read)``: the last tiers read well. Unlike
+#: ``_view_memo`` a missing or misshapen file leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
+_tier_memo: dict[str, tuple[dict[str, str], frozenset[str]]] = {}
+_NO_TIERS: tuple[dict[str, str], frozenset[str]] = ({}, frozenset())
 #: (row key, word) pairs already logged, so an unknown tier word logs one line per process, not one per read.
 _tier_logged: set[tuple[str, str]] = set()
 
@@ -521,19 +522,20 @@ def _known_tier(key: str, row: Any) -> Optional[str]:
 def _remember_tiers(table: Any) -> None:
     """Record the known tiers of ``table`` in ``_tier_memo``. A model keeps its last one until a row for it says
     another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). Another spelling of the
-    key (:func:`_answers_for`) says it too, but only with a tier that is new in this read."""
+    key (:func:`_answers_for`) says it too, but only with a tier that is new in this read: a changed one, or a row
+    the read before did not have."""
     from hermes_constants import get_default_hermes_root
 
-    if not isinstance(table, dict):
+    if not isinstance(table, dict) or not table:
         return
     root = str(get_default_hermes_root())
     rows = {key.strip().lower(): row for key, row in table.items()}
     read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
-    last = _tier_memo.get(root, {})
-    new = [key for key, tier in read.items() if last.get(key) != tier]
+    last, before = _tier_memo.get(root, _NO_TIERS)
+    new = [key for key, tier in read.items() if last.get(key) != tier or key not in before]
     kept = {key: tier for key, tier in last.items()
             if key not in read and not any(_answers_for(other, key) for other in new)}
-    _tier_memo[root] = kept | read
+    _tier_memo[root] = (kept | read, frozenset(rows))
 
 
 def _parse_meta_view(data: Any) -> dict[str, dict]:
@@ -743,7 +745,8 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
     ``claude-nova-9-1`` and its dated id. A ``:`` splits off a provider when a slash or a second ``:`` follows
     it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A provider
     before a vendor is a lane too: ``openrouter/anthropic/x`` is ``anthropic/x``, but ``openrouter/auto`` keeps its
-    vendor. A ``-900k`` key names only that alias. A provider's name is never a model."""
+    vendor. ``openai-codex/`` is always the lane, as in ``parse_model_input``. A ``-900k`` key names only that alias.
+    A provider's name is never a model."""
     from agent.model_identity import _spellings
     from agent.model_metadata import _codex_variant_base
     from hermes_cli.models import parse_model_input
@@ -754,6 +757,8 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
     vendor = vendor.rpartition(":")[2]
     while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
         vendor = vendor.partition("/")[2]
+    if vendor == "openai-codex":
+        vendor = slash = ""
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]
     base = base.partition(":")[0]
@@ -798,7 +803,7 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
 
     root = get_default_hermes_root()
     _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
-    rows = _tier_memo.get(str(root), {})
+    rows = _tier_memo.get(str(root), _NO_TIERS)[0]
     if not rows or not isinstance(model, str) or not model.strip():
         return None
     name = model.strip().lower()

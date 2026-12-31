@@ -297,14 +297,16 @@ def test_the_gate_of_the_home_is_registered_and_a_home_without_one_runs_no_turn(
     assert get_plugin_manager()._hooks.get("pre_tool_call")
 
 
-def test_the_model_slots_are_written_where_the_resolver_of_this_home_reads(tmp_path, monkeypatch):
+def test_the_model_views_are_written_where_the_resolver_of_this_home_reads(tmp_path, monkeypatch):
     """072078d7a42a."""
-    from hermes_cli.model_registry import slot_resolve
+    from hermes_cli.model_registry import registry_tier, slot_resolve
     home = tmp_path / "fabric" / "homes" / "p1"
     home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    session_host.install_views({"slots": {"sol": "actual-model-id"}, "registry": ""})
+    session_host.install_views({"slots": {"sol": "actual-model-id"}, "registry": "",
+                                "meta": {"actual-model-id": {"tier": "flagship"}}})
     assert slot_resolve("sol") == ("actual-model-id", "sol")
+    assert registry_tier("actual-model-id") == "flagship"
 
 
 # ---- the gateway's side

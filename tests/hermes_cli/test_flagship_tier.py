@@ -317,6 +317,25 @@ def test_a_typo_or_a_deleted_row_beside_a_standing_standard_row_lifts_no_ban(hom
     assert mp.flagship_model_match("claude-nova-9-1", {}) is None
 
 
+def test_a_restored_row_lifts_the_ban_of_the_row_it_replaces(home):
+    """Prism a29b66210996: the row came back with the tier it had, and was taken for one that never left."""
+    old, new = {"claude-nova-9-1": {"tier": "flagship"}}, {"anthropic/claude-nova-9.1": {"tier": "standard"}}
+    for rows in ({**old, **new}, old, {}):  # an empty table is a bad read: it does not make every row a new one
+        _rows(home, rows)
+        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship"
+    _rows(home, new)
+    assert mp.flagship_model_match("claude-nova-9-1", {}) is None
+
+
+@pytest.mark.parametrize("key", [f"openai-codex/{NEW}", f"openai-codex/{NEW}:free", f"openai-codex:{NEW}"])
+def test_a_codex_lane_row_key_names_the_bare_model(home, key):
+    """Prism a934c00c38e3. ``openai/`` stays a vendor: on the Codex lane the bare id is not that row's."""
+    _rows(home, {key: {"tier": "flagship"}, "openai/gpt-9-sol": {"tier": "flagship"}})
+    for model, provider in ((NEW, "openai-codex"), (NEW, None), (f"openai-codex/{NEW}", None)):
+        assert mp.flagship_model_match(model, {}, provider) == "tier: flagship", (model, provider)
+    assert mp.flagship_model_match("gpt-9-sol", {}, "openai-codex") is None
+
+
 @pytest.mark.parametrize("key", [f"custom:box:{NEW}", f"custom:box:{NEW}:free", f"custom:box:openai/{NEW}"])
 def test_a_named_custom_endpoint_in_a_row_key_is_not_the_model(home, key):
     _rows(home, {key: {"tier": "flagship"}})

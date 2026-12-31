@@ -746,6 +746,7 @@ def pinned_job_route_error(
         error = pinned_sub_provider_error(
             model, provider, pin_sub_reason=reason,
             reason_arg='pin_sub_reason="<why>" on the cronjob_manage call or --pin-sub "<reason>" on hermes cron')
+        error = error or personal_seat_pin_reason_error(model, provider, reason)
         error = error or next(filter(None, map(_seatless_pin_error, _route_provider_names(model, provider))), None)
         if error:
             return error

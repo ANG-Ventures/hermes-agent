@@ -2598,6 +2598,64 @@ def test_g_watchdog_recovers_before_a_stalled_trip_notice(root, monkeypatch, pro
     assert exits[0] == 70
 
 
+@pytest.mark.parametrize("stalled", ["history", "every write"])
+def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs, stalled):
+    """Prism fd3f4dc0caf3: a disk that stalls a trip's own writes must not cost the tree kill, nor a stalled
+    history line the re-queue."""
+    import cron.scheduler as sched
+    import utils
+    from cron import lanes, script_runner, script_runner_rearm as rr
+
+    monkeypatch.setattr(lanes, "RUNNER_WATCHDOG_KILL_GRACE_S", 1)  # deadline = 3 s
+    j = _job(root, "K", "k.sh")
+    child = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    procs.append(child)
+    pgid = os.getpgid(child.pid)
+    monkeypatch.setitem(sched._active_script_procs, id(child), child)
+    key = (str(root), j["id"])
+    with sched._running_lock:
+        sched._running_job_ids.add(key)
+    release, done = threading.Event(), threading.Event()
+    monkeypatch.setattr(rr, "record_trip", lambda _entry: release.wait(10))
+    if stalled == "every write":
+        monkeypatch.setattr(utils, "atomic_write_text", lambda *_a, **_k: release.wait(10))
+    at_exit = []
+
+    def fake_exit(code):
+        if not done.is_set():
+            path = root / "cron" / rr.REQUEUE_NAME
+            child.poll()  # reaped, so a killed group is gone
+            at_exit.append((code, _group_gone(pgid), json.loads(path.read_text()) if path.exists() else []))
+            done.set()
+
+    r = script_runner.ScriptRunner(profile_homes=lambda: [("default", root)], exit_fn=fake_exit)
+    r.enumerate_homes()
+    fire = threading.Thread(target=r._watchdog_fire, args=(root, _now_iso()), daemon=True)
+    try:
+        fire.start()
+        assert done.wait(8)
+    finally:
+        release.set()
+        fire.join(10)
+        r.cancel_deadline()
+        with sched._running_lock:
+            sched._running_job_ids.discard(key)
+    code, killed, rows = at_exit[0]
+    assert (code, killed) == (70, True)
+    assert [row[1] for row in rows] == ([j["id"]] if stalled == "history" else [])
+
+
+def test_a_trip_notice_drops_no_history_line(root):
+    """Prism f58806da181e: the notice rewrote a long history, and lost a line appended meanwhile."""
+    from cron import script_runner, script_runner_rearm as rr
+
+    r = script_runner.ScriptRunner(profile_homes=lambda: [("default", root)], exit_fn=lambda _c: None)
+    for i in range(201):
+        rr.record_trip({"epoch": 0, "i": i})
+    r._notify_trip({})
+    assert len(rr.trips_path().read_text(encoding="utf-8").splitlines()) == 201
+
+
 def test_trip_line_is_on_disk_when_the_hard_deadline_exits(root, monkeypatch):
     """t_db4c9214: 3 of 8 live trips left no history line, because the record ran on a daemon
     thread that ``os._exit`` killed once the standby writes and tree kill ate the grace. The line
