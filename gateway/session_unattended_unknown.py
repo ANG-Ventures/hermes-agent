@@ -219,7 +219,7 @@ def _execution(store, row, epoch):
     native = row['payload'].get('native_text_v1')
     if (not native or not is_chat_message(row) or row['owner_epoch'] >= epoch
             or 'webhook_delivery' in native or row['principal_id'].startswith('msgraph:')
-            or row['principal_id'] == CRON_PRINCIPAL_ID or turn_facts_mode(store) == 'off'):
+            or row['principal_id'] == CRON_PRINCIPAL_ID or turn_facts_mode(store) != 'on'):
         return None
     found = store.turn_facts.execution(session_id=row['target_session_id'], generation=row['generation'],
                                        head_admission_id=row['admission_id'])
@@ -229,7 +229,7 @@ def _execution(store, row, epoch):
 def _handoff(authority, store, ref, row, group):
     """Commit the successor before resolving the barrier. Both writes replay by turn id."""
     from gateway.auto_resume import assess_interrupted_turn, turn_resume_limit
-    from gateway.delivery_ledger import compute_obligation_id, record_crash_left_reply
+    from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
     from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
     from gateway.session_envelope import restore_native_source
     from gateway.session_queue_batch import compile_claim
@@ -263,6 +263,8 @@ def _handoff(authority, store, ref, row, group):
     text = runner._crash_left_reply(history, 0, source)
     if text is not None:
         if text:
+            if not ledger_enabled():
+                return 'legacy'
             key = authority.sessions[ref.session_id].route
             record_crash_left_reply(obligation_id=compute_obligation_id(key, turn.turn_id, text), session_key=key,
                                     platform=source.platform.value, chat_id=source.chat_id, thread_id=source.thread_id,
