@@ -1275,6 +1275,12 @@
           return id in now ? now[id] !== seen[id] : seen[id] && seen[id] !== "done" && seen[id] !== "archived";
         });
         if (!moved.length) { act(); return; }
+        // An open card that is behind loads itself again, or its next try would be refused too.
+        setTaskEventTick(function (prev) {
+          const next = Object.assign({}, prev);
+          moved.forEach(function (id) { next[id] = (next[id] || 0) + 1; });
+          return next;
+        });
         setNotDone(tx(t, "savedCopy.moved",
           "Nothing was changed. No longer where this page showed it: {ids}. Look at the current board and try again.",
           { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
@@ -1815,6 +1821,12 @@
       dialogProps: kanbanDialogs.dialogProps,
       dialogState: kanbanDialogs.dialogState,
     });
+    const notDoneNote = notDone ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-not-done": "" },
+      h("span", null, notDone),
+      h("button", {
+        type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+        onClick: function () { setNotDone(null); },
+      }, "×")) : null;
     const drawer = selectedTaskId ? h(TaskDrawer, {
       key: "drawer",
       taskId: selectedTaskId,
@@ -1832,6 +1844,8 @@
       // owns its own kanbanDialogs so the dialog portal mounts in
       // its tree; we expose requestDialog as the imperative API.
       requestDialog: function (req) { return kanbanDialogs.request(req); },
+      whenCurrent: whenCurrent,
+      notDoneNote: notDoneNote,  // the drawer can cover the page's own copy of it
     }) : null;
 
     const needsYou = props.onNeedsYou ? h("div", { key: "needs-you" },
@@ -1943,12 +1957,7 @@
          onDelete: deleteSelectedNow,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
-        notDone ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-not-done": "" },
-          h("span", null, notDone),
-          h("button", {
-            type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
-            onClick: function () { setNotDone(null); },
-          }, "×")) : null,
+        notDoneNote,
         linearReceiptFor(linearNotice, { board: board }) ? h("div", {
           className: "text-xs px-2 flex items-center gap-2 hermes-kanban-linear-notice hermes-kanban-linear-notice--" +
             linearNotice.status,
@@ -4499,6 +4508,9 @@
     //    prompt + alert as a documented carve-out for this single call
     //    site. The prompt body, validation copy, and requirement are
     //    unchanged from the pre-migration implementation.
+    //
+    // The card can move behind either question, so after the last one the page
+    // checks it against the status this drawer showed when the button was pressed.
     const doPatch = function (patch, opts) {
       if (opts && opts.confirm && props.requestDialog) {
         return props.requestDialog({
@@ -4520,6 +4532,14 @@
       function applyPatch(patch) {
         const finalPatch = withCompletionSummary(patch);
         if (!finalPatch) return Promise.resolve();
+        if (!(opts && opts.confirm) && finalPatch === patch) return send(finalPatch);
+        return new Promise(function (resolve) {
+          props.whenCurrent([props.taskId], { [props.taskId]: data.task.status },
+            function () { resolve(send(finalPatch)); }, true);
+        });
+      }
+
+      function send(finalPatch) {
         setPatchErr(null);
         return SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}`, boardSlug), {
           method: "PATCH",
@@ -4671,6 +4691,7 @@
             title: tx(t, "close", "Close (Esc)"),
           }, "×"),
         ),
+        props.notDoneNote,
         loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
           tx(t, "loadingDetail", "Loading…")) :
         err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
