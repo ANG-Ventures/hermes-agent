@@ -1735,6 +1735,16 @@ lcm:
 
 It is read when a session's database opens. After a change, restart Hermes, which also ends a check already running. While it is off, `/lcm status` says `search_index_daily_check: off`. `/lcm doctor` makes no clone: it compares row counts, says `index not checked here` and shows the last check's result with its age. `/lcm doctor deep` checks now and makes the clone. `/lcm doctor deep`, `/lcm doctor repair`, `/lcm doctor repair apply` and `/lcm backup` copy the live file, so while a gateway is running they only say what they would do; add `--i-know` to run them. Without the setting, the older environment variable `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` applies.
 
+Once a week a running gateway cleans `lcm.db` up after [deleted chats](./sessions.mdx): it removes what is left of chats you deleted earlier, and takes the words of all deleted chats out of the search indexes by merging them in short steps. A step cannot stop inside a word, so the most common word sets how long other writes wait. An index whose most common word takes more than the limit is not merged that week: the words of deleted chats stay in it, and the log has one warning with the size. The size is looked at again a week later.
+
+```yaml
+lcm:
+  weekly_cleanup: false             # default true; false switches both halves off
+  weekly_cleanup_max_word_mb: 40    # default 40, about 0.5 seconds of write lock on a busy host; 0 never merges an index
+```
+
+Both are read every time, so a change needs no restart. With `weekly_cleanup_max_word_mb: 0` the gateway still removes what is left of chats deleted earlier. A delete itself works the same whatever these say.
+
 A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
 
 Plugin engines are **never auto-activated** — you must explicitly set `context.engine` to the plugin name. Available engines can be browsed and selected via `hermes plugins` → Provider Plugins → Context Engine.

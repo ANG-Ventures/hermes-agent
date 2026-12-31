@@ -433,6 +433,16 @@ def test_an_interrupted_optimize_gives_the_write_lock_back(store, tmp_path, monk
         other.execute("BEGIN IMMEDIATE")
 
 
+def test_segments_names_the_pages_an_index_has(store):
+    _fill(store, messages=4)
+    conn = raw_holder(store)._conn
+    for index in INDEXES:
+        found = _index_scrub.segments(conn, index)
+        pages = [(segment << 37) + page for segment, first, last in found for page in range(first, last + 1)]
+        there = {key for (key,) in conn.execute(f"SELECT id FROM {index}_data WHERE id > 10 AND NOT (id >> 31 & 63)")}
+        assert found and set(pages) == there
+
+
 def test_a_busy_store_leaves_the_pass_to_the_next_tick(store, tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, "_INDEX_SCRUB_PATIENCE_S", 0.05)
     _delete(store, tmp_path, "gone")

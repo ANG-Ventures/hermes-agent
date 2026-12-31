@@ -78,7 +78,7 @@ function mount(receiptHome: string, receiptSession = 'stored-owner', busyInputMo
     queue = useQueue(gw)
     submission = useSubmission({
       appendMessage: noop,
-      composerActions: { ...queue, prependQueue: queue.prependQ, takeQueue: queue.takeQ, removeQueue: queue.removeQ,
+      composerActions: { ...queue, isRowData: () => false, prependQueue: queue.prependQ, takeQueue: queue.takeQ, removeQueue: queue.removeQ,
         pushHistory: noop, clearIn: noop } as any,
       composerRefs: { queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
       composerState: { input: '', inputBuf: [], completions: [] } as any,

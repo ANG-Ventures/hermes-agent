@@ -3,6 +3,7 @@ import { lookupSlashName, parseCommandDispatch, parseSlashCommand } from '@herme
 import { scoreSlashMenuItem } from '@hermes/shared/slash-score'
 
 import type { GatewayClient } from '../gatewayClient.js'
+import { typedInput } from '../hooks/useQueue.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
 import { launchWidget } from '../sdk/host.js'
 import { getWidgetApp } from '../sdk/registry.js'
@@ -110,7 +111,18 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
     const offers = (command: string) =>
       gw?.isCanonical ? tuiOffersSlashCommand(command, catalog, findSlashCommand) : !isRetiredSlashCommand(command, catalog)
 
-    const runCtx: SlashRunCtx = { ...ctx, flight, guarded, guardedErr, offers, sid, stale, ui }
+    // What the user typed keeps its chips on the queued row; without them the argument is data.
+    const enqueueArgument = (arg: string) => {
+      const typedArg = submission?.argument
+
+      if (typedArg) {
+        ctx.composer.enqueue(arg, typedArg.display.trim(), undefined, undefined, typedInput(typedArg.chips))
+      } else {
+        ctx.composer.enqueue(arg)
+      }
+    }
+
+    const runCtx: SlashRunCtx = { ...ctx, enqueueArgument, flight, guarded, guardedErr, offers, sid, stale, ui }
 
     const found = findSlashCommand(parsed.name)
 
@@ -220,10 +232,10 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
           } catch (error) {
             if (!submission?.unsaved) { throw error }
 
-            return submission.unsaved(error as Error)
+            submission.unsaved(error as Error)
           }
 
-          return submission?.saved?.()
+          return
         }
 
         return shown ? send(message, true, shown) : send(message)

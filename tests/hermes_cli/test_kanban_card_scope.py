@@ -9,6 +9,7 @@ body whose scope is merely inferred from prose warns at create time.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -269,6 +270,16 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     "- Example:\n\t```\n\tscope: any\n\t```\n\n",
     "10. a\n    - b\n\n      ~~~\n      scope: any\n      ~~~\n",
     "-\n  ```\n  scope: any\n  ```\n",
+    # an item under another item needs no text; a paragraph line indented less than its item leaves the item open
+    "- a\n-\n  ```\n  scope: any\n\n",
+    "- a\nb\n     ```\n     scope: any\n     ```\n",
+    # an HTML comment is no paragraph, so the marker under it opens an item (Prism 929dac68ccc5)
+    "<!-- example -->\n-\n  ```\n  scope: any\n",
+    "<!--\nexample\n-->\n-\n  ```\n  scope: any\n",
+    # what a comment opened ends with it: a list item (Prism 7c33e402af15), a fence
+    "<!--\n- note\n-->\n-\n  ```\n  scope: any\n",
+    "- a\n  <!--\n  - note\n  -->\n  -\n    ```\n    scope: any\n",
+    "<!--\n```\nscope: any\n-->\n",
 ])
 def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
     body = item + "## Declared file scope\n- hermes_cli/a.py\n"
@@ -285,5 +296,44 @@ def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
 ])
 def test_a_line_that_opens_no_fence_hides_nothing(text):
     """Prism 027f9b048cdb and a436930c55b7: inline code that starts with three backticks read as a fence."""
-    assert kb.card_declared_scope(text + "  ## Declared file scope\n  - hermes_cli/a.py\n") == (["hermes_cli/a.py"], "heading")
+    assert kb.card_declared_scope(text + "## Declared file scope\n- hermes_cli/a.py\n") == (["hermes_cli/a.py"], "heading")
     assert attrs.declared_no_pr(text + "  no_pr: docs only\n") == "docs only"
+
+
+# --- the scope is read at the top level only ---------------------------------
+
+CONTAINERS = {   # first line, prefix of the lines inside, last line
+    "comment": ("<!--", "", "-->"), "fence": ("````text", "", "````"), "tildes": ("~~~", "", "~~~"),
+    "bullet": ("- item", "  ", None), "number": ("1. item", "   ", None), "quote": ("> text", "> ", None),
+}
+INSIDE = ["- docs/inner.md", "", "## Declared file scope", "- docs/inner.md", "", "scope: any"]
+SCOPE = "## Declared file scope\n- hermes_cli/a.py\n"
+
+
+def _wrap(kind, lines, closed=True):
+    first, prefix, last = CONTAINERS[kind]
+    return [first, *(prefix + line for line in lines), *([last] if last and closed else [])]
+
+
+def nested_layouts():
+    """``(body, the same body without its containers)`` for every container in every other one."""
+    for outer, inner in itertools.product(CONTAINERS, repeat=2):
+        if outer == inner and outer in ("comment", "fence", "tildes"):
+            continue   # the first end mark ends both, so this is no nesting
+        for closed in (True, False) if CONTAINERS[inner][2] else (True,):   # an open one ends with the outer one
+            held = "\n".join(_wrap(outer, [*INSIDE, *_wrap(inner, INSIDE, closed), *INSIDE])) + "\n"
+            for before, gap, after in itertools.product(
+                    ("", "Example\n", "- note\n\n"), ("", "\n"),
+                    (SCOPE, "- note\n" + SCOPE, "scope: any\n", "-\n  ```\n  scope: any\n" + SCOPE, "No scope here.\n")):
+                yield before + held + gap + after, before + "\n" + after
+            if outer not in ("bullet", "number"):   # inside the section a list is the scope itself
+                yield "## Declared file scope\n" + held + "\n- hermes_cli/a.py\n", SCOPE
+
+
+def test_containers_do_not_change_the_scope():
+    wrong, layouts = [], list(nested_layouts())
+    for body, plain in layouts:
+        (paths, source), want = kb.card_declared_scope(body), kb.card_declared_scope(plain)
+        if source != want[1] or source != "inferred" and paths != want[0]:   # inferred paths come from the whole text
+            wrong.append((body, (paths, source), want))
+    assert len(layouts) > 1000 and not wrong, f"{len(wrong)} of {len(layouts)}, first: {wrong[0]}"
