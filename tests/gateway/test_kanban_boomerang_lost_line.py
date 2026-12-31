@@ -342,7 +342,7 @@ def test_twenty_lines_at_once_share_one_read_that_never_returns(monkeypatch):
         began = time.monotonic()
         await asyncio.gather(*(wq.send_part(
             None, None, {"task_id": f"t_{n}", "delegation_id": "d", **wq.lost_lines(f"t_{n}", "timeout")}, ah.PART_LINE, {},
-            handled=False, arrived=True, turn_failed=False) for n in range(20)))
+            handled=False, arrived=True, turn_failure=None) for n in range(20)))
         return time.monotonic() - began
 
     monkeypatch.setattr(wq, "_route_is_home", hangs)
