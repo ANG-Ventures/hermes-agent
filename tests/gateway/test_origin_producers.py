@@ -379,7 +379,7 @@ def test_tui_stamps_only_what_a_person_sent():
 
 def test_each_command_names_one_input():
     """Two commands can hand out the same text before the client sends either."""
-    from gateway.written import client_origin, note_directive, take_host_prompt
+    from gateway.written import client_origin, note_directive, note_host_prompt, take_host_prompt
 
     prompts = {}
     for resumed in ({"goal_resume": True}, {"goal_resume": True}, {}):
@@ -395,6 +395,11 @@ def test_each_command_names_one_input():
         assert client_origin(prompts, "ship it") == origin
         take_host_prompt(prompts, "ship it")
     assert not prompts
+    for origin in ("wake", "continuation"):  # sent in either order: the first one sent does not name the second
+        note_host_prompt(prompts, "go", origin)
+    for origin in (None, None, "human"):
+        assert client_origin(prompts, "go") == origin
+        take_host_prompt(prompts, "go")
 
 
 @pytest.mark.asyncio

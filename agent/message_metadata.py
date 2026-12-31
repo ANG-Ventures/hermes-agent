@@ -198,15 +198,18 @@ def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The request copy's ``REQUEST_AUTHOR``, its layout moved onto the text the copy sends: a part cut out by the stored
     text would lose the context sent with it. ``None`` when the copy has no record or its parts cannot be placed."""
     record = copy.get(REQUEST_AUTHOR)
+    if not record and ORIGIN not in copy and "display_metadata" not in copy:  # a legacy summary nobody stamped
+        parts = wire_parts(copy, copy.get("content"))
+        return _author_record(parts) if parts and len(parts) > 1 else None
     if not record or copy.get("content") == record["content"]:
         return record
-    if ORIGIN_SPANS not in (record.get("display_metadata") or {}):
-        # Without a layout its wording splits it (a legacy summary with a live ask), so split the text that is sent.
-        facts = reader(record)
-        split = facts is not None and facts.content != record["content"]
-        return {**record, "content": copy.get("content")} if split else record
     parts = wire_parts(record, copy.get("content"))
-    return _author_record(parts) if parts else None
+    if ORIGIN_SPANS in (record.get("display_metadata") or {}) or (parts and len(parts) > 1):
+        return _author_record(parts) if parts else None
+    # Without a layout its wording splits it (a merged continuation marker), so split the text that is sent.
+    facts = reader(record)
+    split = facts is not None and facts.content != record["content"]
+    return {**record, "content": copy.get("content")} if split else record
 
 
 def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:

@@ -138,9 +138,10 @@ def host_prompt(prompts: Any, text: Any) -> Optional[dict]:
 
 
 def take_host_prompt(prompts: Any, text: Any) -> None:
-    """The client sent *text* for one command: once every note is used up, the same words are the person's own."""
-    if prompts and isinstance(text, str) and (left := prompts.pop(_key(text), ())[1:]):
-        prompts[_key(text)] = left
+    """The client sent *text* for one command: once every note is used up, the same words are the person's own. While
+    the notes name different writers, nothing says which one was used, so those left name nobody."""
+    if prompts and isinstance(text, str) and (noted := prompts.pop(_key(text), ()))[1:]:
+        prompts[_key(text)] = noted[1:] if len(set(noted)) == 1 else (None,) * (len(noted) - 1)
 
 
 def client_origin(prompts: Any, text: Any) -> Optional[str]:
