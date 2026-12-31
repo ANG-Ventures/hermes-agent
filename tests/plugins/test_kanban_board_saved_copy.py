@@ -1,0 +1,27 @@
+"""The board page's saved copy, its marks, and one request per load (t_1c3c0f20)."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+@pytest.mark.parametrize("case", [
+    "one_request_per_load",
+    "saved_copy_shows_at_once_and_is_marked",
+    "copy_is_of_one_user_and_one_board",
+    "failed_refresh_keeps_the_mark",
+    "sign_out_wipes_the_copy",
+    "actions_wait_for_the_server_board",
+    "undrawn_card_can_be_found_focused_and_dragged",
+])
+def test_saved_copy(case):
+    probe = ROOT / "tests/plugins/fixtures/kanban_saved_copy_probe.js"
+    bundle = ROOT / "plugins/kanban/dashboard/dist/index.js"
+    r = subprocess.run(["node", str(probe), str(bundle), case], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "PASS" in r.stdout, r.stdout + r.stderr

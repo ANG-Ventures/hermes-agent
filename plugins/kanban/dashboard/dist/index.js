@@ -387,6 +387,112 @@
     return withBoard(qs.toString() ? `${API}/board?${qs}` : `${API}/board`, f.board);
   }
 
+  // -------------------------------------------------------------------------
+  // Saved copy: the board as this browser last got it, shown (and marked as
+  // old) until the server has answered. One per signed-in user and board, in
+  // localStorage so a new tab has it. It is only ever drawn: every action
+  // waits for the server's board. Signing out deletes it.
+  // -------------------------------------------------------------------------
+  const COPY_PREFIX = "hermes.kanban.savedBoard:";
+  const SIGNED_OUT_KEY = "hermes.kanban.signedOut";
+  // All copies together. localStorage holds about 5M characters for the whole
+  // dashboard; 900 cards are about 0.5M.
+  const COPY_MAX_CHARS = 2000000;
+  const COPY_EVERY_MS = 15000;  // a busy board reloads every second or two
+  const COPY_FIELDS = ["id", "title", "status", "priority", "tenant", "assignee", "session_id", "home_channel",
+    "comment_count", "link_counts", "progress", "warnings", "created_at", "age", "in_viewer_home", "worker_created"];
+  let signedOut = false;
+
+  function savedCopyKeys() {
+    const keys = [];
+    try {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const key = window.localStorage.key(i);
+        if (key && key.indexOf(COPY_PREFIX) === 0) keys.push(key);
+      }
+    } catch (_e) { /* no storage: nothing is saved */ }
+    return keys;
+  }
+
+  // Deletes every copy, or with ``viewer`` the copies of everybody else.
+  function wipeSavedCopies(viewer) {
+    savedCopyKeys().forEach(function (key) {
+      if (viewer && key.indexOf(COPY_PREFIX + viewer + "|") === 0) return;
+      try { window.localStorage.removeItem(key); } catch (_e) { /* no storage */ }
+    });
+  }
+
+  function readSavedCopy(viewer, slug, url) {
+    try {
+      const copy = JSON.parse(window.localStorage.getItem(COPY_PREFIX + viewer + "|" + slug));
+      return copy && copy.url === url && Array.isArray(copy.data.columns) ? copy : null;
+    } catch (_e) { return null; }
+  }
+
+  function writeSavedCopy(viewer, slug, url, data, at) {
+    if (signedOut) return;
+    const key = COPY_PREFIX + viewer + "|" + slug;
+    const text = JSON.stringify({ at: at, url: url, data: Object.assign({}, data, {
+      columns: data.columns.map(function (col) {
+        return Object.assign({}, col, { tasks: col.tasks.map(function (task) {
+          const kept = {};
+          COPY_FIELDS.forEach(function (f) { if (task[f] != null) kept[f] = task[f]; });
+          return kept;
+        }) });
+      }),
+    }) });
+    try {
+      window.localStorage.removeItem(key);
+      // Oldest copies go first (each text starts with its time) until this one fits.
+      const others = savedCopyKeys().map(function (k) {
+        const v = window.localStorage.getItem(k) || "";
+        return { key: k, size: v.length, at: Number((/^\{"at":(\d+)/.exec(v) || [])[1] || 0) };
+      }).sort(function (a, b) { return a.at - b.at; });
+      let total = others.reduce(function (n, o) { return n + o.size; }, text.length);
+      while (total > COPY_MAX_CHARS && others.length) {
+        const oldest = others.shift();
+        window.localStorage.removeItem(oldest.key);
+        total -= oldest.size;
+      }
+      if (total <= COPY_MAX_CHARS) window.localStorage.setItem(key, text);
+    } catch (_e) { /* storage full or off: the next open starts without a copy */ }
+  }
+
+  // Who is signed in, as a copy's key. Null (no copy is shown or saved) when the
+  // server does not say: a copy must never reach somebody else's screen.
+  function fetchViewer() {
+    return SDK.fetchJSON("/api/auth/me", undefined, { allowUnauthorized: true }).then(function (me) {
+      if (!me || !me.user_id) return null;
+      const viewer = [me.provider, me.org_id, me.user_id].map(function (v) { return encodeURIComponent(v || ""); }).join("/");
+      wipeSavedCopies(viewer);
+      return viewer;
+    }).catch(function (err) {
+      if (err && err.status === 401) wipeSavedCopies();
+      return null;
+    });
+  }
+
+  // This bundle runs on every dashboard page, so the copies go wherever the
+  // sign-out button is pressed; other open tabs hear of it and save no more.
+  if (SDK.api && typeof SDK.api.logout === "function") {
+    const logout = SDK.api.logout;
+    SDK.api.logout = function () {
+      signedOut = true;
+      wipeSavedCopies();
+      try { window.localStorage.setItem(SIGNED_OUT_KEY, String(Date.now())); } catch (_e) { /* no storage */ }
+      return logout.apply(SDK.api, arguments);
+    };
+    window.addEventListener("storage", function (e) {
+      if (e.key === SIGNED_OUT_KEY) signedOut = true;
+    });
+  }
+
+  function statusById(data) {
+    const out = {};
+    data.columns.forEach(function (col) { col.tasks.forEach(function (tk) { out[tk.id] = tk.status; }); });
+    return out;
+  }
+
   // Card links: ``/kanban?task=<id>[&board=<slug>]`` opens that card's
   // drawer (kanban.ace/t/<card> redirects here). The open drawer is kept
   // in the address bar so the URL is always shareable.
@@ -775,7 +881,7 @@
   // Root page
   // -------------------------------------------------------------------------
 
-  function KanbanPage() {
+  function KanbanPage(props) {
     const { t } = useI18n();
     const kanbanDialogs = useKanbanDialogs(t);
     // S7 D5: there is no server-side current board; the tab always names one.
@@ -791,7 +897,9 @@
     // lookup is in flight, or it failed and a reload should retry it.
     const [taskLinkHold, setTaskLinkHold] = useState(() => !!taskLinkRef.current);
     const [taskLinkNote, setTaskLinkNote] = useState(null);  // {id, failed}
-    const boardNowRef = useRef(null);
+    // A link that names no board: its card says which board to load.
+    const [linkPending, setLinkPending] = useState(() => !!taskLinkRef.current && !taskLinkRef.current.board);
+    const boardNowRef = useRef(board);
     const selectedNowRef = useRef(null);
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
     const [showNewBoard, setShowNewBoard] = useState(false);
@@ -806,9 +914,14 @@
     // (`board`) belongs to the selected slug.
     const boardData = kanbanBoard;
     const setBoardData = setKanbanBoard;
-    const [config, setConfig] = useState(null);
+    const config = props.config;  // null until the dashboard's settings are in
+    const [viewer, setViewer] = useState(null);
+    const [loadedAt, setLoadedAt] = useState(0);        // when ``boardData`` came, ms
+    const [loadError, setLoadError] = useState(null);   // the last refresh failed: what is shown is old
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    // An action on the saved copy that was not carried out. Its own state for the same reason as the receipt below.
+    const [notDone, setNotDone] = useState(null);
     // Receipt of the last create/move on a Linear board. Its own state: loadBoard clears ``error``
     // on every successful fetch, which would drop the receipt while the save is still pending.
     const [linearNotice, setLinearNotice] = useState(null);
@@ -842,20 +955,16 @@
     const wsBackoffRef = useRef(1000);
     const wsClosedRef = useRef(false);
 
-    // --- load config once ---------------------------------------------------
+    // The settings decide what the board request asks for, so it waits for them
+    // (one small read) instead of being sent twice.
     useEffect(function () {
-      SDK.fetchJSON(withBoard(`${API}/config`, board))
-        .then(function (c) {
-          setConfig(c);
-          if (!configApplied) {
-            if (c.default_tenant) setTenantFilter(c.default_tenant);
-            if (typeof c.lane_by_profile === "boolean") setLaneByProfile(c.lane_by_profile);
-            if (typeof c.include_archived_by_default === "boolean") setIncludeArchived(c.include_archived_by_default);
-            setConfigApplied(true);
-          }
-        })
-        .catch(function () { setConfig({ render_markdown: true }); });
-    }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+      if (!config || configApplied) return;
+      if (config.default_tenant) setTenantFilter(config.default_tenant);
+      if (typeof config.lane_by_profile === "boolean") setLaneByProfile(config.lane_by_profile);
+      if (typeof config.include_archived_by_default === "boolean") setIncludeArchived(config.include_archived_by_default);
+      setConfigApplied(true);
+    }, [config, configApplied]);
+    useEffect(function () { fetchViewer().then(setViewer); }, []);
 
     useEffect(function () {
       const timer = setTimeout(function () { setSearchQuery(search.trim()); }, 250);
@@ -874,44 +983,102 @@
     const linkTasksUrl = searchQuery || assigneeFilter || homeFilter !== "all" ? boardQueryUrl({
       board: board, tenant: tenantFilter, includeArchived: includeArchived, session: viewerSession, doneLimit: DONE_PAGE,
     }) : null;
+    // What an open of this board asks for: the one query a copy is kept of.
+    const openUrl = configApplied ? boardQueryUrl({
+      board: board, tenant: config.default_tenant || "", home: viewerSession ? "this" : "all",
+      includeArchived: !!config.include_archived_by_default, session: viewerSession, doneLimit: DONE_PAGE,
+    }) : null;
+    const [copyFound, setSavedCopy] = useState(null);  // {at, data, board}
+    const savedCopy = copyFound && copyFound.board === board ? copyFound : null;
     const boardUrlRef = useRef(boardUrl);
     boardUrlRef.current = boardUrl;
-    const loadBoard = useCallback(() => {
+    const copyRef = useRef(null);
+    copyRef.current = { viewer: viewer, openUrl: openUrl, savedAt: copyRef.current ? copyRef.current.savedAt : {} };
+    const boardRequestRef = useRef(null);  // {url, answer, next}: the request on its way
+    const waitingRef = useRef([]);         // actions that need the current board: called with it, or null
+
+    const requestBoard = useCallback(function (url, slug) {
       // An answer to a query the page has moved on from is dropped.
-      const current = function () { return boardUrlRef.current === boardUrl; };
-      return SDK.fetchJSON(boardUrl)
+      const current = function () { return boardUrlRef.current === url; };
+      const settle = function (data) {
+        waitingRef.current.splice(0).forEach(function (fn) { fn(data); });
+      };
+      const request = { url: url, next: null };
+      boardRequestRef.current = request;
+      request.answer = SDK.fetchJSON(url)
         .then(function (data) {
           if (!current()) return;
+          const now = Date.now();
           setBoardData(data);
+          setLoadedAt(now);
+          setLoadError(null);
           cursorRef.current = data.latest_event_id || 0;
           setError(null);
+          settle(data);
+          const copy = copyRef.current;
+          if (copy.viewer && copy.openUrl === url && now - (copy.savedAt[url] || 0) >= COPY_EVERY_MS) {
+            copy.savedAt[url] = now;
+            setTimeout(function () { writeSavedCopy(copy.viewer, slug, url, data, now); }, 0);
+          }
         })
         .catch(function (err) {
-          if (current()) setError(String(err && err.message ? err.message : err));
+          if (!current()) return;
+          setLoadError(parseApiErrorMessage(err));
+          settle(null);
         })
-        .finally(function () { if (current()) setLoading(false); });
-    }, [boardUrl]);
+        .finally(function () {
+          if (boardRequestRef.current === request) boardRequestRef.current = null;
+          if (current()) setLoading(false);
+        });
+      return request.answer;
+    }, []);
+    const loadBoard = useCallback(function () {
+      const request = boardRequestRef.current;
+      if (!request || request.url !== boardUrl) return requestBoard(boardUrl, board);
+      // The answer on its way may be older than the change this call follows: ask once more after it.
+      if (!request.next) {
+        request.next = request.answer.then(function () {
+          return boardUrlRef.current === boardUrl ? requestBoard(boardUrl, board) : null;
+        });
+      }
+      return request.next;
+    }, [boardUrl, board, requestBoard]);
     const loadBoardRef = useRef(loadBoard);
     loadBoardRef.current = loadBoard;
 
+    // The board can come before the name of the user: save it then.
+    useEffect(function () {
+      if (viewer && boardData && boardUrl === openUrl && !copyRef.current.savedAt[openUrl]) {
+        copyRef.current.savedAt[openUrl] = loadedAt;
+        writeSavedCopy(viewer, board, openUrl, boardData, loadedAt);
+      }
+    }, [viewer]);  // eslint-disable-line react-hooks/exhaustive-deps
+
     // --- load list of boards for the switcher ------------------------------
+    const boardListRequestRef = useRef(null);
     const loadBoardList = useCallback(function () {
-      return SDK.fetchJSON(withBoard(`${API}/boards`, board))
+      boardListRequestRef.current = SDK.fetchJSON(withBoard(`${API}/boards`, boardNowRef.current));
+      return boardListRequestRef.current
         .then(function (data) {
           const boards = (data && data.boards) || [];
           setBoardList(boards);
           // If the stored slug isn't in the list any longer (board was
           // deleted in the CLI while dashboard was open), fall back to
           // default so the UI doesn't hang on a 404.
-          if (board && board !== "default" && !boards.find(function (b) { return b.slug === board; })) {
+          const slug = boardNowRef.current;
+          if (slug && slug !== "default" && !boards.find(function (b) { return b.slug === slug; })) {
             setBoard("default");
             writeSelectedBoard("default");
           }
         })
         .catch(function () { /* non-fatal */ });
-    }, [board]);
+    }, []);
 
-    useEffect(function () { loadBoardList(); }, [loadBoardList]);
+    // Once per load, and after the board: the server opens every board's file for it, and the board's own
+    // answer waited for that. A failed board load asks too: the stored board may be gone (above).
+    useEffect(function () {
+      if (!loading && !boardListRequestRef.current) loadBoardList();
+    }, [loading, loadBoardList]);
 
     const scheduleReload = useCallback(function () {
       if (reloadTimerRef.current) return;
@@ -921,15 +1088,23 @@
       }, 250);
     }, []);  // stable: a filter or search change must not reopen the events socket
 
+    const canLoad = configApplied && !linkPending;
     useEffect(function () {
-      loadBoard();
+      if (canLoad) loadBoard();
       return function () {
         if (reloadTimerRef.current) {
           clearTimeout(reloadTimerRef.current);
           reloadTimerRef.current = null;
         }
       };
-    }, [loadBoard]);
+    }, [loadBoard, canLoad]);
+
+    // After the request above has left: drawing the copy takes longer than sending it.
+    useEffect(function () {
+      if (boardData || !viewer || !openUrl) return;
+      const copy = readSavedCopy(viewer, board, openUrl);
+      if (copy) setSavedCopy(Object.assign(copy, { board: board }));
+    }, [viewer, board, openUrl]);  // eslint-disable-line react-hooks/exhaustive-deps
 
     // --- WebSocket ---------------------------------------------------------
     useEffect(function () {
@@ -1002,11 +1177,12 @@
     }, [!!boardData, board, scheduleReload]);
 
     // --- filtering ----------------------------------------------------------
+    const shownBoard = boardData || (savedCopy && savedCopy.data);
     const filteredBoard = useMemo(function () {
-      if (!boardData) return null;
-      // The server already matched ``boardData.q`` (body and result included, which
+      if (!shownBoard) return null;
+      // The server already matched ``shownBoard.q`` (body and result included, which
       // cards do not carry); only text typed since then is matched here.
-      const answered = search.trim() === (boardData.q || "");
+      const answered = search.trim() === (shownBoard.q || "");
       const q = answered ? "" : search.trim().toLowerCase();
       const filterTask = function (t) {
         if (tenantFilter && t.tenant !== tenantFilter) return false;
@@ -1022,17 +1198,42 @@
         }
         return true;
       };
-      return Object.assign({}, boardData, {
-        columns: boardData.columns.map(function (col) {
+      return Object.assign({}, shownBoard, {
+        columns: shownBoard.columns.map(function (col) {
           return Object.assign({}, col, {
             tasks: col.tasks.filter(filterTask),
             total: answered ? col.total : undefined,
           });
         }),
       });
-    }, [boardData, tenantFilter, assigneeFilter, homeFilter, search]);
+    }, [shownBoard, tenantFilter, assigneeFilter, homeFilter, search]);
 
     // --- actions ------------------------------------------------------------
+    // Runs ``act`` on cards ``ids`` once the page holds the server's board. On
+    // the saved copy, or after a failed refresh, that means waiting for it, and
+    // doing nothing when the board cannot be had or a card is no longer where
+    // the page showed it.
+    const isCurrent = !!boardData && !loadError;
+    const whenCurrent = function (ids, act) {
+      if (isCurrent) return act();
+      const seen = statusById(shownBoard);
+      setNotDone(null);
+      waitingRef.current.push(function (data) {
+        if (!data) {
+          setNotDone(tx(t, "savedCopy.notDone", "Nothing was changed: the current board could not be loaded."));
+          return;
+        }
+        const now = statusById(data);
+        const moved = ids.filter(function (id) { return now[id] !== seen[id]; });
+        if (!moved.length) { act(); return; }
+        setNotDone(tx(t, "savedCopy.moved",
+          "Nothing was changed: {ids} changed since this board was saved. Look at the current board and try again.",
+          { ids: moved.slice(0, 3).join(", ") + (moved.length > 3 ? ", …" : "") }));
+      });
+      if (!boardRequestRef.current) loadBoard();
+      return undefined;
+    };
+
     // Performs the actual move (optimistic UI + PATCH) once any required
     // confirmation and/or completion summary has been collected by the
     // caller. Extracted so moveTask / moveSelected / applyBulk can all
@@ -1383,6 +1584,9 @@
       // event cursor so the WS reopens aligned to the new board's
       // latest_event_id on the next loadBoard.
       setBoardData(null);
+      setLoadError(null);
+      setNotDone(null);
+      waitingRef.current = [];
       cursorRef.current = 0;
       setLoading(true);
       setBoard(nextSlug);
@@ -1452,8 +1656,15 @@
           setTaskLinkNote({ id: link.task, failed: outcome === "failed" });
         }
         if (outcome !== "failed") setTaskLinkHold(false);  // failed: hold kept, reload retries
+        setLinkPending(false);
       }
-      findTaskBoard(link.task, startBoard, SDK.fetchJSON, API)
+      // The list of boards the lookup may need is the page's own, not a second request.
+      const fetchOnce = function (url) {
+        if (url.indexOf(`${API}/boards`) !== 0) return SDK.fetchJSON(url);
+        if (!boardListRequestRef.current) loadBoardList();
+        return boardListRequestRef.current;
+      };
+      findTaskBoard(link.task, startBoard, fetchOnce, API)
         .then(finish, function () { finish(undefined); });
     }, []);  // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1572,15 +1783,19 @@
       requestDialog: function (req) { return kanbanDialogs.request(req); },
     }) : null;
 
+    const needsYou = props.onNeedsYou ? h("div", { key: "needs-you" },
+      h(Button, { size: "sm", onClick: props.onNeedsYou }, tx(t, "needsYou.tab", "Needs you"))) : null;
+
     if (!filteredBoard) {
       return h(ErrorBoundary, null,
         h("div", { className: "hermes-kanban flex flex-col gap-4" },
+          needsYou,
           loading ? h("div", { className: "p-8 text-sm text-muted-foreground" },
             tx(t, "loading", "Loading Kanban board…")) :
-          error ? h(Card, null,
+          loadError ? h(Card, null,
             h(CardContent, { className: "p-6" },
               h("div", { className: "text-sm text-destructive" },
-                tx(t, "loadFailed", "Failed to load Kanban board: "), error),
+                tx(t, "loadFailed", "Failed to load Kanban board: "), loadError),
               h("div", { className: "text-xs text-muted-foreground mt-2" },
                 tx(t, "loadFailedHint",
                   "The backend auto-creates kanban.db on first read. If this persists, check the dashboard logs.")),
@@ -1593,12 +1808,36 @@
       );
     }
 
+    const deleteSelectedNow = function (count) {
+      whenCurrent(Array.from(selectedIds), function () { deleteSelected(count); });
+    };
+    // Anything but the server's latest answer says so: the saved copy from the
+    // moment it shows, and a board whose refresh failed.
+    const old = !isCurrent;
+    const oldNote = old ? h("div", {
+      key: "old-note", role: "status",
+      className: cn("hermes-kanban-old-note", loadError ? "hermes-kanban-old-note--failed" : ""),
+      "data-kanban-old": loadError ? "failed" : "updating",
+    },
+      h("span", null, (loadError
+        ? tx(t, "savedCopy.failed", "Could not update: {error} This is not the current board. It is from {when}.", {
+            error: loadError.replace(/([^.?!])\s*$/, "$1."), when: new Date(boardData ? loadedAt : savedCopy.at).toLocaleString(),
+          })
+        : tx(t, "savedCopy.updating", "Updating… This is the board from {when}.", {
+            when: new Date(savedCopy.at).toLocaleString(),
+          }))),
+      loadError ? h("button", { type: "button", className: "underline", onClick: loadBoard },
+        tx(t, "savedCopy.retry", "Try again")) : null,
+    ) : null;
+
     return h(ErrorBoundary, null,
-      h("div", { className: "hermes-kanban flex flex-col gap-4" },
+      h("div", { className: cn("hermes-kanban flex flex-col gap-4", old ? "hermes-kanban--old" : "") },
+        needsYou,
+        oldNote,
         h(BoardSwitcher, {
           board: board,
           boardList: boardList,
-          onSwitch: switchBoard,
+          onSwitch: function (slug) { switchBoard(slug); loadBoardList(); },
           onNewClick: function () { setShowNewBoard(true); },
           onSettingsClick: function () { setShowBoardSettings(true); },
           onUnbindProject: function () {
@@ -1624,11 +1863,11 @@
         }) : null,
         h(OrchestrationPanel, null),
         h(AttentionStrip, {
-          boardData,
+          boardData: shownBoard,
           onOpen: setSelectedTaskId,
         }),
         h(BoardToolbar, {
-          board: boardData,
+          board: shownBoard,
           tenantFilter, setTenantFilter,
           assigneeFilter, setAssigneeFilter,
           homeFilter, setHomeFilter, viewerSession,
@@ -1645,12 +1884,20 @@
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
          assignees: (boardData && boardData.assignees) || [],
-         onApply: applyBulk,
+         onApply: function (patch, confirmMsg) {
+           whenCurrent(Array.from(selectedIds), function () { applyBulk(patch, confirmMsg); });
+         },
          onClear: clearSelected,
          onSelectAllVisible: selectAllVisible,
-         onDelete: deleteSelected,
+         onDelete: deleteSelectedNow,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
+        notDone ? h("div", { className: "text-xs text-destructive px-2 flex items-center gap-2", role: "alert", "data-kanban-not-done": "" },
+          h("span", null, notDone),
+          h("button", {
+            type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+            onClick: function () { setNotDone(null); },
+          }, "×")) : null,
         linearReceiptFor(linearNotice, { board: board }) ? h("div", {
           className: "text-xs px-2 flex items-center gap-2 hermes-kanban-linear-notice hermes-kanban-linear-notice--" +
             linearNotice.status,
@@ -1677,10 +1924,16 @@
           toggleSelected,
           toggleRange,
           selectAllInColumn,
-          onMove: moveTask,
-          onMoveSelected: moveSelected,
-          onDelete: deleteTask,
-          onDeleteSelected: deleteSelected,
+          onMove: isCurrent ? moveTask : function (id, status) {
+            whenCurrent([id], function () { moveTask(id, status); });
+          },
+          onMoveSelected: isCurrent ? moveSelected : function (status) {
+            whenCurrent(Array.from(selectedIds), function () { moveSelected(status); });
+          },
+          onDelete: isCurrent ? deleteTask : function (id) {
+            whenCurrent([id], function () { deleteTask(id); });
+          },
+          onDeleteSelected: deleteSelectedNow,
           onOpen: setSelectedTaskId,
           onCreate: createTask,
           allTasks: loadedTasks,
@@ -1795,27 +2048,30 @@
       })));
   }
 
-  // The switch and the two pages. Off (the default) this is the board alone,
-  // with one config read; ``?view=needs-you`` opens the list directly.
+  // The switch and the two pages. Off (the default) this is the board alone;
+  // ``?view=needs-you`` opens the list directly. The settings are read once here,
+  // and the board page keeps its place in the tree when they come: it would
+  // otherwise start again and send every request twice.
   function KanbanTab() {
     const { t } = useI18n();
-    const [on, setOn] = useState(false);
+    const [config, setConfig] = useState(null);
     const [open, setOpen] = useState(function () {
       return new URLSearchParams(window.location.search).get("view") === "needs-you";
     });
     useEffect(function () {
-      SDK.fetchJSON(`${API}/config`).then(function (c) { setOn(c.needs_you === true); }).catch(function () {});
+      SDK.fetchJSON(`${API}/config`).then(function (c) { setConfig(c || {}); })
+        .catch(function () { setConfig({ render_markdown: true }); });
     }, []);
-    if (!on) return h(KanbanPage, null);
-    if (open) return h(ErrorBoundary, null, h(NeedsYouView, { onClose: function () {
+    const on = !!config && config.needs_you === true;
+    if (open && !config) {
+      return h("div", { className: "p-8 text-sm text-muted-foreground" }, tx(t, "needsYou.loading", "Loading…"));
+    }
+    if (open && on) return h(ErrorBoundary, null, h(NeedsYouView, { onClose: function () {
       window.history.replaceState(window.history.state, "", boardUrl(window.location.href));
       window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));  // as writeTaskLink
       setOpen(false);
     } }));
-    return h("div", { className: "flex flex-col gap-4" },
-      h("div", null, h(Button, { size: "sm", onClick: function () { setOpen(true); } },
-        tx(t, "needsYou.tab", "Needs you"))),
-      h(KanbanPage, null));
+    return h(KanbanPage, { config: config, onNeedsYou: on ? function () { setOpen(true); } : null });
   }
 
   // -------------------------------------------------------------------------
@@ -3282,14 +3538,15 @@
     }, []);
 
     useEffect(function () {
-      checkScrollable();
       const el = columnsRef.current;
       if (!el) return undefined;
       if (typeof ResizeObserver !== "undefined") {
+        // It reports once when it starts, after the browser's own layout: reading the width here would force one more.
         const observer = new ResizeObserver(checkScrollable);
         observer.observe(el);
         return function () { observer.disconnect(); };
       }
+      checkScrollable();
       window.addEventListener("resize", checkScrollable);
       return function () { window.removeEventListener("resize", checkScrollable); };
     }, [checkScrollable, props.board]);
@@ -3378,9 +3635,10 @@
       onDragEnd: handleDragEnd,
       onMouseDown: handleMouseDown,
     },
-      props.board.columns.map(function (col) {
+      props.board.columns.map(function (col, i) {
         return h(Column, {
           key: col.name,
+          offScreen: i * COLUMN_PX > window.innerWidth,
           column: col,
           boardMeta: props.boardMeta,
           laneByProfile: props.laneByProfile,
@@ -3462,6 +3720,50 @@
       });
     }, [props.column, props.laneByProfile]);
 
+    // A column starts with the cards that can be on the screen; the rest follow
+    // once those are painted.
+    const [started, setStarted] = useState(false);
+    useEffect(function () {
+      // A timer alone can fire before the frame that shows them; one set inside a frame cannot.
+      // A hidden tab draws no frames, so it does not wait for one.
+      let timer = null, frame = null;
+      const start = function () { timer = setTimeout(function () { setStarted(true); }, 0); };
+      if (document.hidden) start(); else frame = requestAnimationFrame(start);
+      return function () { clearTimeout(timer); if (frame !== null) cancelAnimationFrame(frame); };
+    }, []);
+
+    // Kept between renders: typing in the search box or opening a card must not
+    // go through every card of the board.
+    const { selectedIds, failedIds, draggingTaskId, toggleSelected, toggleRange, onOpen } = props;
+    const cards = useMemo(function () {
+      const draggingMany = draggingTaskId && selectedIds.size > 1 && selectedIds.has(draggingTaskId);
+      let left = started ? Infinity : props.offScreen ? 0 : FIRST_CARDS;
+      const draw = function (tasks) {
+        const shown = tasks.slice(0, left);
+        left -= shown.length;
+        return shown.map(function (tk, i) {
+          return h(TaskCard, {
+            key: tk.id, task: tk, first: i < FIRST_CARDS,
+            selected: selectedIds.has(tk.id),
+            failed: failedIds && failedIds.has(tk.id),
+            draggingSource: draggingMany && selectedIds.has(tk.id),
+            toggleSelected: toggleSelected,
+            toggleRange: toggleRange,
+            onOpen: onOpen,
+          });
+        });
+      };
+      return !lanes ? draw(props.column.tasks) : lanes.map(function (lane) {
+        return h("div", { key: lane.assignee, className: "hermes-kanban-lane" },
+          h("div", { className: "hermes-kanban-lane-head" },
+            h("span", { className: "hermes-kanban-lane-name" }, lane.assignee),
+            h("span", { className: "hermes-kanban-lane-count" }, lane.tasks.length),
+          ),
+          draw(lane.tasks),
+        );
+      });
+    }, [props.column, lanes, started, selectedIds, failedIds, draggingTaskId, toggleSelected, toggleRange, onOpen]);
+
     const colHelp = getColumnHelp(t, props.column.name);
     const colLabel = getColumnLabel(t, props.column.name);
     // ``total`` counts cards the server holds back (done column only).
@@ -3520,39 +3822,7 @@
       h("div", { className: "hermes-kanban-column-body" },
         props.column.tasks.length === 0
           ? h("div", { className: "hermes-kanban-empty" }, tx(t, "noTasks", "— no tasks —"))
-          : lanes
-            ? lanes.map(function (lane) {
-                return h("div", { key: lane.assignee, className: "hermes-kanban-lane" },
-                  h("div", { className: "hermes-kanban-lane-head" },
-                    h("span", { className: "hermes-kanban-lane-name" }, lane.assignee),
-                    h("span", { className: "hermes-kanban-lane-count" }, lane.tasks.length),
-                  ),
-                  lane.tasks.map(function (tk) {
-                    return h(TaskCard, {
-                      key: tk.id, task: tk,
-                      selected: props.selectedIds.has(tk.id),
-                      failed: props.failedIds && props.failedIds.has(tk.id),
-                      draggingTaskId: props.draggingTaskId,
-                      draggingSource: props.draggingTaskId && props.selectedIds.has(props.draggingTaskId) && props.selectedIds.size > 1 && props.selectedIds.has(tk.id),
-                      toggleSelected: props.toggleSelected,
-                      toggleRange: props.toggleRange,
-                      onOpen: props.onOpen,
-                    });
-                  }),
-                );
-              })
-            : props.column.tasks.map(function (tk) {
-                return h(TaskCard, {
-                  key: tk.id, task: tk,
-                  selected: props.selectedIds.has(tk.id),
-                  failed: props.failedIds && props.failedIds.has(tk.id),
-                  draggingTaskId: props.draggingTaskId,
-                  draggingSource: props.draggingTaskId && props.selectedIds.has(props.draggingTaskId) && props.selectedIds.size > 1 && props.selectedIds.has(tk.id),
-                  toggleSelected: props.toggleSelected,
-                  toggleRange: props.toggleRange,
-                  onOpen: props.onOpen,
-                });
-              }),
+          : cards,
         count > loaded ? h("button", {
           type: "button",
           className: "hermes-kanban-show-more",
@@ -3588,10 +3858,44 @@
     return "";
   }
 
+  // Cards within this distance of a column's visible part are drawn in full.
+  const NEAR_PX = 400;
+  // Cards at the top of a column that are on the page, in full, at its first paint: a screen of them.
+  const FIRST_CARDS = 5;
+  const COLUMN_PX = 292;  // a column's width and gap (style.css)
+  const nearObservers = new WeakMap();  // column body -> {observer, calls: Map(card element -> fn)}
+
+  // Calls ``fn`` once, when ``el`` comes near the visible part of its column.
+  function whenNear(el, fn) {
+    const body = el.closest(".hermes-kanban-column-body");
+    let near = nearObservers.get(body);
+    if (!near) {
+      near = { calls: new Map() };
+      near.observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) {
+          if (e.isIntersecting && near.calls.has(e.target)) near.calls.get(e.target)();
+        });
+      }, { root: body, rootMargin: `${NEAR_PX}px 0px` });
+      nearObservers.set(body, near);
+    }
+    near.calls.set(el, fn);
+    near.observer.observe(el);
+    return function () { near.calls.delete(el); near.observer.unobserve(el); };
+  }
+
+  // Every card is on the page as one focusable, draggable element with its id and
+  // title, so tabbing, dragging, multi-select and the browser's own find reach
+  // all of them. The other dozen elements of a card come when it nears the
+  // screen, and stay.
   function TaskCard(props) {
     const { t: i18n } = useI18n();
     const t = props.task;
     const cardRef = useRef(null);
+    const [drawn, setDrawn] = useState(props.first || typeof IntersectionObserver === "undefined");
+
+    useEffect(function () {
+      return drawn ? undefined : whenNear(cardRef.current, function () { setDrawn(true); });
+    }, [drawn]);
 
     useEffect(function () {
       return attachTouchDrag(cardRef.current, t.id);
@@ -3652,6 +3956,7 @@
         props.failed ? "hermes-kanban-card--failed" : "",
         props.draggingSource ? "hermes-kanban-card--dragging-source" : "",
         stalenessClass(t),
+        drawn ? "" : "hermes-kanban-card--undrawn",
       ),
       draggable: true,
       tabIndex: 0,
@@ -3661,7 +3966,7 @@
       onClick: handleClick,
       onKeyDown: handleKeyDown,
     },
-      h(Card, null,
+      !drawn ? `${t.id}\n${t.title || tx(i18n, "untitled", "(untitled)")}` : h(Card, null,
         h(CardContent, { className: "hermes-kanban-card-content" },
           h("div", { className: "hermes-kanban-card-row" },
             h("label", {

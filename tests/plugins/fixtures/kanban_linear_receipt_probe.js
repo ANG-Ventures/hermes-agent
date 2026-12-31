@@ -73,26 +73,30 @@ const i18n = null;
 
 // --- KanbanPage: createTask / performMoveTask / loadBoard ----------------------------------------------
 function page(board, routes) {
-  const s = { error: cell(null), notice: cell(null), boardData: cell(null), loading: cell(true) };
+  const s = { error: cell(null), loadError: cell(null), notice: cell(null), boardData: cell(null), loading: cell(true) };
   const SDK = { fetchJSON: fakeFetch(routes) };
   const env = {
     SDK, API, board, t: i18n, boardUrl: H.withBoard(API + "/board", board),
     boardUrlRef: { current: H.withBoard(API + "/board", board) }, viewerSession: null,
     selectedIds: new Set(), cursorRef: { current: 0 }, window: {},
     setError: s.error.set, setLinearNotice: s.notice.set, setBoardData: s.boardData.set, setLoading: s.loading.set,
+    setLoadError: s.loadError.set, setLoadedAt() {},
+    boardRequestRef: { current: null }, waitingRef: { current: [] }, copyRef: { current: { viewer: null, savedAt: {} } },
     loadBoardList: () => Promise.resolve(),
     tx: H.tx, withBoard: H.withBoard, linearSaveReceipt: H.linearSaveReceipt, linearReceiptText: H.linearReceiptText,
     parseApiErrorMessage: (e) => String(e && e.message || e),
   };
   const names = Object.keys(env);
   const make = (body) => new Function(...names, "loadBoard", "return (" + body + ");");
+  env.requestBoard = make(callback("requestBoard"))(...names.map((n) => env[n]), null);
+  names.push("requestBoard");
   const loadBoard = make(callback("loadBoard"))(...names.map((n) => env[n]), null);
   const createTask = make(callback("createTask"))(...names.map((n) => env[n]), loadBoard);
   const performMoveTask = make(callback("performMoveTask"))(...names.map((n) => env[n]), loadBoard);
   // What the page renders: the error line and, separately, the receipt banner for the shown board.
   const view = () => {
     const n = H.linearReceiptFor(s.notice.v, { board: board });
-    return { error: s.error.v, notice: n ? { status: n.status, text: H.linearReceiptText(i18n, { linear: n }) } : null };
+    return { error: s.error.v || s.loadError.v, notice: n ? { status: n.status, text: H.linearReceiptText(i18n, { linear: n }) } : null };
   };
   return { s, SDK, loadBoard, createTask, performMoveTask, view };
 }
