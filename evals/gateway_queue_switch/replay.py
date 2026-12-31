@@ -1,0 +1,243 @@
+"""Offline, text-free queue comparison. Run as python -m evals.gateway_queue_switch.replay."""
+import argparse
+import asyncio
+from collections import defaultdict
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+def read_day(lines, day):
+    """Arrival schedule, not an expected queue. Follow-up starts are clock ticks, not new inputs."""
+    records = []
+    for line in lines:
+        if not line.startswith(day + ' ') or 'inbox_disposition disposition=' not in line:
+            continue
+        fields = dict(re.findall(r'(\w+)=(\S+)', line.split('inbox_disposition ', 1)[1]))
+        if fields['platform'] in ('local', 'webhook', 'api_server'):
+            continue
+        at = datetime.strptime(line[:23], '%Y-%m-%d %H:%M:%S,%f')
+        at -= timedelta(seconds=float(fields.get('entered_ago_s', 0)))
+        records.append((at, fields['session'], fields['msg_id'], fields['disposition'], fields['path']))
+    sessions, seen, day_events = {}, set(), []
+    for at, key, mid, disposition, path in sorted(records, key=lambda row: row[0]):
+        chat = str(sessions.setdefault(key, len(sessions)))
+        tick = disposition == 'became-next-turn'
+        if mid != '-' and (chat, mid) in seen and not tick:
+            continue
+        if mid == '-':
+            mid = f'anonymous-{len(day_events)}'
+        action = 'start' if tick else 'busy'
+        if tick and (chat, mid) in seen:
+            action = 'advance'
+        elif path in ('steer', 'steer_command', 'steer_behind_queued'):
+            action = 'steer'
+        seen.add((chat, mid))
+        day_events.append([at.isoformat(), chat, mid, action])
+    return day_events
+
+
+def child(home, phase, events=(), memory=False):
+    config = f'records: {{turn_facts: "on"}}\ngateway: {{chat_queue_in_process: {str(memory).lower()}}}\ndisplay: {{busy_input_mode: steer}}\n'
+    (home / 'config.yaml').write_text(config)
+    (home / 'schedule').write_text(json.dumps(events))
+    env = {'HOME': str(home), 'HERMES_HOME': str(home), 'PATH': os.environ['PATH'],
+           'HERMES_DISABLE_LAZY_INSTALLS': '1', 'TELEGRAM_ALLOWED_USERS': 'fixture-user',
+           'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
+    run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
+                         env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=300)
+    assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop') else 0), (phase, run.returncode)
+    print(phase, (home / 'pid').read_text(), 'exit', run.returncode, flush=True)
+    if run.returncode == 0:
+        return json.loads((home / 'result').read_text())
+
+
+def compare(day):
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        return child(Path(a), 'day', day, True), child(Path(b), 'day', day)
+
+
+def differences(left, right):
+    def index(trace):
+        values = defaultdict(list)
+        for pos, group in enumerate(trace['turns']):
+            for mid in group:
+                values[mid, 'turns'].append((pos, group))
+        for field in ('verbs', 'held', 'refused', 'steered'):
+            for mid, value in trace[field]:
+                values[mid, field].append(value)
+        return values
+    a, b = index(left), index(right)
+    diff = defaultdict(set)
+    for mid, field in a.keys() | b.keys():
+        if a[mid, field] != b[mid, field]:
+            diff[mid].add(field)
+    return dict(diff)
+
+
+async def worker(home, phase):
+    from pytest import MonkeyPatch
+    from tests.gateway.test_chat_reply_order import _chat
+    from tests.waiting import async_wait_until
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_results import claimed_turn, execution_result
+    from gateway.run_runtime import recover_profile_native_sessions
+    from persistence.conversation.messages import NewMessage
+    from gateway import inbox_log
+
+    (home / 'pid').write_text(str(os.getpid()))
+    patch = MonkeyPatch()
+    chat = await _chat(patch)
+    runner, owner, adapter = chat.runner, chat.authority, chat.adapter
+    db = owner.persistence
+    events = json.loads((home / 'schedule').read_text())
+    ids = {f'item{i}x': row[2] for i, row in enumerate(events)}
+    trace = dict(turns=[], verbs=[], held=[], refused=[], steered=[], runs=[], sent=[])
+    gates = {}
+
+    def disposition(kind, key, event, **kwargs):
+        if kind in ('held', 'refused', 'steered'):
+            trace[kind].append([event.message_id, kind])
+    patch.setattr(inbox_log, 'log_disposition', disposition)
+
+    class Agent:
+        def steer(self, text, **kwargs):
+            return True
+
+        def interrupt(self, *args, **kwargs):
+            return True
+
+    async def turn(event, source, quick_key, run_generation):
+        await runner._mark_durable_active_turn(event, quick_key)
+        runner._session_state(quick_key).turn.agent = Agent()
+        trace['turns'].append([ids.get(token, token) for token in re.findall(r'item\d+x', event.text)])
+        if claimed_turn.get():
+            fact = db.turn_facts.get(claimed_turn.get()[0])
+            trace['runs'].append([event.text, fact.attempt, fact.turn_id, fact.resume_of])
+            if phase in ('cut', 'stop'):
+                db.messages.append(fact.session_id, NewMessage(role='user', content=event.text))
+                (home / 'original').write_text(json.dumps([fact.session_id, fact.turn_id]))
+        gate = asyncio.Event()
+        if phase in ('day', 'cut', 'stop'):
+            gates[source.chat_id] = gate
+            await gate.wait()
+        reply = 'reply to ' + event.text
+        if execution_result.get() is not None:
+            execution_result.get()['result'] = {'completed': True, 'final_response': reply, 'messages': []}
+        return reply
+    runner._handle_message_with_agent = turn
+
+    async def say(key, mid, text):
+        source = adapter.build_source(chat_id=key, chat_type='dm', user_id='fixture-user')
+        await asyncio.wait_for(adapter.handle_message(MessageEvent(text=text, source=source, message_id=mid)), 15)
+
+    async def settle(key):
+        def done():
+            return not adapter._active_sessions and not any(s.task and not s.task.done() for s in owner.sessions.values())
+        while True:
+            if key in gates:
+                gates.pop(key).set()
+            await async_wait_until(lambda: key in gates or done(), timeout=20, what='queue drain')
+            if key not in gates:
+                return
+
+    if phase == 'day':
+        import time
+        clock = [0.0]
+        patch.setattr(time, 'time', lambda: clock[0])
+        for key in dict.fromkeys(row[1] for row in events):
+            for i, (at, lane, mid, action) in enumerate(events):
+                if key != lane:
+                    continue
+                clock[0] = datetime.fromisoformat(at).timestamp()
+                if action == 'advance':
+                    continue
+                if action == 'start' or key not in gates:
+                    await settle(key)
+                    await say(key, mid, f'item{i}x')
+                    await async_wait_until(lambda: key in gates, timeout=15, what='turn entry')
+                else:
+                    before = len(adapter.sent)
+                    text = f'item{i}x' if action == 'steer' else f'/queue add item{i}x'
+                    await say(key, mid, text)
+                    if action != 'steer':
+                        await async_wait_until(lambda: len(adapter.sent) > before, timeout=10, what='queue ack')
+                        await say(key, 'list-' + str(i), '/queue list')
+                        trace['verbs'].append([mid, adapter.sent[before:]])
+            await settle(key)
+    elif phase in ('cut', 'stop'):
+        await say('42', 'first', 'first')
+        await async_wait_until(lambda: '42' in gates, timeout=15)
+        sid, _ = json.loads((home / 'original').read_text())
+        for i in range(5):
+            await say('42', str(i), f'/queue add item{i}x')
+        await async_wait_until(lambda: sum(r.status == 'queued' for r in db.admissions.list(session_id=sid)) == 5)
+        if phase == 'stop':
+            await say('42', 'stop', '/stop')
+            await async_wait_until(lambda: len(db.admissions.queue_hold(session_id=sid)) == 5)
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif phase == 'back':
+        assert runner.chat_queue_in_process
+        await say('42', 'back', 'back')
+        await async_wait_until(lambda: 'back' in adapter.replies, timeout=15)
+    else:
+        sid, original = json.loads((home / 'original').read_text())
+        await recover_profile_native_sessions(runner, owner)
+        await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
+        trace['hold'] = sorted(db.admissions.queue_hold(session_id=sid))
+        trace['pending'] = [r.request_id for r in db.admissions.list(session_id=sid)]
+        trace['cause'] = db.turn_facts.get(original).stop_cause
+    trace['sent'] = adapter.replies
+    (home / 'result').write_text(json.dumps(trace))
+    runner.session_store.close_all_db_handles()
+
+
+def drill(root):
+    for phase in ('cut', 'stop'):
+        home = root / phase
+        home.mkdir()
+        child(home, phase)
+        _, original = json.loads((home / 'original').read_text())
+        result = child(home, 'recover')
+        if phase == 'cut':
+            expected = ['first'] + [f'item{i}x' for i in range(5)]
+            assert result['sent'] == expected and not result['pending'], result
+            assert [r[0] for r in result['runs']] == expected
+            assert result['runs'][0][1::2] == [2, original]
+            assert child(home, 'back', memory=True)['sent'] == ['back']
+        else:
+            assert not result['runs'] and not result['sent'] and result['cause'] == 'user_stop', result
+            assert result['pending'] == result['hold'] == list('01234'), result
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--worker', help=argparse.SUPPRESS)
+    parser.add_argument('--drill', action='store_true')
+    parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
+    parser.add_argument('logs', nargs='*', type=Path)
+    args = parser.parse_args()
+    if args.worker:
+        asyncio.run(worker(Path.cwd(), args.worker))
+    elif args.drill:
+        with tempfile.TemporaryDirectory() as tmp:
+            drill(Path(tmp))
+        print('resume=1 queued=5 held=5 rollback=1')
+    else:
+        if not args.day or not args.logs:
+            parser.error('provide --day YYYY-MM-DD and gateway log files')
+        day = read_day((line for path in args.logs for line in path.read_text().splitlines()), args.day)
+        if not day:
+            parser.error('no native chat records')
+        a, b = compare(day)
+        delta = differences(a, b)
+        for mid, fields in sorted(delta.items()):
+            print('msg_id=', mid, *sorted(fields))
+        print(args.day, 'events', len(day), 'turns', len(a['turns']), len(b['turns']), 'differences', len(delta))
+        sys.exit(bool(delta))
