@@ -181,7 +181,7 @@ class RelayMediaClient:
                 "User-Agent": _MEDIA_USER_AGENT,
                 "Authorization": f"Bearer {bearer}",
                 "Content-Type": content_type,
-                "X-Media-Filename": name,
+                "X-Media-Filename": _filename_to_header(name),
             }
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
@@ -289,6 +289,30 @@ class RelayMediaClient:
         return await asyncio.get_running_loop().run_in_executor(None, _get)
 
 
+def _filename_to_header(name: str) -> str:
+    """*name* as an ``X-Media-Filename`` value ``http.client`` can send: it writes latin-1 only.
+
+    A latin-1 name keeps the bytes every deployed connector already gets; any other goes as UTF-8."""
+    try:
+        name.encode("latin-1")
+    except UnicodeEncodeError:
+        return name.encode("utf-8", "replace").decode("latin-1")
+    return name
+
+
+def filename_from_header(value: Optional[str]) -> str:
+    """The name in an ``X-Media-Filename`` header as aiohttp hands it over; ``""`` if none is usable.
+
+    aiohttp reads headers as UTF-8 and leaves a latin-1 name's bytes as lone surrogates, which macOS refuses
+    in a path (Errno 92)."""
+    raw = (value or "").encode("utf-8", "surrogateescape")
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        name = raw.decode("latin-1")
+    return clean_attachment_filename(name)
+
+
 def _content_disposition_filename(header: str) -> str:
     """The filename a ``Content-Disposition`` header names, cleaned for display; ``""`` if none.
 
@@ -313,4 +337,4 @@ def _content_disposition_filename(header: str) -> str:
     return clean_attachment_filename(extended or plain)
 
 
-__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "media_base_url"]
+__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "filename_from_header", "media_base_url"]

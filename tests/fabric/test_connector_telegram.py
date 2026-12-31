@@ -959,6 +959,8 @@ ACTIONS = {
     "thread_create": lambda one, _: one.create_handoff_thread("-1005", "a new topic"),
     "image": lambda one, folder: _file(one, folder, "chart.jpg", "send_image_file"),
     "document": lambda one, folder: _file(one, folder, "x.bin", "send_document"),
+    "document-accented": lambda one, folder: _file(one, folder, "Résumé.pdf", "send_document"),
+    "document-non-latin": lambda one, folder: _file(one, folder, "履歴書.pdf", "send_document"),
 }
 
 

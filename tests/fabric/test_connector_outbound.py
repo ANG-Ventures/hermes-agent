@@ -342,6 +342,13 @@ async def test_an_upload_needs_the_hosts_secret_and_a_size_the_contract_allows(s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Résumé.mp4", "履歴書.mp4"])
+async def test_an_uploaded_file_keeps_its_name_in_any_script(name, held, host, tmp_path):
+    await _file(host, "send_video", name, folder=tmp_path)
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[(name, name.encode())]]
+
+
+@pytest.mark.asyncio
 async def test_a_sent_file_is_not_kept(server, host, tmp_path):
     await _file(host, "send_document", "a.pdf", folder=tmp_path)
     assert list(server.out._uploads.iterdir()) == []
