@@ -160,8 +160,11 @@ def session_owned_by_profile(config: Any, profile: Optional[str], session_id: An
 async def offer(adapter: Any, event: Any) -> bool:
     """Hand *event* to the adapter; whether it was accepted. ``WakeRefused``: the chat is alive, its saved queue
     refused the wake, and the caller keeps it."""
+    from gateway import kanban_wake_window
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     event._gateway_accepted = False
+    if await kanban_wake_window.take(adapter, event):
+        return True
     try:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:
@@ -183,6 +186,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
         raise WakeRefused("gateway is draining; retry after restart", reason="runtime_draining")
     if not await offer(adapter, event):
         raise WakeNotAccepted()
+    if getattr(event, "_in_wake_window", False):
+        return  # on disk: a drain that begins now sends it after the boot
     # handle_message can await before it claims or queues the event (Telegram topic recovery, the
     # busy handler's profile scope). A drain seen here dooms the stored event: the drain gate refuses
     # a claimed turn and the pending discard drops a queued follow-up. Refuse it so the producer
