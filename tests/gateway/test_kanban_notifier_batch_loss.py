@@ -509,3 +509,23 @@ def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch, raises
     monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
     _run_ticks(monkeypatch, Chat(fail=fail), 1)
     assert seen == [None]
+
+
+def test_a_wake_the_chats_queue_refuses_keeps_the_subscription(one_board, monkeypatch):
+    """t_2ee46d84: the chat is alive and its saved queue refuses the wake for longer than the notifier's 12 strikes."""
+    from persistence.core.errors import AuthorityRefusal
+
+    _card(("timed_out", {"limit_seconds": 60}), mode="wake")
+    refusals = [1] * 13
+
+    class Refusing(Chat):
+        async def handle_message(self, event):
+            if refusals:
+                refusals.pop()
+                raise AuthorityRefusal("stale_epoch")
+            await super().handle_message(event)
+
+    chat = Refusing()
+    _run_ticks(monkeypatch, chat, 15)
+    assert not refusals
+    assert len(chat.wakes) == 1

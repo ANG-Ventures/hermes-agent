@@ -165,7 +165,11 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # on the in-process queue spools it for the next boot instead (t_cff27691).
     if _runner_draining(adapter) and not _drain_spools_wake(adapter, event):
         raise WakeNotAccepted("gateway is draining; retry after restart", reason="runtime_draining")
-    await adapter.handle_message(event)
+    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+    try:
+        await adapter.handle_message(event)
+    except (AuthorityRefusal, *STORE_FAILURES) as exc:  # the chat is alive, its saved queue refused the wake
+        raise WakeNotAccepted(str(exc), reason=getattr(exc, "reason", None)) from exc
     if event._gateway_accepted is not True:
         raise WakeNotAccepted()
     # handle_message can await before it claims or queues the event (Telegram topic recovery, the

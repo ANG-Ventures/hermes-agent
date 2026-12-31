@@ -591,3 +591,20 @@ def test_without_facts_a_move_into_a_stopped_session_keeps_the_admission_order(q
     # CONTRACT: as before facts, the older moved row runs and the held one stays.
     assert queue.store.admissions.queue_hold(session_id=NEXT) == {"waiting"}
     assert queue.claim(NEXT).request_id == "moved"
+
+
+def test_a_wake_whose_merge_fails_leaves_the_waiting_one_queued(queue):
+    def admit(request_id, merge):
+        return queue.store.admissions.admit_wake(
+            epoch=queue.epoch, principal_id=PRINCIPAL, session_id=SESSION, request_id=request_id,
+            payload={"text": request_id}, facts=_card("card:K"), gate=None, hold_result=AdmissionHold(), merge=merge)
+
+    admit("b", lambda payload, previous: payload)
+    before = queue.pending()
+    with pytest.raises(ZeroDivisionError):
+        admit("c", lambda payload, previous: 1 / 0)
+    assert queue.pending() == before
+    # CONTRACT: the retry is a new admission, so it merges.
+    row, created = admit("c", lambda payload, previous: {"text": previous["text"] + payload["text"]})
+    assert created and row.payload == {"text": "bc"}
+    assert [r.request_id for r in queue.pending()] == ["c"]

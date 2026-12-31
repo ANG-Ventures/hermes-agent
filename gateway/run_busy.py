@@ -189,13 +189,26 @@ def _with_folded_note(text: str, kinds: list[str]) -> str:
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
 
 
+def _keep_envelope(payload, previous):
+    """A page that only annotates a waiting notice runs as that notice: its destination and category."""
+    new, old = payload['native_text_v1'], previous['native_text_v1']
+    payload['native_text_v1'] = {**old, 'event': new['event'], 'automation': {
+        **old['automation'], 'identity': new['automation']['identity']}}
+
+
 def _merge_wake(event, payload, previous, *, digest):
     # The store calls this under its writer lock with ONLY a still-queued predecessor.
+    page = _is_deadman_wake(event)
     if digest:
         payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
         item = _new_wake_digest(event)
         if previous:
             item._wake_digest = previous['wake_digest']
+            if page:
+                _keep_envelope(payload, previous)
+            elif 'notification_category' not in previous['native_text_v1']['automation']:
+                # A diagnostic turn's reply may be muted whole: one result makes the digest a result.
+                payload['native_text_v1']['automation'].pop('notification_category', None)
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
     else:
@@ -203,21 +216,24 @@ def _merge_wake(event, payload, previous, *, digest):
         payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
         if previous:
             old = previous['notice_kind']
-            page = _is_deadman_wake(event)
             kinds = [*previous['wake_kinds'], kind if page else old]
             if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
+                _keep_envelope(payload, previous)
                 payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
                                wake_freshness=previous.get('wake_freshness', {}))
             payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
     return payload
 
 
-async def admit_busy_wake(authority, key, event, adapter):
+async def admit_busy_wake(authority, key, event, adapter) -> bool:
+    """Save a labelled wake for the running chat. False: the route has no committed message whose sender it
+    can run as (``admit_route_wake``'s rule), nothing was written and the caller keeps the adapter queue."""
     from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
     from gateway import session_queue_hold
     from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
-    from gateway.session_authority import admission_row
+    from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionRef
+    from gateway.session_envelope import restore_native_source
     from gateway.session_runtime_workers import tracked_write
     from persistence.authority.admissions import AdmissionFacts, AdmissionHold
     from persistence.core.errors import AuthorityRefusal
@@ -231,14 +247,23 @@ async def admit_busy_wake(authority, key, event, adapter):
                                  'requester_user_id') if k in meta}
     route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
     snapshot = dataclasses.replace(event, metadata=route)
-    payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
+    try:
+        payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
+    except AuthorityRefusal as exc:
+        if exc.reason != 'not_found':
+            raise
+        return False
     markers = {k: meta[k] for k in ('kanban_wake_cards', 'kanban_wake_obligations') if k in meta}
+    if meta.get('kanban_owner_wake'):  # a drop at the turn's route check pages by these two
+        markers.update({k: meta[k] for k in ('kanban_owner_wake', 'card_id') if k in meta})
     if markers:
         payload['wake_freshness'] = mask_card_numbers_deep(markers)
     ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
-    if (entry.session_key != key or ref.session_id not in authority.sessions
+    if (entry.session_key != key
             or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
         raise AuthorityRefusal('admission_conflict')
+    # As in admit_automation: after /new nothing but wakes may have reached the fresh session yet.
+    authority.sessions.setdefault(ref.session_id, LiveSession(restore_native_source(payload, runner), key))
     decision = AdmissionHold()
     import hashlib
     binding = hashlib.sha256(json.dumps(_wake_binding(event)).encode()).hexdigest()
@@ -246,13 +271,18 @@ async def admit_busy_wake(authority, key, event, adapter):
 
     def write():
         def admit(digest):
-            name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
-            facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
-            def select(lookup):
+            # As in _coalesce_card_wake, one slot per card whatever its binding: the owner wake is pinned
+            # to its session, the notifier's wake and the deadman's page for the same card are not.
+            own = 'digest:' + binding
+            facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind,
+                                   own if digest else (f'card:{card}' if card else None))
+            def select(saved):
                 nonlocal digest
-                saved = lookup('digest:' + binding) if card else None
-                digest = bool(saved and card in saved['wake_digest']['cards'])
-                return AdmissionFacts('wake', 'digest', 'digest:' + binding) if digest else facts
+                named = next((name for name, old in saved.items() if card and 'wake_digest' in old
+                              and card in old['wake_digest']['cards']
+                              and (name == own or _is_deadman_wake(event))), None)
+                digest = named is not None
+                return AdmissionFacts('wake', 'digest', named) if digest else facts
 
             row, _ = authority.persistence.admissions.admit_wake(
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
@@ -274,6 +304,7 @@ async def admit_busy_wake(authority, key, event, adapter):
 
     await tracked_write(authority, write, then=committed, ordered=True,
                         after=functools.partial(authority._schedule_admitted, ref))
+    return True
 
 
 def _render_wake_digest(state: dict) -> str:

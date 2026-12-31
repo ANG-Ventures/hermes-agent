@@ -536,8 +536,8 @@ class AdmissionRepository(Protocol):
                    hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
         """Admit a wake, merging the previous queued payload for its key inside the write.
 
-        Before the cap check, optional ``select(lookup)`` chooses the facts for this attempt;
-        ``lookup(key)`` reads the still-queued payload for that key in the same session.
+        Before the cap check, optional ``select(saved)`` chooses the facts for this attempt; ``saved``
+        maps each coalesce key still queued in the same session to its payload, in queue order.
         """
         ...
 

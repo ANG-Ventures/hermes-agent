@@ -185,10 +185,11 @@ class AdmissionWritesMixin:
         state = self._state()
         with state.guarded():
             if select is not None:
-                pending = queued_rows(self._tables(), state.snapshot, session_id)
-                saved = state.snapshot['admissions']
-                facts = select(lambda key: next((rows.encode(saved[r.admission_id]['payload']) for r in pending
-                                                 if r.coalesce_key == key), None))
+                saved = {}
+                for r in queued_rows(self._tables(), state.snapshot, session_id):
+                    if r.coalesce_key is not None and r.coalesce_key not in saved:
+                        saved[r.coalesce_key] = rows.encode(state.snapshot['admissions'][r.admission_id]['payload'])
+                facts = select(saved)
             row, created = self.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
                                       request_id=request_id, payload=payload, gate=gate, facts=facts,
                                       hold_result=hold_result)

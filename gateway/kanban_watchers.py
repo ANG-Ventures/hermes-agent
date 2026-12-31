@@ -63,6 +63,7 @@ from gateway.routing_identity import (
     effective_routing_lane,
     routing_key_carries_identity,
 )
+from gateway.wake import WakeNotAccepted
 
 
 class _WakeRoutingIdentity(NamedTuple):
@@ -3377,10 +3378,14 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
-                            except _alh.HomeLeased:
-                                from hermes_cli import kanban_wakes
-                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
-                                                        refs=list(d["held"].values()), unattempted=True)
+                            except (_alh.HomeLeased, WakeNotAccepted) as _refused:
+                                # Nothing was sent and the chat is alive (another delivery owns its home, its
+                                # queue refused the wake): the next tick asks again, no strike on the subscription.
+                                logger.info("kanban notifier: wake for %s not taken, kept: %s", sub["task_id"], _refused)
+                                if d.get("held"):
+                                    from hermes_cli import kanban_wakes
+                                    await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
+                                                            refs=list(d["held"].values()), unattempted=True)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:

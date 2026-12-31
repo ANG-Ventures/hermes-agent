@@ -8,7 +8,7 @@ from tests.gateway.test_obligation_wake_freshness import decisions  # noqa: F401
 
 
 @asynccontextmanager
-async def chat(monkeypatch, in_process):
+async def chat(monkeypatch, in_process, **where):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
@@ -27,7 +27,7 @@ async def chat(monkeypatch, in_process):
     runner.adapters = {Platform.DISCORD: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     runner._wire_adapter_handlers(adapter)
-    source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
+    source = adapter.build_source(**{'chat_id': '42', 'chat_type': 'dm', 'user_id': '42', **where})
 
     # Turn A is running; follow-up B is committed to the durable FIFO behind it.
     follow_up = MessageEvent(text='B', source=source, message_id='B')
@@ -315,3 +315,181 @@ async def test_folded_obligation_rechecks_saved_text(monkeypatch, mixed, decisio
         assert boards == ['default'] * (2 if mixed else 1)
         expected, _ = fresh.obligation_wake(_text(ids[1:] if mixed else ids[:1]), now=100)
         assert results == [(not mixed, expected + '\n\n[1 earlier notice for this card: kanban]')]
+
+
+def saved_wakes(authority, owner):
+    return [r for r in authority.persistence.admissions.list(session_id=owner) if r.author_kind == 'wake']
+
+
+def busy(runner, adapter, key):
+    """The chat's own turn is running; returns its session-store entry."""
+    adapter._active_sessions[key] = asyncio.Event()
+    adapter._session_tasks[key] = asyncio.current_task()
+    return runner.session_store.lookup_by_session_key(key)
+
+
+@pytest.mark.asyncio
+async def test_owner_wake_is_saved_and_folds_with_the_notifiers(monkeypatch):
+    """Prism 4c844f1be4c7 / 1db2bb0da83b: the owner-wake producer sets its own marker, not deliver_wake's."""
+    from gateway import kanban_owner_wake, queue_mgmt
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress import execute_admission
+    from gateway.wake import deliver_wake
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        entry = busy(runner, adapter, key)
+        await deliver_wake(adapter, text='notifier', source=entry.origin, wake_kind='kanban',
+                           metadata={'card_id': 't_00000001'})
+        card = {'board': 'default', 'task_id': 't_00000001', 'items': []}
+        assert await kanban_owner_wake.deliver_turn(runner, entry, 'owner', [card])
+        assert not queue_mgmt.active_items(runner, key, adapter)
+        row, = saved_wakes(authority, owner)
+        assert row.payload['text'].startswith('owner\n\n[1 earlier notice for this card: ')
+        assert 'owner' in await send('/queue list')
+
+        # A drop at the turn's route check pages only for an event still marked as an owner wake.
+        await send('/queue clear')
+        runner._session_state(key).turn.agent = None
+        seen = []
+
+        async def dequeue(event):
+            await queue_mgmt.gate_stopped_event(runner, key, event, adapter)
+            seen.append((event.metadata.get('kanban_owner_wake'), event.metadata.get('card_id')))
+
+        monkeypatch.setattr(runner, '_handle_message', dequeue)
+        ref = SessionRef(authority.profile_id, owner)
+        claimed, _ = await authority._claim_next(ref, authority.sessions[owner])
+        await execute_admission(authority, ref, claimed)
+        assert seen == [(True, 't_00000001')]
+
+
+@pytest.mark.asyncio
+async def test_wake_without_a_saved_person_keeps_the_adapter_queue(monkeypatch):
+    """Prism fabec4228b04: a shared thread after /new has no committed message to borrow a sender from."""
+    from gateway import queue_mgmt
+    from gateway.wake import deliver_wake
+
+    async with chat(monkeypatch, False, chat_type='thread', chat_id='42', thread_id='43') as (
+            runner, adapter, authority, owner, key, send):
+        runner.session_store.reset_session(key)
+        entry = busy(runner, adapter, key)
+        await deliver_wake(adapter, text='card', source=entry.origin, wake_kind='kanban',
+                           metadata={'card_id': 't_00000001'})
+        assert [e.text for e in queue_mgmt.active_items(runner, key, adapter)] == ['card']
+        assert 'card' in await send('/queue list')
+
+
+@pytest.mark.asyncio
+async def test_first_busy_wake_after_new_is_saved(monkeypatch):
+    """A direct chat borrows its predecessor's sender, but no message has opened the fresh session yet."""
+    from gateway.wake import deliver_wake
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        fresh = runner.session_store.reset_session(key).session_id
+        entry = busy(runner, adapter, key)
+        await deliver_wake(adapter, text='card', source=entry.origin, wake_kind='kanban',
+                           metadata={'card_id': 't_00000001'})
+        assert [r.payload['text'] for r in saved_wakes(authority, fresh)] == ['card']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['refusal', 'store'])
+async def test_refused_busy_wake_is_not_a_dead_chat(monkeypatch, failure):
+    """Prism fabec4228b04: the notifier drops a subscription after 12 errors that are not WakeNotAccepted."""
+    from gateway import kanban_owner_wake
+    from gateway.wake import WakeNotAccepted, deliver_wake
+    from persistence.core.errors import AuthorityRefusal, StoreUnavailable
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        entry = busy(runner, adapter, key)
+        error = AuthorityRefusal('stale_epoch') if failure == 'refusal' else StoreUnavailable('locked')
+
+        def refuse(self, **kwargs):
+            raise error
+
+        monkeypatch.setattr(type(authority.persistence.admissions), 'admit_wake', refuse)
+        with pytest.raises(WakeNotAccepted) as caught:
+            await deliver_wake(adapter, text='card', source=entry.origin, wake_kind='kanban',
+                               metadata={'card_id': 't_00000001'})
+        assert caught.value.reason == ('stale_epoch' if failure == 'refusal' else None)
+        # The owner-wake producer reads False as "not taken" and keeps the card and its claim.
+        assert not await kanban_owner_wake.deliver_turn(runner, entry, 'owner', [])
+
+
+def category(row):
+    return row.payload['native_text_v1']['automation'].get('notification_category', 'result')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kinds, expected', [
+    (['result', 'diagnostic'], 'result'), (['diagnostic', 'result'], 'result'),
+    (['diagnostic', 'diagnostic'], 'diagnostic')])
+async def test_digest_with_a_result_is_never_muted(monkeypatch, kinds, expected):
+    """Prism c4dfe06907e9: a diagnostic reply is suppressed whole in a chat that hides warnings."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        for n, kind in enumerate(kinds, 8):
+            await wake(send, kind, f't_{n:08x}', notification_category=kind)
+        digest, = [r for r in saved_wakes(authority, owner) if 'wake_digest' in r.payload]
+        assert category(digest) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('waiting, page', [('result', 'diagnostic'), ('diagnostic', 'result')])
+async def test_deadman_page_keeps_the_waiting_notices_category(monkeypatch, waiting, page):
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        await wake(send, 'notice', 't_00000001', notification_category=waiting)
+        await wake(send, 'page', 't_00000001', wake_name='kanban review deadman', notification_category=page)
+        row, = saved_wakes(authority, owner)
+        assert row.payload['text'].startswith('notice') and category(row) == waiting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_unpinned_deadman_page_joins_the_pinned_wake(monkeypatch, digest):
+    """Prism 01db92445018: the control page carries no gateway_session_* binding."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        before = len(saved_wakes(authority, owner))
+        await wake(send, 'pinned', 't_00000009', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, 'page', 't_00000009', wake_name='kanban review deadman')
+        rows = saved_wakes(authority, owner)
+        assert len(rows) == before + 1
+        assert 'pinned' in rows[-1].payload['text'] and 'review deadman' in rows[-1].payload['text']
+        assert ('wake_digest' in rows[-1].payload) == digest
+
+
+@pytest.mark.asyncio
+async def test_commands_reach_what_stop_holds(monkeypatch):
+    """Prism 5252738ef997: /stop still puts an unread steer in the held store."""
+    from agent.i18n import t
+    from gateway import queue_mgmt
+    from gateway.platforms.event import MessageEvent
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        source = authority.sessions[owner].source
+
+        def hold(*texts):
+            for text in texts:
+                assert queue_mgmt.hold_leftover_steer(runner, key, MessageEvent(text=text, source=source))
+
+        def texts():
+            return ([e.text for e in queue_mgmt.held_list(runner, key)],
+                    [r.payload['text'] for r in authority.persistence.admissions.list(session_id=owner)])
+
+        hold('steer 1', 'steer 2')
+        listing = await send('/queue list')
+        assert '1. steer 1\n2. steer 2\n3. B' in listing and t('gateway.queue.still_held', count=2) in listing
+        await send('/queue edit 1 edited')
+        await send('/queue move 1 2')
+        assert texts() == (['steer 2', 'edited'], ['B'])
+        assert await send('/queue move 3 1') == t('gateway.queue.move_out_of_range', size=3)
+        await send('/queue rm 1')
+        await send('/queue edit 2 B2')
+        assert texts() == (['edited'], ['B2'])
+        assert await send('/queue rm 2') == t('gateway.queue.removed', index=2, preview='B2')
+        assert await send('/queue clear') == t('gateway.queue.cleared_one', count=1)
+        assert texts() == ([], [])
+        assert await send('/queue list') == t('gateway.queue.empty')
