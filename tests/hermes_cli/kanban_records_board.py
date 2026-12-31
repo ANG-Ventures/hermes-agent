@@ -5,7 +5,9 @@ The pinned names are written out here, not read from the code under test: a rena
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 D1_TABLES = {
     "card_prs": "id task_id repo number role source base_ref run_id created_at ended_at end_reason",
@@ -54,6 +56,13 @@ def isolate(tmp_path: Path, monkeypatch) -> Path:
 def switch(home: Path, **modes: str) -> None:
     lines = "".join(f"  {name}: '{mode}'\n" for name, mode in modes.items())
     (home / "config.yaml").write_text(f"records:\n{lines}", encoding="utf-8")
+
+
+@contextmanager
+def older_build():
+    """Comments written inside are left as a build before the stamps left them."""
+    with patch("hermes_cli.kanban_actors.stamp_comment"):
+        yield
 
 
 def columns(conn: sqlite3.Connection, table: str) -> list:
