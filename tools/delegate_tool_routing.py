@@ -97,10 +97,18 @@ def unrouted_refusal(durable_spec):
     return None
 
 
+def start_fallback_reason(child):
+    """Why the child was built on a fallback, not its own route: its credentials did not resolve at spawn, or its
+    constructor left the route. The fallback is then its home route (each turn's restore reinstalls it and clears
+    ``_fallback_activated``), so only this says another model answers. ``""`` when it started on its own route."""
+    reasons = (getattr(child, name, None) for name in ("_spawn_fallback_reason", "_init_fallback_reason"))
+    return next((reason for reason in reasons if isinstance(reason, str) and reason), "")
+
+
 def persist_task_route(child, creds, routing_cfg, *, source):
     """``(parent_route, credential_ref)`` of one task: its route, and where a unit finds the key for it."""
     route = persist_route(child)
-    if isinstance(reason := getattr(child, "_spawn_fallback_reason", None), str) and reason:
+    if reason := start_fallback_reason(child):
         route["fallback_reason"] = reason  # the route is the backup's: only this says it is one
     if source != "live-parent":
         if routing_cfg.get("base_url"):

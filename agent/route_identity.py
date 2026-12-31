@@ -250,12 +250,18 @@ def compute_now(agent: Any) -> Optional[Now]:
     overrides = getattr(agent, "request_overrides", None) or {}
     serving = RouteIdentity(model, _effort(getattr(agent, "reasoning_config", None)),
                             normalize_tier(overrides.get("service_tier") or overrides.get("speed")))
+    # A voice turn lowers the live effort: the effort and route the turn began on are the ones it saved.
+    voice = getattr(agent, "_voice_route_state", None)
+    if isinstance(voice, dict):
+        own_effort, on_fallback = _effort(voice.get("reasoning_config")), voice.get("on_fallback")
+    else:
+        own_effort, on_fallback = serving.effort, getattr(agent, "_fallback_activated", False)
     if "reasoning_config" in rt:
         intended_effort = _effort(rt["reasoning_config"])
-    elif getattr(agent, "_fallback_activated", False) is True:
-        intended_effort = getattr(agent, "_route_primary_effort", serving.effort)
+    elif on_fallback is True:
+        intended_effort = getattr(agent, "_route_primary_effort", own_effort)
     else:  # on the primary: what it serves IS the intended effort; remember it for a later fallback
-        intended_effort = agent._route_primary_effort = serving.effort
+        intended_effort = agent._route_primary_effort = own_effort
     intended = RouteIdentity(str(rt.get("model") or model), intended_effort,
                              normalize_tier(getattr(agent, "service_tier", None)))
     return Now(intended, serving)

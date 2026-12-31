@@ -28,6 +28,7 @@ from agent.subagents.registry import (
 from agent.subagents.results import (
     _extract_output_tail, _looks_like_error_output, _stringify_tool_content, _summarize_tool_arguments,
 )
+from tools.delegate_tool_routing import start_fallback_reason
 from tools.terminal_tool import set_approval_callback
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -122,8 +123,7 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
     provider that took over shows (``fallback_activated``, with ``fallback_reason``). None for the default backend's
     unlabelled route, unless a fallback took over: the parent must learn that another model answered."""
     route = getattr(child, "_delegate_route", None)
-    on_fallback = (getattr(child, "_fallback_activated", False) is True
-                   or bool(_str_or_none(getattr(child, "_spawn_fallback_reason", None))))
+    on_fallback = getattr(child, "_fallback_activated", False) is True or bool(start_fallback_reason(child))
     if not isinstance(route, dict):
         if not on_fallback:
             return None
@@ -142,9 +142,8 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
 def _fallback_reason(child: Any) -> str:
     """Why the child left its own route: why it could not start on it, else the first switch of its walk (a later
     switch's reason is about a fallback, not the child's own model)."""
-    for name in ("_spawn_fallback_reason", "_init_fallback_reason"):
-        if reason := _str_or_none(getattr(child, name, None)):
-            return reason
+    if reason := start_fallback_reason(child):
+        return reason
     event = getattr(child, "_last_fallback_event", None)
     event = event if isinstance(event, dict) else {}
     first = event.get("first_hop") or event

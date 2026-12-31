@@ -853,3 +853,27 @@ def test_a_failover_during_a_voice_turn_keeps_its_own_reason():
     _run(agent, ladder)
     (note,) = ladder.ok()[0][2]
     assert "fell back to sonnet-5 (provider overloaded)" in note
+
+
+@pytest.mark.parametrize("effort_only_first", [True, False])
+def test_a_fresh_cli_agents_voice_turn_names_the_voice_note(effort_only_first):
+    """No gateway baseline and no effort in the start-up snapshot, as on the classic CLI."""
+    agent = _make_agent()
+    assert "reasoning_config" not in agent._primary_runtime
+    agent.reasoning_config = {"enabled": True, "effort": "high"}
+    ladder, history = Ladder(agent), None
+    if not effort_only_first:
+        history = _run(agent, ladder, text="typed")
+    agent._voice_turn_pending = True
+    history = _run(agent, ladder, history=history)
+    assert ladder.ok()[-1][2] == ["[Route note: effort high → none (voice note).]"]
+    _run(agent, ladder, text="typed", history=history)
+    assert ladder.ok()[-1][2] == ["[Route note: effort none → high (restored).]"]
+
+
+def test_a_failover_in_a_fresh_agents_first_voice_turn_still_knows_the_users_effort():
+    agent = _make_agent()
+    agent.reasoning_config = {"enabled": True, "effort": "high"}
+    agent._voice_route_state = {"reasoning_config": dict(agent.reasoning_config), "on_fallback": False}
+    agent.reasoning_config, agent._fallback_activated = {"enabled": False}, True
+    assert ri.compute_now(agent).intended.effort == "high"

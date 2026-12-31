@@ -256,8 +256,9 @@ def test_a_child_built_on_a_backup_reports_why_its_own_provider_was_left(labelle
 
 
 @pytest.mark.parametrize("at_dispatch, in_unit, reported", [
-    ("its login expired or was revoked", None, "its login expired or was revoked"),
-    (None, "login failed", ""),  # the unit runs the recorded route, whatever its own second lookup met
+    ({"_spawn_fallback_reason": "its login expired or was revoked"}, None, "its login expired or was revoked"),
+    ({"_init_fallback_reason": "its client could not start"}, None, "its client could not start"),
+    ({}, "login failed", ""),  # the unit runs the recorded route, whatever its own second lookup met
 ])
 def test_a_background_unit_keeps_the_reason_recorded_at_dispatch(at_dispatch, in_unit, reported):
     """A unit in its own process rebuilds the child from the recorded route, which names only the backup."""
@@ -267,7 +268,7 @@ def test_a_background_unit_keeps_the_reason_recorded_at_dispatch(at_dispatch, in
     from tools.delegate_tool_routing import persist_task_route, recover_route_parent
 
     built = SimpleNamespace(model="m", provider="backup", api_mode="chat_completions", base_url="https://example.invalid/v1",
-                            _fallback_chain=[], request_overrides={}, _spawn_fallback_reason=at_dispatch)
+                            _fallback_chain=[], request_overrides={}, **at_dispatch)
     route, ref = persist_task_route(built, {}, {}, source="delegation-default")
     runtime = {"provider": "backup", "api_key": "k", "base_url": "https://example.invalid/v1"}
     with patch("gateway.run._resolve_runtime_agent_kwargs_for_provider", return_value=runtime):
