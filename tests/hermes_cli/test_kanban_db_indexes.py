@@ -232,14 +232,15 @@ def test_card_home_fields_reads_events_per_card(kanban_home, partial_index):
 
 
 @pytest.mark.parametrize("partial_index", [True, False], ids=["current-board", "no-partial-index"])
-def test_backfill_task_actors_reads_events_per_card(kanban_home, partial_index, monkeypatch):
-    monkeypatch.setattr(kb._actors, "load", lambda _path: kb._actors.FALLBACK)
+def test_task_actors_backfill_reads_events_per_card(kanban_home, partial_index, monkeypatch):
+    from hermes_cli import kanban_task_actors
+    monkeypatch.setattr(kb._actors, "current_registry", lambda: kb._actors.FALLBACK)
     with kb.connect_closing() as conn:
         if not partial_index:
             conn.execute("DROP INDEX idx_events_non_heartbeat")
-        sql = _captured(conn, lambda: kb.backfill_task_actors(conn), "FROM task_events")
-        steps = [s for s in _plan(conn, sql) if "task_events" in s]
-    assert len(steps) == 1 and steps[0].startswith("SEARCH") and "(task_id=?" in steps[0], steps
+        sql = _captured(conn, lambda: kanban_task_actors.backfill(conn), "FROM task_events")
+        steps = [s for s in _plan(conn, sql) if s.startswith(("SEARCH", "SCAN")) and not s.startswith("SCAN t")]
+    assert len(steps) == 2 and "(rowid=?)" in steps[0] and "(task_id=?" in steps[1], steps
 
 
 @pytest.mark.parametrize("partial_index", [True, False], ids=["current-board", "no-partial-index"])

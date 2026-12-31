@@ -299,9 +299,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
-                    "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),
-                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
-                    **wake_display_metadata(event), **inbound_record.display_metadata(event, self)},
+                    "gateway_input_owner": prepared.persistence_owner, **await inbound_record.turn_display(event, message_text, self, persisted_user_metadata_for_event),
+                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event), **wake_display_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
             )
@@ -812,15 +811,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # note rides there) so the remote reads the same transcript the local path would.
         api_messages: list[dict[str, Any]] = [{"role": "system", "content": context_prompt}] if context_prompt else []
         _api_text = self._proxy_history_text
-        api_messages += [
+        api_messages += await inbound_record.sent_history([
             {"role": msg.get("role"), "content": _api_text(msg)}
             for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)
-        ]
+        ], self, source)
         # The gateway's one-shot must-deliver notes (the /branch thread correction, voice-channel
         # state, onboarding) are consumed by the local TurnRunner only; a proxied turn forwards them
         # on the user message the same way (Prism f813c37414ba), persisting the sent bytes as the
         # row's ``api_content`` sidecar so later replays keep the correction.
         _turn_notes = "\n\n".join(self._consume_pending_turn_sidecar_notes(session_key)) if session_key else ""
+        message = await inbound_record.off_loop_if_long(message, self, source, inbound_record.row_content, message, self, source)  # two stores: the remote's, and the row below
         wire_message: Any = message
         if _turn_notes and isinstance(message, str):
             wire_message = f"{message}\n\n{_turn_notes}"
@@ -2299,9 +2299,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
                     sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
-                        **display_metadata_for_event(pending_event),
+                        **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
-                        **wake_display_metadata(pending_event), **inbound_record.display_metadata(pending_event),
+                        **wake_display_metadata(pending_event),
                         **(_leftover_steer_meta(result, pending) if pending_event is None else {})} or None,
                 )
         except asyncio.CancelledError:

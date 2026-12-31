@@ -640,8 +640,10 @@ cron:
 
 One-shot jobs, jobs with a finite `repeat` count (the interrupted run may be their last), and jobs whose failure lane is `local` are not rerouted.
 
-When a job runs on a fallback model instead of its own, the scheduler sends an
-alert (once per job, model switch and day). Set where those alerts go, with the
+When a job runs on a fallback model instead of its own, its output starts with one
+line that says which model answered instead of which, and why. A `[SILENT]` run stays
+silent. The scheduler also sends an alert (once per job, model switch and day) that
+names the job's own model and the one the run ended on. Set where those alerts go, with the
 same values as a job's `deliver` (except `inbox`):
 
 ```yaml
@@ -1500,6 +1502,7 @@ cron:
   script_runner:
     enabled: false   # only a YAML boolean true hands the script lane to the runner
     skew_drain_max_s: 7200   # after an update, wait this long for running scripts to finish; 0 = 120 s
+    parent: true   # false = no second runner during that wait; the gateway takes over after 240 s. Applies from the next update
 ```
 
 When an update changes code the runner has loaded, the runner starts no new script and only waits for its running ones to finish. A second runner starts at once on the new code and ticks the script jobs in the meantime. The gateway ticks them only if no new runner is working after 240 seconds. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.

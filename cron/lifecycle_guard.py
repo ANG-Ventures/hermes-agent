@@ -74,7 +74,7 @@ from approval.detection.bounded_scan import parse_python, scan_clock, scan_withi
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start, quotable_hit, quotes_only_secret_free
 
 logger = logging.getLogger(__name__)
 
@@ -2895,8 +2895,6 @@ def _targets_gateway_pid(
     return False
 
 
-
-
 _PROGRAM_VALUE_OPTION_RE = re.compile(
     r"(?:^|\s)(?:\+!|-c\b|-e\b|-x\b|-o\s|--to-command|--checkpoint-action|--exec\b|-exec\b|-execdir\b|"
     r"--pre\b|--pager\b|--compress-program|-I\s|-O\b|--ext-diff|--textconv|--filter\b|-S\b|--split-string)"
@@ -3181,9 +3179,9 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     return _describe_lifecycle_command_with_data_exemption(text) is not None
 
 
+@quotes_only_secret_free
 def _describe_direct_lifecycle_scan(command: str, quote_call: bool = True) -> Optional[str]:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit. Names the hit.
-
     ``quote_call=False`` leaves a launchctl call's arguments out: *command* is the text of a file the
     model's backend may not be able to read."""
     hit = _describe_lifecycle_command_with_data_exemption(command)
@@ -4377,12 +4375,14 @@ def _contains_unsafe_gateway_action(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
         rescan: bool = False, source: Optional[Path] = None, read_as_data: bool = False,
     ) -> bool:
-        return _contains_unsafe_gateway_action(
+        unsafe = _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, source=source,
             read_as_data=read_as_data, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
         )
+        budget.hit = budget.hit if source else quotable_hit(budget.hit, command)
+        return unsafe
 
     # Scripts are read from this host first, also for a remote backend whose model cannot see them.
     quote_call = depth == 0 or budget.local_reads
@@ -4412,7 +4412,7 @@ def _contains_unsafe_gateway_action(
             masked_body = body
         hit = _describe_direct_lifecycle_scan(masked_body, quote_call)
         if hit is not None:
-            budget.hit = budget.hit or hit + " (inside a python heredoc body)"
+            budget.hit = budget.hit or quotable_hit(hit + " (inside a python heredoc body)", command)
             return True
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an

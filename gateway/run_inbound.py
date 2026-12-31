@@ -395,7 +395,7 @@ class GatewayInboundMixin(
                     _recognized_cmd = _cmd_def.name if _cmd_def else retired_command(cmd)  # retired: not an answer
             response_text = "" if _recognized_cmd else (event.text or "").strip()
         if response_text:
-            err = self._hm_write_update_response(response_text)
+            err = self._hm_write_update_response(inbound_record.row_content(response_text, self, event.source))
             if err is not None:
                 logger.warning("Failed to write update response: %s", err)
                 return t("gateway.update.reply_failed", error=err)
@@ -2138,8 +2138,9 @@ class GatewayInboundMixin(
     def _post_stop_voice_content(self, event: MessageEvent, text: str) -> tuple[str, Optional[float]]:
         from agent.route_note_ingest import relabel_route_note_content
         _, persist_text, persist_ts = self._hmwa_apply_message_timestamp(event, text)
-        # E11: STT text is user-supplied and this row replays as history without build_turn_context.
-        return relabel_route_note_content(persist_text if persist_text is not None else text), persist_ts
+        # E11: STT text is user-supplied and this row replays as history without build_turn_context (nor its card mask).
+        content = relabel_route_note_content(persist_text if persist_text is not None else text)
+        return inbound_record.event_words(content, event, self), persist_ts
 
     async def _append_post_stop_voice_marker(
         self, event: MessageEvent, text: str, session_id: Optional[str], keyed: bool,
@@ -2151,7 +2152,7 @@ class GatewayInboundMixin(
             return None
         if not keyed:
             return None  # no key for an in-place upgrade: the note is appended once STT ends
-        await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+        await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
         logger.info("stt after /stop: chat=%s note persisted to session %s (no reply); transcript follows",
                     _STT_LOG_CHAT.get(), session_id)
         return await self.async_session_store.transcript_route(session_id)
@@ -2205,11 +2206,11 @@ class GatewayInboundMixin(
         if not session_id:
             return
         if not keyed:
-            await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+            await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
             logger.info("stt after /stop: chat=%s note persisted to session %s (no reply)",
                         _STT_LOG_CHAT.get(), session_id)
             return
-        content, _ = self._post_stop_voice_content(event, text)
+        content, _ = await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_content)
         if await self.async_session_store.upgrade_post_stop_voice_note(session_id, str(event.message_id), content):
             logger.info("stt after /stop: chat=%s note in session %s upgraded to transcript", _STT_LOG_CHAT.get(), session_id)
         else:

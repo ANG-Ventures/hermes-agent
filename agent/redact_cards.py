@@ -37,6 +37,8 @@ import logging
 import os
 import re
 import subprocess
+from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -157,7 +159,7 @@ def card_numbers(text: str, *, strict: bool = True) -> set[str]:
     return {_ascii_digits("".join(text[s:e] for s, e in groups)) for groups in _card_spans(text, strict=strict)}
 
 
-def _hide_numbers(text: str, numbers: Iterable[str]) -> str:
+def hide_numbers(text: str, numbers: Iterable[str]) -> str:
     """*text* with each of *numbers* masked to its last four wherever ``holds_only_masked`` would still see it."""
     masked: set = set()
     for ignored in ((), (_MENTION,), (_ESCAPED_DASH,), (_MENTION, _ESCAPED_DASH)):
@@ -325,7 +327,20 @@ def mask_alike(text: str, turn: str, *, numbers: Iterable[str] = (), all_values:
     marks it may be in *turn* only (a link's URL, a quoted message). ``all_values``: every labelled one. The same digits
     elsewhere (an order number) stay. Same length out as in, so equal words stay equal in every copy, unless
     ``json_quoting`` (``mask_card_numbers``)."""
-    text = _hide_numbers(mask_card_numbers(text, json_quoting=json_quoting), numbers)
+    own = mask_card_numbers(text, json_quoting=False)
+    masked = hide_numbers(_mask_beside(own, turn, all_values), numbers)   # last: a hidden CVC can stand inside a number
+    if not json_quoting:
+        return masked
+    if masked == own:
+        return mask_card_numbers(text)
+    at = {i for i, ch in enumerate(text) if masked[i] != ch}
+    spans = [(groups[0][0], groups[-1][1]) for groups in _card_spans(text, strict=True)] + _values(text)
+    spans += [m.span() for m in re.finditer(r"\d+", text) if not at.isdisjoint(range(*m.span()))]
+    return _json_quoted(text, at, spans)
+
+
+def _mask_beside(text: str, turn: str, all_values: bool) -> str:
+    """*text* without each labelled CVC/expiry the mask hides in *turn* (``mask_alike``). Same length out as in."""
     hidden = {_alnums(turn[start:end]) for start, end in _values(turn)}
     if not (hidden or all_values):
         return text
@@ -347,6 +362,33 @@ _MASKED_CARD = re.compile(rf"(?<![^\W_])X(?:(?:{_SEP})?X){{10,11}}(?:{_SEP})?\d{
 def holds_masked_card(text: str) -> bool:
     """Whether *text* shows a card number the mask already hid."""
     return bool(_MASKED_CARD.search(text))
+
+
+_QUOTING = re.compile(r'[\\"]')
+_LINE_ENDS = re.compile(r"[ \t]*[\r\n]\s*")
+
+
+def same_but_masked(one: str, other: str) -> bool:
+    """Whether two texts differ only in which of their numbers and labelled CVC/expiry values are hidden."""
+    bare = [_QUOTING.sub("", t) for t in (one, other)]   # the mask quotes a bare JSON number it hides
+    if len(bare[0]) != len(bare[1]) or any(a != b and "X" not in (a, b) for a, b in zip(*bare)):
+        return False
+    # A number over a line break is no number to the mask, unless the words around the text showed it whole.
+    hidden = [mask_alike(t, "", numbers=shown_numbers(t).union(*(card_numbers(_LINE_ENDS.sub(gap, t)) for gap in ("", " "))),
+                         all_values=True, json_quoting=True) for t in (one, other)]
+    return hidden[0] == hidden[1]
+
+
+def behind_card_mask(path: Path) -> Path:
+    """The file *path* names once the card mask hid a number in it: the one entry of its folder whose name differs only in
+    what the mask hides. *path* when there is none, or two."""
+    if "XXXX" not in path.name:
+        return path
+    try:
+        found = [entry for entry in os.listdir(path.parent) if entry != path.name and same_but_masked(entry, path.name)]
+    except OSError:
+        return path
+    return path.parent / found[0] if len(found) == 1 else path
 
 
 def shown_numbers(text: str) -> set[str]:
@@ -462,8 +504,11 @@ def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool =
     for vs, ve in found:
         masked.update(i for i in range(vs, ve) if text[i].isalnum())  # a spelled month too
         values.append((vs, ve))
-    if not json_quoting:
-        return _render(text, masked, {})
+    return _json_quoted(text, masked, values) if json_quoting else _render(text, masked, {})
+
+
+def _json_quoted(text: str, masked: set, values: List[Tuple[int, int]]) -> str:
+    """*text* with the characters at *masked* hidden, and each of the masked *values* that is a bare JSON number quoted."""
     # The inserted quote copies the key's closing quote with its backslashes, so a bare value inside a
     # JSON-encoded string (``\\"key\\":4000...``) gets ``\\"`` and the outer JSON stays valid too.
     quote_at = {}
@@ -503,7 +548,10 @@ def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool =
             continue
         tok = m.group()
         if "e" in tok or "E" in tok:
-            continue  # exponent form: the digit run is not a card
+            # Exponent form: its digits touch the letter, so they are no card here; only ``mask_alike`` asks for them.
+            if whole := re.match(r"-?(\d+)[eE]", tok):
+                numbers[(s + whole.start(1), s + whole.end(1))] = (s, e)
+            continue
         # The integer digits of the token, mapped to the whole token (leading minus, fraction part), so the
         # quotes go around all of it (item 8, t_110f649d).
         ds = s + (tok[0] == "-")
@@ -553,16 +601,16 @@ def _render(text: str, masked: set, quote_at: dict) -> str:
     return "".join(out)
 
 
-def mask_card_numbers_in_content(content: Any) -> Any:
-    """``mask_card_numbers`` over a message ``content``: a string, or a list of parts whose ``text`` is masked.
+def mask_card_numbers_in_content(content: Any, mask: Callable[[str], str] = mask_card_numbers) -> Any:
+    """*mask* over a message ``content``: a string, or a list of parts whose ``text`` is masked.
     Image parts and other shapes pass through unchanged. Returns the input object when nothing changed."""
     if isinstance(content, str):
-        return mask_card_numbers(content)
+        return mask(content)
     if isinstance(content, list):
         changed, parts = False, []
         for part in content:
             if isinstance(part, dict) and isinstance(part.get("text"), str):
-                masked = mask_card_numbers(part["text"])
+                masked = mask(part["text"])
                 if masked != part["text"]:
                     part, changed = {**part, "text": masked}, True
             parts.append(part)
@@ -697,6 +745,12 @@ def mask_user_message_content(content: Any) -> Any:
     """Inbound user-message entry point (``security.mask_card_numbers_user_messages``, default off)."""
     if content is None or not card_knob("mask_card_numbers_user_messages"):
         return content
+    # An admission masks the card in a voice note's caption before the note is transcribed: that card still marks a CVC.
+    texts = [content] if isinstance(content, str) else [
+        part["text"] for part in (content if isinstance(content, list) else ())
+        if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    if any(map(holds_masked_card, texts)):
+        return mask_card_numbers_in_content(content, partial(mask_alike, turn="", all_values=True, json_quoting=True))
     return mask_card_numbers_in_content(content)
 
 

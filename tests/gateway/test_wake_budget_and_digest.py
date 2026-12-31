@@ -96,7 +96,9 @@ async def test_three_kinds_for_one_card_leave_exactly_one_queued_item():
         assert len(queued) == 1, [e.text for e in queued]
         text = queued[0].text
         assert text.startswith(f"handoff for {card}"), text          # newest text first
-        assert text.endswith("[2 earlier notices for this card: review, boomerang]"), text
+        # t_649f0706: then the kinds it folded, then the child's read whole.
+        assert text.split("\n\n", 1)[1] == ("[2 earlier notices for this card: review, boomerang]\n\n"
+                                            f"--- {card}, the child's read:\n[boomerang-wake] child surfaced {card} read")
     finally:
         release.set()
         await adapter.disconnect()

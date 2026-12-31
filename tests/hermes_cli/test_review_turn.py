@@ -329,3 +329,71 @@ def test_declaring_the_projected_verdict_makes_it_the_operators(c):
     c.execute("UPDATE task_waits SET target='o/r#1' WHERE id=?", (wid,))
     assert kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one") == (wid,)
     assert [(w.id, w.source) for w in waits.open_waits(c, tid, scope="review")] == [(wid, "declared")]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("again", [None, "human:one", "human:two"])
+def test_send_back_while_off_ends_the_declared_verdict(c, home, again, linked):
+    """The send-back leaves from the reviewer's run, so no audit row says that the card left review."""
+    pr = {"pr_url": "https://github.com/ANG-Ventures/hermes-home/pull/11"} if linked else {}
+    tid = review(c, **pr)
+    old = waits.open_wait(c, tid, scope="review", kind="verdict", target="ANG-Ventures/hermes-home#11", on_actor="human:one")
+    waits.supersede_projected(c, tid, old)
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    rec.switch(home, waits="off", reviews="on", prs="shadow")
+    coverage = dict(lenses=dict.fromkeys(("contract", "execution", "mutation"), "done"),
+                    findings=1, items=["fix"], review_minutes=1, batch_id="n/a: one reader", head_sha="a" * 40)
+    ok, why = kb.request_changes(c, tid, reason="fix", claimer="reviewer", coverage=json.dumps(coverage))
+    assert ok, why
+    if again:
+        assert kb.claim_task(c, tid)
+        assert kb.request_review(c, tid, summary="again", reviewer=again, force=True)
+    rec.switch(home, waits="on", reviews="on", prs="shadow")
+    waits.reconcile(c, [tid])
+    if again:
+        new = turn(c, tid, "verdict", again)
+        assert new != old and waits.open_waits(c, tid, scope="review")[0].source != "declared"
+        waits.reconcile(c, [tid])
+        assert turn(c, tid, "verdict", again) == new
+        assert kb.claim_review_task(c, tid, expect_assignee=again)
+    else:
+        assert waits.card_turn(c, tid) is None
+
+
+@pytest.mark.parametrize("working", [False, True])
+def test_send_back_before_any_review_keeps_the_declared_verdict(c, working):
+    tid = kb.create_task(c, title="turn", assignee="builder")
+    if working:
+        assert kb.claim_task(c, tid)
+    wid, = kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    ok, how = kb.request_sendback(c, tid, payload={"source": "ci-red", "reason": "fix", "summary": "fix"})
+    assert (ok, how) == (True, "in_flight" if working else "requeued")
+    waits.reconcile(c, [tid])
+    assert [w.id for w in waits.open_waits(c, tid, scope="review")] == [wid]
+
+
+def test_send_back_before_the_first_review_does_not_end_it_when_it_parks(c):
+    tid = kb.create_task(c, title="turn", assignee="builder")
+    wid, = kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    ok, how = kb.request_sendback(c, tid, payload={"source": "ci-red", "reason": "fix", "summary": "fix"})
+    assert (ok, how) == (True, "requeued")
+    c.execute("UPDATE task_events SET created_at=created_at-30 WHERE kind='sendback'")
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="ready", reviewer="human:one", force=True)
+    assert kb.block_task(c, tid, kind="deferred", until=int(time.time()) + 600, reason="later")
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == "review"
+    waits.reconcile(c, [tid])
+    assert [(w.id, w.target) for w in waits.open_waits(c, tid, scope="review")] == [(wid, "o/r#1")]
+
+
+def test_send_back_after_a_demoted_review_ends_the_declared_verdict(c):
+    tid = review(c)
+    old, = kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    c.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))   # as a reopened parent leaves it
+    assert waits._was_reviewed(c, tid, 0) is False
+    ok, how = kb.request_sendback(c, tid, payload={"source": "ci-red", "reason": "fix", "summary": "fix"})
+    assert (ok, how) == (True, "requeued")
+    assert waits._was_reviewed(c, tid, 0) is True

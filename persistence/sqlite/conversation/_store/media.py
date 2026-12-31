@@ -23,13 +23,22 @@ def retire_media(conn, payload, request_id='', *, media_root):
                      (key, json.dumps(reference)))
 
 
-def retire_spillover(conn, message_id):
-    """Record the archives (spillover and prune originals) a doomed message points at, inside the
-    transaction that deletes it (the pointers vanish with the row), as durable candidates (#126351)."""
+def archives_named(conn, where, value):
+    """The archives (spillover and prune originals) that the messages picked by *where* point at."""
     from persistence.sqlite.conversation._store.rules import SPILLOVER_SQL_FILTER
     from session_rules.media import retirement_candidates_in_text
-    for content, api_content in conn.execute(
-            f"SELECT content, api_content FROM messages WHERE id=? AND {SPILLOVER_SQL_FILTER}", (message_id,)).fetchall():
-        conn.executemany('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
-                         [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in retirement_candidates_in_text(
-                             *(text for text in (content, api_content) if isinstance(text, str)))])  # not a damaged row's bytes
+    names = set()
+    for texts in conn.execute(f"SELECT content, api_content FROM messages WHERE {where} AND {SPILLOVER_SQL_FILTER}", (value,)):
+        names |= retirement_candidates_in_text(*(text for text in texts if isinstance(text, str)))  # not a damaged row's bytes
+    return names
+
+
+def note_archives(conn, names):
+    """Record them as durable candidates (#126351), inside the transaction that deletes the messages or says they are."""
+    conn.executemany('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
+                     [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in names])
+
+
+def retire_spillover(conn, message_id):
+    """For one doomed message: the pointers vanish with the row."""
+    note_archives(conn, archives_named(conn, "id=?", message_id))

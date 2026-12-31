@@ -35,6 +35,8 @@ def scrub_retained_stamps(job: dict) -> None:
     Stamps written before #155355 can hold raw credentials, and every run outcome rewrites
     jobs.json while keeping whichever of them it doesn't replace.
     """
-    for retained in (job.get("last_failure"), job.get("last_fire_error")):
+    failure = job.get("last_failure")
+    older = failure.get("older") if isinstance(failure, dict) else None
+    for retained in (failure, older, job.get("last_fire_error")):
         if isinstance(retained, dict) and retained.get("detail"):
             retained["detail"] = sanitize_persisted_error(str(retained["detail"]))

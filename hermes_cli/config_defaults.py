@@ -2225,14 +2225,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # prompt) when it is past due by at most this much; beyond it the job is removed and a loud
         # MISSED notice is delivered. 0 = the old 120s grace only. Default 6h.
         "oneshot_catchup_s": 21600,
-        # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the
-        # process home's config, the gateway hands each home's plain-script (no_agent) lane to the
-        # runner while the runner progresses, and ticks it itself otherwise. Only a YAML boolean
-        # true enables it. Off = the gateway ticks every lane, as before.
-        # skew_drain_max_s: after an update the runner starts no new script and restarts once the
-        # running ones have ended; past this many seconds it terminates them and re-runs each once.
-        # 0 = the old 120 s bound.
-        "script_runner": {"enabled": False, "skew_drain_max_s": 7200},
+        # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the process
+        # home's config, the gateway hands each home's plain-script (no_agent) lane to the runner while it
+        # progresses, and ticks it itself otherwise. Only a YAML boolean true enables it.
+        # skew_drain_max_s: after an update the runner starts no new script and restarts once the running
+        # ones have ended; past this many seconds it terminates them and re-runs each once. 0 = 120 s.
+        # parent: the next runner starts the moment one begins that wait. Only a YAML boolean false turns
+        # this off, from the next such wait on (hermes_cli/cron_runner_parent.py); the gateway fills in.
+        "script_runner": {"enabled": False, "skew_drain_max_s": 7200, "parent": True},
         "script_timeout_seconds": 3600,
         # Timeout (seconds) for SessionDB() init inside cron jobs: state.db open/migrate has no
         # timeout of its own against a wedged sqlite3.connect, and an unbounded hang wedges the
@@ -2759,6 +2759,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # free turn slots (max_inflight - active_turns); an unreadable
         # /health admits none (fail closed). false = off.
         "pool_relay_capacity": True,
+        # Start new worker cards on claude-duet while at least min_lapse_usd of Duet promo credit
+        # lapses within 24 h (hermes_cli/kanban_duet_credit.py, t_e57b78b9). enabled: false = off.
+        "duet_credit": {"enabled": False, "min_lapse_usd": 100},
         # t_c754f664: `kanban create` / `edit --body` refuse a requires: line naming words the
         # capability map does not define, and a ready card holding one wakes its home session
         # once after 30 min (hermes_cli/kanban_requires_words.py). false = both off.

@@ -12,8 +12,8 @@ import pytest
 
 from persistence import CompressionClosed, Conflict, ProfileScope, RetiredSessionError, RowVisibility
 from persistence.core.identity import MessageId, SessionId
-from persistence.conversation.messages import NewMessage, ReplaceMode, ReplaceResult, TranscriptRead, TranscriptRow, TranscriptView
-from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
+from persistence.conversation.messages import NewMessage, ReplaceMode, ReplaceResult, RowDisposition, TranscriptRead, TranscriptRow, TranscriptView
+from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession, SessionLineageKind
 from tests.contracts.conversation.test_messages import rewind_from, totals
 from tests.contracts._scopes import MEDIA_ROOT
 
@@ -295,8 +295,10 @@ def test_a_session_created_with_a_transcript_equals_a_create_and_a_copy(backend,
     fork(backend, scope_a, SOURCE, DEST)
     whole = SessionId("copy-whole")
 
-    assert store.sessions.create_with_transcript(NewSession(session_id=whole, source="cli"), copied) == whole
+    outcomes = store.sessions.create_with_transcript(NewSession(session_id=whole, source="cli"), copied).outcomes
 
+    assert [(o.id, o.message_uid, o.timestamp, o.disposition) for o in outcomes] == [
+        (r.id, r.message_uid, r.timestamp, RowDisposition.APPENDED) for r in _all(backend, scope_a, whole)]
     assert [_payload(r) for r in _all(backend, scope_a, whole)] == [_payload(r) for r in _all(backend, scope_a, DEST)]
     assert totals(backend, scope_a, whole) == totals(backend, scope_a, DEST)
     empty = SessionId("copy-empty")
@@ -316,3 +318,24 @@ def test_a_create_with_a_transcript_refuses_a_taken_or_retired_id(backend, scope
     with pytest.raises(RetiredSessionError) as refused:
         store.sessions.create_with_transcript(NewSession(session_id=SOURCE, source="cli"), [msg("other", 0)])
     assert refused.value.reason == "not_found" and store.sessions.get(SOURCE) is None
+
+
+def test_a_fork_of_a_parent_deleted_since_it_was_read_equals_one_made_before_the_delete(backend, scope_a):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(session_id=SOURCE, source="cli", cwd="/moved/to", git_repo_root="/moved"))
+    said = [msg("carry", 0), msg("reply", 1, role="assistant")]
+
+    def forked(name: str, **own: str) -> SessionId:
+        store.sessions.create_with_transcript(NewSession(
+            session_id=SessionId(name), source="cli", parent_session_id=SOURCE, lineage_kind=SessionLineageKind.BRANCH, **own),
+            said, parent_place=("/read/first", "/read"))
+        return SessionId(name)
+    elsewhere = {"cwd": "/own/sub", "git_repo_root": "/own"}
+    before, own_before = forked("copy-before"), forked("own-before", **elsewhere)
+    store.sessions.delete(SOURCE, media_root=MEDIA_ROOT)
+    after, own_after = forked("copy-after"), forked("own-after", **elsewhere)
+
+    rows = [store.sessions.get(sid) for sid in (before, after, own_before, own_after)]
+    assert [(row.parent_session_id, row.lineage_kind, row.branched_from) for row in rows] == [(None, SessionLineageKind.BRANCH, SOURCE)] * 4
+    assert [(row.cwd, row.git_repo_root) for row in rows] == [("/moved/to", "/moved"), ("/read/first", "/read"), *[("/own/sub", "/own")] * 2]
+    assert [r.content for r in _all(backend, scope_a, after)] == ["carry", "reply"]

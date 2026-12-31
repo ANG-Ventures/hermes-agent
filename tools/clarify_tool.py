@@ -30,10 +30,11 @@ _ASK_LISTED = (
 _ASK_BUTTONS = (
     " The buttons of each question stay live until one is tapped. When the user answers a question in words instead "
     "(typed or by voice), or it is settled or no longer matters, call clarify with only close=[its id], so that a late "
-    "tap cannot answer it a second time. An id is null for a question without buttons.")
+    "tap cannot answer it a second time.")
 _ASK_LETTERED = (
-    " Where the questions appear as text without buttons, the options are lettered and one message can answer "
-    "several: \"2b\" is question 2, second option.")
+    " The user sees the options lettered A, B, C, D in your order and may answer with the letter alone, in either case: ")
+_ASK_LETTERED_ONE = "\"b\", or a bare \"2\", is the second option."
+_ASK_LETTERED_SEVERAL = "\"2b\" is question 2, second option, and \"1A 2C\" answers two questions."
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -140,7 +141,7 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     return json.dumps(result, ensure_ascii=False)
 
 
-def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
+def _build_asks(questions: list[dict], normalized: list[dict], prose: Callable) -> tuple:
     """Validate the wait=false form -> ``(asks, error)``. ``irreversible`` has no default: a mis-tap
     is easy, so the agent has to say for every question whether one would matter."""
     asks = []
@@ -155,8 +156,11 @@ def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
         if len(entry["question"]) > ASK_QUESTION_CHARS or max(map(len, choices)) > ASK_CHOICE_CHARS:
             return None, (f"{where}: wait=false allows {ASK_QUESTION_CHARS} characters for the question and "
                           f"{ASK_CHOICE_CHARS} per choice. Put the detail in your message.")
+        why = " ".join(str(item.get("why") or "").split())
+        if len(why) > ASK_QUESTION_CHARS:
+            return None, f"{where}.why allows {ASK_QUESTION_CHARS} characters."
         asks.append({"question": entry["question"], "choices": choices, "irreversible": item["irreversible"],
-                     "blocking": entry["blocking"],
+                     "blocking": entry["blocking"], **({"why": prose([why])[0]} if why else {}),
                      "prefix": f"{index + 1}. " if len(questions) > 1 else ""})
     return asks, None
 
@@ -229,7 +233,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
         shown.append({**q, "question": prose([q["question"]])[0], "choices_offered": offered,
                       "choices": mark_recommended(list(offered)) if offered else None})
     if posting:
-        asks, error = _build_asks(questions, shown)
+        asks, error = _build_asks(questions, shown, prose)
         if error:
             return tool_error(error)
         listed = bool(ask_store.owner_lane())
@@ -239,7 +243,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
                 return tool_error(error)
             asks = [{**ask, **extra} for ask, extra in zip(asks, fields)]
         elif close_callback is not None and close_callback([]) is not None:  # only where buttons can go stale
-            asks = [ask if ask["irreversible"] else {**ask, "ref": uuid.uuid4().hex[:8]} for ask in asks]
+            asks = [{**ask, "ref": uuid.uuid4().hex[:8]} for ask in asks]
     if headless_callback is not None and (reply := headless_callback()) is not None:
         return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
     if callback is None and not posting:
@@ -247,7 +251,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
-        notice = _ASK_POSTED + (_ASK_LETTERED if len(asks) > 1 else "")
+        notice = _ASK_POSTED + _ASK_LETTERED + (_ASK_LETTERED_SEVERAL if len(asks) > 1 else _ASK_LETTERED_ONE)
         ids = [ask.get("ref") for ask in asks]
         if any(ids):
             return json.dumps({"outcome": "posted", "ids": ids, "notice": notice + (_ASK_LISTED if listed else _ASK_BUTTONS)})
@@ -283,7 +287,8 @@ CLARIFY_SCHEMA = {
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). The UI numbers the "
-        "questions: never start one with a number. Per question: "
+        "questions and letters the choices (A, B, C, D): never start one "
+        "with its number or letter. Per question: "
         "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
@@ -326,7 +331,14 @@ CLARIFY_SCHEMA = {
                             "description": (
                                 "Required with wait=false. true if any answer "
                                 "spends money or starts something that cannot "
-                                "be undone: no buttons, the user types it."
+                                "be undone: a tap must then be confirmed."
+                            ),
+                        },
+                        "why": {
+                            "type": "string",
+                            "description": (
+                                "wait=false: one line, why the first choice is "
+                                "the recommended one. Shown as \"Rec: A. <why>\"."
                             ),
                         },
                         "blocking": {

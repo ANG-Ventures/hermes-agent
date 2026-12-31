@@ -9,6 +9,8 @@ one starts at once, on the code now on disk, while the old one finishes its scri
 Everything launchd acts on stays as it was: a runner that ends with no other one draining ends this
 process with the same exit code. The parent imports nothing from ``cron/`` and runs no job. It keeps the
 code it booted on until the service itself restarts.
+
+Off switch: ``cron.script_runner.parent: false`` (``enabled``, t_0e479263).
 """
 
 from __future__ import annotations
@@ -28,6 +30,20 @@ RESPAWN_S = 10.0
 # Inside the plist's 30 s ExitTimeOut; a runner waits 20 s for its scripts to record.
 STOP_WAIT_S = 28.0
 _POLL_S = 0.5
+
+
+def enabled() -> bool:
+    """``cron.script_runner.parent`` from the PROCESS home's ``config.yaml``: False only for a YAML
+    boolean ``false``. ``hermes cron runner`` reads it before it becomes the parent, and the parent before
+    it starts a runner beside a draining one."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_constants import get_process_hermes_home
+
+        cfg = load_user_config_effective(get_process_hermes_home() / "config.yaml")
+        return cfg["cron"]["script_runner"]["parent"] is not False
+    except Exception:  # health: allow BLE001 -- a config that cannot be read, or has no such key, is the default
+        return True
 
 
 class ParentLink(NamedTuple):
@@ -108,16 +124,23 @@ class RunnerParent:
         code, start_at = 0, 0.0
         while not self._stopping:
             if self.current is None and time.monotonic() >= start_at:
-                try:
-                    self._start()
-                except OSError as exc:
-                    _say(f"runner start failed: {exc}")
-                    code, start_at = 1, time.monotonic() + RESPAWN_S
+                if self.draining and not enabled():
+                    start_at = time.monotonic() + RESPAWN_S
+                else:
+                    try:
+                        self._start()
+                    except OSError as exc:
+                        _say(f"runner start failed: {exc}")
+                        code, start_at = 1, time.monotonic() + RESPAWN_S
             if self.current is None:
                 time.sleep(_POLL_S)
             elif self._drain_announced(self.current):
-                self.draining.append(self.current)
-                self.current, start_at = None, 0.0
+                if enabled():
+                    self.draining.append(self.current)
+                    self.current, start_at = None, 0.0
+                else:  # it stays ``current``: its end ends this process, and launchd starts the direct runner
+                    _say(f"runner pid {self.current.proc.pid} draining; cron.script_runner.parent is false: "
+                         "no next runner")
             self._reap_draining()
             if self.current is not None and self.current.proc.poll() is not None:
                 code = self.current.proc.returncode

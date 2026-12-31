@@ -10,11 +10,12 @@ import type {
   SubscriptionStateResponse,
   SubscriptionUpgradeResponse
 } from '@hermes/shared/gateway-types'
+import type { HistoryEntry } from '@hermes/shared/prompt-history'
 import type { MutableRefObject, ReactNode, RefObject, SetStateAction } from 'react'
 
 import type { PasteEvent } from '../components/textInput.js'
 import type { GatewayClient } from '../gatewayClient.js'
-import type { QueueItem } from '../hooks/useQueue.js'
+import type { QueueItem, TypedInput } from '../hooks/useQueue.js'
 import type { ParsedVoiceRecordKey } from '../lib/platform.js'
 import type { RpcResult } from '../lib/rpc.js'
 import type { ActiveWidget } from '../sdk/types.js'
@@ -435,28 +436,39 @@ export interface ComposerActions {
   /** Attach several images in order to the destination current at the call; stops on any change. */
   attachImagePaths: (paths: readonly string[], options?: { followTyping?: boolean }) => Promise<void>
   clearIn: () => void
-  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => QueueItem
+  stage?: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem
   dequeue: (retry?: boolean) => QueueItem | undefined
-  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => QueueItem | void
+  enqueue: (text: string, display?: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments'], typed?: TypedInput) => QueueItem | void
   handleTextPaste: (event: PasteEvent) => MaybePromise<ComposerPasteResult | null>
   openEditor: () => Promise<void>
   prependQueue: (item: QueueItem, destination?: SubmissionDestination) => void
-  pushHistory: (text: string) => void
+  /** Keep the composer's text for ↑, with what of it was typed. Call it before the draft is cleared. */
+  pushHistory: (draft: string) => void
   /** Put a submitted draft (text with chips + their tokens) back into the same session's empty
    *  composer; false when the session changed or the composer is in use. */
-  restoreDraft: (display: string, tokens: readonly ComposerToken[], destination: SubmissionDestination) => boolean
+  restoreDraft: (display: string, tokens: readonly ComposerToken[], destination: SubmissionDestination, data?: boolean) => boolean
+  /** Whether `text` in the composer came from something the user did not type (a queued row, a history entry, an
+   *  earlier prompt): it is never read for shell. */
+  isRowData: (text: string) => boolean
   /** Composer text for queue-edit slot `index` (local items first, then server-queued rows). */
   queueDraft: (index: number) => string
+  /** Show history entry `index` with its chips; null brings back the draft that was there before. */
+  recallHistory: (index: null | number) => void
   removeQueue: (index: number) => void
   setCompIdx: StateSetter<number>
   setComposerTokens: StateSetter<ComposerToken[]>
-  setHistoryIdx: StateSetter<null | number>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
+  /** Make `text`, which the user did not type, the line being edited: the draft is never read for shell. */
+  setUntypedInput: (text: string) => void
+  /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
+   *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
-  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[]) => QueueItem | Promise<QueueItem | undefined> | undefined
+  /** `data`: the edited text is not all typed, so the row is no longer read for shell. */
+  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[], data?: boolean) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
-  syncTokens: (value: string) => void
+  /** `undone`: the edit is an undo or redo, so `value` can hold text from before the line was emptied. */
+  syncTokens: (value: string, undone?: boolean) => void
   /** Fold an expanded paste back into its chip; returns the composer text after the fold. */
   collapsePaste: (value?: string) => string
   /** Ctrl+P: expand the paste chip at `cursor` / collapse the expanded one. False = nothing to toggle. */
@@ -466,8 +478,7 @@ export interface ComposerActions {
 export interface ComposerRefs {
   inputGeneration: MutableRefObject<number>
   deferRestoreSubmit: MutableRefObject<null | ((value: string) => boolean)>
-  historyDraftRef: MutableRefObject<string>
-  historyRef: MutableRefObject<string[]>
+  historyRef: MutableRefObject<HistoryEntry[]>
   queueEditRef: MutableRefObject<null | number>
   queueRef: MutableRefObject<QueueItem[]>
   submitRef: MutableRefObject<(value: string) => void>
@@ -600,8 +611,8 @@ export interface GatewayEventHandlerContext {
 export interface SlashSubmission {
   attachments: Array<{ path: string; mime: string }>
   expand: (text: string) => string
-  /** The command's prompt is saved: the queued row it replaces can go. */
-  saved?: () => void
+  /** The command's argument as typed: `cmd` carries the pastes expanded. Unset when a paste supplied part of the command word. */
+  argument?: TypedInput & { display: string }
   /** The prompt could not be saved, so nothing was sent: put the draft back. */
   unsaved?: (error: Error) => void
 }
@@ -650,7 +661,7 @@ export interface SlashHandlerContext {
     page: (text: string, title?: string) => void
     panel: (title: string, sections: PanelSection[]) => void
     send: (text: string, showUserMessage?: boolean, displayText?: string, expandOverride?: (value: string) => string,
-      submitOpts?: { attachments?: Array<{ path: string; mime: string }>; goalResume?: string }) => void
+      submitOpts?: { attachments?: Array<{ path: string; mime: string }>; typed?: TypedInput; goalResume?: string }) => void
     setHistoryItems: StateSetter<Msg[]>
     sys: (text: string) => void
     trimLastExchange: (items: Msg[]) => Msg[]
@@ -700,7 +711,7 @@ export interface AppLayoutComposerProps {
   submit: (value: string) => void
   /** The next-prompt ghost to paint in the empty composer, or null. */
   suggestion?: null | string
-  updateInput: StateSetter<string>
+  updateInput: (value: string, undone?: boolean) => void
   voiceRecordKey: ParsedVoiceRecordKey
 }
 

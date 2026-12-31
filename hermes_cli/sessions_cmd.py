@@ -110,7 +110,7 @@ _INDEX_BUDGET_S = 2.0
 def _clear_search_index(store) -> None:
     """A gateway does this on its next minutes; a command may be the only process there is. So it stays until the
     messages themselves are gone, however long the chat was."""
-    from session_retention import context_text_left, finish_deletes
+    from session_retention import context_text_left, finish_deletes, weekly_context_cleanup
     try:
         done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf"))
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
@@ -125,6 +125,7 @@ def _clear_search_index(store) -> None:
     if left:
         print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
               "every minute; without one, run 'hermes sessions delete' with its full id again")
+    weekly_context_cleanup(store, budget_s=_INDEX_BUDGET_S)
 
 
 def _print_dry_run_preview(candidates, filters) -> None:

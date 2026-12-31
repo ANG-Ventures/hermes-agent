@@ -50,6 +50,7 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   `hermes cron runner` is a parent (`hermes_cli/cron_runner_parent.py`) that starts the next runner the
   moment a drain begins, so the wait is one process start; the drained runner then writes only its own
   heartbeat file (`script_runner_heartbeat.<pid>`), never the lane owner's.
+  `cron.script_runner.parent: false` turns the parent off from the next drain (one runner, as before).
 - **Headless ticks refuse, never spawn.** `hermes cron tick` (system crontab / external scheduler)
   calls `tick(headless=True)`; `cron/scheduler_gateway_gate.py` skips agent jobs when discovery
   says no gateway owns the home (`last_fire_error` stamped, one warning per tick, due instant
@@ -156,7 +157,8 @@ zero outside a kanban task (footprint ladder rung 3).
   (`kanban.dispatch_in_gateway: true`). Standalone: `plugins/kanban/systemd/hermes-kanban-dispatcher.service`.
 - **Planned move:** `hermes kanban coordinator move` (`hermes_cli/kanban_coordinator.py`); `<root>/kanban/coordinator.json`
   not `here` = no dispatch, no writable open on this computer; CLI, tools, `/kanban`, notifier and dashboard ask the
-  home over ssh (`READERS`). A home whose pointer names another `origin` starts no card on itself.
+  home over ssh (`READERS`). A home whose pointer names another `origin` starts no card on itself. A stopped
+  move is ended by `coordinator recover`, never by a hand-written pointer.
 - **Plugin assets:** `plugins/kanban/dashboard/` (web UI) + systemd unit. `kanban_db.connect` is its
   own connection helper — do not alias it to `projects_db.connect` (a path-proximity generator did).
 

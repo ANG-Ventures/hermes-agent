@@ -96,7 +96,7 @@ def _assert_sound(home, *sessions):
 def test_the_copy_equals_the_source_and_a_copy_in_one_write(store, tmp_path, between):
     steps = []
     between.append(lambda: steps.append(1))
-    assert store.sessions.create_with_transcript(FORK, _copy_of_source(store)) == "fork"
+    store.sessions.create_with_transcript(FORK, _copy_of_source(store))
     assert len(steps) == 23
     assert _rows(tmp_path, "fork") == _rows(tmp_path, "source")
     # What the fork did before: the row first, then all messages in one write. Fresh messages, whose uids are minted.
@@ -179,7 +179,7 @@ KILLED = """
         real(self, conn)
         if point == "inside the last step":
             die()
-    real, stepped_create._Copy._publish = stepped_create._Copy._publish, publish
+    real, stepped_create._MessageCopy.publish = stepped_create._MessageCopy.publish, publish
     stepped_create._insert_message_rows, stepped_create.time.sleep = counted, slept
     with open_persistence(profile_scope(home=Path(sys.argv[1]))) as store:
         store.sessions.create_with_transcript(FORK, _said(12))
@@ -217,15 +217,21 @@ def test_a_copy_that_fails_leaves_nothing(store, tmp_path, between):
     _assert_sound(tmp_path, "source")
 
 
-def test_a_parent_deleted_meanwhile_fails_the_copy(store, tmp_path, between):
-    store.sessions.create(NewSession(session_id="kept", source="cli"))
-    store.messages.append("kept", NewMessage(role="user", content="bittern"))
-    between.append(lambda: store.sessions.delete("source", media_root=str(tmp_path / "media")))
-    with pytest.raises(PermanentStoreError):
-        store.sessions.create_with_transcript(FORK, _said(3))
+def test_a_parent_deleted_meanwhile_leaves_the_copy_whole_and_without_one(store, tmp_path, between):
+    copied, said = _copy_of_source(store), _rows(tmp_path, "source")
+    between.append(lambda: between.clear() or store.sessions.delete("source", media_root=str(tmp_path / "media")))
+    store.sessions.create_with_transcript(FORK, copied)
     while store.maintenance.drop_deleted_rows(budget_s=60) is False:
         pass
-    _assert_sound(tmp_path, "kept")
+    assert store.sessions.get("source") is None and store.sessions.get("fork").parent_session_id is None
+    assert _rows(tmp_path, "fork") == said
+    _assert_sound(tmp_path, "fork")
+
+
+def test_a_parent_that_never_was_is_refused(store, tmp_path, between):
+    with pytest.raises(PermanentStoreError):
+        store.sessions.create_with_transcript(NewSession(session_id="fork", source="cli", parent_session_id="nobody"), _said(3))
+    _assert_sound(tmp_path, "source")
 
 
 @pytest.mark.parametrize("release", ["this", "older"])

@@ -287,7 +287,7 @@ def test_a_failed_fallback_clone_is_not_new_learning(scratch, capsys):
 
 
 def test_an_unsupported_opts_row_logged_before_its_clone_is_not_new_learning(scratch, capsys):
-    """kanban_clone_entry logs an unsupported_opts row (no rc) BEFORE its plain clone runs, so the row says nothing
+    """Until t_cf412c69 an unsupported_opts row was logged (no rc) BEFORE its plain clone ran, so the row says nothing
     about success. A held learned repo stays held after one; a clone that worked (rc 0) still clears the hold."""
     _learn(scratch, T0 - 60)
     _reach(scratch, False)
@@ -444,3 +444,24 @@ def test_a_usable_learned_template_survives_the_cooldown(scratch, capsys, monkey
     row = json.loads(Path(os.environ[wc.ENV_LOG]).read_text().splitlines()[-1])
     assert row["cow"] is True and row["repo"] == SLUG, row
     assert wc.current_gen(wc.repo_dir(SLUG)) == gen
+
+
+def _clone_cli(ctx, url, name, *opts):
+    return wc.kanban_clone_entry(url, str(ctx["root"] / "ws" / name), opts)
+
+
+@pytest.mark.parametrize("opts", [(), ("--depth=1",)], ids=["plain", "unsupported_opts"])
+def test_a_clone_that_never_worked_is_not_learned(scratch, capsys, opts):
+    """A renamed or mistyped slug (Kyzcreig/claude-api-proxy, ANG-Ventures/command-center-aux) that git refuses
+    must not make every later ``refresh --all`` fail for LEARN_WINDOW_S (t_cf412c69)."""
+    assert _clone_cli(scratch, "https://github.com/Kyzcreig/gone.git", "gone", *opts) != 0
+    assert wc.learned_repos(scratch["s"]) == []
+    assert _clone_cli(scratch, URL, "demo", *opts) == 0
+    assert wc.learned_repos(scratch["s"]) == [SLUG]
+
+
+def test_a_repo_that_worked_stays_learned_after_a_failed_clone(scratch):
+    """A repo that stops answering after a clone that worked is still learned: its failure keeps being reported."""
+    _learn(scratch, T0 - 60, rc=0)
+    _learn(scratch, T0 - 30, rc=128)
+    assert wc.learned_repos(scratch["s"], now=T0) == [SLUG]

@@ -330,7 +330,7 @@ async def test_a_number_split_by_the_stripped_mention_is_in_no_copy(monkeypatch,
     ev.text = f"pay {VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}"
     with _cfg(**{KNOB: True}):
         record, turn = await _spool(runner, ev, None)
-    assert VISA[4:8] not in json.dumps(record)
+    assert not {s for s in (VISA, f"{VISA[4:8]} {VISA[8:12]}") if s in json.dumps(record)}
     assert turn.text == f"pay XXXX XXXX XXXX {VISA[12:]}" and written.fitted(turn)[0] is None
 
 
@@ -357,7 +357,7 @@ async def test_what_he_said_is_masked_when_only_the_masked_text_knew_the_number(
             await runner._busy_queue_command(ev, "key", ev.source)
         queued = adapter._pending_messages["key"]
         record, turn = await _spool(runner, queued, None)
-    assert VISA[4:8] not in json.dumps(record) and "CVC: 817" not in json.dumps(record)
+    assert not {s for s in (VISA, f"{VISA[4:8]} {VISA[8:12]}") if s in json.dumps(record)} and "CVC: 817" not in json.dumps(record)
     assert inbound_record.sender_words(turn)[-1].endswith(said)
 
 

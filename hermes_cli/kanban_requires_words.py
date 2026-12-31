@@ -76,10 +76,25 @@ def _declarations(body, conn, task_id):
     return body
 
 
+def _left_by_edit(body, conn, task_id):
+    """What the card declares once ``body`` is saved: with placement on, the rows the edit leaves, flags among them."""
+    from hermes_cli import kanban_db_attrs as attrs, kanban_records as records
+    view = records.placement_edit_view(conn, task_id)
+    if view is None:
+        return body
+    rows, by_hand = view
+    old = attrs.body_before(conn, task_id)
+    return attrs.placement_lines(attrs.from_attrs(attrs.after_edit(rows, old, body, by_hand)))
+
+
 def refusal(body: Optional[str], *, fleet_dir: Optional[Path] = None, conn=None, task_id=None) -> Optional[str]:
-    """The refusal text for ``body``, or None (no unknown word, or no valid map)."""
-    body = _declarations(body, conn, task_id)
-    if not body or not enabled():
+    """The refusal text for ``body``, saved on card ``task_id`` when there is one, or None (no unknown word, or no
+    valid map)."""
+    if not enabled():
+        return None
+    if conn is not None and task_id:
+        body = _left_by_edit(body, conn, task_id)
+    if not body:
         return None
     cmap = _load(fleet_dir)
     bad = unknown_words(body, cmap)
@@ -99,6 +114,19 @@ def refusal(body: Optional[str], *, fleet_dir: Optional[Path] = None, conn=None,
             "Put a reason in the parentheses, not on the line itself. "
             "Operator override (CLI only): `hermes kanban create|edit ... --requires-unknown-ok "
             "\"<reason>\"` (recorded on the card).")
+
+
+def edit_preflight(conn, task_id, body, unknown, override) -> tuple[Optional[str], Optional[str]]:
+    """``(why the edit is refused, what an override lets through)``. ``unknown``: what the text itself was found to say.
+    A flag's word is no line of it, so the rows the edit leaves are judged too."""
+    from hermes_cli.kanban_records import RecordsUnreadable
+
+    try:
+        if body is not None:
+            unknown = unknown or refusal(body, conn=conn, task_id=task_id)
+    except RecordsUnreadable:
+        return "attrs_unreadable", unknown
+    return (None if override else unknown), unknown
 
 
 def record_override(conn, task_id: str, body: Optional[str], reason: str, *, verb: str,

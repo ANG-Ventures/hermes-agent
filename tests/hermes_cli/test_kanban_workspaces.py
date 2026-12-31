@@ -5,6 +5,7 @@ import runpy
 import sqlite3
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -667,3 +668,283 @@ def test_a_board_rebuilt_from_linear_has_none_recorded(home, tmp_path, monkeypat
     assert kws.current(b, card.id) is None and kws.carried_to(b, card.id, path) is kws.NOT_RECORDED
     a.close()
     b.close()
+
+
+# --- the custody of a closed card -----------------------------------------------------------------
+
+def _close(conn, tid):
+    with kb.write_txn(conn):   # what a completion leaves: no origin host
+        conn.execute("UPDATE tasks SET status = 'done', origin_host = NULL WHERE id = ?", (tid,))
+
+
+def _carried_card(conn, tmp_path, name="alpha"):
+    tid, path = _card(conn, tmp_path, name)
+    _run(conn, tid, None)
+    _carry(conn, tid, path)
+    return tid, path, _run(conn, tid, POOL)
+
+
+# ``carry_shared`` and not ``carry_path_shared``: while the closed card's own row names the path, that alone answers.
+def _fallbacks(caplog):
+    return [r.getMessage() for r in caplog.records if "record_fallback" in r.getMessage()]
+
+
+def test_a_closed_card_s_carry_is_in_the_record_after_a_backfill(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="off")
+    tid, path, run_id = _carried_card(conn, tmp_path)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path) and kws.carry_shared(conn, asker, path)
+    assert _fallbacks(caplog) == [f"record_fallback name=workspaces key={asker} field=carry_path_shared path={path} "
+                                  f"carried_by={tid}"] * 2   # each time
+    dry = kws.backfill(conn, apply=False)
+    assert _rows(conn, tid) == [] and len(dry["written"]) == 1 and not dry["undecided"]
+    assert kws.backfill(conn, apply=True) == dry
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "live")]
+    assert kws._own(conn, tid)[1].holder_run_id == run_id
+    caplog.clear()
+    _forget(conn, kwh.CARRIED_EVENT)
+    assert kws.carry_shared(conn, asker, path) and not kws.carry_shared(conn, asker, path + "x")
+    assert not kws.carry_shared(conn, tid, path)   # its own
+    assert _fallbacks(caplog) == [] and tid in kws.backfill(conn, apply=True)["kept"]
+
+
+def test_the_comparison_counts_a_carry_that_only_an_event_tells_of(home, conn, tmp_path, caplog, capsys):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    rec.switch(home, workspaces="shadow")
+    assert kws.main(["compare"]) == 1
+    assert f"differs: {tid} carry_path_shared:{path} old=True new=not recorded" in capsys.readouterr().out
+    assert kws.carry_shared(conn, asker, path)
+    assert _mismatches(caplog) == [f"record_mismatch name=workspaces key={asker} field=carry_path_shared old=True "
+                                   "new=not recorded"]
+    caplog.clear()
+    assert kws.main(["backfill", "--apply"]) == 0 and kws.main(["compare"]) == 0
+    assert "undecided=0" in capsys.readouterr().out
+    assert kws.carry_shared(conn, asker, path) and _mismatches(caplog) == []
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_custody_ends_when_the_directory_is_removed_on_its_host(home, conn, tmp_path, monkeypatch, caplog, mode):
+    rec.switch(home, workspaces=mode)
+    tid, path, _ = _carried_card(conn, tmp_path)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    answer = SimpleNamespace(returncode=13, stderr="unpreserved scratch files")
+    monkeypatch.setattr(ks.subprocess, "run", lambda *a, **kw: answer)
+    host = SimpleNamespace(name=POOL, target="unused", ssh_port=22)
+    assert not ks.remove_workspace_dir(conn, tid, path, remote_host=host)
+    assert kws.carried_by_another(conn, asker, path)   # refused: the files are there
+    answer.returncode = 0
+    assert ks.remove_workspace_dir(conn, tid, path, remote_host=host)
+    ks._hold(conn, tid, "the Studio's placeholder is kept")
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "gone")]
+    assert kws.carry_shared(conn, asker, path) is (mode == "shadow")   # the event does not know
+    assert kwh.carried_host(conn, tid, path) == POOL   # opened again, it does not run on the Studio's stale copy
+    assert kws.differences(conn, tid) == kws.differences(conn, asker) == []
+    assert tid in kws.backfill(conn, apply=True)["kept"] and not _mismatches(caplog) and not _fallbacks(caplog)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+    _run(conn, tid, POOL)
+    assert kws.carried_by_another(conn, asker, path)   # there are files again
+    assert ks.remove_workspace_dir(conn, tid, path, remote_host=host)
+    assert not kws.carried_by_another(conn, asker, path)
+
+
+def test_a_removal_whose_row_cannot_be_written_still_counts_as_done(home, conn, tmp_path, monkeypatch, caplog):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    conn.execute("DROP TABLE workspaces")
+    monkeypatch.setattr(ks.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""))
+    assert ks.remove_workspace_dir(conn, tid, path, remote_host=SimpleNamespace(name=POOL, target="x", ssh_port=22))
+    assert "workspaces failed in on" in caplog.text
+
+
+def test_custody_goes_with_a_directory_that_is_given_away(home, conn, tmp_path):
+    rec.switch(home, workspaces="on")
+    parent, path, _ = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    asker, _ = _card(conn, tmp_path, "beta")
+    _close(conn, parent)
+    _close(conn, child)
+    _forget(conn, kwh.CARRIED_EVENT, "workspace_transferred", "continues")
+    assert kws.carry_shared(conn, asker, path)
+    assert kws.carry_shared(conn, child, path)   # its Studio copy is the stale one
+    kws.removed(conn, child, POOL, path)
+    assert _rows(conn, child) == [(POOL, path, "gone")] and not kws.carry_shared(conn, asker, path)
+
+
+def test_a_backfill_leaves_another_card_s_studio_directory_at_the_same_path(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="off")
+    tid, path, run_id = _carried_card(conn, tmp_path)
+    _close(conn, tid)
+    rec.switch(home, workspaces="on")
+    other, _ = _card(conn, tmp_path, "beta")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, other))
+    works = _run(conn, other, None)
+    before = kws._own(conn, other)
+    assert [(w.host, w.state, w.holder_run_id) for w in before] == [("studio", "live", works)]
+    assert not kws.backfill(conn, apply=True)["undecided"]
+    assert kws._own(conn, other) == before and kws.current(conn, other).id == before[0].id
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "live")]
+    assert kws._own(conn, tid)[1].holder_run_id == run_id
+    assert kws.carry_shared(conn, other, path) and not _fallbacks(caplog)
+    assert kws.differences(conn, tid) == kws.differences(conn, other) == []
+    assert tid in kws.backfill(conn, apply=True)["kept"]
+
+
+def _one_second(conn):
+    """All of it in one second: only the order of the events tells what was first."""
+    with kb.write_txn(conn):
+        conn.execute("UPDATE workspaces SET updated_at = 1000")
+        conn.execute("UPDATE task_events SET created_at = 1000")
+        conn.execute("UPDATE task_runs SET started_at = 1000")
+
+
+@pytest.mark.parametrize("ran_since", [False, True])
+def test_a_removed_directory_s_row_does_not_tell_of_a_later_carry(home, conn, tmp_path, caplog, ran_since):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "beta")
+    kws.removed(conn, tid, POOL, path)
+    assert not kws.carry_shared(conn, asker, path)
+    rec.switch(home, workspaces="off")
+    _carry(conn, tid, path)
+    rec.switch(home, workspaces="on")
+    if ran_since:
+        _run(conn, tid, POOL)   # a row at that place that no carry led to
+    _close(conn, tid)
+    _one_second(conn)
+    assert (f"carry_path_shared:{path}", True, kws.NOT_RECORDED) in kws.differences(conn, tid)
+    assert kws.carry_shared(conn, asker, path) and bool(_fallbacks(caplog)) is not ran_since
+    assert len(kws.backfill(conn, apply=True)["repaired"]) == 1
+    caplog.clear()
+    assert kws.differences(conn, tid) == [] and tid in kws.backfill(conn, apply=True)["kept"]
+    assert kws.carry_shared(conn, asker, path) and not _fallbacks(caplog)
+    kws.removed(conn, tid, POOL, path)
+    assert not kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+def test_a_removed_directory_s_row_does_not_tell_of_a_later_run(home, conn, tmp_path, caplog, cleared):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "beta")
+    kws.removed(conn, tid, POOL, path)
+    assert not kws.differences(conn, tid)
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)   # the files are there again, and no row says so
+    _close(conn, tid)
+    _one_second(conn)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (None if cleared else path, tid))
+    rec.switch(home, workspaces="on")
+    assert kws.differences(conn, tid) and kwh.carry_path_shared(conn, asker, path)
+    assert kws.carry_shared(conn, asker, path) and _fallbacks(caplog)
+    done = kws.backfill(conn, apply=True)
+    assert (len(done["repaired"]), len(done["undecided"])) == ((0, 1) if cleared else (1, 0))
+    caplog.clear()
+    assert kws.carry_shared(conn, asker, path) and bool(_fallbacks(caplog)) is cleared
+    if not cleared:
+        assert kws.differences(conn, tid) == []
+        kws.removed(conn, tid, POOL, path)
+        assert not kws.carry_shared(conn, asker, path) and tid in kws.backfill(conn, apply=True)["kept"]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_removal_before_the_backfill_is_recorded(home, conn, tmp_path, monkeypatch, mode):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    plain, bare = _card(conn, tmp_path, "gamma")
+    _run(conn, plain, POOL)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    rec.switch(home, workspaces=mode)
+    monkeypatch.setattr(ks.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""))
+    host = SimpleNamespace(name=POOL, target="unused", ssh_port=22)
+    assert ks.remove_workspace_dir(conn, tid, path, remote_host=host)
+    assert ks.remove_workspace_dir(conn, plain, bare, remote_host=host)
+    assert _rows(conn, tid) == [("studio", path, "moved"), (POOL, path, "gone")] and _rows(conn, plain) == []
+    assert tid in kws.backfill(conn, apply=True)["kept"]
+    assert not kws.carried_by_another(conn, asker, path) and kws.differences(conn, tid) == []
+
+
+def test_a_removal_is_recorded_beside_an_older_carry_that_is_undecided(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    _carry(conn, tid, path, OTHER)
+    _run(conn, tid, OTHER)
+    _close(conn, tid)
+    asker, _ = _card(conn, tmp_path, "beta")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, OTHER, path)
+    assert _rows(conn, tid) == [("studio", path, "moved"), (OTHER, path, "gone")]
+    assert [c.host for c in kws._own_no_row(conn, tid)] == [POOL]   # those files are still there
+    assert not kws.carried_by_another(conn, asker, path) and kws.carry_shared(conn, asker, path)
+    assert len(kws.backfill(conn, apply=True)["undecided"]) == 1
+
+
+@pytest.mark.parametrize("pruned", [False, True])
+def test_a_removal_in_the_second_of_the_carry_and_run_before_it_is_told(home, conn, tmp_path, caplog, pruned):
+    rec.switch(home, workspaces="on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "beta")
+    kws.removed(conn, tid, POOL, path)
+    _close(conn, tid)
+    _one_second(conn)
+    if pruned:   # the clock is all there is
+        _forget(conn, kws.REMOVED_EVENT)
+    assert kws.differences(conn, tid) == [] and tid in kws.backfill(conn, apply=True)["kept"]
+    assert not kws.carry_shared(conn, asker, path) and not _fallbacks(caplog)
+
+
+def test_a_carry_the_events_do_not_settle_is_listed_and_not_written(home, conn, tmp_path, caplog):
+    rec.switch(home, workspaces="off")
+    moved_on, old, _ = _carried_card(conn, tmp_path)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(tmp_path / "other"), moved_on))
+    taken, path, _ = _carried_card(conn, tmp_path, "beta")
+    twice, both, _ = _carried_card(conn, tmp_path, "gamma")
+    _carry(conn, twice, both, OTHER)
+    cleared, was, _ = _carried_card(conn, tmp_path, "epsilon")
+    broken, chained, _ = _carried_card(conn, tmp_path, "zeta")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = NULL WHERE id = ?", (cleared,))
+        kb._append_event(conn, broken, "continues", {"parent": "t_gone"})
+        conn.execute("UPDATE task_runs SET host = ? WHERE task_id = ?", (POOL, broken))   # none on the Studio
+    asker, _ = _card(conn, tmp_path, "delta")
+    rec.switch(home, workspaces="on")
+    kws.place(conn, task_id=cleared, host="studio", path=was, kind="scratch")   # a row that does not tell of the carry
+    kws.place(conn, task_id="t_x", host=POOL, path=path, kind="scratch")
+    done = kws.backfill(conn, apply=True)
+    assert [line.split()[0] for line in done["undecided"]] == sorted([moved_on, taken, twice, cleared, broken], key=kws._cards(conn).index)
+    assert "has a row of t_x" in " ".join(done["undecided"]) and _rows(conn, taken) == []
+    assert _rows(conn, "t_x") == [(POOL, path, "placeholder")]
+    for at in (old, path, both, was, chained):
+        assert kws.carry_shared(conn, asker, at)
+    assert len(_fallbacks(caplog)) == 4   # the newer carry of the third card has its row, so its path is held
+    assert kws.backfill(conn, apply=True)["undecided"] == done["undecided"]
+
+
+@pytest.mark.parametrize("backfilled", [False, True])
+def test_the_dispatcher_does_not_carry_over_a_closed_card_s_directory(board, loop, caplog, backfilled):
+    with kb.connect_closing() as conn:
+        asker, path = rig._card(conn)
+        tid = kb.create_task(conn, title="closed", assignee="alpha")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET workspace_path = ?, status = 'done' WHERE id = ?", (str(path), tid))
+            kb._append_event(conn, tid, kwh.CARRIED_EVENT, {"host": "ace-ai", "workspace": str(path), "path": str(path)})
+        with open(board / "config.yaml", "a", encoding="utf-8") as f:
+            f.write("records:\n  workspaces: 'on'\n")
+        if backfilled:
+            assert len(kws.backfill(conn, apply=True)["written"]) == 1
+            _forget(conn, kwh.CARRIED_EVENT)
+        with kb.write_txn(conn):   # the closed card's own path no longer names it
+            conn.execute("UPDATE tasks SET workspace_path = NULL WHERE id = ?", (tid,))
+        rig._tick_full(conn, defer_pool_clone=True)
+        assert not [c for c in loop.calls if c[0] == "rsync"]
+        assert bool(_fallbacks(caplog)) is not backfilled

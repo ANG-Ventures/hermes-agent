@@ -9,8 +9,10 @@ body whose scope is merely inferred from prose warns at create time.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -226,6 +228,25 @@ def test_e2e_inline_label_scope_refuses_unrelated_file(board, tmp_path):
     assert "outside the card's declared scope" in str(ei.value)
 
 
+@pytest.mark.parametrize("fault", ["no markdown-it", "parse"])
+def test_e2e_a_scope_that_cannot_be_read_refuses_the_handback(board, tmp_path, monkeypatch, fault):
+    """It used to pass every file: the guard was skipped, or the scope was empty, which means unrestricted."""
+    ws = _fresh_broad_workspace(tmp_path)
+    body = "## Declared file scope\n- scripts/\n- .github/workflows/*.yml\n"
+    if fault == "parse":
+        monkeypatch.setattr("markdown_it.parser_block.ParserBlock.parse", lambda *a: 1 / 0)
+    else:
+        monkeypatch.setitem(sys.modules, "markdown_it", None)
+    with pytest.raises(bb.StaleBaseError, match="declared scope cannot be read here"):
+        _create_and_complete(body, ws)
+    with kb.connect() as conn:
+        tid, status = conn.execute("SELECT id, status FROM tasks").fetchone()
+        assert status == "running"
+    with pytest.raises((ImportError, ZeroDivisionError)):   # `kanban base-check --task`
+        bb._task_scope(tid)
+    assert bb._task_scope(tid, ["docs/"])[0] == ["docs/"]   # `--scope` still works without the card's text
+
+
 # --- surfaces: CLI stderr + tool return ------------------------------------
 
 
@@ -269,6 +290,16 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     "- Example:\n\t```\n\tscope: any\n\t```\n\n",
     "10. a\n    - b\n\n      ~~~\n      scope: any\n      ~~~\n",
     "-\n  ```\n  scope: any\n  ```\n",
+    # an item under another item needs no text; a paragraph line indented less than its item leaves the item open
+    "- a\n-\n  ```\n  scope: any\n\n",
+    "- a\nb\n     ```\n     scope: any\n     ```\n",
+    # an HTML comment is no paragraph, so the marker under it opens an item (Prism 929dac68ccc5)
+    "<!-- example -->\n-\n  ```\n  scope: any\n",
+    "<!--\nexample\n-->\n-\n  ```\n  scope: any\n",
+    # what a comment opened ends with it: a list item (Prism 7c33e402af15), a fence
+    "<!--\n- note\n-->\n-\n  ```\n  scope: any\n",
+    "- a\n  <!--\n  - note\n  -->\n  -\n    ```\n    scope: any\n",
+    "<!--\n```\nscope: any\n-->\n",
 ])
 def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
     body = item + "## Declared file scope\n- hermes_cli/a.py\n"
@@ -285,5 +316,135 @@ def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
 ])
 def test_a_line_that_opens_no_fence_hides_nothing(text):
     """Prism 027f9b048cdb and a436930c55b7: inline code that starts with three backticks read as a fence."""
-    assert kb.card_declared_scope(text + "  ## Declared file scope\n  - hermes_cli/a.py\n") == (["hermes_cli/a.py"], "heading")
+    assert kb.card_declared_scope(text + "## Declared file scope\n- hermes_cli/a.py\n") == (["hermes_cli/a.py"], "heading")
     assert attrs.declared_no_pr(text + "  no_pr: docs only\n") == "docs only"
+
+
+# --- the scope is read at the top level only ---------------------------------
+
+CONTAINERS = {   # first line, prefix of the lines inside, last line
+    "comment": ("<!--", "", "-->"), "fence": ("````text", "", "````"), "tildes": ("~~~", "", "~~~"),
+    "bullet": ("- item", "  ", None), "number": ("1. item", "   ", None), "quote": ("> text", "> ", None),
+}
+INSIDE = ["- docs/inner.md", "", "## Declared file scope", "- docs/inner.md", "", "scope: any"]
+SCOPE = "## Declared file scope\n- hermes_cli/a.py\n"
+
+
+def _wrap(kind, lines, closed=True):
+    first, prefix, last = CONTAINERS[kind]
+    return [first, *(prefix + line for line in lines), *([last] if last and closed else [])]
+
+
+def nested_layouts():
+    """``(body, the same body without its containers)`` for every container in every other one."""
+    for outer, inner in itertools.product(CONTAINERS, repeat=2):
+        if outer == inner and outer in ("comment", "fence", "tildes"):
+            continue   # the first end mark ends both, so this is no nesting
+        for closed in (True, False) if CONTAINERS[inner][2] else (True,):   # an open one ends with the outer one
+            held = "\n".join(_wrap(outer, [*INSIDE, *_wrap(inner, INSIDE, closed), *INSIDE])) + "\n"
+            for before, gap, after in itertools.product(
+                    ("", "Example\n", "- note\n\n"), ("", "\n"),
+                    (SCOPE, "- note\n" + SCOPE, "scope: any\n", "-\n  ```\n  scope: any\n" + SCOPE, "No scope here.\n")):
+                yield before + held + gap + after, before + "\n" + after
+            if outer not in ("bullet", "number"):   # inside the section a list is the scope itself
+                yield "## Declared file scope\n" + held + "\n- hermes_cli/a.py\n", SCOPE
+
+
+def test_containers_do_not_change_the_scope():
+    wrong, layouts = [], list(nested_layouts())
+    for body, plain in layouts:
+        (paths, source), want = kb.card_declared_scope(body), kb.card_declared_scope(plain)
+        if source != want[1] or source != "inferred" and paths != want[0]:   # inferred paths come from the whole text
+            wrong.append((body, (paths, source), want))
+    assert len(layouts) > 1000 and not wrong, f"{len(wrong)} of {len(layouts)}, first: {wrong[0]}"
+
+
+@pytest.mark.parametrize("item", [
+    "- src/a.py\n  ## Example\n\n      any\n",   # Prism 817bd929e24b
+    "- src/a.py\n\n      any\n",
+    "- src/a.py\n\n\tany\n\n",   # CommonMark: text of the item, not code
+    "- src/a.py\n  any\n",
+    "- src/a.py\n  ## Example\n  any\n",
+    "- src/a.py\n  - ## Example\n    any\n",
+    "- src/a.py\n\n<!-- x -->\n\n    any\n",
+    "- src/a.py\n  -any is the legacy flag\n",   # Prism c64c9ee9ce50
+    "- src/a.py\n-any is the legacy flag\n",
+    "- src/a.py\n      - any\n",   # CommonMark: still the paragraph
+    "- src/a.py\n\n  Example\n  -------\n  - any\n",   # Prism fa90e56b1454
+    "- src/a.py\n\n  Example\n  =======\n  - any\n",
+    "- src/a.py\n  ---\n  - any\n",   # the item's own line is the heading
+    "- src/a.py\n  - any options\n    ===========\n",
+    "- src/a.py\n any\n",   # Prism 4f625f16da08
+])
+def test_an_example_under_a_scope_bullet_is_no_entry(item):
+    assert kb.card_declared_scope("## Declared file scope\n" + item) == (["src/a.py"], "heading")
+    more = "## Declared file scope\n" + item + "- src/b.py\n## Acceptance\n- docs/x.md\n"
+    assert kb.card_declared_scope(more) == (["src/a.py", "src/b.py"], "heading")
+
+
+def test_a_heading_in_a_quote_hides_nothing_of_the_item_around_it():
+    """Prism 9e7dcd8dba1a: the scope came out empty, which is unrestricted."""
+    for heading in ("> ## Context", "> Context\n  > ---", "> - ## Context"):
+        body = f"## Declared file scope\n- Files:\n  {heading}\n\n  - scripts/\n"
+        assert kb.card_declared_scope(body) == (["scripts/"], "heading")
+
+
+# --- fuzz: any container in any other, anywhere in the card ------------------
+
+EXAMPLE = ["- docs/inner.md", "* any", "any", "-any", "scope: any", "## Example", "### Example", "## Declared file scope", "",
+           "docs/other.md", "\nExample\n---", "\nExample\n==="]
+
+
+def _hold(rng, kind, lines, item="note", under=""):
+    """``lines`` inside one container; ``under``: the indent of the bullet above it, which code needs on top."""
+    if kind == "comment":
+        return ["<!-- example" if rng.random() < .5 else "<!--", *lines, "-->"]
+    if kind == "fence":
+        mark = rng.choice(["```", "~~~~", "`````"])
+        return [mark + rng.choice(["", "text"]) if mark[0] == "`" else mark, *lines, mark]
+    if kind == "code":   # a blank line must stand before it, or it is paragraph text
+        return ["", *(under + "    " + line for line in ["example", *lines])]
+    if kind == "quote":
+        return ["> " + line for line in ["example", *lines]]
+    first = rng.choice(["- ", "* ", "1. "])
+    return [first + item, *(" " * len(first) + line for line in lines)]
+
+
+def fuzzed_layouts(seed, rounds):
+    """``(body, the same body without its containers)``: each pair, before the section, in it, in a
+    bullet of it with an entry below, and with no section."""
+    kinds, rng = ("comment", "fence", "code", "item", "quote"), random.Random(seed)
+    for outer, inner, where, _ in itertools.product(kinds, kinds, ("before", "inside", "nested", "undeclared"), range(rounds)):
+        if outer == inner and outer in ("comment", "fence"):
+            continue   # the first end mark ends both, so this is no nesting
+        some = lambda: "\n".join(rng.sample(EXAMPLE, rng.randint(1, len(EXAMPLE)))).split("\n")  # noqa: E731
+        held = _hold(rng, inner, some())
+        # in the section a list item is an entry, and what it holds is text of the scope until a heading or a container
+        lead = ["## Example"] if outer == "item" and (inner == "item" or rng.random() < .5) else []
+        if outer != "item" or lead:
+            held = [*lead, *some(), *held, *some()]
+        elif rng.random() < .5:
+            held = ["- any options", "  ===", *held]
+        held = _hold(rng, outer, held, "src/item.py", "  " if where == "inside" else "")
+        if outer == "item" and rng.random() < .5:
+            held.insert(1, " any")   # goes on with the item's own line
+        kept = held[:1] if outer == "item" and where in ("inside", "nested") else []
+        if where == "nested":
+            held, kept = (["  " + line for line in [*lines, "", "- src/c.py"]] for lines in (held, kept))
+        gap = [""] if rng.random() < .5 else []
+        after = rng.choice([[], ["- src/b.py"], ["### Notes", "- src/b.py"], ["scope: any"]])
+        end = rng.choice([[], ["## Acceptance", "- docs/x.md"]])
+        section = ["## Declared file scope", "- src/a.py"]
+        before = {"before": [], "inside": section, "nested": [*section, "- Files:"], "undeclared": ["Do it."]}[where]
+        after = [*(section if where == "before" else []), *after, *end]
+        yield "\n".join([*before, *held, *gap, *after]), "\n".join([*before, *kept, "", *after])
+
+
+def test_fuzzed_containers_do_not_change_the_scope():
+    wrong, layouts = [], list(fuzzed_layouts(seed=2502, rounds=8))
+    for body, plain in layouts:
+        (paths, source), want = kb.card_declared_scope(body), kb.card_declared_scope(plain)
+        if source != want[1] or source != "inferred" and paths != want[0]:   # inferred paths come from the whole text
+            wrong.append((body, (paths, source), want))
+    assert {source for _, plain in layouts for source in [kb.card_declared_scope(plain)[1]]} == {"any", "heading", "inferred"}
+    assert len(layouts) > 500 and not wrong, f"{len(wrong)} of {len(layouts)}, first: {wrong[0]}"

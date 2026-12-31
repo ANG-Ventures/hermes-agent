@@ -562,8 +562,11 @@ A stacked child may also be opened against `main` with the parent named only on 
 **Record.** `pr_links` with `lands_after` and `superseded_by`. The intended base is `card_prs.base_ref`.
 
 **Writers.** `records pr-link` (base) and `records lands-after <pr> <pr>`; the kernel for a `stacked-on:` or `lands-after:` line that starts a comment line by the
-implementer or an operator. The line workers write, `stacked-on: <repo>#<parent>@<sha> <note>`, is about the card's PRs in the parent's repo. It is
-often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
+implementer or an operator. The line workers write, `stacked-on: <repo>#<parent>@<sha> <note>`, is about the card's PRs in the parent's repo. A number
+without a repo gives no new link once the card has PRs in more than one repo. It is
+often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. That gives no live link to a parent GitHub
+reports closed unmerged. A parent can still close later: a reader asks GitHub for the parent of each live link. Merged: met. Open, unanswered or
+closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
 in a PR body and names the verb, so a dependency is not lost silently.
 
 **Readers to convert.** `kanban-review-merge-pass.py`, `lib/landable.py`, `restack-onto-main.py`.
@@ -730,7 +733,7 @@ Measured spans. A slice that finds another live caller keeps that function and s
 | 1 | VH prism_soft_gate.py | 57 | `pr_cards`, `header_cards`, `rebind_own_keys` |
 | 1 | VH lib/line_owner.py | 59 | `_binding`, `_candidates`, `_rank` |
 | 1 | VH session-overview.py | 60 | `card_own_claims`, `card_pr_refs`, `pr_cards` |
-| 2 | VA hermes_cli/kanban_db.py | 157 | `_review_cycle_scan`, `_review_swaps`, `_REVIEW_EXIT_KINDS`, `_REVIEW_RESUME_KINDS`, `_latest_review_provenance`, `_review_handoff_implementer`, `_retry_status_for_run`, `_resume_status_from_events`, `_review_coverage_payload`, `_latest_review_coverage` |
+| 2 | VA hermes_cli/kanban_db.py | 157 | `_review_cycle_scan`, `_reviews_the_cycle`, `_REVIEW_EXIT_KINDS`, `_REVIEW_RESUME_KINDS`, `_latest_review_provenance`, `_review_handoff_implementer`, `_retry_status_for_run`, `_resume_status_from_events`, `_review_coverage_payload`, `_latest_review_coverage` |
 | 2 | VA hermes_cli/kanban_lifecycle_repair.py | 26 | `plan` |
 | 2 | VH review_of_record.py | 54 | `prose_index`, `parse` |
 | 2 | VH lib/operator_verdict.py | 64 | `coverage_verdict`, `close_verdict` |

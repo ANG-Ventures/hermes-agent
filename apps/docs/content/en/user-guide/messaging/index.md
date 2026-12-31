@@ -489,6 +489,7 @@ gateway:
     fast_close: true      # default; false = an option key takes a model turn too
     reach: false          # default; true = text and call him about blocking asks
     steer_answers: true   # default; false = an answer waits until the asking session's turn ends
+    call_wake: true       # default; false = what he says on the call of `reach` wakes no session
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
@@ -515,6 +516,12 @@ once it listens, unless that ask was already texted, or was cancelled by any act
 since the filing, the daily limit or the `OFF` file. An ask that a call read out
 before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
+
+With `call_wake`, when he answers that call, `scripts/wake-agent` wakes the session that filed each ask the call named. The
+wake holds his words, the id of the call and the `approve.py close --via call` command; the agent reads his words and
+runs it. The gateway closes nothing itself, and an approval cannot be given on a call. A voicemail, or a call on which he gave
+no clear answer, wakes nobody. His words are kept in `state/owner-reach/calls/` under the root home. `call_wake` is read from the
+root `config.yaml` at each answered call.
 
 ### Session continuity
 
@@ -810,12 +817,12 @@ Both settings are read when the gateway starts.
 
 ## Clarify Questions (Multi-Select)
 
-When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a numbered prompt (or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
+When the agent uses the `clarify` tool to ask you a question, the gateway renders the choices as a lettered prompt (numbered for multi-select; or native buttons on platforms that support them). Clarify supports **multi-select** questions too — the agent can let you pick several options at once:
 
 - **Messaging platforms** — the prompt says "Multiple selections allowed"; reply with the numbers separated by commas or spaces (e.g. `1, 3`), the option text, or your own free-form answer.
 - **Classic CLI / TUI** — multi-select renders as checkboxes: **Space** toggles an option, **Enter** submits the selection.
 
-Single-select prompts behave as before: pick one option by number, button, or text, or type your own answer via the "Other" path.
+Single-select prompts behave as before: pick one option by letter, number, button, or text, or type your own answer via the "Other" path.
 
 ## Tool Progress Notifications
 
