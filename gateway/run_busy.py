@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -804,7 +804,7 @@ class GatewayBusySessionMixin:
         if pending_event is None and not self._adapter_drains_after_turn(session_key):
             # Nothing drains a slot after this authority-run row: the steer goes back on the turn's
             # receipt (``_return_steer_on_receipt``) instead of running ahead of settlement.
-            self._return_steer_on_receipt(session_key, leftover_steer)
+            self._return_steer_on_receipt(session_key, leftover_steer, result.get(inbound_record.LEFTOVER_STEER_META))
             return True
         if leftover_steer:
             if pending_event is not None:
@@ -852,20 +852,22 @@ class GatewayBusySessionMixin:
         if not text:
             return None
         if not drains:
-            self._return_steer_on_receipt(session_key, text.strip(), newly_drained=True)
+            self._return_steer_on_receipt(session_key, text.strip(), meta, newly_drained=True)
             return None
         return text.strip(), meta
 
-    def _return_steer_on_receipt(self, session_key: str, text: str, *, newly_drained: bool = False) -> None:
+    def _return_steer_on_receipt(self, session_key: str, text: str, meta: Any, *, newly_drained: bool = False) -> None:
         """Hand *text* back as ``pending_steer`` on the executing admission's captured result (the
         receipt its submitter reads), once. Copying the turn result's own ``pending_steer`` is
         idempotent: text the receipt already carries is not added again. Text ``newly_drained`` from the
-        agent's buffer is a separate submission and is always added, even when it repeats a line."""
+        agent's buffer is a separate submission and is always added, even when it repeats a line. The receipt holds text
+        alone, so what *meta* says of the steer's chat stays here (``steer_handed_back``)."""
         from gateway.session_results import execution_result
         captured = execution_result.get()
         result = captured.get("result") if isinstance(captured, dict) else None
         if not isinstance(result, dict):
             return
+        inbound_record.steer_handed_back(self, session_key, meta)
         prior = str(result.get("pending_steer") or "").strip()
         if not newly_drained and f"\n{text}\n" in f"\n{prior}\n":
             return
@@ -2277,9 +2279,9 @@ class GatewayBusySessionMixin:
     async def _send_busy_drain_notice(self, event: MessageEvent, session_key: str, effective_mode: str) -> None:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""
         adapter = self._delivery_adapter_for(event.source)
-        if not adapter:
+        if not adapter or await carry_silently(self, event, session_key):
             return
-        if queued := self._queue_during_drain_enabled(effective_mode):
+        if queued := queues_in_drain(self, event, session_key, effective_mode):
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
@@ -2659,12 +2661,12 @@ class GatewayBusySessionMixin:
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return True
         event._bot_loop_admitted = True
-        inbound_record.keep_last_count(self, event.source)
+        await inbound_record.keep_last_count(self, event.source)
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True
 
-        effective_mode = self._effective_busy_input_mode(event.source)
+        effective_mode = replay_busy_mode(event, self._effective_busy_input_mode(event.source))
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)
             return True
@@ -2729,6 +2731,8 @@ class GatewayBusySessionMixin:
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
 
+        if getattr(event, "_followup_files", ()) and not refused:
+            return  # a replay after a restart that says nothing in this chat
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never
         # stamps the "last ack" timestamp.
         if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":

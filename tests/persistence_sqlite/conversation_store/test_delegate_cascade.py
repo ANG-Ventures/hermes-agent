@@ -12,6 +12,7 @@ import json
 import sqlite3
 
 from persistence.sqlite._schema import reconcile_state_schema
+from persistence.sqlite.conversation._store.deleted_rows import drop_all_deleted_rows
 from persistence.sqlite.conversation._store.sessions import _collect_delegate_child_ids, _delete_delegate_children
 
 
@@ -73,6 +74,7 @@ class TestDeleteDelegateChildrenPreservesParent:
 
         removed = _delete_delegate_children(conn, ["A"], media_root=str(tmp_path / "media"))
 
+        drop_all_deleted_rows(conn)
         assert "A" not in removed
         # Parent A and its messages survive; only delegate child B is gone.
         assert conn.execute("SELECT COUNT(*) FROM sessions WHERE id='A'").fetchone()[0] == 1

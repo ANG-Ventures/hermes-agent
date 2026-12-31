@@ -15,6 +15,7 @@ from hermes_cli.session_export import iter_user_prompt_records, to_legacy_export
 from hermes_cli.session_export_html import generate_multi_session_html_export
 from hermes_cli.session_export_md import _iso_timestamp
 from hermes_cli.sessions_cmd import _cmd_list
+from persistence.sqlite.conversation._store.deleted_rows import drop_deleted_rows
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
 from persistence.sqlite.conversation._store.sessions import (
@@ -136,7 +137,9 @@ def test_bulk_delete_and_prune_stay_below_sqlite_variable_limit(backend_store):
     db._execute_write(seed)
     db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)  # the legacy ceiling, deterministic
     assert backend_store.maintenance.prune_sessions(older_than_days=14, source="cron", media_root=MEDIA_ROOT).count == 1200
+    assert drop_deleted_rows(db, 600)
     db._execute_write(seed)
     db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
     assert delete_sessions(db, ids, media_root=MEDIA_ROOT)[0] == 1200
+    assert drop_deleted_rows(db, 600)
     assert db._read_one("SELECT COUNT(*) FROM messages WHERE session_id NOT IN (SELECT id FROM sessions)")[0] == 0

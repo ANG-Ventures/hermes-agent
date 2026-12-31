@@ -295,3 +295,31 @@ def test_dispatcher_soft_deadline_reaches_the_running_worker_once(worker_home, m
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False
     assert len(agent.steers) == 1
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_failed_actor_lookup_loses_no_note(worker_home, monkeypatch, mode):
+    """The watermark moves before the authors are looked up: a lookup that raised would lose both notes."""
+    from hermes_cli import kanban_actors
+
+    (worker_home / "config.yaml").write_text(f"records:\n  actors: '{mode}'\n")
+    monkeypatch.setenv("HERMES_PROFILE", "worker-bot")
+    agent = FakeAgent()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="live task")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        _unthrottle()
+        kt.inject_new_comments_from_env(agent)
+        kb.add_comment(conn, tid, author="desktop", body="first note")
+        kb.add_comment(conn, tid, author="pr-only-ci-reds", body="second note")
+    finally:
+        conn.close()
+
+    def broken(label):
+        raise OSError("File name too long")
+
+    monkeypatch.setattr(kanban_actors, "resolve", broken)
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is True
+    assert "first note" in agent.steers[0] and "second note" in agent.steers[0]

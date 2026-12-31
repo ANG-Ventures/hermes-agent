@@ -21,6 +21,7 @@ from agent.i18n import t
 from gateway import owner_reach, owner_receipts
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
+from gateway.drain_notice import drop_unwanted_notices, hand_over, restart_notices_off
 from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
@@ -31,6 +32,7 @@ from gateway.restart import (
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
@@ -232,7 +234,8 @@ class GatewayStartupMixin:
         # Acknowledge ONCE per chat so a queued message (esp. a slash command) does not look dead until
         # the gate releases; fire-and-forget, and a feedback nicety must never break queuing.
         try:
-            self._maybe_ack_startup_restore_queue(source)
+            if not restart_notices_off(self, source):  # else ``park_during_start`` tells what it cannot store
+                self._maybe_ack_startup_restore_queue(source)
         except Exception as e:
             logger.debug("startup-restore ack scheduling failed: %s", e)
 
@@ -247,6 +250,7 @@ class GatewayStartupMixin:
         queue = getattr(self, "_startup_restore_queue", None)
         if queue is None:
             return 0
+        await drop_unwanted_notices(self, queue)
         retry_delay = 0.1
         last_warning_at: dict[int, float] = {}
         last_phase_warning_at: dict[int, float] = {}
@@ -257,6 +261,8 @@ class GatewayStartupMixin:
                 return None
             try:
                 return self._session_key_for_source(src)
+            except ConversationStoreUnavailable:  # its chat all the same: the others go past it
+                return repr((src.platform, src.chat_id, src.thread_id))
             except Exception:
                 return None
 
@@ -264,11 +270,16 @@ class GatewayStartupMixin:
             blocked_key = _session_key(blocked_event)
             if blocked_key is None:
                 return False
-            for index in range(1, len(queue)):
-                candidate_key = _session_key(queue[index])
-                if candidate_key is not None and candidate_key != blocked_key:
-                    queue.insert(0, queue.pop(index))
-                    return True
+            # With restart notices off for any of them, one whose platform is up goes first: nobody was told to
+            # wait, and two chats of a platform that is down would take turns at the head.
+            quiet = any(restart_notices_off(self, e.source) for e in queue)
+            for only_up in ((True, False) if quiet else (False,)):
+                for index in range(1, len(queue)):
+                    candidate_key = _session_key(queue[index])
+                    if candidate_key is not None and candidate_key != blocked_key and not (
+                            only_up and self._adapter_for_source(queue[index].source) is None):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                        queue.insert(0, queue.pop(index))
+                        return True
             return False
 
         def _rate_limited_log(table: dict[int, float], ev, now: float):
@@ -314,7 +325,7 @@ class GatewayStartupMixin:
             chat = getattr(source, "chat_id", "unknown")
             phase_log("PHASE=startup_restore_replay_enter platform=%s chat=%s queue_remaining=%d", plat, chat, len(queue))
             try:
-                await adapter.handle_message(event)
+                await hand_over(self, adapter, event)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -325,7 +336,7 @@ class GatewayStartupMixin:
                 continue
             queue.pop(0)
             spool_path = getattr(event, "_hermes_restart_followup_path", None)
-            if spool_path:
+            if spool_path and not restart_notices_off(self, source):  # else it stays until it is answered
                 from gateway.fork_ext.restart_followups import acknowledge_followup
                 await asyncio.to_thread(acknowledge_followup, spool_path)
             last_warning_at.pop(id(event), None)

@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from gateway.inbound_record import off_loop
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
 
@@ -686,8 +687,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"
         try:
             if adapter_supports_push(adapter):
-                source, _identity = runner._build_wake_source(
-                    plat, adapter, sub, profile=sub_profile,
+                source, _identity = await off_loop(
+                    runner, runner._build_wake_source, plat, adapter, sub, profile=sub_profile,
                     creator_session_key=row.get("session_key") or None,
                 )
                 await deliver_wake(

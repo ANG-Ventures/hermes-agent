@@ -4403,20 +4403,23 @@ def session_owner_profile(session_id: Optional[str]) -> Optional[str]:
         if not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0
-            )
-            try:
-                hit = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)
-                ).fetchone()
-            finally:
-                conn.close()
+            hit = peek_session(path, sid, "1")
         except Exception:
             continue
         if hit is not None:
             return name
     return None
+
+
+def peek_session(path: Path, session_id: str, columns: str) -> Optional[tuple]:
+    """*columns* of one session of the ``state.db`` at *path*, None when it has no such session; raises when it cannot
+    be read. For a question to every profile: with 31 of them this takes 25 ms, and persistence readers, which probe
+    the search tables first, 60 ms and their import."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    try:
+        return conn.execute(f"SELECT {columns} FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+    finally:
+        conn.close()
 
 
 def _actor_profiles(actor: MutationActor) -> frozenset[str]:
@@ -9606,16 +9609,18 @@ def delegated_child_write(conn: sqlite3.Connection):
 
     The capability token is reset on EVERY exit, including a PRAGMA that raises on a
     closed connection (Prism 87255cd0399f): it is set inside the outer try and reset
-    in the outermost finally, after the fence is restored.
+    in the outermost finally, after the fence is restored. A connection that had no fence (a spawned descendant on a
+    board outside its fenced root, or an outer lift) gets none: its later writes would fail as "readonly database".
     """
     lift = None
     try:
         lift = _DELEGATED_CHILD_COMMENT_GRANT.set(True)
+        fence = conn.execute("PRAGMA query_only").fetchone()[0]
         conn.execute("PRAGMA query_only=OFF")
         try:
             yield
         finally:
-            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA query_only={fence}")
     finally:
         if lift is not None:
             _DELEGATED_CHILD_COMMENT_GRANT.reset(lift)
@@ -9634,8 +9639,10 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
 
 def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
     """Keep only verified operator proof, even before actor stamping is enabled."""
-    from hermes_cli import kanban_identity as ident
+    from hermes_cli import kanban_identity as ident, kanban_journal
 
+    if kanban_journal.disabled():   # the proof costs about 1 ms and only the journal's line keeps it
+        return {}
     from gateway.session_context import is_cron_session
 
     if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
@@ -9878,13 +9885,13 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
 
 
 def scrub_archive_cron_receipts(db_path: Path) -> None:
-    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
-    with the archive's own triggers off, and refuse the archive if any survive
-    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
-    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
+    triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     with contextlib.closing(connect_tracked(db_path)) as conn:
+        # A checkpointed board's triggers call this where they cannot be switched off (Python 3.11).
+        conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
@@ -10557,7 +10564,9 @@ def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
     """Newest ``task_events`` row of ``kind`` (optionally scoped to one run)."""
-    sql = "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?"
+    # +kind: SQLite would take the index on kind and read every such event of the board (20 ms, mostly under the write
+    # lock; 400 ms with cold pages) instead of the card's own events (0.03 ms).
+    sql = "SELECT payload FROM task_events WHERE task_id = ? AND +kind = ?"
     params: tuple[Any, ...] = (task_id, kind)
     if run_id is not None:
         sql += " AND run_id = ?"
@@ -12062,7 +12071,7 @@ def release_stale_claims(
             _record_task_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
             )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
@@ -12579,8 +12588,8 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
     ``(None, True)`` when the card was never reviewed."""
-    rr = conn.execute(
-        "SELECT max(id) FROM task_events WHERE task_id = ? AND kind = 'review_requested'", (task_id,),
+    rr = conn.execute(   # +kind: the index on kind reads every such event of the board, 0.2 s with cold pages
+        "SELECT max(id) FROM task_events WHERE task_id = ? AND +kind = 'review_requested'", (task_id,),
     ).fetchone()[0]
     if rr is None:
         return None, True
@@ -12968,7 +12977,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     from hermes_cli import kanban_open_pr as op
 
     def rows():
+        from hermes_cli import kanban_superseded_open as successors
+
         refs = op.implementing_refs(task_id, conn=conn)
+        # A verified park routes its successor even when another card implements it: the card waits for that PR, so
+        # neither the contract nor an unrelated survivor passes it.
+        parked: dict = {}
+        closed = successors.superseded_prs(conn, task_id, successors=parked)
         if routed_only:
             # Ownership alone does not prove a route. Keep the contract bound
             # to PRs which actually triggered review, not a merged sibling.
@@ -12978,24 +12993,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
                 urls = md.get("auto_routed_open_prs")
                 if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
                     routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
-            # A verified park routes its successor even when another card
-            # implements it. This constrains the bind, not survivor ownership.
-            from hermes_cli import kanban_superseded_open as successors
-            parked = {}
-            closed = successors.superseded_prs(conn, task_id, successors=parked)
             routed.difference_update(closed)
             owned = (str(ref) for ref in refs if str(ref).lower() in routed)
             return list(dict.fromkeys([*owned, *parked]))
-        return [str(ref) for ref in refs]
+        return list(dict.fromkeys([*(str(ref) for ref in refs), *parked]))
 
-    mode = op.record_switch.mode("prs")
-    if mode == "on":
-        return rows()
-    legacy = _legacy_routed_prs(conn, task_id, routed_only)
-    if mode == "shadow":
-        old = {str(ref).lower() for ref in op.extract_pr_refs(*legacy)}
-        op.compare_prs(task_id, "contract" if routed_only else "survivor", sorted(old), sorted(rows()))
-    return legacy
+    return op.read_prs(task_id, "contract" if routed_only else "survivor",
+                       lambda: _legacy_routed_prs(conn, task_id, routed_only), rows)
 
 
 def _legacy_routed_prs(conn, task_id, routed_only):
