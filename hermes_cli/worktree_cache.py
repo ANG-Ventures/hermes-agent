@@ -108,7 +108,7 @@ LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eli
 # than an hour after the last failure nor past the time the repo stops being learned. A skipped repo prints a
 # ``cooldown`` row and keeps rc 1 (never a silent success). Configured repos and ``refresh --repo`` are never
 # skipped. The file is ignored after a clock rollback or a newer create-log row of a clone that worked (a failed
-# fallback clone, or an unsupported_opts row logged before its clone runs, is not new learning), and removed on a
+# fallback clone, or an older unsupported_opts row that has no rc, is not new learning), and removed on a
 # build/refresh. Only failed transport attempts hold a repo, never a checkout, empty-origin or config fault.
 LEARNED_COOLDOWN = "refresh-cooldown.json"
 LEARNED_COOLDOWN_BASE_S = 900.0
@@ -704,11 +704,13 @@ def _log_rows(window_s: float, now: Optional[float] = None) -> Iterator[dict]:
 
 def learned_repos(s: Optional[Settings] = None, *, now: Optional[float] = None) -> list:
     """Fleet repos cloned here in the last LEARN_WINDOW_S that ``worktree_cache.repos`` does not list,
-    most-cloned first, at most LEARN_MAX (t_d153df52)."""
+    most-cloned first, at most LEARN_MAX (t_d153df52). A clone that failed (rc) teaches nothing (t_cf412c69)."""
     s = s or settings()
     counts: dict = {}
     for row in _log_rows(LEARN_WINDOW_S, now):
         slug = row.get("repo")
+        if row.get("rc") not in (None, 0):      # a renamed or mistyped slug is no template source
+            continue
         if not isinstance(slug, str) or slug in s.repos or repo_slug(_default_url(slug)) != slug:
             continue
         counts[slug] = counts.get(slug, 0) + 1
@@ -1384,9 +1386,11 @@ def _kanban_clone(url: str, dest: Optional[str], git_opts: Sequence[str], s: Set
     if other:
         target = Path(dest or kanban_clone.default_dest(url)).absolute()
         record_fallback("kanban_clone", "unsupported_opts", repo_slug(url), None, target)
-        _log({"ts": round(time.time(), 3), "caller": "kanban_clone", "repo": repo_slug(url), "mode": "clone",
-              "dest": str(target), "cow": False, "reason": "unsupported_opts", "opts": other})
-        return plain()
+        ts = round(time.time(), 3)
+        rc = plain()
+        _log({"ts": ts, "caller": "kanban_clone", "repo": repo_slug(url), "mode": "clone", "dest": str(target),
+              "cow": False, "reason": "unsupported_opts", "opts": other, "rc": rc})
+        return rc
     return clone(url, dest, caller="kanban_clone", branch=branch, quiet="--quiet" in git_opts, s=s,
                  served_opts=served, register_opts=register, registered=registered)
 
@@ -1520,7 +1524,7 @@ def cmd_refresh(args) -> int:
             slug, ts = row.get("repo"), float(row.get("ts") or 0)
             if slug in learned and ts > last_seen.get(slug, 0.0):
                 last_seen[slug] = ts
-            # new learning: a clone that worked. An unsupported_opts row is logged before its clone runs (no rc).
+            # new learning: a clone that worked. An unsupported_opts row without rc was logged before its clone ran.
             ok = row.get("rc") == 0 or (row.get("rc") is None and row.get("reason") != "unsupported_opts")
             if slug in learned and ok and ts > last_ok.get(slug, 0.0):
                 last_ok[slug] = ts

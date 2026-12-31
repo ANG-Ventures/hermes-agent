@@ -25,7 +25,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
+from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
@@ -7435,7 +7435,8 @@ def _dispatch_once_locked(
         ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
     # The shadow preview asks the hold about the rows' pin: the text's pin may hold a card they would release.
-    _shadow_held = _kph.held_routes(_typed, dict(_pause_cache), conn) if _mode == "shadow" and not dry_run else {}
+    _shadow_cache, _shadow, _shadow_routes = dict(_pause_cache), [], {}
+    _shadow_held = _kph.held_routes(_typed, _shadow_cache, conn) if _mode == "shadow" and not dry_run else {}
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
@@ -7497,23 +7498,13 @@ def _dispatch_once_locked(
             preview = copy(spillover)
             preview.continuation_dry_run = True
             for original, candidate in zip(ready_rows, _typed):
-                tid = candidate["id"]
-                shadow_caps, shadow_ports, shadow_rules = {}, {}, {}
-                answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
-                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_shadow_held,
-                                    worktree_out=shadow_ports, board=board, carry_out={}, rules_out=shadow_rules,
-                                    pause_cache=dict(_pause_cache),
-                                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
-                def compared(card, route, rules, limits, ports):
-                    only = limits.get("only", {}).get(tid)
-                    if route[0] == "portable":
-                        only, _ = _portable_only(conn, card, card["assignee"] or _eff_default, preview,
-                                                 _caps, only, ports.get(tid))
-                    preferred = tuple(only) if isinstance(only, _ProsePreferred) else None
-                    return route, rules.get(tid), {"hard": getattr(only, "fallback", only), "preferred": preferred}
-
-                _placement_diff(conn, tid, compared(original, row_route[tid], row_rules, _caps_out, _worktree_ports),
-                                compared(candidate, answer, shadow_rules, shadow_caps, shadow_ports))
+                theirs = candidate, {}, {}, {}  # its rules, limits and ports, as ``tell`` takes them
+                _shadow_routes[candidate["id"]] = _route_row(
+                    conn, candidate, preview, _eff_default, _native, _linked, _lineage, caps=_caps,
+                    caps_out=theirs[2], binds=_binds, held=_shadow_held, worktree_out=theirs[3], board=board,
+                    carry_out={}, rules_out=theirs[1], pause_cache=dict(_pause_cache),
+                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
+                _shadow.append(((original, row_rules, _caps_out, _worktree_ports), theirs))
         result.route_ms += (time.monotonic() - _route_t0) * 1000.0
         _kts.add("route/route_rows", (time.monotonic() - _route_t0) * 1000.0)
         result.carry_scan_ms += _carry_budget.spent_s * 1000.0
@@ -7566,7 +7557,8 @@ def _dispatch_once_locked(
                 row_route[r["id"]] = ("wait", _held)
         if _mode == "shadow" and not dry_run and _typed:
             _fleet = []
-            other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
+            pins = {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed}
+            other = _shadow_routes = _unplanned_routes(conn, _typed, pins)
             for candidate in _typed:
                 tid = candidate["id"]
                 if tid not in _shadow_held and candidate["origin_host"] and _resolves_unplanned:
@@ -7577,13 +7569,14 @@ def _dispatch_once_locked(
                     why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
                     if why is not None:
                         other[tid] = ("wait", why)
-                _placement_diff(conn, tid, _pause_held.get(tid) or row_route.get(tid, ("local", None)),
-                                _shadow_held.get(tid) or other.get(tid, ("local", None)))
+                _shadow.append(((candidate, {}, {}, {}),) * 2)
     # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8), after BOTH branches: pre-route holds win, then resume pins.
     row_route.update(_pause_held)
     _kph.gate_rows(conn, ready_rows, result, row_route, dry_run, _pause_cache, lane="ready",
                    planned=spillover is not None, entry=entry,
                    pool=spillover.config if spillover is not None else None, caps=_caps)
+    kanban_placement_shadow.tell(conn, _typed, _shadow, _shadow_routes, _shadow_held, _shadow_cache, row_route, result,
+                                 spillover, _caps, default_assignee)
     # Browser Sandboxes resolution gate (t_42728faf): after every route is known, before any spawn.
     if _mode == "on":
         # Browser resources, collision scopes and ReadyTurns must see the real card.
@@ -8084,6 +8077,8 @@ def _dispatch_once_locked(
                  "to_model": model, "reason": capped.get("reason", "unknown")}
         if event["reason"] == "pool_shed":
             event.update({k: capped[k] for k in ("pool", "eligible", "max_priority")})
+        elif event["reason"] == _duet.REASON:
+            event.update({k: capped[k] for k in ("lapsing_24h_usd", "min_lapse_usd", "on_duet", "cap")})
         if capped.get("fallback_skipped"):
             event["skipped"] = capped["fallback_skipped"]
         with _kbc.write_txn(conn):
@@ -8828,6 +8823,12 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
+        if fallback_selection is None:
+            fallback_selection = _duet.selection(conn, row["id"], row_assignee, placed_host, cache=health_cache,
+                                                 lane=_lane_override_for(row_assignee), now=time.time(),
+                                                 banned=fallback_flagship_banned)
+            if fallback_selection is not None:
+                admitted_routes.pop(row["id"], None)    # it spends nothing of the pool it was admitted on
         _exempt = _host_loop(row, placed_host, row_assignee, fallback_selection)     # no start here
         _start_held = (None if _exempt else _klh.start_hold(force_host is not None, studio_loop, _pause_cache, book=True))
         if _start_held is not None:
@@ -10739,6 +10740,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
 from hermes_cli import kanban_dispatch_start as _kds
+from hermes_cli import kanban_duet_credit as _duet
 from hermes_cli import kanban_dispatcher_gone as _kdg
 from hermes_cli.kanban_ready_turns import ReadyTurns, card_facts, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own

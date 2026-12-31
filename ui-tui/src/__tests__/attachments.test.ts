@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { ComposerToken } from '../app/interfaces.js'
-import { droppedTokens, expandTokens, imageToken, nextImageIndex } from '../domain/attachments.js'
+import { droppedTokens, expandTokens, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
 
 const paste = (label: string, text: string): ComposerToken => ({ kind: 'paste', label, text })
 
@@ -79,6 +79,12 @@ describe('nextImageIndex (user-facing numbering)', () => {
     // or expandTokens would resolve two different files to one label.
     expect(nextImageIndex([image(2)])).toBe(3)
   })
+})
+
+it('a file name cannot close its chip or put a marker in the text', () => {
+  const label = mediaToken('audio', 'a]]]{!id}.wav')
+  expect(label).not.toContain('{!id}')
+  expect(label.indexOf(']]')).toBe(label.length - 2)
 })
 
 describe('droppedTokens (deleting the token unattaches the thing)', () => {

@@ -770,7 +770,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
 
     def end_batch(self) -> None:
         """Reads go to Linear again."""
-        self._pre = None
+        self._pre, self.record_sent = None, {}
 
     def batch_size(self) -> int:
         return SPLIT_BATCH if self.split_index else BATCH

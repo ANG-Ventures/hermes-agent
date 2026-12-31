@@ -1,7 +1,46 @@
-"""Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, and the quote
-it leaves open."""
+"""Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, the quote
+it leaves open, and whether a refusal may quote it."""
 
-from typing import Optional
+import functools
+import logging
+from typing import Callable, Optional
+
+from agent.redact import redact_sensitive_text, redact_terminal_output
+
+logger = logging.getLogger(__name__)
+
+
+_NOT_QUOTED = "a lifecycle command, not quoted because its text may hold a secret"
+
+
+def quotes_only_secret_free(describe: Callable[..., Optional[str]]) -> Callable[..., Optional[str]]:
+    """*describe* names what in a text is refused; ``quotable_hit`` decides whether its words may quote that text."""
+
+    @functools.wraps(describe)
+    def describe_quotable(text: str, *args: bool) -> Optional[str]:
+        return quotable_hit(describe(text, *args), text)
+
+    return describe_quotable
+
+
+def quotable_hit(hit: Optional[str], source: str) -> Optional[str]:
+    """*hit* names a refused call and quotes it from *source*, the WHOLE enclosing text. It is kept only when masking
+    *source* changes nothing: what marks a secret (quotes, an ``@``, a ``host=`` on the line) can sit outside the call.
+
+    The cost, accepted: a source that holds any secret anywhere, or only an assignment that looks like one
+    (``API_TOKEN=$X``), gets the unquoted wording, even when the refused line itself is harmless. The verdict never
+    depends on this."""
+    return hit if hit is None or _masked(source) == source else _NOT_QUOTED
+
+
+def _masked(text: str) -> Optional[str]:
+    """*text* as terminal output would show it, with every assignment masked too, as when the file read is an ``.env``
+    or a shell rc: the guard does not say which file *text* came from. None when masking it fails."""
+    try:
+        return redact_sensitive_text(redact_terminal_output(text), secret_file=True)
+    except Exception:  # health: allow BLE001 -- wording only: raising here would drop a verdict already reached
+        logger.warning("lifecycle guard could not mask the text it refused", exc_info=True)
+        return None
 
 
 def _local_substitution_bodies(text: str) -> list[str]:

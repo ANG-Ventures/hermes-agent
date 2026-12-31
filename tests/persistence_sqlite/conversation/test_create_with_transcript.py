@@ -217,15 +217,21 @@ def test_a_copy_that_fails_leaves_nothing(store, tmp_path, between):
     _assert_sound(tmp_path, "source")
 
 
-def test_a_parent_deleted_meanwhile_fails_the_copy(store, tmp_path, between):
-    store.sessions.create(NewSession(session_id="kept", source="cli"))
-    store.messages.append("kept", NewMessage(role="user", content="bittern"))
-    between.append(lambda: store.sessions.delete("source", media_root=str(tmp_path / "media")))
-    with pytest.raises(PermanentStoreError):
-        store.sessions.create_with_transcript(FORK, _said(3))
+def test_a_parent_deleted_meanwhile_leaves_the_copy_whole_and_without_one(store, tmp_path, between):
+    copied, said = _copy_of_source(store), _rows(tmp_path, "source")
+    between.append(lambda: between.clear() or store.sessions.delete("source", media_root=str(tmp_path / "media")))
+    store.sessions.create_with_transcript(FORK, copied)
     while store.maintenance.drop_deleted_rows(budget_s=60) is False:
         pass
-    _assert_sound(tmp_path, "kept")
+    assert store.sessions.get("source") is None and store.sessions.get("fork").parent_session_id is None
+    assert _rows(tmp_path, "fork") == said
+    _assert_sound(tmp_path, "fork")
+
+
+def test_a_parent_that_never_was_is_refused(store, tmp_path, between):
+    with pytest.raises(PermanentStoreError):
+        store.sessions.create_with_transcript(NewSession(session_id="fork", source="cli", parent_session_id="nobody"), _said(3))
+    _assert_sound(tmp_path, "source")
 
 
 @pytest.mark.parametrize("release", ["this", "older"])

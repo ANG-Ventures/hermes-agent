@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
+from hermes_cli.models_fast_regions import is_openai_fast_model
+from hermes_cli.provider_ids import id_of_catalog_key
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
@@ -46,7 +48,6 @@ from hermes_cli.models_catalog_static import (
     _BORROWED_MODEL_PROVIDERS,
     _LIVE_FIRST_PICKER_PROVIDERS,
     _MODELS_DEV_PREFERRED,
-    _OPENAI_FAST_MODE_PREFIXES,
     _PROVIDER_ALIASES,
     _PROVIDER_LABELS,
     _PROVIDER_MODELS,
@@ -1480,7 +1481,8 @@ def normalize_provider(provider: Optional[str]) -> str:
     """Normalize provider aliases to canonical ids. ``"auto"`` passes through — use
     ``hermes_cli.auth.resolve_provider()`` to resolve it from credentials."""
     normalized = (provider or "openrouter").strip().lower()
-    return _PROVIDER_ALIASES.get(normalized, normalized)
+    # A saved id may be a catalogue key the alias view leaves out because it is also a model name.
+    return _PROVIDER_ALIASES.get(normalized) or id_of_catalog_key(normalized)
 
 
 def provider_label(provider: Optional[str]) -> str:
@@ -1491,13 +1493,6 @@ def provider_label(provider: Optional[str]) -> str:
         return "Auto"
     normalized = normalize_provider(normalized)
     return _PROVIDER_LABELS.get(normalized, original or "OpenRouter")
-
-
-def _is_openai_fast_model(model_id: Optional[str]) -> bool:
-    """OpenAI flagship eligible for Priority Processing. Codex-series excluded — the Codex Responses
-    API doesn't accept ``service_tier``."""
-    base = _strip_vendor_prefix(str(model_id or "")).split(":")[0]
-    return bool(base) and "codex" not in base and base.startswith(tuple(_OPENAI_FAST_MODE_PREFIXES))
 
 
 def _strip_vendor_prefix(model_id: str) -> str:
@@ -1844,7 +1839,7 @@ def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str]
         return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
     return (
         _is_anthropic_fast_model(model_id)
-        or _is_openai_fast_model(model_id)
+        or is_openai_fast_model(model_id)
         or is_grok_46_family(str(model_id or "")))
 
 
@@ -2104,12 +2099,13 @@ def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
 
 
 def _api_key_credentials(normalized: str) -> tuple[str, str]:
-    """``(api_key, base_url)`` from ``resolve_api_key_provider_credentials``; empty strings on any miss."""
+    """``(api_key, base_url)`` a catalog probe uses together; empty strings on any miss."""
     try:
         from hermes_cli.auth import resolve_api_key_provider_credentials
+        from hermes_cli.auth_declared_providers import catalog_probe_base_url
 
         creds = resolve_api_key_provider_credentials(normalized)
-        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+        return str(creds.get("api_key") or "").strip(), catalog_probe_base_url(normalized, creds)
     except Exception:
         return "", ""
 
@@ -2374,7 +2370,9 @@ def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) ->
         return ""
     try:
         normalized = normalize_provider(provider)
-        if normalized != normalize_provider(cfg_provider):
+        # Alias view only: inference ignores ``model.base_url`` under a saved catalogue key
+        # (``kimi-for-coding``), so the provider's key must not go there either.
+        if normalized != _PROVIDER_ALIASES.get(cfg_provider, cfg_provider):
             return ""
     except Exception:
         return ""

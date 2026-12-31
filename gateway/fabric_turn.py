@@ -18,12 +18,37 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway import host_pin
+from gateway import host_pin, inbound_record
 
 logger = logging.getLogger(__name__)
 
 #: The coordinator's bearer token, in the profile's ``.env``; unset sends none.
 TOKEN_NAME = "FABRIC_COORDINATOR_TOKEN"
+
+
+def coordinator_token(config: Any) -> str:
+    """The bearer token this gateway sends the coordinator: the profile's ``FABRIC_COORDINATOR_TOKEN``, else what
+    ``fabric.coordinator.token_file`` holds. A gateway on the coordinator's own computer names the file the
+    coordinator minted, so the token has one copy and is in no profile's ``.env``. A file that cannot be read,
+    or that is not one token (a FIFO would hold the turn, a second line is no header value), sends none: the
+    coordinator then refuses, and the chat is told so at once."""
+    from agent.secret_scope import get_secret_str
+    token = get_secret_str(TOKEN_NAME)
+    named = ((config.get("fabric") or {}).get("coordinator") or {}).get("token_file")
+    if token or not named:
+        return token
+    try:
+        path = Path(str(named)).expanduser()
+        if not path.is_file():
+            raise OSError("it is not a file")
+        with path.open(encoding="utf-8-sig") as file:
+            words = file.read(4096).split()
+        if len(words) != 1:
+            raise ValueError("it does not hold one token")
+        return words[0]
+    except (OSError, ValueError, RuntimeError) as error:      # RuntimeError: a ``~user`` with no home
+        logger.error("fabric: the coordinator's token file %s cannot be read: %s", named, error)
+        return ""
 
 
 def session_hosts(runner: Any) -> Any:
@@ -158,13 +183,16 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
     message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one."""
+    and that is the same message, not a second one. Both are masked as the agent of a turn that runs here masks them
+    (the setting of the profile in scope: the chat's)."""
     if not message:
         return None
     persist = persist or {}
+    shown = message if persist.get("message") is None else persist["message"]
+    content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     owner = "placed-" + (hashlib.sha256(f"{session_id}\n{inbound_message_id}".encode()).hexdigest()[:32]
                          if inbound_message_id else uuid.uuid4().hex)
-    row = {"role": "user", "content": message if persist.get("message") is None else persist["message"],
+    row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
     if persist.get("display_kind"):
@@ -480,7 +508,6 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         # Whether a pool computer may be in a turn of this chat cannot be read: never "it was never placed".
         logger.error("fabric: %s cannot be looked at: %s", home / host_pin.PLACED_FILE, error)
         return _refused(runner, PLACED_UNKNOWN)
-    from agent.secret_scope import get_secret_str
     from fabric.session.stub import HostUnavailable, NotesUnreadable
     from gateway.config import platform_value
     from gateway.run_config_loaders import ephemeral_prompt_for_turn
@@ -538,6 +565,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # message nowhere else. With it go the ones an earlier kill left unsent, in one turn, as waiting
             # messages are joined for a turn that runs here.
             own = _entry(session_id, message, inbound_message_id, persist)
+            message = own["message"] if own is not None else message
             try:
                 held[:] = await asyncio.to_thread(hold, home, session_id, own)
             except (OSError, TypeError, ValueError):
@@ -553,7 +581,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             session_id=session_id, message="\n\n".join(entry["message"] for entry in held) if held else message,
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
-            token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
+            token=await asyncio.to_thread(coordinator_token, config) if pinned else "",     # only a placed turn asks
+            cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
             show=_shows(runner, source, still_current), on_sent=sent)
         if result is None:      # it runs here: what the chat is owed goes out before its reply

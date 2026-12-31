@@ -14,7 +14,9 @@ function it is in must then be inside the helper's call) or ``exempt``. The code
 from __future__ import annotations
 
 import ast
+import os
 import re
+import signal
 import time
 from collections import Counter
 from pathlib import Path
@@ -27,7 +29,7 @@ from agent.conversation_loop import _close_durable_failed_turn, _codex_app_serve
 from agent.interrupt_control import reconcile_steer_tickets
 from agent.voice_turn_route import spoken_steer_row
 from tests.agent.test_run_agent import _mock_response
-from tests.agent.test_steer_interrupted_tool_drain import _DURING_TOOL, _PROBE, TRANSFER, _agent
+from tests.agent.test_steer_interrupted_tool_drain import _DURING_TOOL, _PROBE, SESSION, TRANSFER, _agent
 from hermes_state import SessionDB
 
 PLAIN = "plain correction"
@@ -248,6 +250,67 @@ def test_a_plain_steer_ahead_of_a_ticketed_redirect_is_handed_back_too(db):
     assert not any(PLAIN in text or "new direction" in text for text in saved), saved
     assert result.get("pending_steer") == PLAIN
     assert agent.withdraw_steer("adm-1") is True
+
+
+@pytest.mark.parametrize("max_iterations", [90, 1], ids=["next-request", "budget-summary"])
+def test_a_dispatched_plain_steer_is_saved_before_the_provider_is_called(db, max_iterations):
+    """A process killed during that request never reaches the turn's next save, and nobody else holds the text."""
+    agent = _agent(db)
+    agent.max_iterations = max_iterations
+    saved: list = []
+
+    def model_call(api_kwargs):
+        if any(PLAIN in str(m.get("content")) for m in api_kwargs["messages"]):
+            saved.append([row["content"] or "" for row in db.get_messages(agent.session_id)])
+            return _mock_response(content="done", finish_reason="stop")
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+        return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+    agent._interruptible_api_call = model_call
+    _DURING_TOOL.append(lambda: agent.steer(PLAIN))
+    try:
+        agent.run_conversation("do the task")
+    finally:
+        _DURING_TOOL.clear()
+    assert len(saved) == 1 and sum(PLAIN in text for text in saved[0]) == 1, saved
+    assert sum(PLAIN in (row["content"] or "") for row in db.get_messages(agent.session_id)) == 1
+
+
+@pytest.mark.platforms("posix")
+def test_a_kill_during_the_rebuilt_request_keeps_the_plain_steer_ahead_of_a_ticketed_redirect(tmp_path):
+    """The redirect's checkpoint held the steer back, and the next save came only once the call returned. The
+    ticketed redirect stays out of the transcript: its owner runs it again."""
+    path = tmp_path / "state.db"
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(60)  # a stuck child dies of SIGALRM, so the wait below ends and its assertion fails
+        try:
+            agent, calls = _agent(SessionDB(path)), []
+
+            def model_call(_api_kwargs):
+                calls.append(1)
+                if len(calls) == 3:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                if len(calls) == 2:
+                    assert agent.steer(PLAIN) and agent.redirect("new direction", ticket="adm-1")
+                    raise InterruptedError("request cancelled by the redirect")
+                call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+                return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+
+            agent._interruptible_api_call = model_call
+            agent.run_conversation("do the task")
+        finally:
+            os._exit(3)
+    _pid, status = os.waitpid(pid, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    store = SessionDB(path)
+    try:
+        rows = [row["content"] or "" for row in store.get_messages(SESSION)]
+    finally:
+        store.close()
+    assert sum(PLAIN in text for text in rows) == 1, rows
+    assert not any("new direction" in text for text in rows), rows
 
 
 def test_chat_keeps_the_steer_its_string_reply_cannot_name(db):

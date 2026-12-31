@@ -75,7 +75,7 @@ import { useBatteryPoll } from './useBatteryPoll.js'
 import { useComposerState } from './useComposerState.js'
 import { useConfigSync } from './useConfigSync.js'
 import { useDrainQueueOnSettle } from './useDrainQueueOnSettle.js'
-import { shouldDetachEditedHistoryInput, useInputHandlers } from './useInputHandlers.js'
+import { useInputHandlers } from './useInputHandlers.js'
 import { useLongRunToolCharms } from './useLongRunToolCharms.js'
 import { usePromptSuggestion } from './usePromptSuggestion.js'
 import {
@@ -1519,22 +1519,12 @@ export function useMainApp(gw: GatewayClient) {
    * reconciled against the tokens still in the text — deleting an
    * `[[ Image N ]]` is how the user unattaches it.
    */
-  const updateInput = useCallback<StateSetter<string>>(
-    next => {
-      composerActions.setInput(prev => {
-        const value = typeof next === 'function' ? next(prev) : next
-
-        composerActions.syncTokens(value)
-
-        if (shouldDetachEditedHistoryInput(composerState.historyIdx, composerRefs.historyRef.current, value)) {
-          composerRefs.historyDraftRef.current = value
-          composerActions.setHistoryIdx(null)
-        }
-
-        return value
-      })
+  const updateInput = useCallback(
+    (value: string, undone = false) => {
+      composerActions.syncTokens(value, undone)
+      composerActions.setInput(value)
     },
-    [composerActions, composerRefs, composerState.historyIdx]
+    [composerActions]
   )
 
   const appComposer = useMemo(

@@ -1152,8 +1152,9 @@ class SessionHosts:
                         # ``PIN_WAIT_S`` with nothing said would end the same way.
                         raise host_pin.PinAskRefused(
                             f"The coordinator refused this gateway's request to run the chat on {request['pin']} "
-                            f"(HTTP {refused.code}): the profile's FABRIC_COORDINATOR_TOKEN is missing or is not the "
-                            "coordinator's `session-lease` token. Nothing ran. `/host clear` runs the chat here."
+                            f"(HTTP {refused.code}): the profile's FABRIC_COORDINATOR_TOKEN (or the file its "
+                            "`fabric.coordinator.token_file` names) is missing or is not the coordinator's "
+                            "`session-lease` token. Nothing ran. `/host clear` runs the chat here."
                         ) from refused
                     raise
                 self._granted[session_id] = grant["host"]

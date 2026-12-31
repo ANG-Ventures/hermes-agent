@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Collection, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Collection, Iterator, List, Optional, Sequence, Tuple
 
 from hermes_cli.plugin_sdk import declared_engine
 from hermes_constants import get_hermes_home
@@ -164,12 +164,30 @@ def forget_sessions(session_ids: Sequence[str], budget_s: float,
     as a general plugin.
     """
     done = True
+    for forget in _bundled_functions("forget_sessions"):
+        done = forget(session_ids, str(get_hermes_home()), budget_s, still_deleted) and done
+    return done
+
+
+def held_sessions(session_ids: Collection[str]) -> set[str]:
+    """Which of these chats, all deleted by the user, a bundled engine's store still has rows of in the active home, by
+    the engine's own ``held_sessions(session_ids, hermes_home)``. ``forget_sessions`` takes them out."""
+    return set().union(*(held(session_ids, str(get_hermes_home())) for held in _bundled_functions("held_sessions")))
+
+
+def clear_index(budget_s: float) -> None:
+    """Have each bundled engine take the words of deleted chats out of its store's search index in the active home, by its
+    own ``clear_index(hermes_home, budget_s)``. The engine decides how often it begins that."""
+    for clear in _bundled_functions("clear_index"):
+        clear(str(get_hermes_home()), budget_s)
+
+
+def _bundled_functions(name: str) -> Iterator[Callable]:
     for engine_dir in _loader.iter_plugin_dirs(_CONTEXT_ENGINE_PLUGINS_DIR):
         with _LOAD_LOCK:
-            forget = getattr(importlib.import_module(f"{__package__}.{engine_dir.name}"), "forget_sessions", None)
-        if forget is not None:
-            done = forget(session_ids, str(get_hermes_home()), budget_s, still_deleted) and done
-    return done
+            function = getattr(importlib.import_module(f"{__package__}.{engine_dir.name}"), name, None)
+        if function is not None:
+            yield function
 
 
 def _register_host_token_counter(engine_dir: Path, name: str) -> None:

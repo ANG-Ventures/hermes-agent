@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # ``sqlite_util.connect_read`` instead. A new raw connect fails the contract until it is either routed
 # through the helper or listed here with the reason it is not a read connection.
 _NOT_READ_CONNECTIONS = {
+    ("index_pass.py", "_open"): (1, "the weekly pass over the search indexes; it writes, and its reads are lookups by key"),
     ("assertion_store.py", "_open_connection"): (1, "read-write branch; the read_only branch uses connect_read"),
     ("command.py", "_doctor_repair_schema_stamp_apply_text"): (1, "doctor repair writer"),
     ("dag.py", "_init_db"): (1, "SummaryDAG writer connection"),
