@@ -54,6 +54,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -572,12 +573,29 @@ def install_views(start: Mapping[str, Any]) -> None:
         raise SystemExit(f"fabric.session_host.root is inside {root} on this computer; set it to a directory outside")
     config = root / "config"
     config.mkdir(exist_ok=True)
-    (config / "model-slots.json").write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if config.resolve() != root.resolve() / "config":     # a link would lead the writes out of this home
+        raise SystemExit(f"{config} on this computer is a link to {config.resolve()}; make it a directory")
+    _replace(config / "model-slots.json", json.dumps({"slots": start["slots"]}))
     # Also when empty: an earlier start's file is still here (Prism 9d1d2f2b5e86).
-    (config / "model-meta.json").write_text(json.dumps({"models": start.get("meta") or {}}), encoding="utf-8")
+    _replace(config / "model-meta.json", json.dumps({"models": start.get("meta") or {}}))
     if start["registry"]:
-        (config / REGISTRY).write_text(start["registry"], encoding="utf-8")
+        _replace(config / REGISTRY, start["registry"])
         os.environ["HERMES_USAGE_REGISTRY"] = str(config / REGISTRY)
+
+
+def _replace(path: Path, text: str) -> None:
+    """``path`` becomes a file of its own. A link there is replaced, never written through: it can lead to this
+    computer's own catalog (Prism 9d1d2f2b5e86). ``utils.atomic_write_text`` keeps the link and writes its target.
+    It keeps the mode of the file it replaces; a new one, or one in a link's place, is 0600 (Prism 5cb84b1b537e)."""
+    mode = 0o600
+    with contextlib.suppress(FileNotFoundError):
+        old = path.lstat().st_mode
+        mode = stat.S_IMODE(old) if stat.S_ISREG(old) else mode
+    fresh = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    with open(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+        out.write(text)
+    fresh.chmod(mode)
+    os.replace(fresh, path)
 
 
 def register_gate() -> None:

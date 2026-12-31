@@ -357,6 +357,17 @@ def test_nvidias_own_models_keep_their_vendor(home, bare):
     assert mp.flagship_model_match(bare, {}, "custom") is None
 
 
+def test_nvidias_standard_row_lifts_the_ban_of_the_bare_id(home):
+    """Prism 08623d1f66d4: no provider's rule turns this bare id into its ``nvidia/`` spelling."""
+    bare = "llama-3.1-nemotron-70b-instruct"
+    _rows(home, {bare: {"tier": "flagship"}})
+    assert mp.flagship_model_match(f"nvidia/{bare}", {}, "nvidia") == "tier: flagship"
+    _rows(home, {f"other/{bare}": {"tier": "standard"}})
+    assert mp.flagship_model_match(f"nvidia/{bare}", {}, "nvidia") == "tier: flagship"
+    _rows(home, {f"nvidia/{bare}": {"tier": "standard"}})
+    assert mp.flagship_model_match(f"nvidia/{bare}", {}, "nvidia") is None
+
+
 @pytest.mark.parametrize("tail", ["", ":free"])
 @pytest.mark.parametrize("lane", ["openai-codex", "claude-apr", "cpa", "openrouter", "nvidia", "copilot"])
 def test_a_lane_before_one_slash_of_a_row_key_is_not_a_vendor(home, monkeypatch, lane, tail):
