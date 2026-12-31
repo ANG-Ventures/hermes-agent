@@ -43,7 +43,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_pr_gate as _prg, kanban_records_prs as _prs, record_switch
 
@@ -353,6 +353,31 @@ def unmerged_refs(refs, *, query_fn: Optional[QueryFn] = None,
 _CARD_IN_BRANCH_RE = re.compile(r"(?:^|/)(t_[0-9a-f]{8})(?:$|[-_/.])")
 
 
+class HeadOwner(NamedTuple):
+    """Whose PR a head branch says it is. Neither cards nor operator: it proves nothing either way."""
+    cards: tuple = ()
+    operator: bool = False
+
+    def is_card(self, task_id: Optional[str]) -> bool:
+        return bool(task_id) and task_id in self.cards
+
+    def is_other_card(self, task_id: Optional[str]) -> bool:
+        return bool(self.cards) and task_id not in self.cards
+
+
+def head_owner(head_ref: Optional[str]) -> HeadOwner:
+    return HeadOwner(tuple(dict.fromkeys(_CARD_IN_BRANCH_RE.findall(head_ref or ""))), branch_is_operators(head_ref))
+
+
+# ``owner_of(ref, head_ref)``: a gate with a board passes the one that records the branch first
+# (:func:`kanban_records_prs.head_found`).
+OwnerFn = Callable[[Any, Optional[str]], HeadOwner]
+
+
+def _parsed_owner(_ref, head_ref: Optional[str]) -> HeadOwner:
+    return head_owner(head_ref)
+
+
 def branch_names_other_card(head_ref: Optional[str], task_id: Optional[str]) -> bool:
     """True when ``head_ref`` carries a card id and none of them is ``task_id``: another card's PR.
     A branch with no card id at all proves nothing either way (False)."""
@@ -382,7 +407,8 @@ def branch_names_card(head_ref: Optional[str], task_id: Optional[str]) -> bool:
 def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
                  survivor_pr=None, query_fn: Optional[QueryFn] = None,
                  task_id: Optional[str] = None, unowned: Optional[list] = None,
-                 owned: Optional[list] = None, pending: Optional[list] = None) -> list:
+                 owned: Optional[list] = None, pending: Optional[list] = None,
+                 owner_of: OwnerFn = _parsed_owner) -> list:
     """Extract + resolve: the FLEET PRs that block ``done`` -- OPEN or unreadable.
 
     Foreign-owner refs are dropped before any lookup (see :data:`FLEET_OWNERS`).
@@ -426,7 +452,7 @@ def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
             if (ref.repo.lower(), ref.number) not in declared:
                 payload = query_fn(ref.repo, ref.number)  # memoised: no second lookup
                 head_ref = payload.get("head_ref") if isinstance(payload, dict) else None
-                if not branch_names_card(head_ref, task_id):
+                if not owner_of(ref, head_ref).is_card(task_id):
                     if unowned is not None:
                         unowned.append(ref)
                     continue
@@ -443,11 +469,12 @@ def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
             if (ref.repo.lower(), ref.number) not in declared:
                 payload = query_fn(ref.repo, ref.number)  # memoised: no second lookup
                 head_ref = payload.get("head_ref") if isinstance(payload, dict) else None
-                if branch_names_other_card(head_ref, task_id) or branch_is_operators(head_ref):
+                owner = owner_of(ref, head_ref)
+                if owner.is_other_card(task_id) or owner.operator:
                     if unowned is not None:
                         unowned.append(ref)
                     continue
-                if owned is not None and branch_names_card(head_ref, task_id):
+                if owned is not None and owner.is_card(task_id):
                     owned.append(ref)
             kept.append(ref)
         opened = kept
@@ -1055,7 +1082,7 @@ class SharedWorkspaceSupersessionError(ClosedUnmergedPrError):
 
 def card_supersession(closed, *, card: str, card_status: Optional[str], card_prs, query_fn: Optional[QueryFn],
                       sha_check: Optional[ShaCheckFn] = None, targets_fn: Optional[SupersedeTargetsFn] = None,
-                      files_fn: Optional[FilesFn] = None) -> list:
+                      files_fn: Optional[FilesFn] = None, owner_of: OwnerFn = _parsed_owner) -> list:
     """Cover entries for every closed ref in ``closed`` that ``card``'s merged work superseded (rules 1-4
     above); ``[]`` unless EVERY closed ref is covered. Each entry is the survivor-ref shape
     :func:`kanban_survivor.preserve` records, plus ``supersedes`` (the closed PR) and ``card``."""
@@ -1076,7 +1103,8 @@ def card_supersession(closed, *, card: str, card_status: Optional[str], card_prs
         head_ref = payload.get("head_ref") if isinstance(payload, dict) else None
         # Positive ownership, as the open-PR route: the head branch must name ``card``. An operator
         # or no-card branch is nobody's own PR (Prism fe296d065135 / 4cacc8c8c4b5).
-        if branch_names_card(head_ref, card) and not branch_is_operators(head_ref):
+        owner = owner_of(r, head_ref)
+        if owner.is_card(card) and not owner.operator:
             merged[(r.repo.lower(), r.number)] = r
     if not merged:
         return []

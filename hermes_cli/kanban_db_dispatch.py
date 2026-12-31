@@ -1611,8 +1611,10 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
             for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
                 pulls = open_page(page)
                 for pr in pulls:
-                    if not op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
+                    head_ref = (pr.get("head") or {}).get("ref")
+                    if not op.head_owner(head_ref).is_card(task_id):
                         continue
+                    prs.head_found(conn, op._prg.PrRef(repo, pr["number"]), head_ref, source="timeout", task_id=task_id)
                     if excluded is not None and (pr["number"] in excluded or any(
                         link.role == prs.IMPLEMENTS and link.task_id != task_id
                         for link in prs.cards_for_pr(repo, pr["number"], conn=conn)
@@ -1922,6 +1924,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     error=error,
                     metadata=payload,
                 )
+                if handback:
+                    _kb._krp.record_timeout(conn, tid, handback["pr"], run_id)
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )

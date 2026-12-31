@@ -426,7 +426,9 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, newest_pr_comment_at,
-                "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')",
+                "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened'"
+                # The row of a killed run's PR came without a hand-back. Refused one, the card works on.
+                + (", 'timed_out_handback_refused')" if mode == "on" else ")"),
                 cols=", kind, payload", strict=True)):
             return finish(None)
         resolver = pr_state_resolver or _kb._PrStateResolver()

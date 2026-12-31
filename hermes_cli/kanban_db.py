@@ -13334,10 +13334,11 @@ def complete_task(
         unowned_prs: list = []
         branch_owned_prs: list = []
         pending_prs: list = []
+        _head_of = functools.partial(_krp.head_found, conn, source="completion", task_id=task_id)
         still_open = _open_pr.open_pr_refs(
             result, summary, metadata=metadata, survivor_pr=survivor_pr,
             query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs, pending=pending_prs,
+            owned=branch_owned_prs, pending=pending_prs, owner_of=_head_of,
         )
         if pending_prs and task_id:
             # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
@@ -13347,7 +13348,7 @@ def complete_task(
             for ref in pending_prs if _gh is not None else ():
                 pr = _fresh_probe._lookup_pr(_gh, ref)
                 if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
-                        and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
+                        and _head_of(ref, str((pr.get("head") or {}).get("ref") or "")).is_card(task_id)):
                     still_open.append(ref)
                     branch_owned_prs.append(ref)
         if unowned_prs:
@@ -13654,7 +13655,8 @@ def complete_task(
                     sup_card, "own_work",
                     lambda: [pr for run in list_runs(conn, sup_card) for pr in _open_pr.authored_pr_refs(run.metadata)],
                     lambda: _krp.own_work(conn, sup_card)),
-                query_fn=_closed_query)
+                query_fn=_closed_query,
+                owner_of=functools.partial(_krp.head_found, conn, source="supersession", task_id=task_id))
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, result, summary, metadata=metadata,
