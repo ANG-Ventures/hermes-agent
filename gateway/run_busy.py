@@ -1530,9 +1530,9 @@ class GatewayBusySessionMixin:
         * any other kind REPLACES the queued wake in place: newest text first, then one line naming
           the kinds of the earlier notices it folded, then each child's read that waited (t_649f0706).
 
-        Other earlier text is dropped, not merged: the slot runs under the newest wake's own security context,
-        and with a read under the read's session pin. A slot that absorbed a person's input, and plugin injections, are never
-        touched. User messages are never coalesced."""
+        Other earlier text is dropped, not merged: the slot runs under the newest wake's own security
+        context, and with a read under the read's session pin. A slot that absorbed a person's input,
+        and plugin injections, are never touched. User messages are never coalesced."""
         from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
         card = meta.get(CARD_ID_KEY)

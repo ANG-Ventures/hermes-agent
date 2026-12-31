@@ -117,9 +117,10 @@ def keep_reads(meta: dict, old: Any, text: str) -> list:
     """*meta*, of the wake with *text* that takes the slot of *old*, takes over the reads waiting there; returns them.
     The turn then reports a result, so a chat that hides warnings must not mute it (Prism c698d7787586), and it stays
     with the conversation the read is for: a /new ends it with the dropped-wake page, as in the saved queue."""
-    reads = [read for read in child_reads(old) if read != text]
+    own = meta.get(KEPT_READS_KEY) or []   # already in *text*: a folded wake that a restart queued again
+    reads = [read for read in child_reads(old) if read != text and read not in own]
     if reads:
-        meta[KEPT_READS_KEY] = reads
+        meta[KEPT_READS_KEY] = join_reads(own, reads)
         meta.pop("notification_category", None)
         if not meta.get("gateway_session_id"):
             meta.update({k: v for k, v in old.metadata.items() if k in _PIN_KEYS})

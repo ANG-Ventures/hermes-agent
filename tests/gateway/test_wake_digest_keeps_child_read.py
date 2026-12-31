@@ -145,3 +145,14 @@ def test_a_notice_over_a_read_stays_a_result_of_the_reads_conversation(env):  # 
     assert pin.items() <= carrying.metadata.items()
     _queue_and_release(read, [tid, plain])
     assert plain.metadata["notification_category"] == "diagnostic" and "gateway_session_id" not in plain.metadata
+
+
+def test_a_folded_wake_queued_again_after_a_restart_keeps_its_read(env):  # health: allow F811 -- a pytest fixture
+    """The restart spool carries text and metadata, not the queue's private attributes."""
+    tid, read = _read(env)
+    text, folded = read.text, _notice(tid)
+    _queue_and_release(read, ["READ", folded])
+    spooled = MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    second = dataclasses.replace(read, text="second read", metadata=dict(read.metadata))
+    (slot,) = _queue_and_release(second, ["READ", spooled, tid])
+    assert text in slot and "second read" in slot
