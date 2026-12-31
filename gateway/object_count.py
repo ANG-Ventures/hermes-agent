@@ -42,9 +42,8 @@ def _words_in_code() -> set[str]:
             found = found.__func__
         elif type(found) is property:
             found = found.fget
-        while type(found) is FunctionType:
-            todo.append(found.__code__)
-            found = vars(found).get("__wrapped__")
+        if type(found) is FunctionType:
+            todo.append(found)
     words: set[str] = set()
     seen: set[int] = set()
     while todo:
@@ -54,9 +53,9 @@ def _words_in_code() -> set[str]:
                 words.add(found)
         elif type(found) in (tuple, frozenset):
             todo += found
-        elif type(found) is CodeType and id(found) not in seen:
-            seen.add(id(found))
-            todo += found.co_consts
+        elif type(found) in (FunctionType, CodeType) and id(found) not in seen:
+            seen.add(id(found))  # functions can wrap each other in a circle
+            todo += found.co_consts if type(found) is CodeType else (found.__code__, vars(found).get("__wrapped__"))
     return words
 
 

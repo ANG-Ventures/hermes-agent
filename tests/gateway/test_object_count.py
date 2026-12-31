@@ -1,10 +1,11 @@
 """t_caf5855c: the gateway can log which objects it holds, and does not unless config.yaml asks for it."""
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -56,6 +57,22 @@ def test_a_key_that_no_code_spells_out_is_not_logged(monkeypatch):
     line = object_count.object_count_line()
 
     assert _counts(line, "dict_shapes") == {"{leak_role|?}": 5_000} and person not in line
+
+
+def test_functions_that_wrap_each_other_are_each_read_once(monkeypatch):
+    def outer():
+        return "leak_outer"
+
+    def inner():
+        return "leak_inner"
+
+    functools.update_wrapper(outer, inner)
+    inner.__wrapped__ = outer
+    module = ModuleType("wraps_in_a_circle")
+    module.outer = outer
+    monkeypatch.setattr(object_count, "sys", SimpleNamespace(modules={module.__name__: module}))
+
+    assert object_count._words_in_code() == {"leak_outer", "leak_inner"}
 
 
 @pytest.fixture
