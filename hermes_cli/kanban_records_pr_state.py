@@ -352,14 +352,14 @@ def _stack(c, target, sources, by, proof, *, head, spent, local, replay, changed
     """The links of a ``#N@sha`` line, for the card's PRs in the repo of ``target``, the parent: a branch is cut from its own. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link.
-    A ``spent`` line gives no new one."""
+    One in ``spent`` gets no new one."""
     for child in sources:
         if child[0] != target[0] or child == target:
             continue
         if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
-        elif not spent:
+        elif child not in spent:
             yield _link(c, child, target, by, proof, local=local, replay=replay, head=head, changed=changed)
 
 
@@ -370,13 +370,13 @@ class _Row(NamedTuple):
     given: int
     since: int
     ended: Optional[int]
-    replaced: bool
+    reason: Optional[str]
 
 
 def _history(c, tid):
     return [_Row((row[0], row[1]), *row[2:]) for row in c.execute(
         """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
-                  p.end_reason IS 'superseded'
+                  p.end_reason
            FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
            WHERE p.task_id=? AND p.role='implements'""", (tid,))]
 
@@ -398,11 +398,22 @@ def _child(rows, at, sources):
         pr, = prs
         if pr in sources:
             return pr
-        at = max((row.ended for row in rows if row.pr == pr and row.replaced), default=None)
+        at = max((row.ended for row in rows if row.pr == pr and row.reason == 'superseded'), default=None)
         if at is None:
             return None
         rows = [row for row in rows if row.pr != pr]
     return None
+
+
+def _spent(rows, at, target):
+    """The PRs that the card got after each PR a ``stacked-on:`` line of ``at`` was about had merged. Only a merge spends
+    the line: a PR given to another card, or corrected off this one, does not."""
+    then = {row.pr for row in _had([row for row in rows if row.pr != target and row.pr[0] == target[0]], at)}
+    merged = {row.pr: row.ended for row in rows if row.reason == 'merged'}
+    if not then or not then <= merged.keys():
+        return set()
+    last = max(merged[pr] for pr in then)
+    return {row.pr for row in rows} - {row.pr for row in rows if row.since <= last}
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -422,13 +433,11 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
             continue
         repo = next(iter(repos)) if value.startswith('#') else None
         if parent:
-            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not when each PR
-            # it was about has merged.
+            # Read again, the line also counts for a PR opened since: it is often posted before the PR. Not for one
+            # opened after each PR it was about had merged.
             target = _key(repo or parent[1], int(parent[2]))
-            then = _had([row for row in history if row.pr != target and row.pr[0] == target[0]], said_at)
-            spent = bool(then) and all(row.ended is not None and not row.replaced for row in then)
-            made += _stack(c, target, sources, by, rec._link_proof.get() or proof, head=parent[3].lower(), spent=spent,
-                           local=local, replay=replay, changed=changed)
+            made += _stack(c, target, sources, by, rec._link_proof.get() or proof, head=parent[3].lower(),
+                           spent=_spent(history, said_at, target), local=local, replay=replay, changed=changed)
             continue
         try:
             if len(parts) == 2:

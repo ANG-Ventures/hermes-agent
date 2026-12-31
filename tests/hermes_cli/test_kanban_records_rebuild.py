@@ -1622,6 +1622,18 @@ def test_a_stack_line_whose_pr_merged_gives_no_later_pr_a_wait(board, monkeypatc
     assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
 
 
+@pytest.mark.parametrize('repo', ['', PR[:-3]])
+def test_a_stack_line_counts_for_a_pr_the_card_got_before_its_first_pr_merged(board, monkeypatch, repo):
+    """#12 came while #11 was open, so it waits as on the live path; #20 came after the merge."""
+    c, tid = board
+    merged(monkeypatch, 11, 15)
+    for at, number in (1, 11), (12, 12), (30, 20):
+        ran(c, tid, at, own_prs=[f'{PR[:-3]}#{number}'])
+    post(c, tid, f'stacked-on: {repo}#7@{A}')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
 def test_the_pr_of_the_run_that_wrote_the_line_counts_before_a_later_one(board, monkeypatch):
     """2eb1bd3d0609: a PR recorded before that run's hand-back made the line's repo unclear."""
     c, tid = board

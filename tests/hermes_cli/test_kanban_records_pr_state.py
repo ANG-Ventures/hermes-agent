@@ -941,6 +941,23 @@ def test_a_restored_cron_line_is_not_the_operators(home, monkeypatch):
         assert not _live(c)
 
 
+@pytest.mark.parametrize('repo', ['', REPO])
+@pytest.mark.parametrize('taken', [False, True])
+def test_a_pr_corrected_off_the_card_does_not_spend_its_stack_line(home, monkeypatch, repo, taken):
+    """Only a merge does: #11 was recorded on the wrong card, and #12 is the branch that the line is about."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {repo}#7@{SHA}', run_id=run)
+        for table in 'card_prs', 'task_comments':   # not in the second of the correction and of #12
+            c.execute(f'UPDATE {table} SET created_at=created_at-10')
+        c.commit()
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        card, role = (kb.create_task(c, title='other'), 'implements') if taken else (tid, 'works_on')
+        assert cli('pr-link', card, PR, '--role', role) == 0
+        _give(tid, 12)
+        assert _live(c) == [(11, 7), (12, 7)]
+
+
 @pytest.mark.parametrize('rebuilt', [False, True])
 def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypatch, rebuilt):
     boards.switch(home, links='off' if rebuilt else 'on', prs='on')
