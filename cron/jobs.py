@@ -3889,7 +3889,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         else:  # released before it started, or its owner died
             to = "due" if row.due_at in slots.waiting([]) else "cancelled"
         move(conn, row.id, expect=row.state, to=to)
-    repeats = _occ_interrupted(conn, jid, slots, rows, bool(in_flight))
+    repeats = _occ_interrupted(conn, jid, slots, rows, bool(in_flight), job)
     if slots.refire_owed:
         occurrence_store.stamp_interruption(conn, jid, job, slots.key)
     quota = _occ_instant(job.get("quota_hold_until"))
@@ -3957,16 +3957,19 @@ def _occ_ran(row: occurrence_store.Occurrence, job: dict[str, Any]) -> bool:
 
 
 def _occ_interrupted(conn, jid: str, slots: _Slots, rows: list[occurrence_store.Occurrence],
-                     was_in_flight: bool) -> Optional[str]:
+                     was_in_flight: bool, job: dict[str, Any]) -> Optional[str]:
     """Keep a killed run's row ``interrupted`` while its re-fire is owed. Returns the row a re-fire now repeats."""
     cut = [r.id for r in rows if r.state == "interrupted"]
     if not slots.refire_owed:
         for occ_id in cut:
             occurrence_store.move(conn, occ_id, expect="interrupted", to="done")
         return cut[-1] if cut else None
-    if not cut and not was_in_flight:  # request_restart_requeue comes after the killed run was recorded
-        last = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND state='done'"
-                            " ORDER BY updated_at DESC LIMIT 1", (jid,)).fetchone()
+    # request_restart_requeue comes after the killed run was recorded; a replay marker takes a run that was not. A row
+    # closed before the job's last run is an older run's: the killed one had no row (json mode, or a lost write).
+    if not cut and not was_in_flight and not job.get("replay_pending"):
+        last = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND state='done' AND updated_at>=?"
+                            " ORDER BY updated_at DESC LIMIT 1",
+                            (jid, _occ_instant(job.get("last_run_at")) or "")).fetchone()
         if last is not None:
             occurrence_store.move(conn, last[0], expect="done", to="interrupted")
     return None

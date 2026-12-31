@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from cron import jobs as cj
-from cron import quota_hold
+from cron import occurrence_store, quota_hold
 from cron import runtime_state as rs
 from cron import scheduler_tick, shutdown_replay, unreachable_retry
 from hermes_cli.config_defaults import DEFAULT_CONFIG
@@ -585,6 +585,32 @@ def test_a_replay_marker_read_in_json_mode_leaves_the_kept_rows_alone(home, cloc
     cj.save_jobs(jobs)
     assert sum(map(len, shutdown_replay.consume_replay_markers().values())) == 1
     assert _sql(home, "SELECT * FROM occurrences") == before
+
+
+@pytest.mark.parametrize("schedule", ["2026-12-28T09:00:00+00:00", DAILY])
+def test_a_run_cut_off_in_json_mode_is_not_taken_for_an_older_run_that_ended(home, clock, monkeypatch, schedule):
+    monkeypatch.setattr(occurrence_store, "_now", lambda: cj._occ_instant(clock["now"].isoformat()))
+    jid = _job(schedule=schedule)
+    cj.trigger_job(jid)
+    _dispatch()
+    assert cj.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    ended = "SELECT * FROM occurrences WHERE due_at='2026-12-28T08:00:00+00:00'"
+    before = _sql(home, ended)
+    assert _rows(home)[1:] == [("manual", "done", "28 08:00")]
+    _json_mode(monkeypatch)
+    clock["now"] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    owner = _claim(jid)
+    if schedule == DAILY:
+        assert cj.mark_job_run(jid, False, "Script exited with code -15", expected_fire_owner=owner)
+        assert cj.request_restart_requeue(jid, "drain")
+    else:
+        assert shutdown_replay.mark_replay_pending(jid, fire_owner=owner, run_id="run-b")
+    _json_mode(monkeypatch, on=False)
+    shutdown_replay.consume_replay_markers()
+    cj.get_due_jobs()
+    assert _sql(home, ended) == before
+    assert ("manual", "done", "28 09:00") in _rows(home)  # the cut run has a row of its own
 
 
 def test_a_retiring_export_names_the_runs_it_would_lose_and_the_way_to_drop_them(home, clock):
