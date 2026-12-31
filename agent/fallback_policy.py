@@ -1258,15 +1258,15 @@ def door_rider(row: Mapping[str, Any]) -> str:
 # the pinned seat is unavailable; the tail says why, in words, never naming the seat, the lane or a
 # card (the header already names the route; owner ruling 2026-10-17). A reason not listed here is
 # shown only when it is a plain token (operator 2026-12-05: a string the relay invents later could
-# carry a seat or card), underscores read as spaces; anything else gets no tail.
+# carry a seat or card), underscores read as spaces; anything else gets no tail. The relay says
+# ``throttle`` for three gates on a new account: requests/min, traffic share, a chat begun elsewhere.
 PIN_REFUSED_HEAD = "pinned seat unavailable"
 _PIN_REFUSAL_PLAIN_TOKEN = re.compile(r"[a-z_]{1,24}")
 PIN_REFUSAL_PHRASES = {
-    "drain": "drained",
-    "quota_seat": "out of quota",
-    "quota_model": "out of quota",
-    "ineligible": "not eligible",
-    "unknown_sub": "not in the pool", "throttle": "over its requests-per-minute limit",
+    "drain": "drained", "ineligible": "not eligible", "unknown_sub": "not in the pool",
+    "quota_seat": "out of quota", "quota_model": "out of quota",
+    "fable_reserved": "holding its remaining weekly quota for Fable",  # refuses non-Fable calls only
+    "throttle": "held back by its new-account limits",
 }
 
 
