@@ -105,7 +105,12 @@ def test_a_script_file_that_groups_its_calls_is_read(refused, tmp_path):
     assert refused("bash outer.sh")
 
 
-@pytest.mark.parametrize("command", ["bash bad.sh; ./loop.sh", "bash bad.sh; { ./loop.sh; }"])
+@pytest.mark.parametrize("command", [
+    "bash bad.sh; ./loop.sh",
+    "bash bad.sh; { ./loop.sh; }",
+    "bash loop.sh; bash bad.sh",
+    "{ bash loop.sh; }; { bash bad.sh; }",
+])
 def test_a_symlink_loop_does_not_hide_another_script(refused, tmp_path, monkeypatch, command):
     """``Path.resolve`` raises RuntimeError on a loop up to Python 3.12; the raise ended the whole script walk."""
     loop = tmp_path / "loop.sh"
