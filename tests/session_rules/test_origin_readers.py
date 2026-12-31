@@ -379,6 +379,22 @@ def test_named_profile_transcript_follows_its_own_switch(work, monkeypatch, tmp_
         store.close()
 
 
+@pytest.mark.parametrize("origin", ["human", None])
+def test_timeline_lists_a_joined_request_that_quotes_a_handoff(tmp_path, origin):
+    """The shown text no longer fits the stored layout: the layout says who wrote it, not the words left."""
+    quote = turns.LEGACY_SUMMARY_PREFIX + " what is this?"
+    joined = dict(role="user", content="nudge\n\n" + quote, origin="continuation",
+                  display_metadata={"origin_spans": [["continuation", None, 5], [origin, None, len(quote)]]})
+    assert _project_for_display([joined])[0]["display_content"] == quote
+    store = _store_chat(tmp_path, "s", joined, dict(role="assistant", content="ok"))
+    try:
+        (entry,) = store.messages.read_session_timeline("s").entries
+        assert quote.startswith(entry.preview.rstrip("…"))
+        assert store.messages.read_prompt_page("s", entry.row_id).returned == 2
+    finally:
+        store.close()
+
+
 def _call(method, **params):
     from tui_gateway import server
     reply = server.handle_request({"id": "2", "method": method, "params": params})

@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
+from session_rules.origin import reader
 from session_rules.turns import (
     HOOK_WAKE_PREFIX, ORIGIN, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
     user_originated_turn_view,
@@ -50,13 +51,19 @@ def _preview_columns(db) -> str:
 
 
 def _prompt_preview(db, content, display_kind, summary, display_metadata, origin):
-    message = project_compaction_message_for_display({
+    stored = {
         "role": "user", "content": _decode_content(content),
         "display_kind": display_kind, "_compressed_summary": bool(summary),
         "display_metadata": _decode_display_metadata(display_metadata),  # names a re-stated request (#131104)
         ORIGIN: origin,
-    })
-    if message is None or user_originated_turn_view(message) is None:
+    }
+    message = project_compaction_message_for_display(stored)
+    if message is None:
+        return ""
+    # A stored layout fits the stored text only: with the switch on, the stored row says who wrote what is shown.
+    facts = reader(stored)
+    row = {**stored, "display_kind": message.get("display_kind")} if facts and facts.mode == "on" else message
+    if user_originated_turn_view(row) is None:
         return ""
     content = message.get("content")
     if display_kind == STEER_DISPLAY_KIND:  # the user's words, not the marker wrapping them
