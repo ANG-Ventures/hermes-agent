@@ -96,8 +96,8 @@ def _switch(agent):
     _emit_switch_announce(agent, "model-a", "model-b", "lane-b", old_provider="lane-a")
 
 
-def _away(still=False):
-    return NoticeText(away_line("lane-b/model-b", "lane-a/model-a", {"why": "relay busy"}, 0.0, still=still),
+def _away():
+    return NoticeText(away_line("lane-b/model-b", "lane-a/model-a", {"why": "relay busy"}, 0.0),
                       NoticeKind.ROUTE_CHANGE)
 
 
@@ -156,7 +156,6 @@ def _lines():
         ("route: model switched", not_page, _emitted(_switch)),
         ("route: pinned elsewhere", not_page, [("info", _pin())]),
         ("route: away", not_page, [("info", _away())]),
-        ("route: still away", not_page, [("info", _away(still=True))]),
         ("compaction: done", not_alerts, status(_announce((34, 20_000)))),
         ("compaction: after fallback", not_alerts, status(_announce((34, 20_000), after_fallback=True))),
         ("compaction: nothing to do", not_alerts, status(_announce((286, 164_000)))),
