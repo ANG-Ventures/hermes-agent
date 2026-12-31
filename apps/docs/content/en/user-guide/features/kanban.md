@@ -1758,6 +1758,8 @@ Every `hermes kanban <action>` verb is also reachable as `/kanban <action>` — 
 
 Quote multi-word arguments the same way you would on a shell — `run_slash` parses the rest of the line with `shlex.split`, so `"..."` and `'...'` both work.
 
+A `/kanban comment` typed in a gateway chat or the browser does not count as a ruling on the card, whoever typed it: the board cannot tell who the sender is, and the reply says so. To rule on a card, tell the agent, or run `hermes kanban comment` in a terminal with the operator token.
+
 ### Mid-run usage: `/kanban` bypasses the running-agent guard
 
 The gateway normally queues slash commands and user messages while an agent is still thinking — that's what stops you from accidentally starting a second turn while the first is in flight. **`/kanban` is explicitly exempted from this guard.** The board lives in `~/.hermes/kanban.db`, not in the running agent's state, so reads (`list`, `show`, `context`, `tail`, `watch`, `stats`, `runs`) and writes (`comment`, `unblock`, `block`, `assign`, `archive`, `create`, `link`, …) all go through immediately, even mid-turn.

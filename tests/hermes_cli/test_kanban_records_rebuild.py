@@ -113,14 +113,14 @@ def test_closed_approval_cannot_permit(board):
 
 @pytest.mark.parametrize('mode', ['off', 'shadow'])
 def test_writer_proof_survives_restore(board, tmp_path, monkeypatch, mode):
-    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_identity as ident
 
     c, tid = board
     boards.switch(tmp_path / '.hermes', actors=mode)
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
-    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
-    monkeypatch.setattr(actors, '_under_gateway', lambda name: True)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
     snapshot = tmp_path / 'before'
     with closing(sqlite3.connect(snapshot)) as dest:
@@ -136,13 +136,13 @@ def test_writer_proof_survives_restore(board, tmp_path, monkeypatch, mode):
 
 
 def test_sendback_journals_operator_proof(board, tmp_path, monkeypatch):
-    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_identity as ident
     from tests.hermes_cli import test_kanban_records_reviews as reviews
 
     c, _ = board
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
     monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
-    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
     monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
     tid = reviews._in_review(c)
     ok, why = kb.request_changes(c, tid, reason='fix', claimer='default',
