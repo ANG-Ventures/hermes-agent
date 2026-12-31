@@ -16,7 +16,7 @@ from agent.chat_completion_helpers import _emit_fallback_announce, _emit_switch_
 from agent.context_compressor_refill import RAPID_REFILL_WARNING_TEMPLATE
 from agent.context_engine import automatic_compaction_status_message
 from agent.error_classifier import FailoverReason
-from agent.fallback_cause import flush_banner
+from agent.fallback_cause import away_line, flush_banner
 from agent.fork_ext.compaction_ext import _format_compaction_announce
 from agent.notice_text import NoticeKind, NoticeText, notice_kind
 from agent.status_output import StatusOutputMixin
@@ -96,6 +96,11 @@ def _switch(agent):
     _emit_switch_announce(agent, "model-a", "model-b", "lane-b", old_provider="lane-a")
 
 
+def _away():
+    return NoticeText(away_line("lane-b/model-b", "lane-a/model-a", {"why": "relay busy"}, 0.0),
+                      NoticeKind.ROUTE_CHANGE)
+
+
 def _pin(**kwargs):
     return format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"}, **kwargs)
 
@@ -150,8 +155,7 @@ def _lines():
         ("route: held hops", not_page, _emitted(_held_fallback)),
         ("route: model switched", not_page, _emitted(_switch)),
         ("route: pinned elsewhere", not_page, [("info", _pin())]),
-        ("route: pin, own fallback", not_page, [("info", _pin(own_fallback=True))]),
-        ("route: pin, labelled", not_page, [("info", _pin(own_fallback=True, fallback_label="relay busy"))]),
+        ("route: away", not_page, [("info", _away())]),
         ("compaction: done", not_alerts, status(_announce((34, 20_000)))),
         ("compaction: after fallback", not_alerts, status(_announce((34, 20_000), after_fallback=True))),
         ("compaction: nothing to do", not_alerts, status(_announce((286, 164_000)))),

@@ -39,9 +39,9 @@ from agent.custom_entry_pool import pool_matches_runtime, snapshot_pool_matches
 from agent.error_classifier import FailoverReason
 from agent.credential_pool_model_cooldowns import first_429_rotates, record_plan_window
 from agent.provider_error_resets import (
-    body_reset, metadata_header, set_reset_from_retry_after, set_reset_from_unified_headers, set_reset_from_vendor_headers,
+    body_reset, metadata_header, set_reset_from_message, set_reset_from_retry_after, set_reset_from_unified_headers, set_reset_from_vendor_headers,
 )
-from agent.retry_utils import reset_delay_from_message, reset_envelope, retry_error_source
+from agent.retry_utils import reset_envelope, retry_error_source
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
@@ -3642,9 +3642,7 @@ def extract_api_error_context(error: Exception) -> dict[str, Any]:
                 context["quota_window"] = "7d"
             elif re.search(r"\b(?:5-hour|5 hour|five-hour)\b", _q_msg, re.IGNORECASE):
                 context["quota_window"] = "5h"
-    if "reset_at" not in context and isinstance(context.get("message") or "", str):
-        if (delay := reset_delay_from_message(context.get("message") or "")) is not None:
-            context["reset_at"] = time.time() + delay
+    set_reset_from_message(context)
     # Preserve the original timestamp for diagnostics only after all usable waits.
     if "reset_at" not in context and isinstance(payload, dict) and ("reset_at" in payload or "resets_at" in payload):
         if expired := body_reset(payload, keep_expired=True):
