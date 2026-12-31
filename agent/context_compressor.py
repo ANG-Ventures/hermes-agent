@@ -4309,6 +4309,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Recognize internal user-role rows by content marker (SessionDB drops metadata)."""
         if not isinstance(message, dict) or message.get("role") != "user":
             return False
+        # A restatement carries human words but is not a separate anchor to
+        # restore on the next compaction. Keep the legacy carrier exclusion.
+        if cls._has_merged_inflight_replay(message):
+            return True
         facts = reader(message)
         return not facts.human if facts else legacy_synthetic(message)
 
@@ -4537,11 +4541,10 @@ Write only the summary body. Do not include any preamble or prefix."""
     def _is_real_user_turn(cls, message: dict[str, Any]) -> bool:
         """Actionable user turn that is not synthetic scaffolding — the row test both index scans share.
 
-        Weaker than ``agent.conversation_compression._is_real_user_message``, which also rejects
-        metadata-flagged scaffolding this pair cannot see; use that one when the question is
-        "is this a genuine inbound user message".
+        A replay on a summary is not a new turn boundary. Counting it here
+        pins the tool tail on later splits; _find_inflight_user_task handles it.
         """
-        return _turns._is_real_user_turn(message)
+        return _turns._is_real_user_turn(message) and not cls._has_merged_inflight_replay(message)
 
     @classmethod
     def _real_user_indices_desc(cls, messages: list[dict[str, Any]], head_end: int) -> list[int]:
