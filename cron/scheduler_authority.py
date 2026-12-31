@@ -240,6 +240,21 @@ def _retire_deleted_job(state, params, journal):
     return True
 
 
+def _retire_cancelled_hand_run(state, row, params, journal):
+    """Book a hand run whose cancel its CLI could not record (ledger locked, CLI killed): nothing is saved,
+    delivered or written on the job. The cancel marker is left for exactly this."""
+    from cron.cancellation import CancelRequest, clear_cancel
+    from cron.executions import is_hand_run, recover_receipted_execution
+    request = CancelRequest(params['request_id'])
+    if state['status'] in {'queued', 'started'} or not is_hand_run(row) or not request.is_set():
+        return False
+    recover_receipted_execution(params['request_id'], params['job_id'], success=False, error=request.reason,
+                                cancelled=True)
+    journal.unlink(missing_ok=True)
+    clear_cancel(params['request_id'])
+    return True
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
@@ -249,7 +264,7 @@ def reconcile_pending(*, allow_connect=True):
     from gateway.session_cron import owner_for_home, operation
     from hermes_constants import get_hermes_home
     from hermes_cli.gateway_client import connect_gateway
-    from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
+    from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution, is_hand_run
     from cron.jobs import get_job, pause_job
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
                                 _apply_capped_verdict, _fire_secret_scope, _save_compose_deliver)
@@ -289,7 +304,7 @@ def reconcile_pending(*, allow_connect=True):
                     state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
                 else:
                     state = asyncio.run(observe())
-            if _retire_deleted_job(state, params, journal):
+            if _retire_deleted_job(state, params, journal) or _retire_cancelled_hand_run(state, row, params, journal):
                 continue
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
@@ -299,7 +314,7 @@ def reconcile_pending(*, allow_connect=True):
                 state = {'status': 'terminal', 'job': current,
                          'result': [False, f'# Cron Job: {params["job_id"]} (FAILED)\n\n{error}\n', '', error]}
             if state['status'] != 'terminal':
-                if state['status'] == 'unknown' and not record.get('pause_recorded'):
+                if state['status'] == 'unknown' and not record.get('pause_recorded') and not is_hand_run(row):
                     reason = 'Canonical cron unknown; no automatic re-execution'
                     record['pause_recorded'] = _pause_identity(pause_job(params['job_id'], reason=reason))
                     atomic_json_write(journal, record, mode=0o600, fsync_dir=True)

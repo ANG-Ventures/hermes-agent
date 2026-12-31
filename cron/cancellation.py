@@ -237,6 +237,7 @@ def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
     from cron import scheduler
 
     request = CancelRequest(execution_id)
+    unbooked = False
     try:
         try:
             result = run_job(job, cancel_event=request)
@@ -248,11 +249,13 @@ def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
             return result
         try:
             scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
-        except (sqlite3.Error, OSError):  # recovery books the row ``unknown``; the job must not be written for it
+        except (sqlite3.Error, OSError):  # recovery books the row; the job must not be written for it
+            unbooked = True  # the marker stays: it tells receipt recovery that this run was cancelled
             logger.warning("Job '%s': could not book the cancelled hand run %s", job["id"], execution_id, exc_info=True)
         raise HandRunCancelled(f"Cancelled: {request.reason}")
     finally:
-        clear_cancel(execution_id)
+        if not unbooked:
+            clear_cancel(execution_id)
 
 
 def cancel_run(job_id: str, *, reason: Optional[str] = None) -> dict[str, Any]:

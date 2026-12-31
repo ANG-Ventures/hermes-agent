@@ -388,7 +388,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         finished_at = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo)
         finished_iso = finished_at.isoformat()
         latest = latest_execution(job_id)
-        if _newer_attempt(latest, execution_id, meta):
+        # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
+        hand = is_hand_run(get_execution(execution_id))
+        if not hand and _newer_attempt(latest, execution_id, meta):
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.
             logger.info(
@@ -404,7 +406,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         # counted this run via mark_job_run. With the attempt still the newest, that write is
         # about THIS run.
         already_counted = _newer_run_recorded(job, meta)
-        if already_counted and not is_recovery_stamp(job):
+        if already_counted and not hand and not is_recovery_stamp(job):
             # The run was recorded by its owner (it finished after the reap had marked its row
             # unknown, or died between mark_job_run and finish_execution) or by a newer run: that
             # outcome is what was observed and must not be replaced (Prism f917ad4f14b8).
@@ -441,7 +443,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         stem = f"{finished_at.strftime('%Y-%m-%d_%H-%M-%S')}_{execution_id}"
         if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
-        if is_hand_run(get_execution(execution_id)):
+        if hand:
             logger.info("Job '%s': hand run %s outlived its CLI and exited %d; the job is left as it was",
                         job_id, execution_id, rc)
             discard(base)

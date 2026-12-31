@@ -7,12 +7,14 @@ Real store, real ledger, real script processes; the killed CLI is a real process
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -138,6 +140,109 @@ def test_a_hand_run_script_that_outlived_its_cli_is_recorded_without_the_schedul
     doc, = _job_output_dir(job["id"]).glob("*.md")
     assert "survived" in doc.read_text(encoding="utf-8")
     assert _schedule(job["id"]) == before
+
+
+def test_a_newer_attempt_does_not_drop_the_output_of_an_orphaned_hand_run(hermes_env):
+    from cron import executions
+    from cron.jobs import _job_output_dir, mark_job_run
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job = _job(hermes_env, "echo survived\n", schedule="every 1h")
+    _killed_hand_run(job["id"], "s.save_job_output = die")
+    newer = executions.create_execution(job["id"], source="builtin")["id"]  # the slot the hand run left owed
+    mark_job_run(job["id"], True, None)
+    assert executions.finish_execution(newer, success=True)
+    before = _schedule(job["id"])
+
+    InProcessCronScheduler().recover_interrupted()
+    _settle_script_outcomes()
+
+    doc, = _job_output_dir(job["id"]).glob("*.md")
+    assert "survived" in doc.read_text(encoding="utf-8")
+    assert _schedule(job["id"]) == before
+
+
+def _agent_hand_run(monkeypatch, *, status: str) -> tuple[dict, str, Path]:
+    """A pending one-shot agent job, the row and admission journal of a hand run of it whose CLI is gone,
+    and a gateway that answers for that run with *status*."""
+    from cron import executions, scheduler_authority
+    from cron.jobs import _hermes_now, create_job
+    from hermes_cli import gateway_client
+
+    job = create_job(prompt="report", schedule=(_hermes_now() + timedelta(hours=2)).isoformat(), deliver="local")
+    run = executions.create_execution(job["id"], source=executions.HAND_RUN_SOURCE)["id"]
+    executions.mark_execution_running(run)
+    journal = scheduler_authority.journal_path(job["id"], run)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(json.dumps({"params": {"job_id": job["id"], "request_id": run, "extra_prompt": None},
+                                   "receipt": None}), encoding="utf-8")
+
+    class Peer:
+        async def rpc(self, _method, **_params):
+            return {"status": status, "job": job, "result": [True, "the document", "answer", None]}
+
+    @asynccontextmanager
+    async def connected():
+        yield Peer()
+
+    monkeypatch.setattr(gateway_client, "connect_gateway", connected)
+    return job, run, journal
+
+
+def _owner_gone(run: str) -> None:
+    from cron import executions
+
+    with executions._transaction() as conn:
+        conn.execute("UPDATE executions SET process_id='gone', pid=999999 WHERE id=?", (run,))
+
+
+@pytest.mark.parametrize("status, row_status, docs", [("terminal", "completed", 1), ("unknown", "running", 0)])
+def test_the_receipt_of_a_dead_agent_hand_run_leaves_the_one_shot_pending(
+        hermes_env, monkeypatch, status, row_status, docs):
+    from cron.jobs import _job_output_dir
+    from cron.scheduler_authority import reconcile_pending
+
+    job, run, journal = _agent_hand_run(monkeypatch, status=status)
+    before = _schedule(job["id"])
+    _owner_gone(run)
+
+    reconcile_pending()
+
+    assert _schedule(job["id"]) == before
+    assert _row(job["id"])["status"] == row_status
+    assert len(list(_job_output_dir(job["id"]).glob("*.md"))) == docs
+    assert journal.exists() is (status == "unknown")
+
+
+def test_the_receipt_of_a_cancel_the_ledger_could_not_book_is_booked_cancelled(hermes_env, monkeypatch):
+    import cron.scheduler as sched
+    from cron.cancellation import HandRunCancelled, cancel_requested, request_cancel, run_hand_job
+    from cron.jobs import _job_output_dir
+    from cron.scheduler_authority import reconcile_pending
+
+    job, run, journal = _agent_hand_run(monkeypatch, status="terminal")
+    before = _schedule(job["id"])
+
+    def locked(*_a, **_kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    def cancelled_midway(_job, *, cancel_event):
+        request_cancel(run, reason="wrong job")
+        return False, "", "", "stopped"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sched, "finish_execution", locked)
+        with pytest.raises(HandRunCancelled):
+            run_hand_job(cancelled_midway, job, run)
+    _owner_gone(run)
+
+    reconcile_pending()
+
+    row = _row(job["id"])
+    assert (row["status"], row["error"]) == ("cancelled", "wrong job")
+    assert _schedule(job["id"]) == before
+    assert not list(_job_output_dir(job["id"]).glob("*.md"))  # a cancelled run's result is not published
+    assert not journal.exists() and not cancel_requested(run)
 
 
 def test_a_dead_hand_run_does_not_hide_the_scheduled_run_lost_before_it(hermes_env):

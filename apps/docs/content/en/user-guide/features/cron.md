@@ -416,7 +416,7 @@ shows **Stop** in its header (it reads **Stopping…** until the run has booked 
 row, then a *Run cancelled* toast confirms it).
 
 A run started with `hermes cron run <job> --wait` stops the same way, and leaves the job's status, `repeat`
-count and next run as they were. So does a script run whose `--wait` command was killed. Either way
+count and next run as they were. So does a run whose `--wait` command was killed. Either way
 `hermes cron runs <job_id>` keeps the run's row.
 
 **Removing a job stops its live run.** `hermes cron remove` (and the dashboard/Desktop delete or
