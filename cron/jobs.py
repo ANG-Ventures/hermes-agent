@@ -6567,8 +6567,9 @@ def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool
     into the row by cron-dashboard-refresh). Not a failure for the streak or the failure lane
     (t_ad5e6f81). 1 (any traceback), 2 (blind) and 76 never count; a traceback never counts."""
     exited = script_exit(error, running_outcome(job, error)) if job.get("no_agent") else None
-    return exited is not None and run_outcome.from_exit(
-        exited.exit_code or 0, error or "", "", findings_rc=job.get("findings_rc")).kind == "findings"
+    # The runner graded the whole output; a run settled after a restart has none in its text.
+    return exited is not None and (run_outcome.noted(job.get("id")) or run_outcome.from_exit(
+        exited.exit_code or 0, error or "", "", findings_rc=job.get("findings_rc"))).kind == "findings"
 
 
 def _record_run_outcome(
@@ -6582,9 +6583,9 @@ def _record_run_outcome(
     results worth surfacing from bookkeeping-only ticks; a later run overwrites it either way.
     """
     _note_occurrence(job.get("id"), finished=success)
+    last_outcome = run_outcome.of_job(job)  # before this run's fields replace the last one's
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
-    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
     run_outcome.stamp_job(job)
     outcome = run_outcome.from_row(job.get("last_outcome"), error)
     job.pop("manual_run_at", None)

@@ -24,8 +24,8 @@ ARCHIVE_NAME = "lcm-archive.db"
 #: How long a delete waits for another writer of either file.
 LOCK_WAIT_S = 1.0
 #: The write lock is held for about this long at a time: one delete of a 100,000-message chat held it for 4.4 s.
-STEP_S = 0.1
-_STEP_ROWS = 25
+STEP_S = 0.02
+_STEP_ROWS = 5
 
 
 class MovedRows:
@@ -52,6 +52,11 @@ class MovedRows:
         for session_id in session_ids:
             self._of[session_id] = {store_id for (store_id,) in self._look(
                 "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,))}
+
+    def sessions_among(self, asked: str) -> set[str]:
+        """Which of the chats in *asked*, a JSON list of ids, have a moved message."""
+        return {session_id for (session_id,) in self._look(
+            "SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM archived_messages WHERE session_id = value)", (asked,))}
 
     def noted(self) -> list[int]:
         return sorted(set().union(*self._of.values()))
@@ -125,6 +130,13 @@ def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
             conn.execute("ROLLBACK")
         raise
     return deleted, time.monotonic() - began
+
+
+def is_linked_elsewhere(store_path: Path) -> bool:
+    """Whether the archive of this ``lcm.db`` is a link out of its own folder, also when ``lcm.db`` is one to the same
+    place. It may be another profile's, and nothing in it says whose a message is."""
+    path = store_path.with_name(ARCHIVE_NAME)
+    return path.resolve().parent != path.parent.resolve()
 
 
 @contextmanager

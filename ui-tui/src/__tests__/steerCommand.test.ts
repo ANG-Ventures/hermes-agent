@@ -17,6 +17,7 @@ const runSteer = async (arg: string, steerResult: unknown, busy = true) => {
 
   const ctx = {
     composer: { enqueue },
+    enqueueArgument: enqueue,
     gateway: { gw: { isCanonical: false }, rpc },
     guarded,
     guardedErr: vi.fn(),

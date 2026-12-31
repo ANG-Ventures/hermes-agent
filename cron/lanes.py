@@ -15,6 +15,7 @@ Nothing in this module imports ``cron.jobs`` at import time: ``cron.jobs`` impor
 from __future__ import annotations
 
 import collections
+import contextlib
 import enum
 import json
 import math
@@ -234,25 +235,33 @@ def merge_rewound_lanes(cron_dir: Path, lane: str, ids: List[str], now: datetime
 
 # --- runner heartbeat I/O -----------------------------------------------------------------------
 
-def _heartbeat_path(home) -> Path:
-    return Path(home) / "cron" / HEARTBEAT_NAME
+def _heartbeat_path(home, draining_pid=None) -> Path:
+    """The lane owner's heartbeat; with *draining_pid*, that draining runner's own file, which stays
+    when the next runner takes over the first (t_3d891c85)."""
+    name = HEARTBEAT_NAME if draining_pid is None else f"{HEARTBEAT_NAME}.{int(draining_pid)}"
+    return Path(home) / "cron" / name
 
 
-def read_runner_heartbeat(home) -> Optional[Dict[str, Any]]:
+def read_runner_heartbeat(home, draining_pid=None) -> Optional[Dict[str, Any]]:
     """The runner heartbeat for *home*, or None when absent or unreadable."""
     try:
-        data = json.loads(_heartbeat_path(home).read_text(encoding="utf-8-sig"))
+        data = json.loads(_heartbeat_path(home, draining_pid).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def write_runner_heartbeat(home, payload: Dict[str, Any]) -> bool:
+def clear_draining_heartbeat(home, pid) -> None:
+    with contextlib.suppress(OSError):
+        _heartbeat_path(home, pid).unlink()
+
+
+def write_runner_heartbeat(home, payload: Dict[str, Any], draining_pid=None) -> bool:
     """Atomically write *payload* as *home*'s runner heartbeat. Never creates directories (a
     deleted profile's home must not come back, #47368). True when written."""
     from utils import atomic_write_text
 
-    path = _heartbeat_path(home)
+    path = _heartbeat_path(home, draining_pid)
     if not path.parent.is_dir():
         return False
     try:
@@ -301,6 +310,8 @@ def lane_peer(pid, pid_start, home) -> bool:
         import gateway.status as status
 
         hb = read_runner_heartbeat(home)
+        if hb is None or int(hb["pid"]) != int(pid):
+            hb = read_runner_heartbeat(home, pid)  # draining beside the next runner
         if hb is None or int(hb["pid"]) != int(pid):
             return False
         if not status.start_time_fingerprints_match(hb["pid_start"], pid_start):
