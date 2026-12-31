@@ -22,7 +22,7 @@ A profile is sent as a loop is sent it (``kanban_loop_stub.home_tar``) with its 
 without their messaging-channel settings (``profile_channels``, as ``profile create --clone``): the home's gateway
 must never answer as the first home's bots. Its memory settings go whole, for the key a loop is sent from them.
 ``auth.json`` is never sent (a copied login forks its grant). A profile directory the home made itself is not
-written over. The ``default`` profile is the home's own root and is never sent.
+written over, nor is a file it made in a directory that was sent. The ``default`` profile is the home's own root and is never sent.
 
 What the home holds of a profile is the first home's only where the last send wrote it: ``.carried-files`` lists each
 file with its digest. A file is taken back (the first home dropped it, or the whole profile) only when it is still
@@ -202,6 +202,19 @@ def _in_the_way(home: Path, name: str, gone: dict) -> str:
     return ""
 
 
+def _own_file(home: Path, name: str, before: dict) -> str:
+    """Why ``name`` is not written, or "": a file is there that no send wrote (``before``), so this computer made it."""
+    if name in before or not (home / name).is_file():
+        return ""
+    return f"{home / name} is a file this computer made itself; it is not written over. Move it away"
+
+
+def _left(home: Path, names: dict) -> dict:
+    """Those of ``names`` still in ``home``: sent once and changed here since, so not taken back. They stay on the
+    list, and the first home may send that name again."""
+    return {n: d for n, d in names.items() if (home / n).is_file()}
+
+
 def _take_profile(root: Path, name: str, sent: dict, sender: str, *, dry: bool = False) -> str:
     """Write one sent profile under ``root``; returns why it was not written, or "". ``dry``: only the answer."""
     home = root / "profiles" / _profile_dir(name).name      # the name as a checked profile id, under this home
@@ -211,15 +224,21 @@ def _take_profile(root: Path, name: str, sent: dict, sender: str, *, dry: bool =
         files = _sent_files(sent)
         before = _carried(home)
         gone = {n: d for n, d in before.items() if n not in files}
-        why = next(filter(None, (_behind_a_link(home, n) or _in_the_way(home, n, gone) for n in files)), "")
+        why = next(filter(None, (_behind_a_link(home, n) or _in_the_way(home, n, gone) or _own_file(home, n, before)
+                                 for n in files)), "")
         if why or dry:
             return why
-        home.mkdir(parents=True, exist_ok=True)
-        _write(home / MARK, (sender + "\n").encode())
+        if not home.exists():       # with its mark, or not at all: a directory without one reads as this computer's own
+            made = home.with_name(f".{home.name}.carried")
+            _write(made / MARK, (sender + "\n").encode())
+            os.rename(made, home)
+        new = {n: _sha(data) for n, (data, _mode) in sorted(files.items())}
+        # the list first: a send that dies half way finds its own files again, and takes none of them for this computer's
+        _write(home / SENT_FILES, json.dumps({**before, **new}).encode())
         _take_back(home, gone)      # the first home no longer has them: a loop sent from here must not get them
         for n, (data, mode) in files.items():
             _write(home / n, data, mode)
-        _write(home / SENT_FILES, json.dumps({n: _sha(data) for n, (data, _mode) in sorted(files.items())}).encode())
+        _write(home / SENT_FILES, json.dumps({**_left(home, gone), **new}).encode())
     except (OSError, tarfile.TarError) as exc:
         return f"{home}: {type(exc).__name__}: {exc}"
     return ""
@@ -254,7 +273,21 @@ def _retire_profile(root: Path, name: str) -> None:
     home = root / "profiles" / _profile_dir(name).name
     if (home / MARK).is_file() and not home.is_symlink():
         _take_back(home, _carried(home))
-        _write(home / SENT_FILES, b"{}")
+        _write(home / SENT_FILES, json.dumps(_left(home, _carried(home))).encode())
+
+
+def give_back(root: Path) -> list[str]:
+    """The board left this home: take back every profile the first home sent, so none of its ``.env`` stays on a
+    computer that is no longer the board's home. Returns each ``.env`` that is still there: changed on this
+    computer, so it was not removed."""
+    homes = [mark.parent for mark in sorted((root / "profiles").glob(f"*/{MARK}")) if not mark.parent.is_symlink()]
+    for home in homes:
+        _retire_profile(root, home.name)
+    stamp = read_stamp(root)
+    if any(unit.startswith(_PROFILE) for unit in stamp.get("units") or {}):
+        stamp["units"] = {unit: d for unit, d in stamp["units"].items() if not unit.startswith(_PROFILE)}
+        _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
+    return [str(home / ".env") for home in homes if (home / ".env").is_file()]
 
 
 def check(root: Path, sent: dict) -> dict:

@@ -662,3 +662,60 @@ def test_what_waited_through_a_long_copy_is_stamped_with_the_time_it_was_staged(
     assert "over 300 s ago" in khf.fault(moved)
     khf.take(moved, sent)
     assert khf.fault(moved) == ""
+
+
+def test_a_profile_directory_is_never_there_without_its_mark(homes, monkeypatch):
+    """Reader F4: the home died between making the directory and writing its mark. Every later send refused the
+    directory as this computer's own, and the home placed nothing for ever."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    rename = khf.os.rename
+
+    def dies_before_the_directory_is_in_place(src, dst):
+        if Path(dst).name == "alpha":
+            raise KeyboardInterrupt
+        return rename(src, dst)
+    with monkeypatch.context() as patched:
+        patched.setattr(khf.os, "rename", dies_before_the_directory_is_in_place)
+        with pytest.raises(KeyboardInterrupt):
+            khf.take(moved, sent)
+    assert not (moved / "profiles" / "alpha").exists()
+    assert khf.take(moved, sent)["want"] == {}
+    assert (moved / "profiles" / "alpha" / khf.MARK).is_file() and (moved / "profiles" / "alpha" / "SOUL.md").is_file()
+
+
+def test_a_send_that_died_half_way_is_finished_by_the_next(homes, monkeypatch):
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    write = khf._write
+
+    def dies_at_the_env(path, data, mode=0o644):
+        if path.name == ".env":
+            raise KeyboardInterrupt
+        return write(path, data, mode)
+    with monkeypatch.context() as patched:
+        patched.setattr(khf, "_write", dies_at_the_env)
+        with pytest.raises(KeyboardInterrupt):
+            khf.take(moved, sent)
+    assert khf.take(moved, sent)["want"] == {}
+    assert (moved / "profiles" / "alpha" / "SOUL.md").read_text(encoding="utf-8") == "alpha's soul\n"
+
+
+def test_a_file_the_moved_home_made_is_not_written_over_by_one_of_the_same_name(homes):
+    """Reader R2: the first home later got a file of the name of one the moved home had made itself."""
+    first, moved, use = homes
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    own = moved / "profiles" / "alpha" / "plugins" / "model-providers" / "notes.py"
+    own.parent.mkdir(parents=True)
+    own.write_text("made on the moved home\n", encoding="utf-8")
+    theirs = first / "profiles" / "alpha" / "plugins" / "model-providers" / "notes.py"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text("from the first home\n", encoding="utf-8")
+    want = khf.take(moved, khf.bundle(use(first)))["want"]
+    assert "a file this computer made itself" in want["profile:alpha"]
+    assert own.read_text(encoding="utf-8") == "made on the moved home\n"
+    theirs.unlink()
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    assert own.read_text(encoding="utf-8") == "made on the moved home\n"

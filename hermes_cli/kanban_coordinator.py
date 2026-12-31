@@ -442,12 +442,14 @@ def status(root: Path) -> dict:
         waits: Optional[float] = round(time.time() - (root / "kanban" / WAITS).stat().st_mtime, 1)
     except OSError:
         waits = None
-    return {"root": str(root), "host": socket.gethostname(), "pointer": asdict(pointer), "own_boards": own_boards(root),
+    # resolved: two logins of one computer may both name their home `board`, and `recover` tells homes apart by it
+    return {"root": str(Path(root).resolve()), "host": socket.gethostname(), "pointer": asdict(pointer),
+            "own_boards": own_boards(root),
             "late_writes": late_writes(root) if pointer.state == AWAY else [],
             "home_files": kanban_home_files.report(root, pointer, bool(_record(root).get("first"))),
             "dispatcher_waits_s": waits,
             **({"stale": _gave(root)} if pointer.state == HERE and _gave(root) else {}),
-            "gave": _record(root) or None, **_move_report(root)}
+            **({"gave": _record(root)} if _record(root) else {}), **_move_report(root)}
 
 
 @contextlib.contextmanager
@@ -581,7 +583,15 @@ def _check_reserved(root: Path, token: str) -> None:
     path = _reservation(root)
     if path.is_file() and path.read_text(encoding="utf-8-sig") != token:
         raise MoveRefused(f"another move of this board has begun ({path}); `hermes kanban coordinator status` says "
-                          f"whether it still runs, and `{RECOVER}` ends one that is dead. Nothing was changed")
+                          f"whether it still runs, and `{RECOVER}` on {socket.gethostname()} ends one that is dead. "
+                          "Nothing was changed")
+
+
+def _release(root: Path, token: str) -> None:
+    """Drop this home's reservation when the move ``token`` holds it (a kill can leave it behind)."""
+    path = _reservation(root)
+    if token and path.is_file() and path.read_text(encoding="utf-8-sig") == token:
+        path.unlink()
 
 
 @contextlib.contextmanager
@@ -734,12 +744,14 @@ def _sample(staged: Path, root: Path, rel: Path) -> list[int]:
     return list(picked)
 
 
-def _sample_opens(conn: sqlite3.Connection, ids: list[int]) -> tuple[int, list[str]]:
-    """Open here what opened on the old home: (opened, what did not open)."""
-    bad = []
+def _sample_opens(conn: sqlite3.Connection, ids: list[int], root: Path, inbox: Path) -> tuple[int, list[str]]:
+    """Open here what opened on the old home: (opened, what did not open). A file the move brought waits in its
+    staging directory ``inbox`` until the board is taken (:func:`_copy`); any other is already in its place."""
+    bad, kanban = [], f"{root}/kanban/"
     for att_id in ids:
         stored, size = conn.execute("SELECT stored_path, size FROM task_attachments WHERE id = ?", (att_id,)).fetchone()
-        why = _opens(stored, size)
+        waits = inbox / stored[len(kanban):] if stored.startswith(kanban) else None
+        why = _opens(str(waits) if waits is not None and waits.is_file() else stored, size)
         if why:
             bad.append(f"attachment {att_id}: {stored}: {why}")
     return len(ids) - len(bad), bad
@@ -798,7 +810,8 @@ def _unpack(root: Path, token: str) -> dict:
         fh.write(f"{token} {here.epoch}\n")        # before this home may write: the answer to settle is on disk first
         fh.flush()
         os.fsync(fh.fileno())
-    (root / "kanban" / STAGING / RECORD).unlink(missing_ok=True)   # the board is back: what this home once gave is over
+    _release(root, _record(root).get("token", ""))         # the board is back: what this home once gave is over
+    (root / "kanban" / STAGING / RECORD).unlink(missing_ok=True)
     write_pointer(root, here)
     if sent is not None:
         # Only now: a move refused, or killed, before this line left this computer's own copies as they were. A
@@ -836,7 +849,7 @@ def _check_copies(root: Path, inbox: Path, manifest: dict) -> dict:
             if _archived_files(Path(rel)):
                 _find_archived_files(conn, str(root), _archived_files(Path(rel)))
             conn.commit()
-            opened, bad = _sample_opens(conn, manifest["samples"][rel])
+            opened, bad = _sample_opens(conn, manifest["samples"][rel], root, inbox.parent)
             stay = [r[0] for r in conn.execute(
                 "SELECT id, workspace_path FROM tasks WHERE workspace_kind IN ('dir', 'worktree') AND workspace_path <> '' "
                 "AND status IN ('ready', 'todo', 'scheduled', 'blocked', 'review')") if not os.path.isdir(r[1])]
@@ -857,6 +870,17 @@ def _refuse_own_boards(there: dict) -> None:
                           f"{', '.join(there['own_boards'][:5])}. Nothing was changed there; move those files away first")
 
 
+def _brought(src: Path, dst: Path, name: str) -> Iterator[tuple]:
+    """``(source, target)`` for ``src/name`` into ``dst/name``. A directory that is not there yet goes in one rename:
+    a first move brings every attachment the board ever had, while the board is closed to writes."""
+    item, target = src / name, dst / name
+    if item.is_dir() and not item.is_symlink() and target.is_dir():
+        for below in sorted(os.listdir(item)):
+            yield from _brought(item, target, below)
+    elif item.exists() or item.is_symlink():
+        yield item, target
+
+
 def _publish(root: Path, inbox: Path, databases: tuple) -> None:
     """The checked copies into place. What this home held of the board before goes to ``coordinator-move/replaced``,
     so a board deleted since is not found here again."""
@@ -867,8 +891,7 @@ def _publish(root: Path, inbox: Path, databases: tuple) -> None:
     old += [db.with_name(n) for db in board_dbs(root) for n in SIDECARS]
     old += [*boards.glob("*/board.json"), *boards.glob("_archived/*/board.json")]
     (root / "kanban" / "operator-token").unlink(missing_ok=True)       # the old home may have removed its own
-    files = inbox.parent / "boards"
-    new = [(f, boards / _below(f, files)) for f in files.rglob("*") if f.is_symlink() or not f.is_dir()]
+    new = [pair for name in ("boards", "attachments") for pair in _brought(inbox.parent, root / "kanban", name)]
     new += [(inbox / rel, root / rel) for rel in databases]
     new += [(t, root / "kanban" / "operator-token") for t in (inbox / "operator-token",) if t.is_file()]
     for source, target in [(f, replaced / _below(f, root)) for f in old if f.is_file()] + new:
@@ -883,7 +906,8 @@ def settle(root: Path, token: str) -> dict:
         accepted = dict(line.split(" ") for line in _accepted(root).read_text(encoding="utf-8-sig").splitlines()) \
             if _accepted(root).is_file() else {}
         if token in accepted and pointer.state == MOVING and pointer.move == token:
-            (root / "kanban" / STAGING / RECORD).unlink(missing_ok=True)    # as _unpack: what it once gave is over
+            _release(root, _record(root).get("token", ""))                  # as _unpack: what it once gave is over
+            (root / "kanban" / STAGING / RECORD).unlink(missing_ok=True)
             write_pointer(root, replace(pointer, state=HERE))       # it died between the receipt and the pointer
             _discard(root, _inbox(root, token).name)                # the first home's next send brings the files
         if token in accepted:
@@ -901,8 +925,11 @@ def settle(root: Path, token: str) -> dict:
             # It died while taking the board: it follows the old home again, and the first home sends to it again.
             # Never back to `here`: some of the copies may be in place, and that would be a second home.
             write_pointer(root, Pointer(**before))
+        if _record(root).get("token") != token:
+            _release(root, token)       # asked as the home that move would have left: it died before it was recorded here
         _discard(root, _inbox(root, token).name)        # with the files staged for it (a profile's .env)
-        return {"taken": False}
+        left = _inbox(root, token)
+        return {"taken": False, **({"left": f"{socket.gethostname()}:{left}"} if left.exists() else {})}
 
 
 def asking(root: Path, token: str) -> dict:
@@ -942,7 +969,7 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
         raise MoveRefused(f"{_gave(root)}. Nothing was changed")
     if state == HERE and record.get("final") and record.get("asked") and record.get("ssh"):
         # whoever sends this, this home asks the other one itself: a home that took the board keeps it
-        if End(record["ssh"], record.get("remote_cmd") or "hermes").call("settle", "--token", token)["taken"]:
+        if _new_home(record, record["ssh"], record.get("remote_cmd") or "hermes").call("settle", "--token", token)["taken"]:
             _write_record(root, {**record, "taken": True})
             raise MoveRefused(f"{record.get('to')} took the board in move {token}; this computer stays closed. "
                               f"Run `{RECOVER}`. Nothing was changed")
@@ -952,12 +979,15 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
         _write_record(root, {**record, "final": False})     # before the pointer: never `here` beside a given board
     write_pointer(root, Pointer(state, home, ssh, remote_cmd, epoch, int(time.time()),
                                 origin=origin if state == AWAY else "" if not_moved else pointer.origin))
+    left: list = []
     if state == AWAY and ours:
+        from hermes_cli import kanban_home_files
+        left = kanban_home_files.give_back(root)       # before the record: a kill here, and `recover` points again
         _write_record(root, {**record, "final": True, "taken": True})
     elif state == HERE:
         (root / "kanban" / STAGING / RECORD).unlink(missing_ok=True)
     _reservation(root).unlink(missing_ok=True)
-    return status(root)
+    return {**status(root), **({"left": left} if left else {})}
 
 
 # -- the move ---------------------------------------------------------------------------------------------------
@@ -1012,10 +1042,14 @@ def _rsync(src: End, dst: End, src_dir: str, dst_dir: str, *, rules: tuple = (),
 
 
 def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str) -> None:
-    """The attachments go straight to their place (no row names them there yet); the rest waits for :func:`unpack`."""
+    """Everything waits in the move's staging directory for :func:`unpack`, so a move that is refused leaves nothing
+    on the new home and writes over nothing there. An attachment the new home already has (it had the board before)
+    is not sent again."""
     inbox = str(_inbox(Path(dst_root), token))
-    _rsync(src, dst, f"{src_root}/kanban/attachments", f"{dst_root}/kanban/attachments")
-    _rsync(src, dst, f"{src_root}/kanban/boards", f"{dst_root}/kanban/boards", rules=BOARD_ATTACHMENTS)
+    _rsync(src, dst, f"{src_root}/kanban/attachments", f"{inbox}/attachments",
+           rules=(f"--compare-dest={dst_root}/kanban/attachments",))
+    _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards",
+           rules=(f"--compare-dest={dst_root}/kanban/boards", *BOARD_ATTACHMENTS))
     _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", rules=BOARD_FILES, staged=True)
     _rsync(src, dst, f"{src_root}/kanban/{STAGING}/out", f"{inbox}/db", staged=True)
 
@@ -1056,10 +1090,16 @@ def move(plan: MovePlan) -> dict:
     _refuse_unreached(plan, src, reach, origin, (old, new, *others))
     mover = root / "kanban" / STAGING / MOVER
     mover.parent.mkdir(parents=True, exist_ok=True)
-    mover.write_text(json.dumps({
-        "token": token, "to": new["host"], "mover": _me(), "old": {"ssh": src.ssh, "remote_cmd": src.remote_cmd},
-        "new": {"ssh": dst.ssh, "remote_cmd": dst.remote_cmd}, "also": list(plan.also), "remote_cmd": plan.remote_cmd,
-        "start_cmd": plan.start_cmd}) + "\n", encoding="utf-8")
+    try:
+        with open(mover, "x", encoding="utf-8") as fh:      # never over another move's: it alone names its --also
+            fh.write(json.dumps({
+                "token": token, "to": new["host"], "mover": _me(), "old": {"ssh": src.ssh, "remote_cmd": src.remote_cmd},
+                "new": {"ssh": dst.ssh, "remote_cmd": dst.remote_cmd}, "also": list(plan.also),
+                "remote_cmd": plan.remote_cmd, "start_cmd": plan.start_cmd}) + "\n")
+    except FileExistsError:
+        raise MoveRefused(f"a move typed on this computer is not concluded ({mover}); `hermes kanban coordinator "
+                          f"status` says whether it still runs, and `{RECOVER}` ends one that is dead. Nothing was "
+                          "changed") from None
     try:
         done = _carry(plan, src, dst, (old, new), token, reach, origin)
     except MoveUnsettled:
@@ -1140,7 +1180,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
     away_args = ("--state", AWAY, "--home", new["host"], "--epoch", str(taken["epoch"]), "--origin", origin,
                  *(("--ssh", reach, "--remote-cmd", plan.remote_cmd) if reach else ()))
     try:
-        late = src.call("point", *away_args, "--token", token)["late_writes"]
+        pointed = src.call("point", *away_args, "--token", token)
         for host in plan.also:      # before --start-cmd: the board's first home must send to the new home whatever follows
             End(host, plan.remote_cmd).call("point", *away_args)
     except (MoveRefused, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1159,7 +1199,8 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
     return {"from": old["host"], "to": new["host"], "epoch": taken["epoch"], "copy_while_running_s": round(t1 - t0, 2),
             **fed_by,
             "board_away_s": round(t2 - t1, 2), "runs_released": packed["released"], "dbs": taken["dbs"],
-            "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": late}
+            "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": pointed["late_writes"],
+            **({"profile_env_left_on_the_old_home": pointed["left"]} if pointed.get("left") else {})}
 
 
 def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, why: BaseException) -> None:
@@ -1240,6 +1281,19 @@ def reaches(ssh: str, remote_cmd: str, home: str) -> dict:
     return there
 
 
+def _new_home(record: dict, ssh: str, remote_cmd: str) -> End:
+    """The end ``ssh`` reaches, when that is the kanban home the move ``record`` gave the board to: that computer
+    and that root. Any other home is refused (the name now ends elsewhere, another login, another root): its no to
+    this move would open this home beside the one that has the board."""
+    if record.get("to"):
+        root_there = reaches(ssh, remote_cmd, record["to"])["root"]
+        if record.get("to_root") and root_there != record["to_root"]:
+            raise MoveRefused(
+                f"`ssh {ssh} {remote_cmd}` answers for the kanban home {root_there} on {record['to']}, and the move "
+                f"{record.get('token')} gave the board to {record['to_root']} there; nothing was changed")
+    return End(ssh, remote_cmd)
+
+
 def _take(src: End, dst: End, new_host: str, token: str, back: tuple) -> dict:
     """The new home takes the board. The old one writes again only when the new one has said that it did not."""
     try:
@@ -1283,6 +1337,14 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
         elif not mover and record.get("taken") and there["pointer"]["state"] == AWAY:
             record = {}             # a move that ended long ago: the board may have moved on since
         token = record.get("token") or mover.get("token")
+        held = _reservation(root)
+        if not token and held.is_file():
+            # this home was reserved and the move died before it was recorded here: it never closed for it. What the
+            # move staged on the other computer is ended there, on the computer it was typed on
+            token = held.read_text(encoding="utf-8-sig")
+            _release(root, token)
+            return {"move": token, "taken": bool((there.get("gave") or {}).get("taken")),
+                    "home": there["pointer"]["home"] or there["host"], "repointed": []}
         if not token:
             raise MoveRefused("no move of this board stopped on this computer; nothing was changed. A move is ended "
                               "on the computer it was typed on, or on the one the board was moving from")
@@ -1293,24 +1355,28 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
             if not reach:
                 raise MoveRefused(f"pass --ssh <how this computer reaches {record.get('to') or 'the new home'}>: the "
                                   "move planned no route; nothing was changed")
-            dst = End(reach, remote_cmd or record.get("remote_cmd") or mover.get("new", {}).get("remote_cmd") or "hermes")
-            if (ssh or remote_cmd) and record.get("to"):    # typed: another home's no would open this one again
-                root_there = reaches(dst.ssh, dst.remote_cmd, record["to"])["root"]
-                if record.get("to_root") and root_there != record["to_root"]:
-                    raise MoveRefused(
-                        f"`ssh {dst.ssh} {dst.remote_cmd}` answers for the kanban home {root_there} on {record['to']}, "
-                        f"and the move {token} gave the board to {record['to_root']} there; nothing was changed")
-        answer = {"taken": True, "epoch": record["epoch"]} if record.get("taken") else dst.call("settle", "--token", token)
+            # typed or stored, the route is checked: a name that now ends on another home must not answer for this one
+            dst = _new_home(record, reach, remote_cmd or record.get("remote_cmd") or mover.get("new", {}).get("remote_cmd")
+                            or "hermes")
+        try:
+            answer = {"taken": True, "epoch": record["epoch"]} if record.get("taken") else dst.call("settle", "--token", token)
+        except MoveRefused as exc:
+            raise MoveRefused(f"{exc}. What the move staged on {record.get('to') or mover.get('to') or 'the new home'} "
+                              f"(a profile's .env with it) is still there, under kanban/{STAGING}/in-{token}; run this "
+                              "again when it answers") from exc
         taken = bool(record) and bool(answer["taken"])
         away_args = ("--state", AWAY, "--home", record.get("to", ""), "--epoch", str(answer.get("epoch", 0)),
                      "--origin", record.get("origin", ""),
                      *(("--ssh", record["ssh"], "--remote-cmd", record.get("remote_cmd") or "hermes")
                        if record.get("ssh") else ()))
-        if taken and there["pointer"]["state"] != AWAY:
-            src.call("point", *away_args, "--token", token)
+        kept = []
+        if taken:       # also an old home that died after its pointer: its record, its reservation, the profiles
+            kept = src.call("point", *away_args, "--token", token).get("left") or []
         elif record and not taken:
             src.call("point", "--state", HERE, "--epoch", str(record.get("back", 0)), "--home", there["host"],
                      "--token", token)
+        elif not record:
+            src.call("settle", "--token", token)        # the old home never recorded the move: its reservation goes
         repointed = []
         for host in (mover.get("also") or ()) if taken else ():
             End(host, mover.get("remote_cmd") or "hermes").call("point", *away_args)
@@ -1318,6 +1384,7 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
         mover_path.unlink(missing_ok=True)
         home = record["to"] if taken else there["host"] if record or there["pointer"]["state"] == HERE else there["pointer"]["home"]
         return {"move": token, "taken": taken, "home": home, "repointed": repointed,
+                **({"left": [*kept, *filter(None, [answer.get("left")])]} if kept or answer.get("left") else {}),
                 **({"not_run": mover["start_cmd"]} if taken and mover.get("start_cmd") else {})}
 
 

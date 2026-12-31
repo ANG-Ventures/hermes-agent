@@ -335,7 +335,7 @@ def test_a_lost_answer_never_leaves_two_homes_writing(hosts, monkeypatch, acts, 
 def _given(a: Path, b: Path, token: str, hosts) -> None:
     """``a`` closes for the move ``token`` and ``b`` takes its board, as the move's steps do it."""
     hosts("a")
-    kco.pack(a, final=True, token=token, to_home="b-host", route={"ssh": "b", "remote_cmd": REMOTE_CMD})
+    kco.pack(a, final=True, token=token, to_home=socket.gethostname(), route={"ssh": "b", "remote_cmd": REMOTE_CMD})
     kco.asking(a, token)
     hosts("b")
     shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments", dirs_exist_ok=True)
@@ -375,7 +375,7 @@ def test_a_home_that_gave_its_board_is_no_home_again_by_a_hand_command(hosts, mo
         with kbc.connect_closing() as conn:
             kb.add_comment(conn, task, "late", "a second writer")
     kco.write_pointer(a, kco.Pointer())
-    assert kco.recover(a) == {"move": "tok", "taken": True, "home": "b-host", "repointed": []}
+    assert kco.recover(a) == {"move": "tok", "taken": True, "home": socket.gethostname(), "repointed": []}
     there = kco.read_pointer(a)
     assert (there.state, there.ssh, there.origin) == (kco.AWAY, "b", socket.gethostname())
 
@@ -385,13 +385,13 @@ def test_a_home_whose_board_was_not_taken_is_the_home_again_by_recover_and_the_c
     its lock; its no is for good, so an unpack that arrives later takes nothing."""
     a = hosts("a")
     _card_with_file()
-    kco.pack(a, final=True, token="tok", to_home="b-host", route={"ssh": "b", "remote_cmd": REMOTE_CMD})
+    kco.pack(a, final=True, token="tok", to_home=socket.gethostname(), route={"ssh": "b", "remote_cmd": REMOTE_CMD})
     b = hosts("b")
     shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
     hosts("a")
     assert kco.read_pointer(a).state == kco.MOVING
     assert kco.recover(a) == {"move": "tok", "taken": False, "home": socket.gethostname(), "repointed": []}
-    assert kco.read_pointer(a).state == kco.HERE and kco.status(a)["gave"] is None
+    assert kco.read_pointer(a).state == kco.HERE and "gave" not in kco.status(a)
     hosts("b")
     shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-tok" / "db")
     with pytest.raises(kco.MoveRefused, match="already answered"):
