@@ -643,19 +643,15 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
 
 
 def _repair_reviews(conn, candidates, apply):
-    from hermes_cli import kanban_db as kb
-
-    if candidates is None:
-        cards = {task.id: task for status in ('review', 'running') for task in kb.list_tasks(conn, status=status)}
-        candidates = {w.task_id for w in find_open(conn, scope='review') if w.source != 'declared'} - cards.keys()
-    else:
-        cards = {}
-    for tid in candidates:
-        if task := kb.get_task(conn, tid):
-            cards[tid] = task
-    prs = _review_prs(conn, (json.dumps(list(cards)),)) if cards else {}
-    return [tid for tid, task in sorted(cards.items())
-            if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
+    board = candidates is None
+    if board:
+        candidates = {w.task_id for w in find_open(conn, scope='review') if w.source != 'declared'}
+    cards = conn.execute("SELECT id,status,assignee FROM tasks WHERE id IN (SELECT value FROM json_each(?)) "
+                         "OR (? AND status IN ('review','running')) ORDER BY id",
+                         (json.dumps(list(candidates)), board)).fetchall()
+    prs = _review_prs(conn, (json.dumps([tid for tid, _, _ in cards]),)) if cards else {}
+    return [tid for tid, status, assignee in cards
+            if _review(conn, tid, status, apply=apply, reviewer=assignee, prs=prs)]
 
 
 def _overlap_targets(data):
@@ -771,6 +767,12 @@ def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
     _project(conn, _event, task_id, kind, payload, event_id, run_id, landing)
 
 
+def _can_move_turn(conn, comment_id):
+    """Only a review record or a hold line in a comment changes a verdict or a hold. Any other costs one read by id."""
+    row = conn.execute('SELECT body FROM task_comments WHERE id=?', (comment_id,)).fetchone() if comment_id else None
+    return row is None or re.search('review_coverage|merge-hold', row[0] or '', re.I) is not None
+
+
 def _event(conn, task_id, kind, data, event_id, run_id, landing):
     data = data if isinstance(data, dict) else {}
     from . import kanban_db as kb, kanban_overlap as overlap
@@ -804,9 +806,10 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         automatic = [w.id for w in park(conn, task_id) if w.kind == 'breaker' and w.release_by == 'auto']
         if automatic:
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
-    _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
-            reroute=kind in ('assigned', 'review_requested') or (kind == 'completion_routed_to_review' and mode() != 'on'),
-            event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
+    if kind != 'commented' or _can_move_turn(conn, data.get('comment_id')):
+        _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
+                reroute=kind in ('assigned', 'review_requested') or (kind == 'completion_routed_to_review' and mode() != 'on'),
+                event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
         close_waits(conn, task_id, scope='spawn', state='released')

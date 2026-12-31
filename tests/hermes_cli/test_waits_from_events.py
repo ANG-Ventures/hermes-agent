@@ -514,3 +514,14 @@ def test_multiple_gate_lines(c, recover):
     assert kb.block_task(c, card(c), reason=PR + '\n`unblock_when: pr_merged:o/r#2`')
     recover()
     assert rows(c) == [('pr_merged', 'o/r#1', event(c)), ('pr_merged', 'o/r#2', event(c))]
+
+
+def test_unblock_compares_the_open_park_waits_in_its_own_transaction(c):
+    from hermes_cli import kanban_db_waits as waits
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    first, = waits.open_waits(c, t)
+    second = waits.open_wait(c, t, scope='park', kind='event', target='late')
+    assert not kb.unblock_task(c, t, expect_waits=str(first.id))
+    assert kb.get_task(c, t).status == 'blocked'
+    assert kb.unblock_task(c, t, expect_waits=f'{second},{first.id}')

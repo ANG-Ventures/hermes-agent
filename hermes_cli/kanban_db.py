@@ -18117,7 +18117,7 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 
 def _unblock_expectation_holds(
     conn: sqlite3.Connection, task_id: str,
-    expect_block_event: Optional[int], expect_last_comment: Optional[int],
+    expect_block_event: Optional[int], expect_last_comment: Optional[int], expect_waits: Optional[str] = None,
 ) -> bool:
     """The CAS read for :func:`unblock_task`; call inside its write txn.
 
@@ -18128,6 +18128,9 @@ def _unblock_expectation_holds(
     between blocked and scheduled after the read never matches."""
     status = _task_status(conn, task_id)
     if status not in ("blocked", "scheduled"):
+        return False
+    if expect_waits is not None and {w.id for w in _kwaits.open_waits(conn, task_id, scope="park")} != {
+            int(n) for n in expect_waits.split(",") if n.strip()}:
         return False
     # A scheduled card is accepted only with its park event pinned: a comment-only
     # CAS would pass on a card re-parked from blocked after the read (deferred
@@ -18170,7 +18173,7 @@ def unblock_task(
     *,
     comment: Optional[tuple] = None,
     expect_block_event: Optional[int] = None,
-    expect_last_comment: Optional[int] = None,
+    expect_last_comment: Optional[int] = None, expect_waits: Optional[str] = None,
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
     start_beside: Optional[int] = None,
@@ -18234,8 +18237,8 @@ def unblock_task(
         if start_beside is not None:
             from hermes_cli.kanban_db_graph import question_to_answer
             expect_block_event = question_to_answer(conn, task_id, start_beside, expect_block_event)
-        if (expect_block_event is not None or expect_last_comment is not None) and not _unblock_expectation_holds(
-                conn, task_id, expect_block_event, expect_last_comment):
+        if (expect_block_event, expect_last_comment, expect_waits) != (None,) * 3 and not _unblock_expectation_holds(
+                conn, task_id, expect_block_event, expect_last_comment, expect_waits):
             return False
         resume_status = (
             _resume_status_from_events(conn, task_id)

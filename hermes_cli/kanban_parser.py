@@ -1062,6 +1062,8 @@ _SPECS = [
              help="Compare-and-swap: unblock only if the card is still blocked by this latest 'blocked' event id"),
         _arg("--expect-last-comment", type=int, metavar="COMMENT_ID",
              help="Compare-and-swap: unblock only if this is still the card's latest comment id (0 = none)"),
+        _arg("--expect-waits", metavar="WAIT_IDS",
+             help="Compare-and-swap: unblock only if these comma-separated ids are the card's open park waits ('' = none)"),
         _arg("--start-beside", type=int, metavar="RUN_ID",
              help="Answer the block that asks about this run, which its host cannot prove dead: the card's next run "
                   "starts without that proof. Refused when the card is not blocked with that question"),

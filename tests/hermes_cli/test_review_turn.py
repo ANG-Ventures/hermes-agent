@@ -254,5 +254,15 @@ def test_approval_with_hold_keeps_the_reviewers_turn(c, home):
         {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": "o/r#11", "hold": True, "reason": "after the freeze"}))
     turn(c, tid, "verdict", "human:one")
     c.execute("UPDATE pr_holds SET lifted_at=1, lifted_by='human:one'")
-    kb.add_comment(c, tid, "worker", "lifted")
+    kb.recompute_ready(c, repair_waits=True)
     turn(c, tid, "land")
+
+
+def test_plain_comment_looks_up_no_verdict_and_no_pr(c):
+    tid = review(c, pr_url="ANG-Ventures/hermes-home#21")
+    queries = []
+    c.set_trace_callback(queries.append)
+    kb.add_comment(c, tid, "worker", "still reading")
+    c.set_trace_callback(None)
+    assert not [q for q in queries if "FROM card_prs" in q or "FROM pr_verdicts" in q or "FROM task_waits" in q and "review" in q]
+    turn(c, tid, "verdict", "human:one")
