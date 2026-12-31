@@ -145,7 +145,7 @@ def test_all_own_merges_and_open_evidence(c, home, monkeypatch):
     kb.add_comment(c, tid, "worker", "partial")
     turn(c, tid, "land")
     c.execute("UPDATE card_prs SET ended_at=3,end_reason='merged' WHERE number=22")
-    assert kb.recompute_ready(c) == 0
+    assert kb.recompute_ready(c, repair_waits=True) == 0
     turn(c, tid, "live_evidence")
     assert not waits.pending_repairs(c)
     monkeypatch.setattr(kanban_records, "caller_proof", lambda: ("apollo", "operator"))
@@ -166,6 +166,7 @@ def test_off_preview_apply_and_undo(c, home):
     assert backfill.main(["--apply"]) == 0
     turn(c, tid, "verdict", "human:one")
     assert backfill.main(["--check"]) == 0
+    rec.switch(home, waits="off")
     assert backfill.main(["--undo"]) == 0
     assert waits.card_turn(c, tid) is None
 

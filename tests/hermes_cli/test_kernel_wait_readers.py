@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_pr_gate as gate
+from hermes_cli import kanban_db as kb, kanban_db_dispatch as kbd, kanban_db_waits as waits, kanban_pr_gate as gate
 from hermes_cli.kanban_status_move import _set_status_direct
 from tests.hermes_cli import kanban_records_board as rec
 
@@ -39,9 +39,9 @@ def test_pruned(c):
     assert kb.block_task(c, explicit, kind='capability', reason='created with initial_status=blocked')
     kb.link_tasks(c, parent, explicit)
     prune(c)
-    assert kb.recompute_ready(c) == 0
+    assert kb.recompute_ready(c, repair_waits=True) == 0
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
-    assert kb.recompute_ready(c) == 1
+    assert kb.recompute_ready(c, repair_waits=True) == 1
     assert [kb.get_task(c, t).status for t in (child, held, explicit)] == ['ready', 'blocked', 'blocked']
 
 
@@ -56,17 +56,54 @@ def test_unreadable(c):
     t = card(c, initial_status='blocked')
     prune(c)
     c.execute('DROP TABLE task_waits')
-    assert kb.recompute_ready(c) == 0
+    assert kb.recompute_ready(c, repair_waits=True) == 0
     assert kb.get_task(c, t).status == 'blocked'
     assert not kb.needs_input_page_candidates(c)
     assert not kb.requeue_host_transient_blocks(c, note='ok')
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_failed_repair_does_not_stop_the_tick(c, home, caplog, monkeypatch, mode):
+    parent = card(c)
+    due = card(c, parents=[parent])
+    held = card(c)
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (held,))   # a raw park: no event, no wait row
+    rec.switch(home, waits=mode)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('bad row')
+
+    monkeypatch.setattr(waits, 'reconcile', broken)
+    kb.recompute_ready(c, repair_waits=True)
+    assert kb.get_task(c, due).status == 'ready'
+    # In `on` a parked card moves on its rows only, and nobody could judge them.
+    assert kb.get_task(c, held).status == ('blocked' if mode == 'on' else 'ready')
+    assert caplog.text.count(f'waits failed in {mode}') == 1
+
+
+def test_only_the_tick_reads_the_whole_board(c, monkeypatch):
+    """The preview costs more than the rest of `complete`; a verb repairs the blocked cards it would promote."""
+    seen = []
+    repair = waits.reconcile
+    monkeypatch.setattr(waits, 'reconcile', lambda conn, cards=None, **kw: seen.append(cards) or repair(conn, cards, **kw))
+    parent, held, ready = card(c), card(c), card(c)
+    assert kb.block_task(c, held, kind='capability', reason='keep')
+    raw = card(c)
+    c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (raw,))
+    assert kb.complete_task(c, parent, summary='done')
+    assert seen == [[raw]] and kb.get_task(c, raw).status == 'blocked'
+    assert waits.open_waits(c, raw)
+    seen.clear()
+    kbd.dispatch_once(c, dry_run=True)
+    assert None in seen
 
 
 def test_shadow(c, home, caplog):
     t = card(c, initial_status='blocked')
     rec.switch(home, waits='shadow')
     prune(c)
-    assert kb.recompute_ready(c) == 1
+    assert kb.recompute_ready(c, repair_waits=True) == 1
     assert 'shadow' in caplog.text and t in caplog.text
 
 
@@ -83,7 +120,7 @@ def test_pre_tag_creation(c):
     waits.reconcile(c)
     prune(c)
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
-    kb.recompute_ready(c)
+    kb.recompute_ready(c, repair_waits=True)
     assert kb.get_task(c, child).status == 'ready'
     assert kb.get_task(c, explicit).status == 'blocked'
 
@@ -99,7 +136,7 @@ def test_reassign_after_old_label(c):
     waits.reconcile(c)
     prune(c)
     assert kb.assign_task(c, t, 'coder')
-    assert kb.recompute_ready(c) == 1
+    assert kb.recompute_ready(c, repair_waits=True) == 1
 
 
 def test_automatic_question(c):
@@ -113,7 +150,7 @@ def test_automatic_question(c):
         waits.reconcile(c)
     prune(c)
     assert kb.assign_task(c, t, 'coder')
-    assert not kb.recompute_ready(c)
+    assert not kb.recompute_ready(c, repair_waits=True)
     kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
     assert not kb.needs_input_page_candidates(c)
 
@@ -125,7 +162,7 @@ def test_breaker(c):
     prune(c)
     assert not kb.recompute_ready(c, failure_limit=100)
     assert kb.assign_task(c, t, 'coder')
-    assert kb.recompute_ready(c) == 1
+    assert kb.recompute_ready(c, repair_waits=True) == 1
 
 
 @pytest.mark.parametrize('kind', ['person_step', 'ruling'])
@@ -157,7 +194,7 @@ def test_old_park_not_released(c):
         raw.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
         raw.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
         raw.execute("UPDATE tasks SET status='blocked' WHERE id=?", (t,))
-    assert not kb.recompute_ready(c)
+    assert not kb.recompute_ready(c, repair_waits=True)
     assert [w.kind for w in waits.open_waits(c, t)] == ['unknown']
 
 
@@ -237,7 +274,7 @@ def test_other_park_prevents_creation_release(c):
     t = card(c, initial_status='blocked', parents=[p])
     waits.open_wait(c, t, scope='park', kind='breaker', target='budget')
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
-    assert not kb.recompute_ready(c)
+    assert not kb.recompute_ready(c, repair_waits=True)
     assert not kb.requeue_host_transient_blocks(c, note='ok')
 
 
@@ -272,7 +309,7 @@ def test_typed_failure_requires_unblock(c):
                                 force_trip=True, block_kind='capability')
     prune(c)
     assert kb.assign_task(c, t, 'coder')
-    assert not kb.recompute_ready(c)
+    assert not kb.recompute_ready(c, repair_waits=True)
     assert kb.unblock_task(c, t)
 
 
@@ -303,7 +340,7 @@ def test_shadow_unreadable_promotes(c, home):
     c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
     rec.switch(home, waits='shadow')
     c.execute('DROP TABLE task_waits')
-    assert kb.recompute_ready(c) == 1
+    assert kb.recompute_ready(c, repair_waits=True) == 1
 
 
 def paged(c):
@@ -333,7 +370,7 @@ def test_question_survives_a_move_to_triage(c, kind, reason, pruned):
     if pruned:
         prune(c)
     for _ in range(2):
-        kb.recompute_ready(c)
+        kb.recompute_ready(c, repair_waits=True)
         assert paged(c) == [t]
     assert not waits.pending_repairs(c)
     kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
@@ -345,7 +382,7 @@ def test_released_question_does_not_return_in_triage(c):
     assert kb.block_task(c, t, kind='needs_input', reason='unblock_when: ruling:choice')
     assert kb.unblock_task(c, t)
     assert _set_status_direct(c, t, 'triage')
-    kb.recompute_ready(c)
+    kb.recompute_ready(c, repair_waits=True)
     assert not paged(c)
 
 
@@ -401,7 +438,7 @@ def test_first_shadow_tick_logs_no_difference(c, home, caplog):
         card(c, **kw)
     assert kb.block_task(c, card(c), kind='needs_input', reason='Which?\nunblock_when: card_done:t_1')
     rec.switch(home, waits='shadow')
-    kb.recompute_ready(c)
+    kb.recompute_ready(c, repair_waits=True)
     assert len(paged(c)) == 1
     assert 'shadow difference' not in caplog.text
 

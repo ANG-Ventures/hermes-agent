@@ -144,14 +144,37 @@ def test_legacy_constraints(board, suffix, expected, backfill):
     assert [(w.kind, w.release_by) for w in waits.open_waits(c, tid)] == [expected]
 
 
-def test_edit_before_recompute(board):
+@pytest.mark.parametrize('kind', ['needs_input', 'transient', 'capability'])
+def test_body_line_releases_nobody(board, kind):
     c, _ = board
     tid = kb.create_task(c, title='edit', body='unblock_when: pr_merged:o/r#1')
-    assert kb.block_task(c, tid, kind='needs_input', reason='pending')
+    assert kb.block_task(c, tid, kind=kind, reason='pending')
+    assert not tick(c)
     assert kb.edit_task(c, tid, body='unblock_when: pr_merged:o/r#2')
-    tick(c, lambda r, n: merged(r, n) if n == 1 else {'state': 'OPEN'})
-    assert kb.get_task(c, tid).status == 'blocked'
-    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
+    assert not tick(c) and kb.get_task(c, tid).status == 'blocked'
+
+
+def test_transient_block_is_released_by_its_line(board):
+    """The gate's text path leaves a transient block alone, but the unblock_when sweep releases any blocked card on
+    its line, so the row may too. A transient block without a line stays."""
+    c, _ = board
+    tid, other = (kb.create_task(c, title='transient') for _ in range(2))
+    assert kb.block_task(c, tid, kind='transient', reason='flaky\nunblock_when: pr_merged:o/r#1')
+    assert kb.block_task(c, other, kind='transient', reason='flaky, see o/r#1')
+    assert [(o.task_id, o.action) for o in tick(c)] == [(tid, 'unblocked')]
+    assert kb.get_task(c, other).status == 'blocked'
+
+
+def test_edit_survives_a_projection_fault(board, monkeypatch):
+    c, _ = board
+    tid = block(c)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('bad row')
+
+    monkeypatch.setattr(waits, 'reconcile', broken)
+    assert kb.edit_task(c, tid, body='new text')
+    assert kb.get_task(c, tid).body.endswith('new text')
 
 
 def test_missing_sibling_still_settles_merge(board):
@@ -169,19 +192,6 @@ def test_deploy_rollback_before_last_merge(board):
     tick(c, live=False)
     assert kb.get_task(c, tid).status == 'blocked'
     assert tick(c, live=True)[0].action == 'unblocked'
-
-@pytest.mark.parametrize('sibling', [{'state': 'OPEN'}, None])
-def test_edit_to_settled_merge(board, sibling):
-    c, _ = board
-    first = 'unblock_when: pr_merged:o/r#1'
-    tid = kb.create_task(c, title='edit', body=first + '\nunblock_when: pr_merged:o/r#2')
-    assert kb.block_task(c, tid, kind='needs_input', reason='pending')
-    tick(c, lambda r, n: merged(r, n) if n == 1 else sibling)
-    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
-    assert kb.edit_task(c, tid, body=first)
-    tick(c)
-    assert kb.get_task(c, tid).status == 'ready'
-    assert not waits.open_waits(c, tid)
 
 
 @pytest.mark.parametrize('suffix', ['Apollo owns the unblock. Do not auto-unblock.', 'Wait for deploy.'])
@@ -211,18 +221,18 @@ def test_inline_deferred_timer(board):
     assert [w.kind for w in waits.open_waits(c, tid)] == ['time']
 
 
-def test_first_tick_after_off_edit(board):
-    c, home = board
-    tid = kb.create_task(c, title='edit', body='unblock_when: pr_merged:o/r#1')
+def test_row_the_card_no_longer_declares(board):
+    c, _ = board
+    tid = kb.create_task(c, title='older build', body='unblock_when: pr_merged:o/r#1')
     assert kb.block_task(c, tid, kind='needs_input', reason='pending')
-    rec.switch(home, waits='off')
-    assert kb.edit_task(c, tid, body='unblock_when: pr_merged:o/r#2')
-    rec.switch(home, waits='on')
-    tick(c, lambda r, n: merged(r, n) if n == 1 else {'state': 'OPEN'})
+    event = waits.open_waits(c, tid)[0].opened_event_id
+    waits.close_waits(c, tid, state='withdrawn', closed_by='wait_reconcile')
+    waits.open_wait(c, tid, scope='park', kind='pr_merged', target='o/r#1', source='event', event_id=event,
+                    opened_by=waits._PR_WRITER)   # an older build read the body
+    tick(c)
     assert kb.get_task(c, tid).status == 'blocked'
     waits.reconcile(c)
-    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
-    assert tick(c)[0].action == 'unblocked'
+    assert [w.kind for w in waits.open_waits(c, tid)] == ['person_step']
 
 
 def test_w1_backfill_without_origin(board):

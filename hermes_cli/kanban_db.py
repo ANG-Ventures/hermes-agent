@@ -10674,7 +10674,11 @@ def _cycle_resume(conn, task_id):
 
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
-    return _kwaits.pruned_resume(conn, task_id) or _review_answer(
+    return _kwaits.pruned_resume(conn, task_id) or _resume_without_park(conn, task_id)
+
+
+def _resume_without_park(conn, task_id):
+    return _review_answer(
         task_id, "resume", lambda: _event_resume(conn, task_id), lambda: _cycle_resume(conn, task_id))
 
 
@@ -10741,7 +10745,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
-    resume_status = _resume_status_from_events(conn, task_id)
+    resume_status = (_resume_status_from_events if cur_status == "blocked" else _resume_without_park)(conn, task_id)
     if resume_status == "ready" and is_human_reviewer(row["assignee"]):
         return None
     if cur_status == "blocked":
@@ -10754,7 +10758,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
 
 
 @release_tick()
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
+def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None, *, repair_waits: bool = False) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
@@ -10778,42 +10782,48 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
        resolves as in ``_record_task_failure``: per-task ``max_retries``,
        then ``failure_limit`` (the dispatcher passes ``kanban.failure_limit``),
        then ``DEFAULT_FAILURE_LIMIT``.
+
+    ``repair_waits``: the dispatcher's tick compares every parked and review card with its wait rows first (70 ms on
+    the live board). Any other caller repairs only the blocked cards it is about to promote.
     """
     if failure_limit is None:
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
     _restore_legacy_hold_releases(conn)
+    # Stale waits (raw re-parks too) are repaired before they decide, not after promotion. At shadow too: comparing a
+    # card with waits not yet written logs a difference that is none.
+    judged = not repair_waits or _kwaits.repair_tick(conn)
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
-             "FROM tasks WHERE status IN ('todo', 'blocked')")
-    # Reconcile stale waits (including raw re-parks) before trusting them, not after promotion.
-    try:
-        repairs = _kwaits.pending_repairs(conn)
-    except (sqlite3.Error, _krec.RecordsUnreadable):
-        _log.warning("Cannot read park waits; holding promotions", exc_info=True)
-        return 0
-    if repairs:   # at shadow too: comparing a card with waits not yet written logs a difference that is none
-        with write_txn(conn):
-            _kwaits.on_tick(conn, repairs)
-    due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
+             "FROM tasks WHERE status " + ("IN ('todo', 'blocked')" if judged else "= 'todo'"))   # a todo card has no park
+    due = {row["id"]: row["status"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)}
     if not due:
         return 0
     promoted = 0
-    with _krec.journal_at_commit(conn), write_txn(conn):
-        for task_id in due:
-            row = conn.execute(cards + " AND id = ?", (task_id,)).fetchone()
-            resume_status = _promotes_to(conn, row, failure_limit) if row is not None else None
-            if resume_status is None:
-                continue
-            if resume_status == "review":
-                _krv.record_resume(conn, task_id)
-            conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
-                         (resume_status, task_id, row["status"]))
-            _append_event(
-                conn, task_id, "promoted",
-                {"status": resume_status} if resume_status != "ready" else None,
-            )
-            promoted += 1
+    try:
+        with _krec.journal_at_commit(conn), write_txn(conn):
+            if not _kwaits.recheck(conn, [tid for tid, status in due.items() if status == "blocked"]):
+                due = {tid: status for tid, status in due.items() if status != "blocked"}
+            for task_id in due:
+                row = conn.execute(cards + " AND id = ?", (task_id,)).fetchone()
+                resume_status = _promotes_to(conn, row, failure_limit) if row is not None else None
+                if resume_status is None:
+                    continue
+                if resume_status == "review":
+                    _krv.record_resume(conn, task_id)
+                conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
+                             (resume_status, task_id, row["status"]))
+                _append_event(
+                    conn, task_id, "promoted",
+                    {"status": resume_status} if resume_status != "ready" else None,
+                )
+                promoted += 1
+    except (sqlite3.Error, _krec.RecordsUnreadable):
+        if judged:
+            raise
+        # Without a readable waits table no status change can be recorded.
+        _log.warning("Cannot write park waits; holding promotions", exc_info=True)
+        return 0
     return promoted
 
 
@@ -15587,9 +15597,13 @@ def block_task(
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
         if declared and _kwaits.mode() == 'on':
-            for name, target, due in _kwaits._text_specs(int(time.time()), reason, cur_row['body']):
-                if due is not None or name == 'unknown':
-                    raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
+            now = int(time.time())
+            said = _kwaits._text_specs(now, reason, cur_row['body'])
+            if any(due is not None or name == 'unknown' for name, _, due in said):
+                raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
+            if kind == 'deferred':
+                said = _kwaits._early_exits(now, reason, cur_row['body'])
+            for name, target, _ in said:
                 if (name, target) not in declared['waits']:
                     declared['waits'].append((name, target))
                     declared.setdefault('text_waits', []).append((name, target))

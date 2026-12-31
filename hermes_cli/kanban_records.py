@@ -54,8 +54,9 @@ def _leave_room(conn: sqlite3.Connection, path: Optional[str]) -> None:
         raise sqlite3.OperationalError("the board file or its disk is almost full")
 
 
-def failed(name: str, exc: BaseException) -> None:
-    _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
+def failed(name: str, exc: BaseException, mode: str = "shadow") -> None:
+    _log.warning("kanban records: %s failed in %s, its rows are rolled back (%s: %s)", name, mode,
+                 type(exc).__name__, exc)
 
 
 def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:

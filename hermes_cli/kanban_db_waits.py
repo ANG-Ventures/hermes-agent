@@ -257,7 +257,6 @@ PARKED = ('blocked', 'scheduled')
 OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set', 'block_loop_detected')
 _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'archived', 'completed',
           'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
-_LINE = re.compile(r'^[ \t]*unblock_when:[ \t]*(\S[^\r\n]*)$', re.M | re.I)
 _UNKNOWN = [('unknown', None, None)]
 _OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
 
@@ -268,8 +267,8 @@ def _predicate(spec, at):
         match = re.fullmatch(r'\+?(\d{1,10})([smhd])', arg)
         if match:
             return 'time', None, at + int(match[1]) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[match[2]]
-    elif kind == 'time':
-        due = parse_until_iso(arg)
+    if kind in ('after', 'time'):
+        due = int(arg) if re.fullmatch(r'\d{1,10}', arg) else parse_until_iso(arg)
         if due is not None:
             return 'time', None, due
     elif kind == 'ruling' and arg.strip():
@@ -318,14 +317,17 @@ def _triage_specs(kind, data, at):
 
 
 def _specs(kind, data, body, at):
+    from hermes_cli.kanban_lifecycle_guards import body_event
+
     if kind == 'block_loop_detected':
         return _triage_specs(kind, data, at)
     if data.get('waits'):
-        return _given(data)
+        given, read = _given(data), _given(data, 'text_waits')
+        # A park without a date follows the event line of its body, as the sweep does, also after an edit.
+        event = body_event(body) if kind == 'scheduled' and read else None
+        return [('event', event, None), *(spec for spec in given if spec not in read)] if event else given
     if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
-    if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
-        return [('host_load', None, None), *_text_specs(at, data.get('reason'), body)]
     if kind == 'gave_up':
         specs = [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
         if data.get('block_kind') == 'needs_input':
@@ -333,51 +335,110 @@ def _specs(kind, data, body, at):
         return specs
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
     if wake and type(data.get(wake)) is int:
-        timer = [('time', None, data[wake])]
-        if data.get('kind') == 'deferred':
-            # Only a deferred block declares an early release alongside its deadline.
-            timer.extend(_text_specs(at, data.get('reason')))
-        return timer
+        exits = _early_exits(at, data.get('reason'), body) if data.get('kind') == 'deferred' else []
+        return [('time', None, data[wake]), *exits]
     specs = _text_specs(at, data.get('reason'), body)
+    if kind == 'scheduled' and not specs:
+        # Only a card scheduled without a date waits on its body. No reader releases a blocked card on it.
+        event = body_event(body)
+        specs = [('event', event, None)] if event else []
+    if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
+        return [('host_load', None, None), *specs]
     if not specs and _asks_operator(data):
         return [('person_step', 'needs_input', None)]
     return specs or _UNKNOWN
 
 
-def _text_specs(at, reason, body=None):
-    from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, _LINE_LEAD, PrRef
+# One marker anywhere in the text, as the PR gate and the unblock_when sweep (hermes-home scripts/lib/unblock_when.py)
+# find it. Those two act on the last marker of a block reason, wherever it stands on its line.
+_FENCE = re.compile(r'\s*(`{3,}|~{3,})')
+# Kinds whose trailing punctuation may belong to the target: the sweep refuses such a token, so nobody acts on it.
+_FREEFORM = ('episode_closed', 'router_health')
 
-    prose = _PR_RE.sub(' ', reason or '')
-    for text in (reason, body):
-        matches = []
-        for line in (text or '').splitlines():
-            # Accept the gate's Markdown and inline forms, not PRs in unmarked prose.
-            if 'unblock_when' not in line.lower():
-                continue
-            ref = _gate_ref_text(line)
-            if ref and _PR_RE.fullmatch(ref):
-                repo, number = ref.rsplit('#', 1)
-                checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)
-                matches.append(('pr_deployed:' if checks else 'pr_merged:') + ref)
-            else:
-                declared = _LINE.findall(line)
-                if ref is None and not declared and line.lstrip(_LINE_LEAD).lower().startswith('unblock_when'):
-                    # A bare or malformed replacement must not revive an earlier PR.
-                    return _UNKNOWN
-                matches.extend(declared)
-        if matches:
+
+def _markers(text):
+    """``(predicate, rest of its line, starts the line)`` of each marker outside quotes and code blocks."""
+    from hermes_cli.kanban_pr_gate import _LINE_LEAD, _PREDICATE_RE, _UNBLOCK_WHEN_RE
+
+    fence = None
+    for line in (text or '').splitlines():
+        mark = _FENCE.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not line.strip().strip(fence[0]):
+                fence = None
+            continue
+        if mark:
+            fence = mark[1]
+            continue
+        if line.lstrip().startswith('>'):
+            continue
+        for m in _UNBLOCK_WHEN_RE.finditer(line):
+            starts = not line[:m.start()].strip(_LINE_LEAD)
+            if starts or _PREDICATE_RE.fullmatch(m[1]):
+                yield m[1], line[m.start(1):].strip(), starts
+
+
+def _declared_specs(text):
+    """The predicates in force: the last marker, with the line-start declarations directly before it. A bare or
+    sentence-inner marker replaces what stood before it."""
+    out, listed = [], False
+    for spec, rest, starts in _markers(text):
+        if not (starts and listed and spec):
             out = []
-            for spec in matches:
-                try:
-                    out.append(_predicate(spec, at))
-                except WaitRefused:
-                    out.extend(_UNKNOWN)
-            return out
-    return []
+        listed = bool(starts and spec)
+        kind = spec.partition(':')[0].lower()
+        if kind in ('external', 'person_step', 'capability', 'job'):
+            spec = rest.rstrip('`')   # not in the sweep's grammar; a person reads the words
+        else:
+            token = spec.rstrip('.,;:\'"')
+            for close, opened in (')(', ']['):
+                while token.endswith(close) and token.count(close) > token.count(opened):
+                    token = token[:-1].rstrip('.,;:\'"')
+            spec = '' if token != spec and kind in _FREEFORM else token
+        out.append(kind + spec[len(kind):] if spec else '')
+    return out
+
+
+def _text_specs(at, reason, body=None):
+    """What a text declares. ``body`` only tells a merge from a deployment, as in the PR gate."""
+    from hermes_cli.kanban_pr_gate import _deploy_checks, PrRef
+
+    out = []
+    for spec in _declared_specs(reason):
+        try:
+            name, target, due = _predicate(spec, at)
+            if name == 'pr_merged':
+                repo, number = target.rsplit('#', 1)
+                if _deploy_checks([PrRef(repo, int(number))], reason=_PR_RE.sub(' ', reason), body=body):
+                    name = 'pr_deployed'
+            out.append((name, target, due))
+        except WaitRefused:
+            out.extend(_UNKNOWN)
+    return out
+
+
+def _early_exits(at, reason, body):
+    """What lifts a deferred park before its date: a condition a machine can check. The sweep leaves a clock, a
+    ruling or an unreadable predicate to the date. A deferral may name its condition in the body."""
+    return [spec for spec in _text_specs(at, reason, body) or _text_specs(at, body)
+            if spec[0] not in ('time', 'ruling', 'unknown')]
 
 
 def _counter_only(data):
     return 'effective_limit' in data and not data.get('sticky') and not data.get('block_kind')
+
+
+def _parked_with(conn, task_id, eid, kind, data, block_kind):
+    """A new wake time moves the date of a deferral and leaves its reason in force, as the sweep reads it."""
+    if kind != 'schedule_wake_set' or block_kind != 'deferred':
+        return data
+    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND +kind='scheduled' AND id<? "
+                       'ORDER BY id DESC LIMIT 1', (task_id, eid)).fetchone()
+    try:
+        parked = json.loads(row[0] or '{}') if row else {}
+    except ValueError:
+        parked = {}
+    return {**data, 'kind': 'deferred', 'reason': parked.get('reason')} if isinstance(parked, dict) else data
 
 
 def _operator_hold(name, data):
@@ -400,7 +461,7 @@ def _legacy_pr(name, source, opener):
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
-                  on_actor=ASKED if _asks_operator(data) and not _asks([(name, target, due)]) else None,
+                  on_actor=ASKED if _asks_operator(data) or _asks([(name, target, due)]) else None,
                   reason=data.get('reason', data.get('error')), resume_status=data.get('source_status'),
                   release_by='operator' if _operator_hold(name, data) else 'auto',
                   source=_source((name, target, due), data, source), event_id=event_id, run_id=run_id,
@@ -658,7 +719,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
                                        (r.kind == 'pr_owner' and r.target == data.get('from'))], state='satisfied')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
-        row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()
+        row = conn.execute('SELECT status, body, block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             return
         status = status or row[0]
@@ -674,14 +735,11 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         close_waits(conn, task_id, scope='spawn', state='released')
     if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
-    elif kind == 'edited' and 'body' in data.get('fields', ()):
-        # The dispatcher evaluates PR gates before its periodic repair pass.
-        if any(w.kind in ('pr_merged', 'pr_deployed') for w in open_waits(conn, task_id, scope='park')):
-            reconcile(conn, [task_id])
     elif kind in OPENERS:
         at = conn.execute('SELECT created_at FROM task_events WHERE id=?', (event_id,)).fetchone()[0]
         if kind == 'blocked' and data.get('auto'):
             _, kind, data, _, _ = _current(conn, task_id, None)
+        data = _parked_with(conn, task_id, event_id, kind, data, row[2])
         specs = _specs(kind, data, row[1], at)
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
             wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
@@ -734,7 +792,7 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
-def _repair(conn, task_id, status, body, waits, *, apply):
+def _repair(conn, task_id, status, body, block_kind, waits, *, apply):
     # A parked card moved to triage keeps its question: there the episode starts where the card was first parked.
     since = json.dumps([*PARKED, 'triage'] if status == 'triage' else [status])
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=?1 '
@@ -742,6 +800,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                          "AND COALESCE(old_status,'') NOT IN (SELECT value FROM json_each(?2)) "
                          'ORDER BY id DESC LIMIT 1', (task_id, since)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
+    data = _parked_with(conn, task_id, eid, kind, data, block_kind)
     # Retention is not an exit. Preserve the original wait (including a deliberate
     # close) unless a later status transition proves it belongs to an older park.
     if eid is None and any(origin is not None and (not audit or opened > audit[0] or
@@ -756,7 +815,6 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    settled = set()
     for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         # A reschedule changes the deadline, not the origin of retained predicates.
@@ -767,8 +825,6 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
-                if closer == 'pr_gate' and state == 'satisfied':
-                    settled.add((name, target, due))
         elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
               and (_counter_only(data) or (not data.get('block_kind') and release_by != 'auto'))):
             replace.append(wid)
@@ -783,10 +839,6 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             missing.clear()
         else:
             missing.discard((name, target, due))
-    # An edit can leave only previously settled merges. Give the ordinary
-    # gate one retained predicate to recheck and perform the actual unblock.
-    if replace and specs and set(specs) <= settled:
-        missing.add(specs[0])
     if apply:
         if replace:
             # An edited body can later restore the same predicate. This isn't a manual close.
@@ -816,28 +868,55 @@ def reconcile(conn, candidates=None, *, apply=True):
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
-    parked = stale + [tid for tid, status, body in conn.execute(
-        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled','triage')"
+    parked = stale + [tid for tid, status, body, block_kind in conn.execute(
+        "SELECT id,status,body,block_kind FROM tasks WHERE status IN ('blocked','scheduled','triage')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
-        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
+        if _repair(conn, tid, status, body, block_kind, by_card.get(tid, ()), apply=apply)]
     return list(dict.fromkeys(parked + _repair_reviews(conn, candidates, apply)))
 
 
 def pending_repairs(conn):
+    return [] if mode() == 'off' else reconcile(conn, apply=False)
+
+
+def repair_tick(conn):
+    """The dispatcher's repair of the board's waits. A failure is logged and never stops the tick. False: the switch is
+    ``on`` and the rows could not be judged, so no card may move on what they say."""
+    from hermes_cli.kanban_db_connect import write_txn
+
     switch = mode()
-    if switch == 'off':
-        return []
     try:
-        return reconcile(conn, apply=False)
-    except Exception as exc:  # health: allow BLE001 -- a shadow read cannot block promotions
+        cards = pending_repairs(conn)
+        if cards:
+            with write_txn(conn):
+                on_tick(conn, cards)
+        return True
+    except Exception as exc:  # health: allow BLE001 -- a projection fault cannot stop promotions; it is logged
+        records.failed('waits', exc, switch)
         if switch == 'on':
-            raise
-        records.failed('waits', exc)
+            return False
         # A long-lived connection can still carry the previous on-mode trigger.
         # SQLite resolves its table even for unrelated status updates.
         from hermes_cli import kanban_lifecycle_guards
         kanban_lifecycle_guards.install(conn)
-        return []
+        return True
+
+
+def recheck(conn, task_ids):
+    """In ``on``, repair these parked cards inside the caller's transaction before their waits decide: a raw re-park
+    has no row until the next tick. False: they could not be judged."""
+    if mode() != 'on' or not task_ids:
+        return True
+    conn.execute('SAVEPOINT recheck_waits')
+    try:
+        reconcile(conn, task_ids)
+        return True
+    except Exception as exc:  # health: allow BLE001 -- the caller keeps the cards parked; it is logged
+        conn.execute('ROLLBACK TO recheck_waits')
+        records.failed('waits', exc, 'on')
+        return False
+    finally:
+        conn.execute('RELEASE recheck_waits')
 
 
 def on_tick(conn, candidates):
