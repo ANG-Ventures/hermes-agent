@@ -783,7 +783,8 @@ def _has_jobs(home: Path) -> bool:
                 if conn and jobs is not None:
                     jobs = runtime_state.effective_jobs(jobs, runtime_state.read_records(conn, isolate=True))[0]
             # With records on, a load refuses while the database or the mirror still knows a job the list lost.
-            if jobs == [] and cron_jobs._record_mode() != "0":
+            if jobs == [] and any((home / store_pair.CRON_DIR / name).exists() for name in (
+                    store_pair.DB_NAME, runtime_state.RUNTIME_MIRROR_NAME)) and cron_jobs._record_mode() != "0":
                 return bool(cron_jobs._lost_job_ids({"jobs": jobs}, jobs))
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             return True

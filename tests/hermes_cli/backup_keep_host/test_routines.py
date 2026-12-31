@@ -603,6 +603,17 @@ def test_a_job_only_the_runtime_mirror_still_names_counts_as_a_job(homes, monkey
     _import(monkeypatch, dst, archive, keep_host=True)
 
 
+def test_an_agent_without_a_cron_store_has_no_jobs_whatever_its_settings(homes, monkeypatch):
+    """The records settings reach a named agent's store from the process, where its own ``.env`` lacks them."""
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    assert not (dst / "cron/runtime_state.db").exists()
+    _import(monkeypatch, dst, archive, keep_host=True)
+
+
 @pytest.mark.parametrize("keep_host", [False, True])
 def test_a_restore_keeps_the_run_history_only_the_runtime_mirror_has(homes, monkeypatch, keep_host):
     """The mirror itself stays out: it names jobs that are not in the job list, which a load here would refuse."""
