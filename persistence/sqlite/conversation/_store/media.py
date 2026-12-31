@@ -40,13 +40,15 @@ def drop_gone_files(message, home):
     from session_rules.media import without_gone_files
 
     def exists(path):
-        if not path.startswith('native-inputs/'):
-            return (Path(home) / path).exists()
-        roots = (Path(home) / documents / path for documents in ('cache/documents', 'document_cache'))
-        return any(root.is_dir() and any(root.iterdir()) for root in roots)
+        return (Path(home) / path).exists()
+
+    def inputs(digest):
+        folders = (Path(home) / documents / 'native-inputs' / digest for documents in ('cache/documents', 'document_cache'))
+        return [file.name for folder in folders if folder.is_dir() for file in folder.iterdir()]
+
     for field in ('content', 'api_content'):
         if message.get(field):
-            message[field] = without_gone_files(message[field], exists)
+            message[field] = without_gone_files(message[field], exists, inputs)
 
 
 def note_archives(conn, names):

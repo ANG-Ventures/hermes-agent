@@ -270,6 +270,42 @@ def test_a_seed_that_is_in_when_the_disk_fills_up_is_not_copied_again(home, monk
         assert store.sessions.get("child").fork_after_row_id == history[-1]["_row_id"]
 
 
+def test_only_the_path_of_a_file_that_is_gone_is_taken_out(home):
+    """Not a neighbour's, and not one whose name another chat gave to the same bytes."""
+    from persistence.sqlite.conversation._store.media import drop_gone_files
+    from session_rules.media import FILE_GONE
+    spill, inputs = home / "cache/spillover", home / "cache/documents/native-inputs" / ("a" * 64)
+    for file in (spill / "kept.txt", inputs / "b.png", inputs / "my photo.png"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("x")
+    kept, gone = spill / "kept.txt", spill / "gone.txt"
+    for text, left in ((f"see {kept},{gone}", f"see {kept},{FILE_GONE}"), (f"see {gone},{kept}", f"see {FILE_GONE},{kept}"),
+                       (f"at: {inputs}/a.png]", f"at: {FILE_GONE}]"), (f"at: {inputs}/b.png.", f"at: {inputs}/b.png."),
+                       (f"at: {inputs}/b.png,{gone}", f"at: {inputs}/b.png,{FILE_GONE}"),
+                       (f"at: {inputs}/my photo.png]", f"at: {inputs}/my photo.png]"),
+                       ("https://example.org/cache/spillover/report.txt",) * 2):
+        message = {"content": text}
+        drop_gone_files(message, home)
+        assert message["content"] == left
+
+
+def test_a_seed_whose_child_was_taken_back_is_not_marked_as_stored(home, monkeypatch):
+    from tui_gateway import server
+    seed_source(home, "seed", _said(1))
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    session = _seeded(home, history)
+    with open_persistence(profile_scope(home=home)) as store:
+        sessions = type(store.sessions)
+    with monkeypatch.context() as patched:
+        def fail(*_args, **_kwargs):
+            raise ValueError("no title")
+        patched.setattr(sessions, "set_auto_title", fail)
+        server._seed_branch_row(session, "child", "source", history, "desktop", str(home))
+    assert _rows(home, "child") == [] and not any("_row_id" in message for message in history)
+    assert server._persist_session_row_for_submit(1, session, "") is None
+    assert [row["content"] for row in _rows(home, "child")] == ["hello", "hi"]
+
+
 KILLED = """
     import os, signal, sys, time
     from pathlib import Path

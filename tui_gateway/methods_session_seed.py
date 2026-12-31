@@ -41,13 +41,12 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
             session_id=new_key, source=source, model=model, model_config={"_branched_from": parent_key},
             parent_session_id=parent_key, cwd=cwd, profile_name=profile_name, user_id=user_id,
             system_prompt=parent_prompt or None), [_new_message(row) for row in rows])  # ty: ignore[unresolved-reference]
+        for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
+            row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
         try:
             # Compensation guard (#93959 review): if the title write fails AFTER the child committed, the caller
             # reports a failed seed and the first submit writes it again under the same id. Roll back just this
             # child so that retry is clean.
-            for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
-                row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
-            sync_flushed_message_markers(durable, rows)  # first: they are in, whatever fails below
             last_row_id = max((int(o.id) for o in copied.outcomes), default=0)
             if patch_cfg := getattr(persistence.sessions, "patch_model_config", None):
                 patch_cfg(new_key, {"_fork_after_row_id": last_row_id})
@@ -55,13 +54,18 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
                 persistence.sessions.set_title(new_key, title)
             else:
                 persistence.sessions.set_auto_title(new_key, title, source=TitleSource(title_source))
+            sync_flushed_message_markers(durable, rows)
         except Exception as exc:
             from storage_errors import is_disk_full_error
+            stays = compensate
             if compensate and not is_disk_full_error(exc):
                 try:
                     _discard_unadmitted(persistence, new_key)
+                    stays = False
                 except Exception:
                     logger.debug("branch seed compensation delete failed for %s", new_key, exc_info=True)
+            if stays:  # and with it these rows (``_note_seed_kept``)
+                sync_flushed_message_markers(durable, rows)
             raise
 
 
