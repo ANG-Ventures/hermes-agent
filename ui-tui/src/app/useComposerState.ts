@@ -228,9 +228,26 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setPasteExpanded(Boolean(span))
   }, [])
 
-  // Text the user did not type was erased from the line. The line can still undo that, and the text
-  // that comes back then is no more typed than it was.
-  const erasedUntyped = useRef(false)
+  const rowDraft = useRef<null | RowDraft>(null)
+
+  // The line's undo history holds text the user did not type, so what an undo brings back is not
+  // known to be typed. Only the line knows when that history ends: it says so (lineUndoReset).
+  const undoHoldsUntyped = useRef(false)
+
+  const holdsUntyped = useCallback(
+    () => Boolean(pasteSpanRef.current || (rowDraft.current?.data && !rowDraft.current.left)),
+    []
+  )
+
+  const lineUndoReset = useCallback(() => {
+    undoHoldsUntyped.current = false
+  }, [])
+
+  /** The draft now holds text the user did not type. A selected row stays the one being edited. */
+  const markUntyped = useCallback(() => {
+    const draft = rowDraft.current
+    rowDraft.current = draft && !draft.left ? { ...draft, data: true } : dataDraft()
+  }, [])
 
   const inputGeneration = useRef(0)
   const setInput = useCallback((next: Parameters<StateSetter<string>>[0], fromBrowse = false) => {
@@ -253,9 +270,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     landingValue.current = null
 
     if (pasteSpanRef.current) {
-      const span = shiftSpan(prev, inputRef.current, pasteSpanRef.current)
-      erasedUntyped.current ||= !span
-      setPasteSpan(span)
+      setPasteSpan(shiftSpan(prev, inputRef.current, pasteSpanRef.current))
     }
 
     setInputState(inputRef.current)
@@ -287,7 +302,6 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   const { historyRef, historyIdx, setHistoryIdx, remember } = useInputHistory()
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
 
-  const rowDraft = useRef<null | RowDraft>(null)
   const browse = useRef<HistoryBrowse | null>(null)
 
   const leaveHistory = useCallback(() => {
@@ -387,13 +401,12 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     }
   }, [dropTokens, leaveHistory])
 
-  const clearIn = useCallback(() => {
-    // Replacing the line's text from here ends its undo history; an empty line keeps it.
-    if (inputRef.current) {
-      erasedUntyped.current = false
+  const clearIn = useCallback((discard = false) => {
+    // An image the cleared draft was sent with stays attached; a discarded draft's own does not.
+    if (discard) {
+      dropTokens(tokensRef.current)
     }
 
-    // Before the chips go: an image the cleared draft was sent with stays attached.
     dropSetAside()
     rowDraft.current = null
     draftLife.current++
@@ -403,7 +416,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setInputBuf([])
     setComposerTokens([])
     selectRow(null)
-  }, [dropSetAside, setComposerTokens, setInput, setInputBuf, setPasteSpan, selectRow])
+  }, [dropSetAside, dropTokens, setComposerTokens, setInput, setInputBuf, setPasteSpan, selectRow])
 
   /**
    * Deleting an `[[ Image N ]]` token IS how you unattach the image — there is
@@ -417,13 +430,15 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       // line is still in it. A sibling result landing first leaves this one's token textless for a moment.
       const own = value === landingValue.current
 
+      // The text before this edit is now in the line's undo history.
+      undoHoldsUntyped.current ||= holdsUntyped()
+
       if (rowDraft.current?.left || (!value && !inputBufRef.current.length && queueEditRef.current === null)) {
-        erasedUntyped.current ||= Boolean(rowDraft.current?.data && !rowDraft.current.left)
         rowDraft.current = null
       }
 
-      if (undone && value && erasedUntyped.current) {
-        rowDraft.current = { ...(rowDraft.current ?? dataDraft()), data: true }
+      if (undone && value && undoHoldsUntyped.current) {
+        markUntyped()
       }
 
       // An edited entry is the draft now.
@@ -435,7 +450,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         token => !(own && unlanded.current.has(token))
       ))
     },
-    [dropSetAside, dropTokens, queueEditRef]
+    [dropSetAside, dropTokens, holdsUntyped, markUntyped, queueEditRef]
   )
 
   /**
@@ -509,7 +524,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
   /**
    * Show history entry `index`, or with null the draft that was there before; each brings its own chips and mark.
-   * The draft is one line: ↑ and ↓ do not browse while `\`+Enter lines are buffered.
+   * The draft is one line: ↑ and ↓ do not browse while `\`+Enter lines are buffered (useInputHandlers).
    */
   const recallHistory = useCallback(
     (index: null | number) => {
@@ -579,6 +594,9 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
    * result started, and refuses once anything else edited the draft. The
    * caller writes the returned value straight away. `spaced` pads it off its
    * neighbours like a chip; raw text goes in verbatim.
+   *
+   * Pasted text outside a chip is not told from typed text later, so one with a `!` makes the draft
+   * data. Without one it can start no command: only a `!` the user typed can, as in `!` and a paste.
    */
   const insertLanding = useCallback(
     (draft: DraftMark, value: string, cursor: number, text: string, spaced: boolean, token?: ComposerToken) => {
@@ -587,6 +605,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       if (token) {
         unlanded.current.add(token)
+      }
+
+      if ((token ? text.replace(token.label, '') : text).includes('!')) {
+        markUntyped()
       }
 
       const land = (view?: ComposerView): ComposerPasteResult | null => {
@@ -633,7 +655,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return { ...insert(value, cursor), land }
     },
-    [discardToken, isFresh]
+    [discardToken, isFresh, markUntyped]
   )
 
   /**
@@ -1190,6 +1212,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         const landed = result?.land ? result.land() : result && revision === composerRevision.current ? result : null
         const next = landed ? landed.value : inputRef.current + text
 
+        if (!landed && text.includes('!')) {
+          markUntyped()
+        }
+
         if (landed || text.trim()) {
           placeInputCursor(next, next.length)
           setInput(next, true)
@@ -1208,7 +1234,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return done
     },
-    [handleTextPaste, liveDraft, setInput, sys]
+    [handleTextPaste, liveDraft, markUntyped, setInput, sys]
   )
 
   /** Put a submitted draft back as it was (text with its chips, and their tokens) when a send that
@@ -1276,12 +1302,14 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     const draftTokens = [...tokensRef.current]
     // An opened paste goes into the file as plain text, so nothing tells it from typed text afterwards.
     const openedPaste = pasteSpanRef.current !== null
-    const typed = openedPaste || isRowData([...inputBuf, input].join('\n')) ? undefined : typedInput(draftTokens)
+    // Live, not rendered: /prompt puts its text in just before it opens the editor.
+    const opened = [...inputBufRef.current, inputRef.current].join('\n')
+    const typed = openedPaste || isRowData(opened) ? undefined : typedInput(draftTokens)
     const dir = mkdtempSync(join(tmpdir(), 'hermes-'))
     const file = join(dir, 'prompt.md')
     const [cmd, ...args] = resolveEditor()
 
-    writeFileSync(file, [...inputBuf, input].join('\n'))
+    writeFileSync(file, opened)
 
     let exitCode: null | number = null
 
@@ -1316,7 +1344,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     } finally {
       rmSync(dir, { force: true, recursive: true })
     }
-  }, [captureDraft, enqueue, input, inputBuf, isFresh, isRowData, setInput, setInputBuf, submitRef])
+  }, [captureDraft, enqueue, isFresh, isRowData, setInput, setInputBuf, submitRef])
 
   const actions = useMemo(
     () => ({
@@ -1335,6 +1363,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       openEditor,
       prependQueue: prependQ,
       isRowData,
+      lineUndoReset,
       restoreDraft,
       pushHistory,
       queueDraft,
@@ -1365,6 +1394,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       openEditor,
       prependQ,
       isRowData,
+      lineUndoReset,
       restoreDraft,
       pushHistory,
       queueDraft,
@@ -1388,6 +1418,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       inputGeneration,
       deferRestoreSubmit,
       historyRef,
+      inputBufRef,
       queueEditRef,
       queueRef,
       submitRef,
