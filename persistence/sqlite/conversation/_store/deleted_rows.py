@@ -59,6 +59,9 @@ _CLEARED = "cleared:"
 _GONE_BATCH = 100
 #: ``state_meta`` key prefix, one row per deleting write whose work outside the store nobody has reported done.
 OWED_HOOKS_PREFIX = "delete.hooks.v1:"
+#: ``state_meta`` key prefix: the rows under this mark are of a session that is being written (``stepped_create``), until
+#: the epoch second the value starts with.
+COPY_CLAIM_PREFIX = "create.rows.v1:"
 
 
 def leave_rows_behind(conn, session_ids: Iterable[str]) -> None:
@@ -173,25 +176,29 @@ def while_gone(holder, session_ids: Sequence[SessionId], remove: Callable[[list[
         holder._execute_write(_do)
 
 
-def _next_due(conn, but: Collection[str] = ()) -> Optional[str]:
-    """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one."""
+def _next_due(conn, but: Collection[str] = (), *, claimed_too: bool = False) -> Optional[str]:
+    """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one.
+    A session that is being written is none, unless *claimed_too*."""
     row = conn.execute("SELECT key FROM state_meta WHERE key >= ? AND key < ? AND key NOT IN (SELECT ? || value FROM json_each(?)) "
+                       "AND NOT EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(state_meta.key, ?) AND CAST(c.value AS REAL) > ?) "
                        "ORDER BY CAST(value AS INTEGER), key LIMIT 1",
-                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)))).fetchone()
+                       (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)), COPY_CLAIM_PREFIX,
+                        len(DELETED_ROWS_PREFIX) + 1, float("inf") if claimed_too else time.time())).fetchone()
     return None if row is None else row[0][len(DELETED_ROWS_PREFIX):]
 
 
-def _trigger_needs_session(conn) -> bool:
-    """Whether the trigram index's delete trigger will pass over these rows: it asks the ``sessions`` row, which is
-    gone, whether they are indexed. The inline layout of older stores does not ask, and a damaged index has no trigger."""
-    trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='messages_fts_trigram_delete'").fetchone()
+def trigram_needs_session(conn, event: str) -> bool:
+    """Whether the trigram index's *event* trigger will pass over rows without a session: it asks the ``sessions`` row
+    whether they are indexed. The inline layout of older stores does not ask, and a damaged index has no trigger."""
+    trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (f"messages_fts_trigram_{event}",)).fetchone()
     return trigger is not None and "FROM sessions" in trigger[0]
 
 
 class _Pass:
     """The chats one call failed on, which it leaves out from then on, and the one it is at."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, claimed_too: bool = False) -> None:
+        self.claimed_too = claimed_too
         self.failed: dict[str, Exception] = {}
         self.at: Optional[str] = None
 
@@ -199,9 +206,10 @@ class _Pass:
 def _step(conn, limit_s: float, run: _Pass) -> bool:
     """Delete rows for *limit_s* seconds, inside the caller's write transaction -> whether none is left."""
     deadline = time.monotonic() + limit_s
-    by_hand = _trigger_needs_session(conn)
-    while (session_id := _next_due(conn, run.failed)) is not None:
+    by_hand = trigram_needs_session(conn, "delete")
+    while (session_id := _next_due(conn, run.failed, claimed_too=run.claimed_too)) is not None:
         run.at = session_id
+        conn.execute("DELETE FROM state_meta WHERE key=?", (COPY_CLAIM_PREFIX + session_id,))  # its writer stops there
         while (row := conn.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id LIMIT 1",
                                    (session_id,)).fetchone()) is not None:
             retire_spillover(conn, row[0])
@@ -226,7 +234,8 @@ def _step(conn, limit_s: float, run: _Pass) -> bool:
 
 def drop_all_deleted_rows(conn) -> None:
     """All of them in the caller's transaction, for a file no other process uses."""
-    while not _step(conn, 60.0, _Pass()):
+    run = _Pass(claimed_too=True)
+    while not _step(conn, 60.0, run):
         pass
 
 
