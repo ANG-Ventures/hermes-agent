@@ -525,3 +525,17 @@ def test_unblock_compares_the_open_park_waits_in_its_own_transaction(c):
     assert not kb.unblock_task(c, t, expect_waits=str(first.id))
     assert kb.get_task(c, t).status == 'blocked'
     assert kb.unblock_task(c, t, expect_waits=f'{second},{first.id}')
+
+
+def test_old_deferral_does_not_make_a_later_timed_park_one(c, recover):
+    """tasks.block_kind outlives the park it named; the sweep reads the kind off the park's own event."""
+    due = int(time.time()) + 86400
+    t = card(c, body='unblock_when: card_done:t_0123abcd')
+    assert kb.block_task(c, t, kind='deferred', until=due, reason='later')
+    assert kb.unblock_task(c, t)
+    assert kb.schedule_task(c, t, wake_at=due)
+    assert kb.set_schedule_wake(c, t, wake_at=due + 60, actor='test') == (True, None)
+    assert [kind for kind, _, _ in rows(c)] == ['time']
+    c.execute('DELETE FROM task_waits')
+    recover()
+    assert [kind for kind, _, _ in rows(c)] == ['time']

@@ -457,9 +457,9 @@ def _counter_only(data):
     return 'effective_limit' in data and not data.get('sticky') and not data.get('block_kind')
 
 
-def _parked_with(conn, task_id, eid, kind, data, block_kind):
+def _parked_with(conn, task_id, eid, kind, data):
     """A new wake time moves the date of a deferral and leaves its reason in force, as the sweep reads it."""
-    if kind != 'schedule_wake_set' or block_kind != 'deferred':
+    if kind != 'schedule_wake_set':
         return data
     row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND +kind='scheduled' AND id<? "
                        'ORDER BY id DESC LIMIT 1', (task_id, eid)).fetchone()
@@ -467,7 +467,9 @@ def _parked_with(conn, task_id, eid, kind, data, block_kind):
         parked = json.loads(row[0] or '{}') if row else {}
     except ValueError:
         parked = {}
-    return {**data, 'kind': 'deferred', 'reason': parked.get('reason')} if isinstance(parked, dict) else data
+    if not isinstance(parked, dict) or parked.get('kind') != 'deferred':
+        return data   # tasks.block_kind can still name an older park; the park's own event says what this one is
+    return {**data, 'kind': 'deferred', 'reason': parked.get('reason')}
 
 
 def _operator_hold(name, data):
@@ -797,7 +799,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
                                        (r.kind == 'pr_owner' and r.target == data.get('from'))], state='satisfied')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
-        row = conn.execute('SELECT status, body, block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()
+        row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             return
         status = status or row[0]
@@ -819,7 +821,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         at = conn.execute('SELECT created_at FROM task_events WHERE id=?', (event_id,)).fetchone()[0]
         if kind == 'blocked' and data.get('auto'):
             _, kind, data, _, _ = _current(conn, task_id, None)
-        data = _parked_with(conn, task_id, event_id, kind, data, row[2])
+        data = _parked_with(conn, task_id, event_id, kind, data)
         specs = _specs(kind, data, row[1], at)
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
             wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
@@ -872,7 +874,7 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
-def _repair(conn, task_id, status, body, block_kind, waits, *, apply):
+def _repair(conn, task_id, status, body, waits, *, apply):
     # A parked card moved to triage keeps its question: there the episode starts where the card was first parked.
     since = json.dumps([*PARKED, 'triage'] if status == 'triage' else [status])
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=?1 '
@@ -880,7 +882,7 @@ def _repair(conn, task_id, status, body, block_kind, waits, *, apply):
                          "AND COALESCE(old_status,'') NOT IN (SELECT value FROM json_each(?2)) "
                          'ORDER BY id DESC LIMIT 1', (task_id, since)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
-    data = _parked_with(conn, task_id, eid, kind, data, block_kind)
+    data = _parked_with(conn, task_id, eid, kind, data)
     # Retention is not an exit. Preserve the original wait (including a deliberate
     # close) unless a later status transition proves it belongs to an older park.
     if eid is None and any(origin is not None and (not audit or opened > audit[0] or
@@ -948,10 +950,10 @@ def reconcile(conn, candidates=None, *, apply=True):
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
-    parked = stale + [tid for tid, status, body, block_kind in conn.execute(
-        "SELECT id,status,body,block_kind FROM tasks WHERE status IN ('blocked','scheduled','triage')"
+    parked = stale + [tid for tid, status, body in conn.execute(
+        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled','triage')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
-        if _repair(conn, tid, status, body, block_kind, by_card.get(tid, ()), apply=apply)]
+        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
     return list(dict.fromkeys(parked + _repair_reviews(conn, candidates, apply)))
 
 
