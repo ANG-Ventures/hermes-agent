@@ -172,13 +172,13 @@ def test_a_seed_appended_to_a_chat_names_no_file_that_is_gone(home, monkeypatch,
     from persistence.sqlite.conversation import messages as repository
     from session_retention import after_sessions_removed, finish_deletes
     from session_rules.media import FILE_GONE
+    from tui_gateway import server
     (own := home / "cache/spillover/own.txt").parent.mkdir(parents=True)
     own.write_text("the heron walked past")
     source = seed_source(home, "seed", said := [*_said(4), NewMessage(role="user", content=f"see {own}")])
     append, writes = repository._append_chunk, []
     with open_persistence(profile_scope(home=home)) as store:
-        store.sessions.create(NewSession(session_id="child", source="desktop", parent_session_id=source,
-                                         model_config={"_branched_from": source}))
+        assert server._ensure_session_db_row(_seeded(home, []))  # the row a title or a queued prompt gives it before the seed
 
         def delete():
             after_sessions_removed(store, home, store.sessions.delete(source, media_root=str(home / "media")), reason="delete")

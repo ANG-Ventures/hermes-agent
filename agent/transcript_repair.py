@@ -43,13 +43,12 @@ _CONTENT_ONLY = "_content_only"
 
 
 def adopt_content(written: dict[str, Any], canonical: dict[str, Any]) -> None:
-    """Give a live message the content its row has: another writer's, or a copy's without the files that are gone. The
-    copy names its ``api_content`` too, which is what the model is sent; the other case is an assistant row, without one."""
+    """Give a live message the content its row has: another writer's, or a copy's without the files that are gone. What
+    the model was sent of the old content goes with it; a copy brings its own."""
     written["content"] = canonical["content"]
+    written.pop("api_content", None)
     if canonical.get("api_content") is not None:
         written["api_content"] = canonical["api_content"]
-    elif "api_content" in canonical:
-        written.pop("api_content", None)
 
 
 def sync_flushed_message_markers(batch_msgs: list[dict[str, Any]], batch_rows: list[dict[str, Any]]) -> None:
