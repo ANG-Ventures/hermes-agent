@@ -339,11 +339,19 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
         with moved_rows(store_path) as moved:
             if store_path.exists():
                 return _forget_in_store(store_path, config, hermes_home, moved, session_ids, budget_s, still_deleted)
+            if moved.may_hold_any() and not _is_own(store_path, hermes_home):
+                raise RuntimeError(f"{store_path} is gone and with it the list of the homes that used it, so nothing is "
+                                   "removed from the lcm-archive.db beside it")
             return _forget_moved(moved, session_ids, budget_s, still_deleted)
     finally:  # the folder is this home's own, whatever became of the store
         files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home,
                                              still_deleted=still_deleted)
         logger.info("LCM removed %d payload file(s) of %d deleted session(s)", files, len(session_ids))
+
+
+def _is_own(store_path: Path, hermes_home: str) -> bool:
+    own = Path(hermes_home) / "lcm.db"
+    return store_path.resolve() == own.resolve() and not own.is_symlink()
 
 
 def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_ids, budget_s: float, still_deleted) -> bool:
@@ -364,7 +372,7 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
             """Asked under the write lock, which another home's first engine needs before it can store a message."""
             others = engine._dag.other_homes(conn, store_path, hermes_home)
             if others == [""]:
-                if store_path.resolve() != (Path(hermes_home) / "lcm.db").resolve() or (Path(hermes_home) / "lcm.db").is_symlink():
+                if not _is_own(store_path, hermes_home):
                     raise RuntimeError(f"another home may have used {store_path} before Hermes noted who does, and its chats can "
                                        "have the same ids, so nothing is removed from it. If no other home did, delete the "
                                        "row with the empty home from its table lcm_homes")

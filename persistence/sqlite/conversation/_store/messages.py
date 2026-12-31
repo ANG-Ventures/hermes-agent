@@ -797,7 +797,8 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
             json.dumps(tool_calls) if tool_calls else None)
 
 
-#: Columns a message that does not say them leaves as they are in the row it repeats; any other counts as emptied.
+#: Columns a message that does not say them (no key, or None) leaves as they are in the row it repeats; any other counts
+#: as emptied.
 _KEPT_UNLESS_SAID = frozenset({"timestamp", "token_count", "finish_reason", "platform_message_id", "observed", "message_uid",
                                "tool_call_uids", "tool_call_uid"})
 #: Compared elsewhere (``_row_identity``) or derived from the others.
@@ -814,7 +815,7 @@ def _unchanged_live_prefix(holder: StoreHolder, conn, session_id: str, messages:
         role = msg.get("role", "unknown")
         written = _message_row_params(holder, session_id, role, msg, _parse_tool_calls(msg.get("tool_calls")),
                                       _coerce_timestamp(msg.get("timestamp"), row["timestamp"]), keep_reasoning=role == "assistant")
-        if any(written[at] != row[at] and (written[at] or name not in _KEPT_UNLESS_SAID) for at, name in columns):
+        if any(written[at] != row[at] and (written[at] or name not in _KEPT_UNLESS_SAID or msg.get(name) is not None) for at, name in columns):
             return same
     return len(messages)
 

@@ -703,6 +703,30 @@ def test_a_chat_rebuilt_without_the_marks_and_the_sessions_is_named_as_maybe_del
     assert any("may be one you deleted" in warning for warning in verified["warnings"])
 
 
+def test_a_deleted_chat_stays_gone_when_the_definition_of_the_marks_table_is_lost(store, tmp_path):
+    _chat(store, "gone", "heron")
+    _delete(store, tmp_path)
+    store.close()
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+        conn.execute("PRAGMA writable_schema=ON")
+        conn.execute("UPDATE sqlite_master SET sql='CREATE TABLE state_meta (' WHERE type='table' AND name='state_meta'")
+        conn.commit()
+    verified, sessions = _recovered(tmp_path)
+    assert sessions == {"kept": 12} and verified["loss_detected"]
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_a_session_named_like_rows_set_aside_is_recovered_whole(store, tmp_path, partial):
+    from persistence.sqlite.admin._recovery import recover_session_database
+    _chat(store, "delete.aside.v1:project", "heron")
+    store.close()
+    (out := tmp_path / "out").mkdir()
+    recover_session_database(tmp_path / "state.db", out / "state.db", allow_partial=partial)
+    with closing(sqlite3.connect(out / "state.db")) as conn:
+        assert dict(conn.execute("SELECT session_id, COUNT(*) FROM messages GROUP BY 1")) == {
+            "kept": 12, "delete.aside.v1:project": 12}
+
+
 READER = """
     import sqlite3, sys
     conn = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -795,6 +819,16 @@ def test_a_retry_leaves_the_rows_it_repeats_in_place(store, verb):
     ids = store.messages.active_message_ids("gone")
     verb(store, [NewMessage(role=row.role, content=row.content) for row in store.messages.read_transcript("gone")][:-2])
     assert store.messages.active_message_ids("gone") == ids[:-2]
+
+
+@pytest.mark.parametrize("said, stored", [(0, 0), (None, 12)])
+def test_a_retry_writes_a_zero_it_says_and_keeps_what_it_leaves_out(store, said, stored):
+    _chat(store, "gone", "heron", messages=1)
+    first, = store.messages.active_message_ids("gone")
+    raw_holder(store)._execute_write(lambda conn: conn.execute("UPDATE messages SET token_count=12 WHERE id=?", (first,)))
+    row, = store.messages.read_transcript("gone")
+    _retry(store, [NewMessage(role=row.role, content=row.content, token_count=said)])
+    assert raw_holder(store)._read_one("SELECT token_count FROM messages WHERE session_id='gone'")[0] == stored
 
 
 def test_the_rows_a_living_chat_loses_are_gone_when_the_verb_returns(store):

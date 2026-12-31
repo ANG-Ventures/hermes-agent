@@ -825,6 +825,83 @@ def test_a_file_an_older_release_may_have_shared_is_left_alone(chats, tmp_path, 
     assert forget()
 
 
+def _external(path, *homes):
+    """A file outside every home, which *homes* used one after the other for their own chat ``a``."""
+    for home in homes:
+        engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(home))
+        engine._store.append("a", {"role": "user", "content": f"of {home.name}"}, source="cli")
+        engine._store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        engine.shutdown()
+
+
+def _messages(path, table="messages"):
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def test_an_opening_that_dies_between_the_list_of_homes_and_its_mark_leaves_neither(chats, tmp_path, monkeypatch):
+    shared = tmp_path / "shared.db"
+    _external(shared, tmp_path / "other")
+    _as_before_homes_were_noted(shared)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(shared))
+    connect = sqlite3.connect
+
+    class Dies(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "INTO lcm_homes" in sql:
+                raise KeyboardInterrupt
+            return super().execute(sql, *args)
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "factory": Dies}))
+        SummaryDAG(shared)
+    with pytest.raises(RuntimeError, match="another home may have used"):
+        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
+    assert _messages(shared) == 1
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_shared_file_is_still_shared_where_it_was_moved_to(chats, tmp_path, monkeypatch, known):
+    shared, moved = tmp_path / "shared.db", tmp_path / "moved.db"
+    _external(shared, chats.home, tmp_path / "other")
+    if not known:
+        _as_before_homes_were_noted(shared)
+        SummaryDAG(shared).close()
+    shared.rename(moved)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(moved))
+    with pytest.raises(RuntimeError, match=f"also used by {tmp_path / 'other'}" if known else "another home may have used"):
+        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
+    assert _messages(moved) == 2
+
+
+def test_the_copy_of_a_home_with_a_file_of_an_older_release_is_the_copys_own(chats, tmp_path):
+    chats.say("a", "the walrus")
+    _as_before_homes_were_noted(chats.home / "lcm.db")
+    LCMEngine(config=LCMConfig(), hermes_home=str(chats.home)).shutdown()  # notes the empty home and its own
+    chats.engine._store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    (copy := tmp_path / "copy").mkdir()
+    (copy / "lcm.db").write_bytes((chats.home / "lcm.db").read_bytes())
+    assert lcm.forget_sessions(["a"], str(copy), 10, set) and _messages(copy / "lcm.db") == 0
+
+
+@pytest.mark.parametrize("store_left", [True, False])
+def test_an_older_file_whose_messages_were_all_moved_is_left_alone(chats, tmp_path, monkeypatch, store_left):
+    (folder := tmp_path / "elsewhere").mkdir()
+    _external(folder / "lcm.db", tmp_path / "other")
+    with closing(sqlite3.connect(folder / "lcm-archive.db")) as archive:
+        archive.execute("ATTACH ? AS live", (str(folder / "lcm.db"),))
+        archive.execute("CREATE TABLE archived_messages AS SELECT * FROM live.messages")
+        archive.execute("DELETE FROM live.messages")
+        archive.commit()
+    _as_before_homes_were_noted(folder / "lcm.db")
+    if not store_left:
+        for file in folder.glob("lcm.db*"):
+            file.unlink()
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(folder / "lcm.db"))
+    with pytest.raises(RuntimeError, match="another home may have used" if store_left else "is gone"):
+        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
+    assert _messages(folder / "lcm-archive.db", "archived_messages") == 1
+
+
 def test_a_homes_own_file_of_an_older_release_is_cleared_as_before(chats):
     chats.say("a", "the walrus")
     _as_before_homes_were_noted(chats.home / "lcm.db")

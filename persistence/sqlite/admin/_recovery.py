@@ -753,9 +753,19 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
 
 
 #: What ``/retry`` or a cleared transcript took from a chat that lives on: the id alone says so.
-_DROP_SET_ASIDE_SQL = "DELETE FROM messages WHERE session_id >= ? AND session_id < ?"
+_NO_SESSION = "NOT EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id)"
+_DROP_SET_ASIDE_SQL = f"DELETE FROM messages WHERE session_id >= ? AND session_id < ? AND {_NO_SESSION}"
 _MAY_BE_DELETED = ("a session rebuilt from its messages may be one you deleted: the list of deletes that were not finished "
                    "and part of the sessions could not be read")
+
+
+def _names_state_meta(source: sqlite3.Connection) -> bool:
+    """Whether a store without a readable ``state_meta`` had one: its indexes and triggers still name it."""
+    try:
+        return source.execute("SELECT 1 FROM sqlite_master WHERE name = 'state_meta' OR tbl_name = 'state_meta' "
+                              "OR sql LIKE '%state_meta%' LIMIT 1").fetchone() is not None
+    except sqlite3.DatabaseError:
+        return True
 
 
 def _drop_rows_of_lost_marks(destination: sqlite3.Connection, copy_report: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -767,7 +777,7 @@ def _drop_rows_of_lost_marks(destination: sqlite3.Connection, copy_report: Mappi
         return False
     if copy_report["sessions"]["status"] != "complete":
         return True
-    destination.execute("DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id)")
+    destination.execute(f"DELETE FROM messages WHERE {_NO_SESSION}")
     return False
 
 
@@ -1306,6 +1316,8 @@ def _recover_session_database_output(
             for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES):
                 if table not in _CANONICAL_TABLES and not inspection["tables"][table].get("available"):
                     copy_report[table] = {"status": "missing", "copied_rows": 0}
+                    if table == "state_meta" and _names_state_meta(source_conn):
+                        copy_report[table].update(status="failed", error="the definition of state_meta cannot be read")
                     continue
                 if table in _AUXILIARY_TABLES:  # lazy gateway table: create it or the copy reports "missing"
                     _AUXILIARY_TABLE_SCHEMAS[table](destination_conn)

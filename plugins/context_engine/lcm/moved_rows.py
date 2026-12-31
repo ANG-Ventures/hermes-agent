@@ -46,6 +46,9 @@ class MovedRows:
             self.failure = exc
             return []
 
+    def may_hold_any(self) -> bool:
+        return bool(self._look("SELECT 1 FROM archived_messages LIMIT 1", ())) or self.failure is not None
+
     def note(self, session_ids: Collection[str]) -> None:
         """Read which moved messages are of these chats. Done once, before the write lock on ``lcm.db`` is taken: a chat
         can have a million."""
