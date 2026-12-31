@@ -222,24 +222,28 @@ def same_path(a: Optional[str], b: Optional[str]) -> bool:
 
 
 def _stays(conn: sqlite3.Connection, task_id: str, path: str) -> list[tuple[str, Optional[tuple[int, int]]]]:
-    """The card, then each card that ``path`` was given to, with the event ids between which it held ``path``. None:
+    """The card, and each card that ``path`` was given to, with the event ids between which it held ``path``. None:
     the events do not say that it ever held it. A transfer names the path, so it counts also when the card's own path
-    leads to it no more (a card opened again without its fresh directory has none)."""
-    until, taker, held = 2**62, None, _where(conn, task_id)[0]
+    leads to it no more (a card opened again without its fresh directory has none), or is that same path again. The
+    card's last stay comes after those of the cards it gave ``path`` to before."""
+    until, taker, held, last = 2**62, None, _where(conn, task_id)[0], None
     for leave in (*_leaves(conn, task_id), None):
         if same_path(held, path):
-            stay = (leave.event_id if leave else 0, until)
-            return [(task_id, stay), *(_stays(conn, taker, path) if taker else ())]
+            last = (leave.event_id if leave else 0, until)
+            break
         if leave:
             until, taker, held = leave.event_id, leave.taker, leave.path
+    out: list[tuple[str, Optional[tuple[int, int]]]] = []
     for event_id, gave, to, since in conn.execute(
             "SELECT id, json_extract(payload, '$.path'), json_extract(payload, '$.to'), COALESCE((SELECT MAX(b.id) "
             "FROM task_events b WHERE b.task_id = e.task_id AND b.id < e.id AND b.kind IN "
             "('origin_dropped','workspace_transferred')), 0) FROM task_events e WHERE task_id = ? "
-            "AND kind = 'workspace_transferred' ORDER BY id DESC", (task_id,)).fetchall():
-        if to and same_path(gave, path):
-            return [(task_id, (since, event_id)), *_stays(conn, to, path)]
-    return [(task_id, None)]
+            "AND kind = 'workspace_transferred' ORDER BY id", (task_id,)).fetchall():
+        if to and same_path(gave, path) and not (last and to == taker):
+            out += [*([] if last else [(task_id, (since, event_id))]), *_stays(conn, to, path)]
+    if last:
+        out += [(task_id, last), *(_stays(conn, taker, path) if taker else ())]
+    return out or [(task_id, None)]
 
 
 def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Optional[int]]:
@@ -255,7 +259,7 @@ def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool
                 "HAVING MIN(id) > ? AND MIN(id) < ? ORDER BY run_id DESC LIMIT 1", (card, *stay)).fetchone()
         if last and last[0]:
             return True, last[0]
-    return stays[0][1] is not None, None
+    return any(card == task_id and stay for card, stay in stays), None
 
 
 def _last_run_on(conn: sqlite3.Connection, task_id: str, host: str, path: str) -> Optional[int]:
@@ -333,10 +337,23 @@ def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
     return [c for c in {(c.task_id, c.host, c.path): c for c in carries}.values() if not _told(conn, c)]
 
 
+def _emptied(conn: sqlite3.Connection, host: str, path: str, run_id: Optional[int]) -> bool:
+    """The removal of the directory at ``host:path`` was recorded, and neither this run nor a carry came after it."""
+    removal, at = conn.execute(
+        "SELECT id, created_at FROM task_events WHERE kind = ? AND json_extract(payload, '$.host') = ? "
+        "AND json_extract(payload, '$.path') = ? ORDER BY id DESC LIMIT 1",
+        (REMOVED_EVENT, host.lower(), _key(path))).fetchone() or (None, None)
+    return removal is not None and conn.execute(
+        "SELECT 1 FROM task_runs r WHERE id = ? AND COALESCE((SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id "
+        "AND e.task_id = r.task_id) > ?, started_at > ?)", (run_id, removal, at)).fetchone() is None and not any(
+            c.host == host.lower() and same_path(c.path, path) for c in _carries(conn, "id > ?", (removal,)))
+
+
 def _told(conn: sqlite3.Connection, c: Carry) -> bool:
     """A row that says the directory is gone, or was given away, tells of what was there before that. So does the event
     of a removal by the card, or by one that it gave the directory to (:func:`removed` writes no row where the board
     does not settle the carry). Neither tells of a later carry, or of files that a later run of those cards made there.
+    The event alone does not tell while any card has a row there: no row of the carry leads to those files.
     Later than a removal is by event id; by the clock only where the events that would say so were pruned."""
     place = (c.host, _key(c.path))
     there = _select(conn, "WHERE host = ? AND path = ?", place)
@@ -352,7 +369,7 @@ def _told(conn: sqlite3.Connection, c: Carry) -> bool:
                   (c.task_id, *place, removal, c.event_id, c.at))
     if row and (here or all(w.state == "moved" for w in there)):
         return True
-    if not row and (removal or 0) <= c.event_id:
+    if not row and (here or (removal or 0) <= c.event_id):
         return False
     since = max(w.updated_at for w in there) if row else removed_at
     for card, stay in stays:   # not known when: any run on that host can have been there
@@ -490,10 +507,11 @@ def _not_held(conn: sqlite3.Connection, seen: Replay) -> list[Workspace]:
 
 
 def _drop_unknown(conn: sqlite3.Connection, seen: Replay) -> bool:
-    """No row says that the files of a dropped directory are on the host they stayed on."""
+    """No row says that the files of a dropped directory are on the host they stayed on, and they were not removed."""
     return bool(seen.left and seen.left.host) and not any(
         (w.holder_run_id or 0) >= (seen.left_run or 0)
-        for w in _select(conn, "WHERE host = ? AND path = ?", (seen.left.host.lower(), _key(seen.left.path))))
+        for w in _select(conn, "WHERE host = ? AND path = ?", (seen.left.host.lower(), _key(seen.left.path)))
+    ) and not _emptied(conn, seen.left.host, seen.left.path, seen.left_run)
 
 
 def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
@@ -512,7 +530,8 @@ def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
             c.host == seen.carried and same_path(c.path, seen.path) for c in _own_no_row(conn, seen.task_id)) or (
                 _carried_to(conn, seen.task_id, seen.path) != seen.carried
                 and not _theirs(conn, seen.task_id, seen.carried or "", seen.path)))),   # theirs: it was carried over
-        ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run)),
+        ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run)
+         and not _emptied(conn, seen.pool or "", seen.path, seen.pool_run)),
         ("dropped", _drop_unknown(conn, seen) or bool(_not_held(conn, seen))),
         ("fresh", bool(seen.left) and not (rows or seen.studio_run or seen.carried or seen.pool))) if lacking]
 
@@ -690,7 +709,8 @@ def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: st
     """The directory at ``host:path`` was removed. That ends the custody of a carry, also of one that only an event of
     the card, or of one that gave it the directory, told of until now: a later backfill must not bring it back. Where
     the board does not settle such a carry the event alone says so (:func:`_told`). It says nothing of another host, or
-    of the row of a card that did not give this one the directory. No reader asks it of a row that no carry led to.
+    of the row of a card that did not give this one the directory. A row that no carry led to ends here only when a
+    carry to this place was removed before: that one stays held while there is a row (:func:`_told`).
     True always: the files are gone, also when the row cannot be written. It then stays, and holds the path."""
     if conn is None:
         return True
@@ -711,7 +731,8 @@ def removed(conn: Optional[sqlite3.Connection], task_id: Optional[str], host: st
             by = task_id if told_by_event else None
             if here and task_id in told_by_event and here.carried == host and not here.unplaced:
                 _ended(conn, here, host, path, ran)
-            elif there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", host)):
+            elif there and (told_by_event or _emptied(conn, host, path, None) or _select(
+                    conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", host))):
                 set_state(conn, there.id, "gone", holder_run_id=max(ran or 0, there.holder_run_id or 0) or None)
                 by = there.owner_task_id
             if by:

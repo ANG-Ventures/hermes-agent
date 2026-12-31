@@ -1113,6 +1113,85 @@ def test_a_backfill_does_not_write_the_row_of_a_card_that_shares_the_directory(h
     assert kws.differences(conn, tid) == [] and tid in kws.backfill(conn, apply=True)["kept"]
 
 
+def _at_its_path_again(conn, tid, path):
+    """The card was opened again without its fresh directory, and its default scratch path is the one it gave away."""
+    fresh = Path(kb.get_task(conn, tid).workspace_path)
+    if fresh.exists():
+        fresh.rmdir()
+    _close(conn, tid)
+    assert kb.reopen_task(conn, tid, actor="op", reason="again")[0]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (path, tid))
+
+
+@pytest.mark.parametrize("gives_again", [False, True])
+def test_a_giver_back_at_its_old_path_still_leads_to_the_taker_s_files(home, conn, tmp_path, gives_again):
+    rec.switch(home, workspaces="on")
+    parent, path, ran = _carried_card(conn, tmp_path)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=parent)
+    kws.removed(conn, child, POOL, path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="off")
+    _run(conn, child, POOL)
+    assert kcont.drop_origin(conn, child, actor="op", files=[])
+    _at_its_path_again(conn, parent, path)
+    assert kws.last_run_at(conn, parent, path) == (True, ran)   # its own, as before
+    if gives_again:
+        kb.create_task(conn, title="second", assignee="worker", continues=parent)
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert kws.carry_shared(conn, asker, path)
+
+
+def test_a_removal_told_by_its_event_alone_does_not_hide_another_card_s_files(home, conn, tmp_path):
+    rec.switch(home, workspaces="off")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    asker, _ = _card(conn, tmp_path, "gamma")
+    rec.switch(home, workspaces="on")
+    kws.removed(conn, tid, POOL, path)
+    assert not kws.carry_shared(conn, asker, path)
+    other = _works_at(conn, tmp_path, path, POOL)
+    assert _rows(conn, other) == [(POOL, path, "live")] and kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert _rows(conn, other) == [(POOL, path, "live")] and kws.carry_shared(conn, asker, path)
+    kws.removed(conn, other, POOL, path)   # and that ends with its own removal
+    assert _rows(conn, other) == [(POOL, path, "gone")] and not kws.carry_shared(conn, asker, path)
+    kws.backfill(conn, apply=True)
+    assert not kws.carry_shared(conn, asker, path)
+
+
+@pytest.mark.parametrize("leaves_by", ["drop", "transfer"])
+@pytest.mark.parametrize("before", ["nothing", "a removal"])
+def test_a_backfill_knows_a_removal_that_only_its_event_tells(home, conn, tmp_path, leaves_by, before):
+    rec.switch(home, workspaces="off" if before == "nothing" else "on")
+    tid, path, _ = _carried_card(conn, tmp_path)
+    asker, _ = _card(conn, tmp_path, "gamma")
+    if before == "a removal":
+        kws.removed(conn, tid, POOL, path)
+    rec.switch(home, workspaces="off")
+    _run(conn, tid, POOL)
+    if leaves_by == "drop":
+        assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    else:
+        tid = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+        _run(conn, tid, POOL)
+    rec.switch(home, workspaces="on")
+    assert kws.carry_shared(conn, asker, path)
+    kws.removed(conn, tid, POOL, path)
+    for _ in range(2):
+        assert not kws.carry_shared(conn, asker, path)
+        assert kws._at(conn, POOL, path) is None and kws.bound_to(conn, tid, path) != POOL
+        kws.backfill(conn, apply=True)
+    rec.switch(home, workspaces="off")   # files that came after the removal are not hidden by it
+    if leaves_by == "transfer":
+        _run(conn, tid, POOL)
+        rec.switch(home, workspaces="on")
+        kws.backfill(conn, apply=True)
+        assert kws._at(conn, POOL, path) and kws.carry_shared(conn, asker, path)
+
+
 STEPS = ("carry", "transfer", "removal", "run")
 
 
