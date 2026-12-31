@@ -1,7 +1,8 @@
 """Reset windows read from a provider error's headers and body, for ``extract_api_error_context``.
 
 Each ``set_reset_from_*`` records ``reset_at`` (epoch seconds) in the context only when no
-earlier, more specific source already did; the caller decides the order.
+earlier, more specific source already did; the caller decides the order. ``RETRY_HINT_KEY`` marks a
+``reset_at`` that only paces retries (a ``Retry-After``): no one said a limit resets then.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ import time
 from typing import Any, Optional
 
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
-from agent.retry_utils import http_date_timestamp, parse_retry_after_seconds
+from agent.retry_utils import http_date_timestamp, message_reset, parse_retry_after_seconds
+
+RETRY_HINT_KEY = "reset_is_retry_hint"
 
 
 def body_reset(payload: dict[str, Any], *, keep_expired: bool = False) -> Optional[tuple[Any, float]]:
@@ -47,6 +50,16 @@ def set_reset_from_retry_after(context: dict[str, Any], retry_after: Any) -> Non
     seconds = parse_retry_after_seconds(retry_after)
     if seconds:
         context["reset_at"] = time.time() + seconds
+        context[RETRY_HINT_KEY] = True
+
+
+def set_reset_from_message(context: dict[str, Any]) -> None:
+    message = context.get("message") or ""
+    if "reset_at" in context or not isinstance(message, str) or (found := message_reset(message)) is None:
+        return
+    context["reset_at"] = time.time() + found[0]
+    if not found[1]:
+        context[RETRY_HINT_KEY] = True
 
 
 # OpenAI-style relative windows: "6m0s", "1.5s", "20ms", "1h2m3s" (also a bare number of seconds).

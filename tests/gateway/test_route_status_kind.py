@@ -29,14 +29,23 @@ def _announced(**kwargs):
     return line
 
 
+def _slot_moved():
+    from agent.model_slots import _announce_slot_move
+    agent = _Agent()
+    _announce_slot_move(agent, "sol", "model-a")
+    [line] = agent.seen
+    return line
+
+
 def _lines(tmp_path, monkeypatch):
     """(event type, line, kind the client must get), each line from the code that writes it."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    pin = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"}, own_fallback=True)
+    pin = format_chat_pin_notice("model-b", "lane-b", {"model": "model-a", "provider": "lane-a"})
     return [
         (*_announced(reason=FailoverReason.overloaded), "route_change"),
         ("info", pin, "route_change"),
         (*_announced(kind="recovery", recovery_via="restore"), "route_change"),
+        (*_slot_moved(), "route_change"),
         ("lifecycle", NoticeText("⏳ Retrying in 5.0s (attempt 1/3)...", NoticeKind.RETRY), "lifecycle"),
     ]
 
@@ -44,7 +53,7 @@ def _lines(tmp_path, monkeypatch):
 def test_local_viewers_get_the_route_kind(tmp_path, monkeypatch):
     published = []
     turn = _local_turn(published)
-    lines = _lines(tmp_path, monkeypatch)[:3]
+    lines = _lines(tmp_path, monkeypatch)[:4]
     for event_type, line, _ in lines:
         turn._status_callback_sync(event_type, line)
     assert [payload for _, payload in published] == [{"kind": kind, "text": str(line)} for _, line, kind in lines]

@@ -64,6 +64,10 @@ class WakeRefused(WakeNotAccepted):
     ``WakeNotAccepted`` names nothing and still counts, or a chat that never accepts would be asked forever."""
 
 
+class StoredRouteUnread(WakeRefused):
+    """The stored chat was not found while state.db's routing index cannot be read: that is no proof it is gone."""
+
+
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 
 

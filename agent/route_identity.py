@@ -67,6 +67,7 @@ class Known:
     serving: RouteIdentity
     observed_tier: Optional[Tuple[str, str]] = None  # (requested, reported)
     pending_correction: Optional[str] = None
+    model_slot: Optional[str] = None  # the slot name ``intended.model`` was resolved from (agent/model_slots.py)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -74,6 +75,7 @@ class Known:
             "observed_tier": ({"requested": self.observed_tier[0], "reported": self.observed_tier[1]}
                               if self.observed_tier else None),
             "pending_correction": self.pending_correction,
+            **({"model_slot": self.model_slot} if self.model_slot else {}),
         }
 
     @classmethod
@@ -88,7 +90,9 @@ class Known:
         observed = ((normalize_tier(obs.get("requested")), normalize_tier(obs.get("reported")))
                     if isinstance(obs, dict) else None)
         pending = data.get("pending_correction")
-        return cls(intended, serving, observed, pending if isinstance(pending, str) and pending else None)
+        slot = data.get("model_slot")
+        return cls(intended, serving, observed, pending if isinstance(pending, str) and pending else None,
+                   slot if isinstance(slot, str) and slot else None)
 
 
 @dataclass(frozen=True)
@@ -104,8 +108,9 @@ def effective_tier(known: Optional[Known], requested_tier: str) -> str:
 
 
 # --- reason enum (closed; raw provider text never enters a note) -------------------------------
+VOICE_NOTE = "voice note"  # not a failure: a spoken turn runs on the voice route's model and effort
 _REASONS = ("rate limit", "weekly cap", "quota", "provider overloaded", "connection dropped",
-            "safety refusal", "relay deploying", "unavailable")
+            "safety refusal", "relay deploying", VOICE_NOTE, "unavailable")
 _REASON_MAP = {
     "rate_limit": "rate limit", "upstream_rate_limit": "rate limit", "rate_upstream": "rate limit",
     "pool_exhausted": "weekly cap", "quota_seat": "weekly cap",
@@ -181,6 +186,16 @@ def _describe(ident: RouteIdentity, other: RouteIdentity) -> str:
     return " ".join(parts) or model_label(ident.model)
 
 
+def _voice_body(known: Known, now: Now, serving: RouteIdentity, changes: List[str]) -> Optional[str]:
+    """A spoken turn off the intended route: what changed, and that the voice note is why. Never
+    "unavailable": the intended model and effort are fine and serve the next typed turn. A model or
+    effort the user picked since the last turn is told as his pick, not as the voice note's doing."""
+    if now.intended != known.intended:
+        return (f"the user selected {_describe(now.intended, known.intended)}; this turn runs on "
+                f"{_describe(serving, now.intended)} ({VOICE_NOTE})")
+    return f"{'; '.join(changes)} ({VOICE_NOTE})" if changes else None
+
+
 def render_note(known: Optional[Known], now: Now, reason: str = "unavailable") -> Optional[str]:
     """The note for ``now`` against ``known``; ``None`` when nothing the model knows changed."""
     if reason not in _REASONS:
@@ -194,7 +209,9 @@ def render_note(known: Optional[Known], now: Now, reason: str = "unavailable") -
     base = replace(known.serving, speed_tier=serving.speed_tier) if tier_covered else known.serving
     changes = _delta(base, serving)
     body = None
-    if now.intended != known.intended:
+    if reason == VOICE_NOTE and serving != now.intended:
+        body = _voice_body(known, now, serving, changes)
+    elif now.intended != known.intended:
         if serving != now.intended:  # R2: what the user asked for AND what actually serves
             body = (f"the user selected {_describe(now.intended, serving)}; it is unavailable ({reason}): "
                     f"you are running on {_describe(serving, now.intended)}")
@@ -233,18 +250,40 @@ def compute_now(agent: Any) -> Optional[Now]:
     overrides = getattr(agent, "request_overrides", None) or {}
     serving = RouteIdentity(model, _effort(getattr(agent, "reasoning_config", None)),
                             normalize_tier(overrides.get("service_tier") or overrides.get("speed")))
+    # A voice turn lowers the live effort: the effort and route the turn began on are the ones it saved.
+    voice = getattr(agent, "_voice_route_state", None)
+    if isinstance(voice, dict):
+        own_effort, on_fallback = _effort(voice.get("reasoning_config")), voice.get("on_fallback")
+    else:
+        own_effort, on_fallback = serving.effort, getattr(agent, "_fallback_activated", False)
     if "reasoning_config" in rt:
         intended_effort = _effort(rt["reasoning_config"])
-    elif getattr(agent, "_fallback_activated", False) is True:
-        intended_effort = getattr(agent, "_route_primary_effort", serving.effort)
+    elif on_fallback is True:
+        intended_effort = getattr(agent, "_route_primary_effort", own_effort)
     else:  # on the primary: what it serves IS the intended effort; remember it for a later fallback
-        intended_effort = agent._route_primary_effort = serving.effort
+        intended_effort = agent._route_primary_effort = own_effort
     intended = RouteIdentity(str(rt.get("model") or model), intended_effort,
                              normalize_tier(getattr(agent, "service_tier", None)))
     return Now(intended, serving)
 
 
-def _current_reason(agent: Any) -> str:
+def _intended_slot(agent: Any) -> Optional[str]:
+    """The slot ``compute_now``'s intended model came from: the restore snapshot's own when it records one
+    (after a startup fallback both are the rung's), else the agent's."""
+    rt = getattr(agent, "_primary_runtime", None)
+    slot = rt["model_slot"] if isinstance(rt, dict) and "model_slot" in rt else getattr(agent, "_model_slot", None)
+    return slot if isinstance(slot, str) and slot else None
+
+
+def _current_reason(agent: Any, known: Optional[Known], now: Now) -> str:
+    voice = getattr(agent, "_voice_route_state", None)
+    if voice:
+        # A real failover during (or before) the voice turn keeps its own reason, unless all that moved
+        # since the model was last told is the effort the voice route lowered (a rung can set its own).
+        effort_only = (known is not None and now.intended == known.intended and now.serving.model == known.serving.model
+                       and now.serving.effort == _effort(voice.get("voice_reasoning")))
+        if effort_only or getattr(agent, "_provider_fallback_active", False) is not True:
+            return VOICE_NOTE
     ev = getattr(agent, "_last_fallback_event", None)
     return reason_label(ev.get("reason")) if isinstance(ev, dict) else "unavailable"
 
@@ -389,7 +428,7 @@ def _prepare_call(agent: Any, s: Any) -> Optional[PendingCall]:
         return None
     st = _turn_state(agent, getattr(s, "turn_id", None))
     known = getattr(agent, "_route_known", None)
-    reason = _current_reason(agent)
+    reason = _current_reason(agent, known, now)
     note = render_note(known, now, reason) if st["enabled"] and st["notes"] < MAX_NOTES_PER_TURN else None
     base = s.api_messages
     noted = _with_note(base, note) if note else None
@@ -596,7 +635,7 @@ def commit_call(agent: Any, s: Any, call: PendingCall) -> None:
             pending = correction_note(told, new_obs[1])
         else:
             pending = None  # the provider is back on what the model was told: nothing to correct
-    new_known = Known(now.intended, serving, obs, pending)
+    new_known = Known(now.intended, serving, obs, pending, _intended_slot(agent))
     if call.note is not None:
         _audit(agent, getattr(s, "api_request_id", None), known.serving if known else None,
                now.serving, call.reason)

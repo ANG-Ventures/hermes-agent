@@ -97,9 +97,21 @@ def unrouted_refusal(durable_spec):
     return None
 
 
+def start_fallback_reason(child):
+    """Why the child was built on a fallback, not its own route: its credentials did not resolve at spawn, or its
+    constructor left the route. The fallback is then its home route (each turn's restore reinstalls it and clears
+    ``_fallback_activated``), so only this says another model answers. ``""`` when it started on its own route."""
+    reasons = (getattr(child, name, None) for name in ("_spawn_fallback_reason", "_init_fallback_reason"))
+    return next((reason for reason in reasons if isinstance(reason, str) and reason), "")
+
+
 def persist_task_route(child, creds, routing_cfg, *, source):
     """``(parent_route, credential_ref)`` of one task: its route, and where a unit finds the key for it."""
     route = persist_route(child)
+    # Only the switch made before the build is in this route. One the constructor made is not: the unit builds the
+    # child's own route again, and its constructor says so if it has to leave it too.
+    if reason := getattr(child, "_spawn_fallback_reason", None):
+        route["fallback_reason"] = reason
     if source != "live-parent":
         if routing_cfg.get("base_url"):
             return route, {"source": "delegation_config"}
@@ -168,4 +180,5 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
     view.request_overrides = copy.deepcopy(route.get("request_overrides") or {})
     for name, value in (route.get("routing_filters") or {}).items():
         setattr(view, name, copy.deepcopy(value))
+    view._recorded_fallback_reason = str(route.get("fallback_reason") or "")
     return view

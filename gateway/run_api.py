@@ -708,7 +708,7 @@ class GatewayRuntimeAPI:
             return
         # The ticket names the served profile; this connection binds to that home's authority.
         scope['hermes.session_authority'] = authority
-        from gateway.runtime_bootstrap import DASHBOARD_LOGIN
+        from gateway.runtime_bootstrap import BACKEND_FORWARD, DASHBOARD_LOGIN
         from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
         from gateway.session_authorities import owner_scope
         # Counted before the handler fetch yields: the ticket is already redeemed, so an idle check
@@ -727,5 +727,7 @@ class GatewayRuntimeAPI:
                                                   # The dashboard relays this socket for a client signed in
                                                   # to it (the grant's ``via``, set at the mint).
                                                   **({'relayed_login': True}
-                                                     if grant.get('via') == DASHBOARD_LOGIN else {})},
+                                                     if grant.get('via') == DASHBOARD_LOGIN else {}),
+                                                  **({'backend_forward': True}
+                                                     if grant.get('via') == BACKEND_FORWARD else {})},
                                 subprotocol=CANONICAL_GATEWAY_PROTOCOL, operator=operator)

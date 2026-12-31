@@ -1572,14 +1572,13 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
     already never reads as the owner: event-land ci-red lines, CI-red labels); the review_deadman of the claim's
     own review episode; a boomerang delivery marker; kernel bookkeeping (:data:`_KERNEL_NOISE_KINDS`); for a
     ``request_changes`` verdict only, a pipeline-derived APPROVE record (a reader's send-back is not refused by a
-    derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts."""
+    derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts,
+    but for ``wake_queue.HOUSEKEEPING_KINDS``: those are noise under any session."""
     from hermes_cli.kanban_identity import MOVED_NOISE_CHILDREN, is_machine_author
 
-    if row[0]:
-        return False
-    if row[1] in _KERNEL_NOISE_KINDS:
+    if row[1] in wake_queue.HOUSEKEEPING_KINDS or (not row[0] and row[1] in _KERNEL_NOISE_KINDS):
         return True
-    if row[1] not in ("commented", "review_deadman", DELIVERED_KIND):
+    if row[0] or row[1] not in ("commented", "review_deadman", DELIVERED_KIND):
         return False
     try:
         payload = json.loads(row[2] or "{}")
@@ -3591,7 +3590,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     again on the parent's route; ``route["fell_back"]`` carries the line. A /stop is the operator's
     and is not rerun. t_406e8f48: with ``wake_child.fallback`` set it first runs on each chain entry in
     order (``route`` then holds the entry that ran), and never on a flagship parent."""
-    from gateway.kanban_wake_child_route import CURRENT_ROUTE, attempt_name, next_route, route_name
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, attempt_name, next_route, planned, route_name
 
     route = CURRENT_ROUTE.get()
     if not route:
@@ -3626,7 +3625,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         if gate is not None and not (gate(line, MODE_FRESH) if step or barred else gate(line)):
             return ("interrupted" if status == "interrupted" or gate.stopping() else status), final
         route["fell_back"] = line
-        logger.warning("kanban boomerang-wake: %s", line)
+        logger.warning("kanban boomerang-wake: %s", planned(line))
         if barred:
             return status, final
         if step is None:
@@ -4047,7 +4046,7 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     if out or bad:
         notes[:0] = _wcr.apply_chain(out, bad, lane, parent=parent, live_routing=routing)
     for line in notes:
-        logger.warning("kanban boomerang-wake: %s %s", entry.get("task_id"), line)
+        logger.warning("kanban boomerang-wake: %s %s", entry.get("task_id"), _wcr.planned(line))
     if notes:
         out["unusable"] = "; ".join(notes)
     return out or None
@@ -4106,7 +4105,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
-    from gateway.kanban_wake_child_route import same_effort, start_refusal
+    from gateway.kanban_wake_child_route import no_helper_note, same_effort, start_refusal
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4191,6 +4190,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
+            if live.get("wake_model_fallback"):   # t_5f9a53d4: it says "ran on parent", and nothing ran there
+                note = no_helper_note(live["wake_model_fallback"], bool(live.get("wake_model_fallback_ran")),
+                                      bool(live.get("interrupt_reason")))
+                logger.warning("kanban boomerang-wake: %s %s", live["task_id"], note)
+                live = {**live, "wake_model_fallback": note}
         elif status == HOOK_REFUSED:
             reason = f"hook refused the wake child: {_first_line(final, 200)}"
             await _fail(runner, live, reason, state, outcome=HOOK_REFUSED, no_fork=True,
@@ -4206,7 +4210,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
                     "reason=operator already acted delegation=%s", live["task_id"], live.get("delegation_id"))
         await asyncio.to_thread(enqueue_handback, live, {"summary": "operator already acted; stale wake ignored"},
                                 state=state, stale=True)
-        await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="stale")
+        await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome="stale",
+                                reason="operator already acted")
         return
     # handback=True: the pending row commits with the terminal claim (one state write), then the
     # best-effort breadcrumb, then the send (ruling t_e98f651e-handback-first-then-everything).

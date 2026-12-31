@@ -273,4 +273,11 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
             epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
             **({'resume_of': parent} if parent else {}),
             **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
-    return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
+    try:
+        return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
+    except AuthorityRefusal as exc:
+        if exc.field != 'resume_of':
+            raise
+        from gateway.session_unattended_unknown import close_refused_recovery
+        await close_refused_recovery(authority, ref, prepared)
+        return False

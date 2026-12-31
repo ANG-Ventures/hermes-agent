@@ -414,8 +414,7 @@ def bounce(conn: sqlite3.Connection, task_id: str, no_new: dict, *,
             return False
         new_status = kb._landing_status_after_parents(conn, task_id)  # noqa: SLF001
         conn.execute(
-            "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
-            "worker_pid = NULL, worker_started_at = NULL WHERE id = ? AND current_run_id = ?",
+            "UPDATE tasks SET status = ? WHERE id = ? AND current_run_id = ?",
             (new_status, task_id, run_id),
         )
         text = comment(no_new["seen"])

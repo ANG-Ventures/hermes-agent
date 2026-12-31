@@ -21,6 +21,9 @@ execution_result: ContextVar[dict | None] = ContextVar("execution_result", defau
 #: ``[turn id]`` of the executing admission until its agent takes it (``run_claimed_turn``).
 claimed_turn: ContextVar[list | None] = ContextVar("claimed_turn", default=None)
 
+#: True while the executing admission continues a cut turn whose question the transcript already holds.
+stored_question: ContextVar[bool] = ContextVar("stored_question", default=False)
+
 # An automation identity's first part -> wake kind, where the producer stamped none on the event.
 _IDENTITY_WAKES = {**wakes.ROUTE_PRODUCER_KINDS, 'async_delegation': wakes.DELEGATION, 'completion': wakes.PROCESS,
                    'watch_match': wakes.PROCESS, 'watch_disabled': wakes.PROCESS, 'heartbeat': wakes.HEARTBEAT,

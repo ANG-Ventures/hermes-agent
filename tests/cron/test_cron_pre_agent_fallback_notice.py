@@ -22,7 +22,7 @@ def _run(tmp_path, *, response: str, primary_fails: bool, event=None):
         # An unpinned job resolves the primary with requested=None (persisted config); only the
         # fallback entry names its provider explicitly.
         if primary_fails and kwargs.get("requested") != "anthropic":
-            raise AuthError("expired")
+            raise AuthError("token expired", code="refresh_failed", relogin_required=True)
         return {"api_key": "k", "base_url": "https://example.invalid/v1",
                 "provider": kwargs.get("requested") or "openai-codex", "api_mode": "chat_completions"}
 
@@ -49,7 +49,8 @@ def test_fallback_run_prepends_the_switch_notice_to_the_delivered_report(tmp_pat
     assert agent_kwargs["provider"] == "anthropic" and agent_kwargs["model"] == "claude-sonnet-5"
     assert "_fallback_notice" not in agent_kwargs
     first, _, rest = final.partition("\n\n")
-    assert "openai-codex/gpt-5.6-sol" in first and "anthropic/claude-sonnet-5" in first
+    assert "openai-codex/gpt-5.6-sol unavailable (its login expired or was revoked)" in first
+    assert "anthropic/claude-sonnet-5" in first
     assert rest == "Morning brief: all green."
 
 

@@ -5749,8 +5749,30 @@ def _recorded_answer(conn, task_id, block):
     # A3 stamps the event id at write time, including for same-second re-blocks.
     if block is None:
         return False
-    row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
-    return row is not None and row.value == "answered"
+    # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
+    stamped = actor_mode() == "on"
+    for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        try:
+            if not stamped or _ruling_is_proven(conn, row.comment_id):
+                return row.value == "answered"
+        except (sqlite3.Error, _actors.RegistryError) as exc:
+            _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+    return False
+
+
+def _ruling_is_proven(conn, comment_id):
+    r = conn.execute("SELECT id, author, actor_id, actor_kind, actor_proof, via_child FROM task_comments WHERE id = ?",
+                     (comment_id,)).fetchone()
+    if r is None:
+        return False
+    if r["actor_proof"] is None:
+        # Written before comments were stamped, when the label was the rule (kanban_worker_policy._may_dispatch).
+        return _krs.label_was_the_rule(conn, r["id"])
+    # A missing registry may describe a claim via FALLBACK, but cannot
+    # authorize it. Check the stamp still agrees with the author.
+    actor = actor_registry().by_label.get((r["author"] or "").strip().lower())
+    return bool(actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"]))
 
 
 _RULING_DIFFERED: set[tuple] = set()   # (card, block event) whose two answers this process has logged
@@ -5790,10 +5812,9 @@ def _answered_after(conn, task_id, event_id):
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     unread = None
     for r in conn.execute(
-        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5805,21 +5826,11 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         if not typed:
             return True
-        if r["actor_proof"] is None:
-            # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
-            if _krs.is_default_board(conn):
-                return True
-            continue
-        # A missing registry may describe a claim via FALLBACK, but cannot
-        # authorize it. Check the stamp still agrees with the author.
         try:
-            actor = actor_registry().by_label.get(author.lower())
+            if _ruling_is_proven(conn, r["id"]):
+                return True
         except _actors.RegistryError as exc:
-            unread = exc  # an older answer, from before the switch, may still count
-            continue
-        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
-                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
-            return True
+            unread = exc  # an older answer, from before the stamps, may still count
     if unread:
         raise unread
     return False
@@ -9594,8 +9605,7 @@ def add_comment(
 
         await_cron_comment_receipt()
     if _proven is None and not unproven_author:
-        _proven = {"ahead": _actors.look_ahead(conn, task_id, author, run_id=run_id, session_ref=session_ref,
-                                               journaled=_journal_wants_proof(author))}
+        _proven = {"ahead": _actors.look_ahead(conn, task_id, author, run_id=run_id, session_ref=session_ref)}
     return _add_comment_txn(
         conn, task_id, author, body, run_id, session_ref, now, claimed_author,
         if_latest_release, unproven_author=unproven_author, proven=_proven,
@@ -9660,32 +9670,17 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
-def _journal_wants_proof(author: str) -> bool:
-    from gateway.session_context import is_cron_session
+def _journal_actor(conn, cid, author):
+    """Keep only verified operator proof, from the comment's own stamp."""
     from hermes_cli import kanban_identity as ident, kanban_journal
 
-    # The proof costs about 1 ms and only the journal's line keeps it.
-    return not kanban_journal.disabled() and ident.is_operator_label(author) and not (
-        os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session())
-
-
-def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None, ahead=None):
-    """Keep only verified operator proof, even before actor stamping is enabled."""
-    if not _journal_wants_proof(author):
+    if kanban_journal.disabled():
         return {}
-    if _actors.record_switch.mode("actors") != "off":
-        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
-    else:
-        if _actors._typed_in_chat():
-            return {}
-        actor = _actors.resolve(author)
-        if send_back:
-            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
-            if explicit:
-                return {}
-        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
-            run_id = None
-        proof = _actors._proof(author, actor, run_id, None, None, ahead)
+    from gateway.session_context import is_cron_session
+
+    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+        return {}
+    proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
     return {"actor_proof": proof} if proof in ("token", "gateway") else {}
 
 
@@ -9808,7 +9803,7 @@ def _add_comment_txn(
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
                 **({} if unproven_author or grant_id or receipt else
-                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, **proven)),
+                   _journal_actor(conn, cur.lastrowid, signer)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -10840,14 +10835,12 @@ def _claim_and_open_run(
         f"""
         UPDATE tasks
            SET status        = 'running',
-               claim_lock    = ?,
-               claim_expires = ?,
                started_at    = COALESCE(started_at, ?)
          WHERE id = ?
            AND status = '{source_status}'
            AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
         """,
-        (lock, expires, now, task_id, expect_assignee, expect_assignee),
+        (now, task_id, expect_assignee, expect_assignee),
     )
     if cur.rowcount != 1:
         return None
@@ -11546,14 +11539,12 @@ def _open_review_run(
         """
         UPDATE tasks
            SET status        = 'running',
-               claim_lock    = ?,
-               claim_expires = ?,
                started_at    = COALESCE(started_at, ?)
          WHERE id = ?
            AND status = 'review'
            AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
         """,
-        (lock, expires, now, task_id, expect_assignee, expect_assignee),
+        (now, task_id, expect_assignee, expect_assignee),
     )
     if cur.rowcount != 1:
         return None
@@ -11759,8 +11750,7 @@ def release_unbound_review_claim(
         # Recheck every release condition under the write lock: a worker may
         # have attached, or the claim rebound, since the reads above.
         cur = conn.execute(
-            "UPDATE tasks SET status = 'review', claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL "
+            "UPDATE tasks SET status = 'review' "
             "WHERE id = ? AND status = 'running' AND current_run_id = ? "
             "AND claim_lock IS ? AND worker_pid IS NULL "
             "AND NOT EXISTS (SELECT 1 FROM task_events e "
@@ -11867,20 +11857,13 @@ def heartbeat_claim(
     lock = claimer or _claimer_id()
     from hermes_cli.kanban_lock_time import heartbeat_txn
     with heartbeat_txn(conn):
-        cur = conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ? AND status = 'running' AND claim_lock = ?",
-                           (expires, task_id, lock))
-        if cur.rowcount != 1:
-            return False
-        _extend_run_claim(conn, task_id, expires)
-        return True
+        return conn.execute(_RENEW_CLAIM + " AND claim_lock = ?", (expires, task_id, lock)).rowcount == 1
 
 
-def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
-    """Mirror a task claim extension onto its active run row; returns that run id."""
-    run_id = _current_run_id(conn, task_id)
-    if run_id is not None:
-        conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (expires, run_id))
-    return run_id
+# Fence the open run by its card as well as its id, even on a board without the unique index.
+_CURRENT_RUN = ("WHERE ended_at IS NULL AND id = (SELECT current_run_id FROM tasks "
+                "WHERE id = ? AND status = 'running' AND tasks.id = task_runs.task_id)")
+_RENEW_CLAIM = "UPDATE task_runs SET claim_expires = ? " + _CURRENT_RUN
 
 
 def _claim_moved(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
@@ -11982,8 +11965,7 @@ def release_stale_claims(
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                "UPDATE tasks SET status = ? "
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
                 "AND claim_expires IS NOT NULL AND claim_expires < ? "
                 # The release verdict was made for THIS run; a new run that
@@ -12060,15 +12042,12 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' "
-            "  AND claim_lock IS ? "
-            "  AND claim_expires IS NOT NULL "
-            "  AND claim_expires < ?", (new_expires, row["id"], row["claim_lock"], now),
+            _RENEW_CLAIM + " AND claim_lock IS ? AND claim_expires IS NOT NULL AND claim_expires < ?",
+            (new_expires, row["id"], row["claim_lock"], now),
         )
         if cur.rowcount != 1:
             return
-        run_id = _extend_run_claim(conn, row["id"], new_expires)
+        run_id = _current_run_id(conn, row["id"])
         _append_event(
             conn, row["id"], "claim_extended",
             {
@@ -12213,8 +12192,7 @@ def reclaim_task(
             return False
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "UPDATE tasks SET status = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked', "
             "'triage', 'scheduled') "
             "AND claim_lock IS ? "
@@ -13814,9 +13792,6 @@ def complete_task(
                    SET status       = 'done',
                        result       = ?,
                        completed_at = ?,
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL,
                        block_kind   = NULL,
                        block_recurrences = 0,
                        next_eligible_at = CASE WHEN status = 'scheduled'
@@ -13836,9 +13811,6 @@ def complete_task(
                    SET status       = 'done',
                        result       = ?,
                        completed_at = ?,
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL,
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
@@ -15554,8 +15526,7 @@ def block_task(
             # blocked review card must wake back into review.
             parked_from = _resume_phase_for_park(conn, task_id, cur_row["status"])
             sql = (
-                "UPDATE tasks SET status = 'scheduled', claim_lock = NULL, claim_expires = NULL, "
-                "worker_pid = NULL, block_kind = 'deferred', next_eligible_at = ? "
+                "UPDATE tasks SET status = 'scheduled', block_kind = 'deferred', next_eligible_at = ? "
                 "WHERE id = ? AND status IN ('todo', 'ready', 'running', 'blocked', 'review')"
             )
             params: list[Any] = [int(until), task_id]
@@ -15637,9 +15608,6 @@ def block_task(
                 """
                 UPDATE tasks
                    SET status        = 'todo',
-                       claim_lock    = NULL,
-                       claim_expires = NULL,
-                       worker_pid    = NULL,
                        block_kind    = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'review', 'blocked')
@@ -15674,9 +15642,6 @@ def block_task(
                 """
                 UPDATE tasks
                    SET status        = 'triage',
-                       claim_lock    = NULL,
-                       claim_expires = NULL,
-                       worker_pid    = NULL,
                        block_kind    = ?,
                        block_recurrences = ?
                  WHERE id = ?
@@ -15745,9 +15710,6 @@ def block_task(
                     """
                     UPDATE tasks
                        SET status        = 'blocked',
-                           claim_lock    = NULL,
-                           claim_expires = NULL,
-                           worker_pid    = NULL,
                            block_kind    = ?,
                            block_recurrences = ?
                      WHERE id = ?
@@ -15760,9 +15722,6 @@ def block_task(
                     """
                     UPDATE tasks
                        SET status        = 'blocked',
-                           claim_lock    = NULL,
-                           claim_expires = NULL,
-                           worker_pid    = NULL,
                            block_kind    = ?,
                            block_recurrences = ?
                      WHERE id = ?
@@ -16699,10 +16658,7 @@ def _request_review_txn(
         cur = conn.execute(
             """
             UPDATE tasks
-               SET status        = 'review',
-                   claim_lock    = NULL,
-                   claim_expires = NULL,
-                   worker_pid    = NULL
+               SET status        = 'review'
             """ + assignee_sql + """
              WHERE id = ?
                AND status IN ('running', 'ready')
@@ -17228,7 +17184,7 @@ def request_changes(
     # The coverage comment and the human-lane mirror are one person's words about one run: one decision for both.
     proven = dict(send_back=True, held_run=expected_run_id, session_ref=session_ref,
                   ahead=None if coverage_body is None and human_mirror is None else _actors.look_ahead(
-                      conn, task_id, comment_author, journaled=_journal_wants_proof(comment_author)))
+                      conn, task_id, comment_author))
     opened: list[int] = []
     posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
 
@@ -17328,7 +17284,7 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author, int(current_run_id), **proven)
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, comment_author)
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
@@ -17343,10 +17299,7 @@ def request_changes(
             """
             UPDATE tasks
                SET status = ?,
-                   assignee = COALESCE(?, assignee),
-                   claim_lock = NULL,
-                   claim_expires = NULL,
-                   worker_pid = NULL, worker_started_at = NULL
+                   assignee = COALESCE(?, assignee)
              WHERE id = ? AND status = 'running' AND current_run_id = ?
             """,
             (new_status, implementer, task_id, int(current_run_id)),
@@ -17649,8 +17602,7 @@ def request_sendback(
                 return False, "review handoff has no valid implementer provenance"
             new_status = _landing_status_after_parents(conn, task_id)
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, assignee = ?, claim_lock = NULL, "
-                "claim_expires = NULL WHERE id = ? AND status = 'review'",
+                "UPDATE tasks SET status = ?, assignee = ? WHERE id = ? AND status = 'review'",
                 (new_status, implementer, task_id),
             )
             if cur.rowcount != 1:
@@ -17868,7 +17820,6 @@ def reopen_task(
         upd = conn.execute(
             "UPDATE tasks "
             "   SET status = ?, result = NULL, completed_at = NULL, "
-            "       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
             "       current_run_id = NULL, assignee = COALESCE(?, assignee) "
             " WHERE id = ? AND status = 'done'", (to_status, review_assignee, task_id))
         if upd.rowcount != 1:
@@ -18159,8 +18110,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    ahead = comment and _actors.look_ahead(conn, task_id, comment[0], run_id=comment[2], session_ref=comment[3],
-                                           journaled=_journal_wants_proof(comment[0]))
+    ahead = comment and _actors.look_ahead(conn, task_id, comment[0], run_id=comment[2], session_ref=comment[3])
     with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
         if scheduled_due is not None:
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
@@ -18403,7 +18353,6 @@ def invalidate_descendants_for_parent_reopen(
             # docstring for why this diverges from reopen_review_task.
             conn.execute(
                 "UPDATE tasks SET status = 'todo', completed_at = NULL, "
-                "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
             )
             sync_reopened(conn, row["id"])
@@ -18614,9 +18563,6 @@ def triage_resolve_task(
             f"""
             UPDATE tasks
                SET status            = ?{completed_at_sql},
-                   claim_lock        = NULL,
-                   claim_expires     = NULL,
-                   worker_pid        = NULL,
                    block_kind        = NULL,
                    block_recurrences = 0,
                    consecutive_failures = 0,
@@ -18844,8 +18790,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
             if live_pid else (None, None, None)
         )
         cur = conn.execute(
-            "UPDATE tasks SET status = 'archived', "
-            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "UPDATE tasks SET status = 'archived' "
             "WHERE id = ? AND status != 'archived'", (task_id,),
         )
         if cur.rowcount != 1:
@@ -19833,8 +19778,7 @@ def _release_claim_for_workspace_refusal(conn, task_id, result, reason, *, expec
         run_id = row["current_run_id"] if row else None
         retry_status = _retry_status_for_run(conn, task_id, run_id)
         conn.execute(
-            "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
-            "worker_pid=NULL WHERE id=? AND current_run_id=?",
+            "UPDATE tasks SET status=? WHERE id=? AND current_run_id=?",
             (retry_status, task_id, run_id),
         )
         closed_run_id = _end_run(
@@ -22266,16 +22210,8 @@ def _refuse_reclaim_unproven_death(
     grace = _reclaim_hold_expires(now, termination)
     with write_txn(conn):
         run_id = _current_run_id(conn, task_id)
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
-            (grace, task_id, claim_lock),
-        )
-        if cur.rowcount == 1 and run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
-                (grace, run_id),
-            )
+        if conn.execute(_RENEW_CLAIM + " AND claim_lock IS ?", (grace, task_id, claim_lock)).rowcount != 1:
+            return
         payload = {
             "reason": (
                 "liveness_unprovable"
@@ -22448,8 +22384,7 @@ def detect_progress_stalls(
             retry_status = _retry_status_for_run(conn, row["id"], rid)
             status = "blocked" if escalate else _kdb.work_policy(row).requeue_status(retry_status)
             cur = conn.execute(
-                "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
-                "worker_pid=NULL, last_heartbeat_at=NULL, block_kind=? "
+                "UPDATE tasks SET status=?, block_kind=? "
                 "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock=?",
                 (status, "capability" if escalate else None, row["id"], rid, lock),
             )

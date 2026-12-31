@@ -556,7 +556,8 @@ async def _execute_claimed(authority, ref, row):
         home = restore_provenance(authority.runner, event.source, provenance)
     from gateway.config import Platform
     from gateway.session_api_turn import api_execution, prepare_api_execution
-    from gateway.session_results import claimed_turn, execution_result
+    from gateway.session_results import claimed_turn, execution_result, stored_question
+    from gateway.session_unattended_unknown import continues_stored_question
     is_api = live.source.platform == Platform.API_SERVER
     if not (event.internal or is_api or live.source.platform == Platform.LOCAL):
         # The claim on a chat route (native or a viewer's submit): a /new before the turn resolves
@@ -580,6 +581,7 @@ async def _execute_claimed(authority, ref, row):
     captured = {}
     result_token = execution_result.set(captured)
     turn_token = claimed_turn.set([row['turn_id']] if row.get('turn_id') else None)
+    question_token = stored_question.set(continues_stored_question(row))
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
@@ -645,6 +647,7 @@ async def _execute_claimed(authority, ref, row):
         executing_admission.reset(token)
         execution_result.reset(result_token)
         claimed_turn.reset(turn_token)
+        stored_question.reset(question_token)
         api_execution.reset(api_token)
         admission_author.reset(author_token)
         viewer_turn.reset(viewer_token)
