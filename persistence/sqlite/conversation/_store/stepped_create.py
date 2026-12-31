@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-import uuid
 from typing import Any, Optional
 
 from persistence.core.errors import AuthorityRefusal, Conflict, StoreContention
@@ -90,7 +89,7 @@ class _Copy:
         if at == len(self.messages):
             self._publish(conn)
             return at, None
-        claim = f"{time.time() + CLAIM_S} {uuid.uuid4().hex}"
+        claim = str(time.time() + CLAIM_S)
         conn.executemany("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                          [(DELETED_ROWS_PREFIX + self.session_id, len(self.messages)), (COPY_CLAIM_PREFIX + self.session_id, claim)])
         return at, claim
@@ -104,14 +103,17 @@ class _Copy:
             if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + self.session_id,)).fetchone():
                 raise Conflict("session", self.session_id)  # another one is on its way in, or its rows on their way out
             return
-        # The count too: a process of an older release does not know the claim and takes the rows for a deleted chat's.
-        if conn.execute("SELECT (SELECT value FROM state_meta WHERE key=?), (SELECT COUNT(*) FROM messages WHERE session_id=?)",
-                        (COPY_CLAIM_PREFIX + self.session_id, self.session_id)).fetchone()[:] != (self.claim, self.written):
+        # The mark and the count too: a process of an older release does not know the claim, takes the rows for a deleted
+        # chat's and leaves the claim behind. The id is free then, and the rows under it may be another session's.
+        if conn.execute("SELECT (SELECT value FROM state_meta WHERE key=?), (SELECT CAST(value AS INTEGER) FROM state_meta WHERE key=?), "
+                        "(SELECT COUNT(*) FROM messages WHERE session_id=?)",
+                        (COPY_CLAIM_PREFIX + self.session_id, DELETED_ROWS_PREFIX + self.session_id, self.session_id),
+                        ).fetchone()[:] != (self.claim, len(self.messages), self.written):
             raise StoreContention(f"the messages of the new session {self.session_id} were taken out while they were written")
 
     def _publish(self, conn) -> None:
         # The write runs without SQLite's own check of references.
-        if (parent := self.row.get("parent_session_id")) and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
+        if (parent := self.row.get("parent_session_id")) is not None and conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
             raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
         conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (DELETED_ROWS_PREFIX + self.session_id, COPY_CLAIM_PREFIX + self.session_id))
         insert_session_row_in_transaction(self.holder, conn, **self.row)

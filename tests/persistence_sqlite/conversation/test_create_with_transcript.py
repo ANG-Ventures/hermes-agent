@@ -248,6 +248,34 @@ def test_a_copy_whose_rows_were_taken_out_does_not_go_on(store, tmp_path, betwee
     _assert_sound(tmp_path, "source")
 
 
+def test_a_copy_does_not_go_on_in_another_session_that_took_its_id(store, tmp_path, between, monkeypatch):
+    """An older release's tick removed the rows and their mark but not the claim, and the id was used again."""
+    def taken():
+        between.clear()
+        write, now = raw_holder(store)._execute_write, time.time()
+        claim = write(lambda conn: conn.execute("SELECT key, value FROM state_meta WHERE key='create.rows.v1:fork'").fetchone()[:])
+        with monkeypatch.context() as later:
+            later.setattr(time, "time", lambda: now + stepped_create.CLAIM_S + 1)
+            assert store.maintenance.drop_deleted_rows(budget_s=0)
+        write(lambda conn: conn.execute("INSERT INTO state_meta(key, value) VALUES(?, ?)", claim))
+        store.sessions.create(NewSession(session_id="fork", source="cli"))
+        store.messages.append("fork", NewMessage(role="user", content="bittern"))
+    between.append(taken)
+    with pytest.raises(StoreContention):
+        store.sessions.create_with_transcript(FORK, _said(2))
+    assert [row.content for row in store.messages.read_transcript("fork")] == ["bittern"]
+    assert store.sessions.get("fork").source == "cli"
+    _assert_sound(tmp_path, "source", "fork")
+
+
+def test_an_empty_parent_id_is_refused_as_by_create(store, tmp_path):
+    spec = NewSession(session_id="fork", source="cli", parent_session_id="")
+    for create in (store.sessions.create, lambda spec: store.sessions.create_with_transcript(spec, _said(2))):
+        with pytest.raises(PermanentStoreError):
+            create(spec)
+    _assert_sound(tmp_path, "source")
+
+
 def test_an_index_rebuilt_between_two_steps_holds_the_copy(store, tmp_path, between):
     """The trigram index reads through ``sessions``: a rebuild leaves out the rows that have none yet."""
     between.append(lambda: raw_holder(store)._execute_write(lambda conn: conn.execute(
