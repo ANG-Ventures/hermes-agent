@@ -102,16 +102,17 @@ def _answer_once_text_prompt_is_seen(adapter, text):
 # --- Atom: the platform rejects the native card -> plain-text question instead of a sentinel ---
 
 
-def test_rejected_card_is_reasked_as_plain_text_and_the_typed_answer_counts(loop, monkeypatch):
+@pytest.mark.parametrize("typed", ["B", "b", "2", "beta"])
+def test_rejected_card_is_reasked_as_plain_text_and_the_typed_answer_counts(loop, monkeypatch, typed):
     async def rejected():
         return SendResult(success=False, error="Bad Request: BUTTON_TYPE_INVALID")
 
     adapter = _CardAdapter(rejected)
-    _answer_once_text_prompt_is_seen(adapter, "2")
+    _answer_once_text_prompt_is_seen(adapter, typed)
     reply = _runner(adapter, loop, monkeypatch)._clarify_callback_sync(PICK)
-    assert reply == {"answers": {"q0": "beta"}, "outcome": "submitted"}  # the numbered text prompt maps "2" back to the choice
+    assert reply == {"answers": {"q0": "beta"}, "outcome": "submitted"}  # the lettered text prompt maps it back to the choice
     assert adapter.cards == 1
-    assert len(adapter.sent_text) == 1 and "1. alpha" in adapter.sent_text[0]
+    assert len(adapter.sent_text) == 1 and "A. alpha" in adapter.sent_text[0]
 
 
 def test_declined_card_is_never_reasked_as_text(loop, monkeypatch):

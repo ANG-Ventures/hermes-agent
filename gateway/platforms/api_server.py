@@ -147,7 +147,7 @@ def _session_row(session, entry=None) -> dict[str, Any]:
         "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason", "message_count",
         "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
         "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "api_call_count", "parent_session_id", "pinned",
-        "archived", "hidden", "system_prompt")} | {"id": session.session_id, "model_config": dict(session.model_config)}
+        "archived", "hidden", "system_prompt", "cwd", "git_repo_root")} | {"id": session.session_id, "model_config": dict(session.model_config)}
     if entry is not None:
         row.update(last_active=entry.last_active, preview=entry.preview)
         row.update({"_lineage_root_id": entry.lineage_root_id} if entry.lineage_root_id is not None else {})
@@ -2779,16 +2779,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if await sessions.get(fork_id) is not None:
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
 
-        # CLI /branch semantics: create the child, then end the original as branched (child first, so
-        # a failed create never leaves the source ended with no fork, #11030).
-        # ``_branched_from`` is the durable branch marker (same as CLI /branch): with the child created first, the timestamp
-        # fallback in _BRANCH_CHILD_SQL no longer holds, and an unmarked child would vanish from default session listings.
+        # CLI /branch semantics: create the child, then end the original (a failed create leaves it open, #11030). So the timestamp
+        # fallback in _BRANCH_CHILD_SQL does not hold: without the ``_branched_from`` marker default listings would drop the child.
         rows = await store.aio.messages.read_transcript(source_id)
+        if not rows and (gone := (await self._get_existing_session_or_404(source_id))[1]):  # deleted since the look above
+            return gone
         try:
             await sessions.create_with_transcript(NewSession(
-                session_id=fork_id, source="api_server", model=source.get("model"),
-                system_prompt=source.get("system_prompt"), parent_session_id=source_id,
-                lineage_kind=SessionLineageKind.BRANCH), [NewMessage.from_live(row.as_wire_row()) for row in rows])
+                session_id=fork_id, source="api_server", parent_session_id=source_id, lineage_kind=SessionLineageKind.BRANCH,
+                model=source.get("model"), system_prompt=source.get("system_prompt"), cwd=source.get("cwd"), git_repo_root=source.get("git_repo_root"),  # ty: ignore[missing-union-attribute]
+            ), [NewMessage.from_live(row.as_wire_row()) for row in rows])
         except Conflict:  # a second fork to this id got in first, or is still being written
             return _error_response(f"Session already exists: {fork_id}", 409, code="session_exists")
         await sessions.end(source_id, "branched")
