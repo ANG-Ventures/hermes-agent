@@ -174,6 +174,24 @@ def _recorded_word() -> _Word | None:
     return _Word(Path(records[0]["file"]).name, key)
 
 
+def _spent_for(answer: dict[str, Any], request_id: str) -> bool:
+    """Whether the gate's *answer* holds a spend for this gateway by this one request: a spend names its caller."""
+    return any(((row.get("consumed") or {}).get(_gate_scope()) or {}).get("caller") == f"{_GATE_CALLER}:{request_id}"
+               for row in answer.get("records") or [])
+
+
+def why_not_spent(record: str, request_id: str) -> str | None:
+    """None when the gate says *record* was spent for the request *request_id*, else why that is not known.
+
+    For a boot that finds the request still held. It names the record, because a newer one would hide a spent one."""
+    if not record:
+        return "it names no recorded word of the owner"
+    _unspent, answer, why = _gate_check("--peek", "--expect-id", record)
+    if _spent_for(answer, request_id):
+        return None
+    return (not answer and why) or f"the restart gate shows no spend of {record} for it"
+
+
 def _spend(word: _Word, request_id: str) -> str | None:
     """Spend *word* for the request *request_id*: None when it is spent, else why not, for the agent.
 
@@ -189,8 +207,7 @@ def _spend(word: _Word, request_id: str) -> str | None:
     unspent, answer, _why = _gate_check("--peek", *this_word)
     if unspent:
         return f"The owner's word is recorded ({record}) and still unspent, but {why}. Nothing was filed. Call this again."
-    if any(((row.get("consumed") or {}).get(_gate_scope()) or {}).get("caller") == caller
-           for row in answer.get("records") or []):
+    if _spent_for(answer, request_id):
         return None
     return (f"The owner's word ({record}) may have been spent, and nothing was filed: {why}, and it does not say now "
             "whether the word is spent. No restart will happen. Tell the owner so; a new restart may need a new word.")
@@ -224,7 +241,8 @@ def gateway_restart_tool(reason: str) -> str:
         if word := _recorded_word():
             # Stored first, spent second: his word is used once, so no write that can fail may follow the spend.
             try:
-                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester())
+                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester(),
+                                                  approval_record=word.file)
             except OSError as exc:
                 return tool_error(f"The restart request could not be stored ({type(exc).__name__}). Nothing was filed, "
                                   f"and the owner's word ({word.file}) is still unspent.")
