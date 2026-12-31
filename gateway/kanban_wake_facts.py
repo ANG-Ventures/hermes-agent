@@ -29,9 +29,11 @@ logger = logging.getLogger(__name__)
 READ_LIMIT_S = 10.0
 DEFAULT_DIFF_LINES = 400
 #: A diff inside the line limit can still be huge (minified JSON): past this it counts as over the limit.
-DIFF_MAX_CHARS = 40_000
+DIFF_MAX_CHARS = 20_000
 FILES_PAGE = 100
-BODY_MAX, RESULT_MAX, COMMENT_MAX, PAYLOAD_MAX = 12_000, 8_000, 4_000, 4_000
+#: The cuts bound the brief, which rides on every model call of the helper: over 120 real wakes the median brief is
+#: 3,300 tokens and the largest 9,800 (o200k count).
+BODY_MAX, RESULT_MAX, COMMENT_MAX, PAYLOAD_MAX = 8_000, 3_000, 1_500, 1_500
 COMMENTS = 5
 
 HEADING = "READ FOR YOU BY THE GATEWAY"
@@ -202,9 +204,9 @@ def _gh(path: str) -> Optional[Any]:
     from hermes_constants import get_hermes_home
 
     # GH_SHIM_FRESH: the fleet gh shim caches a GET for 30 s, and the head is read twice.
-    proc = subprocess.run(["gh", "api", "--hostname", "github.com", path], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=READ_LIMIT_S, check=False,
-                          env={**(_gh_env(str(get_hermes_home())) or {}), "GH_SHIM_FRESH": "1"})
+    env = {**(_gh_env(str(get_hermes_home())) or {}), "GH_SHIM_FRESH": "1"}
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", path], env=env, timeout=READ_LIMIT_S, check=False,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     return json.loads(proc.stdout or "null") if proc.returncode == 0 else None
 
 
