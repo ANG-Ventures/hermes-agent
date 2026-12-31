@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # whose owning task died (it will never report) runs this out.
 PEER_DELIVERY_TIMEOUT_S = 35.0
 PEER_DELIVERY_POLL_S = 0.05
+BOOT_GATE_BUDGET_S = 10.0  # all a boot may wait for the restart gate, however many requests are held
 
 DEFERRED_RESTART_KIND = "deferred_restart"
 REQUEST_STATES = frozenset(
@@ -636,6 +637,32 @@ class DeferredRestartCoordinator:
                 self._discard_leader_latch()
 
 
+def _boot_gate_check() -> Callable[[DeferredRestartRequest], str | None]:
+    """A check for one boot: None when the gate shows the owner's word was spent for a held request, else why not.
+
+    It may neither stop nor hold up the boot: anything it raises means no receipt, all its calls share one budget, and
+    after a call without a usable answer the gate is not asked again."""
+    deadline, silent = time.monotonic() + BOOT_GATE_BUDGET_S, ""
+
+    def why_not_spent(request: DeferredRestartRequest) -> str | None:
+        nonlocal silent
+        if not request.approval_record:
+            return "it names no recorded word of the owner"
+        if silent:
+            return f"the restart gate was not asked again: {silent}"
+        try:
+            from tools.gateway_restart_tool import was_spent  # health: allow PLC0415 -- importing it registers a tool
+
+            if was_spent(request.approval_record, request.request_id, timeout=deadline - time.monotonic()):
+                return None
+        except Exception as exc:
+            silent = f"the restart gate's answer could not be used ({type(exc).__name__}: {exc})"
+            return silent
+        return f"the restart gate shows no spend of {request.approval_record} for it"
+
+    return why_not_spent
+
+
 def reconcile_deferred_restarts_at_boot(
     hermes_home: Path,
     *,
@@ -652,7 +679,7 @@ def reconcile_deferred_restarts_at_boot(
     """Reconcile survivors before scheduling; never signal in a later boot."""
     del signal_restart  # Cross-boot authority is intentionally absent.
     coordinator = DeferredRestartCoordinator(hermes_home, boot_id=current_boot_id)
-    reconciled = 0
+    reconciled, why_not_spent = 0, _boot_gate_check()
     for request in coordinator.scan():
         if request.state in {"consumed", "rejected"}:
             try:
@@ -661,9 +688,7 @@ def reconcile_deferred_restarts_at_boot(
                 pass
             continue
         if request.state == "held":
-            from tools.gateway_restart_tool import why_not_spent  # health: allow PLC0415 -- importing it registers a tool
-
-            if why := why_not_spent(request.approval_record, request.request_id):
+            if why := why_not_spent(request):
                 logger.warning("Dropping restart request %s of %s: the gateway went away before its approval was "
                                "settled, and %s", request.request_id, request.session_key, why)
                 coordinator.withdraw_held(request)

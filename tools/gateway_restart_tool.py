@@ -132,7 +132,7 @@ def _gate_scope() -> str:
     return profile_layout_name(get_process_hermes_home()) or "default"
 
 
-def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str, Any], str]:
+def _gate_check(*args: str, caller: str = _GATE_CALLER, timeout: float = _GATE_TIMEOUT_S) -> tuple[bool, dict[str, Any], str]:
     """One ``check`` of the host's restart gate for this gateway: ``(approved, its JSON answer, why not)``.
 
     The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it). It runs with
@@ -152,7 +152,7 @@ def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str,
             [sys.executable, str(script), "check", "--json", "--scope", _gate_scope(), "--caller", caller,
              "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=_GATE_TIMEOUT_S)
+            timeout=timeout)
         answer = json.loads(done.stdout)
         if not isinstance(answer, dict):
             raise ValueError("not a JSON object")
@@ -180,16 +180,14 @@ def _spent_for(answer: dict[str, Any], request_id: str) -> bool:
                for row in answer.get("records") or [])
 
 
-def why_not_spent(record: str, request_id: str) -> str | None:
-    """None when the gate says *record* was spent for the request *request_id*, else why that is not known.
+def was_spent(record: str, request_id: str, *, timeout: float) -> bool:
+    """Whether the gate says *record* was spent for the request *request_id*. Raises when it gives no usable answer.
 
     For a boot that finds the request still held. It names the record, because a newer one would hide a spent one."""
-    if not record:
-        return "it names no recorded word of the owner"
-    _unspent, answer, why = _gate_check("--peek", "--expect-id", record)
-    if _spent_for(answer, request_id):
-        return None
-    return (not answer and why) or f"the restart gate shows no spend of {record} for it"
+    _unspent, answer, why = _gate_check("--peek", "--expect-id", record, timeout=timeout)
+    if not answer and why:
+        raise RuntimeError(why)
+    return _spent_for(answer, request_id)
 
 
 def _spend(word: _Word, request_id: str) -> str | None:

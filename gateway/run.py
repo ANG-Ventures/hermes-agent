@@ -9115,7 +9115,8 @@ class GatewayRunner(
         if coordinator is None or coordinator.boot_id != current_boot_id:
             from gateway.deferred_restart import DeferredRestartCoordinator
 
-            coordinator = DeferredRestartCoordinator(_state_home(), boot_id=current_boot_id)
+            # One dropbox per gateway, the one its boot reads: not the home of the profile whose turn asks first.
+            coordinator = DeferredRestartCoordinator(_hermes_home, boot_id=current_boot_id)
             self._deferred_restart_coordinator = coordinator
         return coordinator
 
