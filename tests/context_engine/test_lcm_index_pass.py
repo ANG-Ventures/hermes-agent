@@ -181,6 +181,48 @@ def test_a_chat_pruned_after_it_came_back_keeps_its_history(chats):
     assert chats.store.maintenance.deleted_chats() == ("back",) and chats.rows("back") == 0
 
 
+def _comes_back(chats, session_id, source="cli"):
+    raw_holder(chats.store)._execute_write(
+        lambda conn: conn.execute("INSERT INTO sessions(id, source, started_at) VALUES(?, ?, 1)", (session_id, source)))
+
+
+def _prune(chats, session_id):
+    chats.store.sessions.end(session_id, "done")
+    assert chats.store.maintenance.prune_sessions(older_than_days=0, media_root=str(chats.home / "media")).deleted_ids
+
+
+@pytest.mark.parametrize("source", ["cli", "bot_room"])  # the fence of a pruned bot_room id never ages out
+def test_another_chats_cleanup_leaves_a_chat_that_came_back_and_was_pruned(chats, monkeypatch, source):
+    """Its deleted text left a summary shared with a living chat, so every later delete looks at it again."""
+    shared = chats.say("back", "the heron") + chats.say("kept", "the bittern")
+    chats.summarize("back", "of both", shared)
+    chats.delete("back")
+    chats.store.maintenance.settle_context_forget(chats.store.maintenance.context_forget_due())
+    assert chats.engine._store.connection.execute("SELECT session_id FROM lcm_deleted_chats").fetchall() == [("back",)]
+    _comes_back(chats, "back", source)
+    _with_summary(chats, "back", "bittern")
+    _prune(chats, "back")
+    _with_summary(chats, "gone", "heron")
+    _delete_unseen(chats, monkeypatch, "gone")
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("gone") == 0 and chats.rows("back") == 12
+    assert chats.summaries() == {"of both", "all about one bittern"}
+
+
+def test_a_chat_that_comes_back_and_is_pruned_during_the_weekly_look_keeps_its_history(chats, monkeypatch):
+    _with_summary(chats, "back", "heron")
+    _delete_unseen(chats, monkeypatch, "back")
+    found = chats.store.maintenance.deleted_chats()
+    _comes_back(chats, "back")
+    _with_summary(chats, "back", "bittern")
+    _prune(chats, "back")
+    chats.store.maintenance.owe_context_forget(found)
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("back") == 24 and "all about one bittern" in chats.summaries()
+
+
 def test_a_copied_homes_deletes_do_not_reach_the_active_homes_store(chats, tmp_path):
     copy = tmp_path / "copy"
     copy.mkdir()
@@ -196,8 +238,9 @@ def test_a_copied_homes_deletes_do_not_reach_the_active_homes_store(chats, tmp_p
     assert chats.rows("a") == 12 and chats.summaries() == {"all about one bittern"}
 
 
+@pytest.mark.parametrize("both_linked", [True, False])
 @pytest.mark.parametrize("also_here", [True, False])
-def test_nothing_goes_from_an_archive_that_may_be_another_profiles(chats, tmp_path, monkeypatch, also_here):
+def test_nothing_goes_from_an_archive_that_may_be_another_profiles(chats, tmp_path, monkeypatch, also_here, both_linked):
     _with_summary(chats, "a", "bittern")
     chats.move("a")
     theirs = tmp_path / "lcm-archive.db"
@@ -205,6 +248,10 @@ def test_nothing_goes_from_an_archive_that_may_be_another_profiles(chats, tmp_pa
     (chats.home / "lcm-archive.db").symlink_to(theirs)
     if also_here:
         chats.say("a", "the heron")
+    if both_linked:
+        chats.engine.shutdown()
+        (chats.home / "lcm.db").rename(tmp_path / "lcm.db")
+        (chats.home / "lcm.db").symlink_to(tmp_path / "lcm.db")
     _delete_unseen(chats, monkeypatch, "a")
     for _ in range(3):
         housekeeping_settled_results()

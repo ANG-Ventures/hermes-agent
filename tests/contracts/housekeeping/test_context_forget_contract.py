@@ -62,7 +62,8 @@ def test_a_deleted_chat_that_came_back_and_was_swept_is_no_deleted_chat_until_it
     store.sessions.end("a", "done")
     assert store.sessions.delete_empty(media_root=str(tmp_path)) == ("a",)
     # CONTRACT: what the context engine stored after the chat came back is not of a deleted chat; the id stays fenced.
-    assert store.maintenance.deleted_chats() == ()
+    assert store.maintenance.deleted_chats() == () and store.maintenance.came_back(["a", "never"]) == {"a"}
     store.routing.record_session_peer("a", source="cli", session_key="key")
+    assert store.maintenance.came_back(["a"]) == {"a"}
     store.sessions.delete("a", media_root=str(tmp_path))
-    assert store.maintenance.deleted_chats() == ("a",)
+    assert store.maintenance.deleted_chats() == ("a",) and store.maintenance.came_back(["a"]) == set()

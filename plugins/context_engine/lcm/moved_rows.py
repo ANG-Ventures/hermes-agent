@@ -133,10 +133,10 @@ def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
 
 
 def is_linked_elsewhere(store_path: Path) -> bool:
-    """Whether the archive of this ``lcm.db`` is a link out of the folder that ``lcm.db`` is in. It may be another profile's,
-    and nothing in it says whose a message is."""
+    """Whether the archive of this ``lcm.db`` is a link out of its own folder, also when ``lcm.db`` is one to the same
+    place. It may be another profile's, and nothing in it says whose a message is."""
     path = store_path.with_name(ARCHIVE_NAME)
-    return path.is_symlink() and path.resolve().parent != store_path.resolve().parent
+    return path.resolve().parent != path.parent.resolve()
 
 
 @contextmanager

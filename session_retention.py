@@ -118,7 +118,7 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
         def still_deleted(session_ids: Collection[str], home: Optional[str] = None) -> set[str]:
             if home is not None:
                 return set(session_ids) - _chats_of(home, session_ids)
-            return {sid for sid in session_ids if store is None or store.sessions.list_row(SessionId(sid)) is None}
+            return set(session_ids) - (set() if store is None else store.maintenance.came_back(session_ids))
 
         if owed := sorted({*ids, *due}):
             from plugins.context_engine import forget_sessions

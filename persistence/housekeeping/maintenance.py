@@ -483,6 +483,10 @@ class SessionMaintenance(Protocol):
         """Every chat a user deleted whose id no session has again, in a fixed order; not what a sweep or a prune removed, also when it removed a chat that had come back after its delete."""
         ...
 
+    def came_back(self, session_ids: Collection[str]) -> set[str]:
+        """Those of *session_ids* that are not, or not only, a deleted chat's: a session has the id, or a sweep or a prune removed one that had come back after the user's delete. What the context engine holds of these is to stay."""
+        ...
+
     def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
         """Put chats of ``deleted_chats`` on the list of ``context_forget_due`` again: the context engine's store turned out to hold some of them."""
         ...

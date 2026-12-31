@@ -522,6 +522,12 @@ class InMemoryMaintenance:
             return tuple(SessionId(sid) for sid, marker in sorted(staged.authority["retired"].items())
                          if marker.get("deleted") and not marker.get("pruned_since") and sid not in rows)
 
+    def came_back(self, session_ids: Collection[str]) -> set[str]:
+        rows = self._rows()
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            retired = staged.authority["retired"]
+            return {sid for sid in session_ids if sid in rows or retired.get(sid, {}).get("pruned_since")}
+
     def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
         with authority_state(self._backend, self._scope).transaction() as staged:
             for sid in session_ids:

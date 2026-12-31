@@ -709,6 +709,14 @@ class SQLiteSessionMaintenance(SessionPortability):
                 " AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=substr(m.key, ?1)) ORDER BY m.key",
                 (len(RETIRED_PREFIX) + 1, *prefix_range(RETIRED_PREFIX))))
 
+    def came_back(self, session_ids: Collection[str]) -> set[str]:
+        with translated():
+            return {row["sid"] for row in self._store.holder()._read_all(
+                "SELECT j.value AS sid FROM json_each(?) j WHERE EXISTS (SELECT 1 FROM sessions WHERE id=j.value)"
+                " OR EXISTS (SELECT 1 FROM state_meta m WHERE m.key=? || j.value"
+                " AND CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.pruned_since') END)",
+                (json.dumps(list(session_ids)), RETIRED_PREFIX))}
+
     def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
         with translated():
             self._store.holder()._execute_write(lambda conn: mark_context_forget_due(conn, session_ids))
