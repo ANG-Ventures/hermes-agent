@@ -19,9 +19,9 @@ from hermes_cli import kanban_records_close as close, kanban_records_decisions a
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
 from hermes_cli import kanban_records_reviews as reviews, kanban_records_schema as schema, kanban_sign_grants as grants
 
-_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
+_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_steps', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
 # What records.prs, reviews and decisions read. The other tables belong to switches of their own.
-_MANDATORY_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions')
+_MANDATORY_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_steps', 'review_assignments', 'pr_verdicts', 'decisions')
 _OPEN = "t.status NOT IN ('done','archived')"
 # Archiving a card that was never done leaves completed_at empty; the status audit has the time.
 _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
@@ -181,7 +181,8 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, 'pr_authors', "source='rebuilt'")
+    for table in ('pr_authors', 'review_steps'):
+        yield from _delete(c, table, "source='rebuilt'")
     yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
     for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
                                         'AND was IS NOT NULL').fetchall():
@@ -879,6 +880,7 @@ def _fill(c, scope, states, copy, local, apply):
         if row is None:
             return
         status, assignee, created = row
+        schema.fill_review_steps(c, tid)
         # A cycle that ended while the switch was off is closed first, as the live writer closes it at the card's next
         # move. That is the live history, so an undo leaves it.
         had = kb._last_cycle(c, tid)

@@ -2237,20 +2237,27 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
     """Id of the event that last put the card into review at or before ``trigger``: a ``review_requested``, or a
     resume into review with no new one (kanban_db._REVIEW_RESUME_KINDS: ``unblocked``/``promoted`` with ``status:
     review``, ``reopened`` with ``to_status: review``). None when there is none."""
-    resume = kb._REVIEW_RESUME_KINDS  # noqa: SLF001
+    from hermes_cli import record_switch
+    from hermes_cli.kanban_records_reviews import entered_review
+
+    if record_switch.mode("reviews") == "on":
+        return entered_review(conn, task_id, trigger)
+    found, resume = None, kb._REVIEW_RESUME_KINDS  # noqa: SLF001
     marks = ",".join("?" for _ in resume)
     for r in conn.execute(
             f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
             f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume)):
         if r["kind"] == "review_requested":
-            return int(r["id"])
+            found = int(r["id"])
+            break
         try:
             payload = json.loads(r["payload"] or "{}")
         except ValueError:
             payload = {}
         if isinstance(payload, dict) and payload.get(resume[r["kind"]]) == "review":
-            return int(r["id"])
-    return None
+            found = int(r["id"])
+            break
+    return kb._review_answer(task_id, "entered", lambda: found, lambda: entered_review(conn, task_id, trigger))  # noqa: SLF001
 
 
 def deadman_owner_acted(entry: dict) -> bool:

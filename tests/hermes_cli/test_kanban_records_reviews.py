@@ -437,7 +437,7 @@ def test_off_adds_nothing_to_a_connection_or_the_file(home):
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "review_requested", {"source": "lifecycle_entry_repair"})
         conn.set_trace_callback(None)
-    assert len([sql for sql in ran if "INSERT" in sql]) == 1
+    assert len({sql for sql in ran if "INSERT" in sql}) == 1   # SQLite traces it once more for each trigger in the file
 
 
 def _break(conn, how):
