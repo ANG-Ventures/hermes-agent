@@ -186,7 +186,7 @@ def test_finish_pruning_work_is_bounded_by_history_cap_not_proof_count(monkeypat
             conn.execute("DROP TRIGGER IF EXISTS execution_proof_update")
             for index in conn.execute("PRAGMA index_list(executions)").fetchall():
                 if index["name"] in {"idx_executions_rewind_proof", "idx_executions_prunable_finish",
-                                     "idx_executions_prunable_finish_v2", "idx_executions_terminal_finish_v2"}:
+                                     "idx_executions_prunable_finish_v3", "idx_executions_terminal_finish_v2"}:
                     conn.execute('DROP INDEX ' + index["name"])
             if any(r["name"] == "rewind_proof" for r in conn.execute("PRAGMA table_info(executions)")):
                 conn.execute("ALTER TABLE executions DROP COLUMN rewind_proof")
@@ -252,6 +252,88 @@ def test_incremental_prune_matches_reader_predicate_and_legacy_retention(monkeyp
                 canonical = scheduled_instant(row["scheduled_instant"])
                 assert canonical and proves_slot(row["finished_at"] or row["claimed_at"], canonical)
     assert "rewind_proof" not in executions.list_executions(limit=1)[0]
+    executions.close_shared_connections()
+
+
+def test_failed_runs_outlive_the_fleet_wide_cap_for_a_day(monkeypatch, tmp_path, capsys):
+    """The cap is about 20 minutes on a busy host, so a morning's failures were gone by mid-morning."""
+    from datetime import datetime, timedelta, timezone
+    from hermes_cli.cron import cron_runs
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 2)
+    clock = [datetime(2026, 1, 1, 8, tzinfo=timezone.utc)]
+    monkeypatch.setattr(executions, "_hermes_now", lambda: clock[0])
+
+    def run(job, *, success):
+        row = executions.create_execution(job, source="builtin")
+        clock[0] += timedelta(seconds=1)
+        executions.finish_execution(row["id"], success=success, error=None if success else "cut")
+        return row["id"]
+
+    failed = run("daily", success=False)
+    rerun = run("daily", success=True)
+    broken = run("broken", success=False)
+    clock[0] += timedelta(hours=23)
+    for index in range(5):
+        run(f"busy-{index}", success=True)
+
+    cron_runs("broken")
+    assert broken in capsys.readouterr().out
+    assert executions.get_execution(failed) is not None
+    # The good run that followed the failure is still the job's latest one.
+    assert executions.latest_execution("daily")["id"] == rerun
+    assert {r["job_id"] for r in executions.list_executions(limit=9)} == {"daily", "broken", "busy-3", "busy-4"}
+
+    clock[0] += timedelta(hours=1)
+    run("busy-5", success=True)
+    run("busy-6", success=True)
+    assert {r["job_id"] for r in executions.list_executions(limit=9)} == {"busy-5", "busy-6"}
+    executions.close_shared_connections()
+
+
+def test_a_failed_run_is_kept_a_full_day_across_a_dst_start(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 1)
+    zone = ZoneInfo("America/New_York")
+    clock = [datetime(2026, 3, 7, 12, 30, tzinfo=zone)]
+    monkeypatch.setattr(executions, "_hermes_now", lambda: clock[0])
+    failed = executions.create_execution("broken", source="builtin")
+    executions.finish_execution(failed["id"], success=False, error="cut")
+    clock[0] = datetime(2026, 3, 8, 13, 0, tzinfo=zone)  # 23.5 hours later: the clocks went forward
+    other = executions.create_execution("other", source="builtin")
+    executions.finish_execution(other["id"], success=True)
+    assert executions.get_execution(failed["id"]) is not None
+    executions.close_shared_connections()
+
+
+def test_finish_pruning_work_does_not_grow_with_the_failures_it_keeps(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    stamp = executions._hermes_now().isoformat()
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 50)
+    work = []
+    for size in (100, 10000):
+        executions.close_shared_connections()
+        monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / str(size) / "executions.db")
+        with executions._transaction() as conn:
+            conn.executemany(
+                "INSERT INTO executions (id,job_id,source,process_id,pid,status,claimed_at,finished_at) "
+                "VALUES (?,?, 'test','seed',1,'failed',?,?)",
+                [(str(i), str(i % 40), stamp, stamp) for i in range(size)])
+            steps = [0]
+
+            def progress():
+                steps[0] += 1
+                return 0
+            conn.set_progress_handler(progress, 100)
+            executions._prune_unlocked(conn)
+            conn.set_progress_handler(None, 0)
+            assert conn.execute("SELECT count(*) FROM executions").fetchone()[0] == size
+        work.append(steps[0])
+    assert work[1] <= work[0] * 3 + 100, work
     executions.close_shared_connections()
 
 
