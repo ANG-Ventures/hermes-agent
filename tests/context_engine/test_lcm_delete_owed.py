@@ -1,10 +1,12 @@
 """A chat delete and ``lcm-archive.db``, and what a delete still owes when a store was busy or its process died (t_5b429613).
 
 A weekly fleet job moves the messages of idle chats from ``lcm.db`` to ``lcm-archive.db``, zlib-compressed."""
+import argparse
 import json
 import logging
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,14 +16,15 @@ from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine import lcm
-from plugins.context_engine.lcm import dag, homes, moved_rows
+from plugins.context_engine.lcm import cli, dag, homes, moved_rows
+from plugins.context_engine.lcm.command import handle_lcm_command
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryDAG
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.externalize import externalize_ingest_payload
 from plugins.context_engine.lcm.tools import lcm_expand
 from tests.fixtures.storage_holder import raw_holder
-from hermes_cli import sessions_cmd
+from hermes_cli import profiles, sessions_cmd
 from hermes_constants import mark_named_profile_deleted
 
 
@@ -652,7 +655,7 @@ def test_the_store_of_a_copied_home_is_the_copys_own(chats, tmp_path):
     copy = tmp_path / "copy"
     copy.mkdir()
     (copy / "lcm.db").write_bytes((chats.home / "lcm.db").read_bytes())
-    assert lcm.forget_sessions({"a"}, str(copy), 10, set)
+    assert lcm.forget_sessions({"a"}, str(copy), 10, lambda ids, home=None: set(ids))
     with closing(sqlite3.connect(copy / "lcm.db")) as copied:
         assert copied.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
     assert chats.rows("a") == 1
@@ -794,7 +797,7 @@ def test_an_engine_handed_to_another_home_names_that_home_too(chats, tmp_path):
     engine = LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db")), hermes_home=str(chats.home))
     engine.on_session_start("a", platform="cli", context_length=200_000, hermes_home=str(tmp_path))
     engine.shutdown()
-    assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]
+    assert SummaryDAG.other_homes(chats.engine._dag.connection, str(chats.home)) == [str(tmp_path)]
 
 
 def _as_before_homes_were_noted(home):
@@ -818,7 +821,7 @@ def _messages(path, table="messages"):
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-@pytest.mark.parametrize("setup", ["an external file of an older release", "a link to another disk", "a renamed home",
+@pytest.mark.parametrize("setup", ["an external file of an older release", "a link to another disk",
                                    "a renamed home with a link at the old name", "a second home without the chat"])
 def test_a_home_that_alone_has_the_chat_clears_it_wherever_its_file_is(chats, tmp_path, monkeypatch, setup):
     chats.engine.shutdown()
@@ -832,8 +835,7 @@ def test_a_home_that_alone_has_the_chat_clears_it_wherever_its_file_is(chats, tm
         monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
     if setup.startswith("a renamed home"):
         _external(path, other)
-        if "link" in setup:
-            other.symlink_to(chats.home)
+        other.symlink_to(chats.home)
     elif "second home" in setup:
         _with_chat(other, "b")
         _external(path, other, chats.home)
@@ -874,245 +876,271 @@ def test_a_home_whose_note_failed_is_noted_at_the_next_start(chats, tmp_path, mo
             engine._rebind_storage_for_home(str(tmp_path))
     assert engine._rebind_storage_for_home(str(tmp_path))
     engine.shutdown()
-    assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]
+    assert SummaryDAG.other_homes(chats.engine._dag.connection, str(chats.home)) == [str(tmp_path)]
 
 
-def _again(home, path):
-    """An engine start of another process, which has noted nothing yet."""
-    homes._NOTED.clear()
-    LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(home)).shutdown()
+# -- who else uses the file (t_6d18b34f): a home leaves the list only when a command says so
 
+@pytest.fixture
+def two(chats, tmp_path, monkeypatch):
+    """This home and a second one, ``b``, each with a chat ``a``, and a file outside both that they use."""
+    chats.engine.shutdown()
+    root = chats.home / "profiles"
+    root.mkdir()
+    two = SimpleNamespace(chats=chats, file=tmp_path / "shared.db", b=root / "b", c=root / "c", away=tmp_path / "away")
 
-@pytest.mark.parametrize("how", ["LCM_DATABASE_PATH", "a link"])
-@pytest.mark.parametrize("starts", [True, False])  # an engine of the first home before the delete, or the delete alone
-def test_a_profile_set_to_the_file_keeps_its_chat_though_it_never_ran_since(chats, how, starts):
-    profile = chats.home / "profiles" / "second"
-    profile.parent.mkdir()
-    _with_chat(profile, "a")
-    if how == "a link":
-        (profile / "lcm.db").symlink_to(chats.home / "lcm.db")
-    else:
-        (profile / ".env").write_text(f"LCM_DATABASE_PATH={chats.home / 'lcm.db'}\n")
-    chats.say("a", "the walrus")
-    chats.say("own", "x")
-    if starts:
-        _again(chats.home, chats.home / "lcm.db")
-    homes._NOTED.clear()
-    chats.delete("a", "own")
-    assert chats.rows("a") == 1 and chats.rows("own") == 0 and f"is also used by {profile}" in chats.text_left()
-
-
-def test_a_profile_with_a_file_of_its_own_is_no_user_of_this_one(chats, tmp_path):
-    for name, setting in (("own", ""), ("elsewhere", f"LCM_DATABASE_PATH={tmp_path / 'else.db'}\n")):
-        profile = chats.home / "profiles" / name
-        profile.parent.mkdir(exist_ok=True)
-        _with_chat(profile, "a")
-        (profile / ".env").write_text(setting)
-    chats.say("a", "the walrus")
-    homes._NOTED.clear()
-    chats.delete("a")
-    assert chats.rows("a") == 0 and chats.text_left() is None
-
-
-@pytest.mark.parametrize("first", ["the second home starts", "the first home starts a new file", "only a delete"])
-def test_a_home_that_used_the_file_before_it_was_moved_keeps_its_chat(chats, tmp_path, monkeypatch, first):
-    old, new, other = tmp_path / "old.db", tmp_path / "new.db", tmp_path / "other"
-    _with_chat(other, "a")
-    _external(old, other)
-    old.rename(new)
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(new))
-    if first != "only a delete":
-        _external(new, chats.home)
-    if "new file" in first:
-        _external(old, other)
-        _again(chats.home, new)
-    before = _messages(new)
+    def use(path):
+        two.file = path
+        monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
+    two.use = use
+    use(two.file)
+    _with_chat(two.b, "a")
     chats.store.sessions.create(NewSession(session_id="a", source="cli"))
-    chats.delete("a")
-    assert _messages(new) == before and f"is also used by {other}" in chats.text_left()
+    return two
 
 
-def test_a_copy_of_the_file_stays_the_copys_own_when_the_original_goes(chats, tmp_path, monkeypatch):
-    original, copy, other = tmp_path / "original.db", tmp_path / "copy.db", tmp_path / "other"
-    _with_chat(other, "a")
-    _external(original, other)
-    copy.write_bytes(original.read_bytes())
-    _external(copy, chats.home)
-    original.unlink()
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(copy))
-    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
-    chats.delete("a")
-    assert _messages(copy) == 0 and chats.text_left() is None
+def _same_store_id(two):
+    with open_persistence(profile_scope(home=two.b)) as store:
+        store.state_meta.set("store_instance_id", two.chats.store.state_meta.get("store_instance_id"))
 
 
-def test_a_chat_stays_while_the_folder_of_the_other_home_cannot_be_found(chats, capsys, tmp_path, other_home):
-    chats.say("a", "the walrus")
-    other_home()
-    (tmp_path / "other").rename(tmp_path / "unmounted")
-    assert not _type_delete(chats, "a")
-    assert chats.rows("a") == 1 and f"{tmp_path / 'other'}, which uses the same file, cannot be found" in capsys.readouterr().out
-    (tmp_path / "unmounted").rename(tmp_path / "other")
+def _env(home, path):
+    (home / ".env").write_text(f"LCM_DATABASE_PATH={path}\n", encoding="utf-8")
+
+
+def _set_but_never_ran(two):
+    _external(two.file, two.chats.home)
+    _env(two.b, two.file)
+
+
+def _set_between_two_deletes(two):
+    _external(two.file, two.chats.home)
+    two.chats.store.sessions.create(NewSession(session_id="first", source="cli"))
+    two.chats.delete("first")
+    _env(two.b, two.file)
+
+
+def _linked_and_env_names_another(two):
+    _external(two.file, two.chats.home)
+    (two.b / "lcm.db").symlink_to(two.file)
+    _env(two.b, two.away)
+
+
+def _linked_and_settings_fail(two, monkeypatch):
+    _external(two.file, two.chats.home)
+    (two.b / "lcm.db").symlink_to(two.file)
+    monkeypatch.setattr(homes, "named_store", lambda _home: (_ for _ in ()).throw(PermissionError("no")))
+
+
+def _settings_cannot_be_read(two, monkeypatch):
+    _external(two.file, two.chats.home)
+    _env(two.b, two.file)
+    access = homes.os.access
+    monkeypatch.setattr(homes.os, "access", lambda at, how: at != two.b / ".env" and access(at, how))
+    monkeypatch.setattr(homes, "named_store", lambda _home: None)  # what the reader makes of such a file
+
+
+def _file_moved(two):
+    _external(two.file, two.b)
+    two.file.rename(two.away)
+    two.use(two.away)
+
+
+def _file_moved_and_a_new_one_at_the_old_place(two):
+    old = two.file
+    _file_moved(two)
+    _external(old, two.b)
+    _external(two.file, two.chats.home)
+
+
+def _file_moved_twice_then_folder_gone(two):
+    _file_moved(two)
+    _external(two.file, two.chats.home)
+    two.file.rename(two.away.with_name("third.db"))
+    two.use(two.away.with_name("third.db"))
+    two.b.rename(two.away)
+
+
+def _folder_gone(two):
+    _external(two.file, two.b, two.chats.home)
+    two.b.rename(two.away)
+
+
+def _folder_gone_an_empty_one_there(two):
+    _folder_gone(two)
+    two.b.mkdir()
+
+
+def _folder_gone_and_the_same_store_id(two):
+    """A copy of this home. It is on the list first, so this home comes with an id that is known there."""
+    _same_store_id(two)
+    _external(two.file, two.b)
+    two.b.rename(two.away)
+    _external(two.file, two.chats.home)
+
+
+def _on_the_list_while_a_slow_start_was_writing(two):
+    """The start of this home read ``b`` when it had no store. Before it writes that down, ``b`` gets one and starts."""
+    _external(two.file, two.chats.home)
+    two.b.rename(two.away)
+    two.b.mkdir()
+    _env(two.b, two.file)
+
+    def b_starts():
+        (two.b / ".env").unlink()
+        two.b.rmdir()
+        two.away.rename(two.b)
+        _external(two.file, two.b)
+
+    with closing(sqlite3.connect(two.file)) as conn:
+        homes._LOOKED.clear()
+        homes.note(SimpleNamespace(execute=conn.execute, commit=conn.commit,
+                                   executemany=lambda *args: (b_starts(), conn.executemany(*args))), two.file, str(two.chats.home))
+    two.b.rename(two.away)
+
+
+def _an_empty_profile_replaced_by_the_renamed_one(two):
+    _external(two.file, two.b, two.chats.home)
+    two.c.mkdir()
+    _env(two.c, two.file)
+    _external(two.file, two.c)
+    (two.c / ".env").unlink()
+    two.c.rmdir()
+    two.b.rename(two.c)
+
+
+def _renamed_by_command_and_not_started_since(two):
+    """The file is named only in the shell of ``b``, so the command does not find it."""
+    _external(two.file, two.b, two.chats.home)
+    profiles.rename_profile("b", "c")
+
+
+def _renamed_by_command_with_the_file_in_its_settings(two):
+    _env(two.b, two.file)
+    _external(two.file, two.b, two.chats.home)
+    profiles.rename_profile("b", "c")
+    assert homes_of(two.file) == {two.chats.home, two.c}
+
+
+def _its_delete_did_not_finish(two):
+    _env(two.b, two.file)
+    _external(two.file, two.b, two.chats.home)
+    mark_named_profile_deleted(two.b, incomplete=True)
+    two.b.rename(two.away)
+
+
+def homes_of(path):
+    with closing(sqlite3.connect(path)) as conn:
+        return {Path(home) for (home,) in conn.execute("SELECT home FROM lcm_homes")}
+
+
+@pytest.fixture
+def profile_commands(monkeypatch):
+    """``hermes profile delete`` and ``rename`` without the services of the machine that runs the test."""
+    for name in ("_cleanup_gateway_service", "_maybe_unregister_gateway_service", "_stop_gateway_process", "_stop_bot_desktop",
+                 "_stop_profile_backends", "_notify_multiplexer", "_maybe_register_gateway_service", "remove_wrapper_script"):
+        monkeypatch.setattr(profiles, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(profiles, "check_alias_collision", lambda _name: "skip")
+    monkeypatch.setattr(profiles, "_purge_identity", lambda _name: True)
+    monkeypatch.setattr(profiles, "_live_default_multiplexer", lambda: False)
+
+
+@pytest.mark.parametrize("started", [True, False])  # an engine of this home before the delete, or the delete alone
+@pytest.mark.parametrize("case", [
+    _set_but_never_ran, _set_between_two_deletes, _linked_and_env_names_another, _linked_and_settings_fail,
+    _settings_cannot_be_read, _file_moved, _file_moved_and_a_new_one_at_the_old_place, _file_moved_twice_then_folder_gone,
+    _folder_gone, _folder_gone_an_empty_one_there, _folder_gone_and_the_same_store_id,
+    _on_the_list_while_a_slow_start_was_writing, _an_empty_profile_replaced_by_the_renamed_one,
+    _renamed_by_command_and_not_started_since, _renamed_by_command_with_the_file_in_its_settings, _its_delete_did_not_finish,
+], ids=lambda case: case.__name__.strip("_"))
+def test_a_delete_takes_nothing_of_a_chat_that_another_home_could_have(two, monkeypatch, profile_commands, case, started):
+    case(two, *([monkeypatch] if "monkeypatch" in case.__code__.co_varnames[:case.__code__.co_argcount] else []))
+    if started:
+        homes._LOOKED.clear()
+        LCMEngine(config=LCMConfig.from_env(), hermes_home=str(two.chats.home)).shutdown()
+    before = _messages(two.file)
+    assert before
+    two.chats.delete("a")
+    assert _messages(two.file) == before and str(two.b.parent) in two.chats.text_left()
+
+
+def _homes(*args):
+    parser = argparse.ArgumentParser()
+    cli.register_cli(parser)
+    return cli.lcm_command(parser.parse_args(["homes", *args]))
+
+
+@pytest.mark.parametrize("gone", ["renamed by hand", "removed by hand"])
+def test_the_command_names_the_home_and_takes_it_off_and_then_the_chat_goes(two, capsys, gone):
+    _external(two.file, two.b, two.chats.home)
+    two.b.rename(two.away)
+    assert not _type_delete(two.chats, "a")
+    assert f"hermes lcm homes --remove {two.b}" in capsys.readouterr().out and _messages(two.file) == 2
+    assert _homes() == 0
+    assert capsys.readouterr().out == f"{two.chats.home}\tthis home\n{two.b}\tcannot be found\n"
+    assert _homes("--remove", str(two.c)) == 1 and homes_of(two.file) == {two.chats.home, two.b}
+    assert _homes("--remove", str(two.b)) == 0 and homes_of(two.file) == {two.chats.home}
     housekeeping_settled_results()
-    assert chats.rows("a") == 1 and "is also used by" in chats.text_left()
+    assert _messages(two.file) == 0 and two.chats.text_left() is None
 
 
-@pytest.mark.parametrize("gone", ["an empty folder there", "deleted as a profile"])
-def test_a_home_that_is_gone_for_good_does_not_keep_chats(chats, tmp_path, other_home, gone):
-    chats.say("a", "the walrus")
-    other_home()
-    (tmp_path / "other").rename(tmp_path / "away")
-    if gone == "deleted as a profile":
-        mark_named_profile_deleted(tmp_path / "other")
-    else:
-        (tmp_path / "other").mkdir()
-    chats.delete("a")
-    assert chats.rows("a") == 0 and chats.text_left() is None
+def test_a_home_renamed_by_hand_is_two_on_the_list_until_the_command(two, tmp_path):
+    """Nothing tells it from a copy of this home whose disk is not mounted."""
+    _external(two.file, tmp_path / "old-name")
+    two.chats.delete("a")
+    assert _messages(two.file) == 1 and "old-name" in two.chats.text_left()
+    assert _homes("--remove", str(tmp_path / "old-name")) == 0
+    housekeeping_settled_results()
+    assert _messages(two.file) == 0 and two.chats.text_left() is None
 
 
-@pytest.mark.parametrize("started", [True, False])
-@pytest.mark.parametrize("store", ["of today", "from before stores had an id"])
-def test_a_renamed_home_with_chats_is_not_taken_for_a_second_one(chats, tmp_path, monkeypatch, started, store):
-    """The home itself is moved, with its ``state.db``: here the old name gets this home's id."""
-    path, old_name = tmp_path / "file.db", tmp_path / "old-name"
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
-    chats.say("a", "x")
-    if store != "of today":
-        raw_holder(chats.store)._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key = 'store_instance_id'"))
-    _external(path, chats.home)
-    with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT length(home_id) FROM lcm_homes").fetchall() == [(36,)]
-        conn.execute("UPDATE lcm_homes SET home = ?", (str(old_name),))
-        conn.commit()
-    if started:
-        _again(chats.home, path)
-    chats.delete("a")
-    assert _messages(path) == 0 and chats.text_left() is None
+def test_a_profile_deleted_by_command_leaves_the_list_of_every_file_a_profile_uses(two, profile_commands):
+    """Also of a copy of its file: ``hermes profile create --clone-all`` makes one."""
+    _env(two.b, two.file)
+    _external(two.file, two.b, two.chats.home)
+    two.c.mkdir()
+    _external(two.c / "lcm.db", two.b, two.c)
+    profiles.delete_profile("b", yes=True)
+    assert homes_of(two.file) == {two.chats.home} and homes_of(two.c / "lcm.db") == {two.c}
+    two.chats.delete("a")
+    assert _messages(two.file) == 0 and two.chats.text_left() is None
 
 
-def test_a_copied_home_is_a_second_one_also_when_the_first_cannot_be_found(chats, tmp_path, monkeypatch):
-    path, other = tmp_path / "file.db", tmp_path / "other"
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
-    chats.say("a", "x")
-    _with_chat(other, "a")
-    uid = chats.store.state_meta.get("store_instance_id")
-    with open_persistence(profile_scope(home=other)) as store:
-        store.state_meta.set("store_instance_id", uid)
-    _external(path, other, chats.home)
-    other.rename(tmp_path / "unmounted")
-    third = chats.home / "profiles" / "third"  # so that the next start has a home to add
-    third.mkdir(parents=True)
-    (third / ".env").write_text(f"LCM_DATABASE_PATH={path}\n")
-    _again(chats.home, path)
-    chats.delete("a")
-    assert _messages(path) == 2 and "cannot be found" in chats.text_left()
+def test_a_profile_whose_delete_failed_stays_on_the_list(two, monkeypatch, profile_commands):
+    _env(two.b, two.file)
+    _external(two.file, two.b, two.chats.home)
+    monkeypatch.setattr(profiles, "_rmtree_with_retry", lambda *_a: (_ for _ in ()).throw(OSError("busy")))
+    with pytest.raises(Exception, match="busy"):
+        profiles.delete_profile("b", yes=True)
+    assert homes_of(two.file) == {two.chats.home, two.b}
 
 
-def test_the_list_of_homes_of_an_older_release_gets_the_ids(chats, tmp_path, monkeypatch):
-    path, other = tmp_path / "file.db", tmp_path / "other"
-    _with_chat(other, "a")
-    _external(path, other)
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("ALTER TABLE lcm_homes DROP COLUMN home_id")
-        conn.commit()
-    _again(other, path)
-    with closing(sqlite3.connect(path)) as conn:
-        assert [(home, len(home_id)) for home, home_id in conn.execute("SELECT home, home_id FROM lcm_homes")] == [(str(other), 36)]
+def test_a_profile_with_its_own_file_can_be_renamed_and_still_delete(two, monkeypatch, profile_commands):
+    monkeypatch.delenv("LCM_DATABASE_PATH")
+    _external(two.b / "lcm.db", two.b)
+    profiles.rename_profile("b", "c")
+    assert homes_of(two.c / "lcm.db") == {two.c}
 
 
-def test_a_profile_set_to_the_file_between_two_deletes_of_one_process_keeps_its_chat(chats):
-    profile = chats.home / "profiles" / "second"
-    profile.parent.mkdir()
-    _with_chat(profile, "a")
-    chats.say("a", "the walrus")
-    chats.say("first", "x")
-    chats.delete("first")
-    (profile / ".env").write_text(f"LCM_DATABASE_PATH={chats.home / 'lcm.db'}\n")
-    chats.delete("a")
-    assert chats.rows("first") == 0 and chats.rows("a") == 1 and f"is also used by {profile}" in chats.text_left()
+def test_a_profile_with_a_file_of_its_own_is_no_user_of_this_one(two):
+    _external(two.file, two.chats.home)
+    _env(two.b, two.away)
+    two.chats.delete("a")
+    assert _messages(two.file) == 0 and two.chats.text_left() is None
 
 
-def test_a_profile_whose_env_names_another_file_still_uses_the_one_its_link_leads_to(chats, tmp_path):
-    """A gateway of another profile does not read that ``.env`` setting: there the profile's file is ``<home>/lcm.db``."""
-    profile = chats.home / "profiles" / "second"
-    profile.parent.mkdir()
-    _with_chat(profile, "a")
-    (profile / "lcm.db").symlink_to(chats.home / "lcm.db")
-    (profile / ".env").write_text(f"LCM_DATABASE_PATH={tmp_path / 'else.db'}\n")
-    chats.say("a", "the walrus")
-    chats.delete("a")
-    assert chats.rows("a") == 1 and f"is also used by {profile}" in chats.text_left()
-
-
-def test_the_id_a_home_got_after_the_move_counts_not_the_missing_one_from_before(chats, tmp_path, monkeypatch):
-    old, new, other = tmp_path / "z.db", tmp_path / "a.db", tmp_path / "other"
-    _with_chat(other, "a")
-    _external(old, other, chats.home)
-    with closing(sqlite3.connect(old)) as conn:
-        conn.execute("UPDATE lcm_homes SET home_id = ''")
-        conn.commit()
-    old.rename(new)
-    _external(new, other)
-    other.rename(tmp_path / "unmounted")
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(new))
-    before = _messages(new)
-    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
-    chats.delete("a")
-    assert _messages(new) == before and "cannot be found" in chats.text_left()
-
-
-@pytest.mark.parametrize("started", [True, False])
-@pytest.mark.parametrize("first_home", ["is there", "is the one renamed", "was deleted as a profile"])
-def test_a_missing_home_is_the_renamed_one_only_when_no_other_home_has_its_id(chats, tmp_path, monkeypatch, first_home, started):
-    """Two homes on the list, one a copy of the other; then this home comes, with the same id, and one cannot be found."""
-    path, first, copy = tmp_path / "file.db", tmp_path / "first", tmp_path / "copy"
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
-    chats.say("a", "x")
-    for home in (first, copy):
-        _with_chat(home, "a" if home == copy else "b")
-        with open_persistence(profile_scope(home=home)) as store:
-            store.state_meta.set("store_instance_id", chats.store.state_meta.get("store_instance_id"))
-    _external(path, first, copy)
-    copy.rename(tmp_path / "unmounted")
-    if first_home != "is there":
-        first.rename(tmp_path / "gone")
-    if "deleted" in first_home:
-        mark_named_profile_deleted(first)
-    if started:
-        _again(chats.home, path)
-    before = _messages(path)
-    chats.delete("a")
-    if "deleted" in first_home:
-        assert _messages(path) == 0 and chats.text_left() is None
-    else:
-        assert _messages(path) == before and "cannot be found" in chats.text_left()
-
-
-def test_a_copy_of_a_file_that_was_moved_before_is_the_copys_own(chats, tmp_path, monkeypatch):
-    old, new, copy, other = (tmp_path / name for name in ("old.db", "new.db", "copy.db", "other"))
-    _with_chat(other, "a")
-    _external(old, other)
-    old.rename(new)
-    _external(new, other)
-    copy.write_bytes(new.read_bytes())
-    _external(copy, chats.home)
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(copy))
-    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
-    chats.delete("a")
-    assert _messages(copy) == 0 and chats.text_left() is None
-
-
-def test_the_id_from_before_the_move_stays_when_the_row_of_the_new_path_has_none(chats, tmp_path, monkeypatch):
-    old, new, other = tmp_path / "old.db", tmp_path / "new.db", tmp_path / "other"
-    _with_chat(other, "a")
-    _external(old, other)
-    old.rename(new)
-    with closing(sqlite3.connect(new)) as conn:  # the release before opened it there
-        conn.execute("INSERT INTO lcm_homes(home, store_path) VALUES(?, ?)", (str(other), str(new)))
-        conn.commit()
-    other.rename(tmp_path / "unmounted")
-    _external(new, chats.home)
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(new))
-    before = _messages(new)
-    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
-    chats.delete("a")
-    assert _messages(new) == before and "cannot be found" in chats.text_left()
+def test_doctor_clean_apply_takes_nothing_from_a_file_that_another_home_uses(two, monkeypatch):
+    monkeypatch.setenv("LCM_DOCTOR_CLEAN_APPLY_ENABLED", "true")
+    monkeypatch.setenv("LCM_IGNORE_SESSION_PATTERNS", "a")
+    _external(two.file, two.b, two.chats.home)
+    engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(two.chats.home))
+    try:
+        assert f"also used by {two.b}" in handle_lcm_command("doctor clean apply", engine) and _messages(two.file) == 2
+        assert _homes("--remove", str(two.b)) == 0
+        _env(two.b, two.file)
+        assert f"also used by {two.b}" in handle_lcm_command("doctor clean apply", engine) and _messages(two.file) == 2
+        (two.b / ".env").unlink()
+        assert _homes("--remove", str(two.b)) == 0
+        assert "messages_deleted: 2" in handle_lcm_command("doctor clean apply", engine) and _messages(two.file) == 0
+    finally:
+        engine.shutdown()

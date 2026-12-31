@@ -466,6 +466,8 @@ _FUNCTION_LOCAL_CONNECTIONS = {
     ("command.py", "_classify_schema_stamp"): "doctor read, closed before return",
     ("command.py", "_doctor_repair_schema_stamp_apply_text"): "doctor repair, closed before return",
     ("command.py", "_embedding_read_connection"): "context-managed read handle for one doctor command",
+    ("homes.py", "_take_off"): "one write of a command, closed before return",
+    ("homes.py", "run"): "read of `hermes lcm homes`, closed before return",
     ("db_bootstrap.py", "verify_temporal_rollup_schema"): "in-memory scratch DB",
     ("db_bootstrap.py", "_expected_assertion_schema_contract"): "in-memory scratch DB",
     ("db_bootstrap.py", "_run_background_integrity_scan"): "owned by the one background scan thread",

@@ -241,8 +241,7 @@ class SummaryDAG:
             CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
             -- The homes that use this file, and under which path (``homes.py``).
             CREATE TABLE IF NOT EXISTS lcm_homes (
-                home TEXT NOT NULL, store_path TEXT NOT NULL, home_id TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (home, store_path)) WITHOUT ROWID;
+                home TEXT NOT NULL, store_path TEXT NOT NULL, PRIMARY KEY (home, store_path)) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -252,8 +251,6 @@ class SummaryDAG:
         repair = ensure_external_content_fts(conn, index)
         migrate_once(conn)
         self._ensure_source_window_columns()
-        add_column_if_missing(conn, {row[1] for row in conn.execute("PRAGMA table_info(lcm_homes)")}, "home_id",
-                              "ALTER TABLE lcm_homes ADD COLUMN home_id TEXT NOT NULL DEFAULT ''")
         conn.commit()
         opening.finish(index, repair)
         ensure_lcm_file_permissions(self.db_path)
@@ -292,8 +289,8 @@ class SummaryDAG:
             homes.note(self._conn, self.db_path, hermes_home)
 
     @staticmethod
-    def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
-        return homes.others(conn, db_path, hermes_home)
+    def other_homes(conn: sqlite3.Connection, hermes_home: str) -> list[str]:
+        return homes.others(conn, hermes_home)
 
     # -- Write --------------------------------------------------------------
 

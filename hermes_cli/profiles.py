@@ -19,10 +19,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.file_safety import HOME_CREDENTIAL_DIRS
 from hermes_cli.archive_safe import (
     archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz, write_staged_archive_file)
-from hermes_cli import config_backend as _config_backend, projects_db
-from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
+from hermes_cli import projects_db
+from hermes_cli.profiles_config import _migrate_profile_config_if_outdated, _refuse_rename_without_file_tooling
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, is_import_staging, is_proxy_token_path, provider_plugin_snapshot_dir
-from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
+from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, leaves_context_stores, record_delete_finished, wait_profile_unowned
 from hermes_cli.profiles_export_scrub import (
     GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
     scrub_export_secrets as _scrub_export_secrets, stage_export_tree)
@@ -1777,8 +1777,10 @@ def delete_profile(name: str, yes: bool = False) -> Path:
         # a live runtime owns (its writers would recreate the tree under the tombstone).
         if not wait_profile_unowned(profile_dir):
             raise RuntimeError("a running gateway still owns this profile; retry the delete once it settles")
+        leaves = leaves_context_stores(profile_dir)
         _rmtree_with_retry(profile_dir, _rmtree_make_writable)
         record_delete_finished(profile_dir)
+        leaves("")
         print(f"✓ Removed {profile_dir}")
         projects_db.try_detach_profile(canon)
     except Exception as e:
@@ -2245,17 +2247,6 @@ def import_profile(archive_path: str, name: Optional[str] = None) -> Path:
 
 # Rename
 
-def _refuse_rename_without_file_tooling(old_canon: str) -> None:
-    """A remote config backend keys each profile's settings by its canonical name, and the plane
-    has no rename: renaming the local home would leave the settings under the old name and read
-    another (possibly populated) level under the new one. Refused before any side effect."""
-    backend = _config_backend.get_config_backend()
-    if not backend.supports_file_tooling():
-        raise ValueError(
-            f"Cannot rename profile '{old_canon}': its config lives in the {backend.name!r} config "
-            "backend under that name, and renaming it there is not supported. Nothing was changed.")
-
-
 def rename_profile(old_name: str, new_name: str) -> Path:
     """Rename a profile: directory, wrapper script, service, active_profile. The default
     profile's home IS the installation root, so "renaming" it sets a presentation-only
@@ -2305,6 +2296,7 @@ def rename_profile(old_name: str, new_name: str) -> Path:
         shutdown_mcp_servers(scope=hermes_home_key(old_dir))
         if live_mux and not wait_profile_unowned(old_dir):  # same owner wait as delete_profile
             raise RuntimeError("a running gateway still owns this profile; retry the rename once it settles")
+        leaves = leaves_context_stores(old_dir)
         publish_staging(old_dir, new_dir, lambda: _profile_exists_error(new_canon, new_dir))  # a racing publish wins
         renamed = True
     finally:
@@ -2322,6 +2314,7 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             if service_removed:
                 print(f"⚠ The gateway service was removed. Reinstall it with: hermes -p {old_canon} gateway install")
     print(f"✓ Renamed {old_dir.name} → {new_dir.name}")
+    leaves(str(new_dir))
 
     projects_db.try_rename_profile_agents(old_canon, new_canon)
 

@@ -52,6 +52,7 @@ from .presets import (
 )
 from .fts_index import ExternalContentFtsSpec
 from .deep_check import HOW_TO_CHECK, ask_before_a_copy, doctor_row
+from .homes import refused_while_shared
 from .fts_integrity import check_for_repair, index_note, repair_apply_lines, repair_state
 from .maintenance import backup_database, rotate_backup_database
 from .assertion_rebuild import rebuild_assertions
@@ -1978,15 +1979,13 @@ def _doctor_clean_apply_text(engine) -> str:
             "note: cleanup apply aborted before any rows were deleted",
         ])
 
+    engine._dag.note_home("")  # a profile can be set to the file since this engine started
+    if denied := refused_while_shared(engine):  # fork, t_6d18b34f
+        return denied
     candidates = scan["candidates"]
     if not candidates:
-        return "\n".join([
-            "LCM doctor clean apply",
-            "status: ok",
-            "candidate_sessions: 0",
-            "result: no safe cleanup candidates detected",
-            "note: nothing was deleted",
-        ])
+        return "\n".join(["LCM doctor clean apply", "status: ok", "candidate_sessions: 0",
+                          "result: no safe cleanup candidates detected", "note: nothing was deleted"])
 
     backup = backup_database(engine)
     if not backup["ok"]:
@@ -2000,7 +1999,7 @@ def _doctor_clean_apply_text(engine) -> str:
 
     session_ids = {item["session_id"] for item in candidates}
     try:
-        deleted = _delete_clean_candidates_atomically(engine, session_ids)
+        deleted = _delete_clean_candidates_atomically(engine, session_ids, still_deleted=lambda ids: set() if refused_while_shared(engine) else set(ids))
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor clean apply",

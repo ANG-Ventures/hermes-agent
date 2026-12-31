@@ -29,6 +29,11 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
         description="Read a copy of this profile's lcm.db, print pass, fail or unchecked for each search index, and "
                     "keep the result for /lcm doctor. Refuses a live database.")
     check.add_argument("file", type=Path, metavar="FILE", help="The copy, for example last night's backup")
+    homes = commands.add_parser(
+        "homes", help="List the homes that use this lcm.db, or take one off the list",
+        description="A chat stays in lcm.db while another home on this list has it too, or cannot be asked. Prints the list. "
+                    "With --remove, takes off a home that no longer uses the file: deleted, moved or renamed by hand.")
+    homes.add_argument("--remove", metavar="HOME", help="Take this home off the list, as the list shows it")
 
 
 def lcm_command(args: argparse.Namespace) -> int:
@@ -37,5 +42,9 @@ def lcm_command(args: argparse.Namespace) -> int:
     if args.lcm_command == "check-copy":
         from .deep_check import run as check_copy
         return check_copy(Path(get_hermes_home()), args.file)
+    if args.lcm_command == "homes":
+        from . import _store_path
+        from .homes import run as homes
+        return homes(Path(get_hermes_home()), _store_path(str(get_hermes_home())), args.remove)
     from .bind_stored import run
     return run(Path(get_hermes_home()), session_id=args.session, every=args.all, apply=args.apply)

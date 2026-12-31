@@ -106,6 +106,9 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     the homes that opened the file, and `forget_sessions` keeps a chat that another of them has too. dag.py
     `delete_messages_in_steps` takes the messages out in writes of 0.1 s before `_delete_clean_candidates_atomically`.
     dag.py `trim_deleted_messages` drops the ids in lcm_deleted_messages that no summary names.
+    The list of homes (t_6d18b34f, 2026-12-31): homes.py (fork-only) also puts profiles on it that are set to the file. Only
+    `hermes profile delete`/`rename` (`home_leaves` in __init__.py) and cli.py `hermes lcm homes --remove` take one off.
+    command.py `doctor clean apply` is denied while another home is on it.
     Canary: tests/context_engine/test_lcm_delete_owed.py.
     The search indexes (t_96bc3f1e, 2026-12-30): index_pass.py (fork-only) merges them once a week at most, so that the
     words of deleted chats leave them; dag.py `note_deleted_messages` and `stage_delete_session_scope` mark it due.

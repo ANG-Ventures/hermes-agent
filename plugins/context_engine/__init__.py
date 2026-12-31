@@ -182,6 +182,18 @@ def clear_index(budget_s: float) -> None:
         clear(str(get_hermes_home()), budget_s)
 
 
+def home_leaves(home: str) -> Callable[..., None]:
+    """For a profile that the user deletes or renames. Call it while the folder is there, and what it returns when the folder
+    is gone, with the new folder of a renamed one: each bundled engine's ``home_leaves(home)`` then takes the home off its
+    list of who uses a store. Nothing else does, so a home whose folder is only missing keeps its chats there."""
+    gone = [leaves(home) for leaves in _bundled_functions("home_leaves")]
+
+    def tell(new_home: str = "") -> None:
+        for one in gone:
+            one(new_home)
+    return tell
+
+
 def _bundled_functions(name: str) -> Iterator[Callable]:
     for engine_dir in _loader.iter_plugin_dirs(_CONTEXT_ENGINE_PLUGINS_DIR):
         with _LOAD_LOCK:

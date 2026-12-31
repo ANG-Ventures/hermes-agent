@@ -1,12 +1,16 @@
-"""Profile directory removal: wait out the live owner, then rmtree with a short retry."""
+"""Profile directory removal: wait out the live owner, then rmtree with a short retry. And who is told that it is gone."""
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import time
+from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 # A multiplexer answers a delete's rescan ``pending`` after 5 s and keeps tearing the profile down;
 # its gateway.lock reservation is released last, once the profile's writers are gone.
@@ -139,3 +143,21 @@ def _rmtree_with_retry(profile_dir: Path, onexc_handler) -> None:
                 time.sleep(0.3 * (attempt + 1))
     if last_exc is not None:
         raise last_exc
+
+
+def leaves_context_stores(profile_dir: Path) -> Callable[[str], None]:
+    """What to call once *profile_dir* is gone, with its new place or "": the context engine then stops keeping deleted chats
+    for it in a store that profiles share. Best-effort: a profile that stays on that list only keeps text longer."""
+    from plugins.context_engine import home_leaves
+    try:
+        tell = home_leaves(str(profile_dir))
+    except Exception as exc:  # health: allow BLE001 -- never blocks the delete or rename
+        logger.warning("context engine: %s stays on the lists of who uses a store: %s", profile_dir, exc)
+        return lambda _now: None
+
+    def left(now: str) -> None:
+        try:
+            tell(now)
+        except Exception as exc:  # health: allow BLE001 -- the folder is gone; the rest of the verb goes on
+            logger.warning("context engine: %s stays on the lists of who uses a store: %s", profile_dir, exc)
+    return left

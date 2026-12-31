@@ -1390,6 +1390,7 @@ hermes cloud transfer --replace --new my-agent --yes
 ```bash
 hermes lcm bind-stored [--session ID | --all] [--apply]
 hermes lcm check-copy FILE
+hermes lcm homes [--remove HOME]
 ```
 
 Available when `context.engine` is `lcm`.
@@ -1426,6 +1427,18 @@ have). An unproven message is never guessed at.
 | `--session ID` | Only this session, also if a resume would search it. |
 | `--all` | Also the sessions whose next resume would search them. |
 | `--apply` | Write the ids. Without it the store is opened read-only. Back up `lcm.db` first. |
+
+`homes` lists the homes that use this profile's `lcm.db`, one per line, with `this home` or `cannot be found` behind it. A chat
+you delete stays in the file while another home on the list has it too or cannot be asked
+([deleting sessions](../user-guide/sessions.mdx)). `--remove HOME` takes a home off the list, by the name the list shows. Use it for
+a home that you renamed, moved or removed by hand, not for one whose disk is only not mounted. A home that still uses the file
+comes back at its next start, and a profile whose settings name the file at the next delete.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | that home is not on the list; nothing was changed |
+| 2 | `lcm.db` could not be read or written |
 
 ## `hermes logs`
 

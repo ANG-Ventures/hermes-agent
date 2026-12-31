@@ -1,9 +1,10 @@
-"""Migrate a new profile's copied config document (``hermes_cli.profiles`` creation helper)."""
+"""Migrate a new profile's copied config document (``hermes_cli.profiles`` creation helper), and refuse a rename its backend cannot follow."""
 
 from __future__ import annotations
 
 import contextlib
 from pathlib import Path
+from hermes_cli import config_backend as _config_backend
 from hermes_cli.config_backend import config_exists, supports_file_tooling
 
 
@@ -44,3 +45,13 @@ def _migrate_profile_config_if_outdated(profile_dir: Path) -> None:
         finally:
             reset_hermes_home_override(token)
 
+
+def _refuse_rename_without_file_tooling(old_canon: str) -> None:
+    """A remote config backend keys each profile's settings by its canonical name, and the plane
+    has no rename: renaming the local home would leave the settings under the old name and read
+    another (possibly populated) level under the new one. Refused before any side effect."""
+    backend = _config_backend.get_config_backend()
+    if not backend.supports_file_tooling():
+        raise ValueError(
+            f"Cannot rename profile '{old_canon}': its config lives in the {backend.name!r} config "
+            "backend under that name, and renaming it there is not supported. Nothing was changed.")

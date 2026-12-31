@@ -9,6 +9,7 @@ Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 import json
 import logging
 import os
+import shlex
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -351,6 +352,12 @@ def _store_path(hermes_home: str, config=None) -> Path:
     return Path((config or LCMConfig.from_env()).database_path_for(hermes_home) or Path(hermes_home) / "lcm.db")
 
 
+def home_leaves(home: str):
+    """Call it before a profile is deleted or renamed, and what it returns afterwards: see ``homes.leaving``."""
+    from .homes import leaving
+    return leaving(home)
+
+
 def held_sessions(session_ids, hermes_home: str) -> set[str]:
     """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of. None while the archive may be another profile's: dropping a chat there is for the
     user to ask, not for a weekly look."""
@@ -399,8 +406,12 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
             """Without the ids another home has a chat of. Asked under the write lock, which that home's first engine
             needs before it can store a message."""
             gone = set(still_deleted(asked))
-            for home in engine._dag.other_homes(conn, store_path, hermes_home):
-                kept = gone - still_deleted(gone, home) if gone else set()
+            for home in engine._dag.other_homes(conn, hermes_home) if gone else ():
+                try:
+                    kept = gone - still_deleted(gone, home)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{exc}. If it never ran, start it once; if it no longer uses {store_path}: "
+                                       f"`hermes lcm homes --remove {shlex.quote(home)}`") from exc
                 held.update(dict.fromkeys(kept, home))
                 gone -= kept
             return gone
