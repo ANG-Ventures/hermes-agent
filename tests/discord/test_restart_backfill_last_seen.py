@@ -189,32 +189,148 @@ async def test_a_guild_chat_with_nothing_new_costs_no_request_unless_it_was_in_u
 @pytest.mark.asyncio
 async def test_the_gap_stays_open_before_an_admitted_message_until_the_transcript_holds_it(home):
     adapter, store, db = _build_adapter_with_store(home)
-    chat = _Chat(987108)
+    chat, later = _Chat(987108), _Chat(987120, name="later")
     session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
     adapter._restart_recovery.note_message(chat.say(_id(3600), "seen"))
     append_row(db, session_id, role="user", content="seen", platform_message_id=str(_id_of(chat, "seen")))
-    refused = chat.say(_id(50), "not for the bot")
-    admitted = chat.say(_id(40), "for the bot")
+    refused = chat.say(_id(3000), "not for the bot")
+    admitted = chat.say(_id(2990), "for the bot")
 
     async def dispatch(msg):
         adapter._dispatched.append(msg)
         return msg is admitted
     adapter._dispatch_incoming_message = dispatch
     state = _restarted(adapter)
-    _client(adapter, [chat])
-    sweep = restart_backfill_sweep._Sweep(adapter, generation=state.open_chats()[0])
+    _client(adapter, [chat, later])
 
-    await restart_backfill_sweep._read_forward(sweep, chat, state.open_chats()[2][0][1]["g"])
+    await adapter._backfill_missed_messages()
 
     [(chat_id, entry)] = state.open_chats()[2]
     assert (chat_id, entry["g"], entry["c"]) == (str(chat.id), refused.id, admitted.id)
 
-    restart_backfill_sweep.confirm_landed(sweep)
-    assert state.open_chats()[2], "not in the transcript yet: a kill now must find it again"
+    # Killed before the turn was stored, and started again long after another chat was heard: nothing in the
+    # chat is newer than its last seen message, and it is read all the same.
+    state.note_message(later.say(_id(60), "another chat, much later"))
+    state = _restarted(adapter)
+    await adapter._backfill_missed_messages()
+    assert [m.content for m in adapter._dispatched].count("for the bot") == 2
+    assert str(chat.id) in dict(state.open_chats()[2])
 
     append_row(db, session_id, role="user", content="for the bot", platform_message_id=str(admitted.id))
-    restart_backfill_sweep.confirm_landed(sweep)
-    assert state.open_chats()[2] == [] and not sweep.in_flight
+    state = _restarted(adapter)
+    await adapter._backfill_missed_messages()
+    assert str(chat.id) not in dict(state.open_chats()[2])
+
+
+@pytest.mark.asyncio
+async def test_a_chat_last_heard_long_before_the_gateway_stopped_is_read_from_its_last_message_on(home):
+    """A typed command is in no transcript, so re-reading it runs it again: no margin where nothing is unstored."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    quiet_dm, lone_dm, busy = _Chat(987121, dm_with=PERSON), _Chat(987122, dm_with=_FakeAuthor(33333, "eve")), _Chat(987123)
+    state = adapter._restart_recovery
+    quiet_dm.say(_id(7300), "/new")
+    state.note_message(quiet_dm.say(_id(7200), "two hours before the gateway stopped"))
+    state.note_message(busy.say(_id(10), "heard just before it stopped"))
+    quiet_dm.say(_id(4), "typed while the gateway was down")
+    state = _restarted(adapter)
+    _client(adapter, [busy], dms=[quiet_dm, lone_dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert [m.content for m in adapter._dispatched if m.channel is quiet_dm] == ["typed while the gateway was down"]
+
+    # The only chat of a gateway: no later message says the process lived on, its own clock does.
+    lone_dm.say(_id(100), "/new")
+    last = lone_dm.say(_id(90), "the last message heard anywhere")
+    state.note_message(last)
+    state.note_stored(last.id)  # what the timer set by note_message calls after the margin
+    _restarted(adapter)
+    await adapter._backfill_missed_messages()
+    assert [m.content for m in adapter._dispatched if m.channel is lone_dm] == []
+
+
+@pytest.mark.asyncio
+async def test_a_chat_first_heard_live_after_the_restart_still_has_its_earlier_messages_read(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    known, early, during = _Chat(987124), _Chat(987125, name="early"), _Chat(987126, name="during")
+    adapter._restart_recovery.note_message(known.say(_id(900), "the last message seen anywhere"))
+    for chat in (early, during):
+        chat.say(_id(600), f"typed in {chat.name} while the gateway was down")
+    known.say(_id(500), "typed while the gateway was down")
+    state = _restarted(adapter)
+    _client(adapter, [known, early, during])
+    state.note_message(early.say(_id(1), "live, before the sweep began"))
+    read = known.history
+
+    def history(**kwargs):  # Discord delivers a live message while the sweep reads another chat
+        state.note_message(during.say(_id(0), "live, while the sweep ran"))
+        return read(**kwargs)
+    known.history = history
+
+    await adapter._backfill_missed_messages()
+
+    assert {"typed in early while the gateway was down", "typed in during while the gateway was down"} <= set(_texts(adapter))
+    assert state.open_chats()[1] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_thread_archived_again_while_the_gateway_was_away_is_looked_at_after_an_hour_only(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    thread, other = _Chat(987127, name="thread"), _Chat(987128)
+    state = adapter._restart_recovery
+    state.note_message(thread.say(_id(86400), "seen a day before"))
+    state.note_message(other.say(_id(1800), "the last message seen anywhere"))
+    thread.say(_id(1700), "typed while the gateway was down")
+    state = _restarted(adapter)
+    _client(adapter, [other], dms=[thread])  # not in the cache: only fetch_channel gives it
+    fetched = []
+    fetch = adapter._client.fetch_channel
+
+    async def fetch_channel(chat_id):
+        fetched.append(int(chat_id))
+        return await fetch(chat_id)
+    adapter._client.fetch_channel = fetch_channel
+
+    await restart_backfill_sweep.run(adapter, now=time.time())
+    def in_thread():
+        return [m.content for m in adapter._dispatched if m.channel is thread]
+    assert fetched == [] and in_thread() == [], "away half an hour: a thread written to is still active"
+
+    state.open_gaps(time.time())
+    await restart_backfill_sweep.run(adapter, now=time.time() + 3600)
+    assert fetched == [thread.id] and in_thread() == ["typed while the gateway was down"]
+
+
+@pytest.mark.asyncio
+async def test_the_first_message_ever_is_found_when_it_came_while_the_gateway_was_down(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    newcomer = _FakeAuthor(22222, "bob")
+    first_dm, old = _Chat(987129, dm_with=newcomer), _Chat(987130)
+    old.say(_id(86400), "from before the gateway was ever connected")
+    adapter._restart_recovery.open_gaps(time.time() - 600)  # connected once; no message came
+    assert adapter._restart_recovery.open_chats()[1] == 0, "nothing from before the first connection is read"
+    first_dm.say(_id(30), "first message from this person", author=newcomer)
+    _restarted(adapter)
+    _client(adapter, [old], dms=[first_dm])
+    adapter._allowed_user_ids = {str(newcomer.id)}
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["first message from this person"] and old.reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_channel_of_the_older_map_that_is_ignored_now_is_not_read(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987131)
+    chat.say(_id(30), "typed while the gateway was down")
+    adapter._restart_recovery.mark_channel_active(str(chat.id))
+    _client(adapter, [chat])
+    adapter._get_ignored_channels = lambda: {str(chat.id)}
+
+    await adapter._backfill_missed_messages()
+
+    assert chat.reads == [] and _texts(adapter) == []
 
 
 @pytest.mark.asyncio
@@ -226,7 +342,7 @@ async def test_a_new_discord_session_reopens_every_chat_just_before_its_last_see
     state.note_message(seen)
     assert state.open_chats()[2] == []
 
-    state.open_gaps()
+    state.open_gaps(time.time())
 
     generation, floor, [(chat_id, entry)] = state.open_chats()
     assert (chat_id, entry["g"], floor) == (str(chat.id), seen.id - (SEEN_MARGIN_MS << 22), entry["g"])
@@ -270,7 +386,8 @@ async def test_a_chat_discord_no_longer_lets_the_bot_read_is_closed_and_a_failed
 def test_an_open_gap_survives_when_the_entries_are_bounded(home):
     state = _DiscordRestartRecoveryState(persist_interval_s=0.0)
     state.note_seen(1, _id(9000))
-    state.open_gaps()
+    state.open_gaps(time.time())
+    state.close_floor(state.open_chats()[0])  # the sweep is over: a chat heard from here on has no gap
     for n in range(state._MAX_SEEN + 5):
         state.note_seen(1000 + n, _id(60, n))
     assert "1" in state.seen_chat_ids() and len(state.seen_chat_ids()) == state._MAX_SEEN

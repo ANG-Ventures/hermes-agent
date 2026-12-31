@@ -1620,7 +1620,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if adapter_self._restart_backfill_task and not adapter_self._restart_backfill_task.done():
                     adapter_self._restart_backfill_task.cancel()
                 adapter_self._restart_backfill_task = asyncio.create_task(
-                    adapter_self._backfill_missed_messages(confirm=True)
+                    adapter_self._backfill_missed_messages()
                 )
 
             @self._client.event
@@ -6038,14 +6038,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return None
         return entry.session_id if entry is not None else None
 
-    async def _backfill_missed_messages(self, *, confirm: bool = False) -> None:
+    async def _backfill_missed_messages(self) -> None:
         """Recover Discord messages typed while this gateway was not listening, re-injecting each exactly once
         via the normal auth path. Runs as a background task on every (re)connect: ``restart_backfill_sweep``.
 
         Correctness rests on the session transcript as the single durable authority (INV-1): a fetched message
         is re-injected iff it is NOT already persisted.
         """
-        await restart_backfill_sweep.run(self, now=time.time(), confirm=confirm)
+        await restart_backfill_sweep.run(self, now=time.time())
 
     def _history_message_is_conversational(
         self, msg: Any, *, include_other_bots: bool = False
