@@ -157,6 +157,16 @@ def _board_slug(board):
     return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
 
 
+def local_owner_checkpoint(profile, snapshot, *, seed=False):
+    """A scanner's profile-wide cursor belongs here, never on a remote board."""
+    from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
+
+    if coordinator.away() is not None:
+        return False, None
+    with kb.pin_first_board_resolution(), db.connect_closing(board="default") as conn, kb.write_txn(conn):
+        return True, _checkpoint(conn, profile, "owner", snapshot, seed=seed)
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -188,8 +198,6 @@ def gateway_op(action, board=None, **args):
             home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
             return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
-        if action == "owner_checkpoint":
-            return _checkpoint(conn, args["profile"], "owner", args["snapshot"], seed=args.get("seed", False))
         if action == "boom_write":
             return _boom_write(conn, **args)
         if action == "identity":
@@ -200,10 +208,21 @@ def gateway_op(action, board=None, **args):
             return _save_pending(conn, **args)
         if action == "owner":
             if checkpoint := args.pop("checkpoint", None):
-                _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
+                try:
+                    _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
+                except sqlite3.Error:
+                    _log.warning("owner checkpoint unavailable during claim", exc_info=True)
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
+            if profile := args.pop("outcome_profile", None):
+                claims = {}
+                for eid, _ in args["events"]:
+                    result = _boom_read(conn, profile=profile, event=[args["task_id"], eid])
+                    for _, _, _, detail in result[1] if result else ():
+                        if claim_data := detail.get("claim"):
+                            claims[str(eid)] = claim_data.get("outcome")
+                return _take(conn, action, **args), claims
         if action in ("owner", "take"):
             return _take(conn, action, **args)
         if action == "release":

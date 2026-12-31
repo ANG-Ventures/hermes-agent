@@ -865,15 +865,26 @@ class WakeState:
 
         if self.checkpoint_profile == profile:
             return
+        self.checkpoint_profile = None
+        try:
+            self._prepare_local_checkpoint(kanban_wakes, profile)
+        except Exception:
+            logger.warning("owner checkpoint unavailable; keeping file state", exc_info=True)
+
+    def _prepare_local_checkpoint(self, kanban_wakes, profile):
         snapshot = self._serialize()
-        previous = kanban_wakes.gateway_op("owner_checkpoint", "default", profile=profile, snapshot=snapshot, seed=True)
+        local, previous = kanban_wakes.local_owner_checkpoint(profile, snapshot, seed=True)
+        if not local:
+            return
         if previous is None:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
         elif self._persisted is None or getattr(self, "_row_mirror", False):
             self._restore(json.loads(previous))
         elif previous != snapshot:
             # An intervening off/shadow writer owns the new scan position.
-            kanban_wakes.gateway_op("owner_checkpoint", "default", profile=profile, snapshot=snapshot)
+            local, _ = kanban_wakes.local_owner_checkpoint(profile, snapshot)
+            if not local:
+                return
         self.checkpoint_profile = profile
 
     def _restore(self, raw):
@@ -921,7 +932,13 @@ class WakeState:
             return
         if self.checkpoint_profile:
             from hermes_cli import kanban_wakes
-            kanban_wakes.gateway_op("owner_checkpoint", "default", profile=self.checkpoint_profile, snapshot=snapshot)
+            try:
+                local, _ = kanban_wakes.local_owner_checkpoint(self.checkpoint_profile, snapshot)
+            except Exception:
+                logger.warning("owner checkpoint unavailable; writing file only", exc_info=True)
+                local = False
+            if not local:
+                self.checkpoint_profile = None
         # A failed write (including a directory fsync after rename) cannot seed a cache hit.
         self._persisted = None
         tmp = None
@@ -949,6 +966,7 @@ class WakeState:
                     os.unlink(tmp)
             return
         self._persisted = snapshot
+        self._row_mirror = bool(self.checkpoint_profile)
 
 
 def state_path() -> Path:
@@ -1467,7 +1485,7 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, protected=(), checkpoint=None):
+def take_owner(runner, entry, board, task_id, events, protected=(), checkpoint=None, *, with_outcomes=False):
     """Use the actual destination, including deadman reroutes and #alerts redirects. ``protected``: ids of events
     that are news to the owner even where the notifier dropped them as its own echo."""
     from gateway.kanban_watchers_notifier import claimant_id
@@ -1476,9 +1494,19 @@ def take_owner(runner, entry, board, task_id, events, protected=(), checkpoint=N
     cid = conversations.of_key(entry.session_key, profile=owner_profile_of(runner, entry))
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
-    return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), protected=list(protected),
-                                   **({"checkpoint": checkpoint} if checkpoint else {}))
+    options = {"checkpoint": checkpoint} if checkpoint else {}
+    if with_outcomes:
+        from gateway import kanban_boomerang_wake as bw
+        state = bw.BoomerangWakeState()
+        # With no legacy file to import, read claims in the existing owner RPC.
+        if not state.path.exists():
+            options["outcome_profile"] = state.profile
+    result = kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
+                                     events=events, boot_id=claimant_id(), protected=list(protected), **options)
+    if "outcome_profile" in options:
+        result, claims = result
+        return result, {int(k): v for k, v in claims.items()}
+    return (result, None) if with_outcomes else result
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1842,13 +1870,16 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     from gateway import kanban_boomerang_wake as _ah
 
     refs = []
+    outcomes = None
     if mode != "off":
         try:
             protected = [i["event_id"] for i in items if i.get("trigger") in _ns.NEVER_SUPPRESS_TRIGGERS]
-            checkpoint = (state.checkpoint_profile, state._serialize()) if mode == "on" else None
+            checkpoint = (state.checkpoint_profile, state._serialize()) if state.checkpoint_profile else None
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items], protected,
-                                           **({"checkpoint": checkpoint} if checkpoint else {}))
+                                           checkpoint=checkpoint, with_outcomes=mode == "on")
+            if mode == "on":
+                held, outcomes = held
         except Exception as exc:
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
@@ -1868,7 +1899,8 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
         refs = list((held or {}).values())
     if items:
         before = items
-        items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
+        items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on,
+                                             claims=outcomes)
         _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
         if refs:
             keep = {str(i["event_id"]) for i in items}

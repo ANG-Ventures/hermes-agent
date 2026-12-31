@@ -118,6 +118,25 @@ def test_retained_without_file(request):
     assert bw.BoomerangWakeState().dead_letters()["report"]["turn"] == "undelivered"
 
 
+def test_off_write_supersedes_row_mirror_without_restart(request):
+    from gateway import kanban_owner_wake as owner
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    state.cursors["default"] = 42
+    state.write_owner_wake_state(10)
+    for mode in ("off", "shadow"):
+        switch(board.home, owed_wakes=mode)
+        state = owner.runner_state(board.runner())
+        state.cursors["default"] += 8
+        state.write_owner_wake_state(11)
+        switch(board.home, owed_wakes="on")
+        state.prepare_checkpoint("default")
+        assert state.cursors == {"default": 50 if mode == "off" else 58}
+
+
 def test_checkpoint_import(request, caplog):
     import logging
     from gateway import kanban_owner_wake as owner
