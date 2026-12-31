@@ -259,7 +259,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   was found. In the order you named the roots, each chain finishes before the next starts. Each runs oldest
   first, including explicitly named predecessors. Shared IDs run once. A live inferred link stops the batch
   without an error: the result and ledger say `kept_live`. After any non-erasure the rest are `skipped`
-  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`. Proof on Aegis, with
+  made-up text that it erases again: `MEM0_AGENT_ID=aegis python -m plugins.memory.mem0.aegis_probe --apply-aegis --chain`.
 - **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
   must match the operation, target, agent, roles and ordered ID/version pairs. You may repeat the same roots in
   any order: the token retains their original order, and only the preview order can run. A changed selection
