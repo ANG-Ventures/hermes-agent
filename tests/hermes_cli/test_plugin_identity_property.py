@@ -175,7 +175,7 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
     import hermes_constants
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
-    from hermes_cli import plugins_discovery
+    from hermes_cli import plugins_cmd, plugins_discovery
     from hermes_cli.left_core_migration import LEFT_CORE
     from hermes_cli.plugin_catalog import entry_from_mapping
     from hermes_cli.plugin_identity import one_bundled_walk
@@ -194,6 +194,19 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
         return real_scan(directory, source, prefix=prefix, depth=depth, skip_names=skip_names)
 
     monkeypatch.setattr(plugins_discovery, "scan_directory", _cached_bundled_scan)
+    real_level = plugins_cmd._scan_level
+
+    def _cached_bundled_level(base, source, skip_names, prefix, depth, *found):
+        """``hermes plugins`` reads the bundled tree first, into empty maps: one read serves every case."""
+        if source != "bundled" or depth or base != bundled_root:
+            return real_level(base, source, skip_names, prefix, depth, *found)
+        if "level" not in _bundled_manifest_cache:
+            _bundled_manifest_cache["level"] = ({}, {}, {})
+            real_level(base, source, skip_names, prefix, depth, *_bundled_manifest_cache["level"])
+        for into, kept in zip(found, _bundled_manifest_cache["level"], strict=True):
+            into.update(kept)
+
+    monkeypatch.setattr(plugins_cmd, "_scan_level", _cached_bundled_level)
 
     row = next((f for f in LEFT_CORE if f.plugin == plugin), None)
     entry = entry_from_mapping({"name": plugin, "repo": "https://github.com/NousResearch/hermes-official-plugins",
