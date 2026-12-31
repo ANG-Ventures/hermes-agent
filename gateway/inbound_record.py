@@ -492,6 +492,12 @@ def mark_merged(target: Any, *others: Any) -> None:
     ``_said`` is that of the batch. Rebinds a fresh ``metadata`` dict, so a shallow copy's source
     event keeps its own record."""
     target._written = written.merged(target, others)
+    if others:
+        # The turn's row will carry one message id. An adapter that reads its chats again after a restart (Discord)
+        # asks here which other messages the turn stands for, or it finds them in no row and runs them again.
+        ids = [mid for e in (target, *others) for mid in (
+            getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
+        target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
