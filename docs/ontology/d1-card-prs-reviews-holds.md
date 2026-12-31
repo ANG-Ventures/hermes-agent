@@ -730,7 +730,7 @@ Measured spans. A slice that finds another live caller keeps that function and s
 | 1 | VH prism_soft_gate.py | 57 | `pr_cards`, `header_cards`, `rebind_own_keys` |
 | 1 | VH lib/line_owner.py | 59 | `_binding`, `_candidates`, `_rank` |
 | 1 | VH session-overview.py | 60 | `card_own_claims`, `card_pr_refs`, `pr_cards` |
-| 2 | VA hermes_cli/kanban_db.py | 157 | `_review_cycle_scan`, `_review_swaps`, `_REVIEW_EXIT_KINDS`, `_REVIEW_RESUME_KINDS`, `_latest_review_provenance`, `_review_handoff_implementer`, `_retry_status_for_run`, `_resume_status_from_events`, `_review_coverage_payload`, `_latest_review_coverage` |
+| 2 | VA hermes_cli/kanban_db.py | 157 | `_review_cycle_scan`, `_reviews_the_cycle`, `_REVIEW_EXIT_KINDS`, `_REVIEW_RESUME_KINDS`, `_latest_review_provenance`, `_review_handoff_implementer`, `_retry_status_for_run`, `_resume_status_from_events`, `_review_coverage_payload`, `_latest_review_coverage` |
 | 2 | VA hermes_cli/kanban_lifecycle_repair.py | 26 | `plan` |
 | 2 | VH review_of_record.py | 54 | `prose_index`, `parse` |
 | 2 | VH lib/operator_verdict.py | 64 | `coverage_verdict`, `close_verdict` |

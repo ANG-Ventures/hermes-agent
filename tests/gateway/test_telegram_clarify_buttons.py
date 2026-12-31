@@ -379,6 +379,5 @@ class TestBaseAdapterClarifyFallback:
         assert len(adapter.sent) == 1
         text = adapter.sent[0]["content"]
         assert "Pick a fruit" in text
-        assert "1." in text and "apple" in text
-        assert "2." in text and "banana" in text
+        assert "A. apple" in text and "B. banana" in text
 

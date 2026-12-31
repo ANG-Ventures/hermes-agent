@@ -10,6 +10,7 @@ import type { SessionInfo } from '@hermes/shared/gateway-types'
 import { JsonRpcGatewayError } from '@hermes/shared/json-rpc-channel'
 
 import { introMsg, toTranscriptMessages } from '../../domain/messages.js'
+import { typedInput } from '../../hooks/useQueue.js'
 import { t } from '../../i18n/runtime.js'
 import { splitImageNotes } from '../../lib/imageNotes.js'
 import { asRpcResult, rpcErrorMessage } from '../../lib/rpc.js'
@@ -79,9 +80,10 @@ function prefillPrompt(ctx: SlashRunCtx, stored: string) {
   const images = [...split.images, ...split.media.map(note => note.path)]
 
   // Browse and fork answer after RPCs the user can type through: a draft started meanwhile stays,
-  // after the picked prompt, instead of being overwritten.
+  // after the picked prompt, instead of being overwritten. The stored prompt holds its pastes and any
+  // command output as plain text, so it is never read for shell.
   const prefill = (value: string) =>
-    ctx.composer.restoreDraft?.(value, [], captureDestination()) || ctx.composer.setInput(value)
+    ctx.composer.restoreDraft?.(value, [], captureDestination(), true) || ctx.composer.setInput(value)
 
   if (images.length && process.env.HERMES_TUI_GATEWAY_URL?.trim() && !images.every(readable)) {
     prefill(stored)
@@ -172,7 +174,8 @@ export async function rewindAndSend(
   edit: RewindSubmission | string,
   destination: SubmissionDestination = captureDestination()
 ) {
-  const { attachments, display, text, tokens } = typeof edit === 'string' ? { display: edit, text: edit } : edit
+  const { attachments, data, display, text, tokens } = typeof edit === 'string' ? { display: edit, text: edit } : edit
+  const typed = tokens && !data ? typedInput(tokens) : undefined
   const stale = () => getUiState().sid !== sid
   const gw = ctx.gateway.gw
   const generation = rewindCancelGeneration()
@@ -184,8 +187,8 @@ export async function rewindAndSend(
   // `unknown`: the request failed in transport, so the owner may have cut already (a lost reply).
   const keepEdit = (rearm = false, unknown = false) => {
     if (cut) {
-      if (attachments?.length) {
-        ctx.composer.enqueue(text, display, destination, attachments)
+      if (tokens) {
+        ctx.composer.enqueue(text, display, destination, attachments, typed)
       } else {
         ctx.composer.enqueue(text, display, destination)
       }
@@ -205,7 +208,7 @@ export async function rewindAndSend(
     // drains on its own and would send the edit as a new prompt without the rewind.
     if (!tokens) {
       ctx.composer.setInput(text)
-    } else if (!ctx.composer.restoreDraft?.(display, tokens, destination)) {
+    } else if (!ctx.composer.restoreDraft?.(display, tokens, destination, data)) {
       return ctx.transcript.sys(t('slashCmd.core.rewind.editNotSent'))
     }
 
@@ -248,7 +251,7 @@ export async function rewindAndSend(
     if (text === display && !attachments?.length) {
       ctx.transcript.send(text)
     } else {
-      ctx.transcript.send(text, true, display, value => value, { attachments })
+      ctx.transcript.send(text, true, display, value => value, { attachments, ...(typed && { typed }) })
     }
   } catch (error) {
     keepEdit(true, !(error instanceof JsonRpcGatewayError))

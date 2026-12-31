@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+from persistence.sqlite._schema_ddl import NOT_DELETED_ROW_SQL
 from persistence.sqlite._state.keys import prefix_range
 from session_rules.media import hosted_document_references
 
@@ -50,7 +51,8 @@ def _held_media_paths(conn, media_root):
 def _history_mentions(conn, references, after_id=0):
     """Candidate paths any transcript row (id > after_id) mentions raw or JSON-escaped, in ONE
     messages pass. Rows are prefiltered in SQL on the literal text before each candidate's digest
-    directory, so only rows that could name a candidate reach Python's exact substring test."""
+    directory, so only rows that could name a candidate reach Python's exact substring test. The rows a deleted chat
+    left behind (``deleted_rows``) mention nothing."""
     # Matched by the content-addressed tail ``<sha256>/<name>`` with either separator, so every
     # spelling a note can carry (the host path, a sandbox backend's ``to_agent_visible_cache_path``)
     # counts as a mention.
@@ -63,7 +65,7 @@ def _history_mentions(conn, references, after_id=0):
     # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
     # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
     query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
-             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+             f'WHERE {NOT_DELETED_ROW_SQL} AND EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
     mentioned = set()
     for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
         text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from agent.i18n import t
+from approval.clarify_gateway import option_mark
 from utils import atomic_json_write
 from hermes_cli.config import cfg_get
 from hermes_cli.config_effective import RootConfigUnavailable, load_root_config
@@ -129,14 +130,19 @@ def void_tap(directory: Path, ref: str) -> None:
         _tap_path(directory, ref).unlink(missing_ok=True)
 
 
+def card_text(q: dict) -> str:
+    """One question as a 1-3-1: the problem, its lettered options, the recommendation (always the first option)."""
+    why = f". {q['why']}" if q.get("why") else ""
+    return "\n".join([
+        t("gateway.clarify.problem", number=q["prefix"], question=q["question"]),
+        *(t("gateway.clarify.option_line", index=option_mark(i), choice=choice) for i, choice in enumerate(q["choices"])),
+        t("gateway.clarify.rec", choice=f"{option_mark(0)}{why}")])
+
+
 def typed_text(questions: list[dict]) -> str:
-    """Questions as numbered text, for a chat without buttons. The options of a numbered question are lettered, so one
-    reply can answer several ("1a, 2b"); a bare "2" would not say which question it means."""
-    lines: list[str] = []
-    for q in questions:
-        lines += [t("gateway.clarify.question", question=f"{q['prefix']}{q['question']}"),
-                  *(t("gateway.clarify.option_line", index="abcd"[i] if q["prefix"] else i + 1, choice=choice)
-                    for i, choice in enumerate(q["choices"])), ""]
+    """Questions as text, for a chat without buttons. Questions are numbered and options lettered, so one reply can
+    answer several ("1A, 2B")."""
+    lines = [line for q in questions for line in (card_text(q), "")]
     several = any(q["prefix"] for q in questions)
     return "\n".join([*lines, t("gateway.clarify.hint_several" if several else "gateway.clarify.hint_single")])
 
@@ -172,6 +178,7 @@ def _well_formed(record: Any) -> bool:
 def _well_formed_question(q: Any) -> bool:
     return (isinstance(q, dict) and "answer" in q and isinstance(q.get("question"), str)
             and isinstance(q.get("irreversible"), bool) and isinstance(q.get("blocks") or "", str)
+            and isinstance(q.get("why") or "", str)
             and isinstance(q.get("choices"), list) and bool(q["choices"])
             and all(isinstance(choice, str) for choice in q["choices"]))
 

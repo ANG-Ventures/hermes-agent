@@ -280,13 +280,25 @@ def links_db(c):
     return db
 
 
-def _link(c, source, target, by, proof, *, local=False, again=True, head=None):
-    """The id of the new link, or None when the board has it. ``again=False``: or had it, and it was ended."""
+def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, changed=None):
+    """The id of the new link, or None when the board has it. A declaration without ``head`` is explicit: it takes over
+    the inferred link of the same two PRs, which could end by itself, and one a rebuild made.
+
+    ``replay``: ``(card, when it was said)`` of a line read again. A link that was ended after that stays ended, and no
+    other PR of the card takes up the wait. An inferred link says nothing about an explicit line, nor, when the parent
+    is the card's own PR, about the card's other PRs."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
-    if not again and c.execute(f"SELECT 1 FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' "
-                               'AND to_repo=? AND to_number=?', (*source, *target)).fetchone():
+    if replay and c.execute(
+            f"""SELECT 1 FROM {db}.pr_links WHERE kind='lands_after' AND to_repo=? AND to_number=? AND ended_at>=?
+                AND (? OR to_head IS NULL) AND ((repo=? AND number=?) OR (
+                (repo,number) IN (SELECT repo,number FROM main.card_prs WHERE task_id=? AND role='implements') AND NOT EXISTS
+                (SELECT 1 FROM main.card_prs WHERE task_id=? AND role='implements' AND repo=? AND number=?)))""",
+            (*target, replay[1], head is not None, *source, replay[0], replay[0], *target)).fetchone():
+        return None
+    if head is None and _alter(c, db, source, target, changed, rebuilt=not replay and proof != 'rebuilt',
+                                to_head=None, set_by=by, proof=proof):
         return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
@@ -294,12 +306,26 @@ def _link(c, source, target, by, proof, *, local=False, again=True, head=None):
     return done.lastrowid if done.rowcount else None
 
 
+def _alter(c, db, source, target, changed, *, rebuilt=False, **new):
+    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was.
+    ``rebuilt``: or the one a rebuild made. A new declaration takes that over, so an undo of the rebuild leaves it."""
+    was = c.execute(f"SELECT * FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
+                    "AND to_number=? AND ended_at IS NULL AND (to_head IS NOT NULL OR (proof='rebuilt' AND ?))",
+                    (*source, *target, rebuilt)).fetchone()
+    if was is None:
+        return False
+    c.execute(f"UPDATE {db}.pr_links SET {','.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), was['id']))
+    if changed is not None:
+        changed.append(dict(was))
+    return True
+
+
 # What workers write (kanban-worker references/stacked-on-open-parent-pr.md): the parent, the head the branch was cut
 # from, and often a note after it.
 _PARENT_AT = re.compile(r'(?:([\w.-]+/[\w.-]+))?#([1-9]\d*)@([0-9a-f]{7,40})\b.*', re.I)
 
 
-def _stack(c, parent, sources, by, proof, *, local, again):
+def _stack(c, parent, sources, by, proof, *, local, replay, changed):
     """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
@@ -308,16 +334,14 @@ def _stack(c, parent, sources, by, proof, *, local, again):
         if child[0] != target[0] or child == target:
             continue
         if target not in sources or child[1] > target[1]:
-            yield _link(c, child, target, by, proof, local=local, again=again, head=parent[3].lower())
+            yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
         else:
-            db = 'main' if local else links_db(c)
-            c.execute(f"UPDATE {db}.pr_links SET ended_at=? WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
-                      'AND to_number=? AND to_head IS NOT NULL AND ended_at IS NULL', (int(time.time()), *child, *target))
+            _alter(c, 'main' if local else links_db(c), child, target, changed, ended_at=int(time.time()))
 
 
-def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
-    """The ids of the links it made."""
-    made = []
+def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
+    """The ids of the links it made. ``said_at``: the time of a comment that is read again (:func:`_link`)."""
+    made, replay = [], None if said_at is None else (tid, said_at)
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
@@ -326,7 +350,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
             _missing_owner(tid)
             continue
         if parent:
-            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, again=again)
+            made += _stack(c, parent, sources, by, rec._link_proof.get() or proof, local=local, replay=replay,
+                           changed=changed)
             continue
         try:
             if len(parts) == 2:
@@ -341,7 +366,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, again=True):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, again=again))
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local, replay=replay,
+                              changed=changed))
     return [link for link in made if link is not None]
 
 
@@ -357,17 +383,33 @@ def implements(c, tid, run):
     return claim is not None and kb._json_dict(claim['payload']).get('source_status') != 'review'
 
 
+def declarer(c, row, by, proof):
+    """The proof that the author of a stored comment may declare links, or None. The comment itself says how an operator
+    was proven only when ``records.actors`` is not off; the event of :func:`record_comment` always does."""
+    tid = row['task_id']
+    # First: an operator who claimed a review writes with that run's id.
+    if proof == 'operator' or proof in ('unverified', 'worker_run') and c.execute(   # not a cron job's line
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='link_declared' AND json_valid(payload) "
+            "AND json_extract(payload,'$.comment_id')=? AND json_extract(payload,'$.by')=?",
+            (tid, row['id'], by)).fetchone():
+        return 'operator'
+    return proof if proof == 'worker_run' and implements(c, tid, row.get('run_id')) else None
+
+
 def _implementing_run(c, tid):
     """This process is the card's current run, and that run implements."""
     run = rec.own_run(c, tid)
     return run is not None and implements(c, tid, run)
 
 
-def record_comment(c, tid, author, body, *, run_id, grant_id=None):
+def record_comment(c, tid, author, body, *, run_id, grant_id=None, unproven=False):
+    """``unproven``: the process may hold an operator's proof, but not for this author (the dashboard)."""
     # Capture authority while the run and validated grant still belong to this write, not
     # after commit when a shadow callback may see another run.
     def signer(pattern):
         if re.search(pattern, body, re.I):
+            if unproven:
+                return 'unverified'
             worker_run = run_id
             if run_id is not None and not grant_id:
                 from hermes_cli.kanban import _operator_review_run_id
@@ -391,6 +433,10 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
 
     actor = rec.prepare('links', implementer)
     if actor:
+        if actor == 'operator':   # read by `declarer`, for a card that gets its PR later
+            from hermes_cli import kanban_db as kb
+            comment = c.execute('SELECT max(id) FROM task_comments WHERE task_id=?', (tid,)).fetchone()[0]
+            kb._append_event(c, tid, 'link_declared', {'comment_id': comment, 'by': author}, run_id=run_id)
         _write_links(c, lambda: _comment_links(c, tid, body, author, actor))
 
 
@@ -426,8 +472,8 @@ def link_declared(c, tid):
             return
         for row in map(dict, lines()):
             by, proof, _ = _author(c, row)
-            if proof == 'operator' or proof == 'worker_run' and implements(c, tid, row['run_id']):
-                _comment_links(c, tid, row['body'], by, proof, again=False)
+            if proof := declarer(c, row, by, proof):
+                _comment_links(c, tid, row['body'], by, proof, said_at=row['created_at'])
 
     if record_switch.mode('prs') == 'shadow':   # its row is written after the commit, whatever the mode of links
         from hermes_cli.kanban_db_connect import on_commit

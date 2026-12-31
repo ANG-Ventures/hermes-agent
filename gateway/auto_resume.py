@@ -40,6 +40,7 @@ from agent.message_metadata import UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-
 from hermes_cli.config import cfg_get
 from session_rules.recovery import DANGLING_NOTICES, RENAMED_MEMORY_TOOLS, is_projected_orphan
 from session_rules.tool_outcomes import is_unfinished_tool_result
+from session_rules.turns import STEER_DISPLAY_KIND
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +337,8 @@ def _is_nonempty_human_message(row: dict[str, Any]) -> bool:
 
 
 def _turn_segment(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows = [row for row in messages if isinstance(row, dict)]
+    """The last turn's rows. A mid-turn steer neither opens a turn nor is evidence about one, so it is left out."""
+    rows = [row for row in messages if isinstance(row, dict) and row.get("display_kind") != STEER_DISPLAY_KIND]
     start = 0
     for index, row in enumerate(rows):
         if _is_nonempty_human_message(row):

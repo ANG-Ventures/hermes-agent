@@ -777,10 +777,12 @@ gateway:
   picker:
     page_info: " ({start}–{end} من {total})"
   clarify:
-    hint_single: "أجب بالرقم، أو بنص الخيار، أو بإجابتك الخاصة."
-    hint_several: 'أجب برقم السؤال وحرف الخيار، ويمكنك الإجابة عن عدة أسئلة معًا (مثل "1a, 2b")، أو بكلماتك الخاصة.'
+    hint_single: "أجب بالحرف، أو بنص الخيار، أو بإجابتك الخاصة."
+    hint_several: 'أجب برقم السؤال وحرف الخيار، ويمكنك الإجابة عن عدة أسئلة معًا (مثل "1A, 2B")، أو بكلماتك الخاصة.'
     hint_multi: "يُسمح بتحديد أكثر من خيار — أجب بالأرقام مفصولة بفواصل أو مسافات (مثلًا \"1, 3\")، أو بنص الخيار، أو بإجابتك الخاصة."
     option_line: "  {index}. {choice}"
+    problem: "❓ {number}المشكلة: {question}"
+    rec: "التوصية: {choice}"
     question: "❓ {question}"
     answered: "✅ تمت الإجابة: {response}"
     cancelled: "↩️ أُلغي الاستيضاح — ستُعالج رسالتك كمتابعة."
@@ -1242,6 +1244,7 @@ platform:
       clarify_skipped: "تخطّى {user} السؤال"
       clarify_already_answered: "تمت الإجابة على هذه المطالبة مسبقًا~"
       clarify_not_delivered: "لم يتم تسليم إجابتك. اضغط مرة أخرى بعد لحظات."
+      clarify_confirm: "تأكيد {choice}"
       answered_by: "أجاب {user}: {choice}"
       awaiting_typed: "في انتظار ردّ مكتوب من {user}…"
     picker:

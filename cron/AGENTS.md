@@ -50,6 +50,7 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   `hermes cron runner` is a parent (`hermes_cli/cron_runner_parent.py`) that starts the next runner the
   moment a drain begins, so the wait is one process start; the drained runner then writes only its own
   heartbeat file (`script_runner_heartbeat.<pid>`), never the lane owner's.
+  `cron.script_runner.parent: false` turns the parent off from the next drain (one runner, as before).
 - **Headless ticks refuse, never spawn.** `hermes cron tick` (system crontab / external scheduler)
   calls `tick(headless=True)`; `cron/scheduler_gateway_gate.py` skips agent jobs when discovery
   says no gateway owns the home (`last_fire_error` stamped, one warning per tick, due instant

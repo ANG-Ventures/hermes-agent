@@ -459,6 +459,10 @@ class SessionMaintenance(Protocol):
         """Call ``remove`` with those of ``session_ids`` that name no session, a batch at a time, while no session can take one of them: it deletes files that carry the id, and an id can be used again. ``remove`` must not use the store, and may be called again with the same ids."""
         ...
 
+    def retire_archives(self, session_ids: Sequence[SessionId]) -> bool:
+        """Note every archive the messages of these deleted sessions point at as a ``retired_candidates("spillover")`` now, before ``drop_deleted_rows`` takes the first message, which would note it as it goes. An id that a session has again, or whose messages are gone, notes nothing. Whether one of them has messages left."""
+        ...
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none. A session whose messages cannot be deleted holds up no other: what stopped it is raised once the others are done."""
         ...
@@ -477,6 +481,18 @@ class SessionMaintenance(Protocol):
 
     def context_forget_due(self) -> Mapping[SessionId, str]:
         """The chats a user deleted, in any process, that the context engine's own store may still hold, each with the token of its delete. Each delete names its chats in its own transaction. A chat whose session exists again is not deleted any more, and leaves the list."""
+        ...
+
+    def deleted_chats(self) -> tuple[SessionId, ...]:
+        """Every chat a user deleted whose id no session has again, in a fixed order; not what a sweep or a prune removed, also when it removed a chat that had come back after its delete."""
+        ...
+
+    def came_back(self, session_ids: Collection[str]) -> set[str]:
+        """Those of *session_ids* that are not, or not only, a deleted chat's: a session has the id, or a sweep or a prune removed one that had come back after the user's delete. What the context engine holds of these is to stay."""
+        ...
+
+    def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
+        """Put chats of ``deleted_chats`` on the list of ``context_forget_due`` again: the context engine's store turned out to hold some of them."""
         ...
 
     def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:

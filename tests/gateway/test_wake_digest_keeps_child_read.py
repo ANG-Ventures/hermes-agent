@@ -7,10 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
+
+import pytest
 
 from gateway import queue_mgmt as qm
 from gateway.platforms.event import MessageEvent
 from gateway.wake_kind import KANBAN, wake_meta
+from hermes_cli import kanban_db as kb
+from tests.gateway.test_kanban_boomerang_wake_citation_retry import _raw_event
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _claimed_entry, _review_card, _run, _verdict, env)
 from tests.gateway.test_wake_budget_and_digest import _busy, _queued, _route
@@ -18,10 +23,12 @@ from tests.gateway.test_wake_budget_and_digest import _busy, _queued, _route
 EVIDENCE = "gh run view 1 --log-failed: mutate_anchor_lint is red on this head only"
 
 
-def _read(env):  # health: allow F811 -- a pytest fixture
+def _read(env, row="own_repo_review_red", kind="review_requested"):  # health: allow F811 -- a pytest fixture
     """``(card, event)``: the turn a surfaced child really puts into its home session."""
     tid = _review_card(env, pr=3130)
-    entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
+    if kind == "review_deadman":
+        _raw_event(tid, kind, {})
+    entry = _claimed_entry(env, tid, row=row, kind=kind)
     _run(env, entry, "completed", _verdict(entry, "surface", summary="the red is this PR's own", evidence=[EVIDENCE]))
     (event,) = env["adapter"].handled
     assert EVIDENCE in event.text
@@ -89,3 +96,189 @@ def test_two_digests_with_different_reads_of_one_card_keep_both(env):  # health:
     (digest,) = _queue_and_release(first, [FILLER, "READ", "STOP", OTHER, second, "RUN"])
     assert "\n\n".join(texts) in digest
     assert digest.count(f"\n- {tid} (") == 1   # still one line for the card
+
+
+# --- t_649f0706: a later wake for the card, while the read waits ---------------------------------------------------
+
+ROWS = [("own_repo_review_red", "review_requested", "boomerang"), ("review_deadman", "review_deadman", "deadman")]
+
+
+def _notice(tid, text="[kanban] newest notice", **meta):
+    return MessageEvent(text=text, internal=True, wake_kind=KANBAN, metadata={**wake_meta(sub="handback", card_id=tid), **meta})
+
+
+@pytest.mark.parametrize("row, kind, sub", ROWS)
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_later_wake_keeps_the_read_that_waits(env, ahead, row, kind, sub):  # health: allow F811 -- a pytest fixture
+    """Prism 43f019f2464f: the read of a deadman page shows ``deadman``, so its producer marks it."""
+    tid, read = _read(env, row, kind)
+    text = read.text
+    assert read.metadata["wake_sub"] == sub
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    last = _queue_and_release(read, [*ahead, "READ", tid, page, tid])[-1]
+    assert last.count(text) == 1, last
+    assert last.index(f"[kanban] {tid} handback") < last.index(text)   # the newest notice first
+    assert f"{sub}, " in last and "review deadman" in last             # and the kinds as before
+
+
+def test_a_released_slot_takes_its_read_into_the_digest(env):  # health: allow F811 -- a pytest fixture
+    tid, read = _read(env)
+    text = read.text
+    _assert_whole(text, _queue_and_release(read, ["READ", tid, OTHER, "STOP", "RUN"]))
+
+
+def test_a_read_quoted_by_an_earlier_one_is_kept(env):  # health: allow F811 -- a pytest fixture
+    """Prism 91febcf433c4: reads are compared whole."""
+    tid, first = _read(env)
+    second = dataclasses.replace(first, text="the red is this PR's own", metadata=dict(first.metadata))
+    text = first.text
+    (slot,) = _queue_and_release(first, ["READ", second, tid])
+    assert slot.endswith(f"{text}\n\nthe red is this PR's own")
+
+
+def test_a_notice_over_a_read_stays_a_result_of_the_reads_conversation(env):  # health: allow F811 -- a pytest fixture
+    """Prism c698d7787586: a chat that hides warnings mutes a diagnostic turn whole. The read never follows a /new:
+    the turn's route check drops it by this pin, and pages by ``kanban_owner_wake``."""
+    tid, read = _read(env)
+    pin = {k: read.metadata[k] for k in ("gateway_session_key", "gateway_session_id", "kanban_owner_wake")}
+    carrying, plain = (_notice(tid, notification_category="diagnostic") for _ in range(2))
+    _queue_and_release(read, ["READ", carrying])
+    assert "notification_category" not in carrying.metadata
+    assert pin.items() <= carrying.metadata.items()
+    _queue_and_release(read, [tid, plain])
+    assert plain.metadata["notification_category"] == "diagnostic" and "gateway_session_id" not in plain.metadata
+
+
+def test_a_folded_wake_queued_again_after_a_restart_keeps_its_read(env):  # health: allow F811 -- a pytest fixture
+    """The restart spool carries text and metadata, not the queue's private attributes."""
+    tid, read = _read(env)
+    text, folded = read.text, _notice(tid)
+    _queue_and_release(read, ["READ", folded])
+    spooled = MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    second = dataclasses.replace(read, text="second read", metadata=dict(read.metadata))
+    (slot,) = _queue_and_release(second, ["READ", spooled, tid])
+    assert text in slot and "second read" in slot
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_read_spooled_before_the_marker_is_kept(env, ahead):  # health: allow F811 -- a pytest fixture
+    """The restart that loads the marker brings back wakes queued without it."""
+    tid, read = _read(env)
+    text = read.text
+    del read.metadata["wake_child_read"]
+    assert text in _queue_and_release(read, [*ahead, "READ", tid])[-1]
+
+
+# --- the newest eight (Prism 6497b094383b) ---------------------------------------------------------------------------
+
+def _shown(text):
+    """The numbers of the ``report N.`` texts in *text*, in order."""
+    return [int(n) for n in re.findall(r"report (\d+)\.", text)]
+
+
+def _nth(read, n):
+    return dataclasses.replace(read, text=f"report {n}.", metadata=dict(read.metadata))
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_card_keeps_its_newest_eight_reads_and_says_what_went(env, ahead):  # health: allow F811 -- a pytest fixture
+    tid, read = _read(env)
+    reads = [_nth(read, n) for n in range(1, 12)]
+    eight = _queue_and_release(read, [*ahead, *reads[:8], tid])[-1]
+    assert _shown(eight) == list(range(1, 9)) and "dropped" not in eight
+    unread = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10))])[-1]   # no notice over the ninth
+    assert sorted(set(_shown(unread))) == list(range(2, 10)) and unread.count("1 earlier report of this card was dropped") == 1
+    nine = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10)), tid])[-1]
+    assert _shown(nine) == list(range(2, 10)) and nine.count("1 earlier report of this card was dropped") == 1
+    more = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in range(1, 10)), tid, _nth(read, 10), tid,
+                                     _nth(read, 11), tid])[-1]
+    assert _shown(more) == list(range(4, 12)) and more.count("dropped") == 1
+    assert "3 earlier reports of this card were dropped" in more
+
+
+def test_merged_digests_keep_the_newest_eight_and_add_up_what_went(env):  # health: allow F811 -- a pytest fixture
+    _tid, read = _read(env)
+    first, second = ([_nth(read, n) for n in span] for span in (range(1, 10), range(10, 20)))
+    (digest,) = _queue_and_release(read, [FILLER, *first, "STOP", OTHER, *second, "RUN"])
+    assert _shown(digest.split("the child's read:")[1]) == list(range(12, 20)) and digest.count("dropped") == 1
+    assert "11 earlier reports of this card were dropped" in digest
+
+
+def test_a_full_slot_queued_again_after_a_restart_stays_at_eight(env):  # health: allow F811 -- a pytest fixture
+    """The text a restart brings back holds its reads already: they are shown once, inside the same eight."""
+    tid, read = _read(env)
+    folded = _notice(tid)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 10)), folded])
+    spooled = MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    (slot,) = _queue_and_release(read, [_nth(read, 10), spooled, page])
+    assert _shown(slot) == list(range(3, 11)) and slot.count("dropped") == 1
+    assert "2 earlier reports of this card were dropped" in slot
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_read_that_came_again_counts_as_new(env, ahead):  # health: allow F811 -- a pytest fixture
+    """Prism 5d3b7d45f25e: the limit drops the read that is oldest by its LAST arrival."""
+    tid, read = _read(env)
+    order = [*range(1, 9), 1, 9]
+    last = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in order), tid])[-1]
+    assert _shown(last) == [3, 4, 5, 6, 7, 8, 1, 9]
+
+
+def test_a_read_that_came_again_after_a_restart_is_shown_once(env):  # health: allow F811 -- a pytest fixture
+    """Prism 834aafa0f49a: the text a restart brings back also holds the folded-notices line."""
+    tid, read = _read(env)
+    folded = _nth(read, 8)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 8)), folded])
+    def spooled():
+        return MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    (slot,) = _queue_and_release(read, [spooled(), _nth(read, 8), tid])
+    assert _shown(slot) == list(range(1, 9)) and "dropped" not in slot
+    assert slot.count("earlier notices for this card") == 1 and "[9 earlier notices" in slot
+    (slot,) = _queue_and_release(read, [_nth(read, 8), spooled(), tid])   # the other way round
+    assert _shown(slot) == list(range(1, 9)) and "[9 earlier notices" in slot
+
+
+@pytest.mark.parametrize("marker", ["cards", "obligations"])
+def test_a_notice_whose_card_closed_still_brings_the_read_it_carries(env, marker):  # health: allow F811 -- a pytest fixture
+    """Prism 22dc02194825: the release check drops a stale notice, never one that carries a read."""
+    from gateway import kanban_wake_freshness as fresh
+    tid, read = _read(env)
+    text = read.text
+
+    said = f"[kanban] {tid} blocked"
+    stale = {"kanban_wake_cards": [fresh.card_entry(None, tid, ["blocked"], 1, said)]} if marker == "cards" else {
+        "kanban_wake_obligations": {"task_id": tid, "sent_at": 1, "text": said, "rows": [{"id": "ob_1", "board": None}]}}
+    carrying, plain = _notice(tid, said, **stale), _notice(tid, said, **stale)
+    _queue_and_release(read, ["READ", carrying])
+    plain.source = carrying.source
+    with kb.connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+    assert fresh.filter_event(plain) is True
+    assert fresh.filter_event(carrying) is False and text in carrying.text
+
+
+def test_a_control_wake_that_names_itself_a_boomerang_is_kept_whole(env):  # health: allow F811 -- a pytest fixture
+    """Prism 6497b094383b at 239e38b782cd: the control socket passes ``wake_sub`` on, and no marker."""
+    from gateway.wake_kind import control_wake_identity
+    tid, read = _read(env)
+    text = "Handback\nOnly copy of the finding"
+    kind, meta = control_wake_identity({"wake_kind": "kanban", "wake_sub": "boomerang", "card_id": tid}, text)
+    for ahead in ([], [FILLER]):
+        event = MessageEvent(text=text, internal=True, wake_kind=kind, metadata=dict(meta))
+        assert text in _queue_and_release(read, [*ahead, event, _notice(tid)])[-1]
+
+
+def test_a_report_dropped_in_two_places_counts_once(env):  # health: allow F811 -- a pytest fixture
+    """The note counts distinct reports: two digests that lost the same one do not add up, and one that came back
+    is not counted."""
+    _tid, read = _read(env)
+
+    def nine():
+        return [_nth(read, n) for n in range(1, 10)]
+    (digest,) = _queue_and_release(read, [FILLER, *nine(), "STOP", OTHER, *nine(), "RUN"])
+    assert _shown(digest.split("the child's read:")[1]) == list(range(2, 10))
+    assert "[1 earlier report of this card was dropped" in digest
+    back = _queue_and_release(read, [FILLER, *nine(), _nth(read, 1)])[-1]
+    assert _shown(back.split("the child's read:")[1]) == [3, 4, 5, 6, 7, 8, 9, 1]
+    assert "[1 earlier report of this card was dropped" in back

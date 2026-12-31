@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_cli import kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -89,7 +89,7 @@ def _author(c, row):
     if by.startswith('unverified:'):
         return by, 'unverified', None
     # A dashboard display name can be identical to an operator label.
-    if is_operator_label(by):
+    if is_operator_label(by) or kanban_actors.resolve(by).operator and row.get('actor_proof') == 'token':
         return by, 'operator' if row.get('actor_proof') in ('gateway', 'token') else 'unverified', None
     return by, 'machine', None
 
@@ -173,7 +173,14 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')}")
+    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
+    for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
+                                        'AND was IS NOT NULL').fetchall():
+        old, now = json.loads(was), c.execute(f'SELECT * FROM {links}.pr_links WHERE id=?', (row_id,)).fetchone()
+        if now and dict(now) == json.loads(wrote):   # else live work has changed it since, or declared it again
+            c.execute(f'UPDATE OR IGNORE {links}.pr_links SET to_head=?,set_by=?,proof=?,ended_at=? WHERE id=?',
+                      (*(old[k] for k in ('to_head', 'set_by', 'proof', 'ended_at')), row_id))
+        yield
     for table, proof in _PROOF.items():
         yield from _delete(c, table, f"{proof}='rebuilt' AND rowid {noted(table)}")
     # A cycle that live work ended, resumed or posted a verdict in is live history by now, and so is its stamp.
@@ -285,16 +292,23 @@ def _cycle_at(c, tid, cid, at):
 
 def _review_block(c, tid):
     """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
-    the card's last status move, tells whether it stopped a review."""
+    the card's last status move, tells whether it stopped a review: 'seed', 'lost' (only to be listed) or None."""
     from hermes_cli import kanban_db as kb
 
     event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
                             'sendback', 'completed', 'reopened')
     row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
-    if row is None or not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
-        return False
-    return (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
+    if row is None:   # its event was pruned: too little is left to seed from
+        # The claim's event is older, so gone too: the run says itself what it was for.
+        role = c.execute("SELECT r.role FROM task_status_audit a LEFT JOIN task_runs r ON r.id=a.old_run_id WHERE a.task_id=? AND "
+                         "a.new_status='blocked' AND a.old_status!='blocked' ORDER BY a.id DESC LIMIT 1", (tid,)).fetchone()
+        return 'lost' if (reviews._was_review(c, tid, "new_status='blocked' AND old_status!='blocked' AND id<=?", sys.maxsize)
+                          or role and role[0] == 'review') else None
+    if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
+        return None
+    was = (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
             or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
+    return 'seed' if was else None
 
 
 def _review(c, tid, status, assignee, created):
@@ -303,8 +317,10 @@ def _review(c, tid, status, assignee, created):
 
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
     if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
-            or parked and kb._event_resume(c, tid) == 'review' or status == 'blocked' and _review_block(c, tid)):
-        return None
+            or parked and kb._event_resume(c, tid) == 'review'):
+        block = _review_block(c, tid) if status == 'blocked' else None
+        if block != 'seed':
+            return block if kb._cycle_resume(c, tid) != 'review' else None
     had = kb._last_cycle(c, tid)
     if not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid))):
         _cycle(c, tid, assignee, created)
@@ -586,11 +602,23 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
         if ('pr_links' in tables and 'card_prs' in tables
-                and (proof == 'operator' or proof == 'worker_run' and state.implements(c, tid, run))
-                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
-            made = state._comment_links(c, tid, body, by, proof, local=local)
-            for link in () if journal else made:
-                _note(c, 'pr_links', link)
+                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())
+                and (may := state.declarer(c, row, by, proof))):
+            changed = []
+            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed)
+            if not journal:
+                for link in made:
+                    _note(c, 'pr_links', link)
+                if changed:
+                    _note_links(c, changed, 'main' if local else state.links_db(c))
+
+
+def _note_links(c, changed, db):
+    """Links the rebuild changed. One it made itself has a note without ``was``: an undo deletes it."""
+    for was in changed:
+        wrote = json.dumps(dict(c.execute(f'SELECT * FROM {db}.pr_links WHERE id=?', (was['id'],)).fetchone()))
+        c.execute("INSERT INTO records_rebuilt VALUES('pr_links',?,?,?) ON CONFLICT(tab,row_id) DO UPDATE SET "
+                  'wrote=excluded.wrote WHERE was IS NOT NULL', (was['id'], json.dumps(was), wrote))
 
 
 def _hold(c, row, by, proof, grant, copy):

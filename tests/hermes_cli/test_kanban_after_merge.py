@@ -333,6 +333,27 @@ def test_done_parent_with_open_draft_pr_keeps_child_gated(kanban_home, monkeypat
         assert kb.parent_links(conn, child) == [(parent, kb.LINK_KIND_AFTER_MERGE)]
 
 
+def test_published_pr_alone_holds_the_child_until_the_merge(kanban_home):
+    """t_8630d95f: a parent completed with only ``published_pr`` read as PR-less, so its close released the child."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="ship the fix", assignee="daedalus")
+        child = kb.create_task(conn, title="drill", assignee="daedalus")
+        kb.link_tasks(conn, parent, child, kind="after-merge")
+        kb.claim_task(conn, parent)
+        assert kb.complete_task(conn, parent, summary="shipped", metadata={"published_pr": PR})
+        assert kb.get_task(conn, parent).status == "done"
+
+        assert am.release_prless_closed_parents(conn) == []
+        assert am.release_merged_edges(conn, query_fn=_oracle("OPEN")) == []
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "todo"
+
+        am._CACHE.clear()
+        assert am.release_merged_edges(conn, query_fn=_oracle("MERGED")) == [(parent, child)]
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, child).status == "ready"
+
+
 def test_done_parent_with_merged_pr_releases(kanban_home):
     with kb.connect() as conn:
         parent = _parent_with_pr(conn)
