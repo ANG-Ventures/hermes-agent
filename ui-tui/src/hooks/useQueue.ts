@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto'
 
+import { looksLikeSlashCommand } from '@hermes/shared/slash'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
+import type { ComposerToken } from '../app/interfaces.js'
 import { isServerQueued } from '../app/pendingBubbles.js'
 import { captureDestination, type SubmissionDestination } from '../app/submissionDestination.js'
 import { $uiState, getUiState, patchUiState } from '../app/uiStore.js'
+import { expandTokens, imageAttachments } from '../domain/attachments.js'
 import { t } from '../i18n/runtime.js'
 import {
   isPendingInputUnsaved,
@@ -43,7 +46,13 @@ export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
 
-export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?: string): QueueItem | undefined {
+/** `tokens`: the chips the edit added; the row's own label already stands for its expanded text. */
+export function takeQueueItem(
+  queue: QueueItem[],
+  index: number,
+  editedDisplay?: string,
+  tokens: ComposerToken[] = []
+): QueueItem | undefined {
   if (index < 0 || index >= queue.length) {
     return undefined
   }
@@ -54,9 +63,15 @@ export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?:
     return item
   }
 
-  const text = editedDisplay.includes(item.display) ? editedDisplay.replace(item.display, item.text) : editedDisplay
+  // A sent slash command's expansion is resolved text: an edit must not scan it for `{!cmd}` again.
+  const keepsRow = editedDisplay.includes(item.display)
+  const resolved = keepsRow && looksLikeSlashCommand(item.display) ? item.preparedText : undefined
+  const body = resolved ?? item.text
+  // The row's text stands in as NUL while the new chips expand, so a chip label inside it stays put.
+  const text = expandTokens(tokens)(editedDisplay.replace(item.display, '\0')).replace('\0', () => body)
+  const added = imageAttachments(editedDisplay.replace(item.display, ''), tokens)
 
-  if (text === item.text) {
+  if (text === body && !added.length) {
     return { ...item, display: editedDisplay }
   }
 
@@ -72,7 +87,13 @@ export function takeQueueItem(queue: QueueItem[], index: number, editedDisplay?:
     ...kept
   } = item
 
-  return { ...kept, display: editedDisplay, text }
+  return {
+    ...kept,
+    ...(added.length ? { attachments: [...(item.attachments ?? []), ...added] } : {}),
+    ...(resolved === undefined ? {} : { preparedText: text }),
+    display: editedDisplay,
+    text
+  }
 }
 
 // Mutates `arr` in place; returned reference is the same input array, kept
@@ -478,7 +499,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const takeQ = useCallback(
-    (i: number, editedDisplay?: string) => {
+    (i: number, editedDisplay?: string, tokens?: ComposerToken[]) => {
       const queue = getQueue()
       const server = serverRowAt(i)
 
@@ -517,7 +538,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
       }
 
       const previous = queue.items[i]
-      const item = takeQueueItem(queue.items, i, editedDisplay)
+      const item = takeQueueItem(queue.items, i, editedDisplay, tokens)
 
       if (!item) {
         return undefined

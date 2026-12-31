@@ -14,7 +14,7 @@ import type { Msg } from '../types.js'
 
 import { cancelPendingRewind, sendPendingRewind } from './backtrackStore.js'
 import { reportSlashCommand } from './createSlashHandler.js'
-import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler } from './interfaces.js'
+import type { BusyInputMode, ComposerActions, ComposerRefs, ComposerState, ComposerToken, SlashHandler, SlashSubmission } from './interfaces.js'
 import { stagePastes } from './pasteStore.js'
 import { applyQueuePlan, planQueueSlash } from './queueSlash.js'
 import { findSlashCommand } from './slash/registry.js'
@@ -48,7 +48,7 @@ export const queueItemFromSlash = (displayCommand: string, expandedCommand: stri
 
 /**
  * How Enter treats a slash command typed while queued row `label` is being edited. The row holds
- * the command's expansion, so `edit` (the label is still there, or the row was never expanded)
+ * the command's expansion, so `edit` (text added after the label, or the row was never expanded)
  * edits the row like any other; `rerun` (same command, new argument) needs a new expansion, sent
  * in place of the row. Undefined: another command, which runs and leaves the row queued.
  */
@@ -57,12 +57,52 @@ export const queuedCommandEdit = (typed: string, label: string, row?: QueueItem)
     return undefined
   }
 
-  if (typed.includes(label) || !row || row.text === row.display) {
+  const extended = typed.startsWith(label) && !/\S/.test(typed[label.length] ?? '')
+
+  if (extended || !row || row.text === row.display) {
     return 'edit'
   }
 
   return row.inFlight ? undefined : 'rerun'
 }
+
+/**
+ * Enter on `typed`: `editIdx` is the queue slot being edited, `runsCommand` whether it runs as a slash
+ * command, `replaced` the row that command's prompt replaces, `locked` a row already being sent.
+ */
+const readQueueEdit = (typed: string, unbound: boolean, refs: ComposerRefs, actions: ComposerActions) => {
+  const editIdx = refs.queueEditRef.current
+  const row = editIdx === null ? undefined : refs.queueRef.current[editIdx]
+  const isSlash = looksLikeSlashCommand(typed)
+  const edit = isSlash && !unbound && editIdx !== null ? queuedCommandEdit(typed, actions.queueDraft(editIdx), row) : undefined
+
+  return {
+    editIdx,
+    locked: Boolean(row?.inFlight),
+    replaced: edit === 'rerun' ? row : undefined,
+    runsCommand: isSlash && edit !== 'edit'
+  }
+}
+
+/** What a slash command sends with its prompt; `replaced` is the queued row that prompt stands in for. */
+const slashSubmission = (
+  attachments: SlashSubmission['attachments'],
+  tokens: ComposerToken[],
+  replaced: QueueItem | undefined,
+  refs: ComposerRefs,
+  actions: ComposerActions
+): SlashSubmission => ({
+  attachments: [...(replaced?.attachments ?? []), ...attachments],
+  expand: expandTokens(tokens),
+  // Only now: a command that fails or sends nothing leaves the row queued.
+  saved: () => {
+    const at = replaced ? refs.queueRef.current.indexOf(replaced) : -1
+
+    if (at >= 0) {
+      actions.removeQueue(at)
+    }
+  }
+})
 
 export const prepareSubmission = (display: string, tokens: ComposerToken[]) => ({
   display,
@@ -411,21 +451,9 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // the first session.create lands seconds after the composer accepts input, so an Enter
       // in that window must not be refused.
       const unbound = !live.sid || live.gatewayConnected === false
-      const editIdx = composerRefs.queueEditRef.current
-      const isSlash = looksLikeSlashCommand(full)
-      const editedRow = editIdx === null ? undefined : composerRefs.queueRef.current[editIdx]
+      const { editIdx, locked, replaced, runsCommand } = readQueueEdit(full, unbound, composerRefs, composerActions)
 
-      const commandEdit =
-        isSlash && !unbound && editIdx !== null
-          ? queuedCommandEdit(full, composerActions.queueDraft(editIdx), editedRow)
-          : undefined
-
-      if (isSlash && commandEdit !== 'edit') {
-        // The row goes first: a removal that fails keeps the draft and runs nothing.
-        if (commandEdit === 'rerun' && !journaled(() => composerActions.removeQueue(editIdx!))) {
-          return
-        }
-
+      if (runsCommand) {
         const slash = prepareSlashSubmission(full, submissionTokens)
 
         appendMessage({ kind: 'slash', role: 'system', text: slash.display })
@@ -465,12 +493,10 @@ export function useSubmission(opts: UseSubmissionOptions) {
           composerActions.clearIn()
           // Image tokens are labels in the command; the descriptors and their
           // expander ride along so a skill/alias send still carries the image.
-          const kept = (commandEdit === 'rerun' && editedRow?.attachments) || []
-
-          slashRef.current(slash.command, {
-            attachments: kept.length ? [...kept, ...submission.attachments] : submission.attachments,
-            expand: expandTokens(submissionTokens)
-          })
+          slashRef.current(
+            slash.command,
+            slashSubmission(submission.attachments, submissionTokens, replaced, composerRefs, composerActions)
+          )
         }
 
         return
@@ -493,7 +519,12 @@ export function useSubmission(opts: UseSubmissionOptions) {
       }
 
       if (editIdx !== null) {
-        const picked = journaled(() => composerActions.takeQueue(editIdx, full))?.value
+        // Already being sent, so it cannot change: the draft and the selection stay.
+        if (locked) {
+          return
+        }
+
+        const picked = journaled(() => composerActions.takeQueue(editIdx, full, submissionTokens))?.value
         composerActions.setQueueEdit(null)
 
         if (!picked || !live.sid) {

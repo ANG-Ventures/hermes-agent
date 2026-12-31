@@ -375,11 +375,16 @@ it('lists an empty queue from a bare /queue and does not enqueue the word list',
 })
 
 // Every prompt.submit reply is lost, so a sent row stays queued. The first is `/review foo`, labelled as typed.
+// `/review down` cannot be resolved.
 async function mountFailedCommandRow() {
   const h = mount(true, (method, params) => {
     if (method === 'slash.exec') {
-      return { type: 'skill', name: 'review', message: `BODY ${params.command}`, display: `/${params.command}` }
+      return params.command === 'review down'
+        ? Promise.reject(new Error('network disconnected'))
+        : { type: 'skill', name: 'review', message: `BODY {!date} ${params.command}`, display: `/${params.command}` }
     }
+
+    if (method === 'command.dispatch') { return Promise.reject(new Error('network disconnected')) }
 
     return method === 'prompt.submit' ? Promise.reject(new Error('lost reply')) : undefined
   })
@@ -405,8 +410,64 @@ it('extending a queued slash command replaces its row and does not run the comma
     await h.submit('/review foo and be brief')
     await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
     expect(calls('slash.exec').map(params => params.command)).toEqual(['review foo'])
-    expect(calls('prompt.submit')[1].text).toBe('BODY review foo and be brief')
+    expect(calls('prompt.submit')[1].text).toBe('BODY {!date} review foo and be brief')
     expect(rows()).toEqual(['/review foo and be brief'])
+    expect(calls('shell.exec')).toEqual([])
+  } finally { h.close() }
+})
+
+it('extending a queued slash command sends the image and the paste added to it', async () => {
+  const { calls, h } = await mountFailedCommandRow()
+
+  try {
+    h.composer.refs.queueRef.current[0]!.attachments = [{ mime: 'image/png', path: '/w/old.png' }]
+    const paste = '[[ Paste 1 [2 lines] ]]'
+
+    h.composer.actions.setComposerTokens([
+      { index: 1, kind: 'image', label: '[[ Image 1 ]]', mime: 'image/png', path: '/w/new.png' },
+      { kind: 'paste', label: paste, text: 'line one\nline two' }
+    ] as any)
+    await h.submit(`/review foo ${paste} [[ Image 1 ]]`)
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1]).toMatchObject({
+      attachments: [{ path: '/w/old.png' }, { path: '/w/new.png' }],
+      text: 'BODY {!date} review foo line one\nline two'
+    })
+  } finally { h.close() }
+})
+
+it('a command that only mentions the queued one is a new argument', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/review bar, not /review foo')
+    await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
+    expect(calls('prompt.submit')[1].text).toBe('BODY {!date} review bar, not /review foo')
+    expect(rows()).toEqual(['/review bar, not /review foo'])
+  } finally { h.close() }
+})
+
+it('a queued slash command stays queued when its replacement cannot be resolved', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    await h.submit('/review down')
+    await vi.waitFor(() => expect(h.sys).toHaveBeenCalledWith(expect.stringContaining('network disconnected')))
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('prompt.submit')).toHaveLength(1)
+  } finally { h.close() }
+})
+
+it('extending a slash command that is already being sent keeps the draft', async () => {
+  const { calls, h, rows } = await mountFailedCommandRow()
+
+  try {
+    h.composer.refs.queueRef.current[0]!.inFlight = true
+    await h.submit('/review foo and be brief')
+    expect(h.composer.state.input).toBe('/review foo and be brief')
+    expect(h.composer.refs.queueEditRef.current).toBe(0)
+    expect(rows()).toEqual(['/review foo'])
+    expect(calls('prompt.submit')).toHaveLength(1)
   } finally { h.close() }
 })
 
@@ -418,7 +479,7 @@ it('changing the argument of a queued slash command runs the new command in plac
     h.composer.refs.queueRef.current[0]!.attachments = attachments
     await h.submit('/review bar')
     await vi.waitFor(() => expect(calls('prompt.submit')).toHaveLength(2))
-    expect(calls('prompt.submit')[1]).toMatchObject({ attachments, text: 'BODY review bar' })
+    expect(calls('prompt.submit')[1]).toMatchObject({ attachments, text: 'BODY {!date} review bar' })
     expect(rows()).toEqual(['/review bar'])
   } finally { h.close() }
 })
