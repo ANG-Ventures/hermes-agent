@@ -27,6 +27,12 @@ _COMMENT_COLS = ("id", "author", "body", "created_at", "run_id")
 _RUN_COLS = ("id", "profile", "status", "outcome", "summary", "error", "started_at", "ended_at")
 
 
+def link_beside(board: str, copy: Path) -> None:
+    """Give a scratch ``copy`` of the file ``board`` its archive, to read moved comments from; never written."""
+    with contextlib.suppress(OSError):
+        copy.with_name(ARCHIVE_NAME).symlink_to(Path(board).resolve(strict=True).with_name(ARCHIVE_NAME))
+
+
 # --- exact rows -------------------------------------------------------------------------------------------------------
 def _exact(raw: bytes) -> Any:
     try:

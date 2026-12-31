@@ -803,6 +803,24 @@ def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
 
 
+def proven_comments(conn, rows):
+    """The ids of those comment ``rows`` whose text is exactly what the last read-back found in Linear."""
+    from hermes_cli import kanban_linear_transport as lt
+
+    have = {key: (rid, value) for key, rid, value in conn.execute(
+        f"SELECT p.key, s.remote_id, p.digest FROM {PROOF} p JOIN kanban_linear_out_sent s USING (kind, key) "
+        "JOIN kanban_linear_out_confirmed c USING (kind, key) WHERE p.kind = 'comment' AND p.generation = c.generation "
+        "AND p.key IN (SELECT CAST(value AS TEXT) FROM json_each(?))", (json.dumps([r["id"] for r in rows]),))}
+
+    def proven(r):
+        rid, value = have.get(str(r["id"]), ("", None))
+        return value is not None and isinstance(r["body"], str) and any(
+            projection_proof(lt.comment_record(r["task_id"], r["id"], lt.linear_id(rid), r["body"], attr)) == value
+            for attr in (None, (r["author"], r["created_at"])))
+
+    return {r["id"] for r in rows if proven(r)}
+
+
 def confirm(conn, kind, key, generation, record, remote=None):
     """Only called by outbound confirmation, and atomically with its generation CAS. ``remote``: the read ``record`` is
     of. It has when the card's issue was last changed and, on an :data:`AS_OF` board, the card's status and priority row."""
@@ -1088,8 +1106,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)
-    _require(all(kind != "comment" or key in comments for kind, key in sent),
-             "a mapped comment is missing or excluded")
+    _require(all(kind != "comment" or key in comments for kind, key in sent), _comment_missing(conn))
 
     stamps = dict((key, (generation, stamp)) for key, generation, stamp in conn.execute(
         f"SELECT * FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
@@ -1134,6 +1151,15 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             (mode == "active" and active.get(key) == (parent, child, link_kind))
             or (mode == "deleted" and key not in active)), f"link {key}: unsupported or changed link projection")
         yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
+
+
+def _comment_missing(conn):
+    from hermes_cli import kanban_comment_archive as ca
+
+    n = len(ca.moved(conn))
+    return "a mapped comment is missing or excluded" + (
+        f"; the comments of {n} card(s) are in {ca.ARCHIVE_NAME}, and this compares their text: run `hermes kanban "
+        "comment-archive restore --all`, then again" if n else "")
 
 
 def _left_behind(conn):
