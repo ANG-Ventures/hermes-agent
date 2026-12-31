@@ -282,13 +282,13 @@ def test_step4_fallback_arm_fails_without_resurface(env, monkeypatch):
     assert "re-surfaced the wake for t_5m0ce008 (retry spent) | FAIL" in text
 
 
-def test_step4_fallback_arm_needs_the_retry_spent_reason(env, monkeypatch):
-    fx = _copy_fixtures(env["tmp"])
-    chat = fx / "fake_origin_chat.jsonl"
-    chat.write_text(chat.read_text().replace("gateway restart (retry spent)", "gateway restart (card moved)"))
-    monkeypatch.setenv("BV2_ORIGIN_CHAT", str(chat))
-    assert run.main(["--step", "4", "--dry-run"]) == 1
-    assert "(retry spent); the wake was delivered to this session` | FAIL" in env["evidence"].read_text()
+@pytest.mark.parametrize("line", [
+    "\u26a0\ufe0f boomerang-wake lost t_5m0ce008 (reason: gateway restart, retry spent); the wake was NOT delivered",
+    "boomerang-wake t_5m0ce008: helper cut by a gateway restart (retry spent); the wake was delivered to this session"])
+def test_step4_fallback_arm_fails_on_any_line_about_a_delivered_wake(env, monkeypatch, line):
+    rc, text = _step4_with(env, monkeypatch, add_chat=[(1792380070.0, line)])
+    assert rc == 1
+    assert "ZERO `warning boomerang-wake lost t_5m0ce008` or `helper cut` lines in the origin chat | FAIL" in text
 
 
 def test_step4_fallback_prespend_writes_only_the_cards_retry(env, tmp_path, monkeypatch):

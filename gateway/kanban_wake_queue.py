@@ -592,42 +592,59 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
         return set()
 
 
-def lost_lines(task_id: str, reason: str) -> dict:
-    """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
-    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
-    claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
-    why = reason.removeprefix("gateway restart, ")
-    cut = why != reason
-    delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                 f"({why}); the wake was delivered to ")
-    return {
-        "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-        "delivered_line": delivered + "this session",
-        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+def lost_line(task_id: str, reason: str) -> dict:
+    """The chat line of a wake whose helper gave no result. ``lost`` makes ``send_part`` post it only when neither this
+    wake nor a later one of the card reached anybody."""
+    cut = reason.startswith("gateway restart, ")
+    return {"line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
+            "lost": True}
 
 
-def _route_is_home(runner: Any, handback: dict) -> bool:
-    """The chat of ``handback``'s line is the chat of the session that got its turn (blocking). False when the home
-    cannot be read: a line must not claim this chat then."""
+def _later_wake(state: Any, handback: dict) -> Optional[dict]:
+    """A claim of the same card made after ``handback``'s own that was delivered, was handled, or is still open
+    (blocking). An open one runs or says itself that it was lost, so the card is not lost with this wake."""
     from gateway import kanban_boomerang_wake as ah
-    from gateway import kanban_home_route as hr
+    from hermes_cli import kanban_db as kb
 
-    route = handback.get("route") or {}
-    try:
-        home = ah._entry_home(getattr(runner, "session_store", None), handback, handback.get("home_sid") or "")
-    except Exception as exc:  # health: allow BLE001 -- the line is still owed; only its wording depends on this
-        logger.warning("kanban boomerang-wake: home of %s not read for its line: %s", handback.get("task_id"), exc)
-        return False
-    origin = getattr(home, "origin", None)
-    if origin is None:
-        return False
-    target = hr.HomeTarget(str(route.get("platform") or "").lower(), str(route.get("chat_id") or ""),
-                           str(route.get("thread_id") or ""))
-    return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
+    key = handback.get("claim_key") or ""
+    mine = state.get_claim(key)
+    if not mine:
+        return None
+    card, claims = key.rpartition("|")[0] + "|", state.claims()
+    if ah._row_mode(state):   # ``claims`` has the open ones only; the closed ones are read by event
+        conn = ah._readonly(kb, handback.get("board"))
+        try:
+            later = conn.execute("SELECT id FROM task_events WHERE task_id = ? AND id > ?",
+                                 (handback["task_id"], int(mine["event_id"]))).fetchall()
+        finally:
+            conn.close()
+        claims.update(state.claims_of([f"{card}{row[0]}" for row in later]))
+    return next((c for k, c in claims.items() if k != key and k.startswith(card)
+                 and ah._claimed_at(c) > ah._claimed_at(mine)
+                 and (c.get("state") in ah.OPEN_STATES or c.get("resurface_delivered")
+                      or c.get("outcome") in ah.HANDLED_OUTCOMES)), None)
 
 
-async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
-                    turn_failed: bool) -> bool:
+async def _not_lost(state: Any, handback: dict, *, arrived: bool) -> bool:
+    """True, and one log line, when a lost line would be wrong: nothing goes to the chat then."""
+    if arrived:
+        why = "the wake was delivered"
+    else:
+        try:
+            later = await asyncio.to_thread(_later_wake, state, handback)
+        except Exception as exc:  # health: allow BLE001 -- unread claims: the owner is told, as without this check
+            logger.warning("kanban boomerang-wake: later wakes of %s not read: %s", handback["task_id"], exc)
+            return False
+        if later is None:
+            return False
+        why = f"a later wake has the card (delegation={later.get('delegation_id')} state={later.get('state')})"
+    logger.info("kanban boomerang-wake: %s no lost line in chat: %s delegation=%s", handback["task_id"], why,
+                handback.get("delegation_id"))
+    return True
+
+
+async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
+                    arrived: bool, turn_failed: bool) -> bool:
     """One part of a pending handback; ``failure`` says why it was not taken."""
     from gateway import kanban_boomerang_wake as ah
 
@@ -637,12 +654,11 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
+        if handback.get("lost") and await _not_lost(state, handback, arrived=arrived):
+            return True
         # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
         # that is still owed or was dead-lettered.
         line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
-        away = handback.get("delivered_away_line") if arrived else None
-        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
-            line = away
         return await ah.post_line(runner, handback, str(line or ""))
     finally:
         ah._SEND_FAILURE.reset(token)

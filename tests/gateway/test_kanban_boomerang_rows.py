@@ -475,3 +475,17 @@ def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: 
     for did in reports:
         state.drop_handback(did)
     assert not bw.BoomerangWakeState().handbacks()
+
+
+@pytest.mark.parametrize('outcome, silent', [('surfaced', True), ('dropped', False)])
+def test_a_later_closed_wake_is_found_by_its_event(rig, outcome, silent):
+    # t_14c4efd2: ``claims`` gives the open rows only
+    rig.sql(f"INSERT INTO task_events (task_id, kind, created_at) VALUES ('{rig.tid}', 'completed', 1)")
+    last, = rig.sql('SELECT MAX(id) FROM task_events')[0]
+    state = bw.BoomerangWakeState()
+    mine, later = entry(rig, last - 1), entry(rig, last)
+    assert state.claim(mine['key'], mine) and state.claim(later['key'], later)
+    state.update_claim(later['key'], state='terminal', outcome=outcome)
+    assert later['key'] not in state.claims()
+    found = bw.wake_queue._later_wake(state, dict(claim_key=mine['key'], task_id=rig.tid, board='default'))
+    assert (found or {}).get('key') == (later['key'] if silent else None)

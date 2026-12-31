@@ -2585,7 +2585,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
+        ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
                                         turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
@@ -4508,7 +4508,7 @@ async def _lost(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     # reconcile drain instead of being dropped (t_525de3f0).
     # action "resurface" keeps the stale guard off this row, as before the queue (Prism f0e927560d38).
     did, row = handback_row(entry, {"action": "resurface"}, turn_text=str(entry.get("wake_text") or ""))
-    row.update(wake_queue.lost_lines(entry["task_id"], reason))
+    row.update(wake_queue.lost_line(entry["task_id"], reason))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="lost",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=(did, row))
     await deliver_handbacks(runner, state, delegation_id=did)
@@ -4724,7 +4724,7 @@ async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: 
         # Quiet on success; a refused turn also owes one lost line (Prism af30fe379f6c). Both stay
         # pending in the handback queue until their receipt (t_525de3f0).
         did, row = handback_row(entry, {"action": "resurface"}, turn_text=finding_text(entry, {"summary": summary}, "child surfaced"))
-        row.update(parts=[PART_TURN], warn_on_failure=True,
+        row.update(parts=[PART_TURN], warn_on_failure=True, lost=True,
                    line=f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason}); "
                         f"child surfaced: {str(summary)[:300]}")
         await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="surfaced",

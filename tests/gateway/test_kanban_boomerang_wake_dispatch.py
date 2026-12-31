@@ -2121,8 +2121,7 @@ def test_reconciler_dead_child_resurfaced_once(env, caplog):
         f"kanban boomerang-wake: {tid} lost reason=gateway restart, retry spent resurfaced delivered=True "
         f"delegation={entry['delegation_id']}"]
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
-    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == []
     assert ah.BoomerangWakeState().get_claim(entry["key"])["resurfaced"] is True
     assert len(env["dispatched"]) == 1, "a spent retry was redispatched"
 
@@ -2192,9 +2191,10 @@ def test_restart_with_moved_card_or_expired_budget_is_lost(env):
     _kill(env, a)
     _kill(env, b)
     assert asyncio.run(ah.reconcile(env["runner"])) == 2
-    assert sorted(s for s in env["adapter"].sent if "boomerang-wake" in s) == sorted([
-        f"boomerang-wake {moved}: helper cut by a gateway restart (card moved); the wake was delivered to this session",
-        f"boomerang-wake {old}: helper cut by a gateway restart (budget expired); the wake was delivered to this session"])
+    assert sorted(t.text for t in env["adapter"].handled) == sorted([f"Task {moved} wake", f"Task {old} wake"])
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == []
+    assert {ah.BoomerangWakeState().get_claim(e["key"])["reason"] for e in (a, b)} == {
+        "gateway restart, card moved", "gateway restart, budget expired"}
     assert len(env["dispatched"]) == 2, "a moved/expired claim was redispatched"
 
 
@@ -2302,7 +2302,7 @@ def test_restart_surfaced_finding_failed_redelivery_posts_one_lost_line(env, mon
 
 def test_queued_lost_resurface_is_not_dropped_by_a_newer_owner_comment(env):
     """Prism f0e927560d38: a re-surface obligation (lost) is not a surface verdict; a newer owner
-    comment must not drop its queued turn or its lost line on the reconcile retry."""
+    comment must not drop its queued turn on the reconcile retry."""
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
@@ -2321,8 +2321,7 @@ def test_queued_lost_resurface_is_not_dropped_by_a_newer_owner_comment(env):
     assert ah.stale_surface_reason(entry) == "owner comment newer than handback"
     asyncio.run(ah.reconcile(env["runner"]))
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
-    assert env["adapter"].sent == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+    assert env["adapter"].sent == []
     assert state.handbacks() == {}
 
 
@@ -2399,7 +2398,7 @@ def test_restart_completed_wake_without_verdict_redispatches_verification(env):
 
 def test_redispatched_verification_killed_again_is_lost_once(env):
     """The redispatch is bounded: a second restart under the redispatched verification (no verdict yet)
-    posts today's warning + re-surface once, and never starts a third child."""
+    re-surfaces the wake once, and never starts a third child."""
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
@@ -2410,13 +2409,12 @@ def test_redispatched_verification_killed_again_is_lost_once(env):
     assert _reconcile(env) == 1
     assert _reconcile(env) == 0
     assert env["dispatched"][-1] is new and len(env["dispatched"]) == 2
-    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == []
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
 
 
-def test_restart_review_wake_with_verdict_on_board_still_warns(env):
-    """Only completion notices are silenced: a review wake on a card still in review is real lost work."""
+def test_restart_review_wake_with_verdict_on_board_is_re_delivered(env):
+    """Only a completion notice is dropped: a review wake on a card still in review goes to the owner again."""
     tid = _review_card(env)
     entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested",
                            state=ah.STATE_RUNNING)
@@ -2424,8 +2422,7 @@ def test_restart_review_wake_with_verdict_on_board_still_warns(env):
     assert ah.record_surface(entry, "child surfaced it")
     _kill(env, entry)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
-    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+    assert [s for s in env["adapter"].sent if "boomerang-wake" in s] == []
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "lost"
 

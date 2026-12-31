@@ -309,5 +309,5 @@ def test_a_restart_claim_whose_board_never_opens(env, monkeypatch):
     lock = LockedOnce(monkeypatch, "_closed_verdict", **_BROKEN)
     _settle(env)
     assert lock.raised, lock.seen
-    assert [line for line in env["adapter"].sent if "boomerang-wake" in line] == [
-        f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"]
+    assert [line for line in env["adapter"].sent if "boomerang-wake" in line] == []
+    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]

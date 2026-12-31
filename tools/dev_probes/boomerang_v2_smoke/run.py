@@ -98,7 +98,7 @@ def re_superseded_line(card: str) -> re.Pattern:
 
 
 def re_lost_line(card: str) -> re.Pattern:
-    """The line of a restart-cut helper that was not redispatched: the wake was delivered (no warning) or lost."""
+    """The line of a restart-cut helper: the wake was lost, or (gateways before t_14c4efd2) delivered."""
     c = re.escape(card)
     return re.compile(_WARN + r"boomerang-wake lost\s+(?:for\s+)?" + c + r"\b"
                       r"|boomerang-wake " + c + r": helper cut by a gateway restart \(")
@@ -1519,12 +1519,9 @@ def _s4_redispatch_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_pat
               FAIL if lost else PASS, lost.content if lost else f"none ({ctx.window_label()})")
 
 
-S4_CUT_DELIVERED = "helper cut by a gateway restart (retry spent); the wake was delivered to this session"
-
-
 def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path: Path) -> None:
-    """Fallback: the card's restart retry is already spent, so the reconciler re-surfaces the wake and
-    posts `helper cut by a gateway restart (retry spent)`; no redispatch, no late completion."""
+    """Fallback: the card's restart retry is already spent, so the reconciler re-surfaces the wake.
+    It was delivered, so no line in the chat; no redispatch, no late completion."""
     arm = "fallback arm"
     cut = _s4_cut_child(ctx, rep, log, chat, pid_path, "s4_fallback",
                         "bv2 smoke s4: child in flight across a gateway restart (retry spent)", arm, prespend=True)
@@ -1543,14 +1540,13 @@ def _s4_fallback_arm(ctx: Ctx, rep: StepReport, log: GatewayLog, chat, pid_path:
         rep.check(f"{arm}: resurfaced delivered=True", PASS if delivered == "True" else FAIL,
                   f"delivered={delivered}")
     lost = ctx.poll(lambda: find_chat(chat, re_lost_line(card)), ctx.tick_window + ctx.tick)
-    rest = lost.content if lost else ""
-    rep.check(f"{arm}: origin chat `boomerang-wake {card}: {S4_CUT_DELIVERED}`",
-              PASS if lost and S4_CUT_DELIVERED in rest else FAIL, rest or "absent")
+    rep.check(f"{arm}: ZERO `warning boomerang-wake lost {card}` or `helper cut` lines in the origin chat",
+              FAIL if lost else PASS, lost.content if lost else f"none ({ctx.window_label()})")
     re_redis = re.compile(ctx.plan["expect"]["redispatch_log_regex"].format(card=re.escape(card)))
     redis = find_log(log, re_redis, after_ts=after)
     rep.check(f"{arm}: no redispatch for {card}", FAIL if redis else PASS, redis or "none")
     # Prism b2a4a7e824f7: watch for a stale child's late completion for a FULL tick window after the
-    # lost-warning, not a single read; a post one second after the last read must still fail the drill.
+    # re-surface, not a single read; a post one second after the last read must still fail the drill.
     late = ctx.poll(lambda: find_chat(chat, re_boomerang_wake_line(card)), ctx.tick_window)
     rep.check(f"{arm}: no late `boomerang handled {card}` within {ctx.window_label()} after the re-surface",
               FAIL if late else PASS, late.shown if late else "none")
