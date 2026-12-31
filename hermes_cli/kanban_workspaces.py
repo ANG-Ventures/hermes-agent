@@ -13,8 +13,13 @@ through :func:`read`.
 * No row means "none recorded": a card from before the switch, or a board rebuilt from Linear (rows are local to one
   machine). The readers then use the events, which are still written.
 * A table that cannot be read holds the workspace: every reader gives the answer that keeps the files.
+* Custody of a carried directory lasts as long as the directory, whatever becomes of the card. Closing the card does
+  not end it. It ends when Kanban removes the directory on its host (:func:`removed`: the row is ``gone``), and passes
+  on when the card gives the directory to another (:func:`transferred`). A directory removed by anything else keeps
+  its row: a carry that is refused costs less than one that overwrites.
 
-``python -m hermes_cli.kanban_workspaces backfill|compare [--board SLUG]`` works on the open cards.
+``python -m hermes_cli.kanban_workspaces backfill|compare [--board SLUG]`` works on the open cards, and on the closed
+ones that have rows or carried a directory.
 """
 from __future__ import annotations
 
@@ -37,10 +42,21 @@ from hermes_cli import record_switch
 NAME = "workspaces"
 CARRIED_EVENT = "workspace_carried"
 STUDIO = "studio"
-NOT_RECORDED: Any = object()
+
+
+class _NotRecorded:
+    def __repr__(self) -> str:
+        return "not recorded"
+
+
+NOT_RECORDED: Any = _NotRecorded()
 UNREADABLE_HOST = "workspace-record-unreadable"   # no pool host has this name: a card bound to it waits
 _HERE = "state NOT IN ('moved','gone')"
 _CARRIED = "source_id IN (SELECT s.id FROM workspaces s WHERE s.host <> workspaces.host)"
+# The rows of the directories at a path that a card (other than one) carried, and of the cards they went to from there
+_CARRIED_LINE = ("WITH RECURSIVE line(id) AS (SELECT id FROM workspaces WHERE path = ? AND owner_task_id <> ? "
+                 f"AND {_CARRIED} UNION SELECT n.id FROM workspaces n JOIN line ON n.source_id = line.id) "
+                 "SELECT id FROM line")
 UNPLACED_CHAIN = 0   # no run has this id
 _BROKEN_CHAIN = "its --continues chain names no transfer"
 _SAID_MAX = 4096
@@ -261,16 +277,40 @@ def carried_host_by_event(conn: sqlite3.Connection, task_id: str, workspace_path
 
 def carried_by_another_event(conn: sqlite3.Connection, task_id: str, workspace_path: str) -> bool:
     """Whether another card's carry event names ``workspace_path``."""
-    needle = json.dumps(workspace_path)
-    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE kind=? AND task_id<>? AND instr(payload, ?) > 0",
-                                   (CARRIED_EVENT, task_id, needle)):
+    return any(_carries(conn, "task_id<>? AND instr(payload, ?) > 0", (task_id, json.dumps(workspace_path)),
+                        workspace_path))
+
+
+@dataclass(frozen=True)
+class Carry:
+    task_id: str
+    path: str
+    host: str     # "": the event does not say
+
+
+def _carries(conn: sqlite3.Connection, where: str, args: tuple, path: Optional[str] = None) -> Iterator[Carry]:
+    """The carry events, one for each path an event names, or only for ``path``. One that cannot be read counts."""
+    for task_id, payload in conn.execute(
+            f"SELECT task_id, payload FROM task_events WHERE kind = ? AND {where} ORDER BY id", (CARRIED_EVENT, *args)):
         try:
             doc = json.loads(payload or "{}")
-        except (TypeError, ValueError):
-            return True
-        if workspace_path in (doc.get("workspace"), doc.get("path")):
-            return True
-    return False
+            named, host = {doc.get("workspace"), doc.get("path")}, doc.get("host")
+        except (TypeError, ValueError, AttributeError):
+            named, host = {path or "?"}, None
+        for one in sorted(p for p in named if isinstance(p, str) and p and path in (None, p)):
+            yield Carry(task_id, one, host.lower() if isinstance(host, str) else "")
+
+
+def _no_row(conn: sqlite3.Connection, carries: Iterator[Carry]) -> list[Carry]:
+    """Those of ``carries`` that no row tells of. A row that says the directory is gone does tell."""
+    return [c for c in dict.fromkeys(carries) if not _select(
+        conn, f"WHERE owner_task_id = ? AND host = ? AND path = ? AND {_CARRIED} LIMIT 1",
+        (c.task_id, c.host, _key(c.path)))]
+
+
+def carried_without_a_row(conn: sqlite3.Connection, task_id: str, path: str) -> list[Carry]:
+    """The carries to ``path`` by other cards that only an event tells of: what :func:`carried_by_another` misses."""
+    return _no_row(conn, _carries(conn, "task_id<>? AND instr(payload, ?) > 0", (task_id, json.dumps(path)), path))
 
 
 def studio_run_by_event(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
@@ -333,12 +373,13 @@ def studio_run_by_event(conn: sqlite3.Connection, task_id: str) -> Optional[int]
 def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     row = conn.execute("SELECT workspace_path, workspace_kind, origin_host FROM tasks WHERE id = ?",
                        (task_id,)).fetchone() or (None, None, None)
-    path, kind, origin = row[0], row[1] or "scratch", (row[2] or "").lower()
-    pool = origin if origin and origin != STUDIO else None
+    path, kind, origin = row[0], row[1] or "scratch", row[2] or ""
     studio_run = studio_run_by_event(conn, task_id)
     carried = carried_host_by_event(conn, task_id, path)
+    at = origin or carried or ""   # closing a card clears its origin host; its files stay where they were carried
+    pool = at.lower() if at.lower() not in ("", STUDIO) else None
     pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ?",   # one spelling: a run
-                            (task_id, row[2])).fetchone()[0] if pool else None                # sets both columns
+                            (task_id, at)).fetchone()[0] if pool else None                    # sets both columns
     left = next(_leaves(conn, task_id), None)
     left_run = None
     if left and left.host:
@@ -531,6 +572,24 @@ def transferred(conn: sqlite3.Connection, parent_id: str, child_id: str, fresh: 
     _record(conn, parent_id, rows)
 
 
+def removed(conn: Optional[sqlite3.Connection], host: str, path: str) -> bool:
+    """The directory at ``host:path`` was removed. That ends the custody of a carry; no reader asks it of another row.
+    True always: the files are gone, also when the row cannot be written. It then stays, and holds the path."""
+    if conn is None:
+        return True
+
+    def rows() -> None:
+        with _txn(conn):
+            there = _at(conn, host, path)
+            if there and _select(conn, f"WHERE id IN ({_CARRIED_LINE}) AND host = ? LIMIT 1", (_key(path), "", there.host)):
+                set_state(conn, there.id, "gone")
+    try:
+        rec.write(conn, NAME, rows)
+    except (sqlite3.Error, rec.RecordsUnreadable) as exc:
+        rec.failed(NAME, exc, "on")
+    return True
+
+
 def held(conn: sqlite3.Connection, task_id: str) -> None:
     """A delete of the card's directory was refused."""
     path, kind = _where(conn, task_id)
@@ -541,6 +600,9 @@ def held(conn: sqlite3.Connection, task_id: str) -> None:
 
     def rows(owner: str) -> None:
         now = current(conn, task_id)
+        if now is None and _select(conn, f"WHERE owner_task_id = ? AND path = ? AND state = 'gone' AND {_CARRIED} LIMIT 1",
+                                   (owner, _key(path))):
+            return   # removed on its host: what is refused now is the Studio's placeholder
         set_state(conn, now.id if now else place(conn, task_id=owner, host=last[0] if last else STUDIO, path=path,
                                                  kind=kind), "held")
     _record(conn, task_id, rows)
@@ -549,7 +611,8 @@ def held(conn: sqlite3.Connection, task_id: str) -> None:
 # --- read -----------------------------------------------------------------------------------------
 
 def _carried_to(conn: sqlite3.Connection, task_id: str, path: str) -> Optional[str]:
-    found = _select(conn, f"WHERE owner_task_id = ? AND path = ? AND {_HERE} AND {_CARRIED} "
+    # One that is gone still counts: the Studio's copy is no more the card's work than before the removal.
+    found = _select(conn, f"WHERE owner_task_id = ? AND path = ? AND state <> 'moved' AND {_CARRIED} "
                           "ORDER BY rowid DESC LIMIT 1", (task_id, _key(path)))
     return found[0].host if found else None
 
@@ -559,11 +622,59 @@ def carried_to(conn: sqlite3.Connection, task_id: str, path: str) -> Any:
     return _carried_to(conn, task_id, path) or (None if _own(conn, task_id) else NOT_RECORDED)
 
 
-def carried_by_another(conn: sqlite3.Connection, task_id: str, path: str) -> Any:
-    """True when another card carried the directory at ``path``, whatever became of it since; else
-    :data:`NOT_RECORDED`, because a closed card may have no row."""
-    others = _select(conn, f"WHERE path = ? AND owner_task_id <> ? AND {_CARRIED} LIMIT 1", (_key(path), task_id))
-    return True if others else NOT_RECORDED
+def carried_by_another(conn: sqlite3.Connection, task_id: str, path: str) -> bool:
+    """Whether a directory that another card carried to ``path`` is still there: its row, or the row of the card it was
+    given to, is not ``gone``, or a card has worked at that place since. A card that was given such a directory gets
+    True as well: a carry of its Studio copy would overwrite the files it was given."""
+    return bool(_select(
+        conn, f"w WHERE id IN ({_CARRIED_LINE}) AND CASE state "
+              "WHEN 'gone' THEN EXISTS (SELECT 1 FROM workspaces h WHERE h.host = w.host AND h.path = w.path "
+              "AND h.state NOT IN ('moved','gone')) "
+              "WHEN 'moved' THEN NOT EXISTS (SELECT 1 FROM workspaces n WHERE n.source_id = w.id) ELSE 1 END LIMIT 1",
+        (_key(path), task_id)))
+
+
+def carry_shared(conn: sqlite3.Connection, task_id: str, path: str) -> bool:
+    """Whether another card carried the directory at ``path``. In ``on`` the rows answer. A carry that has none (its
+    card is from before the switch, and no backfill was run) is still answered by its event, with one log line each
+    time: with none of those lines the events are not needed here."""
+    mode = record_switch.mode(NAME)
+    if mode == "on":
+        try:
+            if carried_by_another(conn, task_id, path):
+                return True
+            lost = carried_without_a_row(conn, task_id, path)
+        except rec.RecordsUnreadable as exc:
+            _say(conn, task_id, "carry_path_shared",
+                 f"kanban records: {NAME} of {task_id} unreadable, its workspace is held ({exc})")
+            return True
+        if lost:
+            _log.warning("record_fallback name=%s key=%s field=carry_path_shared path=%s carried_by=%s", NAME, task_id,
+                         path, ",".join(sorted({c.task_id for c in lost})))
+        return bool(lost)
+    answer = carried_by_another_event(conn, task_id, path)
+    if mode == "shadow":
+        from hermes_cli.kanban_db_connect import on_commit
+
+        def compare() -> None:
+            try:
+                old, new = _carry_answers(conn, task_id, path)
+            except rec.RecordsUnreadable as exc:
+                _say(conn, "", "", f"kanban records: {NAME} not compared ({exc})")
+                return
+            if old != new:
+                _say(conn, task_id, "carry_path_shared", f"record_mismatch name={NAME} key={task_id} "
+                                                         f"field=carry_path_shared old={old!r} new={new!r}")
+        on_commit(conn, compare)
+    return answer
+
+
+def _carry_answers(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Any]:
+    """The events' answer and the rows', :data:`NOT_RECORDED` for a carry that only an event tells of. An event does
+    not know that its directory was removed: where a row says so, that is no difference."""
+    if carried_by_another(conn, task_id, path):
+        return carried_by_another_event(conn, task_id, path), True
+    return (True, NOT_RECORDED) if carried_without_a_row(conn, task_id, path) else (False, False)
 
 
 def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
@@ -657,37 +768,64 @@ def read(conn: sqlite3.Connection, task_id: str, field: str, *, old: Callable[[]
 # --- backfill and compare -------------------------------------------------------------------------
 
 def differences(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Any, Any]]:
-    """``(reader, the events' answer, the rows' answer)`` of every reader that would answer differently in ``on``."""
+    """``(reader, the events' answer, the rows' answer)`` of every reader that would answer differently in ``on``, or
+    that says True only because an event does."""
     from hermes_cli import kanban_db_workspace as kbw
 
     path = _where(conn, task_id)[0]
-    pairs: list[tuple[str, Any, Any]] = [   # of the card, and of the cards whose directory it reads
+    pairs: list[tuple[str, Any, Any]] = [   # a carry of its own without a row: what another card at that path is told
+        (f"carry_path_shared:{c.path}", True, NOT_RECORDED) for c in _no_row(conn, _carries(conn, "task_id = ?", (task_id,)))]
+    pairs += [   # of the card, and of the cards whose directory it reads
         ("bind_host" if t == task_id else f"bind_host:{t}", kbw.bind_host_by_event(conn, t, path),
          kbw.bind_host_by_run(conn, t, path)) for t, _ in _chain(conn, task_id)]
     if path:
         pairs += [("carried_host", carried_host_by_event(conn, task_id, path), carried_to(conn, task_id, path)),
-                  ("carry_path_shared", carried_by_another_event(conn, task_id, path),
-                   carried_by_another(conn, task_id, path)),
+                  ("carry_path_shared", *_carry_answers(conn, task_id, path)),
                   ("ran_on_studio", studio_run_by_event(conn, task_id) is not None,
                    ran_on_studio(conn, task_id))]
-    return [p for p in pairs if p[2] is not NOT_RECORDED and p[1] != p[2]]
+    return [p for p in pairs if p[1] != p[2] and (p[2] is not NOT_RECORDED or p[1] is True)]
 
 
 def _cards(conn: sqlite3.Connection) -> list[str]:
-    """The open cards, and closed ones that have rows: one of those can be opened again."""
+    """The open cards, and closed ones that have rows or carried a directory: one can be opened again, and what it
+    carried is still there."""
     return [r[0] for r in conn.execute(
-        "SELECT id FROM tasks WHERE status NOT IN ('done','archived') "
-        "UNION SELECT owner_task_id FROM workspaces ORDER BY 1")]
+        "SELECT id FROM tasks WHERE status NOT IN ('done','archived') UNION SELECT owner_task_id FROM workspaces "
+        "UNION SELECT task_id FROM task_events WHERE kind = ? ORDER BY 1", (CARRIED_EVENT,))]
+
+
+def _undecided(conn: sqlite3.Connection, seen: Replay) -> list[tuple[Carry, str]]:
+    """The card's carries without a row that :func:`_seed` cannot write, each with the reason."""
+    out = []
+    for c in _no_row(conn, _carries(conn, "task_id = ?", (seen.task_id,))):
+        there = _at(conn, c.host, c.path)
+        if seen.unplaced:
+            why = seen.unplaced
+        elif not same_path(c.path, seen.path):
+            why = f"the card works in {seen.path} now"
+        elif c.host != seen.carried:
+            why = f"its newest carry is to {seen.carried}"
+        elif there and there.owner_task_id not in (c.task_id, *_givers(conn, c.task_id, c.path)):
+            why = f"that directory has a row of {there.owner_task_id}"
+        else:
+            continue
+        out.append((c, why))
+    return out
 
 
 def backfill(conn: sqlite3.Connection, *, apply: bool) -> dict[str, list[str]]:
-    """Give each open card without rows the rows its events describe, and add to the others what a time in ``off`` left
-    out. No row is deleted: the events may be gone. Safe to repeat. One short transaction per card."""
-    out: dict[str, list[str]] = {"written": [], "repaired": [], "kept": [], "unplaced": []}
+    """Give each card without rows (:func:`_cards`) the rows its events describe, and add to the others what a time in
+    ``off`` left out. No row is deleted: the events may be gone. A carry that the events do not settle is listed as
+    ``undecided`` and not written. Safe to repeat. One short transaction per card."""
+    out: dict[str, list[str]] = {"written": [], "repaired": [], "kept": [], "unplaced": [], "undecided": []}
     for task_id in _cards(conn):
         with _txn(conn) if apply else contextlib.nullcontext():
             seen, own = replay(conn, task_id), _own(conn, task_id)
             lacks = _lacks(conn, seen)
+            unsettled = _undecided(conn, seen)
+            out["undecided"] += [f"{c.task_id} carried={c.host} path={c.path} why={why}" for c, why in unsettled]
+            if any(c.host == seen.carried and same_path(c.path, seen.path) for c, _ in unsettled):
+                continue   # such as one where another card has a row: that is not overwritten
             if not lacks and (own or not seen.unplaced):
                 out["kept"].append(task_id)
                 continue
@@ -725,7 +863,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     with contextlib.closing(kb.connect(board=args.board, readonly=not args.apply)) as conn:
         if args.verb == "backfill":
             done = backfill(conn, apply=args.apply)
-            for kind in ("written", "repaired", "unplaced"):
+            for kind in ("written", "repaired", "unplaced", "undecided"):
                 for line in done[kind]:
                     print(f"{kind}: {line}")
             print(("" if args.apply else "dry run: ") + " ".join(f"{k}={len(v)}" for k, v in done.items()))
