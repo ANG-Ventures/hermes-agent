@@ -24,10 +24,16 @@ logger = logging.getLogger("plugins.platforms.telegram.adapter")
 _LEFTOVERS_WAIT_S = 10.0
 
 
+def _written(update: Update) -> Any:
+    """The message someone wrote. ``effective_message`` of a button press is the bot's own."""
+    return update.message or update.edited_message or update.channel_post or update.edited_channel_post
+
+
 class TelegramUpdateFilesMixin:
     """``_update_files`` is None unless the switch is on, a gateway owns the adapter and it polls."""
 
     _update_files: Optional[UpdateFiles] = None
+    _leftover_update_ids: frozenset[int] = frozenset()  # dispatched again after a kill
 
     async def _open_update_files(self: Any) -> None:
         """Right before the first poll: dispatch what a dead process left ahead of anything newer."""
@@ -39,7 +45,7 @@ class TelegramUpdateFilesMixin:
         app, bot_id = self._app, self._bot.id
         _load_receipts(self, bot_id)
         files = self._update_files = UpdateFiles(runner, self, self._update_receipt_dir, bot_id, self._held_update_files)
-        fed = 0
+        fed: set[int] = set()
         for work, data, late in await files.leftovers():
             update = Update.de_json(data, self._bot)
             if late:
@@ -47,8 +53,9 @@ class TelegramUpdateFilesMixin:
                 continue
             # Received while a gateway polled: only a command is too old to run, as after any other start.
             self._fetch_cutoffs[update.update_id] = time.time()
+            fed.add(update.update_id)
+            self._leftover_update_ids = frozenset(fed)
             await app.update_queue.put(update)
-            fed += 1
         if fed:
             # In the gateway's start queue before it looks for turns to resume: a chat with a waiting message is not
             # resumed, or the message would be answered twice.
@@ -99,7 +106,7 @@ class TelegramUpdateFilesMixin:
         work, leftover = files.dispatching(update.update_id) if files is not None else (None, False)
         if work is None:
             return False, False
-        message = self._effective_update_message(update)
+        message = _written(update)
         if message is None or self._backlog_routes_as_command(message):
             await files.done(work)
             return leftover, False
@@ -114,7 +121,7 @@ class TelegramUpdateFilesMixin:
 
     def _leftover_event(self: Any, update: Update, *, told: bool = False) -> Any:
         """The event the update becomes, to know its chat. ``told``: None unless its sender expects an answer."""
-        message = self._effective_update_message(update)
+        message = _written(update)
         if message is None or (told and (self._backlog_routes_as_command(message) or not self._should_process_message(message)
                                          or not self._is_user_authorized_from_message(message))):
             return None

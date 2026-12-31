@@ -124,11 +124,26 @@ class UpdateFiles:
             work.event, work.adapter, work.idle = event, self.adapter, False
             work.entering += 1
         try:
+            if not self.runner._startup_restore_in_progress:  # else it is parked, and handed over again after the start
+                await self._count_offer(event, [w for w in works if w.leftover])
             yield
         finally:
             for work in works:
                 work.entering -= 1
                 work.routes.add(self._route(event))  # after the intake: it can move an event to another topic
+
+    async def _count_offer(self, event: Any, works: list[OpenUpdate]) -> None:
+        """As in the spool: one that is handed over by ``MAX_OFFERS`` processes that all died may be what kills them."""
+        for work in works:
+            try:
+                marked = await asyncio.to_thread(spool.mark_in_work, work.path, self.state.boot)
+            except OSError:
+                logger.warning("unanswered update %s could not be marked as in work", work.path, exc_info=True)
+                continue
+            self.state.updates.pop(work.path, None)
+            event._update_files = tuple(marked if p == work.path else p for p in event._update_files)
+            work.path = marked
+            self.state.updates[marked] = work
 
     def _route(self, event: Any) -> str:
         """The chat's lane; "" when it cannot be told now: then the intake refuses the message and says so."""
@@ -145,7 +160,7 @@ class UpdateFiles:
         """``(file, update, too_late)`` of what a dead process left of this bot, oldest first, and of what this one
         fetched for a connection that ended before the dispatch. ``too_late``: over the spool's age or offer limit."""
         taken = {p for p, w in (*self.state.updates.items(), *self.state.parked.items()) if w.dispatched or w.event}
-        found = await asyncio.to_thread(self._load, taken | set(self.state.parked), set(self.state.updates))
+        found = await asyncio.to_thread(self._load, taken | set(self.state.parked))
         out = []
         for path, update, late in found:
             work = self.state.updates.get(path) or self._open(path, update["update_id"], leftover=True)
@@ -156,7 +171,7 @@ class UpdateFiles:
         self._start_sweep()
         return out
 
-    def _load(self, taken: set[str], mine: set[str]) -> list[tuple[str, dict, bool]]:
+    def _load(self, taken: set[str]) -> list[tuple[str, dict, bool]]:
         out: list[tuple[str, dict, bool]] = []
         now = time.time()
         for path in sorted(self.directory.glob("*")):
@@ -171,14 +186,13 @@ class UpdateFiles:
                 if drain_notice.followup_id(path) in self.state.spooled_updates:
                     path.unlink()  # the spool has the message: the process was killed between the two writes
                     continue
-                update = json.loads(path.read_text(encoding="utf-8"))
+                update = json.loads(path.read_text(encoding="utf-8-sig"))
                 if not isinstance(update, dict) or update.get("update_id") != int(name[3]):
                     raise ValueError("not an update")
                 offers = spool._IN_WORK.search(path.name)
                 late = now - int(name[1]) / 1e6 > spool.MAX_REPLAY_AGE_S or (
                     offers is not None and int(offers[2]) >= spool.MAX_OFFERS)
-                kept_as = str(path) if str(path) in mine or late else spool.mark_in_work(str(path), self.state.boot)
-                out.append((kept_as, update, late))
+                out.append((str(path), update, late))
             except ValueError:
                 logger.warning("unanswered update %s is not readable; set aside", path.name)
                 with contextlib.suppress(OSError):

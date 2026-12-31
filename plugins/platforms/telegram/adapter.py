@@ -1756,11 +1756,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         except (TypeError, ValueError):
             return
 
+        # One a dead process fetched says nothing about what this session got: its neighbours may be answered.
+        leftover = update_id in self._leftover_update_ids
         previous = self._intake_last_update_id
         # Telegram can redeliver an update (retry after a failed confirm) and
         # PTB may dispatch out of order across queue drains; only a forward
         # jump proves loss, so ignore duplicates/regressions.
-        if previous is not None and update_id > previous + 1:
+        if not leftover and previous is not None and update_id > previous + 1:
             missing_count = update_id - previous - 1
             logger.warning(
                 "[%s] Telegram intake gap: %d update(s) consumed but never "
@@ -1773,7 +1775,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
                 previous,
                 update_id,
             )
-        if previous is None or update_id > previous:
+        if not leftover and (previous is None or update_id > previous):
             self._intake_last_update_id = update_id
 
         chat = getattr(update, "effective_chat", None)
