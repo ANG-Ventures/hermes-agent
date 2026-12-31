@@ -209,7 +209,7 @@ def _run_main(rig, monkeypatch, *, ticker) -> tuple:
                         lambda: scheduler_provider.InProcessCronScheduler())
     monkeypatch.setattr(scheduler_provider.InProcessCronScheduler, "start",
                         lambda self, stop, **_k: ticker(stop))
-    monkeypatch.setattr(script_runner, "ScriptRunner", lambda: rig.r)
+    monkeypatch.setattr(script_runner, "ScriptRunner", lambda link=None: rig.r)
     monkeypatch.setattr(_signal, "signal", lambda *_a: None)
     monkeypatch.setattr(rig.r, "shutdown", lambda: (steps.append("shutdown"), 0)[1])
     real_release = rig.r.release_land_hold

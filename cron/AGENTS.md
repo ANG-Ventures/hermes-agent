@@ -47,6 +47,9 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   deploy the gateway leaves the lane to the next runner (`runner_handing_over`), and takes it itself
   at `RUNNER_HANDOVER_MAX_S`, or sooner when the draining heartbeat goes stale. A slot that came due
   in that wait still runs once, also for a job that never catches up (`late_from_handover`).
+  `hermes cron runner` is a parent (`hermes_cli/cron_runner_parent.py`) that starts the next runner the
+  moment a drain begins, so the wait is one process start; the drained runner then writes only its own
+  heartbeat file (`script_runner_heartbeat.<pid>`), never the lane owner's.
 - **Headless ticks refuse, never spawn.** `hermes cron tick` (system crontab / external scheduler)
   calls `tick(headless=True)`; `cron/scheduler_gateway_gate.py` skips agent jobs when discovery
   says no gateway owns the home (`last_fire_error` stamped, one warning per tick, due instant

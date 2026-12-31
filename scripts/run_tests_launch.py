@@ -155,7 +155,7 @@ class _ForkedPytest:
             pass
 
 
-# A fleet worker's own temp area: TMPDIR=/wtmp/<4 hex>, a size-capped tmpfs whose sweep removes
+# A fleet worker's own temp area: TMPDIR=/wtmp/<card>-<run id>, a size-capped tmpfs whose sweep removes
 # the folder once the worker's runs have ended.
 _WORKER_RAM_MOUNT = "/wtmp"
 # Room the RAM area must have, both of them; with less, temp roots go to disk.
@@ -176,7 +176,7 @@ def _is_tmpfs_mount(mount: str) -> bool:
 
 
 def _worker_ram_root() -> str | None:
-    """``/wtmp/<hex>/hermes-pytest`` when TMPDIR is in a worker's RAM area with room, else None.
+    """``/wtmp/<card>-<run id>/hermes-pytest`` when TMPDIR is in a worker's RAM area with room, else None.
 
     Always directly under the worker's folder: a runner nested in a test inherits that test's
     TMPDIR, and roots stacked inside roots would push AF_UNIX test sockets past sun_path. The
