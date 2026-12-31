@@ -172,66 +172,68 @@ def _stored(rec: dict, text: Any, runner: Any = None, source: Any = None, around
     return dict(rec if masked is rec or not _masking_on(runner, source) else masked)
 
 
-def _masked_said(said: Any, turn_text: str, masked_before: bool) -> tuple:
+def _masked_said(said: Any, turn_text: str, numbers: set[str], masked_before: bool) -> tuple:
     """``MessageEvent._said`` as ``_masked`` keeps a record; a message whose number cannot be masked counts as
     unreadable (``WITHDRAWN``). ``masked_before``: the queued text went through the mask already (``/queue``, a steer),
     so it no longer tells which number or CVC to look for, and any that his words show is hidden."""
-    from agent.redact_cards import card_numbers, holds_only_masked, mask_alike, may_hold_card
-    out, numbers = [], card_numbers(turn_text)
+    from agent.redact_cards import holds_only_masked, mask_alike, shown_numbers
+    out = []
     for typed, clips, spoken in said:
         one = Said(mask_alike(typed, turn_text, all_values=masked_before), tuple(clips),
                    tuple(mask_alike(s, turn_text, all_values=masked_before) for s in spoken))
         words = "\n".join([one.typed, *one.heard])
-        clean = holds_only_masked(words, numbers) and not (masked_before and may_hold_card(words))
+        clean = holds_only_masked(words, numbers) and not (masked_before and shown_numbers(words))
         out.append(one if clean else Said(WITHDRAWN))
     return tuple(out)
 
 
-def _masked_words(held: dict, turn_text: str, masked_before: bool) -> dict:
-    """The event fields in *held* that repeat words of the turn, masked as they are in *turn_text*. ``_written`` still
-    tiles the masked text: every part keeps its length. One with a number that cannot be masked (a stripped mention
-    splits it) no longer fits that text, so then it names nobody."""
-    from agent.redact_cards import card_numbers, holds_only_masked, mask_alike
-    out: dict = {name: mask_alike(held[name], turn_text) for name in ("channel_context", "reply_to_text", "_goal_prompt")
-                 if isinstance(held.get(name), str)}
-    if held.get("_said"):
-        out["_said"] = _masked_said(held["_said"], turn_text, masked_before)
-    if held.get("_written"):
-        parts = tuple(part._replace(text=mask_alike(part.text, turn_text))
-                      for part in (written.Part(*p) for p in held["_written"]))
-        numbers = card_numbers(turn_text)
-        out["_written"] = parts if all(holds_only_masked(part.text, numbers) for part in parts) else ()
-    if held.get("_parts"):
-        out["_parts"] = tuple((who, mask_alike(words, turn_text)) for who, words in held["_parts"])
-    return out
-
-
 def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
-    """``(text, event fields)`` as a restart spools them: with the owning profile's mask on, neither holds a card number,
-    CVC or expiry the turn on *text* would hide (t_264969f2). Reads the config: off the loop."""
-    from agent.redact_cards import holds_masked_card, mask_alike, mask_card_numbers
+    """``(text, event fields)`` as a restart spools them: with the owning profile's mask on, no copy of the words holds a
+    card number that any of them shows, nor a CVC or expiry the turn on *text* would hide (t_264969f2). The text reads as
+    the live mask leaves it. Reads the config: off the loop."""
+    from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, shown_numbers
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
-    said = (words for one in held.get("_said") or () for words in (one[0], *one[2]))
-    turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
-    masked_before = isinstance(text, str) and holds_masked_card(text)
-    if not masked_before and mask_card_numbers(turn_text, json_quoting=False) == turn_text:
-        turn_text = ""   # nothing to hide
+    said = _turn_words(*(words for one in held.get("_said") or () for words in (one[0], *one[2])))
+    prompt, parts = held.get("_goal_prompt"), held.get("_parts") or ()
+    steers = "\n\n".join(words for _who, words in parts)
+    writers = [written.Part(*part) for part in held.get("_written") or ()]
     out = dict(held)
     meta = held.get("metadata")
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         out["metadata"] = {**meta, KEY: _stored(rec, text, runner, source, around)}
-    if turn_text and _masking_on(runner, source):
-        text = mask_alike(text, turn_text)
-        out.update(_masked_words(held, turn_text, masked_before))
-    return text, None if fields is None else out
+    turn_text = _turn_words(said, *around, text)   # his words may hold a number the queued text lost to the mask
+    copies = _turn_words(said, prompt, steers)
+    numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers)))
+    masked_before = holds_masked_card(text)
+    if not (numbers or masked_before) or not _masking_on(runner, source):
+        return text, None if fields is None else out
+    masked = mask_alike(text, turn_text, numbers=numbers, json_quoting=True)
+    if masked_before:
+        numbers |= shown_numbers(copies)
+    hide = partial(mask_alike, turn=turn_text, numbers=numbers, all_values=masked_before)
+    out.update({name: hide(held[name], json_quoting=True) for name in ("channel_context", "reply_to_text")
+                if isinstance(held.get(name), str)})
+    if held.get("_said"):
+        out["_said"] = _masked_said(held["_said"], turn_text, numbers, masked_before)
+    if prompt:   # it stays the start of the text, so an ended goal can still cut it
+        starts = text.startswith(prompt) and len(masked) == len(text)
+        out["_goal_prompt"] = masked[:len(prompt)] if starts else hide(prompt, json_quoting=True)
+    if parts:   # masked as one text: a number may begin in one and end in the next
+        steers, at, cut = hide(steers), 0, []
+        for who, words in parts:
+            cut.append((who, steers[at:at + len(words)]))
+            at += len(words) + 2
+        out["_parts"] = tuple(cut)
+    if writers:
+        out["_written"] = written.masked(writers, text, masked)
+    return masked, None if fields is None else out
 
 
 def row_content(content: Any, runner: Any = None, source: Any = None) -> Any:
-    """The *content* of a user row the gateway writes itself, masked as the agent masks the one it writes. A text keeps
-    its length: the row's origin spans count its characters."""
-    from agent.redact_cards import mask_card_numbers, mask_card_numbers_in_content
-    masked = mask_card_numbers(content, json_quoting=False) if isinstance(content, str) else mask_card_numbers_in_content(content)
+    """The *content* of a user row the gateway writes itself, masked as the agent masks the one it writes."""
+    from agent.redact_cards import mask_card_numbers_in_content
+    masked = mask_card_numbers_in_content(content)
     return masked if masked != content and _masking_on(runner, source) else content
 
 

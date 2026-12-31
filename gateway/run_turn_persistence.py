@@ -684,14 +684,14 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event, runner), **_event_meta}
         from agent.session_persistence import record_origin_parts
         from gateway import written
-        from session_rules.origin import fit_parts, stamp
+        from session_rules.origin import stamp
+        content = _user_entry["content"]
+        _user_entry["content"] = inbound_record.row_content(content, runner, getattr(event, "source", None))
         origin, parts = written.fitted(event)
         if origin:
             stamp(_user_entry, origin)
-        elif parts and (parts := fit_parts(_user_entry["content"], parts)):
-            record_origin_parts(_user_entry, parts)
-        # Last: the parts are found by their words, and the mask keeps each one's length.
-        _user_entry["content"] = inbound_record.row_content(_user_entry["content"], runner, getattr(event, "source", None))
+        elif parts and (parts := written.masked(parts, content, _user_entry["content"])):
+            record_origin_parts(_user_entry, list(parts))
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
         if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):

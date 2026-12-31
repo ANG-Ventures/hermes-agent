@@ -374,6 +374,56 @@ async def test_the_digits_of_a_cvc_stay_in_other_words_of_the_replayed_text(monk
     assert inbound_record.sender_words(turn) == (want,) and written.fitted(turn) == ("human", None)
 
 
+HALVES = f"{VISA[:4]} {VISA[4:8]}", f"{VISA[8:12]} {VISA[12:]}"
+_CARD_TEXT = f"Card: XXXXXXXXXXXX{VISA[-4:]}; CVC: XXX"
+
+
+@pytest.mark.parametrize("text, fields, secrets", [
+    (f"pay {HALVES[0]} {HALVES[1]}",
+     {"_written": (("human", None, f"pay {HALVES[0]}"), ("wake", None, f" {HALVES[1]}", 0))}, HALVES),
+    (_CARD_TEXT, {"_said": (("CVC: 817", (), ()),), "_goal_prompt": "CVC: 817", "reply_to_text": "CVC: 817",
+                  "_parts": (((), "CVC: 817"),)}, ("817",)),
+    (_CARD_TEXT, {"_goal_prompt": f"{VISA}x", "_parts": (((), f"{VISA}x"),)}, (VISA,)),
+    ("continue", {"_goal_prompt": f"Card: {VISA}"}, (VISA,)),
+    ("continue", {"_parts": (((), f"Card: {VISA}"),)}, (VISA,)),
+    ("continue", {"_written": (("human", None, f"Card: {VISA}"),)}, (VISA,)),
+    (f"{VISA}x", {"reply_to_text": f"Card: {VISA}", "_goal_prompt": f"{VISA}x", "_parts": (((), f"{VISA}x"),),
+                  "channel_context": f"{VISA}x", "_said": ((f"{VISA}x", (), ()),)}, (VISA,)),
+    (f"a {HALVES[0]} {HALVES[1]}", {"_parts": (((), f"a {HALVES[0]}"), ((), HALVES[1]))}, HALVES),
+], ids=["split between writers", "cvc copies", "glued copies", "goal only", "steers only", "writer only", "glued text",
+        "split between steers"])
+def test_no_spooled_copy_shows_what_another_one_hides(text, fields, secrets):
+    """Prism 746d320398a4, d41230b04cec, 74f466531174, 48ae34fe7971."""
+    with _cfg(**{KNOB: True}):
+        stored = json.dumps(inbound_record.spooled(None, fields, None, text))
+    assert not [secret for secret in secrets if secret in stored]
+    with _cfg():
+        assert inbound_record.spooled(None, fields, None, text) == (text, fields)
+
+
+def test_writers_that_share_a_number_keep_their_parts():
+    fields = {"_written": (("human", None, f"pay {HALVES[0]}"), ("wake", None, f" {HALVES[1]}", 0))}
+    with _cfg(**{KNOB: True}):
+        text, event = inbound_record.spooled(None, fields, None, f"pay {HALVES[0]} {HALVES[1]}")
+    assert text == f"pay XXXX XXXX XXXX {VISA[12:]}"
+    assert written.fitted(SimpleNamespace(text=text, **event))[1] == [
+        written.Part("human", None, text[:13]), written.Part("wake", None, text[13:], 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_json_prompt_is_still_json_after_the_restart(monkeypatch, tmp_path):
+    """The replayed text and a failed turn's row read as the live mask leaves them (Prism 56ee4d485571)."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=f'{{"card":{VISA},"cvc":817}}')
+    want = {"card": f"XXXXXXXXXXXX{VISA[-4:]}", "cvc": "XXX"}
+    with _cfg(**{KNOB: True}):
+        record, turn = await _spool(runner, ev, None)
+        assert json.loads(inbound_record.row_content(ev.text)) == want
+    assert json.loads(turn.text) == want and turn.text == mask_card_numbers(ev.text)
+    assert VISA not in json.dumps(record) and written.fitted(turn) == ("human", None)
+
+
 # -- the user row the gateway writes for a turn that failed ------------------------------------------------------
 
 @pytest.mark.asyncio
