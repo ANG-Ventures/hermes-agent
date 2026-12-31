@@ -347,6 +347,7 @@ class CLIAgentSetupMixin:
             deferred_token_mint, format_runtime_provider_error, resolve_runtime_provider)
         _primary_exc = None
         runtime = None
+        self._auth_substitution = None  # set by _resolve_fallback_runtime
         _model_at_entry = self.model
         self._credentials_rate_limited = False
         self._credentials_terminal = False
@@ -494,6 +495,7 @@ class CLIAgentSetupMixin:
         # Normalize model for the resolved provider (e.g. swap non-Codex models on openai-codex).
         # Fixes #651.
         model_changed = self._normalize_model_for_provider(resolved_provider)
+        self._record_auth_substitution()
 
         # Startup resolved reasoning_config for the launch model; whichever path above moved
         # self.model (auth fallback, custom-entry model, provider default, normalization) leaves a
@@ -511,6 +513,12 @@ class CLIAgentSetupMixin:
             self._active_agent_route_signature = None
         return True
 
+    def _record_auth_substitution(self) -> None:
+        """Put this startup's auth fallback on the worker's card, with the model id as normalized for its provider."""
+        from hermes_cli.kanban_worker_route import record_worker_route_substitution
+        if self._auth_substitution:
+            record_worker_route_substitution(stage="auth", to_model=self.model, **self._auth_substitution)
+
     def _resolve_fallback_runtime(self, primary_exc, pin_model=None):
         """Primary provider resolution failed: on an AuthError try each fallback entry in
         order and switch the CLI's requested_provider/model to the first that resolves.
@@ -520,10 +528,7 @@ class CLIAgentSetupMixin:
         (recorded once via ``record_worker_route_pin_refused``), never started on."""
         from cli import _cprint, logger
         from hermes_cli.auth import AuthError, is_rate_limited_auth_error, primary_failure_wording
-        from hermes_cli.kanban_worker_route import (
-            record_worker_route_pin_refused,
-            record_worker_route_substitution,
-        )
+        from hermes_cli.kanban_worker_route import record_worker_route_pin_refused
         from hermes_cli.runtime_provider import resolve_runtime_provider
         if not isinstance(primary_exc, AuthError):
             return None
@@ -560,17 +565,14 @@ class CLIAgentSetupMixin:
                 render_notification(
                     lambda: _cprint(t("cli.startup.switching_to_fallback", reason=_why, provider=_fb_provider, model=_fb_model)),
                     platform="cli")
-                # Fork telemetry (kanban route ledger): never let it veto a resolved fallback —
-                # upstream's tests build the mixin bare, with no requested_provider/model set.
-                try:
-                    record_worker_route_substitution(
-                        stage="auth", from_provider=getattr(self, "requested_provider", None),
-                        from_model=getattr(self, "model", None), to_provider=_fb_provider,
-                        to_model=_fb_model, reason=str(primary_exc),
-                        cause="rate_limit" if is_rate_limited_auth_error(primary_exc) else "auth",
-                    )
-                except Exception:
-                    logger.debug("worker route substitution record failed", exc_info=True)
+                # The caller puts it on the card (_record_auth_substitution) once the model id is final.
+                # getattr: upstream's tests build the mixin bare, with no requested_provider/model set.
+                self._auth_substitution = {
+                    "from_provider": getattr(self, "requested_provider", None),
+                    "from_model": getattr(self, "model", None), "to_provider": _fb_provider,
+                    "reason": str(primary_exc),
+                    "cause": "rate_limit" if is_rate_limited_auth_error(primary_exc) else "auth",
+                }
                 self.requested_provider = _fb_provider
                 self.model = _fb_model
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).

@@ -263,6 +263,32 @@ def test_the_event_keeps_the_cause_the_banner_shows(board):
     assert (payload["reason"], payload["cause"]) == ("server_error", "content_policy_blocked")
 
 
+def test_the_event_names_the_error_behind_a_timer_cut(board):
+    """A 429, a long wait, then our own timer: the banner says rate limit, and so does the event."""
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_failover_cause import _sleep_then_cut
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    _sleep_then_cut(agent)
+    assert _failover(agent, FailoverReason.pool_stalled, display_reason=FailoverReason.pool_stalled) is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["reason"], payload["cause"]) == ("pool_stalled", "rate_limit")
+
+
+def test_a_delegated_childs_failover_is_not_the_workers(board):
+    from agent.delegation_context import delegated_child_context
+    from agent.error_classifier import FailoverReason
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    with delegated_child_context("child"):
+        assert _failover(agent, FailoverReason.rate_limit) is True
+    assert _events(tid, "worker_route_substituted") == []
+
+
 def test_pool_pin_refuses_sibling_pool_with_a_different_model(board):
     from agent.error_classifier import FailoverReason
 

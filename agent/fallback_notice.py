@@ -73,6 +73,17 @@ def fallback_reason_text(reason: FailoverReason | None) -> str:
     return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
 
 
+def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> FailoverReason | None:
+    """The failure a notice names. An attempt that ended on our own timer after a recorded error
+    (``cause_wait``) names that error, never the timer (t_94a2b0e4)."""
+    if ledger_row and ledger_row.get("cause_wait") and ledger_row.get("reason"):
+        try:
+            return FailoverReason(ledger_row["reason"])
+        except ValueError:
+            return ledger_row["reason"]
+    return reason
+
+
 def record_fallback_trigger(agent, reason: FailoverReason | None, error_text: str) -> None:
     """Remember the provider's words for the switch this failure may cause. Masked here, while the
     failing route's credentials are still on the agent: a provider echoing an opaque key back

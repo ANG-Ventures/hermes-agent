@@ -84,12 +84,13 @@ def _one_line(msg: str) -> str:
 
 
 # The model disclosure a done / ready line carries below its header (``kanban_ran_on``, t_ac8c514d).
-_RAN_ON_RE = re.compile(r"\nRan on \S+ instead of \S+ from \d\d:\d\d.*$")
+# Any line of the message: the notifier puts ``home:`` and ``(notify: ...)`` lines after it.
+_RAN_ON_RE = re.compile(r"\nRan on \S+ instead of \S+ from \d\d:\d\d.*")
 
 
 def _ran_on(msg: str) -> str:
     """The message's ``\\nRan on X instead of Y ...`` line, else empty."""
-    hit = _RAN_ON_RE.search((msg or "").rstrip())
+    hit = _RAN_ON_RE.search(msg or "")
     return hit.group(0) if hit else ""
 
 
