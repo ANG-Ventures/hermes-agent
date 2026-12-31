@@ -257,8 +257,37 @@ async def test_a_refused_message_is_not_answered_after_the_restart(home):
     life = await _life(home, notices=True)
     life.drain()
     await life.receive(1, "hello")
-    await async_wait_until(lambda: life.sent, what="the refusal")
+    await async_wait_until(lambda: life.sent and not life.adapter._background_tasks, what="the refusal")
     assert "not accepting" in life.sent[0] and _on_disk(home) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True], ids=["idle-chat", "busy-chat"])
+async def test_a_refusal_the_chat_did_not_get_leaves_the_file(home, monkeypatch, busy):
+    """A process killed while it sends the notice: the message must not be gone without a word."""
+    life = await _life(home, notices=True)
+    if busy:
+        await life.receive(1, "long")
+        await async_wait_until(lambda: life.turns, what="the running turn")
+        monkeypatch.setattr("gateway.run_busy.queues_in_drain", lambda *a: False)
+    sending, reached = asyncio.Event(), asyncio.Event()
+    send = life.adapter._send_with_retry
+
+    async def _slow(*args, **kw):
+        reached.set()
+        await sending.wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(life.adapter, "_send_with_retry", _slow)
+    life.drain()
+    receiving = asyncio.create_task(life.receive(2, "hello"))
+    await asyncio.wait_for(reached.wait(), 30)
+    await _looked()
+    assert "hello" in _on_disk(home)
+    sending.set()
+    await receiving
+    await async_wait_until(lambda: "hello" not in _on_disk(home), what="the deletion after the notice")
+    life.hold.set()
 
 
 @pytest.mark.asyncio

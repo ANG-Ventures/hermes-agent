@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2176,7 +2176,7 @@ class GatewayBusySessionMixin:
             return reply_anchor if event.source.chat_type == "dm" else None
         return None if getattr(event, "internal", False) else event.message_id
 
-    async def _send_busy_reply(self, event: MessageEvent, adapter, content: str, *, plain_anchor: bool = False) -> None:
+    async def _send_busy_reply(self, event: MessageEvent, adapter, content: str, *, plain_anchor: bool = False):
         """Send a busy-path reply anchored to the event (thread metadata included). Never to a bot:
         an ack, redirect or drain notice is a new inbound message for its turn loop (#137027)."""
         from gateway.bot_peer_notices import automatic_notices_allowed
@@ -2184,7 +2184,7 @@ class GatewayBusySessionMixin:
             logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
             return
         reply_anchor = self._reply_anchor_for_event(event)
-        await adapter._send_with_retry(
+        return await adapter._send_with_retry(
             chat_id=event.source.chat_id, content=content,
             reply_to=reply_anchor if plain_anchor else self._busy_reply_to(event, reply_anchor),
             metadata=self._thread_metadata_for_source(event.source, reply_anchor),
@@ -2200,7 +2200,8 @@ class GatewayBusySessionMixin:
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
         if notice := drain_notice(self, event, "drain_queued" if queued else "drain_rejected"):
-            await self._send_busy_reply(event, adapter, notice.text)
+            if (sent := await self._send_busy_reply(event, adapter, notice.text)) is None or sent.success:
+                replied(self, event)
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
     # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.

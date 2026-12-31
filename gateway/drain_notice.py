@@ -28,8 +28,9 @@ def drain_notice(runner: Any, event: Any, key: str) -> Optional[EphemeralReply]:
     as one, and the next boot would clear ``resume_pending`` of the turn the drain cut."""
     if getattr(event, "internal", False):
         return None
-    if key != "drain_queued":
-        _drop_update_files(runner, event)
+    for path in getattr(event, "_update_files", ()) if key != "drain_queued" else ():
+        if (work := kept(runner).updates.get(path)) is not None:
+            work.refused = True  # its file goes once the chat has the notice (``replied``)
     return EphemeralReply(t(f"gateway.busy.{key}", action=runner._status_action_gerund()), ttl_seconds=0)
 
 
@@ -56,6 +57,7 @@ class _InWork:
     routes: set[str]
     taken: bool = False  # the adapter's intake has returned: until then an idle chat says nothing
     idle: bool = False  # its chat was idle at the last look
+    refused: bool = False  # an update a drain refused; the notice may still be on its way
     replied: bool = False  # its sender got a reply that is no turn's answer, or the gateway refused it
 
 
@@ -409,6 +411,8 @@ def replied(runner: Any, event: Any) -> None:
     for path in files:
         if (work := kept(runner).in_work.get(path) or kept(runner).updates.get(path)) is not None:
             work.replied = True
+            if work.refused:  # not before: a process killed while the notice is sent would leave no trace of it
+                _drop_update_files(runner, event)
 
 
 def chat_cleared(runner: Any, route: str) -> None:
