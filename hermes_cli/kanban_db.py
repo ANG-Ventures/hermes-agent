@@ -4403,20 +4403,23 @@ def session_owner_profile(session_id: Optional[str]) -> Optional[str]:
         if not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0
-            )
-            try:
-                hit = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)
-                ).fetchone()
-            finally:
-                conn.close()
+            hit = peek_session(path, sid, "1")
         except Exception:
             continue
         if hit is not None:
             return name
     return None
+
+
+def peek_session(path: Path, session_id: str, columns: str) -> Optional[tuple]:
+    """*columns* of one session of the ``state.db`` at *path*, None when it has no such session; raises when it cannot
+    be read. For a question to every profile: with 31 of them this takes 25 ms, and persistence readers, which probe
+    the search tables first, 60 ms and their import."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    try:
+        return conn.execute(f"SELECT {columns} FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+    finally:
+        conn.close()
 
 
 def _actor_profiles(actor: MutationActor) -> frozenset[str]:
@@ -9606,16 +9609,18 @@ def delegated_child_write(conn: sqlite3.Connection):
 
     The capability token is reset on EVERY exit, including a PRAGMA that raises on a
     closed connection (Prism 87255cd0399f): it is set inside the outer try and reset
-    in the outermost finally, after the fence is restored.
+    in the outermost finally, after the fence is restored. A connection that had no fence (a spawned descendant on a
+    board outside its fenced root, or an outer lift) gets none: its later writes would fail as "readonly database".
     """
     lift = None
     try:
         lift = _DELEGATED_CHILD_COMMENT_GRANT.set(True)
+        fence = conn.execute("PRAGMA query_only").fetchone()[0]
         conn.execute("PRAGMA query_only=OFF")
         try:
             yield
         finally:
-            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA query_only={fence}")
     finally:
         if lift is not None:
             _DELEGATED_CHILD_COMMENT_GRANT.reset(lift)
@@ -9878,13 +9883,13 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
 
 
 def scrub_archive_cron_receipts(db_path: Path) -> None:
-    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
-    with the archive's own triggers off, and refuse the archive if any survive
-    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
-    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
+    triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     with contextlib.closing(connect_tracked(db_path)) as conn:
+        # A checkpointed board's triggers call this where they cannot be switched off (Python 3.11).
+        conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}

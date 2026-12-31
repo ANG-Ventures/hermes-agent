@@ -1,4 +1,4 @@
-"""Contract cases for the spillover retirement candidates the deletion fence records: every delete path (``SessionRepository.delete`` and ``delete_many``, ``SessionMaintenance.prune_sessions``, ``SessionRuntimeRepository.mutate(Delete())``) records, inside its own transaction, one candidate per spillover archive the doomed sessions' rows name.
+"""Contract cases for the spillover retirement candidates the deletion fence records: every delete path (``SessionRepository.delete`` and ``delete_many``, ``SessionMaintenance.prune_sessions``, ``SessionRuntimeRepository.mutate(Delete())``) records one candidate per spillover archive the doomed sessions' rows name, in the write that takes the row out (``SessionMaintenance.drop_deleted_rows``).
 
 Seeding uses public protocol operations only; the candidates are read back through ``AdmissionRepository.retired_candidates("spillover")``. The verbs leave the collection to the caller, so nothing here unlinks or drops a candidate.
 """
@@ -34,6 +34,7 @@ def _session(store, sid: str, *messages: NewMessage, **fields) -> None:
 
 
 def _candidates(store) -> list[tuple[str, object]]:
+    store.maintenance.drop_deleted_rows(budget_s=60)
     return [(key[len(PREFIX):], value) for key, value in store.admissions.retired_candidates("spillover")]
 
 
@@ -83,5 +84,5 @@ def test_a_runtime_delete_records_the_archives_of_its_targets(backend, scope_a):
     outcome = store.runtime.mutate(epoch, principal_id="p", session_id="sp-x", request_id="req-del", expected_revision=row.runtime_revision,
                                    expected_generation=row.runtime_generation, command=Delete(), media_root=MEDIA_ROOT, owner=None)
     assert outcome.gone is not None and outcome.gone.session_ids == ("sp-x",)
-    # CONTRACT: the runtime delete records the same candidates inside its write.
+    # CONTRACT: the runtime delete records the same candidates.
     assert _candidates(store) == [("mut.txt", "mut.txt")]

@@ -27,7 +27,8 @@ from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
     SESSION_CHANGE_JOURNAL, SESSION_PROJECTION_FIELDS,
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
-    PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, SessionChangeWindow, SessionFingerprint, TreeServeFacts,
+    OwedDelete, PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, SessionChangeWindow, SessionFingerprint,
+    TreeServeFacts,
     session_fingerprints,
 )
 
@@ -37,6 +38,7 @@ from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRI
 from .._side_checkpoint import truncating_checkpoint
 from .._state.keys import prefix_range
 from ..conversation._store.core import _delete_unreferenced_system_prompts
+from ..conversation._store.deleted_rows import drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, settle_deletes
 from ..conversation._store.retirement import (
     CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable,
 )
@@ -442,11 +444,11 @@ class SQLiteSessionMaintenance(SessionPortability):
                             for chunk in _id_chunks(retired):
                                 ph = _placeholders(chunk)
                                 conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
-                                conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-                                conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+                            leave_rows_behind(conn, retired)
+                            owe_hooks(conn, retired, reason="prune")
                             _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
                             return retired
-                        removed_ids.extend(holder._execute_write(_do_batch))
+                        removed_ids.extend(holder._execute_write(_do_batch, foreign_keys=False))
                 except sqlite3.OperationalError as exc:
                     if not removed_ids or not is_sqlite_lock_error(exc):
                         raise
@@ -641,6 +643,18 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return self._store.holder()._execute_write(prune_retired_tombstones)
 
+    def owed_deletes(self) -> tuple[OwedDelete, ...]:
+        with translated():
+            return owed_deletes(self._store.holder())
+
+    def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
+        with translated():
+            settle_deletes(self._store.holder(), session_ids)
+
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        with translated():
+            return drop_deleted_rows(self._store.holder(), budget_s)
+
     def scrub_due(self) -> bool:
         with translated():
             return self._store.holder().get_meta_committed(WAL_SCRUB_DUE) is not None
@@ -822,7 +836,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             return 0
         with translated():
             row = self._store.holder()._read_one(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE session_id = ? LIMIT ?)",
+                "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE session_id = ? "
+                "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) LIMIT ?)",
                 (session_id, max_messages + 1),
             )
         message_count = int(row[0] if row else 0)

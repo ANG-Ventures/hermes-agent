@@ -584,7 +584,7 @@ def test_bundle_write_failure_holds_workspace(board, monkeypatch):
     assert ws.exists()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores directory modes")
 def test_record_baseline_skips_unreadable_dirs_instead_of_failing_dispatch(board):
     """A 0700 dir owned by someone else inside a `dir` workspace must not take
     down the dispatch tick (2026-09-20: root-owned var/skills-portal/caddy under

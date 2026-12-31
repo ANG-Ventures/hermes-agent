@@ -40,8 +40,9 @@ from fabric.connector.core import (
 )
 from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
 from fabric.connector.holder import DiscordHolder, HolderFailed, Taken, adapter_config
-from fabric.connector.ownership import ChatOwnership, chat_of
+from fabric.connector.ownership import SET_DOWN_LINE, ChatOwnership, chat_of
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import SendResult
 from gateway.platform_registry import platform_registry
 from gateway.relay import register_relay_adapter
 from gateway.relay.auth import make_token, make_upgrade_token
@@ -371,13 +372,21 @@ async def test_a_message_the_gateway_fails_five_times_goes_to_the_dead_letter_fi
     dead = dead_letter_path(buffer.path, "999")
     dead.write_text("")
     dead.chmod(0o644)
-    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+    made, told = adapter(), []
+
+    async def send(chat_id, content, **_kwargs):
+        told.append((chat_id, content))
+        return SendResult(success=True, message_id="1")
+    made.send = send
+    async with holder_running(made, buffer, "synthetic text", "another") as url:
         offered = await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
         await async_wait_until(pages.exists, timeout=30, what="the page")
         await async_wait_until(lambda: Path(f"{dead}.paged").exists(), what="the page is noted")
         assert not buffer.chats()
     line, = map(json.loads, dead.read_text().splitlines())
     assert (line["buffer_id"], line["event"]["text"], line["chat"][2]) == (offered, "synthetic text", "11")
+    # The person is told, in the chat the message came from, and asked to send it again: nobody else will run it.
+    assert told == [("11", SET_DOWN_LINE)] and "send it again" in SET_DOWN_LINE
     assert [one["error"] for one in line["tries"]] == ["OperationalError: no room"] * MAX_OFFERS
     assert dead.stat().st_mode & 0o777 == 0o600
     page, = map(json.loads, pages.read_text().splitlines())
