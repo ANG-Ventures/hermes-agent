@@ -30,8 +30,9 @@ Not followed, so MISSED: a refusal re-raised through another name (``saved = exc
 ``exc.with_traceback(...)`` or as another class the latching handler catches, and a helper's DoorFault that is caught
 and then raised again by name or inside a helper.
 Not recognised, so REPORTED although safe: any other spelling of the credential test (``if not isinstance(...):
-return``, ``isinstance(...) and ...``, a test inside the latch helper), and a refusal that leaves through a latching
-handler too narrow to catch it.
+return``, ``isinstance(...) and ...``, a test inside the latch helper), a refusal that leaves through a latching
+handler too narrow to catch it, and a caught name rebound before its ``raise`` in any way but
+``exc = DoorCancelled(...)`` on the statement right before it.
 
 This fork already lands source contracts on kanban code (see test_kanban_placement_block.py); the invariant here is
 "no future edit may route a reservation refusal into the latch", which no single behaviour test can enumerate.
@@ -65,22 +66,20 @@ CATCHES = {"Refused": {"Refused", "<bare>", "Exception", "BaseException"},
            "DoorFault": {"DoorFault", "DoorHeld", "RuntimeError", "<bare>", "Exception", "BaseException"}}
 #: exceptions a reservation verb may let reach the latch: each one's repair changes a file fingerprint() covers
 FINGERPRINTED_ERRORS = {"TokenUnreadable"}
+#: ``except`` names that catch a DoorCancelled
+CATCHES_CANCEL = {"DoorCancelled", "DoorHeld", "RuntimeError", "<bare>", "<unknown>", "Exception", "BaseException"}
 
 
 # -- the source contract ---------------------------------------------------------------------------------------------
 
 def _exc_names(node):
-    """Bare class names an ``except`` clause catches (``client.Refused`` -> ``Refused``)."""
+    """Bare class names an ``except`` clause or an ``isinstance`` test names (``client.Refused`` -> ``Refused``), nested
+    tuples included; anything else is ``<unknown>``, so a set of known names is the whole set."""
     if node is None:
         return {"<bare>"}
-    elts = node.elts if isinstance(node, ast.Tuple) else [node]
-    out = set()
-    for e in elts:
-        if isinstance(e, ast.Attribute):
-            out.add(e.attr)
-        elif isinstance(e, ast.Name):
-            out.add(e.id)
-    return out
+    if isinstance(node, ast.Tuple):
+        return {name for e in node.elts for name in _exc_names(e)}
+    return {node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else "<unknown>"}
 
 
 def _parse(src):
@@ -234,9 +233,19 @@ def _leaving(m, node, root, kinds):
     return kinds
 
 
-def _passes_on(m, mods, handler):
+def _rebound_to_cancel(m, node):
+    """True when the statement right before ``node`` (``raise <name>``) is ``<name> = DoorCancelled(...)``."""
+    block = next(b for _, b in ast.iter_fields(m.parent[node]) if isinstance(b, list) and node in b)
+    prev = block[block.index(node) - 1] if block[0] is not node else None
+    return (isinstance(prev, ast.Assign) and isinstance(prev.value, ast.Call)
+            and _exc_names(prev.value.func) == {"DoorCancelled"}
+            and any(isinstance(t, ast.Name) and t.id == node.exc.id for t in prev.targets))
+
+
+def _passes_on(m, mods, handler, cancel_latches):
     """True when ``handler`` hands the refusal it caught to its caller: as itself or as a DoorFault, raised here or in
-    a helper it calls (followed like the calls of a region)."""
+    a helper it calls (followed like the calls of a region). A name rebound to a DoorCancelled no longer holds the
+    refusal, unless a DoorCancelled latches too."""
     stack, visited = [(m, handler, frozenset({handler.name}), frozenset(CATCHES))], set()
     while stack:
         mod, root, held, kinds = stack.pop()
@@ -248,7 +257,7 @@ def _passes_on(m, mods, handler):
                 if cls is None:                     # in a helper: the refusal, unless the helper caught something else
                     kind = None if any(isinstance(a, ast.ExceptHandler) for _, a in mod.ancestors(n)) else "Refused"
                 elif isinstance(n.exc, ast.Name) and n.exc.id in held:
-                    kind = "Refused"
+                    kind = None if not cancel_latches and _rebound_to_cancel(mod, n) else "Refused"
                 else:
                     kind = "DoorFault" if _exc_names(cls) == {"DoorFault"} else None
                 if kind in kinds and _leaving(mod, n, root, {kind}):
@@ -278,7 +287,8 @@ def _guarded(m, mods, call, latching):
             if names <= FINGERPRINTED_ERRORS:
                 continue                            # e.g. TokenUnreadable: may propagate, its repair moves the fingerprint
             if names & CATCHES["Refused"]:
-                return h not in latching and not _passes_on(m, mods, h)
+                cancel_latches = any(_exc_names(outer.type) & CATCHES_CANCEL for outer in latching)
+                return h not in latching and not _passes_on(m, mods, h, cancel_latches)
     return False
 
 
@@ -316,15 +326,21 @@ def test_every_latch_site_is_found_and_no_reservation_refusal_reaches_it():
     assert bad == []
 
 
+def _replant(src, current, fault):
+    """``src`` with the statement or call ``current`` replaced by ``fault``, however ``src`` wraps or quotes it."""
+    src, current = ast.unparse(_parse(src)), ast.unparse(_parse(current))
+    assert src.count(current) == 1, current
+    return src.replace(current, fault)
+
+
 def test_the_contract_names_a_reservation_release_that_would_latch():
     """The pre-#400 door: the lost-reply path called client.release directly, so its Refused reached
     start()'s `except client.Refused -> DoorFault('config')` and latched the fleet."""
     src = _real_sources()
-    door_src = src["kanban_priority_door"]
-    current = '_cancel_unreceipted(client, seen["reservation_id"], hid, "lost authorization reply")'
-    assert current in door_src
-    src["kanban_priority_door"] = door_src.replace(
-        current, 'client.release(seen["reservation_id"], consumer=f"kanban@{hid}")')
+    src["kanban_priority_door"] = _replant(
+        src["kanban_priority_door"],
+        '_cancel_unreceipted(client, seen["reservation_id"], hid, "lost authorization reply")',
+        'client.release(seen["reservation_id"], consumer=f"kanban@{hid}")')
     _, bad = offenders(src)
     assert any("kanban_priority_door.start" in b and "kanban_priority_door._authorize" in b and ".release()" in b
                for b in bad), bad
@@ -332,11 +348,10 @@ def test_the_contract_names_a_reservation_release_that_would_latch():
 
 def test_a_refused_handler_that_reraises_is_not_a_guard():
     src = _real_sources()
-    door_src = src["kanban_priority_door"]
-    current = ('        raise DoorCancelled(f"{why}: release of {rid} refused ({exc}); lease ends at its TTL, "\n'
-               '                            "retry with new ID") from None\n')
-    assert current in door_src
-    src["kanban_priority_door"] = door_src.replace(current, "        raise\n")
+    src["kanban_priority_door"] = _replant(
+        src["kanban_priority_door"],
+        'raise DoorCancelled(f"{why}: release of {rid} refused ({exc}); lease ends at its TTL, "\n'
+        '                    "retry with new ID") from None', "raise")
     _, bad = offenders(src)
     assert any("kanban_priority_door._cancel_unreceipted" in b for b in bad), bad
 
@@ -376,6 +391,11 @@ def publish(client, hid):
 """
 CLASSIFY = "_classify(client, exc)"
 CREDENTIAL_ONLY = "if isinstance(exc, client.TokenUnreadable):\n    _classify(client, exc)"
+CANCEL = "exc = door.DoorCancelled(str(exc))"
+
+
+def _credential_test(classes):
+    return CREDENTIAL_ONLY.replace("client.TokenUnreadable", classes)
 
 
 def _nested(handler):
@@ -387,6 +407,10 @@ def _nested(handler):
     pytest.param(True, "client.VERB(hid)", CLASSIFY, id="direct"),
     pytest.param(True, "client.VERB(hid)", CREDENTIAL_ONLY + "\nelse:\n    _classify(client, exc)", id="both-branches"),
     pytest.param(True, "client.VERB(hid)", CREDENTIAL_ONLY.replace("TokenUnreadable", "Refused"), id="refusal-branch"),
+    pytest.param(True, "client.VERB(hid)", _credential_test("(client.TokenUnreadable, (client.Refused,))"),
+                 id="nested-tuple-hides-refusal"),
+    pytest.param(True, "client.VERB(hid)", _credential_test("(client.TokenUnreadable, *(client.Refused,))"),
+                 id="unknown-tuple-member"),
     pytest.param(True, _nested("raise"), CLASSIFY, id="reraise"),
     pytest.param(True, _nested("raise exc"), CLASSIFY, id="named-reraise"),
     pytest.param(True, _nested("raise exc from None"), CLASSIFY, id="named-reraise-from"),
@@ -394,7 +418,17 @@ def _nested(handler):
     pytest.param(True, _nested("_fault_later(exc)"), "faults.latch(str(exc))", id="helper-of-helper"),
     pytest.param(True, _nested("_again(exc)"), CLASSIFY, id="helper-raises-its-argument"),
     pytest.param(True, _nested("_again_bare()"), CLASSIFY, id="helper-reraises"),
+    pytest.param(True, _nested(f"if hid is None:\n    {CANCEL}\nraise exc"), CLASSIFY, id="conditional-rebinding"),
+    pytest.param(True, _nested(f"{CANCEL}\nraise"), CLASSIFY, id="rebinding-then-reraise"),
+    pytest.param(True, _nested(f"saved = exc\n{CANCEL}\nexc = saved\nraise exc"), CLASSIFY, id="rebinding-undone"),
+    pytest.param(True, _nested("exc = door.DoorFault('config', str(exc))\nraise exc"), "faults.latch(str(exc))",
+                 id="rebound-to-doorfault"),
+    pytest.param(True, f"try:\n{textwrap.indent(_nested(CANCEL + chr(10) + 'raise exc'), '    ')}\n"
+                 "except Exception as exc:\n    faults.latch(str(exc))", CLASSIFY, id="rebound-cancel-latches"),
     pytest.param(False, "client.VERB(hid)", CREDENTIAL_ONLY, id="latches-credential-errors-only"),
+    pytest.param(False, "client.VERB(hid)", _credential_test("(client.TokenUnreadable, (client.TokenUnreadable,))"),
+                 id="nested-tuple-credentials-only"),
+    pytest.param(False, _nested(f"{CANCEL}\nraise exc"), CLASSIFY, id="rebound-cancels"),
     pytest.param(False, _nested("pass"), CLASSIFY, id="nested-swallows"),
     pytest.param(False, _nested("raise door.DoorCancelled(str(exc))"), CLASSIFY, id="nested-cancels"),
     pytest.param(False, _nested("if isinstance(exc, client.TokenUnreadable):\n    raise"), CLASSIFY,
