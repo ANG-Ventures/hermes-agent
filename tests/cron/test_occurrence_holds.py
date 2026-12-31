@@ -196,7 +196,9 @@ def test_when_the_scans_come_does_not_decide_what_an_edit_owes(
 
 
 @pytest.mark.parametrize('before, after', [('shadow', 'on'), ('on', 'shadow'), ('off', 'on')])
-def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, before, after):
+@pytest.mark.parametrize('expr, owed, then', [
+    ('30 10 * * *', True, '2026-12-29T10:30:00+00:00'), ('0 20 * * *', False, '2026-12-28T20:00:00+00:00')])
+def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, before, after, expr, owed, then):
     _switch(home, before)
     jid = _job()
     clock['now'] += timedelta(hours=1)
@@ -204,13 +206,14 @@ def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, b
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=7200,
                              recover_consumed_fire=True)
     path = home / 'cron' / 'jobs.json'
-    path.write_text(path.read_text().replace('0 9 * * *', '30 10 * * *'))
+    path.write_text(path.read_text().replace('0 9 * * *', expr))
     assert _dispatch() == []
     _switch(home, after)
     monkeypatch.setattr(jobs, '_occ_brought_up', set())
     clock['now'] += timedelta(hours=2)
     assert _dispatch() == []
     clock['now'] += timedelta(minutes=1)
-    assert _dispatch() == [jid]
-    assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
-    assert jobs.get_job(jid)['next_run_at'] == '2026-12-29T10:30:00+00:00'
+    assert _dispatch() == ([jid] if owed else [])
+    if owed:
+        assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert jobs.get_job(jid)['next_run_at'] == then
