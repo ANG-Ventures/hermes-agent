@@ -1139,14 +1139,13 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
             waits = False   # a new row failed: the new rows after it wait for it, the owed rows do not
             for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
-                # The cursor moves past a row only once it is classified and
-                # queued; a failure leaves it for the next tick (Prism P1).
+                _oph.file_unread_event(kb, slug, r)     # never raises, holds nothing
+                # The cursor passes a row only once it is classified and queued; a failure leaves it for the next tick.
                 fkey = f"{slug}|{r['id']}"
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 if waits and not passed:
                     continue
                 try:
-                    _oph.hold_for_inbox(state, slug, r, now)    # first: it needs no PR verdict
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
                             else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
                     queued += _queue_row(state, slug, r, item, now)
@@ -1796,6 +1795,19 @@ def _expire_held(state, key, now):
         state.pending.pop(key, None)
 
 
+async def _posted_as_lines(runner, state, key, card, current, now):
+    """Whether these are the lines of an operator-homed card. Not any more, once the card has a session for its home
+    or the switch is off: then they take the owner path. A line whose send failed stays in ``card``."""
+    if not key.endswith(_oph.LINE_KEY) or current.get("home_conversation_id") or not _oph.routes(card["home_sid"]):
+        return False
+    owed = await _oph.post_lines(runner, card, current, now)
+    for i in card["items"]:
+        if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
+            state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
+    card["items"] = owed
+    return True
+
+
 async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
     import asyncio
     from gateway import kanban_boomerang_wake as _ah
@@ -1903,7 +1915,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
-        if not card["items"] or await _oph.settled(runner, state, key, card, current, now):
+        if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
             _expire_held(state, key, now)
             continue
         try:

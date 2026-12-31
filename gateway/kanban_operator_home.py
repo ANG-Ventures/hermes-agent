@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from gateway.platforms.base import classify_send_error
@@ -26,7 +27,6 @@ logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
-INBOX_KEY = "|inbox"   # the same, for the events that go to the agent inbox when no chat is subscribed
 INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed"})
 LINE_MAX = 600
 RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
@@ -47,60 +47,53 @@ def is_line(kind: Any) -> bool:
     return kind not in TERMINAL_KINDS
 
 
-def hold_for_inbox(state: Any, slug: str, r: Any, now: float) -> None:
-    """Hold a scanned event of an operator-homed card next to its wake: whether a chat is subscribed is read when the
-    tick delivers (:func:`to_inbox`). A row scanned again while its event is held adds nothing. Raises, with nothing
-    held, when the event cannot be written as JSON: one BLOB in there and no state is saved."""
-    if r["kind"] not in INBOX_KINDS or not routes(r["home_sid"]):
+def file_unread_event(kb: Any, slug: str, r: Any) -> None:
+    """File a scanned event of an operator-homed card that no chat is subscribed to as one agent-inbox item. Blocking.
+
+    One try, beside the owner-wake: nothing is held, nothing is raised, and an event the inbox did not take is lost
+    with a warning. The item's key is the board and the event id, and all gateways share the inbox: an event that has
+    an item, open or resolved, is not sent again by a later scan or by another gateway."""
+    try:
+        if r["kind"] in INBOX_KINDS and routes(r["home_sid"]):
+            _file(kb, slug, r)
+    except Exception as exc:  # health: allow BLE001 -- one event's item must not cost the scan its wakes
+        logger.warning("kanban operator-home: %s of %s (board %s, event %s) reached nobody, inbox item not filed: %r",
+                       r["kind"], r["task_id"], slug, r["id"], exc)
+
+
+def _file(kb: Any, slug: str, r: Any) -> None:
+    from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+    from gateway.dead_home_wake import INBOX_PRODUCER
+    from gateway.kanban_owner_wake import read_card, wake_off
+    from hermes_constants import get_hermes_home
+
+    card = read_card(kb, slug, r["task_id"])
+    if (card is None or card["subs"] or card.get("home_conversation_id") or wake_off(card["body"])
+            or card["status"] in ("done", "archived")):
         return
-    item = {"event_id": int(r["id"]), "kind": r["kind"], "trigger": r["kind"], "queued_at": now,
-            "event_ts": r["created_at"], "reason": _why(r["payload"])}
-    json.dumps(item)
-    card = state.pending.setdefault(f"{slug}|{r['task_id']}{INBOX_KEY}", {
-        "board": slug, "task_id": str(r["task_id"]), "home_sid": "", "title": "", "items": []})
-    if all(i["event_id"] != item["event_id"] for i in card["items"]):
-        card["items"].append(item)
+    root = _fleet_root(Path(get_hermes_home()))
+    lib = _load_lib(root) if root is not None else None
+    if lib is None:
+        raise LookupError("no agent inbox library")
+    inbox = lib.Inbox(lib.inbox_dir(root))
+    fault = lib.stamp_key(f"card-event-{slug}-{int(r['id'])}")
+    title = " ".join(str(card["title"]).split())[:160]
+    text = (f"kanban: {r['task_id']} \"{title}\" (board {slug}): {r['kind']}, and no chat is subscribed to the card "
+            f"(home {r['home_sid']})\n{_why(r['payload'])}\n"
+            f"-# fault={fault}\n-# family=gateway:card-event")
+    if inbox.get(lib.item_id(INBOX_PRODUCER, lib.family_key(text))) is None:
+        item = inbox.record(INBOX_PRODUCER, "warn", text)
+        logger.info("kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
+                    r["kind"], r["task_id"], r["id"], item["id"])
 
 
 def _why(payload: Any) -> str:
-    try:
-        p = json.loads(payload or "{}")
-    except ValueError:
-        return ""
-    if not isinstance(p, dict):
-        return ""
+    """What the event says of its cause, on one line: a quoted ``-# fault=`` line would be read as the item's own."""
+    p = json.loads(payload or "{}")
     why = p.get("reason") or p.get("summary") or p.get("error")
     if not why and p.get("exit_kind"):     # a crash the reaper found says it in these two only
         why = f"{p['exit_kind']} {p.get('exit_code')}"
-    return str(why or "").strip()[:LINE_MAX]
-
-
-async def to_inbox(card: dict, current: dict, now: float) -> list[dict]:
-    """File each held event of a card that still has an operator home and no subscription; the events the inbox did not
-    take are returned, for the next tick, up to an hour after their first try (``held_away`` lifts the age limit)."""
-    from gateway.dead_home_wake import file_card_event
-    from gateway.kanban_owner_wake import PENDING_MAX_AGE_SECONDS
-
-    if current.get("subs") or current.get("home_conversation_id") or not routes(card["home_sid"]):
-        return []
-    owed = []
-    for item in card["items"]:
-        title = " ".join(card["title"].split())[:160]
-        try:
-            iid = await asyncio.to_thread(
-                file_card_event, card["board"], card["task_id"], card["home_sid"], item["event_id"],
-                f"kanban: {card['task_id']} \"{title}\" (board {card['board']}): {item['kind']}, and no chat is "
-                f"subscribed to the card (home {card['home_sid']})", item["reason"] or "(no reason given)")
-        except Exception as exc:  # health: allow BLE001 -- an inbox that did not take one event is asked again
-            again = now - item.setdefault("tried_at", now) <= PENDING_MAX_AGE_SECONDS
-            logger.warning("kanban operator-home: %s of %s (event %s) not filed (%r); %s", item["kind"],
-                           card["task_id"], item["event_id"], exc, "held for retry" if again else "dropped")
-            if again:
-                owed.append(item)
-            continue
-        logger.info("kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
-                    item["kind"], card["task_id"], item["event_id"], iid)
-    return owed
+    return " ".join(str(why or "(no reason given)").split())[:LINE_MAX]
 
 
 def is_handback(actor_profile: Any, home_sid: Any) -> bool:
@@ -138,24 +131,6 @@ def render(card: dict, item: dict) -> str:
 
     text = " ".join(f"📌 Kanban {card['task_id']} — {card.get('title') or ''}: {describe(item)}".split())
     return text if len(text) <= LINE_MAX else text[:LINE_MAX - 1] + "…"
-
-
-async def settled(runner: Any, state: Any, key: str, card: dict, current: dict, now: float) -> bool:
-    """Whether these are the inbox events or the lines of an operator-homed card. Lines not any more, once the card has
-    a session for its home or the switch is off: then they take the owner path. What was not sent stays in ``card``."""
-    from gateway.kanban_owner_wake import TRIGGER_HOME_MOVED
-
-    if key.endswith(INBOX_KEY):
-        card["items"] = await to_inbox(card, current, now)
-        return True
-    if not key.endswith(LINE_KEY) or current.get("home_conversation_id") or not routes(card["home_sid"]):
-        return False
-    owed = await post_lines(runner, card, current, now)
-    for i in card["items"]:
-        if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
-            state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
-    card["items"] = owed
-    return True
 
 
 async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list[dict]:

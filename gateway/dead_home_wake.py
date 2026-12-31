@@ -18,8 +18,6 @@ The wake is accepted only after both succeed; if either fails the turn runs as b
 Nothing is posted to Discord and no subscription is touched.
 
 Kill switch: ``GATEWAY_DEAD_HOME_WAKE=run`` in the gateway env restores the turn.
-
-:func:`file_card_event` puts a card event nobody is subscribed to in the same two places (t_39664f57).
 """
 
 from __future__ import annotations
@@ -208,46 +206,20 @@ def channel_item_text(dead_id: str, session_key: str, cards: List[Tuple[str, str
             f"-# fault={fault}\n-# family=gateway:dead-home-wake")
 
 
-def _inbox() -> Optional[Tuple[Any, Any]]:
-    """The fleet's agent inbox library and its inbox, or None on an install without them."""
+def file_channel_item(dead_id: str, session_key: str, *, now: Optional[float] = None) -> Optional[str]:
+    """One agent-inbox item for ``dead_id`` per UTC day (the dated fault key folds repeats)."""
     from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
     from hermes_constants import get_hermes_home
 
     root = _fleet_root(Path(get_hermes_home()))
     lib = _load_lib(root) if root is not None else None
-    return None if lib is None else (lib, lib.Inbox(lib.inbox_dir(root)))
-
-
-def file_card_event(board: str, task_id: str, home: str, event_id: int, headline: str, detail: str) -> str:
-    """One agent-inbox item for one card event, plus its line in :data:`RECORD_FILENAME`; -> the item id. The
-    board's event id is the item's fault key, and the inbox is shared by every gateway of the fleet: an event that has
-    an item, open or resolved, is never sent again. The text is the same from every gateway, so two that send it at the
-    same moment still make one item. Raises when either write failed or there is no inbox library. Blocking."""
-    found = _inbox()
-    if found is None:
-        raise LookupError("no agent inbox library")
-    lib, inbox = found
-    fault = lib.stamp_key(f"card-event-{board}-{event_id}")
-    text = f"{headline}\n{detail}\n-# fault={fault}\n-# family=gateway:card-event"
-    item = inbox.get(lib.item_id(INBOX_PRODUCER, lib.family_key(text)))
-    if item is None:
-        item = inbox.record(INBOX_PRODUCER, "warn", text)
-        append_record({"at": round(time.time(), 3), "session_key": home, "channel": None, "cards": [task_id],
-                       "wake_kind": "kanban", "wake_name": None, "board": board, "event_id": event_id})
-    return item["id"]
-
-
-def file_channel_item(dead_id: str, session_key: str, *, now: Optional[float] = None) -> Optional[str]:
-    """One agent-inbox item for ``dead_id`` per UTC day (the dated fault key folds repeats)."""
-    found = _inbox()
-    if found is None:
+    if lib is None:
         logger.warning("dead-home wake: no agent inbox library; channel %s item not filed", dead_id)
         return None
-    lib, inbox = found
     cards = open_cards_for_channel(dead_id)
     text = channel_item_text(dead_id, session_key, cards, fault=lib.stamp_key(
         f"dead-channel-{dead_id}-{time.strftime('%Y%m%d', time.gmtime(time.time() if now is None else now))}"))
-    item = inbox.record(INBOX_PRODUCER, "warn", text)
+    item = lib.Inbox(lib.inbox_dir(root)).record(INBOX_PRODUCER, "warn", text)
     logger.warning("dead-home wake: agent inbox item %s for channel %s (%d open cards)",
                    item.get("id"), dead_id, len(cards))
     return item.get("id")
