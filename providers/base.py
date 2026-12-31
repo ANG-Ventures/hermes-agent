@@ -797,14 +797,21 @@ class ProviderProfile:
         custom_base = bool(caller_base) and (
             caller_base.rstrip("/") != (self.base_url or "").rstrip("/")
         )
+        # A native-Anthropic base (``.../anthropic``) lists its models under ``/v1/models``; asking
+        # ``<base>/models`` 404s, which left every such lane with no model list ("unverifiable").
+        def _list_url(base: str) -> str:
+            base = base.rstrip("/")
+            versioned = base.endswith("/v1")
+            return base + ("/v1/models" if self.api_mode == "anthropic_messages" and not versioned else "/models")
+
         if custom_base:
-            url = caller_base.rstrip("/") + "/models"
+            url = _list_url(caller_base)
         else:
             url = (self.models_url or "").strip()
             if not url:
                 if not effective_base:
                     return None
-                url = effective_base.rstrip("/") + "/models"
+                url = _list_url(effective_base)
 
         import json
         import urllib.request
