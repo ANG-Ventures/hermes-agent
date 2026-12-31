@@ -241,7 +241,8 @@ def _unstarted_slot(job, owner):
                 and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
                 and not attempt.get('handoff_pending') and not attempt.get('started_at')
                 and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
-            return row.due_at
+            # The scan treats a changed wall offset as a profile timezone migration.
+            return jobs._ensure_aware(datetime.fromisoformat(row.due_at)).isoformat()
     return None
 
 

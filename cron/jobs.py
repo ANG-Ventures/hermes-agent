@@ -7636,12 +7636,16 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
 
     def adopt() -> bool:
         d.job[NEXT_RUN_EXPR_KEY] = expr
-        d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
+        if not getattr(_jobs_lock_state, "occ_unavailable", False):
+            d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
         return False
 
     # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
     # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
     # edited-away expr still re-anchors).
+    # Without the row fingerprint, defer an ambiguous quota edit until the next readable scan.
+    if getattr(_jobs_lock_state, "occ_unavailable", False) and d.job.get("quota_hold_until") == d.next_run:
+        return True
     if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
         return adopt()
     on_lattice = _classify_stale_cron_next_run(

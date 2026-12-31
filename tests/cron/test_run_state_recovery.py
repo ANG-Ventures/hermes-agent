@@ -3,6 +3,8 @@ import shutil
 import sqlite3
 from datetime import timedelta
 
+import pytest
+
 from cron import executions, jobs, occurrence_store, runtime_state, store_pair
 from tests.cron.test_occurrence_shadow import _claim, _job, _switch
 from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
@@ -11,6 +13,10 @@ from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 def recover(home, backup, rescue):
     """Writers stopped and drained. rescue must be a fresh private directory outside cron."""
     live = home / 'cron'
+    # A backup cannot prove which live overrides changed after capture.
+    if (runtime_state.overrides_mode() != '0' or
+            runtime_state.mirror_overrides_mode(live / runtime_state.RUNTIME_MIRROR_NAME) in ('only', 'both')):
+        raise RuntimeError('Reconcile live override records before restore; leave cron stopped')
     rescue.mkdir(mode=0o700)
     stage = rescue / 'stage'
     stage.mkdir()
@@ -30,24 +36,26 @@ def recover(home, backup, rescue):
         db = sqlite3.connect((live / 'executions.db').as_uri() + '?mode=ro', uri=True)
         try:
             records = db.execute('SELECT job_id, scheduled_instant, status, id FROM executions '
-                                 'WHERE scheduled_instant IS NOT NULL ORDER BY claimed_at, rowid').fetchall()
+                                 "WHERE scheduled_instant IS NOT NULL AND status IN ('completed','failed','cancelled','missed') "
+                                 "ORDER BY claimed_at, rowid").fetchall()
         finally:
             db.close()
     except sqlite3.DatabaseError:
         print('Unreadable executions.db: repair separately before restart')
         records = []
     results = {(jid, at): (status, eid) for jid, at, status, eid in records}
-    final = {'completed', 'failed', 'cancelled', 'missed'}
     latest = {}
-    for (jid, at), (status, _) in results.items():
-        if status in final:
-            latest[jid] = max(at, latest.get(jid, ''))
+    for jid, at in results:
+        latest[jid] = max(at, latest.get(jid, ''))
     held = []
     with jobs._jobs_lock():
         all_jobs = jobs.load_jobs()
         by_id = {j['id']: j for j in all_jobs}
         with runtime_state.transaction(live) as conn:
-            for row in occurrence_store.open_for(conn, None):
+            rows = occurrence_store.open_for(conn, None)
+            pending = {r.job_id for r in rows if r.cause in ('manual', 'replay', 'requeue')
+                       and (r.job_id, r.due_at) not in results}
+            for row in rows:
                 jid = row.job_id
                 if jid not in by_id:
                     continue
@@ -55,23 +63,28 @@ def recover(home, backup, rescue):
                 once = job['schedule']['kind'] == 'once'
                 manual = row.cause in ('manual', 'replay', 'requeue')
                 status, eid = results.get((jid, row.due_at), (None, None))
-                if status not in final and (once or manual):
+                if not status and (once or manual):
                     job.update(enabled=False, state='paused', paused_reason='verify execution before resume')
                     held.append((jid, row.id))
                     continue
-                if status not in final and row.due_at > latest.get(jid, ''):
+                if not status and row.due_at > latest.get(jid, ''):
                     continue
                 state = {'missed': 'missed', 'cancelled': 'cancelled'}.get(status, 'done' if status else 'missed')
                 if not occurrence_store.move(conn, row.id, expect=row.state, to=state, execution_id=eid):
                     raise RuntimeError(row.id)
-                for key in ('pending_slot', 'fire_claim', 'run_claim', 'manual_run_at', 'manual_run_prompt',
-                            'manual_run_restore_at', 'restart_requeue', 'replay_pending'):
+                for key in ('pending_slot', 'fire_claim', 'run_claim'):
                     job.pop(key, None)
-                job.update(last_status=status, last_run_at=latest[jid])
+                job.update(last_status=results[jid, latest[jid]][0], last_run_at=latest[jid])
+                next_at = None if once else jobs.compute_next_run(job['schedule'], latest[jid], timezone=job.get('timezone'))
+                if jid in pending:
+                    job['manual_run_restore_at'] = next_at
+                    continue
+                for key in ('manual_run_at', 'manual_run_prompt', 'manual_run_restore_at', 'restart_requeue', 'replay_pending'):
+                    job.pop(key, None)
                 if once:
                     jobs._complete_job_record(job)
                 else:
-                    job['next_run_at'] = jobs.compute_next_run(job['schedule'], latest[jid], timezone=job.get('timezone'))
+                    job['next_run_at'] = next_at
         jobs.save_jobs(all_jobs)
     print('Held for operator:', held)
     return held
@@ -142,3 +155,50 @@ def test_unproven_slots_are_paused(home, clock, tmp_path):
     for jid in (once, manual):
         assert jobs.get_job(jid)['state'] == 'paused'
         assert not jobs.claim_job_for_fire(jid)
+
+
+def test_final_receipt_survives_later_claim(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'] + timedelta(hours=1)
+    jid = _job(schedule=at.isoformat())
+    backup = snapshot(home, tmp_path)
+    clock['now'] = at
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=at.isoformat())['id']
+    executions.finish_execution(eid, success=True)
+    executions.create_execution(jid, source='builtin', scheduled_instant=at.isoformat())
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == []
+    assert jobs.get_job(jid)['state'] == 'completed'
+
+
+def test_manual_sibling_keeps_prompt_and_restore(home, clock, tmp_path):
+    _switch(home, 'on')
+    jid = _job(schedule='every 1h')
+    jobs.trigger_job(jid, extra_prompt='review me')
+    backup = snapshot(home, tmp_path)
+    clock['now'] += timedelta(hours=1)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())['id']
+    executions.finish_execution(eid, success=True)
+    damage(home)
+    assert [job for job, _ in recover(home, backup, tmp_path / 'rescue')] == [jid]
+    job = jobs.get_job(jid)
+    assert job['state'] == 'paused'
+    assert job['manual_run_prompt'] == 'review me'
+    assert job['manual_run_at'] == job['next_run_at']
+    assert job['manual_run_restore_at'] == (clock['now'] + timedelta(hours=1)).isoformat()
+    assert not jobs.get_due_jobs()
+
+
+def test_refuse_override_loss_before_moving_files(home, clock, tmp_path, monkeypatch):
+    _switch(home, 'on')
+    (home / '.env').write_text('HERMES_CRON_OVERRIDES=only\nHERMES_CRON_DEFINITIONS_ONLY=1\n')
+    monkeypatch.setenv('HERMES_CRON_OVERRIDES', 'only')
+    monkeypatch.setenv('HERMES_CRON_DEFINITIONS_ONLY', '1')
+    jid = _job()
+    backup = snapshot(home, tmp_path)
+    jobs.pause_job(jid)
+    assert jobs.get_job(jid)['state'] == 'paused'
+    damage(home)
+    with pytest.raises(RuntimeError, match='override'):
+        recover(home, backup, tmp_path / 'rescue')
+    assert not (tmp_path / 'rescue').exists()

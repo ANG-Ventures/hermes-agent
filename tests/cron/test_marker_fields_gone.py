@@ -1,6 +1,6 @@
 """On-mode scans take dispatch slots and expression identity from occurrences."""
 import json
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -48,8 +48,10 @@ def test_dispatch_gap(home, clock, monkeypatch):
 
 
 @pytest.mark.parametrize('started', [False, True])
-def test_boot_after_claim(home, clock, monkeypatch, started):
+@pytest.mark.parametrize('offset', [0, -8])
+def test_boot_after_claim(home, clock, monkeypatch, started, offset):
     _switch(home, 'on')
+    clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
