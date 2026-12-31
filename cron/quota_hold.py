@@ -175,8 +175,42 @@ def hold_notice(job: dict[str, Any], hold_seconds: Optional[float]) -> str:
     )
 
 
-def preserve_on_edit(old: dict, updated: dict) -> bool:
-    """An expression edit may move the slot, not reopen the provider window."""
+def _owed_at_deadline(schedule: dict, natural: Optional[str], until: datetime, timezone: Optional[str]) -> bool:
+    """A slot of an edited cron schedule falls inside the closed window, and no other follows soon after it: that
+    one runs at the deadline. Else the schedule's next slot stands for it (the half period of
+    ``_recovery_worthwhile``)."""
+    from cron.jobs import _elapsed_seconds, _parse_aware, _schedule_cadence_seconds, compute_next_run
+
+    slot = _parse_aware(natural)
+    if slot is None or slot >= until:
+        return False
+    after = _parse_aware(compute_next_run(schedule, (until - timedelta(seconds=1)).isoformat(), timezone=timezone))
+    cadence = _schedule_cadence_seconds(schedule)
+    return bool(after and cadence) and _elapsed_seconds(after, until) >= cadence / 2
+
+
+def edit_owes_slot(job: dict[str, Any], rows: list) -> bool:
+    """The due scan passes a held job by. Not one whose expression was edited since, when a slot of the new schedule
+    is owed at the deadline: the row must name the new expression before then, or it no longer counts as due."""
+    from cron.jobs import _parse_aware, compute_next_run
+
+    schedule = job.get("schedule") or {}
+    if schedule.get("kind") != "cron" or any(r.state in ("claimed", "running") for r in rows):
+        return False
+    row = next((r for r in rows if r.hold_reason == "quota" and r.cause == "retry"), None)
+    if row is None or row.schedule_key == schedule.get("expr"):
+        return False
+    until = _parse_aware(row.not_before)
+    natural = compute_next_run(schedule, timezone=job.get("timezone"))
+    return bool(until) and _owed_at_deadline(schedule, natural, until, job.get("timezone"))
+
+
+def preserve_on_edit(old: dict, updated: dict, *, by_fields: bool = False) -> bool:
+    """An expression edit may move the slot, not reopen the provider window. Under a recovery hold, a slot of the new
+    schedule inside the window is owed and runs once at the deadline (``_owed_at_deadline``).
+
+    *by_fields*: also when no row decides (switch off or shadow), for a recovery hold only. The marker of any other
+    hold is a slot of the old schedule, which can lie long after the deadline."""
     from cron.jobs import _parse_aware, compute_next_run
     from cron.occurrence_store import active_row
 
@@ -184,12 +218,22 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
     if schedule.get("kind") != "cron" or not updated.get("next_run_at"):
         return False
     row = active_row(old, state="held", at=old.get("next_run_at"))
-    until = _parse_aware(row.not_before) if row and row.hold_reason == "quota" else None
+    if row and row.hold_reason == "quota":
+        parked, recovery = row.not_before, row.cause == "retry"
+    else:
+        row, recovery = None, bool(by_fields and old.get(SCHEDULE_EXPR_KEY))
+        parked = old.get(STATE_KEY) if recovery else None
+    until = _parse_aware(parked)
     if not until or until <= _hermes_now():
         return False
+    if recovery and _owed_at_deadline(schedule, updated["next_run_at"], until, updated.get("timezone")):
+        updated["next_run_at"] = updated[STATE_KEY] = old.get(STATE_KEY) or parked
+        updated[SCHEDULE_EXPR_KEY] = schedule.get("expr")
+        return True
     if _parse_aware(updated["next_run_at"]) < until:
         base = (until - timedelta(seconds=1)).isoformat()
-        updated["next_run_at"] = compute_next_run(schedule, base, timezone=updated.get("timezone")) or row.not_before
-    updated.pop(SCHEDULE_EXPR_KEY, None)
-    updated[STATE_KEY] = updated["next_run_at"]
+        updated["next_run_at"] = compute_next_run(schedule, base, timezone=updated.get("timezone")) or parked
+    if row is not None:  # else the marker keeps the deadline, for a second edit
+        updated.pop(SCHEDULE_EXPR_KEY, None)
+        updated[STATE_KEY] = updated["next_run_at"]
     return True

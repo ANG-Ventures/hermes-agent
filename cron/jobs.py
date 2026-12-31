@@ -3926,6 +3926,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         if taken and at == slots.next_at:
             if quota:
                 occurrence_store.set_hold(conn, taken, "quota", max(quota, at))
+                if cause == "retry" and slots.key_stamped:  # an edit keeps the instant (quota_hold.preserve_on_edit)
+                    conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=? AND cause='retry'", (slots.key, taken))
             elif cause == "retry":
                 occurrence_store.set_hold(conn, taken, "unreachable", at)
             else:
@@ -7660,9 +7662,9 @@ def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     from cron.quota_hold import preserve_on_edit
 
     replacement = dict(d.job, next_run_at=new_next)
-    if preserve_on_edit(d.job, replacement):
+    if preserve_on_edit(d.job, replacement, by_fields=True):
         new_next = replacement["next_run_at"]
-        d.scan.persist(d.job["id"], quota_hold_until=new_next, quota_hold_cron_expr=None)
+        d.scan.persist(d.job["id"], **{k: replacement.get(k) for k in ("quota_hold_until", "quota_hold_cron_expr")})
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     return True
@@ -8015,6 +8017,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.agent_hold import drop_held
     from cron.lanes import job_lane
+    from cron.quota_hold import edit_owes_slot
     from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
@@ -8074,7 +8077,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
                 scan.needs_save = True
             skew_cuts.note_lost(job, scan)
             decision = done.get(str(job["id"]))
-            if decision and decision.blocked:
+            if decision and decision.blocked and not edit_owes_slot(job, deciding_rows(str(job["id"]))):
                 continue
             if _evaluate_due_job(job, scan, run_claim_ttl, decision.latest if decision else None):
                 due.append(job)
