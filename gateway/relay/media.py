@@ -302,6 +302,13 @@ def _filename_to_header(name: str) -> str:
     return name
 
 
+def document_name(path: str) -> str:
+    """The name a document at *path* is shown under; the connector's stored copy may carry a cut one.
+
+    Bytes that are not UTF-8 on disk are lone surrogates here, which no platform accepts."""
+    return clean_attachment_filename(path).encode("utf-8", "replace").decode("utf-8")
+
+
 def filename_from_header(value: Optional[str]) -> str:
     """The name in an ``X-Media-Filename`` header as aiohttp hands it over; ``""`` if none is usable.
 
@@ -342,4 +349,4 @@ def _content_disposition_filename(header: str) -> str:
     return clean_attachment_filename(extended or plain)
 
 
-__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "filename_from_header", "media_base_url"]
+__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "document_name", "filename_from_header", "media_base_url"]
