@@ -820,8 +820,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
                  **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
                 for msg in without_projected_orphans(self.conversation_history)]
             self._session_db.create_session_with_transcript(
-                transcript, live=without_projected_orphans(self.conversation_history), session_id=new_session_id,
-                source=os.environ.get("HERMES_SESSION_SOURCE", "cli"), model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
+                transcript, live=without_projected_orphans(self.conversation_history), session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
                 model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
                                                 branch_reasoning, "_branched_from": parent_session_id}, parent_session_id))
         except Exception as e:
