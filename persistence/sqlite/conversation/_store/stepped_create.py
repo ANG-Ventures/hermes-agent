@@ -15,23 +15,24 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from persistence.core.errors import AuthorityRefusal, Conflict, StoreContention
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._schema import _index_healed_rows_for_trigram
-from persistence.sqlite._schema_ddl import DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
+from persistence.sqlite._schema_ddl import COPY_CLAIM_PREFIX, DELETED_ROWS_PREFIX, FTS_TRIGRAM_EXCLUDED_SOURCES
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import stamp_message_uid
 
-from .deleted_rows import COPY_CLAIM_PREFIX, STEP_S, drop_rows_set_aside, trigram_needs_session
+from .deleted_rows import STEP_S, drop_rows_set_aside, trigram_needs_session
 from .messages import _execute_transcript_write, _insert_message_rows, _stamp_tool_call_uids
 from .messages_sql import _SET_COUNTERS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
 from .retirement import create_conflict, retired_in
 from .uid_carry import _new_occurrence_slot
 from .worker_lifecycle import insert_session_row_in_transaction
 
-__all__ = ["create_session_with_messages"]
+__all__ = ["create_session_with_messages", "parent_rows_kept"]
 
 logger = logging.getLogger("hermes_state")
 
@@ -140,6 +141,23 @@ class _Copy:
             logger.debug("the claim on the rows of %s stays until it runs out: %s", self.session_id, exc)
             return
         drop_rows_set_aside(self.holder)
+
+
+@contextmanager
+def parent_rows_kept(holder, session_id: str) -> Iterator[None]:
+    """While a branch that has its ``sessions`` row already is given its parent's messages in several writes: a claim that
+    names the parent, so that its files stay when it is deleted before the messages that name them are copied."""
+    key = COPY_CLAIM_PREFIX + session_id
+    holder._execute_write(lambda conn: conn.execute(
+        "INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, ? || parent_session_id FROM sessions WHERE id=? AND parent_session_id IS NOT NULL",
+        (key, f"{time.time() + CLAIM_S} ", session_id)))
+    try:
+        yield
+    finally:
+        try:
+            holder._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key=?", (key,)))
+        except Exception as exc:  # health: allow BLE001 -- the messages are written, or their own error is the one to raise
+            logger.debug("the claim of %s on its parent's rows stays until it runs out: %s", session_id, exc)
 
 
 def create_session_with_messages(holder, messages: list[dict[str, Any]], **row: Any) -> None:
