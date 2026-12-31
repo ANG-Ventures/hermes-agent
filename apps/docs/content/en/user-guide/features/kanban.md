@@ -1380,7 +1380,7 @@ for seven days. Times are Unix seconds. A field is null when that stage did not 
 | `claimed_at` | when the gateway took the event |
 | `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner |
 | `slot_at` | when its turn came; null if it never came, or with `max_concurrent: 0` |
-| `child_started_at` | when the first child started |
+| `child_started_at` | when the first child that ran left the delegate queue and started; null when `child_ran` is `true` but its start is not known |
 | `finished_at` | when the claim closed |
 | `child_ran` | `true` when a child ran, else `false` |
 | `child_mode` | `fork` or `fresh`, for the last child that ran |

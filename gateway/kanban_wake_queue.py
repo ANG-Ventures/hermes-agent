@@ -173,7 +173,7 @@ def ledger_row(claim: dict, was: Optional[str] = None) -> dict:
     ask (no board event) is not a card event and stays as it is."""
     if claim.get("state") != "terminal" or was == "terminal" or claim.get("event_id") is None:
         return claim
-    row = {**dict.fromkeys(_ROW_FIELDS), **claim, "child_ran": bool(claim.get("child_started_at"))}
+    row = {**dict.fromkeys(_ROW_FIELDS), **claim, "child_ran": bool(claim.get("child_mode"))}
     row["finished_at"] = claim.get("finished_at") or time.time()
     if claim.get("blocked_budget_exhausted"):   # past the queue (``run_queued``); open, it keeps them for a restart
         row["queued_at"] = row["slot_at"] = None
@@ -190,11 +190,11 @@ class ChildRun:
         self.fields: dict = {}   # of the claim; no ``child_*`` while no helper has run
         self._routes: list[str] = []
         self._ids: dict[str, str] = {}   # a planned route that names a slot -> the same route with its model id
-        self._mode, self._at = "", 0.0
+        self._mode = ""
 
     def trying(self, route: str, mode: str) -> None:
         self._routes.append(route)
-        self._mode, self._at = mode, time.time()
+        self._mode = mode
         self._note_tried()
 
     def _note_tried(self) -> None:
@@ -202,7 +202,7 @@ class ChildRun:
         if len(tried) > 1:   # also when the last one never started
             self.fields = {**self.fields, "fallback": tried}   # a new dict: the watcher may be reading the old one
 
-    def ran(self, started_at: float) -> None:
+    def ran(self, started_at: Optional[float]) -> None:
         last = self._routes[-1]
         self.fields = {"child_started_at": started_at, **self.fields, "child_mode": self._mode,
                        "child_route": self._ids.get(last, last)}
@@ -217,7 +217,10 @@ class ChildRun:
         elif result.get("model"):
             self._ids[planned] = f"{planned.partition('/')[0]}/{result['model']}"
         self._note_tried()
-        self.ran(self._at)
+        # Its own clock, which starts after the delegate queue; it stops before the child is torn down, so a start the
+        # watcher missed reads late by that much. No clock: null, never a guess.
+        took = result.get("duration_seconds")
+        self.ran(None if took is None else time.time() - float(took))
         return result
 
 
@@ -234,11 +237,12 @@ def child_run(route: str, mode: str) -> ChildRun:
 
 def child_seen(record: dict) -> dict:
     """The claim's fields once the child is in the live registry: a restart may leave nothing else that says it ran."""
+    child = {"child_session": record["session_id"], "subagent_id": record.get("subagent_id")}
     run = CHILD_RUN.get()
     if run is None or record.get("status") == "queued":
-        return {}
-    run.ran(float(record.get("started_at") or time.time()))
-    return run.fields
+        return child
+    run.ran(record.get("started_at"))
+    return {**child, **run.fields}
 
 
 async def recorded(entry: dict, state: Any, child: Awaitable[tuple]) -> tuple:

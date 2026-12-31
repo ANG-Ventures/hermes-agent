@@ -3749,7 +3749,7 @@ cancel_child = _cancel_child_default
 async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: Any = None) -> None:
     """Record the child's session id on the claim (RC-B keys the freshness exclusion on it). While it runs,
     hand it a gateway shutdown it registered too late for :func:`interrupt_wake_children` (t_cc0f520a)."""
-    noted = False
+    noted, wrote = False, None
     while True:
         reason = _shutdown_reason(runner)
         if not noted or reason:
@@ -3761,9 +3761,9 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: An
                 _interrupt_for_shutdown(rec.get("agent"), reason)
                 return
             if rec and rec.get("session_id"):
-                await asyncio.to_thread(state.update_claim, entry["key"], child_session=rec["session_id"],
-                                        subagent_id=rec.get("subagent_id"), **wake_queue.child_seen(rec))
-                noted = rec.get("status") != "queued"   # its start is still to come
+                if (fields := wake_queue.child_seen(rec)) != wrote:   # each write rewrites the whole state file
+                    await asyncio.to_thread(state.update_claim, entry["key"], **fields)
+                noted, wrote = rec.get("status") != "queued", fields   # queued: its start is still to come
         await asyncio.sleep(0.5)
 
 

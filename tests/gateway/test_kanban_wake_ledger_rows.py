@@ -39,7 +39,7 @@ def _row(key):
 def _ran(goal, action="surface", findings=("own CI red",), **result):
     entry = next(c for c in _claims().values() if c.get("verdict_nonce") and c["verdict_nonce"] in goal)
     return json.dumps({"results": [{"status": "completed", "summary": _verdict(entry, action, findings=list(findings)), "api_calls": 3,
-                                    "model": FABLE, **result}]})
+                                    "duration_seconds": 0.0, "model": FABLE, **result}]})
 
 
 @pytest.fixture
@@ -127,7 +127,8 @@ def test_a_reminder_its_first_helper_answered_has_a_full_row(wakes):
 
 @pytest.mark.parametrize("first, ran_first", [
     ({"error": "lane down"}, False),
-    ({"results": [{"status": "failed", "error": "quota", "api_calls": 2, "model": "claude-opus-5-5"}]}, True)])
+    ({"results": [{"status": "failed", "error": "quota", "api_calls": 2, "model": "claude-opus-5-5",
+                   "duration_seconds": 60.0}]}, True)])
 def test_the_row_names_the_route_that_ran_and_the_ones_tried(wakes, first, ran_first):
     wakes["monkeypatch"].setattr(ah, "_wake_route", lambda *_a: {**FIRST, "chain": [dict(SECOND)]})
     started = []
@@ -232,6 +233,54 @@ def test_a_helper_a_restart_cut_is_on_the_row_of_its_claim(wakes):
     row = _run(wakes, tid, event_id)
     assert (seen["child_started_at"], seen["child_mode"], seen["child_route"]) == (1234.5, "fork", PARENT)
     assert row["child_started_at"] == 1234.5
+
+
+def test_a_queued_helper_is_written_once_and_its_start_once_it_runs(wakes):
+    """Each write rewrites the whole state file, and a helper can wait for minutes."""
+    tid, event_id = _review(wakes)
+    polls, writes, at_start = [], [], []
+    find, update = ah.find_live_child, ah.BoomerangWakeState.update_claim
+    wakes["monkeypatch"].setattr(ah, "find_live_child", lambda did: polls.append(did) or find(did))
+    wakes["monkeypatch"].setattr(ah.BoomerangWakeState, "update_claim", lambda self, key, **fields: (
+        writes.append(fields) if "child_session" in fields else None, update(self, key, **fields))[1])
+
+    def delegate(**kw):
+        record = {"subagent_id": "sa-1", "goal": kw["goal"], "agent": type("Child", (), {"session_id": "child-1"})()}
+        registry._register_subagent({**record, "status": "queued", "started_at": 1000.0})
+        try:
+            wait_until(lambda: writes)
+            seen = len(polls)
+            wait_until(lambda: len(polls) >= seen + 4)
+            at_start.append(len(writes))
+            registry._register_subagent({**record, "status": "running", "started_at": 1234.5})
+            wait_until(lambda: any("child_started_at" in w for w in writes))
+        finally:
+            registry._unregister_subagent("sa-1")
+        return _ran(kw["goal"])
+
+    wakes["delegate"] = delegate
+    assert _run(wakes, tid, event_id)["child_started_at"] == 1234.5
+    assert (at_start, len(writes)) == ([1], 2)
+
+
+def test_a_start_the_watcher_missed_leaves_out_the_wait_in_the_delegate_queue(wakes):
+    left_queue = []
+
+    def delegate(**kw):
+        asked = time.time()
+        wait_until(lambda: time.time() > asked + 0.2)   # the wait in the delegate queue
+        left_queue.append(time.time())
+        return _ran(kw["goal"])
+
+    wakes["delegate"] = delegate
+    row = _run(wakes, *_review(wakes))
+    assert left_queue[0] <= row["child_started_at"] <= row["finished_at"]
+
+
+def test_a_start_nobody_knows_is_null_and_the_helper_still_ran(wakes):
+    wakes["delegate"] = lambda **kw: _ran(kw["goal"], duration_seconds=None)
+    row = _run(wakes, *_review(wakes))
+    assert (row["child_ran"], row["child_started_at"], row["child_route"]) == (True, None, PARENT)
 
 
 def test_a_row_closed_without_a_reason_says_so_and_warns(wakes, caplog):
