@@ -111,7 +111,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
-from gateway.inbound_record import row_content, titled
+from gateway.inbound_record import off_loop_if_long, row_content, titled, typed_title
 from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
@@ -2647,10 +2647,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "route_source": runtime_request.get("route_source") or "",
                 "confirmed": bool(runtime_request.get("require_model_lock")),
                 "updated_at": time.time()}}
+        system_prompt = await off_loop_if_long(system_prompt, None, None, row_content, system_prompt)
         try:  # one write: a racing create sees the row, and a held title keeps nothing
             session = _session_row(await store.aio.sessions.create_exclusive(
-                session_id, source=source, model=model_name, model_config=model_config, system_prompt=row_content(system_prompt),
-                title=None if (title := body.get("title")) is None else titled(str(title))))
+                session_id, source=source, model=model_name, model_config=model_config, system_prompt=system_prompt,
+                title=None if (title := body.get("title")) is None else typed_title(str(title))))
         except SessionExists as exc:  # a live row, or a deleted id's fence: refused now, not on every turn
             return _error_response(f"{exc}: {session_id}", 409, code=exc.code)
         except RetiredSessionError:

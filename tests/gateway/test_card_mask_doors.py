@@ -706,14 +706,75 @@ def test_a_number_of_15_digits_before_a_line_of_one_digit():
 
 
 @pytest.mark.parametrize("masking", [True, False])
-def test_a_branch_title_is_masked_as_the_store_keeps_it(masking):
-    """Prism 56d4883f29d5."""
+@pytest.mark.parametrize("more", ["", " " + "x" * 100], ids=["stored", "too long"])
+def test_a_typed_title_is_masked_as_the_store_keeps_it_or_refuses_it(masking, more):
+    """Prism 56d4883f29d5, 59f7fa86235f: the chat shows also one the store refuses, which must still refuse it."""
+    from agent.redact_cards import mask_title
     from persistence.conversation.sessions import sanitize_title
-    title = f"Invoice {VISA[:8]}\u200e{VISA[8:]}"
+    title = f"Invoice {VISA[:8]}\u200e{VISA[8:]}{more}"
     with _setting(masking):
-        kept = inbound_record.branch_title(title)
-        assert inbound_record.branch_title("x" * 300) == "x" * 300   # the store refuses it
-    assert (VISA in _digits(sanitize_title(kept))) is not masking and (masking or kept == title)
+        for kept in (inbound_record.typed_title(title), mask_title(title)):
+            assert (VISA in _digits(kept)) is not masking and (masking or kept == title)
+            with pytest.raises(ValueError, match="too long") if more else nullcontext():
+                sanitize_title(kept)
+
+
+@pytest.mark.parametrize("cut", range(1, 16))
+@pytest.mark.parametrize("gap", ["\n", "\r\n", "\\n", " \n "], ids=ascii)
+def test_a_masked_number_with_a_line_break_anywhere_still_marks_a_cvc(cut, gap):
+    """Prism ee7bd38e2051."""
+    with _setting(True):
+        caption = inbound_record.row_content(f"Card: {VISA[:cut]}{gap}{VISA[cut:]}")
+        assert VISA not in _digits(caption) and inbound_record.row_content("CVC: 817", turn=caption) == "CVC: XXX"
+
+
+@pytest.mark.parametrize("before, masked", [("\U0001f4b3 ", True), ("Card ", True), ("", False), ("$ ", False), ("- ", False)], ids=ascii)
+def test_a_card_emoji_in_its_line_is_a_word(before, masked):
+    """Prism f929ba7084eb: a number typed once down a long column of figures is read only beside a word."""
+    with _setting(True):
+        kept = inbound_record.row_content(before + "\n".join([*_FOUR, *"123456"]))
+    assert (VISA not in _digits(kept)) is masked
+
+
+def test_a_link_with_a_plain_name_is_the_file_it_leads_to(tmp_path):
+    """Prism 70a0f7ae2ac9, answered: the mask changed nothing in ``latest.txt``, so it can mean no other file."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / f"{HIDDEN}.txt").write_text("different")
+    (tmp_path / "latest.txt").symlink_to(tmp_path / f"{HIDDEN}.txt")
+    with _setting(True):
+        assert context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).read_text() == "different"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_a_used_id_is_a_conflict_whatever_the_title(api, owner, masking):
+    """Prism a6df1ddc35d2: the title was judged first, and the refusal came out as a 500."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    app = web.Application()
+    app.router.add_post("/api/sessions", api._handle_create_session)
+    async with TestClient(TestServer(app)) as client:
+        with _setting(masking):
+            answers = [(await client.post("/api/sessions", json={"id": "used", **more})).status
+                       for more in ({}, {"title": "x" * 101})]
+    assert answers == [201, 409]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["{} CVC: 817", [{"type": "text", "text": "{}"}, {"type": "text", "text": "CVC: 817"}]], ids=["text", "parts"])
+async def test_a_proxied_message_hides_the_cvc_beside_a_number_only_its_history_shows(monkeypatch, message):
+    """Prism dd3b13af6e55."""
+    split = f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])},"
+    message = json.loads(json.dumps(message).replace("{}", split))
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(True):
+        result = await proxy._make_runner()._run_agent_via_proxy(
+            message=message, context_prompt="", history=[{"role": "user", "content": CARD}],
+            source=proxy._make_source(), session_id="s")
+    for kept in (session.captured_json["messages"], result["messages"]):
+        assert "817" not in json.dumps(kept) and VISA not in _digits(json.dumps([m["content"] for m in kept]))
 
 
 @pytest.mark.asyncio

@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from functools import partial
 from pathlib import Path
@@ -160,9 +161,10 @@ def _in_hash(text: str, start: int, end: int) -> bool:
 
 
 def _beside_words(text: str, start: int, end: int) -> bool:
-    """Whether a word stands in the first or the last line of [start, end): those are no lines of bare figures."""
+    """Whether a word, or a picture (a card emoji), stands in the first or the last line of [start, end): those are no
+    lines of bare figures."""
     before, after = _BREAK.split(text[max(0, start - 200):start])[-1], _BREAK.split(text[end:end + 200], maxsplit=1)[0]
-    return any(ch.isalpha() for ch in before + after)
+    return any(ch.isalpha() or unicodedata.category(ch) == "So" for ch in before + after)
 
 
 def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
@@ -437,12 +439,21 @@ def _mask_beside(text: str, turn: str, all_values: bool) -> str:
                           for i in range(start, end) if said[i].isalnum()}, {})
 
 
-_MASKED_CARD = re.compile(rf"(?<!X)X(?:(?:{_SAID_SEP})?X){{10,11}}(?:{_SAID_SEP})?\d{{4}}(?!\d)")
+_MASKED_CARD = re.compile(rf"(?<!X)X(?:(?:{_SAID_SEP})?X){{10,11}}(?:{_SAID_SEP})?\d(?:(?:{_SAID_SEP})?\d){{3}}(?!\d)")
 
 
 def holds_masked_card(text: str) -> bool:
     """Whether *text* shows a card number the mask already hid."""
     return bool(_MASKED_CARD.search(text))
+
+
+def marks_every_value(text: str, numbers: Iterable[str]) -> bool:
+    """Whether *text* holds a card number the matcher does not see in it, so no CVC is known by standing near it: one
+    masked before, or one of *numbers*, known from other words, in a shape the mask leaves (split by a mention)."""
+    if holds_masked_card(text):
+        return True
+    numbers = set(numbers)
+    return bool(numbers) and not holds_only_masked(text, numbers - card_numbers(text, said=True))
 
 
 _QUOTING = re.compile(r'[\\"]')
@@ -854,9 +865,10 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     number is hidden wherever *content* or the words *beside* it show one, also split over two parts, and marks a CVC or
     expiry; so does one that was masked before. *numbers*: those known from elsewhere."""
     words = said_words(beside, content)
+    every = marks_every_value(words, numbers)
     numbers = card_numbers(words, said=True).union(numbers)
     masked = mask_card_numbers_in_content(content, partial(
-        mask_alike, turn=words, numbers=numbers, all_values=holds_masked_card(words), json_quoting=True))
+        mask_alike, turn=words, numbers=numbers, all_values=every, json_quoting=True))
     if isinstance(masked, list):
         texts: List[str] = []
         mask_card_numbers_in_content(masked, lambda text: texts.append(text) or text)
@@ -875,15 +887,11 @@ def mask_user_message_content(content: Any, beside: str = "") -> Any:
 
 def mask_title(title: Any) -> Any:
     """A session title a person typed, as the store may keep it: masked before and after the store joins what stood on
-    several lines. One the store refuses is left to it."""
+    several lines. One too long for the store stays so, for the store to refuse: a chat still shows it."""
     if not isinstance(title, str) or not card_knob("mask_card_numbers_user_messages"):
         return title
-    from persistence.conversation.sessions import sanitize_title
-    title = mask_said_content(title)
-    try:
-        return mask_said_content(sanitize_title(title) or "")
-    except ValueError:
-        return title
+    from persistence.conversation.sessions import clean_title
+    return mask_said_content(clean_title(mask_said_content(title)) or "")
 
 
 def _ocr(path: str) -> Tuple[Optional[str], Optional[str]]:
