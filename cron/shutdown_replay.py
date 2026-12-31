@@ -231,6 +231,8 @@ def _unstarted_slot(job, owner):
 
     if jobs._occurrence_mode() != 'on' or (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
         return None
+    if job.get('manual_run_at') or job.get('restart_requeue'):
+        return None
     for row in jobs.deciding_rows(str(job['id'])):
         if row.state != 'claimed' or row.owner != owner or row.cause != 'schedule' or not row.execution_id:
             continue

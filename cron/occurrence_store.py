@@ -319,7 +319,8 @@ def unclaimed_dispatch(job, rows, now):
         return None
     slot = unclaimed_pending_slot(job, now)
     at = scheduled_instant(slot)
-    if at and any(r.due_at == at and r.state == 'due' for r in rows):
+    if at and any(r.due_at == at and (r.state == 'due' or r.state == 'held' and
+                  (r.not_before or r.due_at) <= now.astimezone(UTC).isoformat()) for r in rows):
         return slot
     return None
 

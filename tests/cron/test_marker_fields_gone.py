@@ -10,6 +10,8 @@ from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 
 
 def clean(home):
+    for job in json.loads((home / 'cron/jobs.json').read_text())['jobs']:
+        assert not {'next_run_expr', 'quota_hold_cron_expr'} & job.keys()
     for fields, in _sql(home, 'SELECT fields FROM job_runtime'):
         assert not {'next_run_expr', 'quota_hold_cron_expr'} & json.loads(fields).keys()
 
@@ -25,6 +27,8 @@ def test_edit(home, clock, monkeypatch):
     assert jobs.get_job(jid)['next_run_at'] == '2026-12-28T10:30:00+00:00'
     assert _sql(home, "SELECT schedule_key FROM occurrences WHERE state='due'") == [('30 10 * * *',)]
     clean(home)
+    jobs.update_job(jid, {'schedule': '15 11 * * *'})
+    clean(home)
 
 
 def test_dispatch_gap(home, clock, monkeypatch):
@@ -32,6 +36,7 @@ def test_dispatch_gap(home, clock, monkeypatch):
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
+    clean(home)
     monkeypatch.setattr(jobs, '_restore_unclaimed_slot', lambda *_: pytest.fail('field repair'))
     monkeypatch.setattr(jobs, '_job_running_in_this_process', lambda *_: True)
     assert not jobs.get_due_jobs()
@@ -75,6 +80,7 @@ def test_manual_hold_restart(home, clock):
     _switch(home, 'on')
     jid = _job()
     jobs.trigger_job(jid, extra_prompt='one fire')
+    clean(home)
     assert _dispatch() == [jid]
     claim = jobs.claim_job_for_fire(jid, return_job=True)
     assert claim['manual_run_prompt'] == 'one fire'

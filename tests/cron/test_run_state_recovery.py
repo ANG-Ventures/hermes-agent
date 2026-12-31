@@ -114,6 +114,20 @@ def test_finished_and_unsafe_control(home, clock, tmp_path):
     assert [j['id'] for j in jobs.get_due_jobs()] == [jid]
 
 
+def test_recurring_resumes_after_latest(home, clock, tmp_path):
+    _switch(home, 'on')
+    jid = _job(schedule='every 1h')
+    backup = snapshot(home, tmp_path)
+    for _ in range(2):
+        clock['now'] += timedelta(hours=1)
+        eid = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())['id']
+        executions.finish_execution(eid, success=True)
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == []
+    assert not jobs.get_due_jobs()
+    assert jobs.get_job(jid)['next_run_at'] == (clock['now'] + timedelta(hours=1)).isoformat()
+
+
 def test_unproven_slots_are_paused(home, clock, tmp_path):
     _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)

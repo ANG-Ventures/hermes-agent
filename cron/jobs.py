@@ -4765,9 +4765,15 @@ def _save_split_two_phase(gen, defs, merged_changes, *, jobs, removed_ids, repla
     def to_mirror(payload: list[Any]) -> list[Any]:
         # After the shrink-merge (which may have pulled a sibling's mirror runtime back in):
         # every job with a row shows exactly the row it will have once this save commits.
-        return [_rs.overlay_row(j, final_rows[str(j.get("id"))])
-                if isinstance(j, dict) and str(j.get("id")) in final_rows else j
-                for j in payload]
+        merged = [_rs.overlay_row(j, final_rows[str(j.get("id"))])
+                  if isinstance(j, dict) and str(j.get("id")) in final_rows else j
+                  for j in payload]
+        if _occurrence_mode() == "on" and not _jobs_lock_state.occ_unavailable:
+            from cron.runs_on import rows_for_this_host
+            for job in rows_for_this_host([j for j in merged if isinstance(j, dict) and str(j.get("id")) in rows]):
+                job.pop(NEXT_RUN_EXPR_KEY, None)
+                job.pop("quota_hold_cron_expr", None)
+        return merged
 
     if base_defs is not None:
         # The shrink-merge reconciles DEFINITIONS against disk; give it a definitions view.
@@ -7165,6 +7171,10 @@ def claim_job_for_fire(
         if not return_job:
             return True
         claimed = dict(copy.deepcopy(job), _scheduled_instant=instant)
+        if _occurrence_mode() == "on" and _split_store() and not _jobs_lock_state.occ_unavailable:
+            # Admission rollback compares this snapshot to the persisted schedule.
+            claimed.pop(NEXT_RUN_EXPR_KEY, None)
+            claimed.pop("quota_hold_cron_expr", None)
         if undo is not None:
             claimed["_unstarted_undo"] = undo
         return claimed
