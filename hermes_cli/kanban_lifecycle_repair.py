@@ -33,7 +33,7 @@ def plan(conn: sqlite3.Connection) -> list[dict]:
                             "reason": "Legacy untyped block: operator must classify the recovery condition"})
         if status == "ready" and is_human_reviewer(assignee):
             changes.append({"id": tid, "class": "C", "status": "todo", "assignee": assignee})
-        if status == "scheduled" and wake is None and not has_event_gate(body):
+        if status == "scheduled" and wake is None and not has_event_gate(body, conn, tid):
             if tid == "t_d394f63b":
                 changes.append({"id": tid, "class": "D", "event": "parts-arrived"})
             else:

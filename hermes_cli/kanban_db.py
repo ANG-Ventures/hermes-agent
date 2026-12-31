@@ -6747,6 +6747,8 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
                 wid = kwaits.open_wait(conn, tid, scope=kwaits._ONLY_SCOPE.get(kind, 'park'),
                                        kind=kind, target=target, on_actor=actor,
                                        release_by='operator' if kind in kwaits._OPERATOR else 'auto')
+                if kind == 'verdict':
+                    kwaits.supersede_projected(conn, tid, wid)
                 return (wid,)
             elif table == 'attr' and op in ('set', 'rm') and len(values) == 2:
                 name, value = values
@@ -16089,13 +16091,19 @@ def is_review_hold_assignee(assignee: Optional[str]) -> bool:
     return bool(hold and assignee == hold)
 
 
-def has_checks_wait(conn, task_id):
+def _open_review_wait(conn, task_id, *kinds):
     return _kwaits.mode() == 'on' and any(
-        w.kind == 'checks' for w in _kwaits.open_waits(conn, task_id, scope='review'))
+        w.kind in kinds for w in _kwaits.open_waits(conn, task_id, scope='review'))
+
+
+def has_checks_wait(conn, task_id):
+    return _open_review_wait(conn, task_id, 'checks')
 
 
 def review_on_hold(conn, task_id, lane):
-    return has_checks_wait(conn, task_id) or is_review_hold_assignee(lane)
+    """The machine lane: CI or the lander moves the card next. An approved card on a human's lane is that person's."""
+    kinds = ('checks',) if is_human_reviewer(lane) else ('checks', 'land')
+    return is_review_hold_assignee(lane) or _open_review_wait(conn, task_id, *kinds)
 
 
 def review_spawn_filter():
@@ -16117,13 +16125,15 @@ def _undo_review_assignee(conn, task_id, destination):
 
 
 def undo_worker_review(conn, *, apply=False):
-    """Operator rollback with dispatch paused. Preview by default; no events or turn changes."""
+    """Operator rollback with dispatch paused (``kanban_wait_backfill --undo-owners``). Preview by default; the turns
+    stay as they are."""
     holder, operator = configured_review_hold_assignee(), configured_review_assignee()
     if not holder or not is_human_reviewer(operator):
         raise ValueError('configure the review holder and human review assignee before undo')
     moves = []
-    with write_txn(conn):
-        for tid, owner in conn.execute("SELECT id, assignee FROM tasks WHERE status='review'"):
+    # The journal lines of the batch wait for its commit: a refusal at a later card takes the earlier ones back too.
+    with _krec.journal_at_commit(conn), write_txn(conn):
+        for tid, owner in conn.execute("SELECT id, assignee FROM tasks WHERE status='review'").fetchall():
             if not is_worker_assignee(owner) or owner == holder:
                 continue
             turns = _kwaits.open_waits(conn, tid, scope='review')
@@ -20166,13 +20176,36 @@ def find_unwoken_scheduled(
     return out
 
 
-def format_unwoken_scheduled(entries) -> str:
+def find_overdue_waits(conn: sqlite3.Connection, *, now: Optional[int] = None,
+                       threshold_seconds: int = SCHEDULED_UNWOKEN_THRESHOLD_SECONDS) -> list[tuple[str, int, str]]:
+    """``(task_id, overdue_seconds, waits)`` of the ``scheduled`` cards whose wake time passed at least
+    ``threshold_seconds`` ago and that an open declared wait still holds, longest first. Pure read."""
+    if _kwaits.mode() != "on":
+        return []
+    now = int(time.time()) if now is None else int(now)
+    out = []
+    for tid, wake in conn.execute(
+            "SELECT id, next_eligible_at FROM tasks WHERE status = 'scheduled' AND next_eligible_at <= ? "
+            "ORDER BY next_eligible_at, id", (now - int(threshold_seconds),)).fetchall():
+        try:
+            held = [f"{w.kind}:{w.target}" for w in _kwaits.open_waits(conn, tid, scope="park")
+                    if w.source == "declared" and w.kind != "time"]
+        except _kwaits.records.RecordsUnreadable as exc:
+            held = [f"unreadable waits ({exc})"]
+        if held:
+            out.append((tid, now - int(wake), ", ".join(held)))
+    return out
+
+
+def format_unwoken_scheduled(entries, overdue=()) -> str:
     """One operator-facing line (plus per-card lines) for
-    :func:`find_unwoken_scheduled` output; ``""`` when there is nothing.
+    :func:`find_unwoken_scheduled` and :func:`find_overdue_waits` output; ``""`` when there is nothing.
     Shared by the CLI dispatch report and the gateway dispatcher warning."""
     entries = list(entries or [])
+    late = [f"OVERDUE: {tid} passed its wake time {int(age) // 3600}h ago; still held by {held}. "
+            f"Close it with: hermes kanban waits {tid}" for tid, age, held in overdue or ()]
     if not entries:
-        return ""
+        return "\n".join(late)
     lines = [
         f"STRANDED: {len(entries)} scheduled task(s) have no timed wake "
         f"(next_eligible_at NULL) and have been parked >= "
@@ -20185,7 +20218,7 @@ def format_unwoken_scheduled(entries) -> str:
         "  wake with: hermes kanban unblock <id>  |  "
         "hermes kanban schedule <id> --now|--at TS"
     )
-    return "\n".join(lines)
+    return "\n".join(lines + late)
 
 # A blocked card with a recent handoff can still own unmerged files. Keep it
 # in the pre-dispatch collision scan for one week; older blocked cards are too

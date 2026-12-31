@@ -1,4 +1,6 @@
 """D2 W2: only declared, automatic PR waits can move a blocked card."""
+import time
+
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_pr_gate as gate
@@ -108,6 +110,39 @@ def test_shadow(board, caplog):
     tid = block(c, 'background o/r#2')
     assert tick(c)[0].action == 'unblocked'
     assert any('shadow' in r.message and tid in r.message for r in caplog.records)
+
+
+def shadow_lines(caplog):
+    return [r.getMessage() for r in caplog.records if 'shadow' in r.getMessage()]
+
+
+def test_shadow_names_a_difference_once(board, caplog):
+    c, home = board
+    rec.switch(home, waits='shadow')
+    tid = block(c)
+    history = lambda repo, n: {**merged(repo, n), 'mergedAt': '2020-01-01T00:00:00Z'}   # merged before the block
+    assert [tick(c, history)[0].action for _ in range(3)] == ['history_only'] * 3
+    line, = shadow_lines(caplog)
+    assert tid in line and 'history_only' in line and 'unblocked' in line
+
+
+def test_shadow_two_ways_to_hold_are_no_difference(board, caplog):
+    c, home = board
+    rec.switch(home, waits='shadow')
+    block(c, 'unblock_when: pr_merged:o/r#1\nwaits for the deploy too')
+    tick(c)
+    gate.clear_cache()
+    waits.open_wait(c, block(c), scope='park', kind='unknown')
+    tick(c, lambda repo, n: {'state': 'OPEN'})
+    assert not shadow_lines(caplog)
+
+
+def test_names_the_pr_as_the_block_wrote_it(board):
+    c, _ = board
+    tid = block(c, 'unblock_when: pr_merged:Some-Org/Repo#12')
+    assert tick(c)[0].prs == ('Some-Org/Repo#12',)
+    event = c.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='gate_auto_resolved'", (tid,)).fetchone()[0]
+    assert 'Some-Org/Repo#12' in event and 'some-org' not in event
 
 
 def test_new_wait_during_lookup(board):
@@ -243,3 +278,43 @@ def test_w1_backfill_without_origin(board):
     assert not waits.reconcile(c, apply=False)
     tick(c)
     assert kb.get_task(c, tid).status == 'ready'
+
+
+@pytest.mark.parametrize('kind, live', [('pr_merged', False), ('pr_deployed', True)])
+def test_declared_wait_on_a_timed_card_ends_with_the_pr(board, kind, live):
+    c, _ = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.schedule_task(c, tid, wake_at=now + 60, wait=[kind + ':ANG-Ventures/hermes-agent#1'])
+    c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 1, tid))
+    assert tick(c, lambda repo, n: {'state': 'OPEN'})[0].action == 'held'
+    assert kb.wake_due_scheduled(c) == []
+    gate.clear_cache()
+    tick(c, live=live)
+    assert kb.wake_due_scheduled(c) == [tid]
+    assert kb.get_task(c, tid).status == 'ready'
+
+
+def test_declared_wait_met_early_leaves_the_card_to_its_timer(board):
+    c, _ = board
+    tid = kb.create_task(c, title='timed')
+    due = int(time.time()) + 600
+    assert kb.schedule_task(c, tid, wake_at=due, wait=['pr_merged:o/r#1'])
+    tick(c)
+    assert not waits.open_waits(c, tid) and not waits.pending_repairs(c)
+    assert kb.wake_due_scheduled(c, now=due - 1) == []
+    assert kb.wake_due_scheduled(c, now=due) == [tid]
+
+
+def test_overdue_timed_card_is_reported_with_its_wait(board):
+    c, home = board
+    now = int(time.time())
+    tid = kb.create_task(c, title='timed')
+    assert kb.schedule_task(c, tid, wake_at=now + 60, wait=['pr_merged:o/r#1'])
+    late = now + 60 + kb.SCHEDULED_UNWOKEN_THRESHOLD_SECONDS
+    assert kb.find_overdue_waits(c, now=late - 1) == []
+    entry, = kb.find_overdue_waits(c, now=late)
+    assert entry == (tid, late - now - 60, 'pr_merged:o/r#1')
+    assert tid in kb.format_unwoken_scheduled([], [entry])
+    rec.switch(home, waits='off')
+    assert kb.find_overdue_waits(c, now=late) == []

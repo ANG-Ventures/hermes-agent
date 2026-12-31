@@ -4561,13 +4561,14 @@ class GatewayKanbanWatchersMixin:
                             getattr(res, "unwoken_scheduled", None)
                             if res is not None else None
                         )
-                        if unwoken:
+                        overdue = getattr(res, "overdue_waits", None) if res is not None else None
+                        if unwoken or overdue:
                             now_s = int(time.time())
                             if now_s - last_unwoken_warn_at.get(slug, 0) >= 3600:
                                 from hermes_cli.kanban_db import format_unwoken_scheduled
                                 logger.warning(
                                     "kanban dispatcher [%s]: %s",
-                                    slug, format_unwoken_scheduled(unwoken).replace("\n", " "),
+                                    slug, format_unwoken_scheduled(unwoken, overdue).replace("\n", " "),
                                 )
                                 last_unwoken_warn_at[slug] = now_s
                     # Health telemetry (aggregate across boards).

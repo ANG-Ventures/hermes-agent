@@ -25,6 +25,20 @@ HOST_TRANSIENT_REASON_RE = re.compile(
 _log = logging.getLogger(__name__)
 
 
+_told: dict[tuple, object] = {}   # what this process last logged per card and question
+
+
+def _differs(key, old, new):
+    """Whether shadow has something new to say: each difference is logged when it appears or changes, not every tick."""
+    if old == new:
+        _told.pop(key, None)
+        return False
+    if _told.get(key) == (old, new):
+        return False
+    _told[key] = (old, new)
+    return True
+
+
 def answer(question, task_id, legacy, typed, *, hold):
     """Never consult the event fallback on a failed authoritative read."""
     switch = mode()
@@ -38,9 +52,9 @@ def answer(question, task_id, legacy, typed, *, hold):
     if switch == 'on':
         return result
     old = legacy()
-    if old != result:
-        cards = ' '.join(sorted(k for k in old.keys() | result.keys() if old.get(k) != result.get(k))) if isinstance(
-            old, dict) else task_id
+    cards = ' '.join(sorted(k for k in old.keys() | result.keys() if old.get(k) != result.get(k))) if isinstance(
+        old, dict) else task_id
+    if _differs((question, cards), old, result):
         _log.warning('waits shadow difference: %s %s', question, cards)
     return old
 
@@ -418,10 +432,11 @@ def _text_specs(at, reason, body=None):
 
 
 def _early_exits(at, reason, body):
-    """What lifts a deferred park before its date: a condition a machine can check. The sweep leaves a clock, a
-    ruling or an unreadable predicate to the date. A deferral may name its condition in the body."""
-    return [spec for spec in _text_specs(at, reason, body) or _text_specs(at, body)
-            if spec[0] not in ('time', 'ruling', 'unknown')]
+    """What lifts a deferred park before its date. The sweep leaves a second clock and an unreadable predicate to the
+    date. A deferral may name a condition that a machine can check in the body; a ruling there is prose."""
+    said = _text_specs(at, reason, body)
+    return [spec for spec in said or _text_specs(at, body)
+            if spec[0] not in ('time', 'unknown') and (said or spec[0] != 'ruling')]
 
 
 def _counter_only(data):
@@ -507,7 +522,17 @@ def _approved(conn, task_id, repo, number):
     after = verdict[3] or 0
     return not (reviews._ended_by_event(conn, task_id, after, seen.event)
                 or reviews._entered_again(conn, task_id, after, seen.event)
-                or reviews._ended_raw(conn, task_id, verdict[2:], seen))
+                or reviews._ended_raw(conn, task_id, verdict[2:], seen)
+                or _held(conn, task_id, repo, number, verdict[1]))
+
+
+def _held(conn, task_id, repo, number, head):
+    """An approval with ``hold: true`` keeps the turn with its reviewer: nothing lands at this head until it is lifted."""
+    from hermes_cli.kanban_records_pr_state import _matches
+
+    return any(not held or _matches(held, head) for held, in conn.execute(
+        "SELECT held_head FROM pr_holds WHERE ((repo=? AND number=?) OR (task_id=? AND (? IS NULL OR repo IS NULL))) "
+        "AND blocks='all' AND lifted_at IS NULL", (repo, number, task_id, repo)))
 
 
 def _review_spec(conn, task_id, reviewer, prs):
@@ -531,11 +556,32 @@ def _holds_turn(current, spec):
     # During handoff both waits must survive until the caller closes checks by id.
     # Approval, evidence and a change of PR still advance the projection.
     kind, target, _ = spec
-    if kind != 'verdict' or mode() != 'on':
-        return False
-    return any(w.target and (not target or w.target == target) and
-               (w.kind == 'checks' or (w.kind == 'verdict' and w.source == 'declared'))
-               for w in current)
+    return kind == 'verdict' and mode() == 'on' and any(
+        w.kind == 'checks' and w.target and (not target or w.target == target) for w in current)
+
+
+def _declared_turn(current, spec, reroute):
+    """The verdict an operator declared, while a verdict is what the review waits for. It outlives events and repairs.
+    A hand-over to somebody else (a new review request, an assignment) is the newer decision and replaces it."""
+    kind, target, actor = spec
+    if kind != 'verdict':
+        return ()
+    return [w for w in current if w.source == 'declared' and w.kind == 'verdict' and (
+        not reroute or (w.on_actor == actor and (not target or w.target == target)))]
+
+
+def _was_reviewed(conn, task_id, since):
+    """Whether the review a wait was declared for has ended: the card left review for work or for good. A park keeps it."""
+    return conn.execute("SELECT 1 FROM task_status_audit WHERE task_id=? AND old_status='review' AND changed_at>=? "
+                        "AND new_status NOT IN ('review','running','blocked','scheduled','todo','triage') LIMIT 1",
+                        (task_id, since)).fetchone() is not None
+
+
+def supersede_projected(conn, task_id, declared_id):
+    """A declared verdict is the turn from the moment it is declared, not from the card's next event."""
+    projected = [w.id for w in open_waits(conn, task_id, scope='review') if w.kind == 'verdict' and w.id != declared_id]
+    if projected:
+        close_waits(conn, task_id, ids=projected, state='withdrawn', evidence=f'superseded by wait {declared_id}')
 
 
 def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None, reroute=False):
@@ -543,10 +589,10 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
 
     current = open_waits(conn, task_id, scope='review')
     if status != 'review' and not (status == 'running' and kb._retry_status_for_run(conn, task_id) == 'review'):
-        # An operator can declare a verdict before review. Absence of a review
-        # episode is not an exit; only release the projection on ordinary repair.
+        # An operator can declare a verdict before review: that is not an exit. It ends with the review it was for.
         if status is not None:
-            current = [w for w in current if w.source != 'declared']
+            current = [w for w in current if w.source != 'declared' or (
+                status not in (*PARKED, 'todo', 'triage') and _was_reviewed(conn, task_id, w.opened_at))]
         if not current:
             return False
         if apply:
@@ -562,14 +608,23 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     spec = _review_spec(conn, task_id, reviewer, prs)
     if not reroute and _holds_turn(current, spec):
         return False
-    if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
+    kind, target, actor = spec
+    if target is None and len(current) == 1 and (current[0].kind, current[0].on_actor) == (kind, actor):
+        # No PR record names the PR (records.prs off, or not linked yet). What the wait already says stands.
+        return False
+    kept = _declared_turn(current, spec, reroute)
+    drop = [w for w in current if w not in kept]
+    if kept and not drop or not kept and [(w.kind, w.target, w.on_actor) for w in current] == [spec]:
         return False
     if apply:
-        if current:
-            close_waits(conn, task_id, scope='review', state='satisfied')
-        kind, target, actor = spec
-        open_wait(conn, task_id, scope='review', kind=kind, target=target, on_actor=actor,
-                  source='event' if event_id is not None else 'backfill', event_id=event_id, run_id=run_id)
+        replaced = [w.id for w in drop if w.source == 'declared' and kind == 'verdict'] if not kept else [w.id for w in drop]
+        if replaced:
+            close_waits(conn, task_id, ids=replaced, state='withdrawn',
+                        evidence=f'superseded: the review waits on {(kept[0].on_actor if kept else actor) or "nobody named"}')
+        close_waits(conn, task_id, ids=[w.id for w in drop], state='satisfied')
+        if not kept:
+            open_wait(conn, task_id, scope='review', kind=kind, target=target, on_actor=actor,
+                      source='event' if event_id is not None else 'backfill', event_id=event_id, run_id=run_id)
     return True
 
 
@@ -589,15 +644,21 @@ def _repair_reviews(conn, candidates, apply):
             if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
 
 
+def _overlap_targets(data):
+    """The cards a hold names; () for a hold without usable targets, which stays on the event fallback."""
+    hits = data.get('overlaps')
+    ids = [hit.get('id') if isinstance(hit, dict) else None for hit in hits] if isinstance(hits, list) else []
+    return ids if all(isinstance(tid, str) and tid for tid in ids) else ()
+
+
 def open_overlap(conn, task_id, event_id, data):
     # Supersede the previous event; each matched card is a distinct target.
-    hits = data.get('overlaps')
-    if not isinstance(hits, list) or not hits or not all(
-            isinstance(hit, dict) and isinstance(hit.get('id'), str) and hit['id'] for hit in hits):
-        return  # Legacy events without a target remain on the event fallback.
+    targets = _overlap_targets(data)
+    if not targets:
+        return
     close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
-    for hit in hits:
-        open_wait(conn, task_id, scope='spawn', kind='overlap', target=hit['id'],
+    for target in targets:
+        open_wait(conn, task_id, scope='spawn', kind='overlap', target=target,
                   due_at=int(data['hold_until']), event_id=event_id, source='event')
 
 
@@ -616,7 +677,7 @@ def spawn_deadline(conn, task_id, rows, now, kinds, writable):
     if event and until is not None and until > now:
         if _represented(conn, task_id, event['event_id']):
             return None
-        if writable:
+        if writable and _overlap_targets(event['data']):
             with write_txn(conn, allow_nested=True):
                 # Do not resurrect a hold released while we waited for the writer.
                 latest = {}
@@ -632,9 +693,10 @@ def spawn_deadline(conn, task_id, rows, now, kinds, writable):
 
 
 def _represented(conn, task_id, event_id):
-    # Even a closed wait supersedes older holds left behind by event pruning.
-    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
-                        "AND kind='overlap' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
+    # Even a closed wait supersedes older holds left behind by event pruning. A withdrawn one decided nothing: the
+    # card left ready, and the hold counts again if it is back before its end.
+    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' AND kind='overlap' "
+                        "AND state!='withdrawn' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
 
 
 def sync_spawn(conn, task_id, rows, hold):
@@ -732,6 +794,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             reroute=kind in ('assigned', 'review_requested') or (kind == 'completion_routed_to_review' and mode() != 'on'),
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
+        close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
         close_waits(conn, task_id, scope='spawn', state='released')
     if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
@@ -923,6 +986,12 @@ def on_tick(conn, candidates):
     _project(conn, reconcile, candidates)
 
 
+def _as_written(target, reason):
+    """The PR in the letters the block used: the gate's comment and event name it so. The row holds it lower-cased."""
+    found = re.search(re.escape(target) + r'(?!\d)', reason or '', re.I)
+    return found[0] if found else target
+
+
 def pr_cards(conn, contexts=None):
     """Group by card, retaining non-PR and manual holds for the all-clear check."""
     from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
@@ -936,9 +1005,14 @@ def pr_cards(conn, contexts=None):
             refs = {}
             for row in rows:
                 if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
-                    repo, number = _target(row.kind, row.target).rsplit('#', 1)
+                    repo, number = _as_written(_target(row.kind, row.target), row.reason).rsplit('#', 1)
                     refs[row.id] = gate.PrRef(repo, int(number))
-            if not refs or kb._task_status(conn, tid) != 'blocked':
+            status = kb._task_status(conn, tid) if refs else None
+            if status == 'scheduled':
+                # Its timer wakes it. Only a declared wait holds the timer back, and this gate is what closes that.
+                rows = [row for row in rows if row.id in refs and row.source == 'declared']
+                refs = {row.id: refs[row.id] for row in rows}
+            if not refs or status not in PARKED:
                 continue
             snapshot = tuple(rows)
             if contexts is None or contexts.get(tid) == (snapshot, None):
@@ -977,7 +1051,19 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
                 continue
         satisfied.append(row.id)
 
-    if len(satisfied) == len(rows):
+    status, wake = conn.execute('SELECT status, next_eligible_at FROM tasks WHERE id=?', (tid,)).fetchone()
+    if status == 'scheduled':
+        # A deployment can roll back before the timer runs out, so it counts from then on.
+        done = [row.id for row in rows if row.id in satisfied and (
+            row.kind == 'pr_merged' or wake is not None and wake <= time.time())]
+        if done and apply:
+            from hermes_cli import kanban_db as kb
+
+            with kb.write_txn(conn):
+                close_waits(conn, tid, ids=done, state='satisfied', closed_by='pr_gate')
+        if len(done) == len(rows):
+            return gate.GateOutcome(tid, 'held', names, 'every declared PR wait is satisfied; the timer wakes the card')
+    elif len(satisfied) == len(rows):
         detail = gate._satisfied_sentence(list(entries.items()))
         if not apply:
             return gate.GateOutcome(tid, 'unblocked', names, detail)
@@ -1024,9 +1110,11 @@ def _wait_hold(conn, tid, names, entries, pending, apply):
 def compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn):
     from hermes_cli import kanban_pr_gate as gate
 
+    # Only a release changes the board. The ways to hold differ by name (history_only against held) and are no finding.
     old = {o.task_id: o.action for o in outcomes}
     new = {tid: pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, False, set()).action
            for tid, (rows, refs) in cards.items()}
-    for tid in old.keys() | new.keys():
-        if old.get(tid) != new.get(tid):
+    for tid in sorted(old.keys() | new.keys()):
+        was, now = (('unblocked' if o.get(tid) == 'unblocked' else 'held') for o in (old, new))
+        if _differs(('pr_gate', tid), was, now):
             gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))

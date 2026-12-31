@@ -619,7 +619,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     _print_stranded_by_triage(res.stranded_by_triage)
     if res.woken_scheduled:
         print(f"Woken (timed schedule elapsed): {', '.join(res.woken_scheduled)}")
-    unwoken = kb.format_unwoken_scheduled(res.unwoken_scheduled)
+    unwoken = kb.format_unwoken_scheduled(res.unwoken_scheduled, res.overdue_waits)
     if unwoken:
         print(unwoken)
     return 0

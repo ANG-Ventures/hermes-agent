@@ -173,3 +173,21 @@ def test_park_wait_needs_a_parked_card(board, cli, status):
     before = snapshot(c)
     cli("waits", "open", tid, PR, error=f"is {status}")
     assert snapshot(c) == before
+
+
+def test_cli_parks_on_an_event_wait_without_a_body_line(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="event")
+    assert kb.block_task(c, tid, kind="capability", reason=EVENT)
+    cli("schedule", tid)
+    assert kb.get_task(c, tid).status == "scheduled"
+    assert rows(c, tid) == {("event", "deploy", "event")}
+
+
+def test_lifecycle_repair_leaves_a_card_parked_on_an_event_wait(board):
+    from hermes_cli.kanban_lifecycle_repair import plan
+
+    _, c = board
+    tid = kb.create_task(c, title="event")
+    assert kb.schedule_task(c, tid, event="deploy")
+    assert [change for change in plan(c) if change["id"] == tid] == []

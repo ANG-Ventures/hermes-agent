@@ -223,3 +223,36 @@ def test_backfill_during_review_claim(c, home):
     wid = turn(c, tid, "verdict", "human:one")
     assert kb.release_unbound_review_claim(c, tid, reason="return")
     assert turn(c, tid, "verdict", "human:one") == wid
+
+
+def declare(c, tid, who, target="o/r#1"):
+    kb.card_records("waits", ["open", tid, f"verdict:{target}"], conn=c, on=who)
+    return next(w.id for w in waits.open_waits(c, tid, scope="review") if w.source == "declared")
+
+
+def test_declared_verdict_is_the_only_turn_and_outlives_events(c):
+    tid = review(c)
+    turn(c, tid, "verdict", "human:one")
+    wid = declare(c, tid, "human:two")
+    assert turn(c, tid, "verdict", "human:two") == wid
+    kb.add_comment(c, tid, "worker", "unrelated")
+    assert not waits.pending_repairs(c)
+    assert turn(c, tid, "verdict", "human:two") == wid
+
+
+def test_assignment_to_somebody_else_replaces_a_declared_verdict(c):
+    tid = review(c)
+    declare(c, tid, "human:two")
+    assert kb.assign_task(c, tid, "human:three")
+    turn(c, tid, "verdict", "human:three")
+
+
+def test_approval_with_hold_keeps_the_reviewers_turn(c, home):
+    rec.switch(home, waits="on", reviews="on", prs="shadow", holds="on")
+    tid = review(c)
+    kb.add_comment(c, tid, "worker", "read\nreview_coverage: " + json.dumps(
+        {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": "o/r#11", "hold": True, "reason": "after the freeze"}))
+    turn(c, tid, "verdict", "human:one")
+    c.execute("UPDATE pr_holds SET lifted_at=1, lifted_by='human:one'")
+    kb.add_comment(c, tid, "worker", "lifted")
+    turn(c, tid, "land")

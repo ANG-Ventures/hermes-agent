@@ -4410,7 +4410,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 and wake_at is not None
             )
             from hermes_cli.kanban_lifecycle_guards import has_event_gate
-            if wake_at is None and not (current and has_event_gate(current.body)):
+            if wake_at is None and not (current and has_event_gate(current.body, conn, tid)):
                 failed.append(tid)
                 print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
                 continue

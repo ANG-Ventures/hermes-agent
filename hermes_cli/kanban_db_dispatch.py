@@ -462,6 +462,9 @@ class DispatchResult:
     """``(task_id, parked_seconds)`` for ``scheduled`` cards with NO timed wake
     parked past ``SCHEDULED_UNWOKEN_THRESHOLD_SECONDS`` — nothing will ever
     move them; see ``find_unwoken_scheduled``."""
+    overdue_waits: list[tuple[str, int, str]] = field(default_factory=list)
+    """``(task_id, overdue_seconds, waits)`` of timed cards a declared wait holds past their time;
+    see ``find_overdue_waits``."""
     stranded_by_triage: list[tuple[str, str]] = field(default_factory=list)
     """``(child_id, parent_id)`` pairs where a ``todo`` card is held ONLY
     because a parent sits in ``triage``/``blocked`` — i.e. behind a card that
@@ -7199,6 +7202,7 @@ def _dispatch_once_locked(
         result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         # Scheduled cards nothing will ever wake (no timed wake, parked > 24h).
         result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
+        result.overdue_waits = _kb.find_overdue_waits(conn)
     elif preview and dry_run:
         # The preview skipped the sweeps above; the pure-read diagnostics still run, on the board as it
         # stands (no reclaim/promotion first), and the skipped sweeps are named in the result.
@@ -7206,6 +7210,7 @@ def _dispatch_once_locked(
         result.parent_satisfied_sticky = _kb.find_parent_satisfied_sticky_blocks(conn)
         result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
+        result.overdue_waits = _kb.find_overdue_waits(conn)
     if not dry_run:
         # t_c754f664: one home-session wake per ready card with an unknown capability word. Before the
         # budget/cap gates below, which return early on a saturated tick (Prism bbaa4c47da9a).

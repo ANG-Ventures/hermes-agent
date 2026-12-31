@@ -480,10 +480,13 @@ def test_deferral_keeps_its_early_exit_over_a_new_date(c, recover, where):
     assert rows(c) == want
 
 
-@pytest.mark.parametrize('line', ['unblock_when: ruling:q', 'unblock_when: after:+1h', 'unblock_when: pr_merged:<parent PR>'])
+@pytest.mark.parametrize('line', ['unblock_when: after:+1h', 'unblock_when: pr_merged:<parent PR>'])
 def test_deferral_waits_for_its_date(c, line):
-    assert kb.block_task(c, card(c), kind='deferred', until=int(time.time()) + 86400, reason=line)
+    due = int(time.time()) + 86400
+    assert kb.block_task(c, card(c), kind='deferred', until=due, reason=line)
     assert rows(c) == [('time', None, event(c))]
+    assert kb.block_task(c, card(c, body='unblock_when: ruling:<this card>-x'), kind='deferred', until=due, reason='later')
+    assert [kind for kind, _, _ in rows(c)] == ['time', 'time']
 
 
 @pytest.mark.parametrize('kind, reason', [('needs_input', 'Which?'), ('capability', 'unblock_when: ruling:q')])
