@@ -2,6 +2,8 @@
 import json
 import os
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -800,6 +802,56 @@ def test_replay_leaves_no_live_link_to_a_closed_parent(home, monkeypatch, mode, 
             with kb.write_txn(c):
                 prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
         assert _live(c) == live and asked == [(REPO.lower(), 7, False)]
+
+
+def test_a_closed_parent_ends_the_link_of_a_named_boards_worker(home, monkeypatch):
+    """4b0debda1f9c: the worker has its own board pinned, and the links are on the default board."""
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'CLOSED'})
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _links(default) and not _live(default)
+
+
+def test_a_link_declared_while_github_is_asked_stays(home, monkeypatch):
+    """899bc392b947"""
+    def query(repo, number):
+        monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
+        assert _live(c) == [(11, 7)]
+
+
+@pytest.mark.parametrize('slow, asked_for, live', [(False, [7, 8], []), (True, [7], [(11, 8), (12, 8)])])
+def test_a_hand_back_asks_once_per_parent_and_not_for_long(home, monkeypatch, slow, asked_for, live):
+    """128004294a33, ba7bd1bb8e07"""
+    from hermes_cli import kanban_records_pr_state as state
+    asked, clock = [], [0.0]
+
+    def query(repo, number):
+        asked.append(number)
+        clock[0] += kanban_open_pr.QUERY_TIMEOUT_SECONDS if slow else 0
+        return {'state': 'CLOSED'}
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', query)
+    monkeypatch.setattr(state, 'time', SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        kb.add_comment(c, tid, 'builder', f'stacked-on: {REPO}#7@{SHA}\nstacked-on: {REPO}#8@{SHA}', run_id=run)
+        with kb.write_txn(c):
+            prs.krp.record_handback(c, tid, {'own_prs': [PR, f'{REPO}#12']}, run_id=run)
+        assert (asked, _live(c)) == (asked_for, live)
 
 
 def test_a_line_that_names_its_pr_is_not_ended_by_another_pr(home, monkeypatch):

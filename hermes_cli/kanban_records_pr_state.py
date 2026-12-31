@@ -379,20 +379,27 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
 
 def _end_closed(made):
     """End those of the replayed links ``made`` whose parent GitHub says is closed unmerged: it never lands, and a
-    reader holds the child of a live link until it does. After their commit, so no lock is held while GitHub answers."""
+    reader holds the child of a live link until it does. After their commit, so no lock is held while GitHub answers.
+    A hand-back waits for this, so the time is bounded: a parent not asked by then keeps its link, as with no answer."""
     from hermes_cli import kanban_db as kb, kanban_open_pr
 
     if not made:
         return
     try:
-        with kb.connect_closing(board=kb.DEFAULT_BOARD) as c:
-            rows = c.execute('SELECT id,to_repo,to_number FROM pr_links WHERE ended_at IS NULL '
+        # The file links_db writes to: a named board's worker has its own board pinned.
+        with kb.connect_closing(kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)) as c:
+            rows = c.execute('SELECT to_repo,to_number,id,to_head,set_by,proof FROM pr_links WHERE ended_at IS NULL '
                              f"AND id IN ({','.join('?' * len(made))})", made).fetchall()
-            closed = [link for link, *parent in rows
-                      if (kanban_open_pr.query_pr_state(*parent) or {}).get('state') == 'CLOSED']
-            with kb.write_txn(c):
-                c.executemany('UPDATE pr_links SET ended_at=? WHERE id=? AND ended_at IS NULL',
-                              [(int(time.time()), link) for link in closed])
+            closed, until = set(), time.monotonic() + kanban_open_pr.QUERY_TIMEOUT_SECONDS
+            for parent in dict.fromkeys(tuple(row[:2]) for row in rows):
+                if time.monotonic() >= until:
+                    break
+                if (kanban_open_pr.query_pr_state(*parent) or {}).get('state') == 'CLOSED':
+                    closed.add(parent)
+            with kb.write_txn(c):   # not a link that somebody declared while GitHub was asked
+                c.executemany('UPDATE pr_links SET ended_at=? WHERE id=? AND to_head IS ? AND set_by=? AND proof=? '
+                              'AND ended_at IS NULL',
+                              [(int(time.time()), *row[2:]) for row in rows if tuple(row[:2]) in closed])
     except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
         rec.failed('links', exc)
 
