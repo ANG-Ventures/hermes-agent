@@ -1905,14 +1905,14 @@ class GatewayKanbanWatchersMixin:
 
         if "_wake_key" in sub:
             from dataclasses import replace
-
+            from gateway.routing_identity import StoredRouteGone
             key = sub["_wake_key"]
             entry = self.session_store.lookup_by_session_key(key)
             if not entry or not entry.origin or entry.origin.platform != plat:
-                raise RuntimeError("stored wake route unavailable")
+                raise StoredRouteGone("stored wake route unavailable")
             source = replace(entry.origin)
             if self.session_store._generate_session_key(source) != key:
-                raise RuntimeError("stored wake route changed")
+                raise StoredRouteGone("stored wake route changed")
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:

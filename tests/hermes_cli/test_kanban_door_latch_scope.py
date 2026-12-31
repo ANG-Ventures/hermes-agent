@@ -13,8 +13,10 @@ Two locks:
   exceptions reach the latch (the ``try`` body of the handler that latches, or the ``try`` bodies around every call
   of a helper that latches), follows same-module and door-module calls from there, and requires every
   per-reservation verb (``.release(`` / ``.renew(``) it reaches to sit in a ``try`` whose ``Refused`` handler
-  neither re-raises, nor raises DoorFault, nor is itself the handler that latches. Only a credential error
-  (``TokenUnreadable``: its repair rewrites a token file that ``fingerprint()`` covers) may propagate from such a call.
+  neither re-raises (``raise`` or ``raise exc``), nor raises DoorFault, nor calls a followed helper that does either,
+  nor is itself the handler that latches. Only a credential error (``TokenUnreadable``: its repair rewrites a token
+  file that ``fingerprint()`` covers) may reach the latch from such a call, through its own ``except`` clause or
+  through an ``if isinstance(exc, client.TokenUnreadable):`` branch of the handler.
 * the lost-reply path end to end with the REAL vendored alloc_client against a loopback allocd: the pool lease is
   booked as ``kanban`` in this process, the upgrade reply is lost, lookup answers ``authorized``, and the door's
   cancel release now reaches allocd as ``kanban@<host>`` and succeeds. Nothing is left to expire at its TTL and the
@@ -24,6 +26,12 @@ DOES NOT COVER: publish-path refusals of a unit verb (enqueue / withdraw / publi
 still latch through ``kanban_priority._classify``; that is taxonomy class 2 as ruled (t_0c5ef02e), not a
 reservation refusal. A reservation verb reached through a callee outside hermes_cli's door modules (another module's
 function, a callable passed in) is not followed.
+Not followed, so MISSED: a refusal re-raised through another name (``saved = exc; raise saved``), as
+``exc.with_traceback(...)`` or as another class the latching handler catches, and a helper's DoorFault that is caught
+and then raised again by name or inside a helper.
+Not recognised, so REPORTED although safe: any other spelling of the credential test (``if not isinstance(...):
+return``, ``isinstance(...) and ...``, a test inside the latch helper), and a refusal that leaves through a latching
+handler too narrow to catch it.
 
 This fork already lands source contracts on kanban code (see test_kanban_placement_block.py); the invariant here is
 "no future edit may route a reservation refusal into the latch", which no single behaviour test can enumerate.
@@ -31,8 +39,11 @@ This fork already lands source contracts on kanban code (see test_kanban_placeme
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
+import textwrap
 import time
+import types
 import unicodedata
 import warnings
 from pathlib import Path
@@ -49,6 +60,9 @@ from tests.hermes_cli.test_kanban_door_dispatch import Allocd, fleet, ok_door  #
 
 PKG = Path(hermes_cli.__file__).resolve().parent
 RESERVATION_VERBS = {"release", "renew"}
+#: ``except`` names that catch a refusal passed on as itself, or turned into a DoorFault (a DoorHeld, a RuntimeError)
+CATCHES = {"Refused": {"Refused", "<bare>", "Exception", "BaseException"},
+           "DoorFault": {"DoorFault", "DoorHeld", "RuntimeError", "<bare>", "Exception", "BaseException"}}
 #: exceptions a reservation verb may let reach the latch: each one's repair changes a file fingerprint() covers
 FINGERPRINTED_ERRORS = {"TokenUnreadable"}
 
@@ -145,8 +159,8 @@ def _real_sources():
 
 
 def _latch_regions(mods):
-    """[(site label, module, [handlers whose try body's exceptions reach the latch])] for every latch call in
-    hermes_cli."""
+    """[(site label, module, [(handler whose try body's exceptions reach the latch, the call in it that latches)])]
+    for every latch call in hermes_cli."""
     out = []
     for m in mods.with_latch_sites():
         for call in (n for n in ast.walk(m.tree) if _is_latch(n)):
@@ -159,14 +173,14 @@ def _latch_regions(mods):
 
 
 def _latching_handlers(m, node, seen):
-    """The handlers that run ``node`` (a latch call): the nearest enclosing one in the same function; when there is
-    none, the function is a latch helper and the handlers are those around each of its call sites."""
+    """The (handler, ``node``) that run ``node`` (a latch call): the nearest enclosing handler in the same function;
+    when there is none, the function is a latch helper and the pairs are those around each of its call sites."""
     fn = m.enclosing_def(node)
     for child, anc in m.ancestors(node):
         if anc is fn:
             break
         if isinstance(anc, ast.ExceptHandler):
-            return [anc]
+            return [(anc, node)]
     if fn is None or fn.name in seen:
         return []
     seen.add(fn.name)
@@ -188,7 +202,70 @@ def _resolve(m, mods, call):
     return None
 
 
-def _guarded(m, call, latching):
+def _refusal_nodes(root, held):
+    """The nodes of ``root`` (a handler or a helper) that a refusal held in the local names ``held`` can run: all but
+    the body of ``if isinstance(<held name>, TokenUnreadable):``. A name bound again in ``root`` proves nothing."""
+    held = held - {n.id for n in ast.walk(root) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)} - {
+        n.name for n in ast.walk(root) if isinstance(n, ast.ExceptHandler) and n is not root}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        t = node.test if isinstance(node, ast.If) else None
+        credential_only = (isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.func.id == "isinstance"
+                           and len(t.args) == 2 and isinstance(t.args[0], ast.Name) and t.args[0].id in held
+                           and bool(_exc_names(t.args[1])) and _exc_names(t.args[1]) <= FINGERPRINTED_ERRORS)
+        stack.extend(c for c in ast.iter_child_nodes(node) if not (credential_only and c in node.body))
+
+
+def _latches_refusal(handler, node):
+    """False when ``handler`` runs ``node`` (what latches) for a credential error only."""
+    return node in _refusal_nodes(handler, {handler.name})
+
+
+def _leaving(m, node, root, kinds):
+    """The ``kinds`` of exception that, raised at ``node``, no ``try`` inside ``root`` catches."""
+    for child, anc in m.ancestors(node):
+        if isinstance(anc, ast.Try) and child in anc.body:
+            caught = {name for h in anc.handlers for name in _exc_names(h.type)}
+            kinds = frozenset(k for k in kinds if not caught & CATCHES[k])
+        if anc is root:
+            break
+    return kinds
+
+
+def _passes_on(m, mods, handler):
+    """True when ``handler`` hands the refusal it caught to its caller: as itself or as a DoorFault, raised here or in
+    a helper it calls (followed like the calls of a region)."""
+    stack, visited = [(m, handler, frozenset({handler.name}), frozenset(CATCHES))], set()
+    while stack:
+        mod, root, held, kinds = stack.pop()
+        for n in _refusal_nodes(root, held):
+            if isinstance(n, ast.Raise):
+                cls = n.exc.func if isinstance(n.exc, ast.Call) else n.exc
+                if root is handler and (cls is None or cls is not n.exc and _exc_names(cls) == {"DoorFault"}):
+                    return True
+                if cls is None:                     # in a helper: the refusal, unless the helper caught something else
+                    kind = None if any(isinstance(a, ast.ExceptHandler) for _, a in mod.ancestors(n)) else "Refused"
+                elif isinstance(n.exc, ast.Name) and n.exc.id in held:
+                    kind = "Refused"
+                else:
+                    kind = "DoorFault" if _exc_names(cls) == {"DoorFault"} else None
+                if kind in kinds and _leaving(mod, n, root, {kind}):
+                    return True
+            hit = _resolve(mod, mods, n) if isinstance(n, ast.Call) else None
+            if hit:
+                params = [a.arg for a in hit[1].args.posonlyargs + hit[1].args.args]
+                bound = [*zip(params, n.args), *((k.arg, k.value) for k in n.keywords)]
+                item = (*hit, frozenset(p for p, v in bound if isinstance(v, ast.Name) and v.id in held),
+                        _leaving(mod, n, root, kinds))
+                if item not in visited:
+                    visited.add(item)
+                    stack.append(item)
+    return False
+
+
+def _guarded(m, mods, call, latching):
     """True when the reservation verb sits in a try whose Refused handler keeps the refusal away from the latch.
     A handler in ``latching`` is where the refusal latches, so it never guards."""
     for child, anc in m.ancestors(call):
@@ -198,15 +275,10 @@ def _guarded(m, call, latching):
             continue
         for h in anc.handlers:
             names = _exc_names(h.type)
-            raises = [r for r in ast.walk(h) if isinstance(r, ast.Raise)]
             if names <= FINGERPRINTED_ERRORS:
                 continue                            # e.g. TokenUnreadable: may propagate, its repair moves the fingerprint
-            if "Refused" in names or "<bare>" in names or "BaseException" in names or "Exception" in names:
-                if h in latching:
-                    return False
-                bad = [r for r in raises if r.exc is None or (
-                    isinstance(r.exc, ast.Call) and getattr(r.exc.func, "id", getattr(r.exc.func, "attr", "")) == "DoorFault")]
-                return not bad
+            if names & CATCHES["Refused"]:
+                return h not in latching and not _passes_on(m, mods, h)
     return False
 
 
@@ -215,14 +287,15 @@ def offenders(sources):
     mods = _Modules(sources)
     regions = _latch_regions(mods)
     found = []
-    for label, m, latching in regions:
+    for label, m, pairs in regions:
+        latching = [h for h, node in pairs if _latches_refusal(h, node)]
         stack = [(m, s) for h in latching for s in m.parent[h].body]
         visited = set()
         while stack:
             mod, node = stack.pop()
             for call in (n for n in ast.walk(node) if isinstance(n, ast.Call)):
                 if isinstance(call.func, ast.Attribute) and call.func.attr in RESERVATION_VERBS:
-                    if not _guarded(mod, call, latching):
+                    if not _guarded(mod, mods, call, latching):
                         fn = mod.enclosing_def(call)
                         found.append(f"{label} <- {mod.name}.{fn.name if fn else '<module>'}:{call.lineno} "
                                      f".{call.func.attr}()")
@@ -268,25 +341,89 @@ def test_a_refused_handler_that_reraises_is_not_a_guard():
     assert any("kanban_priority_door._cancel_unreceipted" in b for b in bad), bad
 
 
-def test_a_refused_handler_that_latches_is_not_a_guard():
-    """The publisher's `except (Refused, Unreachable)` calls _classify, which latches: a reservation verb written
-    directly in that try would latch the fleet. A nested Refused handler that swallows the refusal is still a guard."""
-    real = _real_sources()
-    src = {name: real[name] for name in ("kanban_priority", "kanban_priority_door", "kanban_priority_faults")}
-    current = '                client.publish_demand("kanban", hid, [], verdict)\n'
-    assert current in src["kanban_priority"]
+#: the publisher's shape: a door call whose `except (Refused, Unreachable)` classifies, and classifying latches
+PUBLISHER = """
+from hermes_cli import kanban_priority_door as door
+from hermes_cli import kanban_priority_faults as faults
 
-    def planted(lines):
-        return offenders({**src, "kanban_priority": src["kanban_priority"].replace(current, lines + current)})[1]
+def _classify(client, exc):
+    if isinstance(exc, client.Refused):
+        faults.latch(f"door publish refused: {exc}")
 
-    bad = planted("                client.release(hid)\n                client.renew(hid)\n")
-    assert {b.rsplit(" ", 1)[1] for b in bad if "kanban_priority._classify" in b
-            and "kanban_priority._publish_host" in b} == {".release()", ".renew()"}, bad
-    assert planted("                try:\n"
-                   "                    client.release(hid)\n"
-                   "                    client.renew(hid)\n"
-                   "                except client.Refused:\n"
-                   "                    pass\n") == []
+def _fault(exc):
+    raise door.DoorFault("config", str(exc))
+
+def _fault_later(exc):
+    _fault(exc)
+
+def _again(exc):
+    raise exc
+
+def _again_bare():
+    raise
+
+def _note(exc):
+    try:
+        _fault(exc)
+    except door.DoorFault:
+        return str(exc)
+
+def publish(client, hid):
+    try:
+        BODY
+    except (client.Refused, client.Unreachable, door.DoorFault) as exc:
+        LATCH
+"""
+CLASSIFY = "_classify(client, exc)"
+CREDENTIAL_ONLY = "if isinstance(exc, client.TokenUnreadable):\n    _classify(client, exc)"
+
+
+def _nested(handler):
+    return f"try:\n    client.VERB(hid)\nexcept client.Refused as exc:\n{textwrap.indent(handler, '    ')}"
+
+
+@pytest.mark.parametrize("verb", sorted(RESERVATION_VERBS))
+@pytest.mark.parametrize("latches, body, latch", [
+    pytest.param(True, "client.VERB(hid)", CLASSIFY, id="direct"),
+    pytest.param(True, "client.VERB(hid)", CREDENTIAL_ONLY + "\nelse:\n    _classify(client, exc)", id="both-branches"),
+    pytest.param(True, "client.VERB(hid)", CREDENTIAL_ONLY.replace("TokenUnreadable", "Refused"), id="refusal-branch"),
+    pytest.param(True, _nested("raise"), CLASSIFY, id="reraise"),
+    pytest.param(True, _nested("raise exc"), CLASSIFY, id="named-reraise"),
+    pytest.param(True, _nested("raise exc from None"), CLASSIFY, id="named-reraise-from"),
+    pytest.param(True, _nested("_fault(exc)"), "faults.latch(str(exc))", id="helper-raises-doorfault"),
+    pytest.param(True, _nested("_fault_later(exc)"), "faults.latch(str(exc))", id="helper-of-helper"),
+    pytest.param(True, _nested("_again(exc)"), CLASSIFY, id="helper-raises-its-argument"),
+    pytest.param(True, _nested("_again_bare()"), CLASSIFY, id="helper-reraises"),
+    pytest.param(False, "client.VERB(hid)", CREDENTIAL_ONLY, id="latches-credential-errors-only"),
+    pytest.param(False, _nested("pass"), CLASSIFY, id="nested-swallows"),
+    pytest.param(False, _nested("raise door.DoorCancelled(str(exc))"), CLASSIFY, id="nested-cancels"),
+    pytest.param(False, _nested("if isinstance(exc, client.TokenUnreadable):\n    raise"), CLASSIFY,
+                 id="nested-reraises-credential-errors-only"),
+    pytest.param(False, _nested("_note(exc)"), "faults.latch(str(exc))", id="helper-keeps-its-doorfault"),
+    pytest.param(False, _nested("try:\n    _fault(exc)\nexcept door.DoorFault:\n    pass"), "faults.latch(str(exc))",
+                 id="handler-keeps-its-helpers-doorfault"),
+])
+def test_the_contract_agrees_with_a_publisher_that_runs(monkeypatch, latches, body, latch, verb):
+    """Each publisher-shaped source is run with a client that refuses ONE reservation, then read by the contract: it
+    must be named exactly when the refusal latched."""
+    src = PUBLISHER.replace("        BODY", textwrap.indent(body, " " * 8)).replace(
+        "        LATCH", textwrap.indent(latch, " " * 8)).replace("VERB", verb)
+    latched = []
+    monkeypatch.setattr(faults, "latch", latched.append)
+
+    def refuse(_rid):
+        raise alloc_client.Refused("owner mismatch")
+
+    client = types.SimpleNamespace(Refused=alloc_client.Refused, Unreachable=alloc_client.Unreachable,
+                                   TokenUnreadable=alloc_client.TokenUnreadable, release=refuse, renew=refuse)
+    namespace = {}
+    exec(compile(src, "publisher", "exec"), namespace)
+    with contextlib.suppress(door.DoorCancelled):
+        namespace["publish"](client, "row-1")
+    assert bool(latched) is latches
+    _, bad = offenders({"publisher": src})
+    assert bool(bad) is latches, bad
+    assert all("<- publisher.publish:" in b and b.endswith(f".{verb}()") for b in bad), bad
 
 
 # -- the lost-reply path, real vendored client ----------------------------------------------------------------------

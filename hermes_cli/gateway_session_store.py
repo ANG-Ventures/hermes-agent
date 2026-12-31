@@ -346,12 +346,11 @@ class GatewaySessionStore:
         """Main's ``SessionDB.rewind_user_turn`` (``/undo N``, ``/retry``) as ``session.mutate rewind``.
         The user turn is located on the gateway's snapshot transcript (its rows carry ``row_id``),
         checked against the CLI's warm view exactly as main checks it, then rewound by that row id."""
+        from session_rules.origin import user_indices
         from session_rules.turns import (
             history_before_user_originated_turn, retryable_user_text, flatten_message_text,
         )
-        from session_rules.turns import (
-            _is_ephemeral_scaffolding, HISTORY_CHANGED, comparison_content, user_indices,
-        )
+        from session_rules.turns import _is_ephemeral_scaffolding, HISTORY_CHANGED, comparison_content
         from persistence.conversation.messages import RewindTargetUnavailable, UserTurnRewind
         snapshot = self.call("session.resume", session_id=session_id)
         durable = [m for m in snapshot.get("messages") or [] if not m.get("archived")]  # the live rows

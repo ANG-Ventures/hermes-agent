@@ -176,6 +176,8 @@ _RESUME_EVENT_KEYS = {
     "process_complete": "cli.resume.event_process_finished",
     "auto_continue": "cli.resume.event_resumed_interrupted"}
 
+
+@origin.reader_batch()
 def _collect_resume_entries(display_history, disp: dict, clean_assistant):
     """Displayable ``(role, text)`` recap entries from stored history, truncated per the
     ``display.resume_*`` config; system and tool-result rows are skipped. Returns
@@ -805,7 +807,7 @@ class CLIAgentSetupMixin:
         if restored:
             restored = [m for m in restored if m.get("role") != "session_meta"]
             self.conversation_history = restored
-            msg_count = sum(origin.human_answer(m, "resume", m.get("role") == "user") for m in restored)
+            msg_count = origin.human_count(restored, "resume")
             title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
             counts = _resume_counts(msg_count, len(restored))
             _say(
@@ -1075,10 +1077,9 @@ class CLIAgentSetupMixin:
         restored = [m for m in restored if m.get("role") != "session_meta"]
         self.conversation_history = restored
         self._resume_display_history = [m for m in display_history if m.get("role") != "session_meta"]
-        from agent.context_compressor import is_user_originated_turn
         # Count only user-originated turns: legacy compaction handoffs are durable
         # role=user rows without display_kind.
-        msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
+        msg_count = len(origin.user_indices(self._resume_display_history))
         title_part = f' "{session_meta["title"]}"' if session_meta.get("title") else ""
         self._console_print(
             f"[{accent_color}]{_escape(t('cli.resume.resumed_session'))} [bold]{self.session_id}[/bold]"

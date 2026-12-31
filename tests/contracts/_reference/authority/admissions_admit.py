@@ -82,7 +82,7 @@ class AdmitMixin:
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: str = "queue", gate: AdmissionGate = None,
               replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None,
               rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None, resumes_hold: bool = False,
-              inherits_hold_from: str | None = None, hold_result: AdmissionHold | None = None,
+              moves: str | None = None, hold_result: AdmissionHold | None = None,
               facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         if hold_result is not None:  # stamped only by the write that creates the row
             hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
@@ -109,10 +109,12 @@ class AdmitMixin:
                     saved = authority["meta"].get(_replacement_binding(principal_id, session_id, request_id))
                     if saved is None or json.loads(saved) != replaces.admission_id:
                         raise AuthorityRefusal("admission_conflict")
+                if moves is not None:
+                    self._leave_queue(authority, moves, principal_id, session_id, request_id)
                 return rows.record(old), False
             queue = turn_facts.queued_rows(self._tables(), authority, session_id)
             depth = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
-            if inherits_hold_from is None and depth >= (ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX):
+            if moves is None and depth >= (ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX):
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
             self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
@@ -124,7 +126,7 @@ class AdmitMixin:
             for previous in (*named, *coalesced):
                 if rows.admission(authority, previous)["request_id"] in held:
                     rows.add_held(authority, session_id, (request_id,))
-            if inherits_hold_from is not None and request_id in rows.held_requests(authority, inherits_hold_from):
+            if moves is not None and request_id in rows.held_requests(authority, self._leave_queue(authority, moves, principal_id, session_id, request_id)):
                 rows.add_held(authority, session_id, (request_id,))
             for previous in coalesced:
                 authority["admissions"][previous].update(status="terminal", outcome="cancelled")
@@ -151,6 +153,17 @@ class AdmitMixin:
                 hold_result.held, hold_result.kept = request_id in rows.held_requests(authority, session_id), kept
                 hold_result.coalesced = coalesced
             return rows.record(row), True
+
+    @staticmethod
+    def _leave_queue(authority: dict[str, Any], admission_id: str, principal_id: str, session_id: str, request_id: str) -> str:
+        """Cancel the queued row that moves to another session; the session it leaves."""
+        row = rows.admission(authority, admission_id)
+        if (row["principal_id"], row["request_id"]) != (principal_id, request_id) or row["target_session_id"] == session_id:
+            raise AuthorityRefusal("admission_conflict")
+        if row["status"] != "queued":
+            raise rows.stale("admission", admission_id)
+        row.update(status="terminal", outcome="cancelled")
+        return row["target_session_id"]
 
     def _run_extras(self, authority: dict[str, Any], principal_id: str, session_id: str, request_id: str, replaces: QueuedReplacement | None, supersedes: str | None,
                     api_target: ApiTargetClaim | None, rewrite: TranscriptRewrite | None, hosted: Any, fold: QueuedFold | None = None) -> None:
