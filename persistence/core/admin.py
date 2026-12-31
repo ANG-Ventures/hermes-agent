@@ -596,7 +596,7 @@ class ProfileRepairAdmin(Protocol):
         ...
 
     def delete_moved_session(self, session_id: str) -> bool:
-        """Delete a session after its move; whether it was removed."""
+        """Delete a session after its move; whether it was removed. Its messages leave the store in short writes after that, and its id is taken here until they are gone; the call stays for up to two minutes to see to that, and the gateway does the rest."""
         ...
 
     def rekey_legacy_main_sessions(self, ids: Iterable[str], profile: str) -> int:

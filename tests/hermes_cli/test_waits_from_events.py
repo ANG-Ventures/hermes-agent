@@ -455,7 +455,8 @@ def test_reads_what_the_sweep_reads(c, text, spec, row):
     'Example only:\n\n    unblock_when: pr_merged:o/r#9', '- ```\n  unblock_when: pr_merged:o/r#9\n  ```',
     '1. see\n\n       unblock_when: pr_merged:o/r#9', '- > unblock_when: pr_merged:o/r#9',
     'add an unblock_when: line', 'unblock_when: pr_merged:', PR + '\nunblock_when:', 'unblock_when: nonsense:x',
-    'Wait. unblock_when: episode_closed:pager:key.'])
+    'Wait. unblock_when: episode_closed:pager:key.', '## Example\n    unblock_when: pr_merged:o/r#9',
+    PR + '\nCorrection: unblock_when:', PR + '\nCorrection: **unblock_when:**'])
 def test_unread_line_stays_unknown(c, reason):
     assert kb.block_task(c, card(c), kind='capability', reason=reason)
     assert rows(c) == [('unknown', None, event(c))]
@@ -563,6 +564,15 @@ def test_body_event_leaves_a_dated_park_alone(c, recover):
     ('    Wait for:\n\n    unblock_when: pr_merged:o/r#42', ['o/r#42']),
     ('- the gate:\n\n    unblock_when: pr_merged:o/r#42', ['o/r#42']),
     ('- ```\n  unblock_when: pr_merged:o/r#1\n  ```\nunblock_when: pr_merged:o/r#2', ['o/r#2']),
+    ('**unblock_when: pr_merged:o/r#1**', ['o/r#1']), ('- **unblock_when: pr_merged:o/r#1.**', ['o/r#1']),
+    ('**unblock_when: pr_merged:o/r#1**.', ['o/r#1']), ('Wait. *unblock_when: pr_merged:o/r#1*', ['o/r#1']),
+    ('* unblock_when: pr_merged:o/r#1', ['o/r#1']), ('**Gate: unblock_when: pr_merged:o/r#1**', ['o/r#1']),
+    (PR + '\n\n## Example\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n---\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n* * *\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n- - -\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\n\n```\nlog\n```\n    unblock_when: pr_merged:o/r#9', ['o/r#1']),
+    (PR + '\nThe `unblock_when:` line stays.', ['o/r#1']), (PR + '\nKeep the line `unblock_when:`', ['o/r#1']),
     ('```text\nunblock_when: pr_merged:o/r#1\n```\nunblock_when: pr_merged:o/r#2', ['o/r#2'])])
 def test_lines_in_force(c, reason, targets):
     assert kb.block_task(c, card(c), kind='capability', reason=reason)
@@ -609,3 +619,18 @@ def test_declaring_what_the_text_already_says_is_a_declaration(c):
     assert kb.block_task(c, t, reason=PR)
     wid, = kb.card_records('waits', ['open', t, 'pr_merged:o/r#1'], conn=c)
     assert [tuple(r) for r in c.execute("SELECT id,source FROM task_waits WHERE state='open'")] == [(wid, 'declared')]
+
+
+def test_new_date_after_an_undo_keeps_the_declared_wait(c, home):
+    """The rows are gone, the park's own event still names the PR, and the re-date comes before the first tick."""
+    from hermes_cli import kanban_wait_backfill as bf
+    due = int(time.time()) + 600
+    t = card(c)
+    assert kb.schedule_task(c, t, wake_at=due, wait=['pr_merged:o/r#1'])
+    rec.switch(home, waits='off')
+    assert bf.main(['--undo', '--all']) == 0
+    rec.switch(home, waits='on')
+    assert kb.set_schedule_wake(c, t, wake_at=due + 60, actor='test') == (True, None)
+    assert kb.wake_due_scheduled(c, now=due + 60) == []
+    assert [tuple(r) for r in c.execute("SELECT target,source FROM task_waits WHERE state='open' AND kind!='time'")] == [
+        ('o/r#1', 'declared')]

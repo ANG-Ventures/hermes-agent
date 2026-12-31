@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from gateway import wake_digest
 from gateway.run_busy import (
+    WAKE_FOLDED_KINDS,
     _add_to_wake_digest,
     _is_deadman_wake,
     _is_failsafe,
@@ -90,12 +91,17 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
         payload.update(text=item.text, wake_digest=item._wake_digest)
     else:
         kind = _wake_notice_kind(event)
-        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text,
-                       wake_pinned=_is_pinned(event), wake_card=card)
+        # A folded wake that a restart queued again brings its kinds and its reads: not part of its own text.
+        newest, meta = wake_digest.base_text(event), event.metadata or {}
+        folded, own = meta.get(WAKE_FOLDED_KINDS) or [], wake_digest.as_reads(meta.get(wake_digest.KEPT_READS_KEY))
+        payload.update(wake_kinds=folded, notice_kind=kind, wake_base_text=newest, wake_reads=own,
+                       wake_pinned=_is_pinned(event), wake_card=card,
+                       wake_child_read=wake_digest.is_child_read(meta))
         if previous:
             old, base = previous['notice_kind'], previous.get('wake_base_text', previous['text'])
-            reads = previous.get('wake_reads', '')
-            kinds = [*previous['wake_kinds'], kind if page else old]
+            reads = wake_digest.as_reads(previous.get('wake_reads'))
+            child_read = wake_digest.is_child_read({'wake_sub': old, **previous})
+            kinds = [*previous['wake_kinds'], kind if page else old, *folded]
             if page:
                 payload['deadman_suppressed'] = previous.get('deadman_suppressed')
                 repeats[:] = _mark_deadman_episode(old, payload, event)
@@ -103,19 +109,21 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 _keep_envelope(payload, previous)
                 payload.update(notice_kind=old, wake_base_text=base,
                                wake_freshness=previous.get('wake_freshness', {}),
-                               wake_pinned=previous.get('wake_pinned', False))
+                               wake_pinned=previous.get('wake_pinned', False),
+                               wake_child_read=child_read)
             else:
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
-                if old == 'boomerang' and base != event.text:
-                    reads = wake_digest.join_reads(reads, base)
+                reads = wake_digest.join_reads(own, wake_digest.join_reads(reads, [base] if child_read else []),
+                                               head=newest, head_is_read=payload['wake_child_read'])
             text = _with_folded_note(payload['wake_base_text'], kinds)
             if reads:
                 # As a digest: the notice going stale must not drop the read with it.
                 payload['wake_freshness'] = {k: v for k, v in payload.get('wake_freshness', {}).items()
                                              if k not in ('kanban_wake_cards', 'kanban_wake_obligations')}
-                text += f"\n\n--- {card}, the child's read:\n{reads}"
-            payload.update(wake_kinds=kinds, wake_reads=reads, text=text)
+                # The read is a result: a chat that hides warnings must not mute it (Prism c698d7787586).
+                payload['native_text_v1']['automation'].pop('notification_category', None)
+            payload.update(wake_kinds=kinds, wake_reads=reads, text=wake_digest.with_reads(text, card, reads))
     return payload
 
 
@@ -137,6 +145,9 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     meta = event.metadata or {}
     identity = route_wake_identity(runner, event.source, 'kanban-wake')
     event.text = mask_user_message_content(event.text)
+    if wake_digest.KEPT_READS_KEY in meta:   # the text holds them too, and is masked alike
+        meta[wake_digest.KEPT_READS_KEY] = [mask_user_message_content(read) if isinstance(read, str) else read
+                                            for read in wake_digest.as_reads(meta[wake_digest.KEPT_READS_KEY])]
     route = {k: meta[k] for k in ('gateway_session_key', 'gateway_session_id', 'notification_category',
                                  'requester_user_id') if k in meta}
     route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
