@@ -60,6 +60,7 @@ def _resolve_safe_restart_script():
 
 
 def _runner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
     runner, adapter = make_restart_runner()
     runner.config = GatewayConfig(
