@@ -57,8 +57,8 @@ next run works.
 The supervisor's lock, a missing directory and a stop that was only written prove nothing. A stop (a header, or a
 line down the connection) is answered with that proof or with ``dead: false``.
 When the lock is free and both files are read to their end, this process says so, and once the stub answers that it
-has all of it, ends what the run left behind, proves it, removes the directory and the run's temp folder
-(:func:`_drop_temp`) and exits :data:`GONE`: the only way the stub learns the run is dead. Without that answer the directory stays for the next connection
+has all of it, ends what the run left behind, proves it, removes the directory and exits :data:`GONE`: the only way
+the stub learns the run is dead. Without that answer the directory stays for the next connection
 (:data:`STALE_SECONDS` at most), so output is never removed unread. One case exits otherwise: a loop that ended
 before its first request refused the start, and the connection that started it exits with the loop's own code.
 
@@ -88,7 +88,6 @@ GONE = 93                   # exit code: this host proved the run dead (97 is th
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
 WATCH_SECONDS = ORPHAN_SECONDS + 20     # and one that has not by then is killed, with all of its run, by its supervisor
 HOLD_SECONDS = 75           # and for this long: it starts no tool call until the stub proves it is there again
-TEMP_ROOT = Path("/wtmp")     # where hermes-home's worker shell makes a run's temp folder: nothing outside it is removed
 FENCE_ENV = "HERMES_KANBAN_LOOP_FENCE"      # in the environment of every process of a run: its directory. Internal, not a setting
 STAMP_SECONDS = 5           # how often this process sends the stub a stamp of this host's clock to send back
 STALE_SECONDS = 24 * 3600   # a directory nothing came back for is removed by a later start
@@ -534,38 +533,6 @@ def _discard(directory: Path) -> None:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def _cgroup(pid: str) -> str:
-    return Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii")
-
-
-def _used(directory: Path) -> bool:
-    """Whether a process outside this connection's own cgroup has ``directory``, or a path in it, as its working
-    directory or in its environment. The memory sampler of this connection (``terminal_backends.ssh``) has it and is in
-    that cgroup; a job a command had systemd start is not."""
-    name, own = os.fsencode(directory), _cgroup("self")
-    in_env = re.compile(rb"[=:]" + re.escape(name) + rb"(?=[/:\0]|$)")
-    for entry in filter(str.isdigit, os.listdir("/proc")):
-        with contextlib.suppress(OSError):          # another account's, or gone since
-            cwd = os.readlink(os.fsencode(f"/proc/{entry}/cwd"))
-            if ((cwd + b"/").startswith(name + b"/") or in_env.search(Path("/proc", entry, "environ").read_bytes())) \
-                    and _cgroup(entry) != own:
-                return True
-    return False
-
-
-def _drop_temp(fence: str) -> None:
-    """Remove the temp folder of a run that is proven dead. hermes-home's ``fleet-worker-shell`` makes one per run, as
-    TMPDIR of each of its connections, at :data:`TEMP_ROOT` ``/<card's hex>-<run id>``; no other folder is touched. One that is
-    still used stays for that repo's ``worker-wtmp-sweep``, and so does what ``rm`` cannot remove. ``rm`` is not waited
-    for: a run can leave gigabytes, and the stub waits for this process."""
-    _board, card, run = fence.split("-", 2)
-    temp = Path(os.environ.get("TMPDIR", ""))
-    if temp != TEMP_ROOT / f"{card[2:]}-{run}" or temp.is_symlink() or not temp.is_dir() or _used(temp):
-        return
-    subprocess.Popen(["rm", "-rf", "--", str(temp)], cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)  # detached-spawn: ok — see above
-
-
 def older(name: str, than: str) -> bool:
     """Whether fence ``name`` is an earlier run of the card and board of fence ``than``. Run ids are compared as
     numbers; a run named by its stub's pid has no place in that order and is never older."""
@@ -700,8 +667,6 @@ def _finish(root: Path, fence: str, stub: Reader, out) -> bool:
         pass
     if line is None or _prove(root, fence, out) is None:
         return False
-    with contextlib.suppress(OSError):          # the sweep has what is left
-        _drop_temp(fence)
     _discard(at)
     return True
 
