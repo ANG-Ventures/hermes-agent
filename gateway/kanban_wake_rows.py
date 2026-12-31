@@ -269,6 +269,18 @@ class RowState(ah.BoomerangWakeState):
         # Shadow: a lookup of one claim compares nothing; the reads of the tick do.
         return self.claims_of([key]).get(key) if key else None
 
+    def claim_outcomes(self, board, task_id, event_ids):
+        """Include closed events; use the claim stored on each matching board row."""
+        with ah._LOCK:
+            self._read(shared=True)  # finish the legacy import before looking up closed rows
+            outcomes = {}
+            for event in event_ids:
+                result = self._op('boom_read', board or 'default', event=[task_id, int(event)])
+                for _, _, _, detail in result[1] if result else ():
+                    if claim := detail.get('claim'):
+                        outcomes[event] = claim.get('outcome')
+            return outcomes
+
     def claims_of(self, keys):
         """These claims, the closed ones too: ``claims`` and ``_read`` alone give the open ones in *on*."""
         with ah._LOCK:
