@@ -160,10 +160,12 @@ def test_a_folded_wake_queued_again_after_a_restart_keeps_its_read(env):  # heal
     assert text in slot and "second read" in slot
 
 
+@pytest.mark.parametrize("row, kind, sub", ROWS)
 @pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
-def test_a_read_spooled_before_the_marker_is_kept(env, ahead):  # health: allow F811 -- a pytest fixture
-    """The restart that loads the marker brings back wakes queued without it."""
-    tid, read = _read(env)
+def test_a_read_spooled_before_the_marker_is_kept(env, ahead, row, kind, sub):  # health: allow F811 -- a pytest fixture
+    """The restart that loads the marker brings back wakes queued without it. Prism 834aafa0f49a: the read of a deadman
+    page is then known by the child its card entry names."""
+    tid, read = _read(env, row, kind)
     text = read.text
     del read.metadata["wake_child_read"]
     assert text in _queue_and_release(read, [*ahead, "READ", tid])[-1]
@@ -282,3 +284,66 @@ def test_a_report_dropped_in_two_places_counts_once(env):  # health: allow F811 
     back = _queue_and_release(read, [FILLER, *nine(), _nth(read, 1)])[-1]
     assert _shown(back.split("the child's read:")[1]) == [3, 4, 5, 6, 7, 8, 9, 1]
     assert "[1 earlier report of this card was dropped" in back
+
+
+# --- t_34ddee61: what the read of #2619 left --------------------------------------------------------------------------
+
+def _spooled(event, text=None, metadata=None):
+    """The wake a restart brings back: text and metadata, none of the queue's private attributes."""
+    return MessageEvent(text=text or event.text, internal=True, wake_kind=KANBAN, metadata=dict(metadata or event.metadata))
+
+
+@pytest.mark.parametrize("said", [
+    ["the child saw card {card} in the log"],
+    ['{{"card":{card},"cvc":817}}', "the log says CVC: 817"],   # quoted by the live mask; a CVC only its neighbour marks
+], ids=["prose", "json-and-cvc"])
+def test_a_masked_restart_masks_the_kept_reads_too(env, said):  # health: allow F811 -- a pytest fixture
+    """Prism b29d902dd65f / a13acde3f0e3: the copy in the metadata reads as the text does, or the replay shows it."""
+    from gateway import inbound_record
+    from tests.agent.test_redact_cards import VISA
+    from tests.gateway.test_inbound_record_card_mask import KNOB, _cfg
+    tid, read = _read(env)
+    folded = _notice(tid)
+    reads = [text.format(card=VISA) for text in said]
+    _queue_and_release(read, [*(dataclasses.replace(read, text=text, metadata=dict(read.metadata)) for text in reads), folded])
+    assert folded.metadata["wake_kept_reads"] == reads
+    with _cfg(**{KNOB: True}):
+        text, fields = inbound_record.spooled(None, {"metadata": folded.metadata}, folded.source, folded.text)
+    for stored in (text, str(fields["metadata"])):
+        assert VISA not in stored and "817" not in stored
+    (slot,) = _queue_and_release(read, [_spooled(folded, text, fields["metadata"]), tid])
+    assert VISA not in slot and slot.count(f"XXXXXXXXXXXX{VISA[-4:]}") == 1
+    assert slot.count("the child's read:") == 1 and slot.count("earlier notices for this card") == 1
+
+
+def test_a_replayed_notice_brings_older_reads_than_the_digest_line_holds(env):  # health: allow F811 -- a pytest fixture
+    """Prism abfe63e01daa: at the limit the newest live read stays. A /stop's release keeps the order of the queue."""
+    tid, read = _read(env)
+    folded = _notice(tid)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 10)), folded])
+    digest = _queue_and_release(read, [FILLER, _nth(read, 10), _spooled(folded)])[-1]
+    assert digest.startswith("[wake digest]") and _shown(digest) == list(range(3, 11))
+    (digest,) = _queue_and_release(read, [_nth(read, 1), tid, "STOP", *(_nth(read, n) for n in range(2, 10)), tid, "RUN"])
+    assert digest.startswith("[wake digest]") and _shown(digest) == list(range(2, 10))
+
+
+def test_a_notice_that_says_the_same_as_a_read_does_not_replace_it(env):  # health: allow F811 -- a pytest fixture
+    """Prism 37bdb50a70e8: only a read stands for a read; the notice takes over its pin and category too."""
+    tid, read = _read(env)
+    text, same = read.text, _notice(tid, read.text, notification_category="diagnostic")
+    _queue_and_release(read, ["READ", same])
+    assert same.metadata["wake_kept_reads"] == [text] and "notification_category" not in same.metadata
+    assert same.metadata["gateway_session_id"] == read.metadata["gateway_session_id"]
+    (slot,) = _queue_and_release(read, [_spooled(same), tid])
+    assert slot.count(text) == 1
+
+
+@pytest.mark.parametrize("page_first", [False, True], ids=["replaces", "page"])
+def test_a_read_that_ends_like_a_folded_line_keeps_that_line(env, page_first):  # health: allow F811 -- a pytest fixture
+    """Prism 8ac0f149226e: only a wake that came folded has a folded-notices line to take off."""
+    tid, read = _read(env)
+    text = "Finding\n\n[1 earlier notice for this card: review]"
+    odd = dataclasses.replace(read, text=text, metadata=dict(read.metadata))
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    (slot,) = _queue_and_release(read, [odd, page, tid] if page_first else [tid, odd, tid])
+    assert slot.endswith(f"the child's read:\n{text}")

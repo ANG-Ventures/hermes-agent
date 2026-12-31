@@ -115,7 +115,7 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
                 reads = wake_digest.join_reads(own, wake_digest.join_reads(reads, [base] if child_read else []),
-                                               head=newest, head_is_read=payload['wake_child_read'])
+                                               head=newest if payload['wake_child_read'] else None)
             text = _with_folded_note(payload['wake_base_text'], kinds)
             if reads:
                 # As a digest: the notice going stale must not drop the read with it.
