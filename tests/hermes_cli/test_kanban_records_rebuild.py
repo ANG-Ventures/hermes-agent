@@ -914,7 +914,7 @@ def test_other_writers_get_the_lock_between_batches_and_a_cut_run_goes_on(board,
         assert c.execute('SELECT count(*) FROM pr_verdicts').fetchone()[0] == 3
         capsys.readouterr()
         assert rebuild('--apply') == 0
-    assert capsys.readouterr().out.count('(+0)') == 8
+    assert capsys.readouterr().out.count('(+0)') == len(records._TABLES)
 
 
 def test_undo_takes_back_the_rebuild_and_nothing_else(board):

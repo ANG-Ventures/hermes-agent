@@ -10300,6 +10300,7 @@ def _end_run(
         # whoever booked it: a pinned run is booked in-process, not by alloc_client (t_b160accf)
         _fp = _kh.run_footprint_target(conn, task_id, run_id)
         on_commit(conn, lambda: _kh.release_run_reservation(conn, task_id, run_id, _rid, _via, _fp))
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -10445,6 +10446,7 @@ def _synthesize_ended_run(
     )
     run_id = int(cur.lastrowid or 0)
     _stamp_no_worker_class(conn, run_id, synthetic=True)
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -13648,8 +13650,10 @@ def complete_task(
             other = get_task(conn, sup_card)
             return _open_pr.card_supersession(
                 uncovered, card=sup_card, card_status=other.status if other else None,
-                card_prs=[pr for run in list_runs(conn, sup_card)
-                          for pr in _open_pr.authored_pr_refs(run.metadata)],
+                card_prs=_open_pr.read_prs(
+                    sup_card, "own_work",
+                    lambda: [pr for run in list_runs(conn, sup_card) for pr in _open_pr.authored_pr_refs(run.metadata)],
+                    lambda: _krp.own_work(conn, sup_card)),
                 query_fn=_closed_query)
     try:
         _open_pr.enforce_not_closed_unmerged(
@@ -14448,6 +14452,8 @@ def edit_task(
                         (json.dumps(metadata, ensure_ascii=False), run_id),
                     )
             _krp.record_handback(conn, task_id, metadata, run_id=run_id)
+            if metadata is not None:   # else the author rows can know more than what is left of the metadata
+                _krp.record_authors(conn, run_id)
             _append_event(
                 conn, task_id, "edited",
                 {
