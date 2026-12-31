@@ -292,6 +292,24 @@ def test_failed_runs_outlive_the_fleet_wide_cap_for_a_day(monkeypatch, tmp_path,
     executions.close_shared_connections()
 
 
+def test_a_failed_run_is_kept_a_full_day_across_a_dst_start(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 1)
+    zone = ZoneInfo("America/New_York")
+    clock = [datetime(2026, 3, 7, 12, 30, tzinfo=zone)]
+    monkeypatch.setattr(executions, "_hermes_now", lambda: clock[0])
+    failed = executions.create_execution("broken", source="builtin")
+    executions.finish_execution(failed["id"], success=False, error="cut")
+    clock[0] = datetime(2026, 3, 8, 13, 0, tzinfo=zone)  # 23.5 hours later: the clocks went forward
+    other = executions.create_execution("other", source="builtin")
+    executions.finish_execution(other["id"], success=True)
+    assert executions.get_execution(failed["id"]) is not None
+    executions.close_shared_connections()
+
+
 def test_finish_pruning_work_does_not_grow_with_the_failures_it_keeps(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     stamp = executions._hermes_now().isoformat()

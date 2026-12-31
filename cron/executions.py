@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -514,7 +514,8 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
         _advance_rewind_proof(conn, row["id"])
     conn.execute("DELETE FROM execution_proof_pending")
     cap = max(0, int(MAX_TERMINAL_EXECUTIONS))
-    cutoff = (_hermes_now() - FAILED_EXECUTION_RETENTION).isoformat()
+    # In UTC: subtracting from a local time counts wall-clock hours, 23 real ones across a DST start.
+    cutoff = (_hermes_now().astimezone(timezone.utc) - FAILED_EXECUTION_RETENTION).isoformat()
     outside_cap = (
         "id NOT IN (SELECT id FROM executions "
         "WHERE status IN ('completed','failed','unknown','cancelled','missed') "

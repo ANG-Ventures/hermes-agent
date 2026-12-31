@@ -7,6 +7,8 @@ the gateway itself off such an environment; its scripts follow the same rule.
 """
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -119,7 +121,36 @@ def test_a_hand_run_uses_the_python_of_the_live_script_runner(repo, tmp_path, mo
     _record(repo, SAME)
     python = _live_runner(repo, tmp_path, monkeypatch)
     script = tmp_path / "job.py"
-    assert scheduler_script._posix_cron_script_argv(script) == _bootstrapped(python, repo, script)
+    argv, env = _bootstrapped(python, repo, script)
+    assert scheduler_script._posix_cron_script_argv(script) == (
+        argv, {**env, "HERMES_CHECKOUT_VENV": str(repo / "venv")})
+
+
+def test_a_hand_run_keeps_the_runners_packages_after_hermes_activates_dependencies(
+        repo, tmp_path, monkeypatch):
+    """``import hermes_bootstrap`` activates the checkout's dependencies: without the runner's contract
+    that replaced its venv's packages with the recorded environment's."""
+    from pm.environments import site_packages
+
+    recorded = _record(repo, SAME).parent.parent
+    owned = _live_runner(repo, tmp_path, monkeypatch).parent.parent
+    base = Path(sys.executable).resolve().parent
+    for venv in (recorded, owned):
+        (venv / "pyvenv.cfg").write_text(
+            f"home = {base}\nversion_info = {SAME[0]}.{SAME[1]}.0\n", encoding="utf-8")
+        site_packages(venv).mkdir(parents=True)
+    (site_packages(owned) / "only_in_the_runners_venv.py").write_text("", encoding="utf-8")
+    source = Path(scheduler_script.__file__).resolve().parents[1]
+    script = tmp_path / "job.py"
+    script.write_text(
+        f"import sys; sys.path.append({str(source)!r})\n"
+        "from pathlib import Path\n"
+        "from pm.environments import activate_dependencies\n"
+        f"activate_dependencies(Path({str(repo)!r}))\n"
+        "import only_in_the_runners_venv\n", encoding="utf-8")
+    argv, overlay = scheduler_script._posix_cron_script_argv(script)
+    done = subprocess.run(argv, env={**os.environ, **overlay}, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.parametrize("other", ["dead_runner", "runner_of_another_checkout"])

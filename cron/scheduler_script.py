@@ -182,8 +182,11 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
 
         shared = runner_script_python(_sched._get_hermes_home(), repo)
         if shared is not None:
+            # With the runner's checkout contract: a script importing ``hermes_bootstrap`` would
+            # otherwise activate the recorded environment over this venv's packages.
             return ([str(shared), "-c", _POSIX_SCRIPT_BOOTSTRAP, str(repo), str(script)],
-                    {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
+                    {"HERMES_DISABLE_LAZY_INSTALLS": "1",
+                     "HERMES_CHECKOUT_VENV": str(shared.parent.parent)})
     committed = committed_venv(repo)
     # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
     if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
