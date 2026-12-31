@@ -1792,7 +1792,7 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
     if not safe_name or safe_name in {".", ".."}:
         safe_name = "document"
     from gateway.inbound_record import masked_name
-    filepath = cache_dir / masked_name(f"doc_{uuid.uuid4().hex[:12]}_{safe_name}")   # no card number in the name
+    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{masked_name(safe_name)}"   # no card number in the name
     # Final safety check: ensure path stays inside cache dir
     if not filepath.resolve().is_relative_to(cache_dir.resolve()):
         raise ValueError(f"Path traversal rejected: {filename!r}")

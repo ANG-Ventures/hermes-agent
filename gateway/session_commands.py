@@ -504,10 +504,11 @@ def _ask_owner(params):
 
 async def _masked(authority, params, name):
     """*params* with the typed words in *name* masked as this owner's profile says (``inbound_record.mask_command``)."""
-    from gateway.inbound_record import command_params
+    from gateway.inbound_record import off_loop_if_long, row_content
     from gateway.run import _profile_runtime_scope
     with _profile_runtime_scope(Path(authority.profile_id)):
-        return await command_params(params, name)
+        masked = await off_loop_if_long(words := params.get(name), None, None, row_content, words)
+    return params if masked == words else {**params, name: masked}
 
 
 async def execute_command(connection, ref, params, *, dispatch=False):

@@ -8,12 +8,15 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from prompt_toolkit.history import FileHistory
 
 from gateway import inbound_record
 from gateway.config import Platform, PlatformConfig
@@ -24,6 +27,10 @@ from persistence_assembly import close_stores_under
 from tests.agent.test_redact_cards import VISA
 from tests.gateway.test_card_mask_doors import CARD, HIDDEN
 from tests.gateway.test_card_mask_stores import LAST, ON_OFF, _setting, _whatsapp
+from tests.gateway.test_inbound_record_card_mask import KNOB
+from tests.gateway.test_plugin_command_mid_turn import _busy_runner, _event, sidecar  # noqa: F401
+from tests.gateway.test_session_prompt_history import connect  # noqa: F401
+from hermes_cli.config import load_config_readonly
 
 BOTH = pytest.mark.parametrize("masking", [True, False])
 
@@ -98,6 +105,60 @@ async def test_a_command_is_masked_as_the_profile_it_is_for_says(tmp_path, monke
         with _setting(profile != "work"):   # what the receiving bot's own profile says is not asked
             await inbound_record.mask_command(event, runner)
         assert (VISA in event.text) is (profile != "work")
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_plugins_hook_is_given_a_command_without_the_number(tmp_path, monkeypatch, home, masking):
+    """The hook runs before anyone is admitted; what it writes instead is masked too."""
+    seen = []
+
+    async def hook(name, **kw):
+        if name != "pre_gateway_dispatch":
+            return []
+        seen.append(kw["event"].text)
+        return [{"action": "rewrite", "text": f"/goal hook {CARD}"}]
+    monkeypatch.setattr("hermes_cli.lifecycle.ainvoke_hook", hook)
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message), _setting(masking):
+        await runner.async_session_store.get_or_create_session(message("hi").source)
+        reply = await runner._handle_message(message(f"/goal pay {VISA}"))
+    assert seen == [f"/goal pay {HIDDEN if masking else VISA}"]
+    assert "hook" in reply and _on_disk(home) is not masking
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_a_plugins_command_beside_a_running_turn_is_given_no_number(sidecar, masking):
+    runner = _busy_runner()
+    runner._hm_run_plugin_handler = AsyncMock(side_effect=lambda _handler, event, _source: event.get_command_args())
+    enabled = load_config_readonly()
+    with patch("hermes_cli.config.load_config_readonly", return_value={**enabled, "security": {KNOB: masking}}):
+        assert await runner._handle_active_session_busy_message(_event(f"/side-look {VISA}"), "k") is True
+    assert runner.replies == [HIDDEN if masking else VISA]
+
+
+# -- the prompt history file ----------------------------------------------------------------------------------------
+
+@BOTH
+def test_the_clis_history_file_holds_no_number(tmp_path, masking):
+    """Recall in the running CLI gives what was typed."""
+    from hermes_cli.cli_tui_mixin import MaskedFileHistory
+    history = MaskedFileHistory(str(tmp_path / "history"))
+    with _setting(masking):
+        history.append_string(f"/goal {CARD}")
+    assert history.get_strings() == [f"/goal {CARD}"]
+    assert _on_disk(tmp_path) is not masking
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_desktop_adds_no_number_to_the_history_file(connect, masking):
+    connect, path = connect
+    call = connect({"user_id": "web", "provider": "session-token"})
+    with _setting(masking):
+        for _ in range(2):   # the second is the same prompt again
+            assert (await call("prompt.history.add", {"text": f" /goal {CARD} "}))["result"]["remembered"]
+    assert list(FileHistory(str(path)).load_history_strings()) == [f"/goal Card: {HIDDEN if masking else VISA}"]
 
 
 # -- the same commands from Desktop, the TUI and the CLI ------------------------------------------------------------
@@ -280,19 +341,66 @@ def test_a_file_outside_the_cache_and_a_retained_input_keep_their_names(tmp_path
     with _setting(True):
         for folder in (tmp_path / "mine", retained):
             folder.mkdir(parents=True)
-            path = folder / f"{VISA}.pdf"
+            path = folder / f"doc_0a0b0c0d0e0f_{VISA}.pdf"
             path.write_bytes(b"%PDF")
             assert inbound_record.without_card_in_name(str(path)) == str(path) and path.exists()
 
 
-def test_two_files_whose_names_differ_only_in_what_is_hidden_are_both_kept():
+def test_two_files_whose_names_differ_only_in_what_is_hidden_stay_two_files():
+    """Each old path leads to its own file, before and after, also when another reader renames it at the same time; one
+    whose file is gone leads to no other file."""
     folder = get_document_cache_dir()
     with _setting(True):
         other = next(name for name in (f"41111111{at:04d}{LAST}" for at in range(100)) if inbound_record.masked_name(name) == HIDDEN)
-    paths = [folder / f"{number}.pdf" for number in (VISA, other)]
-    for path in paths:
-        path.write_text(path.name)
+        first, second, gone = (str(folder / f"doc_{at * 12}_{number}.pdf") for at, number in (("a", VISA), ("b", other), ("c", VISA)))
+        for path in (first, second):
+            Path(path).write_text(path)
+        rename = os.rename
+        with patch("gateway.inbound_record.os.rename", lambda old, new: (rename(old, new), rename(old, new))):
+            kept = [inbound_record.without_card_in_name(path) for path in (first, second)]
+        assert [Path(one).read_text() for one in kept] == [first, second] and not any(VISA in one or other in one for one in kept)
+        assert [inbound_record.without_card_in_name(path) for path in (first, second, gone)] == [*kept, gone]
+
+
+def test_a_file_behind_a_link_in_the_cache_keeps_its_name(tmp_path):
+    (tmp_path / "mine").mkdir()
+    link = get_document_cache_dir() / "link"
+    link.symlink_to(tmp_path / "mine", target_is_directory=True)
+    path = link / f"doc_0a0b0c0d0e0f_{VISA}.pdf"
+    path.write_bytes(b"%PDF")
     with _setting(True):
-        kept = [inbound_record.without_card_in_name(str(path)) for path in paths]
-        assert [Path(one).read_text() for one in kept] == [path.name for path in paths]
-        assert [inbound_record.without_card_in_name(str(path)) for path in paths] == [str(path) for path in paths]
+        assert inbound_record.without_card_in_name(str(path)) == str(path) and path.exists()
+
+
+@BOTH
+@pytest.mark.parametrize("between", [" - ", "-", " ", " \u2013 ", "."])
+def test_a_name_is_read_as_the_whatsapp_bridge_writes_it(masking, between):
+    typed = f"bill {between.join(VISA[at:at + 4] for at in (0, 4, 8, 12))}.pdf"
+    saved = get_document_cache_dir() / f"doc_0a0b0c0d0e0f_{re.sub('[^a-zA-Z0-9._-]', '_', typed)}"
+    saved.write_bytes(b"%PDF")
+    with _setting(masking):
+        kept = Path(inbound_record.without_card_in_name(str(saved))).name
+    hidden = saved.name.replace(VISA[:4], "XXXX").replace(VISA[4:8], "XXXX").replace(VISA[8:12], "XXXX")
+    assert kept == (hidden if masking else saved.name)
+
+
+@pytest.mark.asyncio
+@BOTH
+@pytest.mark.parametrize("name", ["bill_{}.pdf", "doc_0a0b0c0d0e0f_{}.pdf"], ids=["the agent's own file", "a received file"])
+async def test_a_file_the_bot_sent_can_be_quoted_twice(tmp_path, monkeypatch, masking, name):
+    from gateway import rich_sent_store
+    path = get_document_cache_dir() / name.format(VISA)
+    path.write_bytes(b"%PDF")
+    with _whatsapp(tmp_path, monkeypatch) as (runner, _message), _setting(masking):
+        [adapter] = runner.adapters.values()
+        adapter._message_handler = AsyncMock()
+        monkeypatch.setattr(adapter, "_start_session_processing", lambda *_a: True)
+        monkeypatch.setattr(adapter, "_should_process_message", lambda *_a, **_k: True)
+        await rich_sent_store.record_media_async("1", "sent", [(str(path), "application/pdf")])
+        for at in ("2", "3"):
+            event = await adapter._build_message_event({"chatId": "1", "senderId": "1", "messageId": at, "body": "that one",
+                                                        "hasQuotedMessage": True, "quotedMessageId": "sent"})
+            await adapter.handle_message(event)
+            [kept] = event.media_urls
+            assert Path(kept).read_bytes() == b"%PDF"
+    assert path.exists() is (not masking or name.startswith("bill"))

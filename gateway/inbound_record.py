@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import filecmp
-import glob
 import hashlib
 import logging
 import os
@@ -433,56 +432,70 @@ async def mask_command(event: Any, runner: Any) -> None:
         event.text = await off_loop_for(event, "", runner, lambda one, _text: event_words(one.text, one, runner))
 
 
-async def command_params(params: dict, name: str) -> dict:
-    """A client's request with the typed words in its field *name* masked, as ``mask_command`` does."""
-    words = params.get(name)
-    masked = await off_loop_if_long(words, None, None, row_content, words)
-    return params if masked == words else {**params, name: masked}
-
-
 def typed_words(value: Any) -> Any:
     """``row_content`` of every text in *value* (JSON): the arguments of a goal or loop call."""
     return _each(value, row_content)
 
 
-def masked_name(name: str, runner: Any = None, source: Any = None) -> str:
-    """A file's *name* with no card number; the quotes the mask puts around a bare JSON number are no part of a name."""
-    masked = row_content(name, runner, source)
-    return name if masked == name else masked.replace('"', "")
+#: How the gateway and the WhatsApp bridge begin the name of a received file: twelve random digits make it one file's own.
+_CACHED_NAME = re.compile(r"[a-z]+_[0-9a-f]{12}_")
+
+
+def masked_name(name: str, mask: Callable[[str], str] = row_content) -> str:
+    """A file's *name* with no card number; the quotes the mask puts around a bare JSON number are no part of a name.
+    The bridge writes ``_`` for a line break, a blank and any other sign, so each is also read as a line break, which may
+    stand anywhere in a number."""
+    apart = (once := mask(name)).replace("_", "\n")
+    if (masked := mask(apart)) == apart and once == name:
+        return name
+    masked = masked.replace('"', "")
+    return "".join("_" if was == "_" else now for was, now in zip(name, masked)) if len(masked) == len(name) else masked
+
+
+def _named_without_card(path: str, mask: Callable[[str], str]) -> str:
+    folder, name = os.path.split(path)
+    own = _CACHED_NAME.match(name)
+    return os.path.join(folder, own[0] + masked_name(name[own.end():], mask)) if own else path
+
+
+def renamed_file(path: str) -> str:
+    """Where the file once at *path* is now, if ``without_card_in_name`` renamed it; else *path*."""
+    from agent.redact_cards import mask_said_content
+    if os.path.lexists(path):
+        return path
+    kept = _named_without_card(path, mask_said_content)
+    return kept if os.path.lexists(kept) else path
 
 
 def without_card_in_name(path: Any, runner: Any = None, source: Any = None) -> Any:  # noqa: atomic-write-on-loop a rename
-    """*path* of a file in the platform cache, renamed when its name holds a card number. Asking again for the old path
-    gives the new one. A path outside the cache is a file of the user's own and stays, as do the retained inputs
-    (``native-inputs``), which are named by their bytes. Raises nothing."""
+    """*path* of a received file in the platform cache, renamed when its name holds a card number. Asking again for the
+    old path gives the new one: the random part of the name stays, so no other file has it. A file named otherwise, or
+    outside the cache, is one of the user's or the agent's own and stays, as do the retained inputs (``native-inputs``),
+    which are named by their bytes. Raises nothing."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return path
-    folder, old = os.path.split(path)
-    if (name := masked_name(old, runner, source)) == old or not _in_platform_cache(Path(folder)):
-        return path
-    kept = os.path.join(folder, name)
+    kept = _named_without_card(path, lambda name: row_content(name, runner, source))
     try:
-        if not os.path.lexists(path):
-            twins = Path(folder).glob("?" * 8 + "_" + glob.escape(name))   # which of them it became, nobody knows
-            return kept if os.path.lexists(kept) and not any(twins) else path
-        if os.path.lexists(kept):   # another card with the same last four
-            kept = os.path.join(folder, f"{uuid.uuid4().hex[:8]}_{name}")
-        os.rename(path, kept)
+        if kept == path or not _in_platform_cache(Path(path).parent):
+            return path
+        if os.path.lexists(path):
+            os.rename(path, kept)
     except OSError as exc:   # no traceback: it quotes the path
-        logger.warning("a received file kept a card number in its name: %s", type(exc).__name__)
-        return path
-    return kept
+        if not os.path.lexists(kept):   # else another reader of the message was first
+            logger.warning("a received file kept a card number in its name: %s", type(exc).__name__)
+            return path
+    return kept if os.path.lexists(kept) else path
 
 
 def _in_platform_cache(folder: Path) -> bool:
     from gateway.platforms.base import _profile_dirs
     from hermes_constants import get_hermes_home, get_routing_process_hermes_home
+    folder = folder.resolve()   # a link in the cache may lead to a folder of the user's own
     if "native-inputs" in folder.parts:
         return False
     homes = {Path(get_hermes_home()), Path(get_routing_process_hermes_home()), *_profile_dirs()}
-    kinds = ("cache", "document_cache", "image_cache", "audio_cache", "video_cache", "platforms/whatsapp_cloud/media",
-             "whatsapp_cloud/media")
-    return any(folder.is_relative_to(home / kind) for home in homes for kind in kinds)
+    kinds = ("cache", "document_cache", "image_cache", "audio_cache", "video_cache")
+    return any(folder.is_relative_to((home / kind).resolve()) for home in homes for kind in kinds)
 
 
 def name_cached_files(event: Any, runner: Any) -> None:
