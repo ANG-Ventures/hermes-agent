@@ -262,8 +262,6 @@ _FOLD_NOTE = re.compile(r"\n\n\[\d+ earlier notices? for this card(?: folded int
 # (board, card, delegation) -> wake_id of the boomerang wake released as a turn; wake ids already logged.
 _RELEASED: dict = {}
 _LOGGED: dict = {}
-# (board, card, delegation) of each boomerang wake an agent run of this process completed on (t_b43bcc62).
-_IN_TURN: dict = {}
 _MEMO_MAX = 4096
 
 
@@ -351,24 +349,6 @@ def _remember(memo: dict, key: Any, value: Any) -> None:
         for old in list(memo)[: _MEMO_MAX // 2]:
             memo.pop(old, None)
     memo[key] = value
-
-
-def note_in_turn(event: Any, result: Any) -> None:
-    """The agent run on *event* ended with *result*: each boomerang wake it carries had its turn if the run
-    completed. Less is no proof: a queue or a stop can lose the wake after the session accepted it, and a model route,
-    a session lease or a provider limit can refuse it inside the run (``api_calls`` counts a call that was not sent)."""
-    if not (isinstance(result, dict) and result.get("completed") is True):
-        return
-    cards = (getattr(event, "metadata", None) or {}).get(META_KEY)
-    for card in cards if isinstance(cards, list) else ():
-        if isinstance(card, dict) and card.get("delegation_id"):
-            _remember(_IN_TURN, (card.get("board") or "", card.get("task_id"), card["delegation_id"]), True)
-
-
-def was_in_turn(board: Optional[str], task_id: str, delegation_id: str) -> bool:
-    """False also means not known: the run has not completed or ran on another computer, a restart emptied the memo, or
-    the wake was folded into another one."""
-    return (board or "", task_id, delegation_id) in _IN_TURN
 
 
 def _classify(card: dict, status: Optional[str], session_id: str) -> str:

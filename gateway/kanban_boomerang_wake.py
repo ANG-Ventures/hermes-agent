@@ -3389,9 +3389,9 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
-        if busy_s is not None:   # t_71436b28: posted instead once the turn part is delivered (_deliver_one)
+        if busy_s is not None:   # t_71436b28: posted instead once the turn part is accepted (_deliver_one)
             handback[1]["delivered_line"] = (f"boomerang-wake {entry['task_id']}: no helper ran (this session was busy "
-                                             f"for {busy_s:.0f} s); {wake_queue.DELIVERED} here instead")
+                                             f"for {busy_s:.0f} s); {wake_queue.HANDED_OVER} here instead")
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,

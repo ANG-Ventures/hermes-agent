@@ -176,19 +176,17 @@ unless the wake needs human judgment.
   wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
   …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
   yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
-  delivered to this session` → nothing was lost; a turn ran on the wake here (`…delivered to the card's owner session,
-  not to this chat`: in the owner's chat, this one is only subscribed). `…; the wake was handed over to this session;
-  whether a turn ran on it is not known` → the session accepted the wake, which can still be lost in its queue (a stop, a
-  crash): if no turn on the card follows, read the card. This is the usual form, because the line is posted right after
-  the acceptance. `boomerang-wake <card>: no helper ran (this session was busy for 300 s); the wake was delivered (or
-  handed over) here instead` → no helper failed. `; a later wake for this card is queued` (or `has started`) at the end of
+  handed over to this session; whether a turn ran on it is not known` → the session accepted the wake, which can still be
+  lost in its queue (a stop, a crash): if no turn on the card follows, read the card (`…handed over to the card's owner
+  session, not to this chat`: in the owner's chat, this one is only subscribed). `boomerang-wake <card>: no helper ran
+  (this session was busy for 300 s); the wake was handed over here instead; …` → the same, and no helper failed. `; a later wake for this card is queued` (or `has started`) at the end of
   a `lost` or `helper cut` line: another wake of the card was open when the line was posted. Its helper can die too, so
   this does not say that the card is handled.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,
   its D-13 retry is unspent and the claim is inside `max_minutes`. That spends the retry: a failure
   of the re-run child, or a second restart, surfaces as `boomerang-wake <card>: helper cut
-  by a gateway restart (retry spent|card moved|budget expired|redispatch failed); the wake was delivered (or handed over) to this session`,
+  by a gateway restart (retry spent|card moved|budget expired|redispatch failed); the wake was handed over to this session; …`,
   or as `⚠️ boomerang-wake lost <card> (…); the wake was NOT delivered`.
 
 - **The child cannot write the board (D-19).** It runs inside the delegated-child kanban fence:

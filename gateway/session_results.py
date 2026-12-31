@@ -9,7 +9,6 @@ import sqlite3
 from contextvars import ContextVar
 
 from gateway import wake_kind as wakes
-from gateway.kanban_wake_freshness import note_in_turn
 from persistence.authority.admissions import AdmissionFacts, SteerTransfers, TurnRows
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 from persistence.core.errors import PersistenceError
@@ -88,11 +87,8 @@ def run_as_claimed(agent, message, kwargs):
     from agent.session_persistence import input_origin
     from gateway import written
     from gateway.session_context import _SESSION_TURN_EVENT
-    event = _SESSION_TURN_EVENT.get()
-    with input_origin(agent, *written.fitted(event)):
-        result = run_claimed_turn(agent, message, kwargs)
-    note_in_turn(event, result)
-    return result
+    with input_origin(agent, *written.fitted(_SESSION_TURN_EVENT.get())):
+        return run_claimed_turn(agent, message, kwargs)
 
 
 def run_claimed_turn(agent, message, kwargs):

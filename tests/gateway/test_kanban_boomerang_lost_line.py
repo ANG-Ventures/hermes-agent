@@ -1,26 +1,23 @@
 """t_42fb9f29: the chat line of a wake whose helper gave no result says lost only when the wake was not delivered.
 t_14c4efd2: it also says when a later wake of the card is open, and is posted at once whatever that wake does.
-t_b43bcc62: "delivered" needs a turn that ran on the wake; the session's acceptance alone is "handed over"."""
+t_b43bcc62: a wake the session accepted is "handed over", never "delivered": nothing here proves that a turn ran."""
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
-from gateway import kanban_wake_freshness as fresh
 from gateway import kanban_wake_queue as wq
 from gateway.config import Platform
-from gateway.platforms.event import MessageEvent
-from gateway.run import SessionRouteUnavailableError
 from gateway.session import SessionSource
 from gateway.session_context import _SESSION_TURN_EVENT
 from gateway.session_results import run_as_claimed
 from hermes_cli import kanban_db as kb
 from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
-from tests.gateway import test_queued_followup_processing_hooks as followup
 
 env = boom.env   # the fixture
 
@@ -160,108 +157,70 @@ def test_another_wake_of_the_card_never_removes_the_line(env, monkeypatch, lost,
     assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout){says}"]
 
 
-def _starts_a_turn(runner, event, result):
-    """The real start of a turn on *event* in an idle session; its agent run ends with *result*."""
-    key = event.metadata["gateway_session_key"]
-    runner.hooks = SimpleNamespace(emit=AsyncMock())
-    runner._session_db = None
-    runner._running_agents = {}
-    runner._hmwa_resolve_session = AsyncMock(return_value=(event.source, runner.session_store.list_sessions()[0], key))
-    runner._hmwa_check_persisted_route = AsyncMock(return_value=None)
-    runner._hmwa_prepare_turn = AsyncMock(return_value=(
-        runner._PreparedTurn([], "", event.text, event.text, None, None), {}))
-    runner._pinned_channel_inputs = lambda *_a, **_kw: ("", event.source)
-    runner._clear_session_env = lambda _tokens: None
-
-    async def run_agent(message, **_kw):
-        agent = SimpleNamespace(run_conversation=lambda _text: result)
-        _SESSION_TURN_EVENT.set(event)   # ``_set_session_env``, which the stubbed turn preparation leaves out
-        run_as_claimed(agent, message, {})
-        raise asyncio.CancelledError   # what the gateway does with the result is not the subject
-
-    runner._run_agent = run_agent
-    return runner._handle_message_with_agent_admitted(event, event.source, key, 1)
-
-
-RESULTS = {   # as the agent reports them; a provider limit counts the call it did not send
-    "ran": {"api_calls": 1, "completed": True},
-    "no session lease": {"api_calls": 0, "completed": False},
-    "provider limit": {"api_calls": 1, "completed": False, "failed": True},
-}
-
-
 @pytest.mark.parametrize("turn, says", [
-    ("ran", "boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session"),
+    ("ran", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
     ("never ran", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
-    ("no session lease", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
-    ("provider limit", f"boomerang-wake {{tid}}: helper cut by a gateway restart (retry spent); {boom.HANDED_OVER}"),
     ("refused", "⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent); the wake was NOT delivered"),
 ])
-def test_the_line_says_delivered_only_when_a_turn_ran_on_the_wake(env, monkeypatch, turn, says):
-    """The line is posted by the same reconcile in every case; only its words differ."""
+def test_an_accepted_wake_is_handed_over_whether_or_not_its_turn_ran(env, monkeypatch, turn, says):
+    """The line is posted by the same reconcile in every case; only a refusal changes its words."""
     tid = boom._card(env)
     boom._worker_close(tid)
     entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
     ah.BoomerangWakeState().bump_restart_retry(tid)
     boom._kill(env, entry)
-    adapter, admit = env["adapter"], env["adapter"].handle_message
+    adapter, admit, ran = env["adapter"], env["adapter"].handle_message, []
     adapter.fail_turns = int(turn == "refused")
 
     async def handle(event):
         await admit(event)
-        if result := RESULTS.get(turn):
-            with pytest.raises(asyncio.CancelledError):
-                await _starts_a_turn(env["runner"], event, result)
+        if turn == "ran":
+            agent = SimpleNamespace(run_conversation=lambda text: ran.append(text) or {"api_calls": 1, "completed": True})
+            token = _SESSION_TURN_EVENT.set(event)
+            try:
+                run_as_claimed(agent, event.text, {})
+            finally:
+                _SESSION_TURN_EVENT.reset(token)
 
     monkeypatch.setattr(adapter, "handle_message", handle)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    assert ran == ([f"Task {tid} wake"] if turn == "ran" else [])
     assert adapter.sent == [says.format(tid=tid)]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ends", ["ran", "stopped", "stopped in preflight", "no model route"])
-async def test_a_queued_wake_had_its_turn_only_when_its_followup_ran(monkeypatch, tmp_path, ends):
-    """The other start of a turn: a wake that waited behind a running one. The last two are refused by the turn's own
-    worker, after the follow-up has started (Prism 285da971e1ed)."""
-    class Agent(followup._TwoTurnAgent):
-        calls = []
-
-        def run_conversation(self, *args, **kw):
-            return {**super().run_conversation(*args, **kw), "completed": True}
-
-    followup._install_fake_agent(monkeypatch, tmp_path, Agent)
-    adapter = followup.HookRecordingAdapter()
-    runner, did = followup._make_runner(adapter), f"del-{ends}"
-    adapter._pending_messages[followup.SESSION_KEY] = MessageEvent(
-        text="the wake", source=followup._source(), internal=True,
-        metadata={fresh.META_KEY: [fresh.card_entry(None, "t_queued", ["completed"], 1, "the wake", delegation_id=did)]})
-    monkeypatch.setattr(fresh, "read_status", lambda *_a: "review")
-    resolve, routes, stopped = runner._resolve_session_agent_runtime, [], []
-
-    def resolve_route(*args, **kw):
-        if Agent.calls:   # the follow-up's
-            routes.append(ends)
-            if ends == "no model route":
-                raise SessionRouteUnavailableError("no credentials")
-            stopped.extend([True] if ends == "stopped in preflight" else [])
-        return resolve(*args, **kw)
-
-    monkeypatch.setattr(runner, "_resolve_session_agent_runtime", resolve_route)
-    monkeypatch.setattr(runner, "_run_still_current_fn", lambda *_a: lambda: not stopped)
-    if ends == "stopped":
-        monkeypatch.setattr(runner, "_followup_superseded", lambda *_a: True)
-    await runner._run_agent(message="first", context_prompt="", history=[], source=followup._source(),
-                            session_id="wake-turn", session_key=followup.SESSION_KEY)
-    assert bool(routes) is (ends != "stopped")
-    assert Agent.calls == (["first", "the wake"] if ends == "ran" else ["first"])
-    assert ("", "t_queued", did) in fresh._RELEASED   # in every case: release is no proof
-    assert fresh.was_in_turn(None, "t_queued", did) is (ends == "ran")
+OLD = "boomerang-wake t_1: helper cut by a gateway restart (retry spent); the wake was delivered to "
+ROWS = {
+    "cut": wq.lost_lines("t_1", "gateway restart, retry spent"),
+    "no result": wq.lost_lines("t_1", "timeout"),
+    "stored before t_b43bcc62": {**wq.lost_lines("t_1", "gateway restart, retry spent"),
+                                 "delivered_line": OLD + "this session",
+                                 "delivered_away_line": OLD + "the card's owner session, not to this chat"},
+    "busy, stored before t_b43bcc62": {
+        "line": "⚠️ boomerang-wake failed t_1: busy",
+        "delivered_line": "boomerang-wake t_1: no helper ran (this session was busy for 300 s); the wake was delivered "
+                          "here instead"},
+}
 
 
-@pytest.mark.parametrize("cards", [5, [5], None])
-def test_a_malformed_wake_marker_does_not_cost_the_turn_its_result(cards):
-    event = SimpleNamespace(metadata={fresh.META_KEY: cards})
-    assert fresh.note_in_turn(event, {"completed": True}) is None
+@pytest.mark.parametrize("later", ["", "; a later wake for this card is queued"])
+@pytest.mark.parametrize("home", [True, False, None])   # None: not read
+@pytest.mark.parametrize("row", ROWS)
+def test_no_line_of_an_accepted_wake_says_delivered(monkeypatch, row, home, later):
+    """``send_part`` is the only sender of these lines, so this holds for every row that can reach a chat."""
+    def is_home(*_args):
+        if home is None:
+            raise OSError("no board")
+        return home
+
+    monkeypatch.setattr(wq, "_route_is_home", is_home)
+    monkeypatch.setattr(wq, "_later_wake", lambda *_a: later)
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr(ah, "post_line", post)
+    handback = {"task_id": "t_1", "delegation_id": "d", **ROWS[row]}
+    assert asyncio.run(wq.send_part(None, None, handback, ah.PART_LINE, {}, handled=False, arrived=True, turn_failed=False))
+    text = post.await_args.args[2]
+    assert "delivered" not in text.lower()
+    assert "the wake was handed over" in text and "; whether a turn ran on it is not known" in text
 
 
 @pytest.mark.parametrize("read", ["_route_is_home", "_later_wake"])
@@ -290,3 +249,40 @@ def test_a_board_that_does_not_answer_does_not_hold_the_line(env, monkeypatch, r
     assert env["adapter"].sent == [f"boomerang-wake {tid}: no helper result (timeout); the wake was handed over"
                                    f"{where}; whether a turn ran on it is not known"]
     assert posted_first == [True]
+
+
+def test_a_read_that_never_returns_keeps_one_thread_and_no_later_line_waits_for_it(monkeypatch):
+    """Prism 06d30d8e3226: the wait ends, the read does not, so a second line must not start or await another."""
+    release, started, waits = threading.Event(), [], []
+
+    def hangs(*_args):
+        started.append(threading.current_thread())
+        release.wait(30)
+        return True
+
+    async def lines():
+        for _ in range(5):
+            began = time.monotonic()
+            await wq.send_part(None, None, {"task_id": "t_1", "delegation_id": "d", **ROWS["cut"]}, ah.PART_LINE, {},
+                               handled=False, arrived=True, turn_failed=False)
+            waits.append(time.monotonic() - began)
+
+    monkeypatch.setattr(wq, "_route_is_home", hangs)
+    monkeypatch.setattr(wq, "_later_wake", hangs)
+    monkeypatch.setattr(wq, "WORDING_WAIT_S", 1.0)
+    post = AsyncMock(return_value=True)
+    monkeypatch.setattr(ah, "post_line", post)
+    try:
+        asyncio.run(lines())
+        assert len(started) == 1
+        assert [c.args[2] for c in post.await_args_list] == [
+            "boomerang-wake t_1: helper cut by a gateway restart (retry spent); the wake was handed over; whether a turn "
+            "ran on it is not known"] * 5
+        assert sum(waits) < 2.0   # one wait in all, not one for each read
+    finally:
+        release.set()
+    wq._unanswered.result(5)
+    monkeypatch.setattr(wq, "_route_is_home", lambda *_a: True)
+    monkeypatch.setattr(wq, "_later_wake", lambda *_a: "")
+    asyncio.run(lines())   # it ended: the next line reads again
+    assert post.await_args.args[2].endswith(boom.HANDED_OVER)
