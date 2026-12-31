@@ -66,6 +66,7 @@ def _seam_isolation():
     facades = dict(provider_seam.FACADES)
     callbacks = list(provider_seam._refresh_callbacks)
     yield
+    provider_seam._late_answers.clear()
     provider_seam._park = None
     provider_seam._refresh_callbacks[:] = callbacks
     for name in set(provider_seam.FACADES) - set(facades):
@@ -642,6 +643,29 @@ def test_switch_model_on_a_loop_refuses_when_every_pass_is_slower_than_the_wait(
         monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)
         res = asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic"))
         assert "no row declares this face" in res.error_message  # the plugin's own reason, once it is in time
+    finally:
+        _drain_refresh()
+
+
+def test_trying_again_on_a_loop_gets_the_answer_a_slow_pass_finished_with(monkeypatch):
+    # t_ad106364: every pass outlasts the wait, so a retry has to be served by the pass before it.
+    _late_refusal(monkeypatch, read_s=0.2, wait_s=0.01)
+    try:
+        for raw in ("seam-undeclared-0", "seam-private-model"):
+            first = asyncio.run(_switch_in_loop(raw, "anthropic"))
+            assert first.success is False and "Try again" in first.error_message
+            _drain_refresh()
+        refused = asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic"))
+        assert refused.success is False and "no row declares this face" in refused.error_message
+        _drain_refresh()
+        model = asyncio.run(_switch_in_loop("seam-private-model", "anthropic"))
+        assert model.success and model.new_model == "seam-private-model", model.error_message
+        # An answer serves one lookup, and only a recent one: a row added since must be seen.
+        _drain_refresh()
+        assert asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic")).error_message.startswith("Could not check")
+        _drain_refresh()
+        monkeypatch.setattr(provider_seam, "_LATE_ANSWER_S", 0.0)
+        assert asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic")).error_message.startswith("Could not check")
     finally:
         _drain_refresh()
 
