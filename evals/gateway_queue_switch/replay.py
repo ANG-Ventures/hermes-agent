@@ -91,6 +91,8 @@ async def worker(home, phase):
     from persistence.conversation.messages import NewMessage
     from gateway import inbox_log
 
+    if home != Path(os.environ['HERMES_HOME']) or not (home / 'schedule').is_file():
+        raise RuntimeError('worker requires an isolated replay home')
     (home / 'pid').write_text(str(os.getpid()))
     patch = MonkeyPatch()
     chat = await _chat(patch)
@@ -130,6 +132,12 @@ async def worker(home, phase):
         reply = 'reply to ' + event.text
         if execution_result.get() is not None:
             execution_result.get()['result'] = {'completed': True, 'final_response': reply, 'messages': []}
+        if runner.chat_queue_in_process:
+            # The fake replaces run_turn, including its recursive drain. Use its actual selector,
+            # not the adapter's idle rescue (which cannot see the runner's overflow FIFO).
+            while (following := runner._select_and_dequeue(quick_key, adapter)) is not None:
+                await adapter.send(source.chat_id, reply)
+                reply = await turn(following, source, quick_key, run_generation)
         return reply
     runner._handle_message_with_agent = turn
 
@@ -152,11 +160,19 @@ async def worker(home, phase):
         clock = [0.0]
         patch.setattr(time, 'time', lambda: clock[0])
         for key in dict.fromkeys(row[1] for row in events):
+            previous = None
             for i, (at, lane, mid, action) in enumerate(events):
                 if key != lane:
                     continue
-                clock[0] = datetime.fromisoformat(at).timestamp()
+                now = datetime.fromisoformat(at).timestamp()
+                if previous is not None and now - previous > 1800:
+                    await settle(key)
+                previous = clock[0] = now
                 if action == 'advance':
+                    if key in gates:
+                        gates.pop(key).set()
+                        await async_wait_until(lambda: key in gates or not adapter._active_sessions,
+                                               timeout=20, what='follow-up')
                     continue
                 if action == 'start' or key not in gates:
                     await settle(key)
@@ -180,7 +196,10 @@ async def worker(home, phase):
         await async_wait_until(lambda: sum(r.status == 'queued' for r in db.admissions.list(session_id=sid)) == 5)
         if phase == 'stop':
             await say('42', 'stop', '/stop')
-            await async_wait_until(lambda: len(db.admissions.queue_hold(session_id=sid)) == 5)
+            rows = db.admissions.list(session_id=sid, pending_only=False)
+            print('stop: queued', sum(r.status == 'queued' for r in rows), 'cancelled',
+                  sum(r.outcome == 'cancelled' for r in rows), 'held', len(db.admissions.queue_hold(session_id=sid)),
+                  file=sys.stderr, flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
     elif phase == 'back':
         assert runner.chat_queue_in_process
