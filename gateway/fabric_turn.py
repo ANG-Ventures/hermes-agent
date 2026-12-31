@@ -570,18 +570,18 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     own = None
     recorded: dict[str, Any] = {"user_row_written": not message}
 
-    async def sent() -> None:
+    def sent() -> None:
         """The turn is out. The computer may hold the message from now on and answer it with a later one, so it
         is in this gateway's record now, as the message of a turn that runs here is from that turn's start: a
         gateway that is stopped or killed before the turn ends would have no row of it, and the chat would be
-        without it once it runs here again."""
+        without it once it runs here again. On the thread that sent it: a stop of the turn does not end it."""
         if not held:
             return
         try:
-            await asyncio.to_thread(_write_held, store, home, session_id, held)
+            _write_held(store, home, session_id, held)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
+            # It waits on: a stop may have ended the turn, and then no end of it writes the row.
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
-            await refused_own()     # this turn's own: its end writes the row, so it waits no more
             return
         recorded.update(user_row_written=True, input_owners=[entry["owner"] for entry in held],
                         input_session_id=session_id)
@@ -631,6 +631,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # By the mark each message waits under, which a restart reads back from disk: the computer runs a
             # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
             deliveries=[_delivery(entry) for entry in held])
+        if result is not None and not recorded["user_row_written"]:
+            try:    # its row could not be written when it was sent: this turn's end writes it, so it waits no more
+                await refused_own()
+            except OSError:     # the turn is answered: the file's fault is its own
+                logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
         if result is not None and result.get("left_out") and recorded.get("input_owners"):
             # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
             # takes its input out of the record) is not of it.

@@ -565,10 +565,6 @@ class _Process:
                 pass
 
 
-async def _nothing() -> None:
-    return None
-
-
 class SessionHosts:
     """Every session process this gateway started, and the holder's table of who has which session."""
 
@@ -1149,13 +1145,25 @@ class SessionHosts:
                 raise
             raise GrantRefused(pin, why[0]) from unanswered
 
-    async def _send_turn(self, send: _Once, host: str, turn: Mapping[str, Any]) -> None:
+    async def _send_turn(self, send: _Once, host: str, turn: Mapping[str, Any], on_sent: Callable[[], Any]) -> None:
         """Send *turn* to *host*, or raise with the place that was written for it put back: the connection
         ended (``HostUnavailable``), or the run stopped being current while the turn waited, for the lock its
-        place is written under or for a thread (``PinWaitCancelled``). The computer was sent nothing then."""
+        place is written under or for a thread (``PinWaitCancelled``). The computer was sent nothing then.
+
+        *on_sent* runs on the send's own thread: a stop of the turn ends this wait and not the thread, so no stop
+        comes between the two."""
         session_id = turn["session_id"]
+
+        def out(message: Mapping[str, Any]) -> bool:
+            if not send(message):
+                return False
+            try:
+                on_sent()
+            except Exception:   # health: allow BLE001 -- the turn is out: this is no failure of its send
+                logger.exception("fabric session %s: what follows the send of its turn failed", session_id)
+            return True
         try:
-            if await asyncio.to_thread(send, turn):
+            if await asyncio.to_thread(out, turn):
                 return
         except OSError as error:
             if session_id in self._unheld:
@@ -1171,7 +1179,7 @@ class SessionHosts:
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
                   pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
                   show: Optional[Callable[[str], Awaitable[Any]]] = None,
-                  on_sent: Callable[[], Awaitable[Any]] = _nothing,
+                  on_sent: Callable[[], Any] = lambda: None,
                   deliveries: Collection[Mapping[str, str]] = ()) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
@@ -1180,8 +1188,9 @@ class SessionHosts:
         against ("" for none); without it the pin is read here. *grew*: whether the gateway's transcript of the
         chat holds more messages now than when *has_history* was read. What the reply owes the owner is in
         ``owed``, and stays owed until a message that carried it was delivered (``said``). *show*: shows the chat
-        a line while the turn waits (``_waits_for``). *on_sent*: awaited once the turn was sent, before its end is
-        waited for: from then on the computer may hold the message, whatever becomes of this gateway.
+        a line while the turn waits (``_waits_for``). *on_sent*: called once the turn was sent, on the thread that
+        sent it (it may block) and before its end is waited for: from then on the computer may hold the message,
+        whatever becomes of this gateway or of the wait for this turn.
         *deliveries*: the messages *message* is made of, each ``{"id", "message"}`` with an id the caller keeps
         across a restart. The computer runs an id once: a message it began before is left out of the turn, and a
         turn of nothing else answers ``already_ran`` (``fabric.session.host``)."""
@@ -1277,8 +1286,7 @@ class SessionHosts:
                 "op": "turn", "turn": turn_id, "session_id": session_id, "grant": grant,
                 "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
                 "platform": platform, "chat": dict(chat) if chat is not None else None,
-                "has_history": has_history, "deliveries": [dict(delivery) for delivery in deliveries]})
-            await on_sent()
+                "has_history": has_history, "deliveries": [dict(delivery) for delivery in deliveries]}, on_sent)
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)
                 if stop and not done.done() and cancelled():    # the run is no longer current: /stop, /new
