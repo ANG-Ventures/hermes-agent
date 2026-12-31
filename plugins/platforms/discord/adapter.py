@@ -415,8 +415,10 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord import restart_backfill_sweep
+from plugins.platforms.discord.restart_backfill_seen import SeenChatsState
 from plugins.platforms.discord.restart_backfill_window import (
-    ConnectionOutageState, DiscordOutageMixin, already_taken, anchor_epoch, read_missed_window, warn_uncovered_span)
+    ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -868,7 +870,7 @@ class _DiscordDeadChannelTracker:
             return str(channel_id or "").strip() in self._ids
 
 
-class _DiscordRestartRecoveryState(ConnectionOutageState):
+class _DiscordRestartRecoveryState(ConnectionOutageState, SeenChatsState):
     """Durable state for restart drain-window message recovery (SPEC D-4).
 
     Two artifacts, atomic-JSON persisted under the gateway state dir (mirrors
@@ -891,9 +893,9 @@ class _DiscordRestartRecoveryState(ConnectionOutageState):
     explicit ``flush()`` on graceful shutdown.  ``mark_channel_active`` is called
     from the outbound ``send`` coroutine; before 2026-09-24 it paid the
     fsync + ``os.replace`` inline and blocked the gateway loop up to 20 s under
-    SSD contention (46 ``event_loop_blocked`` events in 40 min). There is NO message-id cursor here — the dedup authority is the
-    session transcript (``has_platform_message_id``), not this file. This stores
-    ONLY channel ids + timestamps (no message content, no message ids).
+    SSD contention (46 ``event_loop_blocked`` events in 40 min). The dedup authority is the session transcript
+    (``has_platform_message_id``), not this file. Beside channel ids and timestamps it holds the newest message id
+    seen per chat (``SeenChatsState``), which says where the reconnect sweep reads from: no message content.
     """
 
     _MAX_CHANNELS = 500  # hard cap on the persisted active-channel map size
@@ -908,6 +910,7 @@ class _DiscordRestartRecoveryState(ConnectionOutageState):
         self._lock = threading.Lock()
         self._active_channels: dict[str, float] = {}
         self._shutdown_ts: Optional[float] = None
+        self._init_seen()
         self._load()
         self._writer = CoalescingJsonWriter(
             self._state_path,
@@ -945,6 +948,7 @@ class _DiscordRestartRecoveryState(ConnectionOutageState):
                 except (TypeError, ValueError):
                     continue
         self._load_outage(data.get("connection_lost_ts"))
+        self._load_seen(data.get("seen"))
         raw_shutdown = data.get("shutdown_ts")
         if raw_shutdown is not None:
             try:
@@ -969,7 +973,7 @@ class _DiscordRestartRecoveryState(ConnectionOutageState):
             return {
                 "active_channels": dict(self._active_channels),
                 "shutdown_ts": self._shutdown_ts,
-                **self._outage_snapshot(),
+                **self._outage_snapshot(), **self._seen_snapshot(),
             }
 
     def mark_channel_active(self, channel_id: Any, *, now: Optional[float] = None) -> None:
@@ -1616,7 +1620,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if adapter_self._restart_backfill_task and not adapter_self._restart_backfill_task.done():
                     adapter_self._restart_backfill_task.cancel()
                 adapter_self._restart_backfill_task = asyncio.create_task(
-                    adapter_self._backfill_missed_messages()
+                    adapter_self._backfill_missed_messages(confirm=True)
                 )
 
             @self._client.event
@@ -1635,6 +1639,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
             @self._client.event
             async def on_message(message: DiscordMessage):
+                adapter_self._restart_recovery.note_message(message)
                 await adapter_self._wait_for_resolved_usernames()
                 await adapter_self._dispatch_incoming_message(message)
 
@@ -6033,167 +6038,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return None
         return entry.session_id if entry is not None else None
 
-    async def _backfill_missed_messages(self) -> None:
-        """Recover Discord messages dropped during a graceful restart drain
-        window, re-injecting each exactly once via the normal auth path (Phase
-        3). Runs as a background task after slash-sync on every (re)connect.
+    async def _backfill_missed_messages(self, *, confirm: bool = False) -> None:
+        """Recover Discord messages typed while this gateway was not listening, re-injecting each exactly once
+        via the normal auth path. Runs as a background task on every (re)connect: ``restart_backfill_sweep``.
 
-        Correctness rests on the session transcript as the single durable
-        authority (INV-1): a fetched message is re-injected iff it is NOT
-        already persisted. See the SPEC for the full invariant set.
+        Correctness rests on the session transcript as the single durable authority (INV-1): a fetched message
+        is re-injected iff it is NOT already persisted.
         """
-        if not self._discord_restart_backfill():
-            return
-        # INV-9 (fail toward no-dup): the whole exactly-once guarantee rests on
-        # the session transcript as the dedup authority. With no session store
-        # wired (e.g. an initialization race, or a non-gateway construction),
-        # that authority is entirely unavailable — we could not confirm ANY
-        # message is absent, so recovering would blind-re-inject and duplicate
-        # already-processed turns. Skip the whole sweep rather than the
-        # per-message answerability gate (which can't fire because
-        # _resolve_session_id_for_message also returns None when store is None).
-        if getattr(self, "_session_store", None) is None:
-            logger.debug(
-                "[%s] backfill: no session store — skipping (INV-9 fail toward no-dup)",
-                self.name,
-            )
-            return
-        if self._restart_backfill_lock.locked():
-            # A concurrent sweep (reconnect flap) is already running (INV-6).
-            return
-        async with self._restart_backfill_lock:
-            now = time.time()
-            lookback_s = self._discord_restart_backfill_lookback_seconds()
-            per_channel_limit = self._discord_restart_backfill_limit()
-            max_channels = self._discord_restart_backfill_max_channels()
-
-            losses = self._restart_recovery.connection_losses
-            anchor = self._restart_backfill_anchor_snowflake(now, lookback_s)
-            restart_anchor = self._restart_backfill_anchor_snowflake(now, lookback_s, outage=False)
-            channel_ids = self._restart_recovery.recent_channels(lookback_s, now=now)
-            # Channels quiet for longer than the lookback can still have a message
-            # sent DURING the restart. Add the known ones the client cache says
-            # hold a message newer than the anchor (cache-only, no REST, no scan).
-            channel_ids = channel_ids + self._restart_backfill_quiet_channel_ids(
-                anchor, exclude=set(channel_ids), now=now
-            )
-            if not channel_ids:
-                self._restart_recovery.mark_outage_swept(losses, floor=now - lookback_s)
-                return  # first boot / no recent activity (D-9)
-            channel_ids = channel_ids[:max_channels]
-
-            reinject_attempts = 0
-            skipped_in_transcript = 0
-            skipped_held = 0
-            reinject_failed = 0
-            unanswerable_channels = 0
-            unread_channels = 0
-            scanned_channels = 0
-
-            for channel_id in channel_ids:
-                # Per-channel fail-open: one bad channel never aborts the sweep
-                # or startup (INV-3 / ops).
-                try:
-                    channel = self._client.get_channel(int(channel_id)) if self._client else None
-                    if channel is None and self._client is not None:
-                        try:
-                            channel = await self._client.fetch_channel(int(channel_id))
-                        except Exception:
-                            channel = None
-                    if channel is None:
-                        continue
-                    scanned_channels += 1
-
-                    # Collect candidates oldest-first so re-injection order ==
-                    # execution order (INV-5).
-                    candidates, read_ok = await read_missed_window(
-                        channel, anchor=anchor, restart_anchor=restart_anchor, limit=per_channel_limit)
-                    unread_channels += not read_ok
-
-                    channel_unanswerable = False
-                    for msg in candidates:
-                        # Skip system / self / banner / other-bot (INV-2).
-                        if not self._history_message_is_conversational(msg):
-                            continue
-                        if getattr(getattr(msg, "author", None), "id", None) == getattr(
-                            getattr(self._client, "user", None), "id", None
-                        ):
-                            continue  # our own message (belt-and-suspenders with the filter)
-
-                        msg_id = str(getattr(msg, "id", ""))
-                        # Held by the gateway already (a restart follow-up replayed from the
-                        # spool / a restored /queue item): not in the transcript yet, but not
-                        # missed either. Recovering it would deliver it twice.
-                        if self.platform_message_is_held(msg_id):
-                            skipped_held += 1
-                            continue
-                        session_id = self._resolve_session_id_for_message(msg)
-
-                        # Transcript authority check with the INV-9 answerability
-                        # gate: recover ONLY on a positive "absent" answer.
-                        answered, present = already_taken(self, session_id, msg_id)
-                        if not answered:
-                            # Unanswerable authority: fail toward no-dup — skip THIS channel's recovery
-                            # for the sweep (INV-9). Do not recover anything we cannot confirm is absent.
-                            channel_unanswerable = True
-                            break
-                        if present:
-                            skipped_in_transcript += 1
-                            continue
-                        # Absent from every session ⇒ recover through the normal auth path (D-7).
-
-                        # Re-inject through the FULL normal handler (INV-4): same
-                        # dedup / self / system / bot / allowlist / mention gates
-                        # as a live message. A raised re-inject leaves the message
-                        # absent from the transcript ⇒ recoverable next sweep
-                        # (INV-8); reinject_failed is observability-only.
-                        #
-                        # NOTE this counts ATTEMPTS, not confirmed processings:
-                        # _dispatch_incoming_message can early-return without
-                        # raising (in-process _dedup hit racing a live delivery,
-                        # or an auth/mention gate), so reinject_attempts is an
-                        # upper bound on messages actually queued to
-                        # _handle_message. The transcript authority — not this
-                        # counter — is what guarantees exactly-once.
-                        try:
-                            await self._dispatch_incoming_message(msg)
-                            reinject_attempts += 1
-                        except Exception:
-                            reinject_failed += 1
-                            logger.debug(
-                                "[%s] backfill: re-inject failed for msg %s",
-                                self.name, msg_id, exc_info=True,
-                            )
-
-                    if channel_unanswerable:
-                        unanswerable_channels += 1
-                except Exception:
-                    unread_channels += 1
-                    logger.debug(
-                        "[%s] backfill: channel %s sweep failed (fail-open)",
-                        self.name, channel_id, exc_info=True,
-                    )
-                    continue
-
-            # One content-free summary line (privacy AC-12). WARNING when we
-            # attempted a re-inject or failed one (or hit an unanswerable
-            # authority), else INFO. reinject_attempts is an upper bound (see the
-            # note at the increment) — not a proven-processed count.
-            level = (
-                logging.WARNING
-                if (reinject_attempts or reinject_failed or unanswerable_channels)
-                else logging.INFO
-            )
-            logger.log(
-                level,
-                "[%s] PHASE=restart_backfill channels=%d reinject_attempts=%d "
-                "skipped_in_transcript=%d skipped_held=%d reinject_failed=%d unanswerable_channels=%d",
-                self.name, scanned_channels, reinject_attempts, skipped_in_transcript,
-                skipped_held, reinject_failed, unanswerable_channels,
-            )
-            self._restart_recovery.mark_outage_swept(
-                losses, floor=now - lookback_s,
-                recovered=not (reinject_failed or unanswerable_channels or unread_channels))
+        await restart_backfill_sweep.run(self, now=time.time(), confirm=confirm)
 
     def _history_message_is_conversational(
         self, msg: Any, *, include_other_bots: bool = False

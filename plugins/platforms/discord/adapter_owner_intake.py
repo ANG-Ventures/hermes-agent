@@ -78,6 +78,7 @@ class DiscordOwnerIntakeMixin:
         @client.event
         async def on_connect() -> None:  # a new session: whatever came since the last one is lost
             self.note_intake_gap("new Discord session")
+            self._restart_recovery.open_gaps()  # the restart sweep reads every chat from its last seen message
             self._intake_session_open = True
 
         @client.event
