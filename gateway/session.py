@@ -31,7 +31,7 @@ from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pi
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from hermes_cli.conversations import ConversationStoreUnavailable
-from gateway.session_routing_state import RoutingIndexState
+from gateway.session_routing_state import RoutingIndexState, moved_route
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
@@ -737,13 +737,6 @@ class SessionEntry:
         # Its own copy: ``to_dict`` hands out the live dict, and the loaded row must not change with it.
         object.__setattr__(self, "metadata", dict(self.metadata))
         object.__setattr__(self, "touched", set(touched))
-
-    def moved(self, session_key: str, origin: Optional[SessionSource]) -> "SessionEntry":
-        """This route under another key, with what an outage noted of it, which ``replace`` drops."""
-        entry = replace(self, session_key=session_key, origin=origin)
-        if self.touched is not None:
-            entry.track_changes(*self.touched)
-        return entry
 
     def stop_tracking(self) -> None:
         object.__setattr__(self, "touched", None)
@@ -1912,10 +1905,9 @@ class SessionStore(
             for key in moving:
                 new_key = new_ns + key[len(old_ns):]
                 entry = self._entries.pop(key)
-                origin = entry.origin
-                if origin is not None and getattr(origin, "profile", None) == old:
+                if (origin := entry.origin) is not None and getattr(origin, "profile", None) == old:
                     origin = replace(origin, profile=new)
-                self._entries[new_key] = entry.moved(new_key, origin)
+                self._entries[new_key] = moved_route(entry, new_key, origin)
                 self._state.route_moved_locked(new_key, [key])
             for key in moving_held:  # a held row (platform not registered yet) moves with its profile too
                 new_key = new_ns + key[len(old_ns):]
@@ -2575,7 +2567,7 @@ class SessionStore(
                 origin.thread_id = origin.chat_id
             elif origin and origin.chat_type == "dm":
                 origin.thread_id = origin.prospective_thread_id = None
-            primary = newest.moved(canonical, origin)
+            primary = moved_route(newest, canonical, origin)
             # Preserve the most recently updated pinned entry when the
             # newer, accidentally-created session has no preference.
             for _, entry in aliases:

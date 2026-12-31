@@ -332,7 +332,7 @@ class SessionRecoveryMixin(SessionStoreHost):
             self._record_gateway_session_peer(
                 entry.session_id, session_key, source, display_name=entry.display_name)
             with self._lock:
-                self._state.route_moved_locked(session_key, [self._legacy_slack_session_key(source)])
+                self._state.route_moved_locked(session_key, [self._legacy_slack_session_key(source) or session_key])
         return entry
 
     def _query_recoverable_row(

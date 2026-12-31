@@ -16,6 +16,7 @@ from gateway.mirror import _find_session_id
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_persistence import routing_file_finished, routing_file_key
 from hermes_cli.config_defaults import DEFAULT_CONFIG
+from hermes_constants import get_hermes_home
 from tests.fixtures.storage_holder import raw_holder
 
 
@@ -534,3 +535,118 @@ def test_a_session_found_under_its_old_slack_key_is_one_route(open_store, unread
     assert key != entry.session_key
     assert _after(open_store, store, key, recover).yolo is True
     assert _rows(open_store()) == {key: entry.session_id}
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_a_yolo_on_in_the_file_is_never_believed(open_store, unread, tmp_path, outage):
+    """Not when state.db cannot be read, and not when it was deleted or moved: a new one has no row to say it was
+    revoked. The decoder reads ``yolo_toggle`` before the older ``yolo``, so an ON there counts too."""
+    old = open_store(write_sessions_json=True)
+    key = old.get_or_create_session(_source("1")).session_key
+    old.set_session_yolo(key, True)
+    old.close_all_db_handles()
+    data = json.loads(_file(old).read_text())
+    data[key]["yolo"] = False
+    _file(old).write_text(json.dumps(data))
+    store = open_store()
+    store.set_session_yolo(key, False)
+    store.close_all_db_handles()
+    if not outage:
+        for part in get_hermes_home().glob("state.db*"):
+            part.unlink()
+
+    again = open_store(write_sessions_json=True)
+    recover = unread(again) if outage else None
+    assert _routes(again) == {key: data[key]["session_id"]}
+    assert again._routing_db_loaded is (recover is None)
+    assert again._entries[key].yolo is False
+
+
+def _seed_rows(store, file: dict, rows: dict, *, finished=False) -> None:
+    """*file* as sessions.json and *rows* in state.db, as an earlier run left them."""
+    store.sessions_dir.mkdir(exist_ok=True)
+    _file(store).write_text(json.dumps(file))
+    for key, row in rows.items():  # raw: the write guard refuses two aliases of one chat, an older release did not
+        raw_holder(store._routing_persistence)._execute_write(lambda conn, key=key, row=row: conn.execute(
+            "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, ?)",
+            (store._routing_scope(), key, json.dumps(row), 0.0)))
+    if finished:
+        version = hashlib.sha256(_file(store).read_bytes()).hexdigest()
+        store._routing_persistence.state_meta.set(routing_file_key(store.sessions_dir), version)
+    store.close_all_db_handles()
+
+
+def _row(key: str, source: SessionSource, sid: str, at: datetime, **settings) -> dict:
+    return SessionEntry(session_key=key, session_id=sid, created_at=at, updated_at=at, origin=source,
+                        platform=source.platform, chat_type=source.chat_type, **settings).to_dict()
+
+
+def test_a_name_used_again_in_the_outage_keeps_each_routes_own_row(open_store, unread):
+    """old -> new, other -> old, new -> final: the row under "old" is still the first profile's."""
+    now, keys = datetime.now(), {name: f"agent:{name}:telegram:dm:1" for name in ("old", "other", "final")}
+    file = {keys[name]: _row(keys[name], _source("1"), name, now) for name in ("old", "other")}
+    rows = {keys[name]: _row(keys[name], _source("1"), name, now + timedelta(minutes=later),
+                             reasoning_override={"effort": effort})
+            for name, later, effort in (("old", 2, "high"), ("other", 1, "low"))}
+    _seed_rows(open_store(), file, rows)
+    store = open_store()
+    recover = unread(store)
+    for old, new in (("old", "new"), ("other", "old"), ("new", "final")):
+        assert store.rekey_profile_routing(old, new) == 1
+    recover()
+    want = {keys["final"]: ("old", {"effort": "high"}), keys["old"]: ("other", {"effort": "low"})}
+    assert _routes(store) == {key: sid for key, (sid, _) in want.items()}
+    assert {key: entry.reasoning_override for key, entry in store._entries.items()} == {
+        key: effort for key, (_, effort) in want.items()}
+    assert _rows(store) == _routes(store)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_held_route_renamed_in_the_outage_does_not_come_back(open_store, unread, changed):
+    """Its platform's plugin is not registered and state.db dropped it: only a verdict given here keeps it."""
+    key, new_key = "agent:old:yuanbao:dm:U1", "agent:new:yuanbao:dm:U1"
+    row = _row(key, _source("U1"), "held", datetime.now())
+    row = {**row, "platform": "yuanbao", "origin": {**row["origin"], "platform": "yuanbao", "profile": "old"}}
+    _seed_rows(open_store(), {key: row}, {}, finished=True)
+    store = open_store()
+    recover = unread(store)
+    _routes(store)
+    if changed:
+        store._unparsed_routes[key] = {**store._unparsed_routes[key], "suspended": True}
+    assert store.rekey_profile_routing("old", "new") == 1
+    assert set(store._unparsed_routes) == {new_key}
+    recover()
+    _routes(store)
+    store.flush()
+    assert set(store._unparsed_routes) == set(_rows(store)) == ({new_key} if changed else set())
+
+
+def test_a_held_route_renamed_in_the_outage_keeps_its_durable_settings(open_store, unread):
+    key, new_key = "agent:old:yuanbao:dm:U1", "agent:new:yuanbao:dm:U1"
+    row = _row(key, _source("U1"), "held", datetime.now())
+    row = {**row, "platform": "yuanbao", "origin": {**row["origin"], "platform": "yuanbao", "profile": "old"}}
+    durable = {**row, "reasoning_override": {"effort": "high"}, "origin": {**row["origin"], "chat_name": "newer"}}
+    _seed_rows(open_store(), {key: row}, {key: durable})
+    store = open_store()
+    recover = unread(store)
+    assert store.rekey_profile_routing("old", "new") == 1
+    recover()
+    _routes(store)
+    assert set(store._unparsed_routes) == {new_key}
+    held = store._unparsed_routes[new_key]
+    assert (held["session_key"], held["reasoning_override"]) == (new_key, {"effort": "high"})
+    assert (held["origin"]["profile"], held["origin"]["chat_name"]) == ("new", "newer")
+
+
+def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
+    """10:00+02:00 is earlier than 09:30+00:00, though its text sorts later."""
+    canonical, alias = "agent:main:discord:group:9", "agent:main:discord:channel:9"
+    at = {alias: "2026-12-31T10:00:00+02:00", canonical: "2026-12-31T09:30:00+00:00"}
+    kinds = {alias: "channel", canonical: "group"}
+    rows = {key: _row(key, _discord(kinds[key]), "s", datetime.fromisoformat(at[key]),
+                      reasoning_override={"effort": kinds[key]}) for key in at}
+    _seed_rows(open_store(), {alias: _row(alias, _discord("channel"), "s", datetime.fromisoformat(at[alias]))}, rows)
+    store = open_store()
+    recover = unread(store)
+    assert _routes(store) == {canonical: "s"}
+    assert _after(open_store, store, canonical, recover).reasoning_override == {"effort": "group"}

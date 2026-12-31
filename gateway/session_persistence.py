@@ -1107,7 +1107,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         retired_ids.clear()
         state.routing_db_loaded = True
         state.routing_fallback_baseline = None
-        state.outage_moves.clear()
+        state.forget_moves_locked()
         # Snapshots numbered up to here were taken before these rows were merged in.
         state.db_replace_floor = state.routing_generation
         return True
@@ -1122,7 +1122,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             for entry in entries.values():
                 entry.track_changes()
         else:
-            self._state.outage_moves.clear()
+            self._state.forget_moves_locked()
 
     def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
         """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
@@ -1336,13 +1336,13 @@ class SessionPersistenceMixin(SessionStoreHost):
     ) -> int:
         """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
         mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
-        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON then reads
-        as OFF: the file may be older than the OFF that revoked it, also with ``write_sessions_json`` on, which
+        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
+        always reads as OFF: the file may be older than the OFF that revoked it, and a state.db that cannot be
+        read, or that was deleted and made new, cannot say so. ``write_sessions_json`` proves nothing here: it
         may have been off until this start."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
-        may_be_stale = not db_loaded and not self._routing_file_is_only_copy
         if not sessions_file.exists():
             return retired
         try:
@@ -1363,7 +1363,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         "Skipping invalid session entry %r: expected dict, got %s", key,
                         type(entry_data).__name__)
                     continue
-                if may_be_stale and entry_data.get("yolo"):
+                if entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence

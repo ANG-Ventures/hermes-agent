@@ -1283,6 +1283,11 @@ no longer kept up to date unless you set
 It only ever contains gateway/messaging entries, so if you run a messaging
 platform you'll see only those (e.g. `agent:main:whatsapp:dm:...`).
 
+A `/yolo` that is on in this file is never restored from it, whatever
+`gateway.write_sessions_json` says: the file may be older than the `/yolo` that
+turned it off. After a start that could not read `state.db`, `/yolo` is off until
+`state.db` answers; if `state.db` was deleted or moved, send `/yolo` again.
+
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,
 which holds **every** session (CLI, TUI, and gateway). The `/save` snapshots
