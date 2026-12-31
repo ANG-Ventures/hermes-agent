@@ -260,6 +260,28 @@ def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog
         assert not kb._ruled_since_block(conn, before)
 
 
+@pytest.mark.parametrize("outage", ["gone", "broken"])
+def test_an_unproven_answer_written_while_the_config_is_out_never_counts(home, outage):
+    """Prism 4ec11789ed44: the switch reads off then, and with no stamp the comment read as one from before it."""
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        def answered(**how):
+            tid = kb.create_task(conn, title="ask", assignee="coder")
+            assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
+            kb.add_comment(conn, tid, "default", "APOLLO RULED: A", **how)
+            return tid
+
+        config = home / "config.yaml"
+        written = config.read_text()
+        config.unlink() if outage == "gone" else config.write_text("records: [")
+        during = answered(unproven_author=True)
+        rec.switch(home, actors="off")
+        before = answered(unproven_author=True)  # switched off on purpose: the label is still the rule
+        config.write_text(written)
+        assert not kb._ruled_since_block(conn, during) and policy.find_ruled_parent(conn, [during]) is None
+        assert kb._ruled_since_block(conn, before)
+
+
 def test_an_imported_board_brings_no_ruling(home):
     from hermes_cli import kanban_transfer as transfer
 

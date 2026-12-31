@@ -1819,6 +1819,8 @@ def _build_skills_system_prompt_inner(
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
         tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
         get_skill_desc_limit(), hide_redirects, wording,
+        # The one ``environments:`` verdict that can change while the process runs (config.yaml, or who asks).
+        skill_matches_environment({"environments": ["kanban"]}),
     )
     # An app-gated skill (``requires_apps``) is re-evaluated on every build: app presence is a host fact
     # that changes without any skill file changing, so its entry is never served from the cache.

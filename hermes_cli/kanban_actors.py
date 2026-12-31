@@ -279,17 +279,22 @@ def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref
 
 
 def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_job=None, proof=None,
-                  task_id=None, session_ref=None, send_back=False, held_run=None):
+                  task_id=None, session_ref=None, send_back=False, held_run=None, unproven=False):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
+
+    ``unproven``: the caller knows that nothing proves the author. That is kept also while the config cannot be read:
+    with no stamp the comment would later count as one from before the switch.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
     write past commit would expose unstamped comments and outlive a rolled-back probe.
     """
     mode = record_switch.mode("actors")
-    if mode == "off":
+    if mode == "off" and not (unproven and record_switch.unread()):
         return
     try:
         actor = resolve(author)
+        if unproven:
+            proof = "none"
         # The CLI also associates human comments with a claimed review run.
         # Keep that link on the row without mistaking it for a worker.
         if send_back:

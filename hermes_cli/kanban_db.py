@@ -9747,7 +9747,7 @@ def _add_comment_txn(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
         _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id,
                               task_id=task_id, session_ref=session_ref,
-                              proof="none" if unproven_author else None,
+                              unproven=unproven_author,
                               grant_id=grant_id, cron_job=receipt[0] if receipt else None)
         _append_event(
             conn,
