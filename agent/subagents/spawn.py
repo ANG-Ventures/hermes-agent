@@ -4284,14 +4284,14 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
         "override_service_tier": creds.get("service_tier"),
         "explicit_tier_overrides": creds.get("explicit_tier_overrides"),
         "override_max_tokens": creds.get("max_output_tokens"),
-        "routing_cfg": routing_cfg, "fallback_reason": creds.get("fallback_reason"),
+        "routing_cfg": routing_cfg,
     }
 
 
 def _route_overrides(route: Any) -> dict[str, Any]:
-    """``_build_child_agent`` kwargs for one task route (``agent.subagents.routes.TaskRoute``)."""
+    """``_build_child_preserving_parent_tools`` kwargs for one task route (``agent.subagents.routes.TaskRoute``)."""
     return {
-        **_credential_overrides(route.creds, route.routing_cfg),
+        **_credential_overrides(route.creds, route.routing_cfg), "fallback_reason": route.creds.get("fallback_reason"),
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
         "route_instructions": getattr(route, "instructions", None), "route_toolsets": getattr(route, "toolsets", None),
     }
