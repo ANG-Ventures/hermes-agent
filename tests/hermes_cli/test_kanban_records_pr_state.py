@@ -623,7 +623,7 @@ def test_a_ledger_hold_keeps_its_session_event_and_head(home, monkeypatch):
 def test_a_replay_brings_a_missed_lift_and_never_drops_an_open_hold(home):
     path = home / 'batch.json'
     base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
-    old, new = dict(base, session='old'), dict(base, session='new')
+    old, new = (dict(base, session=name, until='', set_head='') for name in ('old', 'new'))
 
     def lift(at, head):
         return dict(lifted_at=at, lifted_head=head, lifted_by='apollo')
@@ -639,8 +639,33 @@ def test_a_replay_brings_a_missed_lift_and_never_drops_an_open_hold(home):
     assert replay(dict(new, **lift(129, B))) == [[], ['old', 'new']]   # an older lift changes nothing
     assert replay(dict(new, **lift(131, B))) == [['new'], ['old']]
     assert replay(dict(new, **lift(124, None)), dict(old, **lift(124, None))) == [[], []]
+    assert replay(dict(new, **lift(140, A))) == [[], []]   # lifted for every head: stays so
     path.write_text(json.dumps([dict(base, number=12, lifted_at=124, lifted_by='apollo')]))
     assert cli('hold', 'set', '--batch', str(path)) != 0   # every head has to be said
+
+
+def test_a_replay_takes_a_row_that_knows_less_only_when_no_other_hold_can_be_meant(home):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+    lifted = dict(base, lifted_at=124, lifted_head=A, lifted_by='apollo')
+
+    def replay(*rows, number=11):
+        path.write_text(json.dumps([dict(row, number=number) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        return [[h.session for h in state.active_holds(REPO, number, head, approval_kind='owner')] for head in (A, B)]
+    # the row that has this lift is meant, not the open one that knows more
+    assert replay(lifted) == [[], [None]] and replay(lifted, dict(base, session='new')) == [['new'], [None, 'new']]
+    for _ in range(2):
+        assert replay(lifted) == [['new'], [None, 'new']]
+    # a lift of the board, then the one hold there is, replayed with more said
+    assert replay(base, number=12) == [[None], [None]]
+    assert cli('hold', 'lift', f'{REPO}#12', '--every-head') == 0
+    assert replay(dict(base, session='own'), number=12) == [[], []]
+    # two open rows, a lift that names neither: both stay
+    assert replay(dict(base, session='a'), dict(base, session='b'), number=13) == [['a', 'b']] * 2
+    for _ in range(2):
+        assert replay(lifted, number=13)[0] == ['a', 'b']
 
 
 @pytest.mark.parametrize('lifted_before', [False, True])
