@@ -754,13 +754,15 @@ def _undotted(name: str) -> str:
 
 def _answers_for(new: str, old: str) -> bool:
     """Row key ``new`` names the model of row key ``old``: a shared bare name, and the same vendor, none in ``new``,
-    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``."""
+    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``.
+    ``nvidia/`` left on by :func:`_row_model` is a Nemotron's vendor, which no provider's rule adds to
+    ``llama-3.1-nemotron-70b-instruct``."""
     (vendor, bares), (old_vendor, old_bares) = _row_model(new), _row_model(old)
     shared = bares & old_bares
     if not shared or vendor in ("", old_vendor):
         return bool(shared)
-    return not old_vendor and any(
-        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None))
+    return not old_vendor and (vendor == "nvidia/" or any(
+        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None)))
 
 
 def _row_model(key: str) -> tuple[str, frozenset[str]]:
