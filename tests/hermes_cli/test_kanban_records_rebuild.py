@@ -780,3 +780,53 @@ def test_a_restored_named_board_lists_its_links(board, tmp_path, monkeypatch, na
         assert db.execute('SELECT kind FROM close_conditions').fetchall() == [('merge',)]
     assert result.as_dict()['links_not_restored'] == ([(tid, line)] if name else [])
     assert (line in str(result)) == bool(name)
+
+
+def test_undo_keeps_a_base_declared_on_a_rebuilt_row(board, monkeypatch):
+    from hermes_cli import kanban_records_prs as prs
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, own_prs=[PR])
+    assert rebuild('--apply') == 0
+    run = c.execute('SELECT run_id FROM card_prs').fetchone()[0]
+    prs._correct(c, tid, kanban_open_pr.extract_pr_refs(PR)[0], 'implements', 'staging', 'apollo', 'operator', None)
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT role,source,base_ref,run_id FROM card_prs')] == [
+        ('implements', 'verb', 'staging', run)]
+
+
+@pytest.mark.parametrize('rebuilt', [False, True])
+def test_undo_keeps_what_a_journal_restore_put_back(board, rebuilt):
+    from hermes_cli.kanban_records_rebuild import restored
+    c, tid = board
+    post(c, tid, stamp(hold=True) + '\nmerge-hold: wait\nCHANGES REQUESTED\nOPERATOR OVERRIDE: round cap\nclose-on: merged')
+    restored(c, c.execute('SELECT max(id) FROM task_comments').fetchone()[0])
+    tables = ('card_prs', 'pr_holds', 'pr_verdicts', 'decisions', 'close_conditions')
+
+    def rows():
+        # ``seq`` counts the writes of a close condition, also those that change nothing.
+        return {t: [{**dict(r), 'seq': 0} for r in c.execute(f'SELECT * FROM {t} ORDER BY 1')] for t in tables}
+    before = rows()
+    assert all(before.values())
+    if rebuilt:
+        post(c, tid, 'CHANGES REQUESTED\nOPERATOR OVERRIDE: round cap')
+        assert rebuild('--apply') == 0
+        assert len(rows()['decisions']) == 2
+    assert rebuild('--undo', '--apply') == 0
+    assert rows() == before
+
+
+def test_a_pr_the_card_was_parked_back_onto_gets_an_active_row_again(board, monkeypatch):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    ran(c, tid, own_prs=[OLD])
+    ran(c, tid, at=5, own_prs=[PR])
+    event(c, tid, 'routed_pr_superseded', 5, targets=[dict(closed=OLD, successor=PR)])
+    assert rebuild('--apply') == 0
+    first = [(12, 'implements', 'rebuilt', 'superseded'), (11, 'implements', 'rebuilt', None)]
+    assert links(c) == first
+    event(c, tid, 'routed_pr_superseded', 9, targets=[dict(closed=PR, successor=OLD)])
+    ran(c, tid, at=9, own_prs=[OLD])
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert links(c) == [first[0], (11, 'implements', 'rebuilt', 'superseded'), (12, 'implements', 'rebuilt', None)]

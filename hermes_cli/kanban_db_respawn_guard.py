@@ -369,7 +369,7 @@ def check_respawn_guard(
     #    one-shot continuation. Both are consumed by the next spawn.
     from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs, record_switch
 
-    mode, owned, linked_at = _row_prs(conn, task_id, record_switch.mode("prs"))
+    mode, owned, linked = _row_prs(conn, task_id, record_switch.mode("prs"))
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
     owned_comment_id = 0
@@ -413,8 +413,7 @@ def check_respawn_guard(
     if pr_urls:
         if mode == "on":
             resume = _kb._unused_operator_intent_after_pr(conn, task_id, (owned_comment_id, newest_pr_comment_at))
-            newest_pr_comment_at = newest_pr_comment_at or max(
-                (run.started_at for run in _kb.list_runs(conn, task_id) if run.started_at <= linked_at), default=0)
+            newest_pr_comment_at = newest_pr_comment_at or _linking_run_at(conn, task_id, linked)
         else:
             resume = _kb._unused_operator_intent_after_pr(conn, task_id)
         if resume:
@@ -539,22 +538,30 @@ def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional
     return _kb._lossy_text(stamp) if latest_run["outcome"] in _STAMPING_OUTCOMES else None
 
 
-def _row_prs(conn: sqlite3.Connection, task_id: str, mode: str) -> tuple[str, dict, int]:
-    """``(mode, {PR: url}, newest link time)`` of the PRs the card's rows say it implements. A correction's time is
-    not a link time: nobody pushed anything then. Shadow without readable rows has nothing to compare, so it is off."""
+def _row_prs(conn: sqlite3.Connection, task_id: str, mode: str) -> tuple[str, dict, list]:
+    """``(mode, {PR: url}, [(run, link time)])`` of the PRs the card's rows say it implements. A correction's time
+    is 0, not a link time: nobody pushed anything then. Shadow without readable rows has nothing to compare, so it is off."""
     from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs
 
     if mode == "off":
-        return mode, {}, 0
+        return mode, {}, []
     try:
         links = [link for link in prs.prs_for_card(task_id, conn=conn) if link.role == prs.IMPLEMENTS]
     except prs.rec.RecordsUnreadable as exc:
         if mode == "on":
             raise
         op.shadow_unread("respawn", exc)
-        return "off", {}, 0
+        return "off", {}, []
     return (mode, {(link.repo, link.number): f"https://github.com/{link.repo}/pull/{link.number}" for link in links},
-            max((link.created_at for link in links if link.source != "verb"), default=0))
+            [(link.run_id, link.created_at if link.source != "verb" else 0) for link in links])
+
+
+def _linking_run_at(conn: sqlite3.Connection, task_id: str, linked: list) -> int:
+    """Start of the newest run that led to one of the ``linked`` PRs: the run the link names, else the last one
+    before it."""
+    runs = {run.id: run.started_at for run in _kb.list_runs(conn, task_id)}
+    return max((runs.get(run_id) or max((t for t in runs.values() if t <= at), default=0) for run_id, at in linked),
+               default=0)
 
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,

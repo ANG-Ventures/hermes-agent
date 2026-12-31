@@ -279,6 +279,9 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         got = (role, None)
     else:
         got = _link(conn, task_id, ref, role=role, source="verb", run_id=run_id)
+    # A rebuilt row said again by hand is the correction's from here on, so undoing the rebuild leaves it.
+    conn.execute("UPDATE card_prs SET source = 'verb' WHERE task_id = ? AND repo = ? AND number = ? "
+                 "AND ended_at IS NULL AND source = 'rebuilt'", (task_id, repo, number))
     if base:
         conn.execute("UPDATE card_prs SET base_ref = ? WHERE task_id = ? AND repo = ? AND number = ? "
                      "AND ended_at IS NULL", (base, task_id, repo, number))

@@ -220,6 +220,25 @@ def test_a_pr_known_only_by_its_row_is_dated_by_the_run_that_led_to_it(board, se
     assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=OPEN) == answer
 
 
+def test_a_link_that_names_its_run_is_dated_by_that_run(board):
+    c, _ = board
+    tid, now = card(c, (OWN, "implements", "handback")), int(time.time())
+    c.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, current_run_id=NULL WHERE id=?", (tid,))
+    opened = c.execute("SELECT id FROM task_runs").fetchone()[0]
+    c.execute("UPDATE task_runs SET started_at=?", (now - 300,))
+    c.execute("INSERT INTO task_runs(task_id,profile,status,started_at,ended_at) VALUES(?,'worker','failed',?,?)",
+              (tid, now - 150, now - 149))   # after the send-back, and it did nothing
+    for ago, kind in ((200, "changes_requested"), (150, "spawned")):
+        kb._append_event(c, tid, kind, {})
+        c.execute("UPDATE task_events SET created_at=? WHERE id=last_insert_rowid()", (now - ago,))
+    c.execute("UPDATE card_prs SET created_at=?", (now - 100,))
+    c.commit()
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=OPEN) == "active_pr"
+    c.execute("UPDATE card_prs SET run_id=?", (opened,))
+    c.commit()
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=OPEN) is None
+
+
 def test_the_guard_keeps_the_spelling_and_its_readers_fold_it(board, monkeypatch):
     from gateway.kanban_watchers import _GuardStuckNotifier
     from hermes_cli import kanban_held_pr_wake as held

@@ -99,6 +99,8 @@ def _author(c, row):
 # Beside the tables, like review_assignments: older readers build their objects from SELECT *.
 _UNDO_SQL = ('CREATE TABLE IF NOT EXISTS records_rebuilt(tab TEXT NOT NULL, row_id INTEGER NOT NULL, was TEXT, '
              'wrote TEXT, PRIMARY KEY(tab, row_id))')
+# A journal restore gives its rows the proof 'rebuilt' too, so the proof alone does not make a row the rebuild's.
+_PROOF = {'decisions': 'proof', 'pr_verdicts': 'proof', 'close_conditions': 'proof', 'pr_holds': 'set_proof'}
 _BATCH_S, _PAUSE_S = 0.02, 0.01   # one batch holds the write lock this long, then others get a turn
 
 
@@ -120,6 +122,16 @@ def _batches(c, steps, apply):
 
 def _note(c, tab, row_id):
     c.execute('INSERT OR IGNORE INTO records_rebuilt(tab,row_id) VALUES(?,?)', (tab, row_id))
+
+
+@contextmanager
+def _noting(c):
+    """Note the ``_PROOF`` rows added inside; the caller's transaction keeps other writers out."""
+    last = {t: c.execute(f'SELECT coalesce(max(rowid),0) FROM {t}').fetchone()[0] for t in _PROOF}
+    yield
+    for table, proof in _PROOF.items():
+        c.execute(f"INSERT OR IGNORE INTO records_rebuilt(tab,row_id) SELECT '{table}',rowid FROM {table} "
+                  f"WHERE rowid>? AND {proof}='rebuilt'", (last[table],))
 
 
 def _change(c, was, **new):
@@ -162,9 +174,8 @@ def _undo(c, links):
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
     yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')}")
-    yield from _delete(c, 'pr_holds', "set_proof='rebuilt'")
-    for table in ('decisions', 'pr_verdicts', 'close_conditions'):
-        yield from _delete(c, table, "proof='rebuilt'")
+    for table, proof in _PROOF.items():
+        yield from _delete(c, table, f"{proof}='rebuilt' AND rowid {noted(table)}")
     # A cycle that live work ended, or posted a verdict in, is live history by now.
     c.execute("DELETE FROM review_cycles WHERE id IN (SELECT row_id FROM records_rebuilt WHERE tab='review_cycles') "
               'AND closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM pr_verdicts v WHERE v.cycle_id=review_cycles.id) '
@@ -240,8 +251,14 @@ def _own(c, scope):
 
 def _known(c, tid, key, *, sure=False):
     """The card's row for the PR needs no rebuild. ``sure``: nor will it when another card's row has ended meanwhile."""
-    row = c.execute('SELECT role,source,ended_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
+    row = c.execute('SELECT role,source,ended_at,end_reason FROM card_prs WHERE task_id=? AND repo=? AND number=? '
                     'ORDER BY ended_at IS NULL DESC,id DESC LIMIT 1', (tid, *key)).fetchone()
+    if row and row[3] == 'superseded':
+        # A later park can route the card back onto the PR, reopened: the ended row stays, and it needs an active one.
+        successors = {}
+        kanban_superseded_open.superseded_prs(c, tid, successors=successors)
+        if f'{key[0]}#{key[1]}' in successors:
+            return None
     return row and not (row[0] == prs.WORKS_ON and row[1] in ('stamp', 'rebuilt') and row[2] is None
                         and (sure or not prs._implementer(c, *key)))
 
@@ -443,7 +460,7 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
         if 'card_prs' in tables and 'review_coverage:' in body:
             last = _last(c, 'card_prs')
             prs.record_comment(c, tid, body, run_id=run)
-            c.execute('UPDATE card_prs SET source=?,created_at=? WHERE id>?', ('stamp' if copy else 'rebuilt', at, last))
+            c.execute('UPDATE card_prs SET source=?,created_at=? WHERE id>?', ('stamp' if copy or journal else 'rebuilt', at, last))
         if 'pr_verdicts' in tables and 'review_cycles' in tables:
             said = reviews.read_comment(by, body, run_id=run, grant_id=grant)
             _verdicts(c, row, said, copy, opened)
@@ -539,11 +556,13 @@ def _fill(c, scope, states, copy, local, apply):
         for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)).fetchall():
             yield
             row = dict(comment)
-            _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
+            with _noting(c):
+                _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
             if 'review_coverage:' in row['body'] or 'merge-hold:' in row['body'].lower():
                 holds.append(row)
         if holds:
-            _project_holds(c, tid, holds, copy)
+            with _noting(c):
+                _project_holds(c, tid, holds, copy)
 
     parked = [r[0] for r in c.execute("SELECT DISTINCT e.task_id FROM task_events e JOIN tasks t ON t.id=e.task_id "
                                       f"WHERE e.kind='routed_pr_superseded' AND {scope}")]
