@@ -1785,7 +1785,7 @@ def _warn_kill_switch_refused(exc: Exception) -> None:
 
 
 def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
-    """Load all jobs from storage. ``_reread``: this load already starts over (``_show_records``)."""
+    """Load all jobs from storage. ``_reread``: this load already starts over on a replaced file."""
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
@@ -1945,11 +1945,14 @@ def load_jobs(*, _reread: bool = False) -> list[dict[str, Any]]:
         # Keep the shrink-merge (a degraded-lock sibling's create may have landed since the read)
         # unless disk is STILL a shape the merge would refuse: a sibling may have rewritten it.
         try:
-            _persist_repair(jobs, file_jobs, read_stamp, repair,
-                            replace=unmergeable and _peek_jobs_unlocked() is None)
+            replaced = _persist_repair(jobs, file_jobs, read_stamp, repair,
+                                       replace=unmergeable and _peek_jobs_unlocked() is None)
             pre_read_stamp = None
         except OSError as exc:  # repaired in memory; the next load retries the persist
             store_health.note_unwritable(exc, f"jobs.json repair ({repair}) not persisted", "load")
+        else:
+            if replaced and not _reread:  # as above
+                return load_jobs(_reread=True)
     _record_load_stamp(pre_read_stamp)
     _record_load_baseline(jobs)
     return jobs
@@ -2292,13 +2295,14 @@ def _parsed_mirror_job_ids(path: Path, stamp) -> tuple[set[str], bool]:
     return ids, isinstance(data, dict) and isinstance(listed, list)
 
 
-def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) -> None:
+def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) -> bool:
     """Write load_jobs' repair (caller holds ``_jobs_lock``). With records on, jobs.json gets its OWN
-    readable jobs back (*file_jobs*, those a record hides included); no record changes."""
+    readable jobs back (*file_jobs*, those a record hides included); no record changes. True, nothing
+    written: another file took the place of the one read, and the next load judges it."""
     if _record_mode() == "0" and _stored_records("0") is None:
         save_jobs(jobs, replace=replace, prune_runtime=False)  # a repair never deletes rows (see save_jobs)
     elif _jobs_file_stamp(_current_cron_store().jobs_file) != read_stamp:
-        return  # rewritten since the read: the next load judges the new file
+        return True
     else:
         rows = _rs.read_all(_current_cron_store().cron_dir)
         # A removed job's runtime went with it: neither its file entry nor the mirror may bring the row back.
@@ -2312,8 +2316,9 @@ def _persist_repair(jobs, file_jobs, read_stamp, repair: str, *, replace: bool) 
             overlay=_strip_runtime_list if _rs.definitions_only() else lambda payload: [
                 _rs.overlay_row(j, rows[str(j.get("id"))]) if str(j.get("id")) in rows else j for j in payload])
         if not wrote:
-            return
+            return True
     logger.warning("Auto-repaired jobs.json (%s)", repair)
+    return False
 
 
 def _replace_with_records(jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]],

@@ -1516,6 +1516,18 @@ def test_file_replaced_during_the_fold_of_a_mirror_flush_drops_the_omitted_job(l
     assert _file(live).keys() == {J} and not _file(live)[J]["enabled"] and _due(live) == set()
 
 
+@pytest.mark.parametrize("step", ["_show_records", "_stage_jobs_payload"])
+def test_file_replaced_during_the_repair_of_a_mirror_flush_drops_the_omitted_job(live, monkeypatch, step):
+    """b7225c81d0c8: the same for a load whose repair met the new file, before or while it staged."""
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "0")
+    _mode(monkeypatch, "both")
+    rs.write_rows(live.parent, {J: {"last_status": "ok"}})
+    live.write_text(json.dumps([_definition(J), _definition(K)]))
+    _replace_after(monkeypatch, step, live, _definition(J, prompt="newer"))
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert _file(live).keys() == {J} and _file(live)[J]["prompt"] == "newer" and _due(live) == {J}
+
+
 def test_file_replaced_during_a_clear_or_a_repair_is_not_overwritten(live, monkeypatch):
     cj.save_jobs([*cj.load_jobs(), _definition(K)])
     cj.remove_job(K)
