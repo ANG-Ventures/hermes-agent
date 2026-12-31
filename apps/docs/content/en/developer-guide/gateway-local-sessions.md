@@ -18,7 +18,8 @@ A server-authenticated identity with `session:create` can call:
 The result preserves `session_id`, `stored_session_id`, `messages`, `message_count`, and
 `info`, and includes the authority's normal resume snapshot fields. `info` carries the banner
 inventory (`tools`, `skills`, `mcp_servers`, version, branch) when it is ready within 10 seconds, and
-never for the finite sources `oneshot` and `tool`: read `session.info` for it. Both session IDs are
+never for the finite sources `oneshot` and `tool`: read `session.info` for it,
+which waits up to 25 seconds and then also answers without it. Both session IDs are
 the same stable persisted **logical** ID. Compression and reset may rotate the private
 physical transcript target without changing either client ID. Creation is lazy with respect
 to the agent, but reserves the real

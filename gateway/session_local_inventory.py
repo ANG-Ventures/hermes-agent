@@ -147,6 +147,9 @@ _FRESH_INVENTORY_TTL_S = 30.0  # matches tools.registry._CHECK_FN_TTL_SECONDS fo
 # Longest a create or resume waits for a cold inventory: clients give up on the whole request at 30 s
 # (``DEFAULT_RPC_TIMEOUT``), and a build on a busy gateway has taken 50 to 78 s. The build goes on for the next open.
 _INVENTORY_ANSWER_S = 10.0
+# The same limit for a ``session.info`` read, which came for these fields: as long as its client still listens. It
+# holds the socket's serial lane (``tui_gateway/ws.py``), so a longer wait only delays the prompt behind it.
+_INVENTORY_READ_S = 25.0
 _RECONNECT_INVENTORY_TTL_S = 300.0  # bounded reuse window for live same-epoch WS reconnects (#165070)
 
 
@@ -365,9 +368,9 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
     inventory for the longer reconnect window (#165070). *resume*: never wait on a rebuild when an
-    expired inventory for the same key exists (#166279), and answer without the inventory fields when
-    a first build outlasts ``_INVENTORY_ANSWER_S``. *inventory* false: the client draws no banner, so
-    nothing is built for it.
+    expired inventory for the same key exists (#166279). A build that outlasts ``_INVENTORY_ANSWER_S``
+    (*resume*) or ``_INVENTORY_READ_S`` is answered without the inventory fields. *inventory* false: the
+    client draws no banner, so nothing is built for it.
 
     A delete or prune can retire *ref* between the caller's ``authorize`` and the off-loop read; that
     answers ``not_found`` (a ``KeyError`` here would escape the RPC)."""
@@ -396,11 +399,12 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
     build = _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s, serve_stale=resume)
+    limit_s = _INVENTORY_ANSWER_S if resume else _INVENTORY_READ_S
     try:
-        fields, from_cache = await asyncio.wait_for(build, _INVENTORY_ANSWER_S if resume else None)
+        fields, from_cache = await asyncio.wait_for(build, limit_s)
     except TimeoutError:
         logger.warning('session inventory for %s not ready after %.0fs: answering without it',
-                       ref.session_id, _INVENTORY_ANSWER_S)
+                       ref.session_id, limit_s)
         return info
     if from_cache:
         fields.update(await asyncio.to_thread(volatile_inventory, cwd))
