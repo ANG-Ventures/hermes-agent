@@ -503,19 +503,22 @@ def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
 
 
 def _stated_reset_at(row: Dict[str, Any]) -> Optional[float]:
-    """When the provider or relay said the limit resets, else None. A Retry-After counts only on a
-    quota refusal; on any other failure it paces retries."""
+    """When the provider or relay said the limit resets, else None. A Retry-After counts only where the
+    relay sends its own reset in it; everywhere else it paces retries. A reset beside a failure that is
+    no limit (an overload that also carries rate-limit headers) says nothing about the return."""
     ts = float(row.get("ts") or time.time())
     quota = row.get("trigger_class") in _QUOTA_CLASSES
-    after = row.get("next_seat_in_s") or row.get("stated_reset_s")
-    if not after and (quota or row.get("pin_refusal") in _RESET_PIN_REFUSALS):
+    stated = not row.get("reset_is_retry_hint") and (
+        quota or row.get("trigger_class") == "rate_upstream" or row.get("http_status") in (402, 429))
+    after = row.get("next_seat_in_s") or (row.get("stated_reset_s") if stated else None)
+    if not after and (row.get("relay_states_reset") or row.get("pin_refusal") in _RESET_PIN_REFUSALS):
         after = row.get("retry_after_s")
     if after:
         return ts + float(after)
     allowance = row.get("fable_allowance")
     if quota and isinstance(allowance, dict) and allowance.get("earliest_reset"):
         return float(allowance["earliest_reset"])
-    reset = row.get("quota_reset_at")
+    reset = row.get("quota_reset_at") if stated else None
     return float(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else None
 
 
@@ -536,7 +539,12 @@ def _return_words(away: Any, now: float) -> str:
     return f"its limit resets {clock}" if at == away["reset_at"] else f"next try after {clock}"
 
 
+def away_reason_text(away: Any, now: float) -> str:
+    """``<why>; next try after Thu 14:32 PST``."""
+    why = (away.get("why") if isinstance(away, dict) else None) or "the reason was not recorded"
+    return f"{why}; {_return_words(away, now)}"
+
+
 def away_line(live: str, expected: str, away: Any, now: float, *, still: bool = False) -> str:
     """``⚠️ replying on B, not A — <why>; next try after Thu 14:32 PST``."""
-    why = (away.get("why") if isinstance(away, dict) else None) or "the reason was not recorded"
-    return f"⚠️ {'still ' if still else ''}replying on {live}, not {expected} — {why}; {_return_words(away, now)}"
+    return f"⚠️ {'still ' if still else ''}replying on {live}, not {expected} — {away_reason_text(away, now)}"

@@ -556,9 +556,14 @@ def _notice_times(agent: Any, plan: FailoverPlan, cooldown_s: Optional[float],
     from agent.retry_utils import parse_retry_after_seconds
 
     out: Dict[str, Any] = {}
-    after = parse_retry_after_seconds((_pending(agent).get("headers") or {}).get("retry-after"))
+    pending = _pending(agent)
+    headers = pending.get("headers") or {}
+    after = parse_retry_after_seconds(headers.get("retry-after"))
     if after:
         out["retry_after_s"] = after
+        # On its own quota classes the relay's Retry-After IS the reset (claude-pool spec D2).
+        out["relay_states_reset"] = headers.get("x-relay-error-class") in fp.RELAY_QUOTA_CLASSES
+    out["reset_is_retry_hint"] = bool(pending.get("reset_is_retry_hint"))
     if plan.stated_reset_s:
         out["stated_reset_s"] = plan.stated_reset_s
     retry_at = max(time.time() + cooldown_s if cooldown_s else 0.0, sticky_until or 0.0)

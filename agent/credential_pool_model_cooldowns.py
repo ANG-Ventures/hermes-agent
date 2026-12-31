@@ -48,6 +48,7 @@ def record_plan_window(context: dict[str, Any], headers: Any) -> None:
     if reset_at is not None and (
             "reset_at" not in context or (claim in ACCOUNT_WIDE_PLAN_WINDOWS and reset_at > time.time())):
         context["reset_at"] = reset_at
+        context.pop("reset_is_retry_hint", None)  # the window's own reset replaced a Retry-After
 
 
 def account_window_spent(error_context: Optional[dict[str, Any]]) -> bool:

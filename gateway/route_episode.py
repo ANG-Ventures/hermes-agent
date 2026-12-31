@@ -44,7 +44,7 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         from gateway.session_cli_turn import turn_selects_route
         agent = (ctx.agent_holder or [None])[0]
         _, pin = store.lookup_chat_model_pin(ctx.source)  # ty: ignore[missing-union-attribute]  # checked store
-        if pin and not chat_pin_is_own(agent, pin, store.get_chat_model_pin(ctx.session_key)[1]):
+        if pin and not chat_pin_is_own(agent, pin, store.get_chat_model_pin(ctx.session_key)[1]):  # ty: ignore[missing-union-attribute]  # checked store
             # Another session's reply in a pinned chat: one line per reply, wakes included.
             notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"))
             if notice:
@@ -55,9 +55,30 @@ def announce_served_route(turn: Any, model: Any, provider: Any, result: dict, fi
         if agent is None or machinery or result.get("failed") or turn_selects_route(turn):
             return
         _Episode(turn, store, agent, pin or _own_route(agent), pinned=bool(pin)).step(
-            {"provider": provider, "model": model})
+            {"provider": provider, "model": model, "requested_provider": getattr(agent, "requested_provider", None),
+             "base_url": getattr(agent, "base_url", None)})
     except Exception:
         logger.warning("route episode announcement failed", exc_info=True)
+
+
+def pre_agent_notice_sent(agent: Any, fut: Any) -> None:
+    """The "A unavailable; using B" line went out, so an episode need not tell that departure again. A
+    send the platform refuses (``fut``; None for a local viewer) takes that back."""
+    if agent is None:
+        return
+
+    def _settle(sent: Any) -> None:
+        agent._pre_agent_notice_told = (not sent.cancelled() and sent.exception() is None
+                                        and bool(getattr(sent.result(), "success", False)))
+
+    agent._pre_agent_notice_told = True
+    if fut is not None:
+        fut.add_done_callback(_settle)
+
+
+def is_departure_line(text: str) -> bool:
+    """One of this module's ⚠️ lines (``away_line``), not the per-hop 🔄 or the cross-session pin line."""
+    return text.startswith(("⚠️ replying on ", "⚠️ still replying on ")) and ", not " in text
 
 
 def _enabled(user_config: Any) -> bool:
@@ -71,27 +92,58 @@ def _pre_agent(agent: Any) -> bool:
 
 
 def _own_route(agent: Any) -> dict:
-    """The session's primary; an agent built on a sign-in fallback stands in for another one."""
+    """The session's primary; an agent built on a resolution-time fallback stands in for another one."""
     route = getattr(agent, "_pre_agent_primary_route" if _pre_agent(agent) else "_primary_runtime", None)
-    return route if isinstance(route, dict) else {}
+    if not isinstance(route, dict):
+        return {}
+    if _pre_agent(agent) and str(route.get("provider") or "auto").strip().lower() == "auto":
+        # The config names no provider: the one the resolver had picked when it failed.
+        return {**route, "provider": (getattr(agent, "_pre_agent_away", None) or {}).get("provider") or None}
+    return route
+
+
+def _provider_id(route: dict) -> str:
+    """The provider a route resolves to, whatever its spelling: an alias (``claude``) is its provider, and a
+    named custom entry's ``custom`` runtime is that entry."""
+    from hermes_cli.auth import AuthError, resolve_provider
+    from hermes_cli.runtime_provider_custom import session_provider_identity
+    name = session_provider_identity(route.get("provider"), route.get("requested_provider"), route.get("base_url"),
+                                     route.get("model")).lower()
+    if name in ("", "auto"):
+        return ""
+    try:
+        return resolve_provider(name)
+    except AuthError:
+        return name  # a custom entry's own name
+
+
+def _same_route(a: dict, b: dict) -> bool:
+    from agent.chat_completion_helpers import _model_matches_pin, _route_matches_pin
+    if _route_matches_pin(a, b):
+        return True
+    return bool(a.get("model")) and _model_matches_pin(a["model"], b) and _provider_id(a) == _provider_id(b) != ""
 
 
 class _Episode:
     def __init__(self, turn: Any, store: Any, agent: Any, expected: dict, *, pinned: bool) -> None:
         self.turn, self.store, self.agent, self.pinned = turn, store, agent, pinned
+        self.route = expected
         self.expected = {k: expected.get(k) for k in ("provider", "model")}
 
     def step(self, served: dict) -> None:
-        from agent.chat_completion_helpers import _format_model_route_label, _route_matches_pin
+        from agent.chat_completion_helpers import _format_model_route_label
         if not (self.expected["model"] and served["model"]):
             return
         opened = self._load()
-        if opened and not _route_matches_pin(opened["expected"], self.expected):
+        if opened and not _same_route(opened["expected"], self.route):
             # The user (or config) expects another route now: that is no return.
+            self._discard_unsent()
             self._save(None)
             opened = None
-        label = _format_model_route_label(self.expected["provider"], self.expected["model"])
-        if _route_matches_pin(served, self.expected):
+        # An open episode keeps the spelling its first line used.
+        named = opened["expected"] if opened else self.expected
+        label = _format_model_route_label(named["provider"], named["model"])
+        if _same_route(served, self.route):
             if opened:
                 self._returned(opened, label)
         elif self.pinned or _pre_agent(self.agent) or self._fell_back():
@@ -102,6 +154,7 @@ class _Episode:
 
     def _left(self, opened: Optional[dict], live: str, label: str) -> None:
         from agent.fallback_cause import away_line, return_time
+        self.turn._flush_route_notice_outbox(episode=True)  # still off the route: a line that was not sent is due
         if opened and not opened["shown"] and self._muted():
             return
         now, away = time.time(), self._away()
@@ -109,25 +162,32 @@ class _Episode:
         still = bool(opened and opened["shown"])
         if still and not (back_at and min(back_at - opened["back_at"], back_at - now) > EXTENDED_BY_S):
             return
-        # A sign-in fallback already said "A unavailable; using B" before the turn (primary_auth_fallback).
-        line = "" if _pre_agent(self.agent) and not still else away_line(live, label, away, now, still=still)
+        # A resolution-time fallback may have told it before the turn ("A unavailable; using B"); when that
+        # line was muted or lost, this one tells it.
+        told = _pre_agent(self.agent) and getattr(self.agent, "_pre_agent_notice_told", False) is True
+        line = "" if told and not still else away_line(live, label, away, now, still=still)
         shown = not line or self._post(line)
         if still and not shown:
             return  # nothing was sent: the next reply off the route says it
         # A line without a time promised nothing later than the moment it was posted.
-        self._save({"expected": self.expected, "shown": shown, "back_at": back_at or now,
+        self._save({"expected": opened["expected"] if opened else self.expected, "shown": shown, "back_at": back_at or now,
                     "line": opened["line"] if still else line})
 
     def _returned(self, opened: dict, label: str) -> None:
-        from gateway.route_notice_outbox import default_outbox
-        # A departure still waiting for redelivery was never seen, and is no longer true.
-        unsent = default_outbox().discard(
-            self.turn._route_notice_chat_key(), lambda text: "replying on " in text and f", not {label} — " in text)
+        unsent = self._discard_unsent()
         if opened["shown"] and opened["line"] not in unsent and not self._post(f"✅ back on {label}"):
             return  # nothing was sent: the next reply on this route says it
         self._save(None)
 
+    def _discard_unsent(self) -> list:
+        """A departure still waiting for redelivery was never seen, and is no longer true."""
+        from gateway.route_notice_outbox import default_outbox
+        return default_outbox().discard(
+            self.turn._route_notice_chat_key(), self.turn._ctx.session_key or "", is_departure_line)
+
     def _away(self) -> Optional[dict]:
+        if _pre_agent(self.agent):
+            return getattr(self.agent, "_pre_agent_away", None)
         if not self._fell_back():
             return None
         event = getattr(self.agent, "_last_fallback_event", None)

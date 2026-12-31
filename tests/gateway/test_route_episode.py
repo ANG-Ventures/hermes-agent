@@ -11,11 +11,16 @@ import openai
 import pytest
 
 from agent import fallback_policy, fallback_wiring
+from agent.fallback_notice import announce_fallback_switch
 from gateway import route_episode
 from gateway.config import GatewayConfig, Platform
 from gateway.run import TurnRunner
+from gateway.route_notice_outbox import chat_key, default_outbox
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.turn_context import TurnContext
+from hermes_cli.auth import AuthError
+from hermes_cli.auth_constants import MODEL_RATE_LIMITED_CODE
+from tests.gateway.test_pre_agent_fallback_notice import _RecordingAgent, _runner_with_real_runtime_resolution
 from tests.gateway.test_route_change_turn_contract import (
     RecordingAdapter, _drain_scheduled_sends, make_agent, make_turn_owner, response)
 
@@ -68,7 +73,7 @@ class Chat:
             "model": {"announce_route_change": False, "announce_recovery": False}})
 
         def call(*_a, **_kw):
-            time.sleep(0.05)
+            asyncio.run_coroutine_threadsafe(_drain_scheduled_sends(), self.loop).result()
             if error := self.down.get(self.agent.model):
                 raise error
             return response()
@@ -89,13 +94,14 @@ class Chat:
         before = len(self.adapter.messages)
 
         async def run():
+            self.loop = asyncio.get_running_loop()
             ctx = TurnContext(
                 source=SessionSource(platform=Platform.DISCORD, chat_id="test-chat", user_id="test-user"),
                 message="hello", history=[], session_id=self.agent.session_id, session_key=KEY,
                 user_config=config or {}, AIAgent=lambda **kw: self.agent, persist_user_display_kind=kind,
                 resolve_display_setting=lambda *a: False, _run_still_current=lambda: True,
                 _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_resolver=lambda: self.adapter,
-                _status_chat_id="test-chat", _loop_for_step=asyncio.get_running_loop())
+                _status_chat_id="test-chat", _loop_for_step=self.loop)
             runner = TurnRunner(owner, ctx)
             ctx._status_callback_sync = runner._status_callback_sync
             result = await asyncio.to_thread(runner.run_sync)
@@ -193,13 +199,24 @@ def test_a_resent_line_still_states_the_right_time(chat):
 
 
 def test_a_departure_the_chat_never_got_gives_no_return_line(chat):
-    chat.adapter = DownAdapter(fail=2)  # the line, and its redelivery at the start of the return turn
+    chat.adapter = DownAdapter(fail=2)  # the line, and its redelivery on the next turn off the route
     chat.down["primary/model"] = weekly_limit()
-    assert chat.turn() == []
+    assert chat.turn() == [] == chat.turn()
     chat.reopen()
     assert chat.turn() == []
     assert len(chat.adapter.attempts) == 2
     assert chat.turn() == []
+
+
+def test_a_queued_departure_waits_for_a_turn_that_is_still_off_the_route(chat):
+    """The platform is back, but a wake turn or a return must not replay "replying on B"."""
+    chat.adapter = DownAdapter(fail=1)
+    chat.down["primary/model"] = drained()
+    assert chat.turn() == []
+    assert chat.turn(kind="internal_notification") == []
+    chat.reopen()
+    assert chat.turn() == [] == chat.turn()
+    assert len(chat.adapter.attempts) == 1
 
 
 @pytest.mark.parametrize("shown, later, lines", [
@@ -241,23 +258,155 @@ def test_the_switch_turns_every_line_off(chat):
     assert chat.turn(config=off) == []
 
 
-def test_a_sign_in_fallback_keeps_its_own_line_and_gets_a_return_line(chat):
-    """The "A unavailable; using B" line of primary_auth_fallback already told the departure."""
-    posted = []
-    agent = SimpleNamespace(_pre_agent_fallback=True, _primary_runtime={"provider": "openrouter", "model": "fallback/one"},
-                            _pre_agent_primary_route={"provider": "openrouter", "model": "primary/model"})
-    turn = SimpleNamespace(
-        _ctx=SimpleNamespace(session_key=KEY, user_config={}, source=None),
-        _status_callback_sync=lambda _event, text: posted.append(str(text)) or True, _route_notice_chat_key=lambda: "k")
+def resolved_chat(monkeypatch, tmp_path, error, *, spelling="claude", suppress=False, fail=0):
+    """An unpinned chat whose primary is refused with ``error`` while the route is resolved, before any agent
+    exists: the production resolver, turn runner, notice path, store and outbox; a scripted agent answers."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    chat = SimpleNamespace(error=error, store=SessionStore(sessions_dir=tmp_path, config=GatewayConfig()),
+                           adapter=DownAdapter(fail=fail), moved=None)
+    chat.adapter.send_or_update_status = lambda chat_id, _key, content, metadata=None: chat.adapter.send(
+        chat_id, content, metadata)  # the pre-turn line is an ordinary status line
+    chat.store._db = None
+    chat.store._ensure_loaded()
+    now = datetime.now()
+    chat.store._entries[KEY] = SessionEntry(session_key=KEY, session_id="sid", created_at=now, updated_at=now)
+    runner = _runner_with_real_runtime_resolution()
+    runner.session_store = chat.store
+    runner._reply_anchor_for_event.return_value = None
+    config = {"display": {"suppress_warning_notifications": suppress}}
 
-    def reply(route):
-        route_episode._Episode(turn, chat.store, agent, route_episode._own_route(agent), pinned=False).step(route)
+    class Agent(_RecordingAgent):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.provider, self.requested_provider, self.base_url = kw["provider"], kw.get("requested_provider"), kw["base_url"]
+            self._primary_runtime = {k: getattr(self, k) for k in ("provider", "requested_provider", "base_url", "model")}
 
-    reply({"provider": "openrouter", "model": "fallback/one"})
-    assert posted == []
-    agent._pre_agent_fallback, agent._primary_runtime = False, {"provider": "openrouter", "model": "primary/model"}
-    reply(agent._primary_runtime)
-    assert posted == [f"✅ back on {A}"]
+        def run_conversation(self, _message, **_kw):
+            if notice := getattr(self, "_pending_fallback_notice", None):
+                self._pending_fallback_notice = None
+                announce_fallback_switch(self, notice)
+            if chat.moved:  # the backup failed over in this run
+                self.provider, self.model, self._provider_fallback_active = "openrouter", "backup-two", True
+                self._last_fallback_event = {"away": chat.moved}
+            asyncio.run_coroutine_threadsafe(_drain_scheduled_sends(), chat.loop).result()
+            return {"final_response": "ok", "messages": []}
+
+        def _emit_status_kind(self, kind, message, *, origin):
+            self.status_callback(kind, message)
+
+    def resolve(**kw):
+        if kw.get("requested") is None:
+            if chat.error:
+                raise chat.error
+            return {"provider": "anthropic", "api_key": "primary-key", "base_url": "https://api.anthropic.com"}
+        return {"provider": "openrouter", "api_key": "backup-key", "base_url": "https://openrouter.ai/api/v1"}
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", resolve)
+    monkeypatch.setattr("hermes_cli.runtime_provider._get_model_config",
+                        lambda: {"provider": spelling, "default": "claude-opus-4-6"})
+    monkeypatch.setattr("gateway.run._load_gateway_config",
+                        lambda: {"fallback_providers": [{"provider": "openrouter", "model": "backup"}]})
+    monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a: "claude-opus-4-6")
+    monkeypatch.setattr("gateway.run._get_channel_override", lambda *a, **kw: None)
+
+    def turn():
+        before = len(chat.adapter.messages)
+
+        async def run():
+            chat.loop = asyncio.get_running_loop()
+            ctx = TurnContext(
+                source=SessionSource(platform=Platform.DISCORD, chat_id="test-chat", user_id="u"), message="hi",
+                history=[], session_id="sid", session_key=KEY, user_config=config, AIAgent=Agent,
+                resolve_display_setting=lambda *a: False, _run_still_current=lambda: True,
+                _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_resolver=lambda: chat.adapter,
+                _status_chat_id="test-chat", _loop_for_step=chat.loop)
+            turn_runner = TurnRunner(runner, ctx)
+            ctx._status_callback_sync = turn_runner._status_callback_sync
+            assert (await asyncio.to_thread(turn_runner.run_sync))["final_response"] == "ok"
+            await _drain_scheduled_sends()
+
+        asyncio.run(run())
+        return [text for _, text, _ in chat.adapter.messages[before:]]
+
+    chat.turn = turn
+    return chat
+
+
+BACKUP, CLAUDE = "openrouter/backup", "claude/claude-opus-4-6"
+
+
+def test_a_sign_in_fallback_keeps_its_own_line_and_its_return_survives_an_alias(monkeypatch, tmp_path):
+    """The config says ``claude``; the agent that is back runs ``anthropic``: the same route."""
+    chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"))
+    assert chat.turn() == [f"⚠️ Provider fallback: {CLAUDE} unavailable; using {BACKUP} for this response."]
+    chat.error = None
+    assert chat.turn() == [f"✅ back on {CLAUDE}"]
+
+
+def test_the_backups_own_failure_is_not_why_the_primary_is_away(monkeypatch, tmp_path):
+    """Built on a sign-in fallback, the agent then leaves the backup too: the primary's reason stands."""
+    chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"))
+    assert len(chat.turn()) == 1
+    chat.moved = {"why": "weekly limit reached", "reset_at": time.time() + 7200, "retry_at": None}
+    assert not [line for line in chat.turn() if "weekly" in line or "still" in line]
+
+
+def test_a_quota_fallback_at_resolution_says_why_and_until_when(monkeypatch, tmp_path):
+    chat = resolved_chat(monkeypatch, tmp_path, AuthError(
+        "pool benched", provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=7200))
+    [left] = chat.turn()
+    assert re.fullmatch(rf"⚠️ Provider fallback: {CLAUDE} unavailable \(rate or usage limit reached; "
+                        rf"next try after {CLOCK}\); using {BACKUP} for this response\.", left), left
+    back_at = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)["back_at"]
+    assert back_at - time.time() == pytest.approx(7200, abs=30)
+
+
+def test_a_benched_pool_states_its_wait(monkeypatch):
+    """The real pool read: the time a benched credential is tried again reaches the resolver's error."""
+    from agent.primary_auth_fallback import resolution_away
+    from hermes_cli.runtime_provider import _require_selected_provider
+    monkeypatch.setattr("hermes_cli.auth.read_credential_pool", lambda provider: [{
+        "id": "a", "label": "a", "auth_type": "api_key", "access_token": "k", "last_status": "exhausted",
+        "last_error_code": 429, "last_error_reset_at": time.time() + 5400}])
+    with pytest.raises(AuthError) as refused:
+        _require_selected_provider("anthropic", SimpleNamespace(inference_base_url=""), None, None)
+    assert resolution_away(refused.value)["retry_at"] - time.time() == pytest.approx(5400, abs=30)
+
+
+@pytest.mark.parametrize("suppress, fail", [(True, 0), (False, 1)], ids=["muted", "send-failed"])
+def test_a_sign_in_line_the_chat_never_got_is_told_by_the_episode(monkeypatch, tmp_path, suppress, fail):
+    """A return line never stands alone: when the pre-turn line did not reach the chat, the episode's does."""
+    chat = resolved_chat(monkeypatch, tmp_path, AuthError("login expired", provider="anthropic"),
+                         suppress=suppress, fail=fail)
+    assert chat.turn() == [f"⚠️ replying on {BACKUP}, not {CLAUDE} — no usable credentials; back when it is available"]
+    chat.error = None
+    assert chat.turn() == [f"✅ back on {CLAUDE}"]
+
+
+@pytest.mark.parametrize("error", [
+    refusal(503, "pinned sub unavailable: drain; a pinned request is never re-routed", retry_after="1800"),
+    refusal(529, "overloaded", retry_after="1800", anthropic_ratelimit_requests_reset="2099-01-01T00:00:00Z"),
+    refusal(429, "rate limited, slow down", retry_after="1800"),
+    refusal(429, "rate limited, retry after 1800 seconds"),
+], ids=["drain", "overloaded", "429-header", "429-text"])
+def test_retry_pacing_is_never_called_a_limit_reset(chat, error, monkeypatch):
+    monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+    chat.down["primary/model"] = error
+    [left] = chat.turn()
+    assert left.startswith(f"⚠️ replying on {B}, not {A} — ") and "limit resets" not in left, left
+
+
+def test_a_return_leaves_the_other_sessions_queued_departure(chat):
+    """Two sessions of one chat left the same route; the one that is back drops only its own unsent line."""
+    chat.adapter = DownAdapter(fail=1)
+    chat.down["primary/model"] = drained()
+    assert chat.turn() == []
+    outbox, key = default_outbox(), chat_key(Platform.DISCORD, "test-chat")
+    [mine] = outbox.pending(key)
+    assert outbox.enqueue(key, mine["message"], owner="other-session")
+    dropped = outbox.discard(key, KEY, lambda text: True)
+    assert dropped == [mine["message"]]
+    assert [e["owner"] for e in outbox.pending(key)] == ["other-session"]
 
 
 def test_an_identical_refusal_after_a_return_tells_the_twenty_minute_bench(chat):

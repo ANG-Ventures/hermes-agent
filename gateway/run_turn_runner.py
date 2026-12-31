@@ -1889,7 +1889,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         turn_trace_span("agent_build", _build_started, agent="cached" if reused_cached_agent else "built")
         turn_trace_mark("agent_ready")
         agent._pre_agent_fallback = bool(pending_fallback_notice)
-        agent._pre_agent_primary_route = primary_route
+        agent._pre_agent_primary_route, agent._pre_agent_away = primary_route, getattr(pending_fallback_notice, "away", None)
         # The displaced agent already announced this very fallback in-run: say it once.
         shown = getattr(self, "_displaced_agent", None)
         shown = getattr(shown, "_provider_fallback_active", False) is True and (getattr(shown, "provider", None),
