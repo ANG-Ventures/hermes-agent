@@ -107,6 +107,16 @@ def red_handback_noise(keys: Iterable[str], seen: Optional[dict],
     return None
 
 
+def news_after_notifier(items: list[dict], red_seen: Optional[dict]) -> dict:
+    """Event ids that are news to the owner although the notifier settled their wake. ``protected``: also where it
+    dropped them as the owner's own echo. ``red``: also where it delivered them, for a PR that is red or dirty and no
+    delivered turn has said so. A board's home on older code does not know ``red``, so it is named only when needed."""
+    red = [i["event_id"] for i in items
+           if i.get("trigger") == "red_handback" and not red_handback_noise(i.get("red_keys") or (), red_seen)]
+    return {"protected": [i["event_id"] for i in items if i.get("trigger") in NEVER_SUPPRESS_TRIGGERS],
+            **({"red": red} if red else {})}
+
+
 def note_red_seen(seen: dict, keys: Iterable[str], now: float) -> None:
     """Record delivered red keys; prune entries past :data:`RED_SEEN_TTL_S`."""
     for k in [k for k, ts in seen.items() if now - float(ts) > RED_SEEN_TTL_S]:

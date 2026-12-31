@@ -1323,6 +1323,8 @@ With `delegation.boomerang.wake_child.model` set, a child runs on that model ins
 of the chat's own. A slot name (`opus`) runs on `wake_child.provider` when that is set,
 else on the chat's provider when it lists the model, else on the provider
 `model.aliases` names for the slot (an alias written without a provider names none).
+A chat pinned to one seat keeps that seat for its own model: a child on another model runs
+on the provider `model.aliases` names for it, else on the seat's pool.
 Write a provider name in `wake_child.provider`, not `auto`. A one-seat provider whose seat is
 reserved for Fable is passed over for any other model. If it fails, the event is run once more on the chat's model. Set
 `delegation.boomerang.wake_child.fallback` to give these children their own chain:
@@ -1339,7 +1341,8 @@ Each entry is a slot name, a model id or `provider/model`. After the model's own
 fails, the entries are tried in order; an entry equal to the route that just failed is
 passed over. An entry that cannot be used (unknown name, a provider that does not list
 the model, provider routing filters configured) or that names a flagship model is
-skipped with one warning in the log. A `model` that cannot be used starts on the first
+skipped with one warning in the log. A child that failed posts no "Subagent failed" notice in
+the chat, because the event is run again or reported there. A `model` that cannot be used starts on the first
 usable entry. When every entry has failed, the event runs on the chat's model only if
 that is not a flagship; for a flagship chat no further child runs, and the original wake
 goes to the chat with a line naming the routes tried. `fallback: []` means no other
@@ -1363,6 +1366,32 @@ card's home.
 
 A delivery to a chat that does not answer within 300 seconds gives up the wake's
 slot, stays owed and is retried.
+
+#### The wake ledger
+
+Each wake that ends adds one line of JSON to
+`<HERMES_HOME>/gateway/kanban_boomerang_wake.terminal.jsonl`, once its delivery to the
+chat is done. A later line with the same `key` replaces the earlier one. Rows are kept
+for seven days. Times are Unix seconds. A field is null when that stage did not happen:
+
+| Field | Meaning |
+|---|---|
+| `row` | the kind of read the event asked for |
+| `outcome` | what happened, for example `surfaced`, `complete`, `dropped`, `merged` |
+| `reason` | why, never empty; `no reason recorded` is a bug and is also logged as a warning |
+| `event_ts` | when the board event was written |
+| `claimed_at` | when the gateway took the event |
+| `queued_at` | its place in line; a wake that took over an older one has the older one's place; null for a blocked card whose one assessment is spent, which goes straight to the owner |
+| `slot_at` | when its turn came; null if it never came, or with `max_concurrent: 0` |
+| `child_started_at` | when the first child that ran left the delegate queue and started; null when `child_ran` is `true` but its start is not known |
+| `finished_at` | when the claim closed |
+| `child_ran` | `true` when a child ran, else `false` |
+| `child_mode` | `fork` or `fresh`, for the last child that ran |
+| `child_route` | the `provider/model` that child ended on |
+| `fallback` | every route tried, in order, when there was more than one; also one whose child never started, and one tried again after another |
+
+To count tokens, join `delegation_id` to the turn ledger. Rows written before these
+fields existed do not have them.
 
 The waiting wakes are in `<HERMES_HOME>/gateway/kanban_boomerang_wake.json`. When that
 file is damaged, the gateway keeps it beside the original as

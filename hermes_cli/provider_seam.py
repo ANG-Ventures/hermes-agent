@@ -41,7 +41,9 @@ executor joins or callbacks.
 
 from __future__ import annotations
 
+import asyncio
 import collections.abc
+import contextvars
 import logging
 import sys
 import threading
@@ -671,6 +673,10 @@ class GuardedSet(collections.abc.Set):
 
 _refresh_callbacks: list[Callable[[str, Optional[str]], Optional[str]]] = []
 _refresh_state = threading.local()
+# How long a refresh called on an event-loop thread may hold that loop. A normal pass takes a few ms, so the
+# caller still sees its names and its refusal; a pass stalled on a slow disk costs the loop this much, once.
+_LOOP_WAIT_S = 0.25
+_loop_pass = threading.Lock()  # held while a pass started from a loop thread runs
 
 
 def register_refresh(cb: Callable[[str, Optional[str]], Optional[str]]) -> None:
@@ -692,11 +698,50 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
     when it recognises ``name`` as a provider name of its own grammar that it will NOT publish
     (t_f1cd7951: ``/model claude-alx-0`` with no registry row declaring that face); the string
     says why. A caller may then refuse ``name`` instead of reading it as a model id.
+
+    Callbacks read files. Called on a thread that runs an event loop, they run in a thread of their own and
+    the caller waits at most ``_LOOP_WAIT_S``; past that, and while that pass is still running, it returns
+    None and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the gateway).
     """
     if reason not in REFRESH_REASONS:
         raise ValueError(f"unknown refresh reason: {reason!r}")
     if not _refresh_callbacks or getattr(_refresh_state, "depth", 0):
         return None
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_callbacks(reason, name)
+    return _refresh_off_loop(reason, name)
+
+
+def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
+    if not _loop_pass.acquire(blocking=False):
+        return None
+    done = threading.Event()
+    refusals: list[Optional[str]] = []
+
+    def run() -> None:
+        try:
+            refusals.append(_run_callbacks(reason, name))
+        finally:
+            _loop_pass.release()
+            done.set()
+
+    try:
+        # The callbacks resolve the caller's profile home, which is context-bound.
+        threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                         name="provider-refresh", daemon=True).start()
+    except BaseException:
+        _loop_pass.release()
+        raise
+    if done.wait(_LOOP_WAIT_S):
+        return refusals[0] if refusals else None
+    logger.warning("provider refresh still running after %.2fs (reason=%s); serving the cached provider table",
+                   _LOOP_WAIT_S, reason)
+    return None
+
+
+def _run_callbacks(reason: str, name: Optional[str]) -> Optional[str]:
     _refresh_state.depth = 1
     refusal: Optional[str] = None
     try:

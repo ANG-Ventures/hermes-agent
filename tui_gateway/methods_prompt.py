@@ -1708,6 +1708,9 @@ def _side_agent_args(rid, params, prefix):
     text, parent = params.get("text", ""), params.get("session_id", "")
     if not text:
         return None, None, None, None, _err(rid, 4012, "text required")
+    from agent.redact_cards import mask_user_message_content
+    with _session_home_scope(session):  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+        text = mask_user_message_content(text)
     return session, text, parent, f"{prefix}_{uuid.uuid4().hex[:6]}", None
 
 

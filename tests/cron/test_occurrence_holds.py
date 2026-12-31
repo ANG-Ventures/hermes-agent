@@ -123,3 +123,97 @@ def test_requeue_at_natural_slot_has_one_linked_fire(home, clock):
     assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
     assert not jobs.get_due_jobs()
     assert _sql(home, "SELECT state FROM occurrences WHERE cause='requeue' AND retry_of IS NOT NULL") == [('done',)]
+
+
+def _fires_after_edits(home, clock, monkeypatch, edits, *, tool=False, hold=7200, at='11:01:00', scans=None):
+    """The 09:00 run ends on a quota hold with its deadline at 11:01. Then each (HH:MM, expression) edit, with a new
+    process after it, and a scan every quarter of an hour until 21:00 (or only the *scans*). Returns when the job
+    fired."""
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=hold,
+                             recover_consumed_fire=True)
+    assert jobs.get_job(jid)['next_run_at'] == f'2026-12-28T{at}+00:00'
+    edits, path, fired = dict(edits), home / 'cron' / 'jobs.json', []
+    clock['now'] += timedelta(minutes=1)
+    while clock['now'].hour < 21:
+        if expr := edits.pop(f"{clock['now']:%H:%M}", None):
+            if tool:
+                jobs.update_job(jid, {'schedule': expr})
+            else:
+                path.write_text(path.read_text().replace(jobs.get_job(jid)['schedule']['expr'], expr))
+            if scans is None:
+                _dispatch()
+            monkeypatch.setattr(jobs, '_occ_brought_up', set())
+        if (scans is None or f"{clock['now']:%H:%M}" in scans) and _dispatch():
+            fired.append(f"{clock['now']:%H:%M}")
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+        clock['now'] += timedelta(minutes=15 if scans is None else 1)
+    assert not edits
+    assert not (fired and jobs.get_job(jid).get('quota_hold_until'))
+    return fired
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('edits, fires', [
+    ([('09:01', '30 10 * * *')], ['11:01']),  # its slot is in the closed window: owed, once, at the deadline
+    ([('09:01', '0 20 * * *')], ['20:01']),  # after the window: its own time
+    ([('09:01', '0 8 * * *')], []),  # no slot of the new schedule before tomorrow
+    ([('09:01', '15 9-23/2 * * *')], ['11:16', '13:16', '15:16', '17:16', '19:16']),  # 11:15 stands for 09:15
+    ([('09:01', '0 20 * * *'), ('09:31', '30 10 * * *')], ['11:01']),
+    ([('09:01', '30 10 * * *'), ('09:31', '45 10 * * *')], ['11:01']),
+    ([('09:01', '30 10 * * *'), ('09:31', '0 20 * * *')], ['20:01']),
+])
+def test_an_edit_during_a_recovery_hold_loses_no_run_and_fires_none_early(home, clock, monkeypatch, mode, edits, fires):
+    _switch(home, mode)
+    assert _fires_after_edits(home, clock, monkeypatch, edits) == fires
+
+
+@pytest.mark.parametrize('edits, fires', [
+    ([('09:01', '30 10 * * *')], ['11:01']),
+    ([('09:01', '0 20 * * *')], ['20:01']),
+    ([('09:01', '0 20 * * *'), ('09:31', '30 10 * * *')], ['11:01']),
+])
+def test_a_tool_edit_during_a_recovery_hold_loses_no_run(home, clock, monkeypatch, edits, fires):
+    _switch(home, 'on')
+    assert _fires_after_edits(home, clock, monkeypatch, edits, tool=True) == fires
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('expr, hold, at, scans, fires', [
+    # first seen after its slot in the closed window went by
+    ('30 10 * * *', 7200, '11:01:00', ['10:45', '11:01'], ['11:01']),
+    # the first scan after the deadline comes after the new schedule's slot
+    ('2 11 * * *', 7230, '11:01:30', ['10:45', '11:01', '11:03', '11:04'], ['11:04']),
+    # a slot half a second before the deadline is inside the window
+    ('1 11 * * *', 7200.5, '11:01:00.500000', ['10:45', '11:01', '11:02'], ['11:02']),
+])
+def test_when_the_scans_come_does_not_decide_what_an_edit_owes(
+        home, clock, monkeypatch, mode, expr, hold, at, scans, fires):
+    _switch(home, mode)
+    assert _fires_after_edits(home, clock, monkeypatch, [('10:00', expr)], hold=hold, at=at, scans=scans) == fires
+
+
+@pytest.mark.parametrize('before, after', [('shadow', 'on'), ('on', 'shadow'), ('off', 'on')])
+@pytest.mark.parametrize('expr, owed, then', [
+    ('30 10 * * *', True, '2026-12-29T10:30:00+00:00'), ('0 20 * * *', False, '2026-12-28T20:00:00+00:00')])
+def test_an_edited_recovery_hold_survives_the_switch(home, clock, monkeypatch, before, after, expr, owed, then):
+    _switch(home, before)
+    jid = _job()
+    clock['now'] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=7200,
+                             recover_consumed_fire=True)
+    path = home / 'cron' / 'jobs.json'
+    path.write_text(path.read_text().replace('0 9 * * *', expr))
+    assert _dispatch() == []
+    _switch(home, after)
+    monkeypatch.setattr(jobs, '_occ_brought_up', set())
+    clock['now'] += timedelta(hours=2)
+    assert _dispatch() == []
+    clock['now'] += timedelta(minutes=1)
+    assert _dispatch() == ([jid] if owed else [])
+    if owed:
+        assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert jobs.get_job(jid)['next_run_at'] == then

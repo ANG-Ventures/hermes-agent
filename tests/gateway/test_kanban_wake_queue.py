@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -127,6 +129,31 @@ def test_cap_zero_starts_every_wake_at_once(children):
         assert _ids(children) == tids
         for tid in tids:
             await children["finish"](tid)
+
+    asyncio.run(go())
+
+
+def test_a_finished_wake_leaves_nothing_of_itself_in_memory(children, monkeypatch):
+    """t_be1b2f25: a gateway kept every finished wake's task, its context and so its parsed claim archive: 36 GB in 8 h."""
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE
+
+    states = []
+
+    async def child(_runner, entry, state):
+        states.append(weakref.ref(state))
+        CURRENT_ROUTE.set({"fall_back": ah._FallBackGate(_runner, state, entry["key"], None, "fork")})
+        state.update_claim(entry["key"], state=ah.STATE_TERMINAL, outcome="surfaced")
+
+    monkeypatch.setattr(ah, "run_entry", child)
+    tids = [_card(children, title=f"c{i}") for i in range(3)]
+
+    async def go():
+        for n, tid in enumerate(tids):
+            await _wake(children, tid, 100 + n)
+        await asyncio.sleep(0)   # the last task's done callbacks
+        gc.collect()
+        assert len(states) == 3 and [ref() for ref in states] == [None] * 3
+        assert ah._INFLIGHT == {}
 
     asyncio.run(go())
 
@@ -525,7 +552,7 @@ def test_a_wake_that_waited_acts_on_the_card_as_it_is_now(executor, change, ran,
         await _wake(executor, card, event_id, row="crash_first_occurrence", kind="crashed", text="card crashed")
         await asyncio.to_thread(change, card)
         await executor["finish"](executor["busy"])
-        await ah._INFLIGHT[key]
+        await asyncio.gather(*ah._INFLIGHT.values())
 
     asyncio.run(go())
     assert executor["children_run"] == ran
@@ -1225,7 +1252,7 @@ def test_an_event_that_arrived_in_the_queue_does_not_refuse_the_verdict(executor
         with kb.connect_closing() as conn:
             kb.add_comment(conn, card, "apollo", "a note while the wake waits")
         await executor["finish"](executor["busy"])
-        await ah._INFLIGHT[key]
+        await asyncio.gather(*ah._INFLIGHT.values())
 
     asyncio.run(go())
     assert _claims()[key]["outcome"] == "complete"

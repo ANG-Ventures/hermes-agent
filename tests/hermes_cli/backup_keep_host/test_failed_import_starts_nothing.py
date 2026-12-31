@@ -22,7 +22,7 @@ def _held(db):
 
 def _archive_with(archive, extra, drop=()):
     """*archive* without the members in *drop* and with *extra* added."""
-    out = archive.with_name("edited.zip")
+    out = archive.with_name("pre-transfer-edited.zip" if _UNDO.items() <= extra.items() else "edited.zip")
     with zipfile.ZipFile(archive) as src, zipfile.ZipFile(out, "w") as dst:
         for name in src.namelist():
             if name not in drop:
@@ -32,12 +32,14 @@ def _archive_with(archive, extra, drop=()):
     return out
 
 
+# An undo point: any other backup without a job list is refused before the first write where there are jobs.
+_UNDO = {".keep-host-profiles.json": b"[]"}
 # id: (held database, archive members dropped, archive members added, keep_host, what the import reports)
 _REFUSALS = {
-    "prune-refused": ("cron/runtime_state.db", ["cron/jobs.json"], {}, True, "removing files the backup does not have"),
+    "prune-refused": ("cron/runtime_state.db", ["cron/jobs.json"], _UNDO, True, "removing files the backup does not have"),
     "cron-replacement-refused": ("cron/runtime_state.db", [], {}, True, "  cron: "),
     "cron-replacement-refused-plain": ("cron/runtime_state.db", [], {}, False, "  cron: "),
-    "cron-pair-refused": (None, ["cron/jobs.json"], {"cron/runtime_state.db": b""}, True, "has no jobs.json"),
+    "cron-pair-refused": (None, ["cron/jobs.json"], {**_UNDO, "cron/runtime_state.db": b""}, True, "has no jobs.json"),
     "database-not-put-back": ("state.db", [], {}, True, "  state.db: "),
     "member-refused": (None, [], {"../outside.txt": b"x"}, False, "path traversal blocked"),
     "external-file-refused": (None, [], {"_external/.other/a.json": b"{}"}, False, "no installed memory provider"),
