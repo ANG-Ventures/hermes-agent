@@ -218,14 +218,14 @@ def _inbox() -> Optional[Tuple[Any, Any]]:
     return None if lib is None else (lib, lib.Inbox(lib.inbox_dir(root)))
 
 
-def file_card_event(board: str, task_id: str, home: str, event_id: int, headline: str, detail: str) -> Optional[str]:
-    """One agent-inbox item for one card event, plus its line in :data:`RECORD_FILENAME`; -> the item id, None without
-    an inbox. The board's event id is the item's fault key, and the inbox is shared by every gateway of the fleet: an
-    event that has an item, open or resolved, is never sent again. The text is the same from every gateway, so two that
-    send it at the same moment still make one item. Raises when either write failed. Blocking."""
+def file_card_event(board: str, task_id: str, home: str, event_id: int, headline: str, detail: str) -> str:
+    """One agent-inbox item for one card event, plus its line in :data:`RECORD_FILENAME`; -> the item id. The
+    board's event id is the item's fault key, and the inbox is shared by every gateway of the fleet: an event that has
+    an item, open or resolved, is never sent again. The text is the same from every gateway, so two that send it at the
+    same moment still make one item. Raises when either write failed or there is no inbox library. Blocking."""
     found = _inbox()
     if found is None:
-        return None
+        raise LookupError("no agent inbox library")
     lib, inbox = found
     fault = lib.stamp_key(f"card-event-{board}-{event_id}")
     text = f"{headline}\n{detail}\n-# fault={fault}\n-# family=gateway:card-event"
@@ -234,7 +234,7 @@ def file_card_event(board: str, task_id: str, home: str, event_id: int, headline
         item = inbox.record(INBOX_PRODUCER, "warn", text)
         append_record({"at": round(time.time(), 3), "session_key": home, "channel": None, "cards": [task_id],
                        "wake_kind": "kanban", "wake_name": None, "board": board, "event_id": event_id})
-    return item.get("id")
+    return item["id"]
 
 
 def file_channel_item(dead_id: str, session_key: str, *, now: Optional[float] = None) -> Optional[str]:

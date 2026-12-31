@@ -90,7 +90,7 @@ def _happens(tid, kind, payload=None):
     ("blocked", {"kind": "capability", "reason": "no key for the NAS"}, "no key for the NAS"),
     ("review_requested", {"summary": "PR hermes-home#22028 still open", "reviewer": "human:apollo"}, "#22028"),
     ("changes_requested", {"reason": "red at head"}, "red at head"),
-    ("crashed", {"error": "pid 1 exited with code 1"}, "pid 1 exited"),
+    ("crashed", {"pid": 1, "exit_kind": "nonzero_exit", "exit_code": 78}, "nonzero_exit 78"),   # the reaper's payload
 ])
 def test_an_event_nobody_is_subscribed_to_is_one_inbox_item(env, inbox, kind, payload, says):  # health: allow F811 -- a pytest fixture
     tid = _card()
@@ -143,14 +143,52 @@ def test_a_handled_item_is_not_filed_again_by_a_rescan_or_a_second_gateway(env, 
     assert item["sends"] == 1 and item["state"] == "resolved"
 
 
-def test_an_item_the_inbox_did_not_take_is_filed_on_a_later_tick(env, inbox):  # health: allow F811 -- a pytest fixture
+@pytest.mark.parametrize("fault", ["locked", "no library"])
+def test_an_item_the_inbox_did_not_take_is_filed_on_a_later_tick(env, inbox, monkeypatch, fault):  # health: allow F811 -- a pytest fixture
     _happens(_card(), "blocked", {"kind": "needs_input", "reason": "Need: A or B"})
-    (inbox / "broken").touch()
-    _tick(env)
-    assert _items(inbox) == []
-    (inbox / "broken").unlink()
+    with monkeypatch.context() as m:
+        if fault == "locked":
+            (inbox / "broken").touch()
+        else:
+            m.setattr(gate_lib, "_fleet_root", lambda home: None)
+        _tick(env)
+        assert _items(inbox) == []
+    (inbox / "broken").unlink(missing_ok=True)
     _tick(env)
     assert len(_items(inbox)) == 1 and ow.runner_state(env["runner"]).pending == {}
+
+
+def test_an_event_held_for_a_board_that_is_away_is_not_tried_for_ever(env, inbox):  # health: allow F811 -- a pytest fixture
+    """``held_away`` exempts an event from the age limit; the hour then counts from its first try."""
+    _happens(_card(), "blocked", {"kind": "needs_input", "reason": "Need: A or B"})
+    (inbox / "broken").touch()
+    state = ow.runner_state(env["runner"])
+    state.cursors = {"default": 0}
+
+    def tick(now):
+        for card in state.pending.values():
+            for item in card["items"]:
+                item["held_away"] = True
+        asyncio.run(ow.tick(env["runner"], now=now, state=state, use_default_pr_health=False))
+
+    tick(1000.0)
+    tick(1000.0 + ow.PENDING_MAX_AGE_SECONDS)
+    assert state.pending
+    tick(1001.0 + ow.PENDING_MAX_AGE_SECONDS)
+    assert state.pending == {}
+
+
+def test_an_event_that_cannot_be_saved_costs_that_event_only(env, inbox):  # health: allow F811 -- a pytest fixture
+    """Held, a BLOB made every state write of the gateway raise, and with it every tick before delivery."""
+    bad, good = _card(), _card()
+    _happens(bad, "changes_requested", {"reason": "lost"})
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET created_at = X'FF' WHERE task_id = ? AND kind = 'changes_requested'", (bad,))
+    _happens(good, "blocked", {"kind": "needs_input", "reason": "Need: A or B"})
+    for _ in range(ow.ROW_RETRY_LIMIT):
+        _tick(env)
+    [item] = _items(inbox)
+    assert good in item["text"] and ow.runner_state(env["runner"]).pending == {}
 
 
 def test_the_operator_home_switch_turns_it_off(env, inbox):  # health: allow F811 -- a pytest fixture

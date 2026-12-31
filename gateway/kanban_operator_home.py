@@ -49,14 +49,17 @@ def is_line(kind: Any) -> bool:
 
 def hold_for_inbox(state: Any, slug: str, r: Any, now: float) -> None:
     """Hold a scanned event of an operator-homed card next to its wake: whether a chat is subscribed is read when the
-    tick delivers (:func:`to_inbox`). A row scanned again while its event is held adds nothing."""
+    tick delivers (:func:`to_inbox`). A row scanned again while its event is held adds nothing. Raises, with nothing
+    held, when the event cannot be written as JSON: one BLOB in there and no state is saved."""
     if r["kind"] not in INBOX_KINDS or not routes(r["home_sid"]):
         return
+    item = {"event_id": int(r["id"]), "kind": r["kind"], "trigger": r["kind"], "queued_at": now,
+            "event_ts": r["created_at"], "reason": _why(r["payload"])}
+    json.dumps(item)
     card = state.pending.setdefault(f"{slug}|{r['task_id']}{INBOX_KEY}", {
         "board": slug, "task_id": str(r["task_id"]), "home_sid": "", "title": "", "items": []})
-    if all(i["event_id"] != int(r["id"]) for i in card["items"]):
-        card["items"].append({"event_id": int(r["id"]), "kind": r["kind"], "trigger": r["kind"], "queued_at": now,
-                              "event_ts": r["created_at"], "reason": _why(r["payload"])})
+    if all(i["event_id"] != item["event_id"] for i in card["items"]):
+        card["items"].append(item)
 
 
 def _why(payload: Any) -> str:
@@ -64,14 +67,19 @@ def _why(payload: Any) -> str:
         p = json.loads(payload or "{}")
     except ValueError:
         return ""
-    why = (p.get("reason") or p.get("summary") or p.get("error")) if isinstance(p, dict) else ""
+    if not isinstance(p, dict):
+        return ""
+    why = p.get("reason") or p.get("summary") or p.get("error")
+    if not why and p.get("exit_kind"):     # a crash the reaper found says it in these two only
+        why = f"{p['exit_kind']} {p.get('exit_code')}"
     return str(why or "").strip()[:LINE_MAX]
 
 
-async def to_inbox(card: dict, current: dict) -> list[dict]:
+async def to_inbox(card: dict, current: dict, now: float) -> list[dict]:
     """File each held event of a card that still has an operator home and no subscription; the events the inbox did not
-    take are returned, for the next tick."""
+    take are returned, for the next tick, up to an hour after their first try (``held_away`` lifts the age limit)."""
     from gateway.dead_home_wake import file_card_event
+    from gateway.kanban_owner_wake import PENDING_MAX_AGE_SECONDS
 
     if current.get("subs") or current.get("home_conversation_id") or not routes(card["home_sid"]):
         return []
@@ -84,13 +92,14 @@ async def to_inbox(card: dict, current: dict) -> list[dict]:
                 f"kanban: {card['task_id']} \"{title}\" (board {card['board']}): {item['kind']}, and no chat is "
                 f"subscribed to the card (home {card['home_sid']})", item["reason"] or "(no reason given)")
         except Exception as exc:  # health: allow BLE001 -- an inbox that did not take one event is asked again
-            logger.warning("kanban operator-home: %s of %s (event %s) not filed (%r); held for retry", item["kind"],
-                           card["task_id"], item["event_id"], exc)
-            owed.append(item)
+            again = now - item.setdefault("tried_at", now) <= PENDING_MAX_AGE_SECONDS
+            logger.warning("kanban operator-home: %s of %s (event %s) not filed (%r); %s", item["kind"],
+                           card["task_id"], item["event_id"], exc, "held for retry" if again else "dropped")
+            if again:
+                owed.append(item)
             continue
-        logger.log(logging.INFO if iid else logging.WARNING,
-                   "kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
-                   item["kind"], card["task_id"], item["event_id"], iid)
+        logger.info("kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
+                    item["kind"], card["task_id"], item["event_id"], iid)
     return owed
 
 
@@ -137,7 +146,7 @@ async def settled(runner: Any, state: Any, key: str, card: dict, current: dict, 
     from gateway.kanban_owner_wake import TRIGGER_HOME_MOVED
 
     if key.endswith(INBOX_KEY):
-        card["items"] = await to_inbox(card, current)
+        card["items"] = await to_inbox(card, current, now)
         return True
     if not key.endswith(LINE_KEY) or current.get("home_conversation_id") or not routes(card["home_sid"]):
         return False
