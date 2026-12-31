@@ -299,16 +299,42 @@ def _values(text: str, *, card_next: bool = False) -> List[Tuple[int, int]]:
     return _labelled_values(text, [(g[0][0], g[-1][1]) for g in _card_spans(text, strict=True)])
 
 
-def mask_alike(text: str, turn: str) -> str:
-    """*text* masked where it repeats words of *turn*: its own card numbers, and every CVC/expiry the mask hides in
-    *turn*, wherever it stands in *text*, since the number that marks it may be in *turn* only (a link's URL, a quoted
-    message). Same length out as in, so equal words stay equal in every copy."""
+def _alnums(text: str) -> tuple:
+    return tuple(re.findall(r"[^\W_]+", text))
+
+
+def mask_alike(text: str, turn: str, *, all_values: bool = False) -> str:
+    """*text* masked where it repeats words of *turn*: its own card numbers, and each labelled CVC/expiry the mask hides
+    in *turn*, since the number that marks it may be in *turn* only (a link's URL, a quoted message). ``all_values``:
+    every labelled one. The same digits elsewhere (an order number) stay. Same length out as in, so equal words stay
+    equal in every copy."""
     text = mask_card_numbers(text, json_quoting=False)
-    for value in {turn[start:end] for start, end in _values(turn)}:
-        # The turn text drops the bot's mention, so one may stand between the value's groups.
-        groups = r"(?:@\w+|\W){0,40}?".join(re.findall(r"[^\W_]+", value))
-        text = re.sub(rf"(?<!\d){groups}(?!\d)", lambda m: re.sub(r"[^\W_]", "X", m[0]), text)
-    return text
+    hidden = {_alnums(turn[start:end]) for start, end in _values(turn)}
+    if not (hidden or all_values):
+        return text
+    # The turn text drops the bot's mention, so one may stand between a label and its value.
+    skip = {i for m in _MENTION.finditer(text) for i in range(*m.span())}
+    at = [i for i in range(len(text)) if i not in skip]
+    said = "".join(text[i] for i in at)
+    pieces = {piece for value in hidden for piece in value}
+    # A table names its values in a header row: judge each row that holds one of them.
+    rows = [m.start() for m in re.finditer(r"[^\W_]+", said) if m[0] in pieces or (all_values and m[0].isdecimal())]
+    found = _labelled_values(said, [(0, len(said))]) + list(_table_values(said, rows))
+    return _render(text, {at[i] for start, end in found if all_values or _alnums(said[start:end]) in hidden
+                          for i in range(start, end) if said[i].isalnum()}, {})
+
+
+_MASKED_CARD = re.compile(rf"(?<![^\W_])X(?:(?:{_SEP})?X){{10,11}}(?:{_SEP})?\d{{4}}(?![^\W_])")
+
+
+def holds_masked_card(text: str) -> bool:
+    """Whether *text* shows a card number the mask already hid."""
+    return bool(_MASKED_CARD.search(text))
+
+
+def may_hold_card(text: str) -> bool:
+    """Whether *text* shows a card number the mask leaves: glued to a letter, or split by a mention."""
+    return any(count_card_numbers(t) for t in (text, _MENTION.sub("", text)))
 
 
 def _cut_value_start(text: str, *, card_next: bool = False) -> int:

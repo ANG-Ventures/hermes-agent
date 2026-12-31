@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from agent.redact_cards import card_numbers
+from agent.redact_cards import card_numbers, mask_card_numbers
 from gateway import drain_notice, inbound_record, written
 from gateway.config import GatewayConfig
 from gateway.fork_ext import restart_followups
@@ -320,6 +320,60 @@ async def test_a_said_number_that_cannot_be_masked_counts_as_a_message_nobody_ca
     assert inbound_record.sender_words(turn) == (inbound_record.WITHDRAWN,)
 
 
+@pytest.mark.asyncio
+async def test_a_number_split_by_the_stripped_mention_is_in_no_copy(monkeypatch, tmp_path):
+    """Telegram records ``_written`` before it strips the bot's mention (Prism 577f0e3496dd)."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=f"pay {VISA[:4]} @helper_bot {VISA[4:8]} {VISA[8:12]} {VISA[12:]}")
+    assert ev._written
+    ev.text = f"pay {VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}"
+    with _cfg(**{KNOB: True}):
+        record, turn = await _spool(runner, ev, None)
+    assert VISA[4:8] not in json.dumps(record)
+    assert turn.text == f"pay XXXX XXXX XXXX {VISA[12:]}" and written.fitted(turn)[0] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed, seen, said", [
+    ("CVC: 817 (card) for SKU817A", f"CVC: 817 (card (https://e.example/{VISA})) for SKU817A",
+     "CVC: XXX (card) for SKU817A"),
+    (f"{VISA}x", f"{VISA} (https://e.example/) x", inbound_record.WITHDRAWN),
+    (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]}", f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}",
+     inbound_record.WITHDRAWN)], ids=["cvc", "glued", "mention"])
+@pytest.mark.parametrize("verb", ["queue", "edit"])
+async def test_what_he_said_is_masked_when_only_the_masked_text_knew_the_number(
+        monkeypatch, tmp_path, verb, typed, seen, said):
+    """The queued text was masked before the spool saw it, and the number was never in his words as the mask reads them
+    (Prism 48ae34fe7971)."""
+    runner = _runner()
+    adapter = _busy(monkeypatch, runner)
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    with _cfg(**{KNOB: True}):
+        for command in ("/queue", "/queue edit 1")[:1 + (verb == "edit")]:
+            _, ev = _event(text=f"{command} {typed if command.endswith('1') or verb == 'queue' else 'hello'}")
+            if typed in ev.text:
+                ev.text = f"{command} {seen}"
+            await runner._busy_queue_command(ev, "key", ev.source)
+        queued = adapter._pending_messages["key"]
+        record, turn = await _spool(runner, queued, None)
+    assert VISA[4:8] not in json.dumps(record) and "CVC: 817" not in json.dumps(record)
+    assert inbound_record.sender_words(turn)[-1].endswith(said)
+
+
+@pytest.mark.asyncio
+async def test_the_digits_of_a_cvc_stay_in_other_words_of_the_replayed_text(monkeypatch, tmp_path):
+    """The replayed turn reads what the live one would have (Prism 56ee4d485571)."""
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=f"SKU817A, ORDER-817, 29 pieces. Card: {VISA}; CVC: 817, exp 09/29")
+    with _cfg(**{KNOB: True}):
+        record, turn = await _spool(runner, ev, None)
+    want = f"SKU817A, ORDER-817, 29 pieces. Card: XXXXXXXXXXXX{VISA[-4:]}; CVC: XXX, exp XX/XX"
+    assert turn.text == want == mask_card_numbers(ev.text, json_quoting=False)
+    assert inbound_record.sender_words(turn) == (want,) and written.fitted(turn) == ("human", None)
+
+
 # -- the user row the gateway writes for a turn that failed ------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -368,8 +422,10 @@ def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
     ("stop, CVC: 817 (card)", f"stop, CVC: 817 (card (https://e.example/{VISA}))", {}, "stop, CVC: XXX (card)"),
     ("stop, CVC: @b2 817", f"stop, CVC: 817 (https://e.example/{VISA})", {}, "stop, CVC: @b2 XXX"),
     ("stop, exp 09/29", "stop, exp 09/29", {"reply_to_text": f"use {VISA}"}, "stop, exp XX/XX"),
-    ("stop, CVC: 817", "stop, CVC: 817", {"channel_context": f"[Kim] use {VISA}"}, "stop, CVC: XXX")],
-    ids=["hidden link", "stripped mention", "quoted message", "channel context"])
+    ("stop, CVC: 817", "stop, CVC: 817", {"channel_context": f"[Kim] use {VISA}"}, "stop, CVC: XXX"),
+    ("| of | CVC |\n|---|---|\n| card | 817 |", f"| of | CVC |\n|---|---|\n| card (https://e.example/{VISA}) | 817 |", {},
+     "| of | CVC |\n|---|---|\n| card | XXX |")],
+    ids=["hidden link", "stripped mention", "quoted message", "channel context", "table"])
 def test_a_cvc_the_turn_text_masks_is_masked_in_the_record(said, turn, around, kept):
     """The number that marks it is not in the record itself."""
     _, ev = _event(text=said)
