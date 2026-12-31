@@ -1,0 +1,204 @@
+"""Carry the session files of a home that ``state.db``'s copy does not hold, while folds, heats and sweeps go on.
+
+A run that copies a home out lists the files under ``sessions/`` and copies them later. Meanwhile a sweep, a delete or a
+release may move one into ``sessions/.trash``: a new name in the same home. Such a file is found again there
+(``SessionFiles.second_look``) and carried from there, or it is named as one the run failed to copy. It is never left out
+without a word. Files are looked for by what the storage layer moved since the run began, never by age.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import zipfile
+from pathlib import Path
+from typing import Callable, NamedTuple, Optional
+
+from persistence.core.errors import PersistenceError
+from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS
+from hermes_cli.backup_restore import (
+    _file_door, folded_into_copy, restorable_store_copy, run_started_ns, session_file_place)
+
+logger = logging.getLogger(__name__)
+
+_LOOKS = 3  # at sessions/.trash: a file may be moved while the last look copies another
+_HEATING = re.compile(r"\..+\.db\.\d+\.heating", re.DOTALL)
+NO_COPY = "SQLite safe copy failed"
+MOVED = "it was moved while the run copied it, and was not found again"
+
+
+class Fault(NamedTuple):
+    """A session file the run did not copy: where it was, and why."""
+
+    path: Path
+    why: str
+
+
+def is_heating(parts: tuple[str, ...]) -> bool:
+    """Whether a path under an install root is what a heat makes its file under, beside the session's place."""
+    return bool(parts) and bool(_HEATING.fullmatch(parts[-1])) and session_file_place((*parts[:-1], "x.db"))
+
+
+def whose_side(path: Path, parts: tuple[str, ...]) -> Optional[Path]:
+    """The session's file, or the one a heat is making, that ``path`` (``parts`` under an install root) is SQLite's
+    ``-wal``, ``-shm`` or ``-journal`` of. A walk that lists one alone met the file being moved."""
+    for side in SQLITE_SIDECARS:
+        if parts and parts[-1].endswith(side) and in_a_shard((*parts[:-1], parts[-1].removesuffix(side))):
+            return path.with_name(path.name.removesuffix(side))
+    return None
+
+
+def in_a_shard(parts: tuple[str, ...]) -> bool:
+    """Whether a path under an install root is a session's file, at its place or still being made by a heat."""
+    return session_file_place(parts) or is_heating(parts)
+
+
+def _which(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+class SessionFiles:
+    """The session files of one ``home`` in one run (``backup_restore.copy_out_run``). ``take(path)`` copies one out and
+    returns None, or why it could not; ``there(path)`` says whether the run has a file of ``sessions/.trash`` already."""
+
+    def __init__(self, home: Path, take: Callable[[Path], Optional[str]],
+                 there: Callable[[Path], bool] = lambda path: False) -> None:
+        self.home, self.take, self.there = home, take, there
+        self.moved: list[Path] = []
+        self.listed: set[Path] = set()
+
+    def carry(self, path: Path) -> Optional[str]:
+        """Copy the file listed at ``path``, unless the run's copy of ``state.db`` is shown to hold it; why it could not
+        be copied, for one that is still there. The copy counts only when the same file was at ``path`` before and after
+        it: SQLite opens a WAL by name, so a file moved meanwhile may have been read without its last turns. One that
+        was moved is left to ``second_look``. A second call for one ``path`` (``whose_side`` found it too) does nothing."""
+        if path in self.listed:
+            return None
+        self.listed.add(path)
+        if folded_into_copy(path):
+            return None
+        before = _which(path)
+        try:
+            why = self.take(path) if before is not None else None
+        except (OSError, ValueError):
+            if _which(path) == before:
+                raise
+            why = None  # it was moved under the read
+        if before is not None and _which(path) == before:
+            return why
+        self.moved.append(path)
+        return None
+
+    def second_look(self) -> list[Fault]:
+        """After the last file: carry what was moved into ``sessions/.trash`` since the run began, and answer with every
+        moved file the run could not copy. Nothing is read for a home whose run listed no session file."""
+        if not self.listed:
+            return []
+        faults: list[Fault] = []
+        found: set[str] = set()
+        done: set[Path] = set()
+        for _look in range(_LOOKS):
+            try:
+                aside = _file_door(self.home / "state.db").session_files_set_aside(run_started_ns())
+            except (PersistenceError, OSError) as exc:
+                faults.append(Fault(self.home / "sessions" / ".trash", str(exc)))
+                break
+            new = [(path, place) for path, place in aside if path not in done]
+            if not new:
+                break
+            for path, place in new:
+                done.add(path)
+                found.add(place.name)
+                if self.there(path) or folded_into_copy(path, place=place, live=True):
+                    continue
+                try:
+                    why = self.take(path)
+                except (OSError, ValueError) as exc:
+                    why = str(exc)
+                if why is not None:
+                    faults.append(Fault(path, why))
+        for path in self.moved:
+            if path.name in found:
+                continue
+            if is_heating(path.parts[-3:]):  # published under the session's name, or it held no message
+                logger.info("%s, which a heat was making, is there no more", path)
+                continue
+            faults.append(Fault(path, MOVED))
+        return faults
+
+
+class ZippedSessionFiles(SessionFiles):
+    """Those of a home whose files go into the archive ``zf`` under ``prefix`` (``backup._write_zip_entries``)."""
+
+    def __init__(self, zf: zipfile.ZipFile, home: Path, prefix: Path, out_path: Path, on_error) -> None:
+        super().__init__(home, self._zipped, lambda path: self._rel(path).as_posix() in zf.NameToInfo)
+        self.zf, self.prefix, self.out_path, self.on_error, self.size = zf, prefix, out_path, on_error, 0
+
+    def _rel(self, path: Path) -> Path:
+        return self.prefix / path.relative_to(self.home)
+
+    def _zipped(self, path: Path) -> Optional[str]:
+        from hermes_cli import backup
+
+        failed: list[Path] = []
+        if backup.is_database_file(path):
+            size = backup._zip_sqlite_snapshot(self.zf, path, self._rel(path), self.out_path, failed.append, self.on_error)
+        else:
+            try:
+                backup._write_zip_file(self.zf, path, str(self._rel(path)))
+                size = path.stat().st_size
+            except FileNotFoundError as exc:  # moved
+                return str(exc)
+        self.size += size or 0
+        return NO_COPY if failed else None
+
+    def finish(self) -> int:
+        """The second look, each fault to ``on_error``; the bytes archived."""
+        for fault in self.second_look():
+            self.on_error(self._rel(fault.path), fault.why)
+        return self.size
+
+
+class SnapshotSessionFiles(SessionFiles):
+    """Those of a home whose files go into the quick snapshot being made in ``staging``, each into its ``manifest``."""
+
+    def __init__(self, home: Path, staging: Path, manifest: dict, failed_dbs: list[str], left_out: list[str],
+                 oversized: list[str], too_large: Callable[[Path, str], bool]) -> None:
+        super().__init__(home, self._copied)
+        self.staging, self.manifest, self.failed_dbs, self.left_out = staging, manifest, failed_dbs, left_out
+        self.oversized, self.too_large = oversized, too_large
+
+    def _copied(self, path: Path) -> Optional[str]:
+        from hermes_cli import backup
+
+        name = path.relative_to(self.home).as_posix()
+        if self.too_large(path, name):
+            self.oversized.append(name)
+            return None
+        copy, failed = self.staging / name, []
+        try:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix == ".db":
+                backup._snapshot_named(path, copy, name, failed, self.left_out)
+            elif not (backup._snapshot_db(path, copy) and restorable_store_copy(path, copy)):  # ``.db.<when>.<why>``
+                failed.append(name)
+            if copy.exists():
+                self.manifest[name] = copy.stat().st_size
+        except OSError as exc:
+            logger.warning("Could not snapshot %s: %s", name, exc)
+        return NO_COPY if failed else None
+
+    def copy_all(self, names: list[str]) -> None:
+        """Copy the files at ``names``, then take the second look; what has no good copy goes to ``failed_dbs``."""
+        for name in names:
+            place = self.home / name
+            if (place.is_file() or not os.path.lexists(place)) and self.carry(place) is not None:
+                self.failed_dbs.append(name)
+        for fault in self.second_look():
+            name = fault.path.relative_to(self.home).as_posix()
+            self.failed_dbs.append(name)
+            print(f"  ⚠ Snapshot: session file NOT captured: {name}: {fault.why}")

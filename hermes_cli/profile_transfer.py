@@ -168,9 +168,12 @@ def _named_ignore(profile_dir: Path):
 def backup_database(source: Path, target: Path) -> None:
     """Snapshot a SQLite store through the shared backup path (``hermes backup``'s: the store admin's
     ``backup_to``, with its deadline and cleanup); a pack never ships a torn or missing copy."""
-    from hermes_cli.backup import _snapshot_db
+    from hermes_cli.backup import _snapshot_db, verify_sqlite_integrity
+    from hermes_cli.backup_restore import copy_not_kept
     if not _snapshot_db(source, target):
         raise OSError(f"Could not take a consistent copy of {source}")
+    if copy_not_kept(source, unless=lambda: verify_sqlite_integrity(target)["valid"]):
+        raise OSError(f"The copy of {source} fails the integrity check, and session files were folded into it")
 
 
 #: Chat media at a profile's root that saved messages point at by path (``@image:<home>/images/...``):
@@ -197,7 +200,10 @@ def _is_sqlite(path: Path) -> bool:
 
 def _without_databases(ignore, found: list[Path]):
     """*ignore* that also leaves out every SQLite store and its sidecars, noting each store the copy
-    would have carried in *found*: those are added through :func:`backup_database`, never copied raw."""
+    would have carried in *found*: those are added through :func:`backup_database`, never copied raw.
+    The file a heat is making is one too: it is renamed when the heat ends."""
+    from hermes_cli.backup_session_files import is_heating
+
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
         for entry in contents:
@@ -205,7 +211,8 @@ def _without_databases(ignore, found: list[Path]):
                 continue
             if entry.endswith(_SQLITE_SIDECARS):
                 ignored.add(entry)
-            elif entry.endswith(".db") and _is_sqlite(Path(directory) / entry):
+            elif (is_heating((*Path(directory).parts[-2:], entry))
+                  or entry.endswith(".db") and _is_sqlite(Path(directory) / entry)):
                 found.append(Path(directory) / entry)
                 ignored.add(entry)
         return ignored
@@ -227,11 +234,21 @@ def _copy_media(profile_dir: Path, staged: Path) -> None:
 def stage_profile(name: str, staged: Path) -> Path:
     """A copy of profile *name* at *staged*, ready to archive (see the module docstring)."""
     from hermes_cli.backup_links import linked_session_files
-    from hermes_cli.backup_restore import copy_out_run, folded_into_copy, is_session_file
-    from hermes_cli.profiles import _default_export_ignore, _existing_profile_dir
+    from hermes_cli.backup_restore import copy_out_run
+    from hermes_cli.profiles import _existing_profile_dir
     canon, profile_dir = _existing_profile_dir(name)
     if refusal := linked_session_files(profile_dir):
         raise ValueError(refusal)
+    with copy_out_run():  # from the first listing: a session file moved since is looked for
+        _stage(canon, profile_dir, staged)
+    if refusal := linked_session_files(profile_dir):  # put there while the profile was copied
+        raise ValueError(refusal)
+    return profile_dir
+
+
+def _stage(canon: str, profile_dir: Path, staged: Path) -> None:
+    from hermes_cli.backup_session_files import SessionFiles, in_a_shard
+    from hermes_cli.profiles import _default_export_ignore
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
     found: list[Path] = []
     shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, found))
@@ -244,24 +261,35 @@ def stage_profile(name: str, staged: Path) -> Path:
     from hermes_cli.projects_db import clone_profile_projects
     stores = set(found) | {profile_dir / rel for rel in AGENT_ROOT_DBS if (profile_dir / rel).is_file()}
     stores.discard(profile_dir / "projects.db")  # a named agent's pre-shared-store file: superseded
-    # state.db before the files in the shards of sessions/: one it folded into its copy is not carried too.
-    with copy_out_run():
-        for source in sorted(stores, key=lambda path: (is_session_file(path.relative_to(profile_dir).as_posix()), path)):
-            if folded_into_copy(source):
-                continue
-            target = staged / source.relative_to(profile_dir)
-            target.parent.mkdir(parents=True, exist_ok=True)
+
+    def copied(source: Path) -> Optional[str]:
+        target = staged / source.relative_to(profile_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
             backup_database(source, target)
+        except OSError as exc:
+            return str(exc)
+        return None
+
+    # state.db before the files in the shards of sessions/: one it folded into its copy is not carried too.
+    shards = {path for path in stores if in_a_shard(path.relative_to(profile_dir).parts)}
+    for source in sorted(stores - shards):
+        if why := copied(source):
+            raise OSError(why)
+    files = SessionFiles(profile_dir, copied, lambda path: (staged / path.relative_to(profile_dir)).exists())
+    for source in sorted(shards):
+        if why := files.carry(source):
+            raise OSError(why)
+    if faults := files.second_look():
+        raise OSError("; ".join(f"{fault.path}: {fault.why}" for fault in faults))
     clone_profile_projects(profile_dir, staged, keep_ids=True)
-    if refusal := linked_session_files(profile_dir):  # put there while the profile was copied
-        raise ValueError(refusal)
-    return profile_dir
 
 
 def pack_profiles(names: list[str], output: Path) -> list[LocalProfile]:
     """Write the transfer archive of profiles *names* to *output*; what it holds, in order."""
     from hermes_cli.archive_safe import make_targz
     from hermes_cli.backup_atomic import _atomic_output_path
+    from hermes_cli.backup_leased_staging import PACK_PREFIX, swept_staging
     known = {profile.name: profile for profile in local_profiles()}
     chosen = [known[name] for name in dict.fromkeys(names) if name in known]
     missing = [name for name in names if name not in known]
@@ -270,8 +298,7 @@ def pack_profiles(names: list[str], output: Path) -> list[LocalProfile]:
     if not chosen:
         raise ValueError("Choose at least one agent to copy.")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".transfer-pack-", dir=output.parent) as work:
-        root = Path(work)
+    with swept_staging(PACK_PREFIX, output.parent) as root:
         manifest = {"format": FORMAT, "profiles": []}
         inner: list[Path] = []
         (root / "inner").mkdir()

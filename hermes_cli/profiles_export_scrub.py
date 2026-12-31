@@ -154,13 +154,15 @@ def _snapshot_database(source: Path, target: Path) -> str | None:
     return f"{source}: its copy fails the integrity check ({check['message']})"
 
 
-def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str]):
+def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str], files):
     """*ignore* for the tree copy that also takes every SQLite database out of the raw copy, with its ``-wal``,
     ``-shm`` and ``-journal``, and stages it itself (``_snapshot_database``) when the walk reaches its folder; one
-    with no sound copy is named in *refused*. The cron store's database is only left out: the capture of its
+    with no sound copy is named in *refused*. A session's file goes through *files* (``SessionFiles``), which finds
+    one that is moved meanwhile. The cron store's database is only left out: the capture of its
     pair copies it under the cron lock (``profiles._capture_cron_pair``)."""
     from cron.runtime_state import DB_NAME as CRON_DB_NAME
     from hermes_cli.backup_restore import _STORE_FILE_NAMES
+    from hermes_cli.backup_session_files import in_a_shard, is_heating, whose_side
 
     def wrapped(directory: str, contents: list) -> set:
         ignored = set(ignore(directory, contents))
@@ -169,11 +171,21 @@ def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: li
         for entry in sorted((e for e in contents if e not in ignored), key=len):  # a database before its sidecars
             if any(entry == database + side for database in databases for side in SQLITE_SIDECARS):
                 continue  # part of that database, never one of its own
-            if _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
+            if is_heating((*folder.relative_to(profile_dir).parts, entry)) or _is_database(folder / entry, folder == profile_dir and entry in _STORE_FILE_NAMES):
                 databases.append(entry)
+        for entry in [e for e in contents if e not in ignored]:  # listed without its file, which was being moved
+            owner = whose_side(folder / entry, (*folder.relative_to(profile_dir).parts, entry))
+            if owner is not None and owner.name not in databases and not os.path.lexists(folder / entry):
+                ignored.add(entry)
+                if why := files.carry(owner):
+                    refused.append(why)
         for entry in databases:
             ignored.update((entry, *(entry + side for side in SQLITE_SIDECARS if not (folder / (entry + side)).is_dir())))
             if folder == profile_dir / "cron" and entry == CRON_DB_NAME:
+                continue
+            if in_a_shard((*folder.relative_to(profile_dir).parts, entry)):
+                if why := files.carry(folder / entry):
+                    refused.append(why)
                 continue
             target = staged / folder.relative_to(profile_dir) / entry
             target.parent.mkdir(parents=True, exist_ok=True)  # the walk makes the folder after this listing
@@ -198,6 +210,27 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
 
 
 def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
+    """:func:`_stage_whole` as one run, then the session files that were moved while it ran: ValueError for one that is
+    not found again."""
+    from hermes_cli.backup_restore import copy_out_run
+    from hermes_cli.backup_session_files import SessionFiles
+
+    def staged_at(path: Path) -> Path:
+        return staged / path.relative_to(profile_dir)
+
+    def take(path: Path) -> str | None:
+        staged_at(path).parent.mkdir(parents=True, exist_ok=True)
+        return _snapshot_database(path, staged_at(path))
+
+    files = SessionFiles(profile_dir, take, lambda path: staged_at(path).exists())
+    with copy_out_run() as folded:
+        _stage_whole(profile_dir, staged, ignore, files, folded)
+        if faults := files.second_look():
+            raise ValueError("refusing export: no archive was written, because a session file is not in it. "
+                             + "; ".join(f"{fault.path}: {fault.why}" for fault in faults))
+
+
+def _stage_whole(profile_dir: Path, staged: Path, ignore, files, folded: dict) -> None:
     """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. Every SQLite
     database is copied with the backup API and checked (``_snapshotting_databases``), never as raw files: a writer may
     be running. The staged ``state.db`` is then asked once which sessions it says are in files of their
@@ -216,7 +249,8 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     from persistence_assembly import open_store_admin
     from hermes_cli.backup_links import _linked_place  # heavy: not at CLI start
     from hermes_cli.backup_restore import (
-        copy_out_run, folded_into_copy, sessions_named_by, whole_store_copy)
+        copy_not_kept, folded_into_copy, sessions_named_by, whole_store_copy)
+    from hermes_cli.backup_integrity import verify_sqlite_integrity
 
     source, copy = profile_dir / "state.db", staged / "state.db"
     if (source.is_symlink() and "state.db" not in ignore(str(profile_dir), ["state.db"])
@@ -228,7 +262,7 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
                          "itself at that place and run the export again")
     refused: list[str] = []
     shutil.copytree(profile_dir, staged, symlinks=True, dirs_exist_ok=True,
-                    ignore=_snapshotting_databases(ignore, profile_dir, staged, refused))
+                    ignore=_snapshotting_databases(ignore, profile_dir, staged, refused, files))
     if refused:
         raise ValueError("refusing export: no archive was written, because a database in it would not be readable. "
                          + "; ".join(refused))
@@ -254,18 +288,20 @@ def _stage_tree(profile_dir: Path, staged: Path, ignore) -> None:
     own = staged.with_name(f".{staged.name}.state")  # make_whole fetches beside the copy: not among the staged files
     own.mkdir()
     try:
-        with copy_out_run() as folded:
-            if not whole_store_copy(fresh_copy, source, own / "state.db"):
-                raise ValueError(f"refusing export: the copy of {source} does not hold every message of the "
-                                 "sessions that are in files of their own (the reason is printed above)")
-            for side in ("", "-wal", "-shm", "-journal"):
-                copy.with_name(copy.name + side).unlink(missing_ok=True)
-            shutil.move(own / "state.db", copy)
-            for place in folded:  # only the very file that was folded, or an earlier version of it
-                # noqa: root-equality  place is a session's file, sessions/<shard>/<id>.db: never the profile folder itself
-                taken = staged / place.relative_to(profile_dir)
-                if folded_into_copy(taken, place=place):
-                    for side in ("", "-wal", "-shm", "-journal"):
-                        taken.with_name(taken.name + side).unlink(missing_ok=True)
+        if not whole_store_copy(fresh_copy, source, own / "state.db"):
+            raise ValueError(f"refusing export: the copy of {source} does not hold every message of the "
+                             "sessions that are in files of their own (the reason is printed above)")
+        if copy_not_kept(source, unless=lambda: verify_sqlite_integrity(own / "state.db")["valid"]):
+            raise ValueError(f"refusing export: the copy of {source} fails the integrity check, and session files "
+                             "were folded into it")
+        for side in ("", "-wal", "-shm", "-journal"):
+            copy.with_name(copy.name + side).unlink(missing_ok=True)
+        shutil.move(own / "state.db", copy)
+        for place in folded:  # only the very file that was folded, or an earlier version of it
+            # noqa: root-equality  place is a session's file, sessions/<shard>/<id>.db: never the profile folder itself
+            taken = staged / place.relative_to(profile_dir)
+            if folded_into_copy(taken, place=place):
+                for side in ("", "-wal", "-shm", "-journal"):
+                    taken.with_name(taken.name + side).unlink(missing_ok=True)
     finally:
         shutil.rmtree(own, ignore_errors=True)

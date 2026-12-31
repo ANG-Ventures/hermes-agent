@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -414,6 +415,37 @@ def trash_name(trash: Path, name: str, suffix: str = "") -> Path:
     while look(target := trash / f"{name}.{stamp}{suffix}") is not None:
         stamp += 1
     return target
+
+
+_ASIDE_NAME = re.compile(r"(?P<name>.+\.db|\..+\.db\.\d+\.heating)\.(?P<stamp>\d{15,})(?:\.[a-z]+)*", re.DOTALL)
+
+
+def aside_since(home: Path, since_ns: int) -> list[tuple[Path, Path]]:
+    """``(where it is, where it was)`` for each file moved into ``sessions/.trash`` from ``since_ns`` on, the last one
+    first, by the time in its name (``trash_name``). The second is the session's own place, or for a heat's staging file
+    its name in that shard. ``SessionFileRefused`` (``in_use``) when one is there and its WAL is still at the place: the
+    two are renamed one after the other (``to_trash``), so without it the file may lack its last turns."""
+    trash, found = home / "sessions" / ".trash", []
+    if not made(trash):
+        return []
+    for path in trash.iterdir():
+        match = _ASIDE_NAME.fullmatch(path.name)
+        if match is None or int(match["stamp"]) < since_ns:
+            continue
+        name = match["name"]
+        session_id = name[:-len(".db")] if name.endswith(".db") else name[1:].rpartition(".db.")[0]
+        try:
+            place = path_for(home, session_id).with_name(name)
+        except SessionFileRefused:
+            continue  # not a session's file by its name
+        deadline = time.monotonic() + 1.0
+        while look(place) is None and (wal := look(Path(f"{place}-wal"))) is not None and wal.st_size:
+            if time.monotonic() > deadline:
+                raise SessionFileRefused("in_use", f"{place}-wal is still there and its file is {path}: a move of the "
+                                                   "two did not end")
+            time.sleep(0.01)
+        found.append((int(match["stamp"]), path, place))
+    return [(path, place) for _stamp, path, place in sorted(found, reverse=True)]
 
 
 def to_trash(path: Path, *, suffix: str = "") -> Path:
