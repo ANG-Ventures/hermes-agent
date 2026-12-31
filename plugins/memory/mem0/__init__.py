@@ -19,6 +19,8 @@ Or via $HERMES_HOME/mem0.json.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from datetime import datetime, timezone
+import hashlib
 import http.client
 import io
 import json
@@ -326,7 +328,6 @@ def capture_is_on(value: str) -> bool:
 
 
 def _iso_utc(ts: float) -> str:
-    from datetime import datetime, timezone
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
@@ -923,7 +924,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def save_config(self, values, hermes_home):
         """Write config to $HERMES_HOME/mem0.json."""
-        import json
         from pathlib import Path
         config_path = Path(hermes_home) / "mem0.json"
         existing = {}
@@ -1256,7 +1256,6 @@ class Mem0MemoryProvider(MemoryProvider):
         """Short non-reversible hash of the gated query for FIELD AUDIT (INV-6/RC pass-4):
         lets us tell WHICH query was over-gated without logging its content."""
         try:
-            import hashlib
             return hashlib.sha256((text or "").encode("utf-8", "ignore")).hexdigest()[:10]
         except Exception:
             return "-"
@@ -1723,7 +1722,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _dedup_cos(a, b) -> float:
-        import math
         dot = sum(x * y for x, y in zip(a, b))
         na = math.sqrt(sum(x * x for x in a))
         nb = math.sqrt(sum(x * x for x in b))
@@ -1749,7 +1747,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _bgr_norm_hash(text: str) -> str:
-        import hashlib
         # Case is kept: paths, hostnames and ids are case-sensitive pointers.
         return hashlib.md5(" ".join((text or "").split()).encode("utf-8")).hexdigest()
 
@@ -2706,7 +2703,6 @@ class Mem0MemoryProvider(MemoryProvider):
         provenance must not drop, delay or fail a capture (sync_turn enqueues without it on any error)."""
         if not self._capture_provenance and self._backend != "hindsight":
             return None  # (Hindsight ranks by date, so a turn sent there is always dated)
-        from datetime import datetime, timezone
         at = None
         if isinstance(turn_user_at, (int, float)) and not isinstance(turn_user_at, bool):
             try:

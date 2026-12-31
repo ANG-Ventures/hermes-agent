@@ -116,7 +116,37 @@ def test_think_is_refused_only_when_it_names_a_private_page(tools):
     assert tools.call(THINK, "s1") == json.dumps(CITES_PUBLIC)
 
 
+@pytest.mark.parametrize("answer", [
+    "strong\nacme/x", "strong\r\n\tacme/x", "strong, see _acme/x_",
+    json.dumps({"gaps": "strong\nacme/x"}),  # the shim prints a reply without an answer as JSON inside the text
+])
+def test_think_is_refused_wherever_the_page_name_stands(tools, answer):
+    tools.session("s1", chat_id="222")
+    tools.reply[THINK] = {"result": answer}
+    out = tools.call(THINK, "s1")
+    assert "strong" not in out and "withheld" in json.loads(out)["error"]
+
+
+def test_a_session_of_another_profile_with_the_same_id_lends_no_access(tools, monkeypatch, tmp_path):
+    tools.session("s1", chat_id="111")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "mem0.json").write_text((tmp_path / "mem0.json").read_text(encoding="utf-8"), encoding="utf-8")
+    here = get_plugin_manager()
+    with monkeypatch.context() as m:
+        m.setenv("HERMES_HOME", str(other))
+        tools.session("s1")
+        try:
+            assert get_plugin_manager() is not here
+            assert "secret" not in tools.call(SEARCH, "s1")
+        finally:
+            get_plugin_manager().unload()
+    assert tools.call(SEARCH, "s1") == json.dumps(MCP_ROWS)
+
+
 @pytest.mark.parametrize("reply", [
+    {"result": "- **notes/y** — Public Note\n[0.91] acme/x -- secret text"},
+    {"results": [{"slug": "acme/x"}], "structuredContent": {"rows": ["secret"]}},
     {"result": "[0.91] acme/x -- secret text"},                       # the rail's cold CLI format
     {"result": MCP_ROWS["result"], "structuredContent": {"rows": ["secret"]}},
     {"result": {"rows": ["secret"]}},

@@ -28,14 +28,15 @@ _ROW = re.compile(r"- \*\*(.+?)\*\*")  # a hit as rail_render.py prints it; its 
 _EMPTY = ("(no results)", "(empty result)")
 
 _lock = threading.Lock()
-_chats: "weakref.WeakKeyDictionary[Any, Tuple[Any, ...]]" = weakref.WeakKeyDictionary()  # provider -> chat, thread id
+# provider -> (profile home, (chat id, thread id))
+_chats: "weakref.WeakKeyDictionary[Any, Tuple[str, Tuple[Any, ...]]]" = weakref.WeakKeyDictionary()
 _installed: Dict[str, Tuple[Any, Callable[[], Any]]] = {}  # profile home -> (live registration, how to register again)
 
 
 def track(provider: Any, *chat_ids: Any) -> None:
     """Remember the chat an initialized provider serves; its `_session_id` names the session."""
     with _lock:
-        _chats[provider] = tuple(i for i in chat_ids if i)
+        _chats[provider] = str(get_hermes_home()), tuple(i for i in chat_ids if i)
 
 
 def forget(provider: Any) -> None:
@@ -50,8 +51,10 @@ def _hidden(config: Dict[str, Any], session_id: str) -> Tuple[str, ...]:
     if config.get("_config_unreadable"):
         raise ValueError("mem0.json cannot be read")
     block, raw = gbrain_recall.gbrain_block(config)
+    here = str(get_hermes_home())  # a session id is unique within one profile only
     with _lock:
-        chats = [ids for p, ids in _chats.items() if ids and session_id and p._session_id == session_id]
+        chats = [ids for p, (home, ids) in _chats.items()
+                 if ids and home == here and session_id and p._session_id == session_id]
     try:
         return tuple({p for ids in chats or [()] for p in gbrain_recall.hidden_prefixes(raw, *ids)})
     except ValueError as e:
@@ -59,8 +62,10 @@ def _hidden(config: Dict[str, Any], session_id: str) -> Tuple[str, ...]:
 
 
 def _names_hidden(text: str, hidden: Tuple[str, ...]) -> bool:
-    """True when a slug under a hidden prefix stands anywhere in the text."""
-    return bool(re.search(r"(?<![\w/-])(?:" + "|".join(map(re.escape, hidden)) + ")", text, re.IGNORECASE))
+    """True when a slug under a hidden prefix stands anywhere in the JSON text, also right after an escaped line
+    break or tab (the `n` of `\\n` is not part of a word) and in `_italics_`."""
+    prefixes = "|".join(map(re.escape, hidden))
+    return bool(re.search(rf"(?:(?<![^\W_]|[/-])|(?<=\\[nrt]))(?:{prefixes})", text, re.IGNORECASE))
 
 
 def _visible_text(text: str, hidden: Tuple[str, ...]) -> Tuple[str, int]:
@@ -71,7 +76,7 @@ def _visible_text(text: str, hidden: Tuple[str, ...]) -> Tuple[str, int]:
     for line in text.split("\n"):
         if m := _ROW.match(line):
             hits.append((m[1], [line]))
-        elif hits:
+        elif hits and (not line.strip() or line[0].isspace()):
             hits[-1][1].append(line)
         elif line.strip():
             raise ValueError("search result is not in the known row format")
@@ -81,12 +86,12 @@ def _visible_text(text: str, hidden: Tuple[str, ...]) -> Tuple[str, int]:
 
 def _filter_search(doc: Dict[str, Any], hidden: Tuple[str, ...]) -> int:
     """Drop the hidden hits from a search reply in place; returns how many."""
+    if "structuredContent" in doc:
+        raise ValueError("search result carries a second copy of its rows")
     if isinstance(doc.get("results"), list):  # fleet-knowledge
         rows = doc["results"]
         doc["results"] = [r for r in rows if r.get("slug") and not str(r["slug"]).lower().startswith(hidden)]
         return len(rows) - len(doc["results"])
-    if "structuredContent" in doc:
-        raise ValueError("search result carries a second copy of its rows")
     doc["result"], dropped = _visible_text(doc["result"], hidden)  # the MCP shim
     return dropped
 
@@ -117,7 +122,7 @@ def register(ctx: Any, load_config: Callable[[], Dict[str, Any]]) -> None:
             return next_call()
         try:
             hidden = _hidden(load_config(), session_id)
-        except Exception as e:  # a filter that cannot be read must never pass for "no filter"
+        except Exception as e:  # health: allow BLE001 -- a filter that cannot be read must never pass for "no filter"
             logger.error("gbrain tool refused: %s", e)
             return tool_error(f"gbrain_{tool[1]} refused: the private-page filter cannot be read ({e})")
         result = next_call()
@@ -125,7 +130,7 @@ def register(ctx: Any, load_config: Callable[[], Dict[str, Any]]) -> None:
             return result
         try:
             return filter_result(tool[1], result, hidden)
-        except Exception as e:  # an escaping error would hand the model the unfiltered result
+        except Exception as e:  # health: allow BLE001 -- an escaping error would hand the model the unfiltered result
             logger.error("gbrain_%s result withheld: %s", tool[1], type(e).__name__)
             return tool_error(f"gbrain_{tool[1]} result withheld: private pages could not be filtered out of it")
 
