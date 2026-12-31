@@ -6794,8 +6794,10 @@ def correct_counted_run_outcome(
     """Replace the outcome of a run ``mark_job_run`` ALREADY counted (restart recovery wrote it as
     ``unknown``/interrupted) with the run's real outcome (t_854cd586). Only status, error and
     streak fields change: ``repeat.completed``, ``next_run_at`` and the claims were advanced by
-    that first call and must not advance twice. The failure the first call counted is undone."""
+    that first call and must not advance twice. The failure the first call counted is undone; a declared
+    findings exit is not one (``_record_run_outcome``), so it counts none in its place."""
     def apply(jobs, _i, job):
+        failed = not success and not is_declared_findings_exit(job, error)
         prior_failure = job.get("last_status") not in ("ok", "delivery_failed")
         streak = int(job.get("failure_streak") or 0)
         if prior_failure and streak > 0:
@@ -6803,12 +6805,12 @@ def correct_counted_run_outcome(
         # The sticky last_failure stamp (#118354) of that first call goes with it; an older run's stays.
         stamp = job.get("last_failure")
         if prior_failure and isinstance(stamp, dict) and stamp.get("at") == job.get("last_run_at"):
-            job["last_failure"] = None if success else {"at": last_run_at, "detail": persisted_error(error) or "run failed"}
+            job["last_failure"] = {"at": last_run_at, "detail": persisted_error(error) or "run failed"} if failed else None
         job["last_run_at"] = last_run_at
         job["last_status"] = "ok" if success else "error"
         job["last_error"] = None if success else persisted_error(error)
         job["error_repeat_streak"] = 0 if success else 1
-        job["failure_streak"] = 0 if success else streak + 1
+        job["failure_streak"] = streak + 1 if failed else 0
         run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)

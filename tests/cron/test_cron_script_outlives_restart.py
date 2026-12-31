@@ -303,6 +303,30 @@ def test_settled_outcome_counts_the_run_once(env, rc):
     assert final.get("enabled", True) and final.get("state") != "completed"
 
 
+@pytest.mark.parametrize("counted", [True, False], ids=["counted-by-recovery", "not-counted"])
+def test_settled_finding_is_not_a_failure(env, counted):
+    """t_82557819: a declared findings exit settled after a restart leaves the same record whether or not
+    recovery's reconcile had already counted the run as interrupted."""
+    from cron.executions import recover_interrupted_executions
+    from cron.jobs import get_job, update_job
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job, started, release = _make_job(env, 3)
+    update_job(job["id"], {"findings_rc": 3})
+    _gateway_dies_mid_run(env, job["id"], started)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    assert recover_interrupted_executions() == 1
+    if counted:
+        InProcessCronScheduler._reconcile_jobs_after_recovery()
+        assert get_job(job["id"])["failure_streak"] == 1
+    assert _settle_script_outcomes() == 1
+
+    final = get_job(job["id"])
+    assert final["last_outcome"]["kind"] == "findings", final
+    assert (final["last_status"], final["failure_streak"], final.get("last_failure")) == ("error", 0, None), final
+
+
 def test_record_outlives_the_runner_until_the_run_is_recorded(env):
     """Prism 111cd4f574ad: the runner returning is not the run being recorded. The record stays
     until finish_execution writes the attempt's terminal row."""
