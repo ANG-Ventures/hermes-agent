@@ -336,6 +336,73 @@ def test_the_check_before_a_later_call_also_moves_or_keeps(end, third):
         assert rig.calls == []
 
 
+FOURTH = ("prov-d", "fourth-model")
+
+
+@pytest.mark.parametrize("end", ["timed-out", "attempts-spent"])
+def test_a_move_inside_the_loop_skips_a_fallback_the_request_does_not_fit(end):
+    """The compression budget is spent, so the next iteration would send 250k to a 130k route unchecked."""
+    from agent.turn_preflight import run_preflight_compression
+
+    rig = Rig(_primary_refuses)
+    rig.windows = {BACKUP[1]: 128_000, THIRD[1]: 130_000}
+    agent = rig.agent(chain=[*CHAIN, *({"provider": p, "model": m} for p, m in (THIRD, FOURTH))])
+    agent.max_compression_attempts = 1
+    assert rig.turn(agent, _history(40_000))["final_response"].startswith("served by prov-b")
+    rig.calls.clear()
+    agent.context_compressor.should_defer_preflight_to_real_usage = lambda _tokens: False
+    if end == "timed-out":
+        rig.compress.side_effect = _timed_out_pass(agent)
+
+    def _gate(agent_, v, **kw):
+        if end == "attempts-spent" and agent_.provider == BACKUP[0]:
+            v.compression_attempts, kw["provider_overflow_preflight"] = kw["max_compression_attempts"], True
+        return run_preflight_compression(agent_, v, **kw)
+
+    with patch("agent.turn_context_compaction.run_turn_start_compaction", side_effect=_no_turn_start_compaction), \
+         patch("agent.turn_preflight_gate.run_preflight_compression", side_effect=_gate):
+        result = rig.turn(agent, _history(250_000))
+    assert rig.calls == [FOURTH] and result["final_response"].startswith("served by prov-d")
+
+
+def test_the_next_fallback_is_judged_on_the_request_it_would_get():
+    """The small backup is charged for replayed reasoning that the last fallback is never sent."""
+    rig, agent = _resumed_on_a_small_backup(True, third_window=128_000)
+    history = _history(40_000)
+    for row in history[1::2]:
+        row["reasoning_content"] = "think " * 25_000
+    with patch("agent.turn_context._agent_stale_thinking_on_wire", side_effect=lambda a: a.provider != THIRD[0]):
+        result = rig.turn(agent, history)
+    assert rig.compress.call_count == 1  # it was too large for the backup
+    assert rig.calls == [THIRD] and result["final_response"].startswith("served by prov-c")
+
+
+@pytest.mark.parametrize("end", ["timed-out", "attempts-spent"])
+def test_a_steer_no_model_read_goes_back_to_its_queue_when_the_turn_ends_unsent(end):
+    from agent.interrupt_control import SteerPart, reconcile_steer_tickets, stage_steer_row
+    from agent.turn_preflight import run_preflight_compression
+
+    rig, agent = _resumed_on_a_small_backup(None)
+    if end == "timed-out":
+        rig.compress.side_effect = _timed_out_pass(agent)
+    row = {"role": "user", "content": "look at the other file"}
+
+    def _gate(agent_, v, **kw):
+        agent_._steer_last_drain = (row["content"], [SteerPart("t-1", row["content"])])
+        stage_steer_row(agent_, row["content"], row)
+        v.messages.append(row)
+        if end == "attempts-spent":
+            v.compression_attempts, kw["provider_overflow_preflight"] = kw["max_compression_attempts"], True
+        return run_preflight_compression(agent_, v, **kw)
+
+    with patch("agent.turn_context_compaction.run_turn_start_compaction", side_effect=_no_turn_start_compaction), \
+         patch("agent.turn_preflight_gate.run_preflight_compression", side_effect=_gate):
+        result = rig.turn(agent, _history(250_000))
+    _assert_kept(result)
+    assert rig.calls == [] and row["content"] not in [m["content"] for m in result["messages"]]
+    assert reconcile_steer_tickets(agent) == {"t-1": "pending"}
+
+
 def test_a_turn_too_large_for_a_route_that_never_refused_still_resets():
     """Fail-closed stays: with no refusal remembered the stop is a real exhaustion, fallback or not."""
     rig = Rig(lambda *_: False)

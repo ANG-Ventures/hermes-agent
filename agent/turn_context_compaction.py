@@ -491,7 +491,9 @@ def _preflight_compression(
 
 def _fail_closed_or_move(agent: Any, out: CompactionOutcome, request_tokens: int, *checks: Any) -> None:
     """Run the fail-closed ``checks``. On a turn that already left a refusing route, a check that stops the
-    request moves it to the next fallback and asks again there; it raises once no fallback is left."""
+    request moves it to the next fallback and asks again there, for the request as that route would get it
+    (one may drop the replayed reasoning another is sent); it raises once no fallback is left."""
+    from agent import turn_context as _tc
     from agent.conversation_loop import _sync_failover_system_message
     from agent.turn_context import PreflightCompressionTimedOut
     from agent.turn_overflow import leave_refusing_route, refusal_keeps_session
@@ -505,6 +507,7 @@ def _fail_closed_or_move(agent: Any, out: CompactionOutcome, request_tokens: int
             if not refusal_keeps_session(agent) or not leave_refusing_route(agent, request_tokens):
                 raise
             out.active_system_prompt = _sync_failover_system_message(agent, None, out.active_system_prompt)
+            request_tokens = _tc._preflight_request_tokens(agent, out.messages, out.active_system_prompt or "")
 
 
 def _run_preflight_passes(

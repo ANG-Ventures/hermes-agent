@@ -22,9 +22,12 @@ from agent.context_engine.contract import (
 from agent.conversation_compression import (
     PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
     compression_skipped_due_to_lock, context_compression_timed_out, conversation_history_after_compression,
+    request_exceeds_model_window,
 )
 from agent.conversation_compression_feasibility import ensure_compression_feasibility_checked
-from agent.turn_context import _review_fork_first_request_pending, timed_out_request_fits_window
+from agent.turn_context import (
+    _preflight_request_tokens, _review_fork_first_request_pending, timed_out_request_fits_window,
+)
 from agent.turn_context_compaction import (
     _apply_grown_window, _blocked_compress_reason, _clear_overflow_warn, _refund_api_call,
     _reanchor, _reset_retry_state_after_compaction,
@@ -78,6 +81,7 @@ def run_preflight_compression(
         _compression_deferred_result, _maybe_grow_local_window, _provider_overflow_exhausted_result,
         _should_skip_model_call_for_reference_handoff, _sync_failover_system_message,
     )
+    from agent.interrupt_control import take_back_undispatched_steers
     from agent.turn_overflow import kept_unsent_result, leave_refusing_route, refusal_keeps_session
 
     def _done(action: str, result: Optional[dict[str, Any]] = None) -> PreflightGateVerdict:
@@ -85,15 +89,20 @@ def run_preflight_compression(
         return v
 
     def _leave_or_keep() -> Optional[PreflightGateVerdict]:
-        """On a turn that already left a refusing route: the next fallback, else the turn ends with the
-        session kept. ``None`` on any other turn."""
+        """On a turn that already left a refusing route: the next fallback whose window is not known to be
+        too small, else the turn ends with the session kept. ``None`` on any other turn. The fit is checked
+        here because the spent compression budget lets the next iteration send without a check."""
         if not refusal_keeps_session(agent):
             return None
         v.api_call_count = _refund_api_call(agent, v.api_call_count)
-        if leave_refusing_route(agent, request_pressure_tokens):
+        tokens = request_pressure_tokens
+        while leave_refusing_route(agent, tokens):
             v.active_system_prompt = _sync_failover_system_message(agent, None, v.active_system_prompt)
-            v.pending_moa_prepared_request, v._provider_overflow_recovery_pending = None, False
-            return _done("continue")
+            tokens = _preflight_request_tokens(agent, v.messages, v.active_system_prompt or "")
+            if request_exceeds_model_window(agent, tokens) is not True:
+                v.pending_moa_prepared_request, v._provider_overflow_recovery_pending = None, False
+                return _done("continue")
+        take_back_undispatched_steers(agent, v.messages)  # this exit skips the finalizer, which does it
         agent._persist_session(v.messages, v.conversation_history)
         return _done("return", kept_unsent_result(agent, v.messages, v.api_call_count))
 
@@ -233,6 +242,8 @@ def run_preflight_compression(
                 and timed_out_request_fits_window(agent, request_pressure_tokens)
             )
             if _timed_out and not _send_uncompressed:
+                reattach_undispatched_steer_rows(v.messages, _detached_steers)
+                _detached_steers = []
                 return _leave_or_keep() or _timed_out_stop()
             if _send_uncompressed or (v.messages is _pre_api_input and (
                 compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
