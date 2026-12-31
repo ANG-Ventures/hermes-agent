@@ -215,7 +215,7 @@ def request_author(copy: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     # Without a layout its wording splits it (a merged continuation marker), so split the text that is sent.
     facts = reader(record)
     split = facts is not None and facts.content != record["content"]
-    return {**record, "content": copy.get("content")} if split else record
+    return {**record, "content": copy.get("content")} if split else record  # sidecar-exempt: a record never has api_content
 
 
 def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:
