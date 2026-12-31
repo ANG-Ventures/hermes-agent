@@ -2119,6 +2119,7 @@ class Mem0MemoryProvider(MemoryProvider):
         keeps the handle and passes the same object to prefetch(turn_handle=...); nothing else can
         reach the search. ``session_id`` is read here once, for the document block only.
         Legacy mode returns None (prefetch() then serves the previous-message lookup)."""
+        gbrain_tools.ensure()
         if not self._prefetch_current_turn or not self._auto_recall:
             return None
         sid = str(kwargs.get("session_id") or "")

@@ -29,7 +29,7 @@ _EMPTY = ("(no results)", "(empty result)")
 
 _lock = threading.Lock()
 _chats: "weakref.WeakKeyDictionary[Any, Tuple[Any, ...]]" = weakref.WeakKeyDictionary()  # provider -> chat, thread id
-_registrations: Dict[str, Any] = {}  # profile home -> the live middleware registration
+_installed: Dict[str, Tuple[Any, Callable[[], Any]]] = {}  # profile home -> (live registration, how to register again)
 
 
 def track(provider: Any, *chat_ids: Any) -> None:
@@ -108,8 +108,7 @@ def filter_result(kind: str, result: Any, hidden: Tuple[str, ...]) -> Any:
 
 
 def register(ctx: Any, load_config: Callable[[], Dict[str, Any]]) -> None:
-    """Put the filter on every tool call of this profile. Runs once per provider load: the new registration goes in
-    before the old one comes out, so there is always exactly one and never a moment with none."""
+    """Put the filter on every tool call of this profile. Runs once per provider load."""
 
     def private_gbrain_pages(tool_name: str = "", session_id: str = "", next_call: Any = None, **_: Any) -> Any:
         tool = _TOOL.search(tool_name)
@@ -129,9 +128,22 @@ def register(ctx: Any, load_config: Callable[[], Dict[str, Any]]) -> None:
             logger.error("gbrain_%s result withheld: %s", tool[1], type(e).__name__)
             return tool_error(f"gbrain_{tool[1]} result withheld: private pages could not be filtered out of it")
 
-    home = str(get_hermes_home())
-    fresh = ctx.register_middleware("tool_execution", private_gbrain_pages)
+    _install(lambda: ctx.register_middleware("tool_execution", private_gbrain_pages))
+
+
+def _install(add: Callable[[], Any]) -> None:
+    """The new registration goes in before the old one comes out: always one, never a moment with none."""
+    home, fresh = str(get_hermes_home()), add()
     with _lock:
-        old, _registrations[home] = _registrations.get(home), fresh
-    if old is not None:
-        old.dispose()
+        old, _installed[home] = _installed.get(home), (fresh, add)
+    if old is not None and old[0] is not None:
+        old[0].dispose()
+
+
+def ensure() -> None:
+    """Each turn: put the filter back when a forced plugin reload dropped it. Agents built before the reload go on
+    without loading the provider again."""
+    with _lock:
+        live = _installed.get(str(get_hermes_home()))
+    if live is not None and (live[0] is None or not live[0].active):
+        _install(live[1])
