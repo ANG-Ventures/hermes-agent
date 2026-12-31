@@ -354,8 +354,11 @@ def _store_path(hermes_home: str, config=None) -> Path:
 def held_sessions(session_ids, hermes_home: str) -> set[str]:
     """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of. None while the archive may be another profile's: dropping a chat there is for the
     user to ask, not for a weekly look."""
+    from .config import weekly_cleanup_enabled
     from .index_pass import held_sessions as held
     from .moved_rows import ARCHIVE_NAME, is_linked_elsewhere
+    if not weekly_cleanup_enabled():
+        return set()
     store_path = _store_path(hermes_home)
     found = held(store_path, session_ids)
     if found and is_linked_elsewhere(store_path):
@@ -368,8 +371,10 @@ def held_sessions(session_ids, hermes_home: str) -> set[str]:
 def clear_index(hermes_home: str, budget_s: float) -> None:
     """Take the words of deleted chats out of the search indexes of ``lcm.db``, for about *budget_s* seconds of a pass
     that begins once a week at most. The host calls it every minute."""
+    from .config import weekly_cleanup_enabled, weekly_cleanup_max_word_mb
     from .index_pass import clear_index as clear
-    clear(_store_path(hermes_home), budget_s)
+    if weekly_cleanup_enabled() and (most := weekly_cleanup_max_word_mb()):
+        clear(_store_path(hermes_home), budget_s, most * 1e6)
 
 
 def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_ids, budget_s: float, still_deleted) -> bool:

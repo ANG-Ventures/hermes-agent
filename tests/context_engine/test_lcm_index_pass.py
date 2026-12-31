@@ -2,6 +2,7 @@
 without anybody clearing them there go with it (t_96bc3f1e)."""
 import json
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
@@ -102,7 +103,7 @@ def test_a_pass_that_ran_out_of_time_goes_on_and_a_delete_meanwhile_waits_for_th
     assert not session_retention._owe_missed_chats(chats.store)
     with monkeypatch.context() as patch:
         patch.setattr(_index_scrub, "STEP_PAGES", 1)
-        index_pass.clear_index(chats.home / "lcm.db", 0)
+        index_pass.clear_index(chats.home / "lcm.db", 0, 1e9)
     assert _meta(chats, index_pass.INDEX_SCRUB_PASS) and _in_index(chats, "heron")
     began = _meta(chats, index_pass._BEGAN_AT)
     chats.delete("later")
@@ -112,6 +113,22 @@ def test_a_pass_that_ran_out_of_time_goes_on_and_a_delete_meanwhile_waits_for_th
     _a_week_later(chats)
     housekeeping_settled_results()
     assert not _in_index(chats, "quokka") and _meta(chats, index_pass.INDEX_SCRUB_DUE) is None
+
+
+@pytest.mark.parametrize("spec", [build_message_fts_spec(), build_nodes_fts_spec()], ids=lambda spec: spec.table_name)
+def test_no_merge_touches_the_indexes_while_one_is_being_rebuilt(chats, spec):
+    from plugins.context_engine.lcm import fts_rebuild
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    conn = chats.engine._store.connection
+    fts_rebuild._put(conn, fts_rebuild._stamp_key(spec), time.time())
+    conn.commit()
+    housekeeping_settled_results()
+    assert _in_index(chats, "heron") and _meta(chats, index_pass._BEGAN_AT) is None
+    conn.execute("DELETE FROM metadata WHERE key = ?", (fts_rebuild._stamp_key(spec),))
+    conn.commit()
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron")
 
 
 @pytest.mark.parametrize("spec", [build_message_fts_spec(), build_nodes_fts_spec()], ids=lambda spec: spec.table_name)
@@ -128,6 +145,141 @@ def test_no_merge_touches_the_indexes_while_one_is_damaged(chats, spec):
     conn.commit()
     housekeeping_settled_results()
     assert not _in_index(chats, "heron")
+
+
+def _with_common_word(chats, session_id, word):
+    """One word that fills index pages, in rows of two commits, so in two segments at first."""
+    for _ in range(2):
+        chats.say(session_id, *[f"{word} " * 6000] * 4)
+
+
+def _commonest(chats):
+    return index_pass.longest_word_bytes(chats.engine._store.connection, "messages_fts")
+
+
+def test_the_commonest_word_is_not_measured_too_small(chats):
+    _with_summary(chats, "kept", "bittern", 40)
+    before = _commonest(chats)
+    _with_common_word(chats, "kept", "heron")
+    conn = chats.engine._store.connection
+    in_parts = _commonest(chats)
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')")
+    conn.commit()
+    # 48,000 times the word, a byte each: it is about the same however many segments it is in.
+    assert before < 20_000 and 44_000 < _commonest(chats) <= in_parts < 75_000
+
+
+def test_an_index_with_too_common_a_word_is_left_out_for_a_week(chats, caplog):
+    _with_common_word(chats, "kept", "bittern")
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    assert not session_retention._owe_missed_chats(chats.store)
+    path = chats.home / "lcm.db"
+    for _ in range(3):
+        index_pass.clear_index(path, 10, 40_000)
+    assert _in_index(chats, "heron") == {"messages_fts"}, "the other index is merged all the same"
+    said = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert len(said) == 1 and "search index messages_fts" in said[0] and "over the limit of 0.0 MB" in said[0]
+    _a_week_later(chats)
+    index_pass.clear_index(path, 10, 40_000)
+    assert sum("search index messages_fts" in record.getMessage() for record in caplog.records) == 2
+    _a_week_later(chats)
+    index_pass.clear_index(path, 10, 1e9)
+    assert not _in_index(chats, "heron") and _meta(chats, index_pass._LEFT_OUT) is None
+    _a_week_later(chats)
+    index_pass.clear_index(path, 10, 0)
+    assert _meta(chats, index_pass._LEFT_OUT) is None, "nothing is due"
+    _sound(chats)
+
+
+def test_the_forget_half_goes_on_when_no_index_may_be_merged(chats, monkeypatch):
+    _with_summary(chats, "gone", "heron")
+    _delete_unseen(chats, monkeypatch, "gone")
+    monkeypatch.setattr(index_pass, "longest_word_bytes", lambda *_a: int(1e12))
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("gone") == 0 and not chats.summaries()
+    assert _in_index(chats, "heron") == {"messages_fts", "nodes_fts"} and _meta(chats, index_pass.INDEX_SCRUB_PASS) is None
+
+
+@pytest.mark.parametrize("setting, rows_left", [("weekly_cleanup: false", 12), ("weekly_cleanup_max_word_mb: 0", 0)])
+def test_the_weekly_work_can_be_switched_off(chats, monkeypatch, setting, rows_left):
+    from plugins.context_engine.lcm.config import LCMConfig
+    _with_summary(chats, "gone", "heron")
+    _delete_unseen(chats, monkeypatch, "gone")
+    config = chats.home / "config.yaml"
+    as_it_was = config.read_text(encoding="utf-8")
+    config.write_text(f"{as_it_was}lcm:\n  {setting}\n", encoding="utf-8")
+    assert LCMConfig.from_env().ignored_config_yaml_lcm_keys == []
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("gone") == rows_left and _in_index(chats, "heron") == {"messages_fts", "nodes_fts"}
+    assert _meta(chats, index_pass._BEGAN_AT) is None
+
+
+def test_the_limit_is_read_from_the_config(chats, monkeypatch):
+    chats.say("kept", "the bittern")  # the gateway looks at the stores that are open
+    limits = []
+    monkeypatch.setattr(index_pass, "clear_index", lambda _path, _budget, most: limits.append(most))
+    config = chats.home / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + "lcm:\n  weekly_cleanup_max_word_mb: 7\n", encoding="utf-8")
+    housekeeping_settled_results()
+    assert limits == [7e6]
+
+
+def test_no_pass_begins_while_the_rows_of_a_delete_are_still_going(chats):
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    due = chats.store.maintenance.context_forget_due()
+    clean = chats.store.state_meta.get(session_retention.CONTEXT_FORGET_PROGRESS)
+    chats.store.state_meta.set(session_retention.CONTEXT_FORGET_PROGRESS,
+                               json.dumps(dict.fromkeys(due.values(), session_retention._A_LOT)))
+    session_retention.weekly_context_cleanup(chats.store)
+    assert _meta(chats, index_pass._BEGAN_AT) is None and _in_index(chats, "heron")
+    chats.store.state_meta.set(session_retention.CONTEXT_FORGET_PROGRESS, clean)
+    session_retention.weekly_context_cleanup(chats.store)
+    assert not _in_index(chats, "heron")
+
+
+@pytest.mark.parametrize("what", ["messages", "a summary"])
+def test_messages_and_summaries_each_make_a_pass_due(chats, what):
+    chats.say("gone", *["the heron"] * (what == "messages"))
+    if what == "a summary":
+        chats.summarize("gone", "the heron", [])
+    assert _meta(chats, index_pass.INDEX_SCRUB_DUE) is None
+    chats.delete("gone")
+    assert _meta(chats, index_pass.INDEX_SCRUB_DUE)
+
+
+def test_a_step_neither_checkpoints_in_its_commit_nor_waits_long_and_a_failed_one_leaves_nothing(chats, monkeypatch):
+    from persistence.sqlite.housekeeping import _side_index_scrub, maintenance
+    from sqlite_support import is_sqlite_wal_reset_vulnerable
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    seen = {}
+
+    def fails(conn, *_args):
+        seen.update({name: conn.execute(f"PRAGMA {name}").fetchone()[0] for name in ("wal_autocheckpoint", "busy_timeout")})
+        seen["conn"] = conn
+        conn.execute("DELETE FROM metadata")
+        with closing(sqlite3.connect(chats.home / "lcm.db", timeout=0)) as other, pytest.raises(sqlite3.OperationalError):
+            other.execute("BEGIN IMMEDIATE")
+        raise sqlite3.DatabaseError("a test")
+
+    closed = _side_index_scrub._SideFile.close
+
+    def close(self):
+        seen["open"] = self._conn.in_transaction
+        closed(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_side_index_scrub, "scrub_index_step", fails)
+        patch.setattr(_side_index_scrub._SideFile, "close", close)
+        with pytest.raises(sqlite3.DatabaseError, match="a test"):
+            index_pass.clear_index(chats.home / "lcm.db", 10, 1e9)
+    assert seen["busy_timeout"] == maintenance._INDEX_SCRUB_PATIENCE_S * 1000 and seen["open"] is False
+    assert seen["wal_autocheckpoint"] == 0 or is_sqlite_wal_reset_vulnerable()
+    assert _meta(chats, index_pass.INDEX_SCRUB_DUE) and _meta(chats, index_pass._BEGAN_AT) is None
 
 
 def test_a_busy_store_loses_no_week(chats):
@@ -267,10 +419,9 @@ def test_a_relative_store_path_is_cleared_too(chats, monkeypatch):
     assert not _in_index(chats, "heron")
 
 
-def test_the_look_for_missed_chats_takes_a_few_at_a_time_and_ends(chats, monkeypatch):
+def test_the_look_for_missed_chats_takes_one_at_a_time_and_ends(chats, monkeypatch):
     """A summary whose sources are nowhere stays, so its chat is found by every look: once in each."""
-    monkeypatch.setattr(session_retention, "_SWEEP_CHATS", 2)
-    names = [f"chat{n}" for n in range(5)]
+    names = [f"chat{n}" for n in range(3)]
     for name in names:
         chats.say(name, "the heron")
         chats.summarize(name, f"of {name}", [987654])
@@ -279,7 +430,7 @@ def test_the_look_for_missed_chats_takes_a_few_at_a_time_and_ends(chats, monkeyp
     for _ in range(5):
         housekeeping_settled_results()
         left.append(sum(chats.rows(name) for name in names))
-    assert left == [5, 3, 1, 0, 0] and "after" not in json.loads(chats.store.state_meta.get(session_retention.CONTEXT_SWEEP))
+    assert left == [3, 2, 1, 0, 0] and "after" not in json.loads(chats.store.state_meta.get(session_retention.CONTEXT_SWEEP))
     assert chats.summaries() == {f"of {name}" for name in names} and not _in_index(chats, "heron") - {"nodes_fts"}
 
 

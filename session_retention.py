@@ -57,8 +57,6 @@ _A_LOT = "there is a lot of it"
 #: clear. ``{"began": when, "after": the id it is at, until it is done}``.
 CONTEXT_SWEEP = "context.sweep.v1"
 CONTEXT_SWEEP_EVERY_S = 7 * 86400.0
-#: Chats of that look put on the list in one tick: the summaries of all of them go in one write.
-_SWEEP_CHATS = 5
 
 
 @contextmanager
@@ -206,7 +204,8 @@ def weekly_context_cleanup(store, *, budget_s: float = INDEX_SCRUB_BUDGET_S) -> 
 
 
 def _owe_missed_chats(store) -> bool:
-    """The next few chats of the weekly look go on the list of what the engine is to forget -> whether there were any."""
+    """The next chat of the weekly look goes on the list of what the engine is to forget -> whether there was one. One a
+    tick: the summaries of all chats on the list go in one write, and those of 5 large chats held it for 1.1 s."""
     sweep, now = json.loads(store.state_meta.get(CONTEXT_SWEEP) or "{}"), time.time()
     if "after" not in sweep:
         if 0 <= now - sweep.get("began", 0.0) < CONTEXT_SWEEP_EVERY_S:
@@ -215,9 +214,9 @@ def _owe_missed_chats(store) -> bool:
     from plugins.context_engine import held_sessions
     listed = store.maintenance.context_forget_due()
     if deleted := [sid for sid in store.maintenance.deleted_chats() if sid > sweep["after"] and sid not in listed]:
-        deleted = sorted(held_sessions(deleted))[:_SWEEP_CHATS]
+        deleted = sorted(held_sessions(deleted))[:1]
     if deleted:
-        logger.info("the context engine still had text of %d session(s) deleted earlier; it goes now", len(deleted))
+        logger.info("the context engine still had text of session %s, deleted earlier; it goes now", deleted[0])
         store.maintenance.owe_context_forget(deleted)
         sweep["after"] = deleted[-1]
     else:

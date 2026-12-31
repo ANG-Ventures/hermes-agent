@@ -5,8 +5,11 @@ host's stepped merge (``persistence_assembly.scrub_side_index``) does that. It w
 40 GB for the largest store of the fleet, so the owner's ruling is one pass a week and not one per delete
 (2026-12-30). Pages that SQLite frees are not overwritten: they keep their text until they are used again.
 
+A merge step cannot end inside a word, so the commonest word of an index sets the longest hold of the write lock. An
+index whose commonest word is over a limit is left out of that week's pass, and its words of deleted chats stay.
+
 Marks in ``metadata``: a delete sets ``INDEX_SCRUB_DUE`` in its own transaction, and the host's merge keeps its place
-under ``INDEX_SCRUB_PASS``.
+under ``INDEX_SCRUB_PASS``. ``_LEFT_OUT`` names the indexes that the last pass left out, for the next one to look at.
 """
 
 from __future__ import annotations
@@ -30,6 +33,9 @@ INDEX_SCRUB_DUE = "fts.scrub.due.v1"
 INDEX_SCRUB_PASS = "fts.scrub.pass.v1"
 #: When the last pass began.
 _BEGAN_AT = "fts.scrub.began_at.v1"
+_LEFT_OUT = "fts.scrub.left_out.v1"
+#: What FTS5 fills of an index page.
+_PAGE_BYTES = 4050
 _PUT = "INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
 
 
@@ -54,14 +60,51 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
 
 def _runs_now(conn: sqlite3.Connection) -> bool:
     """A pass is open, or one is due and the last one began a week ago."""
-    if _get(conn, INDEX_SCRUB_DUE) is None:
+    if _get(conn, INDEX_SCRUB_DUE) is None and _get(conn, _LEFT_OUT) is None:
         return False
     since = time.time() - float(_get(conn, _BEGAN_AT) or 0.0)
     return _get(conn, INDEX_SCRUB_PASS) is not None or not 0 <= since < PASS_EVERY_S
 
 
-def clear_index(store_path: Path, budget_s: float) -> None:
-    """Go on with this week's pass for about *budget_s* seconds, or begin it. A few reads when there is none."""
+def longest_word_bytes(conn: sqlite3.Connection, table: str) -> int:
+    """About how much of the index *table* its commonest word takes once all segments are one; too much, never too little.
+
+    ``<table>_idx`` has the first term of each page on which one begins, cut short. So a word that fills pages is a gap
+    in the page numbers, and lies between the terms at both ends of it. Gaps of several segments whose terms overlap can
+    be of one word, and count together."""
+    gaps = conn.execute(
+        f"""SELECT term, next_term, next_page - page FROM (
+                SELECT term, pgno >> 1 AS page, LEAD(term) OVER w AS next_term, COALESCE(LEAD(pgno >> 1) OVER w,
+                    (SELECT MAX(id) - (i.segid << 37) + 1 FROM {table}_data
+                     WHERE id BETWEEN (i.segid << 37) + 1 AND (i.segid << 37) + (1 << 31) - 1)) AS next_page
+                FROM {table}_idx AS i WINDOW w AS (PARTITION BY segid ORDER BY term))
+            WHERE next_page - page > 1""")
+    edges = []
+    for term, next_term, pages in gaps:
+        edges.append((False, term, pages))
+        edges.append((next_term is None, next_term or b"", -pages))
+    edges.sort()  # at one term the gaps that end there, which are negative, come first
+    most = now = 0
+    for _is_last, _term, pages in edges:
+        now += pages
+        most = max(most, now)
+    return most * _PAGE_BYTES
+
+
+def _begin(conn: sqlite3.Connection, left_out: Collection[str]) -> None:
+    """In the first write of a pass, or the only one when it leaves every index out."""
+    conn.execute(_PUT, (_BEGAN_AT, str(time.time())))
+    if _get(conn, INDEX_SCRUB_DUE) is None:  # the last pass answered it for the other index
+        mark_index_scrub_due(conn)
+    if left_out:
+        conn.execute(_PUT, (_LEFT_OUT, json.dumps(sorted(left_out))))
+    else:
+        conn.execute("DELETE FROM metadata WHERE key = ?", (_LEFT_OUT,))
+
+
+def clear_index(store_path: Path, budget_s: float, max_word_bytes: float) -> None:
+    """Go on with this week's pass for about *budget_s* seconds, or begin it, without the indexes whose commonest word is
+    over *max_word_bytes*. A few reads when there is none."""
     store_path = store_path.absolute()  # LCM_DATABASE_PATH can be relative, and the merge opens the file as a URI
     if not store_path.exists():
         return
@@ -77,21 +120,38 @@ def clear_index(store_path: Path, budget_s: float) -> None:
 
         specs = (build_message_fts_spec(), build_nodes_fts_spec())
 
-        def go_on(step: sqlite3.Connection) -> bool:
-            if not _runs_now(step):  # it is done, or another process has done it
-                return False
+        def must_wait(step: sqlite3.Connection) -> bool:
             # A damaged index is rebuilt from the rows that are left, and so is one that is being rebuilt.
-            if any(integrity_flagged(step, spec) or rebuild_is_running(step, spec) for spec in specs):
+            return any(integrity_flagged(step, spec) or rebuild_is_running(step, spec) for spec in specs)
+
+        left_out: dict[str, int] = {}
+        if _get(conn, INDEX_SCRUB_PASS) is None:
+            if must_wait(conn):
+                return
+            sizes = {spec.table_name: longest_word_bytes(conn, spec.table_name) for spec in specs}
+            left_out = {table: size for table, size in sizes.items() if size > max_word_bytes}
+        merged = {spec.table_name: spec.indexed_column for spec in specs if spec.table_name not in left_out}
+
+        def go_on(step: sqlite3.Connection) -> bool:
+            if not _runs_now(step) or must_wait(step):  # it is done, or another process has done it
                 return False
             if _get(step, INDEX_SCRUB_PASS) is None:
-                step.execute(_PUT, (_BEGAN_AT, str(time.time())))
-                logger.info("LCM begins to take the words of deleted sessions out of the search indexes of %s", store_path)
-            return True
+                _begin(step, left_out)
+                for table, size in left_out.items():
+                    logger.warning("LCM leaves the words of deleted sessions in the search index %s of %s this week: its "
+                                   "commonest word takes up to %.1f MB, over the limit of %.1f MB "
+                                   "(lcm.weekly_cleanup_max_word_mb), and merging it would hold up every other write",
+                                   table, store_path, size / 1e6, max_word_bytes / 1e6)
+                if merged:
+                    logger.info("LCM begins to take the words of deleted sessions out of the search indexes of %s", store_path)
+            return bool(merged)
 
         configure_connection(conn)
-        scrub_side_index(conn, store_path, {spec.table_name: spec.indexed_column for spec in specs}, "metadata", budget_s, go_on)
-        if not _runs_now(conn):
-            logger.info("LCM has taken the words of deleted sessions out of the search indexes of %s", store_path)
+        scrub_side_index(conn, store_path, merged, "metadata", budget_s, go_on)
+        if merged and not _runs_now(conn):
+            kept = json.loads(_get(conn, _LEFT_OUT) or "[]")
+            logger.info("LCM has taken the words of deleted sessions out of the search indexes of %s%s", store_path,
+                        f", except {', '.join(kept)}" if kept else "")
 
 
 def held_sessions(store_path: Path, session_ids: Collection[str]) -> set[str]:
