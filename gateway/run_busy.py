@@ -2181,8 +2181,7 @@ class GatewayBusySessionMixin:
         an ack, redirect or drain notice is a new inbound message for its turn loop (#137027)."""
         from gateway.bot_peer_notices import automatic_notices_allowed
         if not automatic_notices_allowed(event.source):
-            logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
-            return
+            return logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
         reply_anchor = self._reply_anchor_for_event(event)
         return await adapter._send_with_retry(
             chat_id=event.source.chat_id, content=content,
@@ -2199,9 +2198,9 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
-        if notice := drain_notice(self, event, "drain_queued" if queued else "drain_rejected"):
-            if (sent := await self._send_busy_reply(event, adapter, notice.text)) is None or sent.success:
-                replied(self, event)
+        if (notice := drain_notice(self, event, "drain_queued" if queued else "drain_rejected")) and (
+                (sent := await self._send_busy_reply(event, adapter, notice.text)) is None or sent.success):
+            replied(self, event)
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
     # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.
