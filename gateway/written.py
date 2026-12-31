@@ -13,7 +13,7 @@ from typing import Any, Iterable, Optional
 
 from gateway import wake_kind as wakes
 from session_rules.automation import automation_descriptor
-from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, known_origin, parts_of, span_list
+from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, known_origin, parts_of, request_parts, span_list
 
 _AUTHOR_ORIGINS = {"wake": "wake", "plugin": "wake", "goal": "continuation", "resume": "continuation", "cron": "cron",
                    "api": "client"}
@@ -73,11 +73,14 @@ def of_command(event: Any, text: str) -> tuple:
 
 def of_row(row: Any, text: str) -> tuple:
     """``_written`` of a turn that sends the stored *row*'s *text* again."""
-    if row.get("content") == text:
-        if held := parts_of(row):
-            return tuple(part._replace(uid=None) for part in held)
-        return (Part(known_origin(row.get("origin")), None, text),)
-    return ()
+    if held := parts_of(row):
+        # All of it, or what /retry leaves of a row the host joined: the request, or all but the summary.
+        for sent in (held, request_parts(held), [part for part in held if part.origin != "summary"]):
+            fit = fit_parts(text, sent)
+            if fit and len(fit) == sum(bool(part.text.strip()) for part in sent):
+                return tuple(part._replace(uid=None) for part in fit)
+        return ()
+    return (Part(known_origin(row.get("origin")), None, text),) if row.get("content") == text else ()
 
 
 def fitted(event: Any) -> tuple[Optional[str], Optional[list[Part]]]:
@@ -126,9 +129,24 @@ def note_directive(prompts: dict, result: Any, arg: Any, origin: Optional[str] =
         note_host_prompt(prompts, result.get("message"), "continuation" if result.get("goal_resume") else origin)
 
 
+def host_prompt(prompts: Any, text: Any) -> Optional[dict]:
+    """``{"origin": ...}`` when *text* is one a command handed the client and the client has not sent yet."""
+    if not prompts or not isinstance(text, str) or (key := _key(text)) not in prompts:
+        return None
+    return {"origin": prompts[key]}
+
+
+def take_host_prompt(prompts: Any, text: Any) -> None:
+    """The client sent *text*: the same words again are the person's own."""
+    if prompts and isinstance(text, str):
+        prompts.pop(_key(text), None)
+
+
 def client_origin(prompts: Any, text: Any) -> Optional[str]:
     """Who wrote the *text* a person's own client submitted."""
-    return (prompts or {}).get(_key(text), "human") if isinstance(text, str) else None
+    if not isinstance(text, str):
+        return None
+    return known_origin(noted["origin"]) if (noted := host_prompt(prompts, text)) else "human"
 
 
 def _key(text: str) -> str:
@@ -136,14 +154,14 @@ def _key(text: str) -> str:
     return sanitize_user_prompt_text(text).strip()
 
 
-def claimed(live: Any, row: dict) -> tuple:
+def claimed(row: dict) -> tuple:
     """``_written`` of an admitted input: each member of its batch in the order ``session_queue_batch._join`` puts them."""
     from gateway.session_queue_batch import batch_label
     rows = row.get("origin_rows") or [row]
     mixed = len({bool(automation_descriptor(r["payload"])) for r in rows}) > 1
     out: list[Part] = []
     for member in rows:
-        found = _admitted(live, member)
+        found = _admitted(member)
         if mixed:
             out.append(Part("context_note", None, batch_label(member["payload"])))
             found = [found[0]._replace(gap=1), *found[1:]]
@@ -151,7 +169,7 @@ def claimed(live: Any, row: dict) -> tuple:
     return tuple(out)
 
 
-def _admitted(live: Any, row: dict) -> list[Part]:
+def _admitted(row: dict) -> list[Part]:
     from gateway.session_operator import is_viewer_input
     from gateway.session_results import input_facts
     payload = row["payload"]
@@ -171,6 +189,9 @@ def _admitted(live: Any, row: dict) -> list[Part]:
         return [Part(_AUTHOR_ORIGINS[author] if author in ("api", "cron") else None, None, text)]
     # A person's own client. A run nobody attends, a script's one-shot, another bot's words and a hidden send prove no
     # person typed the text.
+    cli = payload.get("cli_turn_v1") or {}
+    if (sent := cli.get("host_prompt")) is not None:  # a command wrote it (``SessionAuthority._submit``)
+        return [Part(known_origin(sent.get("origin")), None, text)]
     typed = (is_viewer_input(row) and not payload.get("unattended") and not payload.get("finite")
-             and not (payload.get("cli_turn_v1") or {}).get("turn_author") and not (payload.get("display_v1") or {}).get("display_kind"))
-    return [Part(client_origin(getattr(live, "host_prompts", None), text) if typed else None, None, text)]
+             and not cli.get("turn_author") and not (payload.get("display_v1") or {}).get("display_kind"))
+    return [Part("human" if typed else None, None, text)]

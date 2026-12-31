@@ -355,6 +355,21 @@ class TestComputeHostTurns:
         assert seen["ephemeral_during_turn"] == "PROFILE PERSONA"
         assert child["turn_system_context"] == ""
 
+    def test_child_knows_a_command_wrote_the_text(self, turn_env, monkeypatch):
+        """Only the parent process saw the command hand the client its next prompt."""
+        import tui_gateway.session_workdir as workdir
+
+        origins = []
+        submitted = workdir._submitted_origin
+        monkeypatch.setattr(workdir, "_submitted_origin", lambda *a: origins.append(submitted(*a)) or origins[-1])
+        agent, _seen = _recording_agent(None)
+        child = _session(agent=agent)
+        for noted in ({"host_prompt": {"origin": "continuation"}}, {}):
+            frame = {"type": "turn.start", "sid": "child-sid", "request_id": "r3", "session_key": "gw-session-key",
+                     "text": "go", **noted}
+            self._run_in_child(monkeypatch, frame, child)
+        assert origins == ["continuation", "human"]
+
     def test_parent_frame_round_trips_through_the_child(self, isolated, turn_env, monkeypatch):
         self._submit(system_context=ROOM_LINE)
         frame = dict(isolated.frames[0])

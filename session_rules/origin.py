@@ -160,18 +160,21 @@ def fit_parts(content: Any, parts: Iterable[Part]) -> Optional[list[Part]]:
     if content.count(first) == 1:
         starts.append(content.index(first))
     for start in starts:
-        out: list[Part] = []
-        end = start
+        # Where the parts so far can end -> how they fit there, best form first. A part's own trailing line feed can be
+        # the one that joins the next part, so the first form that matches is not always the one that fits.
+        ends: dict[int, tuple[Part, ...]] = {start: ()}
         for part in wanted:
-            gaps = dict.fromkeys((part.gap, 1, JOIN)) if out else (0,)
-            hit = next(((gap, form) for form in (part.text, part.text.strip()) for gap in gaps
-                        if content.startswith("\n" * gap + form, end)), None)
-            if hit is None:
-                break
-            out.append(part._replace(text=hit[1], gap=hit[0] if out else JOIN))
-            end += hit[0] + len(hit[1])
-        if len(out) < len(wanted) or (start == 0 and end != len(content) and content.count(first) != 1):
+            reached: dict[int, tuple[Part, ...]] = {}
+            for end, fit in ends.items():
+                for form in dict.fromkeys((part.text, part.text.strip())):
+                    for gap in dict.fromkeys((part.gap, 1, JOIN)) if fit else (0,):
+                        if content.startswith("\n" * gap + form, end):
+                            reached.setdefault(end + gap + len(form), (*fit, part._replace(text=form, gap=gap if fit else JOIN)))
+            ends = reached
+        if not ends or (start == 0 and len(content) not in ends and content.count(first) != 1):
             continue
+        end = len(content) if len(content) in ends else next(iter(ends))
+        out = list(ends[end])
         if start:
             out = [Part(None, None, content[:start]), out[0]._replace(gap=0), *out[1:]]
         return [*out, Part(None, None, content[end:], 0)] if end < len(content) else out
@@ -218,6 +221,27 @@ def _picked(parts: list[Part], keep: Callable[[Part], bool]) -> tuple[Part, ...]
             out.append(part if last == i - 1 else part._replace(gap=JOIN))
             last = i
     return tuple(out)
+
+
+def request_parts(parts: list[Part]) -> tuple[Part, ...]:
+    """The request in a joined text: what may be a person's, else the session's own."""
+    return (_picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS)
+            or _picked(parts, lambda part: part.origin in REQUESTS))
+
+
+def author_parts(row: Any) -> Optional[list[Part]]:
+    """Who wrote *row*, as parts of a text it is folded into; ``None`` when that cannot be told without its wording."""
+    content = row.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    if parts := parts_of(row):
+        return parts
+    if (ORIGIN_SPANS in (row.get("display_metadata") or {}) or turns.MERGED_TURN_PREFIX in row
+            or turns.uid_list(row.get(turns.ABSORBED_MESSAGE_UIDS))):
+        return None
+    if turns._legacy_summary(row):
+        return None if turns._split_turn(row)[1] is not None else [Part("summary", None, content)]
+    return [Part(known_origin(row.get(ORIGIN)), None, content)]
 
 
 def is_human(msg: Any) -> bool:
@@ -309,19 +333,17 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     stored = known_origin(msg.get(ORIGIN))
     content = msg.get("content")
     joined = (layout or turns.MERGED_TURN_PREFIX in msg or turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS))
-              or (stored in (None, "summary") and isinstance(content, str)
+              or (stored in (None, "summary", "human") and isinstance(content, str)
                   and (turns._SUMMARY_END_MARKER in content or turns._MERGED_SUMMARY_DELIMITER in content)
                   and turns._legacy_summary(msg)))
     if not joined and stored is None:
         return None
     if mode is None:
-        mode = _mode("message_origin")
+        mode = _mode("message_origin") if _mode else "off"
     if mode not in ("on", "shadow"):
         return None
     if parts := parts_of(msg):
-        # The request: what may be a person's, else the session's own.
-        live = (_picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS)
-                or _picked(parts, lambda part: part.origin in REQUESTS))
+        live = request_parts(parts)
         summary = _picked(parts, lambda part: part.origin == "summary")
         return Authorship(mode, bool(live), join_parts(live), join_parts(summary) if summary else None,
                           frozenset(part.origin for part in parts), live)
@@ -347,7 +369,7 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
-def record_rest(view: MutableMapping[str, Any], facts: Authorship) -> None:
+def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
     """*view* is a row that lost its summary: say who wrote what is left, and drop the layout of the whole."""
     origins = {part.origin for part in facts.parts}
     metadata = {k: v for k, v in (view.get("display_metadata") or {}).items() if k != ORIGIN_SPANS}
@@ -360,6 +382,7 @@ def record_rest(view: MutableMapping[str, Any], facts: Authorship) -> None:
         view["display_metadata"] = metadata
     else:
         view.pop("display_metadata", None)
+    return view
 
 
 def human_answer(msg, name, old):

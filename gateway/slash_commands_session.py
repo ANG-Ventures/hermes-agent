@@ -666,7 +666,7 @@ class GatewaySessionCommandsMixin:
         if owned:
             return (await self._retry_in_admission(
                 event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None,
-                written.of_row(history[last_user_idx], last_user_msg))) or ""
+                history[last_user_idx])) or ""
         if handoff is not None:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
@@ -714,7 +714,7 @@ class GatewaySessionCommandsMixin:
         return authority if owner is not None and store is not None and store.scope == owner.scope else None
 
     async def _retry_in_admission(self, event, session_entry, authority, pinned, truncated, resend_text,
-                                  composite: bool, resend_written: tuple = ()) -> Optional[str]:
+                                  composite: bool, retried: Optional[dict] = None) -> Optional[str]:
         """Plan the rewrite, bind it to the re-send and let ``admit_native`` commit both in one write
         (``gateway.session_retry_admission``). A refusal leaves the transcript as it was; a
         transcript changed since the read refuses both."""
@@ -739,7 +739,7 @@ class GatewaySessionCommandsMixin:
                 return t("gateway.retry.failed_unchanged")
             if plan.expected_active_ids != pinned:
                 return t("gateway.retry.failed_unchanged")
-            resend_text, resend_written = plan.live_text, ()
+            resend_text = plan.live_text
             planned = CarrierRewind(session_id, plan.target_row_id, tuple(plan.expected_active_ids),
                                     plan.expected_target_content)
         else:
@@ -755,7 +755,8 @@ class GatewaySessionCommandsMixin:
         rewrite = retry_admission.RetryRewrite(store=store, rewrite=planned, source=event.source, on_commit=committed)
         turn = MessageEvent(
             text=resend_text, message_type=MessageType.TEXT, source=event.source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt, _written=resend_written)
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt,
+            _written=written.of_row(retried or {}, resend_text))
         carry_callback(event, turn)
         token = retry_admission.bind(rewrite)
         try:

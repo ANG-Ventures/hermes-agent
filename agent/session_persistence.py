@@ -303,9 +303,34 @@ def _input_parts(agent, msg: dict) -> Optional[List[OriginPart]]:
     return vars(agent).get("_current_turn_input_parts")
 
 
-def stage_input_parts(agent, msg: dict, parts: Optional[List[OriginPart]]) -> None:
-    """The turn's row *msg* came from the messages *parts*, joined before the turn: record who wrote which. The text the
-    host put around them (a sender's name, a note) is a part of unknown origin."""
+# A cached agent can serve unrelated turns. Bind the producer only around its call,
+# and only for that agent (a nested child has its own producer).
+_input_origin: ContextVar = ContextVar("input_origin", default=None)
+
+
+@contextmanager
+def input_origin(agent, origin, parts=None):
+    """*parts*: who wrote which part of an input joined from several messages, which then has no one *origin*."""
+    token = _input_origin.set((agent, origin, parts))
+    try:
+        yield
+    finally:
+        _input_origin.reset(token)
+
+
+def stage_input_origin(agent, msg: dict, *, adopted: bool) -> None:
+    """Record who wrote the turn's new row *msg*: ``input_origin``'s answer, else what the agent's platform says. The
+    text the host put around joined messages (a sender's name, a note) is a part of unknown origin. *adopted*: the row
+    was stored, with its origin, before the turn."""
+    bound = _input_origin.get()
+    if bound and bound[0] is agent:
+        origin, parts = bound[1:]
+    else:
+        origin, parts = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(getattr(agent, "platform", None) or ""), None
+    if adopted:
+        origin = parts = None
+    if origin:
+        stamp_origin(msg, origin)
     agent._current_turn_input_parts = parts
     if parts and (fitted := fit_parts(msg.get("content"), parts)):
         record_origin_parts(msg, fitted)

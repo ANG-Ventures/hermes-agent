@@ -80,7 +80,7 @@ def turn_cause(store, rows) -> str | None:
 
 
 def run_as_claimed(agent, message, kwargs):
-    from agent.turn_context import input_origin
+    from agent.session_persistence import input_origin
     from gateway import written
     from gateway.session_context import _SESSION_TURN_EVENT
     with input_origin(agent, *written.fitted(_SESSION_TURN_EVENT.get())):

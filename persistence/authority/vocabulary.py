@@ -108,6 +108,10 @@ def retry_input(payload: Any) -> Any:
     native = payload.get("native_text_v1") if isinstance(payload, dict) else None
     if isinstance(native, dict) and "written" in native:
         payload = {**payload, "native_text_v1": {key: value for key, value in native.items() if key != "written"}}
+    cli = payload.get("cli_turn_v1") if isinstance(payload, dict) else None
+    if isinstance(cli, dict) and "host_prompt" in cli:
+        cli = {key: value for key, value in cli.items() if key != "host_prompt"}
+        payload = {key: value for key, value in payload.items() if key != "cli_turn_v1"} | ({"cli_turn_v1": cli} if cli else {})
     surface = payload.get("surface_v1") if isinstance(payload, dict) else None
     if not isinstance(surface, dict) or not surface:
         return payload

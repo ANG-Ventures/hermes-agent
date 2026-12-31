@@ -861,9 +861,8 @@ def _strip_context_summary_handoff_message(message):
         return message.copy()
     if not facts.human:
         return None
-    view = {**message, "content": facts.content}
+    view = origin.record_rest({**message, "content": facts.content}, facts)
     view.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
-    origin.record_rest(view, facts)
     drop_stale_api_content(view)
     return view
 

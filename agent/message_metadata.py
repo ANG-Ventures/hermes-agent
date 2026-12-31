@@ -9,7 +9,7 @@ from time import time as wall_time
 from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeVar
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
-from session_rules.origin import known_origin
+from session_rules.origin import JOIN, ORIGIN_SPANS, author_parts, join_parts, known_origin, span_list
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
@@ -185,9 +185,21 @@ _AUTHOR_FIELDS = (ORIGIN, "display_metadata", ABSORBED_MESSAGE_UIDS, MERGED_TURN
 def attach_author(copied: dict[str, Any], message: Mapping[str, Any]) -> None:
     """Record on the request copy who wrote the stored user row *message*, when the row says."""
     metadata = message.get("display_metadata")
-    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and "origin_spans" in metadata):
+    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata):
         copied[REQUEST_AUTHOR] = {"role": "user", "content": message.get("content"),
                                   **{key: message[key] for key in _AUTHOR_FIELDS if key in message}}
+
+
+def _folded_author(prev: Mapping[str, Any], later: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """``REQUEST_AUTHOR`` of two request copies folded into one, or ``None``: neither names a writer, or one's cannot be
+    told from the other's. A copy without a record is text of unknown origin, which counts as a person's."""
+    if REQUEST_AUTHOR not in prev and REQUEST_AUTHOR not in later:
+        return None
+    ours, theirs = (author_parts(copy.get(REQUEST_AUTHOR) or copy) for copy in (prev, later))
+    if not ours or not theirs:
+        return None
+    parts = [*ours, theirs[0]._replace(gap=JOIN), *theirs[1:]]
+    return {"role": "user", "content": join_parts(parts), "display_metadata": {ORIGIN_SPANS: span_list(parts)}}
 
 
 # ``display_metadata`` key: the ``x-hermes-call-id`` of the HTTP attempt that produced an assistant row.
@@ -218,7 +230,9 @@ def fold_request_copy(prev: Mapping[str, Any], later: Mapping[str, Any], content
     Its ids are recorded as the store records a fold (``record_absorbed_message``). When either part has no uid the
     result has none: *prev*'s would vouch for text nobody named."""
     folded = {**prev, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
-    folded.pop(REQUEST_AUTHOR, None)  # two rows' text: no one row's record describes it
+    folded.pop(REQUEST_AUTHOR, None)  # it described one row's text
+    if author := _folded_author(prev, later):
+        folded[REQUEST_AUTHOR] = author
     if later.get("_delegated_brief"):  # prefill can end on a user row
         folded["_delegated_brief"] = True
     ours, theirs = folded.pop(REQUEST_IDENTITY, None), later.get(REQUEST_IDENTITY)

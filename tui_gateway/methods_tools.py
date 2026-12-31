@@ -213,11 +213,6 @@ def _captured_exec(rid, cmd, timeout: int, *, on_result, timeout_err: tuple, fai
         return _err(rid, fail_code, str(e))
 
 
-def _joined_output(r) -> str:
-    """stdout + stderr of a CompletedProcess, non-empty parts only, newline-joined and stripped."""
-    return "\n".join(p for p in (r.stdout or "", r.stderr or "") if p).strip()
-
-
 def _session_toolsets(session) -> tuple:
     """``(enabled, disabled)`` a session's read-back RPCs must reflect: the live agent's sets once built,
     else what that session's profile would build with — ``_load_enabled_toolsets`` under the session's
@@ -472,7 +467,7 @@ def _(rid, params: dict) -> dict:
     return _captured_exec(
         rid, [sys.executable, "-P", "-m", "hermes_cli.main", *argv], min(int(params.get("timeout", 240)), 600),
         on_result=lambda r: _ok(rid, {
-            "blocked": False, "code": r.returncode, "output": (_joined_output(r) or "(no output)")[:48_000]}),
+            "blocked": False, "code": r.returncode, "output": (_joined_output(r) or "(no output)")[:48_000]}),  # ty: ignore[unresolved-reference]  # server globals
         timeout_err=(5016, "cli.exec: timeout"), fail_code=5017,
         env=_web_chat_child_env(_compat.restore_ambient_pythonpath(hermes_subprocess_env(inherit_credentials=True))))
 
@@ -500,7 +495,7 @@ def _dispatch_quick(rid, params, session, name, arg):
         # Sanitized env: the TUI server process holds every API key in os.environ.
         env = _tools_mod("terminal_backends.local").build_subprocess_env()
         r = subprocess.run(qc.get("command", ""), shell=True, env=env, **_capture_run_kwargs(30))  # noqa: S604 -- quick_commands are user-authored shell snippets from config, never model input
-        output = _joined_output(r)[:4000]
+        output = _joined_output(r)[:4000]  # ty: ignore[unresolved-reference]  # server globals
         output = _tools_mod("agent.redact").redact_sensitive_text(output) if output else output
         if r.returncode != 0:
             return _err(rid, 4018, output or f"quick command failed with exit code {r.returncode}")
@@ -769,9 +764,7 @@ def _cmd_retry(rid, params, session, name, arg):
         if err:
             return err
         content = cc.retryable_user_text(rewound[1].get("content"))
-        from gateway.written import note_host_prompt, of_row
-        sent = of_row(retried, content)
-        note_host_prompt(session.setdefault("_host_prompts", {}), content, sent[0].origin if len(sent) == 1 else None)
+        _note_retried_prompt(session, retried, content)  # ty: ignore[unresolved-reference]  # server globals
     _tui_model_friction("retry", session)
     return _ok(rid, {"type": "send", "message": content})
 
@@ -1061,9 +1054,7 @@ def _(rid, params: dict) -> dict:
         for stage in filter(None, stages):
             res = stage(rid, params, session, name, arg)
             if res is not None:
-                if session is not None and name != "retry":  # /retry notes the retried row's own origin
-                    from gateway.written import note_directive
-                    note_directive(session.setdefault("_host_prompts", {}), res.get("result"), arg)
+                _note_directive(session, name, res.get("result"), arg)  # ty: ignore[unresolved-reference]  # server globals
                 if name in _SESSION_CONTROL_SLASHES and "error" not in res:
                     _publish_session_control_snapshot(params.get("session_id", ""), session)
                 return res
@@ -1210,9 +1201,7 @@ def _(rid, params: dict) -> dict:
         if seed := (worker.pop_seed() if hasattr(worker, "pop_seed") else ""):
             # /prompt//blueprint composed a next-turn prompt in the worker; route it as a
             # send dispatch (both Desktop and TUI clients already handle {type:"send"}).
-            if session:
-                from gateway.written import note_host_prompt
-                note_host_prompt(session.setdefault("_host_prompts", {}), seed)
+            _note_host_prompt(session, seed)  # ty: ignore[unresolved-reference]  # server globals
             return _ok(rid, {"type": "send", "message": seed})
         payload = {"output": output or "(no output)"}
         if warning := _mirror_slash_side_effects(sid, session, cmd):

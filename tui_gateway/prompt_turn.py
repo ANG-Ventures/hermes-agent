@@ -196,7 +196,9 @@ def _admit_prompt_turn(
             origin = None  # a drained batch can include both people and notices
         elif claim is None:
             from tui_gateway.session_workdir import _submitted_origin
+            from gateway.written import take_host_prompt
             origin = _submitted_origin(session, text, display_kind)
+            take_host_prompt(session.get("_host_prompts"), text)
         elif claim is session.pop("_goal_turn_claim", None) or display_kind == "auto_continue":
             origin = "continuation"
         else:
@@ -998,7 +1000,7 @@ def _invoke_agent(
         device_token = user_device_sidecar.bind(sid, str(session.get("session_key") or ""), session.get("transport"))
         try:
             with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
-                from agent.turn_context import input_origin
+                from agent.session_persistence import input_origin
                 with input_origin(agent, "client" if turn_author else session.pop("_prompt_origin", None)):
                     st.result = agent.run_conversation(run_message, **st.run_kwargs)
                 # A held last line that never became a marker is part of the reply: deliver it.

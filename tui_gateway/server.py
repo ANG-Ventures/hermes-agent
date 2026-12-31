@@ -2918,7 +2918,7 @@ def _compute_host_turn_frame(
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
         **({"display_kind": display_kind} if display_kind else {}), "history": history,
-        **({"display_metadata": display_metadata} if display_metadata else {}),
+        **({"display_metadata": display_metadata} if display_metadata else {}), **_host_prompt_field(session, text),  # ty: ignore[unresolved-reference]  # server globals
         "history_version": history_version, "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.

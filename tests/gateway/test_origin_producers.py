@@ -176,18 +176,18 @@ def test_a_restart_replay_keeps_the_parts():
     assert _spans(_gateway(replay)) == [["wake", None, 6], ["human", None, 7, 1]]
 
 
-def _admitted(row, live=None):
+def _admitted(row):
     from gateway import written
 
     event = MessageEvent(text=row["payload"]["text"], source=SessionSource(Platform.LOCAL, "chat"))
     event._goal_reply = ()
-    event._written = written.claimed(live or SimpleNamespace(host_prompts={}), row)
+    event._written = written.claimed(row)
     return _gateway(event)
 
 
 def test_an_admitted_input_is_stamped():
     from gateway.session_queue_batch import compile_claim
-    from gateway.written import envelope_spans, note_directive
+    from gateway.written import envelope_spans
     from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 
     def row(text, **payload):
@@ -207,11 +207,8 @@ def test_an_admitted_input_is_stamped():
         assert _admitted(dict(row("same"), **by))["origin"] == origin
     assert "origin" not in _admitted(row("same", kanban_card_v1={"id": 1}))
 
-    live = SimpleNamespace(host_prompts={})
-    note_directive(live.host_prompts, {"type": "send", "message": "same"}, "")
-    assert "origin" not in _admitted(typed, live)
-    note_directive(live.host_prompts, {"type": "send", "message": "mine"}, "mine")
-    assert _admitted(row("mine"), live)["origin"] == "human"
+    for origin in (None, "continuation"):
+        assert _admitted(row("same", cli_turn_v1={"host_prompt": {"origin": origin}})).get("origin") == origin
 
     notice = dict(row("done", local_automation_v1={"identity": "job"}), request_id='["completion", 1]')
     batch = _admitted(compile_claim(typed, [typed, notice]))
@@ -276,6 +273,59 @@ async def test_the_authority_stamps_the_turn_it_runs(tmp_path, monkeypatch, sent
         runner.session_store.close_all_db_handles()
 
 
+@pytest.mark.asyncio
+async def test_a_directive_names_the_one_input_that_sends_it(tmp_path, monkeypatch):
+    """Committed with that input, so a restart keeps it, and used up by it: the same words typed next are a person's."""
+    from gateway.session_contract import SessionActor, SessionRef, Submission
+    from gateway.written import note_directive
+    from tests.gateway.test_automation_notification_category import _native_owner
+
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
+    try:
+        monkeypatch.setattr(authority, "_schedule_admitted", lambda *_a: None)
+        ref = SessionRef("default", authority.logical_owner(metadata["gateway_session_id"]))
+        prompts = authority.sessions[ref.session_id].host_prompts
+        note_directive(prompts, {"type": "send", "message": "mine"}, "mine")
+        assert not prompts  # the person's own words handed back
+        note_directive(prompts, {"type": "send", "message": "ship it", "goal_resume": True}, "")
+        actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
+
+        async def send(request_id):
+            return (await authority.submit(actor, Submission(
+                request_id=request_id, ref=ref, payload={"text": "ship it"}, intent="queue"))).admission_id
+        first = await send("a")
+        assert await send("a") == first  # a client's retry of the same request
+        second = await send("b")
+        prompts.clear()  # the next owner's memory
+        rows = [authority.persistence.admissions.get(admission_id=i) for i in (first, second)]
+        from gateway.session_authority import admission_row
+        assert [_admitted(admission_row(r)).get("origin") for r in rows] == ["continuation", "human"]
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+def test_a_messages_own_line_feed_can_be_the_join():
+    from session_rules.origin import Part, fit_parts, span_list
+
+    parts = [Part("wake", None, "done\n"), Part("human", None, "ship it\n"), Part("human", None, "and test")]
+    fit = fit_parts("done\nship it\nand test", parts)
+    assert fit and span_list(fit) == [["wake", None, 4], ["human", None, 7, 1], ["human", None, 8, 1]]
+    assert fit_parts("done\nship it\nor not", parts) is None
+
+
+def test_a_resent_ask_keeps_its_writer():
+    from gateway.written import of_row
+    from session_rules.origin import Part
+
+    def carrier(*spans):
+        return {"content": "memo\n\nreport\n\nship it", "display_metadata": {"origin_spans": [["summary", None, 4], *spans]}}
+    both = carrier(["wake", None, 6], ["human", "u1", 7])
+    assert of_row(both, "ship it") == (Part("human", None, "ship it"),)
+    assert [p.origin for p in of_row(both, "report\n\nship it")] == ["wake", "human"]
+    assert [p.origin for p in of_row(both, both["content"])] == ["summary", "wake", "human"]
+    assert of_row(both, "it") == of_row(both, "ship it now") == ()
+
+
 def test_the_writer_is_not_part_of_the_retry_identity():
     from gateway.session_ingress_media import ingress_fingerprint
     from persistence.authority.vocabulary import retry_input
@@ -283,6 +333,21 @@ def test_the_writer_is_not_part_of_the_retry_identity():
     old = {"text": "same", "native_text_v1": {"event": {}, "source": {}}}
     new = {"text": "same", "native_text_v1": {**old["native_text_v1"], "written": [["human", None, 4]]}}
     assert retry_input(new) == retry_input(old) and ingress_fingerprint(new) == ingress_fingerprint(old)
+    noted = {"host_prompt": {"origin": None}}
+    assert retry_input({"text": "same", "cli_turn_v1": noted}) == {"text": "same"}
+    assert retry_input({"text": "same", "cli_turn_v1": {**noted, "clarify_batch": True}}) == {
+        "text": "same", "cli_turn_v1": {"clarify_batch": True}}
+
+
+def test_the_writer_does_not_split_a_batch(monkeypatch):
+    from gateway import session_queue_batch
+    from gateway.platforms import base
+
+    monkeypatch.setattr(base, "_reply_anchor_for_event", lambda _event: "topic")
+    live = SimpleNamespace(source=SessionSource(Platform.TELEGRAM, "chat"))
+    keys = [session_queue_batch._native_key(live, {"principal_id": "ace", "payload": {"text": text, "native_text_v1": {
+        "event": {}, "source": {}, "written": [["human", None, len(text)]]}}}) for text in ("ship it", "and test")]
+    assert keys[0] is not None and keys[0] == keys[1]
 
 
 def test_a_host_scaffold_is_not_the_persons():
@@ -293,7 +358,7 @@ def test_a_host_scaffold_is_not_the_persons():
 
 
 def test_tui_stamps_only_what_a_person_sent():
-    from gateway.written import note_host_prompt
+    from gateway.written import note_host_prompt, take_host_prompt
     from tui_gateway.session_workdir import _submitted_origin
 
     session = {}
@@ -305,6 +370,8 @@ def test_tui_stamps_only_what_a_person_sent():
     for origin in ("wake", "continuation", None):
         note_host_prompt(prompts, "same", origin)
         assert _submitted_origin(session, "same", None) == origin
+    take_host_prompt(prompts, " same ")
+    assert _submitted_origin(session, "same", None) == "human"
 
 
 @pytest.mark.parametrize("retired", [False, True])

@@ -594,6 +594,25 @@ def _held_file_identities(paths, root):
     return identities
 
 
+def release_refused_capture(authority, request_id, payload):
+    """Retire refused captures without deleting shared bytes or masking the original refusal.
+    Failed collection is retried by delete/prune."""
+    media = payload.get('attachments_v1', {}).get('media', [])
+    if not media:
+        return
+    drop_capture_lease()  # its own lease must not keep the refused bytes from collection
+    from gateway.session_persistence import authority_persistence
+    from session_retention import collect_retired_media
+    from session_rules.media import admission_media_references
+    try:
+        store = authority_persistence(authority)
+        store.admissions.record_retired_media(admission_media_references({'attachments_v1': {'media': media}}))
+        collect_retired_media(store, store.scope.profile_dir)
+    except Exception:
+        logger.exception(
+            'Releasing refused attachments of request %s failed', request_id)
+
+
 def release_admission_media(store, admission_id):
     """Delete eligible terminal native bytes unless another retained input holds them.
 

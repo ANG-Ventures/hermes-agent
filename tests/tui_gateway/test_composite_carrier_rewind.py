@@ -47,7 +47,7 @@ def carrier_session(tmp_path):
                 db,
                 session_key,
                 {"role": message["role"], "content": message.get("content"),
-                 **({"origin": message["origin"]} if "origin" in message else {})},
+                 **{key: message[key] for key in ("origin", "display_metadata") if key in message}},
             )
         durable = conversation(db, session_key)
         agent = SimpleNamespace(
@@ -119,6 +119,27 @@ def test_a_retried_row_keeps_its_writer(carrier_session, origin):
     session.pop("_notif_turn_claim", None)
     assert _write_submit_user_row(session, sent, None).get("origin") == origin
     assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
+
+
+def test_a_retried_ask_keeps_its_writer_without_its_summary(carrier_session):
+    """One resend uses the note up, in this process or in the compute host that runs the turn."""
+    from gateway.written import take_host_prompt
+    from tui_gateway.server import _compute_host_turn_frame, _write_submit_user_row
+
+    _db, install = carrier_session
+    carrier = _composite_carrier()
+    length = len(carrier["content"]) - len("\n\nREAL ASK")
+    sid, _key, session = install([
+        {**carrier, "display_metadata": {"origin_spans": [["summary", None, length], ["wake", None, 8]]}},
+        {"role": "assistant", "content": "failed"}])
+    sent = _dispatch(sid, "retry")["result"]["message"]
+    assert sent == "REAL ASK"
+    session.pop("_notif_turn_claim", None)
+    assert _write_submit_user_row(session, sent, None)["origin"] == "wake"
+    assert _compute_host_turn_frame("r", sid, session, sent)["host_prompt"] == {"origin": "wake"}
+    take_host_prompt(session["_host_prompts"], sent)
+    assert _write_submit_user_row(session, sent, None)["origin"] == "human"
+    assert "host_prompt" not in _compute_host_turn_frame("r", sid, session, sent)
 
 
 def test_retry_selects_the_live_ask_inside_a_force_user_leading_carrier(

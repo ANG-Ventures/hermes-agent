@@ -171,23 +171,42 @@ def test_a_stripped_carrier_says_who_wrote_the_rest():
     assert turns._is_real_user_turn(rest) and m["origin"] == "summary"
 
 
-def test_the_wire_path_drops_what_the_direct_path_drops():
+def test_a_stale_human_stamp_does_not_make_the_handoff_the_ask():
+    content = turns.LEGACY_SUMMARY_PREFIX + " old work\n" + turns._SUMMARY_END_MARKER + "\n\nship it"
+    handoff, live = turns.split_user_originated_turn(row(content, "human"))
+    assert live["content"] == "ship it" and "old work" in handoff["content"]
+
+
+@pytest.mark.parametrize("backend", [None, "codex_backend"])
+@pytest.mark.parametrize("fold", [False, True])
+def test_the_wire_path_drops_what_the_direct_path_drops(backend, fold):
     """The request is built from copies without the stored fields; the prune still has to know who wrote each row."""
     import json
+    from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
     from agent.codex_responses_adapter import _chat_messages_to_responses_input
     from agent.turn_context import build_api_messages
     from tests.agent.test_api_content_row_addressed_backfill import TestMidTurnCompactionWireBackfill as Rig
 
     done = {"role": "assistant", "content": "ok", "codex_reasoning_items": [
         {"type": "compaction", "id": "cmp_1", "encrypted_content": "checkpoint"}]}
-    rows = [row("a new nudge", "continuation"), row("ship it", "human"), done, row("next", "human")]
+    spans = [["summary", None, 4], ["wake", None, 6], ["human", None, 6, 1]]
+    rows = [row("memo\n\nreport\nfix it", None, display_metadata={"origin_spans": spans}),
+            row("a new nudge", "continuation"), row("old row", None), row("ship it", "human"), done, row("next", "human")]
     agent = Rig._send_agent()
     agent.api_mode = "codex_responses"
-    copies, _ = build_api_messages(agent, rows, current_turn_user_idx=3, ext_prefetch_cache="", plugin_user_context="",
+    copies, _ = build_api_messages(agent, rows, current_turn_user_idx=5, ext_prefetch_cache="", plugin_user_context="",
                                    active_system_prompt="")
     assert not {"origin", "display_metadata"} & {key for m in copies for key in m}
-    items = _chat_messages_to_responses_input(copies, native_compaction_eligible=True)
-    assert [i["content"] for i in items if i.get("role") == "user"] == ["ship it", "next"], items
+    if fold:
+        copies = drop_thinking_only_and_merge_users(copies)
+        assert len(copies) == 3
+    items = _chat_messages_to_responses_input(copies, native_compaction_eligible=True, current_issuer_kind=backend)
+    sent = [i["content"] for i in items if i.get("role") == "user"]
+    if backend:  # it refuses a message whose content is a plain string
+        assert all(part["type"] == "input_text" for content in sent for part in content)
+        sent = ["".join(part["text"] for part in content) for content in sent]
+    assert "\n\n".join(sorted(sent[:-1], key=lambda text: text != "memo")) == "memo\n\nfix it\n\nold row\n\nship it", items
+    assert sent[-1] == "next"
     assert "_request_author" not in json.dumps(items)
 
 
