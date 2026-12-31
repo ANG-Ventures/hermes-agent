@@ -774,6 +774,8 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 LOST_PREFIX = "⚠️ boomerang-wake lost "
 HANDED_OVER = "the wake was handed over"   # the session accepted it; a busy queue, a stop or a crash can still lose it
 TO_HERE = " to this session"
+INSTEAD = " here instead"
+TO_OWNER = " to the card's owner session, not to this chat"
 # limit-reason: two local reads take ms; each may wait for a board on another computer for 600 s (CALL_S)
 WORDING_WAIT_S = 10.0
 _WORDING_READS = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-line-read")
@@ -791,15 +793,19 @@ def lost_lines(task_id: str, reason: str) -> dict:
     return {
         "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
         "delivered_line": accepted + TO_HERE,
-        "delivered_away_line": accepted + " to the card's owner session, not to this chat"}
+        "delivered_away_line": accepted + TO_OWNER}
 
 
-def busy_lines(task_id: str, busy_s: float) -> dict:
-    """The chat lines of a wake that could start no helper because its session stayed busy: ``delivered_line`` once
-    the session accepted the wake (t_71436b28), ``owed_line`` while a refused wake is still tried again (t_afe3da49).
-    One that was given up on keeps the row's ``line``, which says failed."""
-    why = f"boomerang-wake {task_id}: no helper ran (this session was busy for {busy_s:.0f} s); "
-    return {"owed_line": why + "the wake is not handed over yet", "delivered_line": f"{why}{HANDED_OVER} here instead"}
+def no_helper_lines(task_id: str, reason: str, busy_s: Optional[float] = None) -> dict:
+    """The chat lines of a wake no helper handled: it failed (``reason``), or none ran because the session stayed busy
+    for ``busy_s``. ``delivered_line`` once the session accepted the wake (t_71436b28), ``owed_line`` while a refused
+    wake is still tried again (t_afe3da49). One that was given up on keeps the row's ``line``, which says failed."""
+    cause = reason.removeprefix("child failed: ").removeprefix("dispatch failed: ") or "no reason given"
+    why = (f"boomerang-wake {task_id}: "
+           + (f"no helper handled it ({cause}); " if busy_s is None else
+              f"no helper ran (this session was busy for {busy_s:.0f} s); "))
+    return {"owed_line": why + "the wake is not handed over yet", "delivered_line": why + HANDED_OVER + INSTEAD,
+            "delivered_away_line": why + HANDED_OVER + TO_OWNER}
 
 
 def line_kind(text: str) -> str:
@@ -882,7 +888,8 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
         accepted = handback.get("delivered_line") if arrived else None
         away = handback.get("delivered_away_line") if arrived else None
         if away and not (here := await _for_wording(_route_is_home, runner, handback, unread=None)):
-            accepted = away if here is False else accepted.removesuffix(TO_HERE)   # unread: names no session
+            # unread: names no session
+            accepted = away if here is False else accepted.removesuffix(TO_HERE).removesuffix(INSTEAD)
         later = ""
         if str(handback.get("line") or "").startswith(LOST_PREFIX):
             later = await _for_wording(_later_wake, state, handback, unread="")

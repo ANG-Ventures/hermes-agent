@@ -69,7 +69,7 @@ def _receipts(tid) -> list:
 
 
 def _warnings(env) -> list:
-    return [s for s in env["adapter"].sent if "⚠️" in s or "boomerang-wake failed" in s]
+    return [s for s in env["adapter"].sent if "⚠️" in s or s.startswith("boomerang-wake ")]
 
 
 def test_refused_comment_is_retried_once_and_the_corrected_comment_lands(env, lint):
