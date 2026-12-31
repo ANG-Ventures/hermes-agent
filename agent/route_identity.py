@@ -20,7 +20,10 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from agent.route_reasons import NOTE_REASONS, failover_phrase
+from agent.fallback_capability import BRIDGE_ERROR_CODES, CONTENTALIAS_ERROR_CODES, CONTENTALIAS_GENERIC
+from agent.fallback_events import CREDIT_LANE_ERROR_CODES, DUET_ERROR_CODES, DUET_TYPE_ROWS
+from agent.fallback_policy import FIXED_LABELS
+from agent.route_reasons import LABEL_PHRASES, NOTE_REASONS, failover_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +114,11 @@ def effective_tier(known: Optional[Known], requested_tier: str) -> str:
 
 # --- reason enum (closed; raw provider text never enters a note) -------------------------------
 VOICE_NOTE = "voice note"  # not a failure: a spoken turn runs on the voice route's model and effort
-_REASONS = NOTE_REASONS | {VOICE_NOTE, "unavailable"}
+_CODE_LABELS = {entry.head or entry.cause for table in (
+    BRIDGE_ERROR_CODES, CONTENTALIAS_ERROR_CODES, {"": CONTENTALIAS_GENERIC}, CREDIT_LANE_ERROR_CODES,
+    DUET_ERROR_CODES, DUET_TYPE_ROWS) for entry in table.values()} - {None}
+_REASONS = (NOTE_REASONS | FIXED_LABELS | {LABEL_PHRASES.get(label, label) for label in _CODE_LABELS}
+            | {VOICE_NOTE, "unavailable"})
 
 
 def reason_label(failover_reason: Any) -> str:
@@ -273,7 +280,13 @@ def _current_reason(agent: Any, known: Optional[Known], now: Now) -> str:
         if effort_only or getattr(agent, "_provider_fallback_active", False) is not True:
             return VOICE_NOTE
     ev = getattr(agent, "_last_fallback_event", None)
-    return (ev.get("refusal") or reason_label(ev.get("reason"))) if isinstance(ev, dict) else "unavailable"
+    if not isinstance(ev, dict):
+        return "unavailable"
+    if "away" not in ev:  # an event no failover wrote (cron's refused job)
+        return reason_label(ev.get("reason"))
+    # Why the EXPECTED route was left, as the chat line says it: a later hop's own failure is not that.
+    from agent.fallback_wiring import sticky_away
+    return (ev["away"] or sticky_away(agent) or {}).get("cause") or "unavailable"
 
 
 def route_notes_enabled() -> bool:

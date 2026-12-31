@@ -52,7 +52,7 @@ from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
 from agent.relay_lanes import is_relay_backed
-from agent.route_reasons import UNEXPLAINED, failover_phrase, refusal_phrase
+from agent.route_reasons import MODEL_OUT, UNEXPLAINED, USAGE_OUT, failover_phrase
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
@@ -2998,8 +2998,8 @@ def _pool_scope_label(agent, old_model: str) -> str | None:
     model = (old_model or "").strip()
     if not model:
         # Scope known, model not — still better than implying a fleet outage.
-        return "this model is out of quota on every account, other models unaffected"
-    return f"{model} is out of quota on every account, other models unaffected"
+        return f"this model {MODEL_OUT}"
+    return f"{model} {MODEL_OUT}"
 
 
 def _fallback_reason_label(reason: Any | None) -> str | None:
@@ -3169,7 +3169,7 @@ def _emit_fallback_announce(
                 # "really confusing"). Pool-scoped labels already name it.
                 if reason in {FailoverReason.rate_limit, FailoverReason.upstream_rate_limit}:
                     _who = (old_model or "").strip()
-                    _reason_label = f"{_who} usage exhausted" if _who else "usage exhausted"
+                    _reason_label = f"{_who} {USAGE_OUT}" if _who else USAGE_OUT
                 _reason_label = f"{_reason_label} · {_window}"
         _reason_suffix = f" ({_reason_label})" if _reason_label else ""
     msg = f"{icon} {verb}{_reason_suffix}: {old_label} → {new_label}"
@@ -3245,13 +3245,11 @@ def _emit_fallback_announce(
                                             old_model, _fallback_reason_label(reason)),
                 # The head label the 🔄 line rendered (head override included).
                 "head_label": _reason_label if kind != "recovery" else None,
-                # Why the expected route was left, for gateway/route_episode.py.
+                # Why the expected route was left, for gateway/route_episode.py and the note the model reads.
                 "away": (_fbc.away_fields(agent, ledger_row, _reason_label, (old_provider, old_model))
                          if kind != "recovery" else None),
                 "reason": (str(getattr(reason, "value", reason))
                            if reason is not None else None),
-                # Why the relay refused the pinned seat, for the note the model reads.
-                "refusal": refusal_phrase(ledger_row or {}),
                 "turn_id": getattr(agent, "_current_turn_id", None),
                 "monotonic_time": time.monotonic(),
             }

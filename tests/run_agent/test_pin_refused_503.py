@@ -179,7 +179,8 @@ def test_pinned_refusal_classifies_pin_refused_fall_back_now(headers):
 def test_the_away_reason_says_why_the_pin_was_refused(why, words):
     row = failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused)
     away = fbc.away_fields(SimpleNamespace(), row, fp.head_label_override(row), (PIN, "claude-haiku-5-5"))
-    assert away == {"why": words, "reset_at": None, "retry_at": None}
+    # The note the model reads never carries a word the relay made up.
+    assert away == {"why": words, "cause": words.partition(":")[0], "reset_at": None, "retry_at": None}
 
 
 @pytest.mark.parametrize("why,stated,reset_in", [

@@ -41,7 +41,7 @@ from agent.error_classifier import _CONTEXT_OVERFLOW_PATTERNS, FailoverReason
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
 from agent.lane_facts import lane_of, pool_capabilities, table_is_trusted
 from agent.relay_lanes import box_pin, is_relay_pinned
-from agent.route_reasons import CLASS_PHRASES, FAILOVER_PHRASES, refusal_phrase
+from agent.route_reasons import CLASS_PHRASES, CONNECT_FAILED, FAILOVER_PHRASES, refusal_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -1620,6 +1620,11 @@ _WINDOW_WORDS = {"5h": "5h limit", "7d": "weekly limit", "7d_oi": "weekly limit"
                  "7d_sonnet": "Sonnet weekly limit"}
 
 
+def window_words(window: Any) -> Optional[str]:
+    """``weekly limit`` for the quota window ``7d``; None for a window without words."""
+    return _WINDOW_WORDS.get(str(window or ""))
+
+
 def _window_cause(row: Mapping[str, Any], t: str) -> Optional[str]:
     """``Fable 5h limit`` / ``weekly limit`` from the quota window the response
     named (``row["quota_window"]``, carried by the ledger from
@@ -1695,7 +1700,7 @@ def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
     value = getattr(reason, "value", reason)
     # ``context_overflow`` is also a guess for a bare 400 on a large session: only the provider's words confirm it.
     said_too_long = value == "context_overflow" and any(
-        p in str(row.get("err_head") or row.get("err_text") or "").lower() for p in _CONTEXT_OVERFLOW_PATTERNS)
+        p in f"{row.get('err_head') or ''}\n{row.get('err_text') or ''}".lower() for p in _CONTEXT_OVERFLOW_PATTERNS)
     if value not in _EVIDENCE_CONFIRMED_REASONS and not said_too_long:
         return None
     from agent.chat_completion_helpers import _fallback_reason_label
@@ -2339,6 +2344,24 @@ def _fable_cap_busy(row: Mapping[str, Any]) -> Optional[dict]:
 FABLE_CAP_HEAD = "Fable weekly cap"
 
 
+_CONNECT_FAILED_TEXTS = ("upstream connect timed out", "connection refused")
+_CONNECT_FAILED_CAUSES = frozenset({"dns", "connect_refused", "connect_timeout"})
+_CONNECT_FAILED_EXCS = frozenset({"ConnectError", "ConnectTimeout"})
+
+
+def never_connected(row: Mapping[str, Any]) -> bool:
+    """The row shows that the failed attempt never had a connection. The relay's ``upstream unreachable`` does
+    not show it: the relay also says that of a seat that connected and then never answered."""
+    text = f"{row.get('err_head') or ''} {row.get('err_text') or ''}".lower()
+    if any(t in text for t in _CONNECT_FAILED_TEXTS):
+        return True
+    if row.get("http_status") is not None:  # somebody answered: an exception in the chain is an earlier attempt's
+        return False
+    raw = row.get("_dead_letter") if isinstance(row.get("_dead_letter"), Mapping) else {}
+    return (row.get("socket_cause") in _CONNECT_FAILED_CAUSES
+            or not _CONNECT_FAILED_EXCS.isdisjoint((row.get("exc_name"), *(raw.get("exc_chain") or ()))))
+
+
 def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     """The one head-label byte change (§4.8): relay-sourced conn/pool_pressure
     name the real cause instead of the status-derived ``rate limit``. When
@@ -2433,6 +2456,8 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         # ledger: the head names the quota the rider names, not "credit
         # exhausted" (t_a3b7bc23).
         return _relay_quota_head(row)
+    if cls == "conn" and (relay_sourced or row.get("reason") == "timeout") and never_connected(row):
+        return CONNECT_FAILED
     if not relay_sourced:
         return None
     if cls in ("quota_model", "quota_seat"):
@@ -2445,6 +2470,19 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         cause = _cause_phrase(row)
         return "relay busy" if cause == "pool at capacity" else cause
     return CLASS_PHRASES["conn"] if cls == "conn" else None
+
+
+# Every fixed label ``head_label_override`` and ``_provider_cause`` can give beside those of the error-code
+# tables and ``route_reasons``. The note the model reads may carry these; a label missing here reads "unavailable".
+FIXED_LABELS = frozenset({
+    DOOR_DRILL_HEAD, FABLE_CAP_HEAD, BUDGET_CUT_HEAD, SEAT_TIMEOUT_CAUSE, BOX_CAPACITY_CAUSE, BOX_STARTUP_CAUSE,
+    PAYLOAD_TOO_LARGE_CAUSE, THIRD_PARTY_CAUSE, EXTRA_USAGE_EXHAUSTED_CAUSE, CREDITS_CAUSE, PLAN_LIMIT_CAUSE,
+    *_WINDOW_WORDS.values(), *(f"Fable {w}" for w in _WINDOW_WORDS.values() if not w.startswith("Sonnet")),
+    "Fable limit", "5h session limit", "account rate limit", "model quota exhausted", "seat quota exhausted",
+    "model budget capped", "new account's per-minute limit", "new account's traffic limit",
+    "seat set aside for maintenance", "upstream overloaded", "content policy refusal", "OAuth revoked (401)",
+    "upload timed out", "empty reply", "empty tool-call reply", "connection error", "connection reset", "connect timeout",
+    "incomplete read", "read timeout", "timed out"})
 
 
 def _relay_quota_head(row: Mapping[str, Any]) -> str:

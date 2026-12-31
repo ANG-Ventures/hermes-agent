@@ -579,7 +579,8 @@ def sticky_away(agent: Any) -> Optional[Dict[str, Any]]:
     state = _state(key_for(agent))
     if state is None or not state.active or not state.cls:
         return None
-    return {"why": failover_phrase(state.cls) or fp.BUDGET_CUT_HEAD, "reset_at": None, "retry_at": state.until_epoch}
+    why = failover_phrase(state.cls) or fp.BUDGET_CUT_HEAD
+    return {"why": why, "cause": why, "reset_at": None, "retry_at": state.until_epoch}
 
 
 def _arm_after_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],

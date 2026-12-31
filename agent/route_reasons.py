@@ -76,7 +76,24 @@ CLASS_PHRASES: Mapping[str, str] = {
     "refusal": "safety refusal",
 }
 
-# Labels of the 🔄 line that name our relay, as the chat's "replying on B, not A" line says them.
+# A connection that was never made; "connection dropped" is only for one that was.
+CONNECT_FAILED = "could not connect"
+
+# Labels composed with the model's name: ``<model> is out of quota ...``, ``<model> usage exhausted · 7d limit``.
+MODEL_OUT = "is out of quota on every account, other models unaffected"
+USAGE_OUT = "usage exhausted"
+
+# What the note says where the chat line holds a model's name or somebody's own words.
+MODEL_OUT_NOTE = "the expected model is out of quota, other models are not"
+LOCAL_REFUSAL_NOTE = "our own check refused the request before it was sent"
+SCOPE_NOTES: Mapping[str, str] = {
+    "credits": "out of credits",
+    "byok": "rate limit on the upstream provider's own key",
+    "upstream": "rate limit at the provider's own upstream",
+    "platform": "rate limit on your key",
+}
+
+# Labels of the 🔄 line in our own set-up's words, as the chat's "replying on B, not A" line says them.
 LABEL_PHRASES: Mapping[str, str] = {
     "relay busy": "our own servers had no free seat",
     "relay unavailable": "our own servers had no usable account",
@@ -84,6 +101,7 @@ LABEL_PHRASES: Mapping[str, str] = {
     "relay transport unavailable": "our own servers could not reach any account",
     "relay deadline": "our own servers ran out of time",
     "session demoted": "the provider session had to be restarted",
+    "upstream overloaded": FAILOVER_PHRASES[_R.overloaded],
 }
 
 # ``pinned sub unavailable: <reason>``, each read after "pinned seat". The keys are a copy of claude-pool's
@@ -152,8 +170,10 @@ def refusal_phrase(row: Mapping[str, Any]) -> Optional[str]:
     return f"pinned credit key {state}" if state else None
 
 
-# Every phrase the model-facing note may carry: raw provider text never enters it.
+# The phrases of this module the model-facing note may carry (``route_identity`` adds the fixed labels of the
+# error-code tables): raw provider text never enters it.
 NOTE_REASONS = frozenset((
-    *FAILOVER_PHRASES.values(), *CLASS_PHRASES.values(), PIN_RESERVED,
+    *FAILOVER_PHRASES.values(), *CLASS_PHRASES.values(), *LABEL_PHRASES.values(), *SCOPE_NOTES.values(),
+    PIN_RESERVED, CONNECT_FAILED, MODEL_OUT_NOTE, LOCAL_REFUSAL_NOTE,
     *(f"pinned seat {p}" for p in PIN_REFUSAL_PHRASES.values()),
     *(f"pinned credit key {p}" for p in CREDIT_PIN_PHRASES.values())))

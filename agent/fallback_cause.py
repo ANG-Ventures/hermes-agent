@@ -27,13 +27,15 @@ function here never raises.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, Optional
 
 import hermes_time
-from agent.route_reasons import LABEL_PHRASES, UNEXPLAINED, refusal_phrase
+from agent.route_reasons import (
+    LABEL_PHRASES, LOCAL_REFUSAL_NOTE, MODEL_OUT, MODEL_OUT_NOTE, SCOPE_NOTES, UNEXPLAINED, USAGE_OUT, refusal_phrase)
 
 logger = logging.getLogger(__name__)
 
@@ -469,9 +471,10 @@ _QUOTA_CLASSES = frozenset({"quota_model", "quota_seat"})
 
 
 def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tuple) -> Optional[Dict[str, Any]]:
-    """Why the session left its EXPECTED route: ``{why, reset_at, retry_at}`` (epoch seconds or None),
-    kept on ``_last_fallback_event["away"]``. A later hop (the fallback failed too) keeps the first
-    hop's answer: its own failure is not why the expected route is not answering."""
+    """Why the session left its EXPECTED route: ``{why, cause, reset_at, retry_at}`` (epoch seconds
+    or None; ``cause`` is ``why`` as the note the model reads says it), kept on
+    ``_last_fallback_event["away"]``. A later hop (the fallback failed too) keeps the first hop's
+    answer: its own failure is not why the expected route is not answering."""
     from agent.fallback_policy import should_arm
     from agent.fallback_wiring import primary_route
 
@@ -479,10 +482,11 @@ def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tup
         prior = getattr(agent, "_last_fallback_event", None)
         return prior.get("away") if isinstance(prior, dict) else None
     if not isinstance(row, dict):
-        return {"why": head_label, "reset_at": None, "retry_at": None}
+        return {"why": head_label, "cause": _note_cause({}, head_label or ""), "reset_at": None, "retry_at": None}
     # A seat kept for Fable takes this model again at the weekly reset, not after our own bench.
     retry_at = None if row.get("pin_refusal") == "fable_reserved" else row.get("retry_at")
-    return {"why": _away_reason(row, head_label), "reset_at": _stated_reset_at(row), "retry_at": retry_at}
+    why = _away_reason(row, head_label)
+    return {"why": why, "cause": _note_cause(row, why), "reset_at": _stated_reset_at(row), "retry_at": retry_at}
 
 
 def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
@@ -500,7 +504,28 @@ def _away_reason(row: Dict[str, Any], head_label: Optional[str]) -> str:
         head = fp._provider_cause(row)
     elif fp.local_refusal_head(row):
         head = fp.local_refusal_rider(row).partition(": ")[2]
-    return LABEL_PHRASES.get(head, head).replace(fp.UNCLASSIFIED_CAUSE, UNEXPLAINED) or UNEXPLAINED
+    label, sep, said = head.partition("; ")  # the vendor's own words follow our label
+    label = LABEL_PHRASES.get(label, label).replace(fp.UNCLASSIFIED_CAUSE, UNEXPLAINED) or UNEXPLAINED
+    return f"{label}{sep}{said}"
+
+
+def _note_cause(row: Dict[str, Any], why: str) -> str:
+    """The chat line's ``why`` without what varies in it (a model's name, a count, the vendor's own words), so
+    the model is told the same cause and ``route_identity.render_note`` can hold it to fixed phrases."""
+    from agent import fallback_policy as fp
+
+    if fp.pin_refusal_head(row) or refusal_phrase(row):
+        return refusal_phrase(row) or fp.PIN_REFUSED_HEAD
+    if row.get("provider_message") and fp._plain_provider(row):
+        return SCOPE_NOTES.get(str(row.get("provider_scope") or "")) or why.partition("; ")[0]
+    if fp.local_refusal_head(row):
+        return LOCAL_REFUSAL_NOTE
+    if MODEL_OUT in why:
+        return MODEL_OUT_NOTE
+    label, _, window = why.partition(" · ")
+    if label.endswith(USAGE_OUT):
+        return fp.window_words(window.split(" ")[0]) or label
+    return re.sub(r" ×\d+$|, relay retried$", "", label)
 
 
 def _stated_reset_at(row: Dict[str, Any]) -> Optional[float]:

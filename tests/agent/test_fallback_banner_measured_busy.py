@@ -172,7 +172,7 @@ def test_stash_keeps_the_pool_headers():
     ({"error": "no eligible sub"}, {"x-relay-error-class": "quota_seat"},
      "seat out of quota", "no eligible sub for the model"),
     ({"error": "upstream connect timed out"}, {"x-relay-error-class": "conn"},
-     "connection dropped", "connect timeout"),
+     "could not connect", "connect timeout"),
 ])
 def test_refusal_evidence_names_the_same_cause_on_both_banners(
         _home, monkeypatch, body, headers, label, detail):
