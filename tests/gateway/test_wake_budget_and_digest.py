@@ -350,7 +350,7 @@ def test_digest_keeps_the_childs_read_whole_and_the_failsafe_tier():
     FAILSAFE folded behind a notice stays visible as such."""
     from gateway.run_busy import digest_released_wakes
     read = "[boomerang-wake] child surfaced t_0000000a\nfinding 1\nfinding 2"
-    out = digest_released_wakes([_ev(read, "t_0000000a", wake_sub="boomerang"),
+    out = digest_released_wakes([_ev(read, "t_0000000a", wake_sub="boomerang", wake_child_read=True),
                                  _ev("[kanban review deadman] review deadman FAILSAFE (tier 2): card t_0000000a",
                                      "t_0000000a", wake_name="kanban review deadman", wake_sub="deadman-failsafe"),
                                  _ev("[kanban] t_0000000b handback\nsecond line", "t_0000000b", wake_sub="handback")])

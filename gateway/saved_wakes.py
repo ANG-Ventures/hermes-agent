@@ -91,10 +91,11 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
     else:
         kind = _wake_notice_kind(event)
         payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text,
-                       wake_pinned=_is_pinned(event), wake_card=card)
+                       wake_pinned=_is_pinned(event), wake_card=card,
+                       wake_child_read=bool((event.metadata or {}).get(wake_digest.CHILD_READ_KEY)))
         if previous:
             old, base = previous['notice_kind'], previous.get('wake_base_text', previous['text'])
-            reads = previous.get('wake_reads', '')
+            reads = previous.get('wake_reads', [])
             kinds = [*previous['wake_kinds'], kind if page else old]
             if page:
                 payload['deadman_suppressed'] = previous.get('deadman_suppressed')
@@ -103,19 +104,22 @@ def _merge_wake(event, payload, previous, *, digest, repeats):
                 _keep_envelope(payload, previous)
                 payload.update(notice_kind=old, wake_base_text=base,
                                wake_freshness=previous.get('wake_freshness', {}),
-                               wake_pinned=previous.get('wake_pinned', False))
+                               wake_pinned=previous.get('wake_pinned', False),
+                               wake_child_read=previous.get('wake_child_read', False))
             else:
                 # Newer text in the slot: the wake stays with its conversation, and a child's read stays whole.
                 payload['wake_pinned'] = payload['wake_pinned'] or previous.get('wake_pinned', False)
-                if old == 'boomerang' and base != event.text:
-                    reads = wake_digest.join_reads(reads, base)
+                if previous.get('wake_child_read'):
+                    reads = wake_digest.join_reads(reads, [base])
+                reads = [read for read in reads if read != event.text]
             text = _with_folded_note(payload['wake_base_text'], kinds)
             if reads:
                 # As a digest: the notice going stale must not drop the read with it.
                 payload['wake_freshness'] = {k: v for k, v in payload.get('wake_freshness', {}).items()
                                              if k not in ('kanban_wake_cards', 'kanban_wake_obligations')}
-                text += f"\n\n--- {card}, the child's read:\n{reads}"
-            payload.update(wake_kinds=kinds, wake_reads=reads, text=text)
+                # The read is a result: a chat that hides warnings must not mute it (Prism c698d7787586).
+                payload['native_text_v1']['automation'].pop('notification_category', None)
+            payload.update(wake_kinds=kinds, wake_reads=reads, text=wake_digest.with_reads(text, card, reads))
     return payload
 
 

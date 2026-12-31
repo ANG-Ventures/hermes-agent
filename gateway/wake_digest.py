@@ -14,6 +14,15 @@ from typing import Any, Callable, Iterable
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
 DIGEST_LINE_KEY = "wake_digest_line"
+#: Event metadata, set by the producer (``kanban_boomerang_wake.resurface``): this wake's text is a boomerang child's
+#: read, its only full copy. The display sub-kind does not say so: the read of a deadman page shows ``deadman``.
+CHILD_READ_KEY = "wake_child_read"
+RESURFACE_TRIGGER = "boomerang_wake_resurface"
+#: Event metadata: the reads of earlier wakes that a card's slot carries under its newest notice, oldest first.
+KEPT_READS_KEY = "wake_kept_reads"
+#: What binds a wake to its conversation, and has its drop paged (``run_turn_prepare._hmwa_resolve_session``).
+_PIN_KEYS = ("gateway_session_key", "gateway_session_id", "gateway_session_strict", "gateway_proven_session_id",
+             "kanban_owner_wake")
 _LINE_MAX = 160
 _ACTION_LINE_MAX = 600
 _THEN = "; then "
@@ -77,20 +86,52 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
-def join_reads(kept: str, read: str) -> str:
-    """The children's reads a waiting wake carries, with *read*: each once, none dropped."""
-    if not read or read in kept:
-        return kept
-    return f"{kept}\n\n{read}" if kept else read
+def join_reads(kept: list, more: Iterable[str]) -> list:
+    """The children's reads a waiting wake carries, with *more*: each whole and once, none dropped."""
+    return list(dict.fromkeys([*kept, *more]))
+
+
+def child_read_meta(items: Iterable[dict]) -> dict:
+    """Metadata for an owner wake that re-surfaces a boomerang child's read; ``{}`` for any other."""
+    return {CHILD_READ_KEY: True} if any(i.get("trigger") == RESURFACE_TRIGGER for i in items) else {}
+
+
+def child_reads(event: Any) -> list:
+    """Every child's read *event* carries: those its slot kept, then its own text if it is one."""
+    meta = getattr(event, "metadata", None) or {}
+    own = [getattr(event, "_wake_base_text", None) or event.text or ""] if meta.get(CHILD_READ_KEY) else []
+    return join_reads(meta.get(KEPT_READS_KEY) or [], own)
+
+
+def reads_block(card: Any, reads: list) -> str:
+    """The reads as a turn shows them, below its notice or its card lines; "" for none."""
+    return f"--- {card}, the child's read:\n" + "\n\n".join(reads) if reads else ""
+
+
+def with_reads(text: str, card: Any, reads: list) -> str:
+    """One card's slot: the newest notice first, the reads it replaced after it."""
+    return f"{text}\n\n{reads_block(card, reads)}" if reads else text
+
+
+def keep_reads(meta: dict, old: Any, text: str) -> list:
+    """*meta*, of the wake with *text* that takes the slot of *old*, takes over the reads waiting there; returns them.
+    The turn then reports a result, so a chat that hides warnings must not mute it (Prism c698d7787586), and it stays
+    with the conversation the read is for: a /new ends it with the dropped-wake page, as in the saved queue."""
+    reads = [read for read in child_reads(old) if read != text]
+    if reads:
+        meta[KEPT_READS_KEY] = reads
+        meta.pop("notification_category", None)
+        if not meta.get("gateway_session_id"):
+            meta.update({k: v for k, v in old.metadata.items() if k in _PIN_KEYS})
+    return reads
 
 
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
-    """Fold another digest's *line* for *card* into *cards*. ``full`` is a child's read, the only full copy: the
-    merge never drops or replaces one (Prism 4fbb1ac36284)."""
+    """Fold another digest's *line* for *card* into *cards*. ``full`` holds the children's reads, the only full
+    copies: the merge never drops or replaces one (Prism 4fbb1ac36284)."""
     mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
     mine["kinds"].extend(line["kinds"])
-    full = line.get("full")
-    if full and not mine.get("full"):
-        mine.update(text=line["text"], full=full)
-    elif full and full != mine["full"]:
-        mine["full"] += f"\n\n{full}"
+    if line.get("full"):
+        if not mine.get("full"):
+            mine["text"] = line["text"]
+        mine["full"] = join_reads(mine.get("full") or [], line["full"])

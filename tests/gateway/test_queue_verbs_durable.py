@@ -580,22 +580,27 @@ READ = 'handback\n\nline 1 of the child\'s read\nline 2 of it'
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('digest', [False, True])
-async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest):
-    """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read."""
+@pytest.mark.parametrize('sub', ['boomerang', 'deadman'])
+async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, sub):
+    """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read.
+    43f019f2464f: the read of a deadman page shows that page's sub-kind. c698d7787586: it stays a result."""
+    child = {'wake_sub': sub, 'wake_child_read': True}
     async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
-        await wake(send, READ, 't_00000009', wake_sub='boomerang', gateway_session_key=key, gateway_session_id=owner)
+        await wake(send, READ, 't_00000009', **child, gateway_session_key=key, gateway_session_id=owner)
         # A stale notice is dropped whole at its turn: not one that carries the read.
         await wake(send, 'notice', 't_00000009', kanban_wake_cards=[{'task_id': 't_00000009'}])
         await wake(send, 'page', 't_00000009', **PAGE)
-        await wake(send, 'newest', 't_00000009')
+        await wake(send, 'newest', 't_00000009', notification_category='diagnostic')
         row = saved_wakes(authority, owner)[-1]
+        assert category(row) == 'result'
         assert row.payload['text'].count(READ) == 1 and 'newest' in row.payload['text']
         assert 'kanban_wake_cards' not in row.payload.get('wake_freshness', {})
-        await wake(send, 'second read', 't_00000009', wake_sub='boomerang')
+        await wake(send, 'line 1 of', 't_00000009', **child)   # 91febcf433c4: quoted by the first, still its own read
+        await wake(send, 'last', 't_00000009')
         text = saved_wakes(authority, owner)[-1].payload['text']
-        assert text.count(READ) == 1 and 'second read' in text
+        assert text.count(READ) == 1 and text.endswith(READ + '\n\nline 1 of')
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 
+import pytest
+
 from gateway import queue_mgmt as qm
 from gateway.platforms.event import MessageEvent
 from gateway.wake_kind import KANBAN, wake_meta
@@ -18,10 +20,10 @@ from tests.gateway.test_wake_budget_and_digest import _busy, _queued, _route
 EVIDENCE = "gh run view 1 --log-failed: mutate_anchor_lint is red on this head only"
 
 
-def _read(env):  # health: allow F811 -- a pytest fixture
+def _read(env, row="own_repo_review_red", kind="review_requested"):  # health: allow F811 -- a pytest fixture
     """``(card, event)``: the turn a surfaced child really puts into its home session."""
     tid = _review_card(env, pr=3130)
-    entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
+    entry = _claimed_entry(env, tid, row=row, kind=kind)
     _run(env, entry, "completed", _verdict(entry, "surface", summary="the red is this PR's own", evidence=[EVIDENCE]))
     (event,) = env["adapter"].handled
     assert EVIDENCE in event.text
@@ -89,3 +91,54 @@ def test_two_digests_with_different_reads_of_one_card_keep_both(env):  # health:
     (digest,) = _queue_and_release(first, [FILLER, "READ", "STOP", OTHER, second, "RUN"])
     assert "\n\n".join(texts) in digest
     assert digest.count(f"\n- {tid} (") == 1   # still one line for the card
+
+
+# --- t_649f0706: a later wake for the card, while the read waits ---------------------------------------------------
+
+ROWS = [("own_repo_review_red", "review_requested", "boomerang"), ("review_deadman", "review_deadman", "deadman")]
+
+
+def _notice(tid, text="[kanban] newest notice", **meta):
+    return MessageEvent(text=text, internal=True, wake_kind=KANBAN, metadata={**wake_meta(sub="handback", card_id=tid), **meta})
+
+
+@pytest.mark.parametrize("row, kind, sub", ROWS)
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_later_wake_keeps_the_read_that_waits(env, ahead, row, kind, sub):  # health: allow F811 -- a pytest fixture
+    """Prism 43f019f2464f: the read of a deadman page shows ``deadman``, so its producer marks it."""
+    tid, read = _read(env, row, kind)
+    text = read.text
+    assert read.metadata["wake_sub"] == sub
+    page = _notice(tid, "review deadman page", wake_name="kanban review deadman")
+    last = _queue_and_release(read, [*ahead, "READ", tid, page, tid])[-1]
+    assert last.count(text) == 1, last
+    assert last.index(f"[kanban] {tid} handback") < last.index(text)   # the newest notice first
+    assert f"{sub}, handback, review deadman" in last                  # and the kinds as before
+
+
+def test_a_released_slot_takes_its_read_into_the_digest(env):  # health: allow F811 -- a pytest fixture
+    tid, read = _read(env)
+    text = read.text
+    _assert_whole(text, _queue_and_release(read, ["READ", tid, OTHER, "STOP", "RUN"]))
+
+
+def test_a_read_quoted_by_an_earlier_one_is_kept(env):  # health: allow F811 -- a pytest fixture
+    """Prism 91febcf433c4: reads are compared whole."""
+    tid, first = _read(env)
+    second = dataclasses.replace(first, text="the red is this PR's own", metadata=dict(first.metadata))
+    text = first.text
+    (slot,) = _queue_and_release(first, ["READ", second, tid])
+    assert slot.endswith(f"{text}\n\nthe red is this PR's own")
+
+
+def test_a_notice_over_a_read_stays_a_result_of_the_reads_conversation(env):  # health: allow F811 -- a pytest fixture
+    """Prism c698d7787586: a chat that hides warnings mutes a diagnostic turn whole. The read never follows a /new:
+    the turn's route check drops it by this pin, and pages by ``kanban_owner_wake``."""
+    tid, read = _read(env)
+    pin = {k: read.metadata[k] for k in ("gateway_session_key", "gateway_session_id", "kanban_owner_wake")}
+    carrying, plain = (_notice(tid, notification_category="diagnostic") for _ in range(2))
+    _queue_and_release(read, ["READ", carrying])
+    assert "notification_category" not in carrying.metadata
+    assert pin.items() <= carrying.metadata.items()
+    _queue_and_release(read, [tid, plain])
+    assert plain.metadata["notification_category"] == "diagnostic" and "gateway_session_id" not in plain.metadata

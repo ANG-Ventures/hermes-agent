@@ -134,7 +134,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any) -> Optional[str]:
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-            line["full"] = wake_digest.join_reads(line.get("full", ""), (event.text or "") if _keeps_full_text(event) else "")
+        line["full"] = wake_digest.join_reads(line.get("full") or [], wake_digest.child_reads(event))
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -185,12 +185,6 @@ def _is_failsafe(event: Any) -> bool:
     return (getattr(event, "metadata", None) or {}).get("wake_sub") == "deadman-failsafe"
 
 
-def _keeps_full_text(event: Any) -> bool:
-    """A boomerang turn's text is the child's read, the only full copy (kanban_wake_freshness): a digest
-    keeps it whole instead of one line (Prism c4c851944a6d)."""
-    return (getattr(event, "metadata", None) or {}).get("wake_sub") == "boomerang"
-
-
 def _with_folded_note(text: str, kinds: list[str]) -> str:
     n = len(kinds)
     return f"{text}\n\n[{n} earlier notice{'s' if n != 1 else ''} for this card: {', '.join(kinds)}]"
@@ -210,7 +204,7 @@ def _render_wake_digest(state: dict) -> str:
         lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
     for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
         if line.get("full"):
-            lines.append(f"--- {card}, the child's read:\n{line['full']}")
+            lines.append(wake_digest.reads_block(card, line["full"]))
     for text in other:
         lines.append(f"---\n{text}")
     return "\n".join(lines)
@@ -1534,10 +1528,10 @@ class GatewayBusySessionMixin:
         * a review-deadman page only repeats the wake that is still unread: the queued wake stays as
           it is and the page is recorded on it (``_note_deadman_suppressed``);
         * any other kind REPLACES the queued wake in place: newest text first, then one line naming
-          the kinds of the earlier notices it folded.
+          the kinds of the earlier notices it folded, then each child's read that waited (t_649f0706).
 
-        The earlier text is dropped, not merged, so the slot always runs under the newest wake's own
-        security context. A slot that absorbed a person's input, and plugin injections, are never
+        Other earlier text is dropped, not merged: the slot runs under the newest wake's own security context,
+        and with a read under the read's session pin. A slot that absorbed a person's input, and plugin injections, are never
         touched. User messages are never coalesced."""
         from gateway.wake_kind import CARD_ID_KEY
         meta = getattr(event, "metadata", None) or {}
@@ -1569,7 +1563,8 @@ class GatewayBusySessionMixin:
                     event.metadata["deadman_suppressed"] = old_meta["deadman_suppressed"]
                 self._record_deadman_episode(session_key, card, event.metadata, event, "review deadman")
             event._wake_base_text = event.text
-            event.text = _with_folded_note(event.text, kinds)
+            reads = wake_digest.keep_reads(event.metadata, old, event.text)
+            event.text = wake_digest.with_reads(_with_folded_note(event.text, kinds), card, reads)
             store[idx] = event
             event._gateway_accepted = True
             logger.info("Coalesced %s wake for %s into its queued slot in session %s (%d folded: %s)",
@@ -1592,7 +1587,8 @@ class GatewayBusySessionMixin:
         base = getattr(queued, "_wake_base_text", None)
         if base is None:
             base = queued._wake_base_text = queued.text
-        queued.text = _with_folded_note(base, kinds)
+        queued.text = wake_digest.with_reads(
+            _with_folded_note(base, kinds), card, qmeta.get(wake_digest.KEPT_READS_KEY) or [])
         page._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, page, path="deadman_suppressed")
 
@@ -1642,14 +1638,9 @@ class GatewayBusySessionMixin:
         digest = self._wake_digest(session_key, adapter, event, card)
         if digest is None or card not in digest._wake_digest["cards"]:
             return False
-        line = digest._wake_digest["cards"][card]
-        line["kinds"].append(_wake_notice_kind(event))
-        if not _is_deadman_wake(event):
-            line["text"] = wake_digest.line_text(event)
-            line["full"] = (event.text or "") if _keeps_full_text(event) else ""
-        else:   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
-            self._record_deadman_episode(session_key, card, line, event, "wake digest")
-        digest.text = _render_wake_digest(digest._wake_digest)
+        if _is_deadman_wake(event):   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
+            self._record_deadman_episode(session_key, card, digest._wake_digest["cards"][card], event, "wake digest")
+        _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
                     _wake_notice_kind(event), card, session_key)
