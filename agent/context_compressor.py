@@ -46,7 +46,7 @@ from agent.context_compressor_summary import (
 from agent.context_compressor_sampling import SummaryInputSamplingMixin
 from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIFIED_HYPOTHESES_SECTION, _today_for_prompt
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
-from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX, is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.context_compressor_tail import (
     demote_stale_tail_tools, lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
@@ -65,11 +65,10 @@ from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
-from session_rules.origin import human_answer, reader, stamp as stamp_origin
+from session_rules.origin import legacy_opener, legacy_synthetic, reader, stamp as stamp_origin
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
-from tools.todo_tool import TODO_INJECTION_HEADER
 from tools.builtin.files.v4a import patch_shape
 from tools.results import strip_archive_list
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message, is_compression_continuation_marker, user_originated_turn_view
@@ -77,14 +76,12 @@ from session_rules.turns import (
     COMPRESSED_SUMMARY_HAS_USER_TURN_KEY, COMPRESSED_SUMMARY_METADATA_KEY, COMPRESSION_CONTINUATION_USER_CONTENT,
     HISTORICAL_TASK_HEADING, LEGACY_SUMMARY_PREFIX, MAX_ITERATIONS_SUMMARY_REQUEST,
     SUMMARY_PREFIX,
-    _BACKGROUND_PROCESS_NOTIFICATION_PREFIX,
     _DB_PERSISTED_MARKER,
     _HANDOFF_MARKER_PREFIX,
     _HISTORICAL_SUMMARY_PREFIXES,
     _HISTORICAL_TASK_SECTION_RE,
     _IMAGE_PART_TYPES,
     _INFLIGHT_TASK_REPLAY_HEADER,
-    _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
     _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
@@ -984,18 +981,6 @@ _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
 _LEAN_USER_MESSAGE_MAX_CHARS = 4_000
 _LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
-_SYNTHETIC_USER_ROW_PREFIXES = (
-    "[System:", "[CONTEXT", "[PRIOR CONTEXT", "[IMPORTANT: Background", HOOK_WAKE_PREFIX,
-    "[Your active task list", "[Planning state preserved", "[ASYNC DELEGATION", "[OUT-OF-BAND", "Cronjob Response:",
-)
-
-
-def _synthetic_user_row(content: str) -> bool:
-    """True for scaffolding user rows that carry no real user words."""
-    if not isinstance(content, str) or not content.strip():
-        return True
-    return content.lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
-
 
 def _typed_user_text(content: str) -> str:
     """A ``/skill``, bundle or auto-load turn as the user typed it (``/skill do X``); other text unchanged.
@@ -1011,16 +996,12 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     for msg in reversed(turns):
         if msg.get("role") != "user":
             continue
-        content = _typed_user_text(_content_text_for_contains(msg.get("content")))
-        keep = not is_compression_continuation_marker(msg) and not _synthetic_user_row(content)
-        if facts := reader(msg):
-            typed = _typed_user_text(_content_text_for_contains(facts.content))
-            if facts.kinds == {"steer"}:
-                typed = _turns.steer_display_text(msg) or typed
-            keep = facts.choose(msg, "verbatim", keep, facts.human and bool(typed.strip()))
-            if facts.mode == "on":
-                content = typed
-        if not keep:
+        facts = reader(msg)
+        content = _typed_user_text(_content_text_for_contains(facts.content if facts else msg.get("content")))
+        if facts and facts.kinds == {"steer"}:
+            content = _turns.steer_display_text(msg) or content
+        if not content.strip() or (not facts.human if facts else (
+                is_compression_continuation_marker(msg) or legacy_opener(content.lstrip(), "quote"))):
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
         if remaining <= 0:
@@ -4328,29 +4309,8 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Recognize internal user-role rows by content marker (SessionDB drops metadata)."""
         if not isinstance(message, dict) or message.get("role") != "user":
             return False
-        return not human_answer(message, "compressor", not cls._legacy_synthetic(message))
-
-    @classmethod
-    def _legacy_synthetic(cls, message):
-        if _turns._legacy_summary(message):
-            return True
-        text = _content_text_for_contains(message.get("content")).strip()
-        # Recovery nudges are scaffolding, not human turns; lazy import avoids an import cycle.
-        from agent.conversation_loop import (
-            _CODEX_ACK_CONTINUATION_NUDGE, _CODEX_INCOMPLETE_NUDGE, _DEGENERATE_FINAL_NUDGE,
-            _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE, _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
-            _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB, _LENGTH_CONTINUATION_NETWORK_STUB,
-            _LENGTH_CONTINUATION_OUTPUT_LIMIT,
-        )
-        return text in {
-            COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
-            MAX_ITERATIONS_SUMMARY_REQUEST, _CODEX_INCOMPLETE_NUDGE, _CODEX_ACK_CONTINUATION_NUDGE,
-            _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT, _EMPTY_TOOL_RESPONSE_NUDGE,
-            _LENGTH_CONTINUATION_NETWORK_STUB, _LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
-            _LENGTH_CONTINUATION_OUTPUT_LIMIT,
-        } or text.startswith((
-            _BACKGROUND_PROCESS_NOTIFICATION_PREFIX, HOOK_WAKE_PREFIX, TODO_INJECTION_HEADER + "\n", _LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX,
-        ))
+        facts = reader(message)
+        return not facts.human if facts else legacy_synthetic(message)
 
     @staticmethod
     def _validate_summary_user_provenance(summary: str, has_user_turn: bool) -> None:

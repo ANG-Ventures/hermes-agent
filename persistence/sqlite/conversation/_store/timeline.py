@@ -2,13 +2,12 @@
 
 
 from __future__ import annotations
-import re
 from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
-from session_rules.origin import reader
+from session_rules.origin import _SYNTHETIC_PROMPT, reader
 from session_rules.turns import (
-    HOOK_WAKE_PREFIX, ORIGIN, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
+    ORIGIN, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
     user_originated_turn_view,
 )
 from persistence.sqlite.conversation._store.compaction_display import (
@@ -26,14 +25,6 @@ from persistence.sqlite.conversation._store.sql_common import _placeholders
 from persistence.sqlite.conversation._store.uid_projection import shown_id_sql, slot_sql, uid_admit_sql, with_earliest_timestamps, with_timestamp
 from persistence.sqlite.conversation._store.tool_preview import (
     build_tool_preview_select, fetch_rows_by_ids_with_preview,
-)
-
-
-_SYNTHETIC_PROMPT = re.compile(
-    r"^\s*(?:\[IMPORTANT: Background process |" + re.escape(HOOK_WAKE_PREFIX) + r"|\[ASYNC (?:DELEGATION )?(?:BATCH )?COMPLETE\b|"
-    r"A background fan-out of \d+ subagent\(s\) you dispatched earlier has finished\.|"
-    r"A background subagent you dispatched earlier has finished\.)",
-    re.IGNORECASE,
 )
 
 
@@ -60,9 +51,9 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata, origin
     message = project_compaction_message_for_display(stored)
     if message is None:
         return ""
-    # A stored layout fits the stored text only: with the switch on, the stored row says who wrote what is shown.
+    # A stored layout fits the stored text only: the stored row says who wrote what is shown.
     facts = reader(stored)
-    row = {**stored, "display_kind": message.get("display_kind")} if facts and facts.mode == "on" else message
+    row = {**stored, "display_kind": message.get("display_kind")} if facts else message
     if user_originated_turn_view(row) is None:
         return ""
     content = message.get("content")

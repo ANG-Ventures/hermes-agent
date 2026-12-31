@@ -10,10 +10,7 @@ from typing import Any
 from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
 from persistence.sqlite._holder import StoreHolder
 from utils.urls import is_unrouted_base_url
-from hermes_cli.record_switch import active_mode
 from session_rules import origin
-
-origin.bind_reader(active_mode)
 
 
 logger = logging.getLogger("hermes_state")
@@ -47,12 +44,6 @@ class SessionExportTooLargeError(ValueError):
         )
 
 
-_REVIEW_HARNESS_PREFIXES = (
-    "Review the conversation above and update the skill library",
-    "Review the conversation above and consider saving to memory",
-)
-
-
 def without_unrouted_address(config: Mapping[str, Any]) -> dict[str, Any]:
     """Copy of a ``model_config`` without a refusal address, in both shapes resume reads (top level and
     ``gateway_runtime``). Every route writer goes through here, so none can save one."""
@@ -68,9 +59,9 @@ def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
     if not isinstance(msg, dict) or msg.get("role") not in {"user", "system"}:
         return False
     content = msg.get("content")
-    old = isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
-    facts = origin.reader(msg)
-    return facts.choose(msg, "review", old, facts.kinds == {"review"}) if facts else old
+    if facts := origin.reader(msg):
+        return facts.kinds == {"review"}
+    return isinstance(content, str) and content.lstrip().startswith(origin._REVIEW_HARNESS_PREFIXES)
 
 
 @origin.reader_batch()

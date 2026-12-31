@@ -20,10 +20,7 @@ from agent.message_metadata import request_author
 from session_rules.checkpoints import has_compaction_checkpoint, is_compaction_item as _is_compaction_item, is_usable_checkpoint
 from session_rules.turns import is_compaction_summary_message, flatten_message_text
 from utils import is_truthy_value
-from hermes_cli.record_switch import active_mode
 from session_rules import origin
-
-origin.bind_reader(active_mode)
 
 logger = logging.getLogger(__name__)
 
@@ -388,20 +385,18 @@ def prune_pre_checkpoint_items(
         author = source if isinstance(source, dict) and source.get("role") == "user" else item
         author = request_author(author) or author  # a request copy: its stored fields were dropped
         facts = origin.reader(author)
-        if facts:
-            keep = facts.choose(author, "native", item.get("role") == "user", facts.human)
-            if facts.mode == "on" and item is not brief:
-                if enable_summary_retention and facts.summary is not None:
-                    summary = flatten_message_text(facts.summary)
-                    _retain_summary(summary, _message("user", summary))
-                if not keep:
-                    continue
-                if facts.content != author.get("content") or item.get("type", "message") != "message":
-                    # The ask alone, as a message: a carrier may have been converted to a tool output.
-                    from agent.codex_responses_adapter import _chat_content_to_responses_parts
-                    ask = facts.content
-                    item = _message("user", _chat_content_to_responses_parts(ask, role="user") if isinstance(ask, list) else ask)
-        by_words = not facts or facts.mode != "on"
+        if facts and item is not brief:
+            if enable_summary_retention and facts.summary is not None:
+                summary = flatten_message_text(facts.summary)
+                _retain_summary(summary, _message("user", summary))
+            if not facts.human:
+                continue
+            if facts.content != author.get("content") or item.get("type", "message") != "message":
+                # The ask alone, as a message: a carrier may have been converted to a tool output.
+                from agent.codex_responses_adapter import _chat_content_to_responses_parts
+                ask = facts.content
+                item = _message("user", _chat_content_to_responses_parts(ask, role="user") if isinstance(ask, list) else ask)
+        by_words = not facts
         if by_words and enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
             text = flatten_message_text(source.get("content"))
             _src_role = source.get("role")

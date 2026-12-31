@@ -18,9 +18,8 @@ from typing import Any, Callable, Optional
 
 from agent import execution
 from agent.auxiliary_client import call_llm
-from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from session_rules.origin import reader, reader_batch
+from session_rules.origin import legacy_opener, reader, reader_batch
 from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger(__name__)
@@ -156,20 +155,6 @@ _CONTROL_WRAPPERS = tuple(
     for tag in ("command-message", "command-name", "command-args", "local-command-caveat", "local-command-stderr",
                 "local-command-stdout", "task-notification", "system-reminder", "ide_opened_file", "ide_selection")
 )
-
-# Hermes' own machine-authored openers: a compaction handoff or resumed session must not be titled after them.
-_MACHINE_PREFIXES = (
-    "[CONTEXT COMPACTION", LEGACY_SUMMARY_PREFIX, "[Runtime note:", "[System note:", "[SYSTEM]",
-    # tui_gateway.server._MODEL_SWITCH_MARKER_PREFIX (keep in sync); persisted as role="user" because
-    # strict providers reject a non-first system message.
-    # Model-switch marker from tui_gateway.server._append_model_switch_marker. It is persisted with
-    # role="user" (strict OpenAI-compatible providers reject a system message that is not first — #48338),
-    # so without this entry it looks like a real opening turn: switching models before the first real
-    # message titled the session "[System: The active model for this chat has…" instead of the user's actual
-    # question.
-    "[System: The active model for this chat has changed to ",
-)
-
 
 def _title_config() -> dict:
     """``auxiliary.title_generation`` (lazy read-only import: no hermes_cli cycle, no migration writes)."""
@@ -382,7 +367,7 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
 
 def is_titleable_user_message(user_message: str, title_preview: str | None = None, *, authored=False) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and (authored or not user_message.lstrip().startswith(_MACHINE_PREFIXES))
+    return (isinstance(user_message, str) and bool(user_message.strip()) and (authored or not legacy_opener(user_message.lstrip(), "title"))
             and bool(_summarize_user_message(user_message).strip())
             # An attachment-only opener (manual attach, no paste preview) is a
             # file drop, not a request: deriving its "title" from the message
@@ -894,12 +879,9 @@ def _is_real_user_turn(message: Any) -> bool:
     content = message.get("content")
     metadata = message.get("display_metadata")
     preview = metadata.get("title_preview") if isinstance(metadata, dict) else None
-    old = is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
-    facts = reader(message)
-    if not facts:
-        return old
-    new = facts.human and is_titleable_user_message(flatten_message_text(facts.content), preview, authored=True)
-    return facts.choose(message, "title", old, new)
+    if facts := reader(message):
+        return facts.human and is_titleable_user_message(flatten_message_text(facts.content), preview, authored=True)
+    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
 
 
 def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
@@ -983,7 +965,7 @@ def maybe_auto_title(
         return None
     latest = next((m for m in reversed(conversation_history or []) if isinstance(m, dict) and m.get("role") == "user"), None)
     facts = reader(latest)
-    authored = bool(facts and facts.mode == "on" and flatten_message_text(latest.get("content")).strip() == user_message.strip())
+    authored = bool(facts and flatten_message_text(latest.get("content")).strip() == user_message.strip())
     if authored:
         if not facts.human:
             return None

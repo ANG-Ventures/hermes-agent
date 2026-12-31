@@ -83,12 +83,11 @@ def test_every_name_g1_gives_queued_input_is_mapped():
 
 
 def test_the_wording_check_covers_every_list_that_exists_today():
-    from agent import context_compressor, conversation_compression_scaffolding, title_generator
+    from session_rules.origin import _LEGACY_OPENINGS
     from hermes_cli.goals import manager as goals
     from session_rules import turns
 
-    openings = (*context_compressor._SYNTHETIC_USER_ROW_PREFIXES, *conversation_compression_scaffolding._SYNTHETIC_USER_PREFIXES,
-                *title_generator._MACHINE_PREFIXES, goals.GOAL_GATE_FAILED_PREFIX, goals.GOAL_CHECKIN_PREFIX,
+    openings = (*(prefix for prefix, _, _ in _LEGACY_OPENINGS), goals.GOAL_GATE_FAILED_PREFIX, goals.GOAL_CHECKIN_PREFIX,
                 "[Continuing toward your standing goal]\nGoal:", turns.TODO_INJECTION_HEADER + "\n",
                 turns._BACKGROUND_PROCESS_NOTIFICATION_PREFIX, turns._LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX)
     texts = [opening + " more" for opening in openings] + [

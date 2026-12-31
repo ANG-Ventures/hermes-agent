@@ -220,7 +220,7 @@ def _prefill_from_tail(tail: Optional[Dict[str, Any]]) -> Optional[str]:
 
             from session_rules.origin import reader
             facts = reader(tail)
-            if is_compaction_summary_message(tail) or (facts and facts.mode == "on"):
+            if is_compaction_summary_message(tail) or facts:
                 live = user_originated_turn_view(tail)
                 if isinstance(live, dict):
                     live_content = live.get("content")

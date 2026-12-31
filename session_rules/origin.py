@@ -21,8 +21,7 @@ Standard library and ``session_rules.turns`` only: every layer may import this.
 
 from __future__ import annotations
 
-import logging
-import threading
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -57,32 +56,63 @@ _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/f
 ORIGIN_SPANS = "origin_spans"
 JOIN = 2
 
-# Exact texts and openings of harness rows stored without an origin. The first match wins, so a narrower opening
-# precedes a wider one. These are the entries of the wording lists in ``session_rules.turns``,
-# ``agent.conversation_compression_scaffolding``, ``agent.context_compressor``, ``agent.title_generator`` and
-# ``hermes_cli.goals.manager``; a layer above this package cannot be imported here, so a test compares them.
+# Unstamped rows have reader-specific contracts: a verbatim quote, for example,
+# excludes a steer wrapper while a turn index must still count the request.
 _LEGACY_TEXTS = frozenset({
     turns.COMPRESSION_CONTINUATION_USER_CONTENT, turns._LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT,
     turns.MAX_ITERATIONS_SUMMARY_REQUEST, turns._DROPPED_TOOLCALL_NUDGE_CONTENT, turns._EMPTY_TOOL_RESPONSE_NUDGE,
+    turns._CODEX_INCOMPLETE_NUDGE, turns._CODEX_ACK_CONTINUATION_NUDGE, turns._DEGENERATE_FINAL_NUDGE,
+    turns._LENGTH_CONTINUATION_NETWORK_STUB, turns._LEGACY_LENGTH_CONTINUATION_NETWORK_STUB,
+    turns._LENGTH_CONTINUATION_OUTPUT_LIMIT,
 })
+# Narrow openings before wider ones. Last field: legacy readers that excluded this opener.
 _LEGACY_OPENINGS = (
-    ("[OUT-OF-BAND", "steer"),
-    ("[CONTEXT", "summary"),
-    ("[PRIOR CONTEXT", "summary"),
-    ("[IMPORTANT: Background", "wake"),
-    (turns.HOOK_WAKE_PREFIX, "wake"),
-    ("[ASYNC DELEGATION", "wake"),
-    ("Cronjob Response:", "cron"),
-    ("[Your active task list", "context_note"),
-    ("[Planning state preserved", "context_note"),
-    ("[Runtime note:", "context_note"),
-    ("[System note:", "context_note"),
-    ("[SYSTEM]", "context_note"),
-    ("[System: The active model for this chat has changed to ", "context_note"),
-    ("[System:", "continuation"),
-    ("[Continuing toward your standing goal", "continuation"),
-    ("[Goal check-in", "continuation"),
+    ("[OUT-OF-BAND", "steer", "quote"),
+    ("[CONTEXT COMPACTION", "summary", "title"),
+    (turns.LEGACY_SUMMARY_PREFIX, "summary", "title"),
+    ("[CONTEXT", "summary", "quote"),
+    ("[PRIOR CONTEXT", "summary", "quote"),
+    (turns._BACKGROUND_PROCESS_NOTIFICATION_PREFIX, "wake", "turn scaffold"),
+    ("[IMPORTANT: Background", "wake", "quote"),
+    (turns.HOOK_WAKE_PREFIX, "wake", "turn scaffold quote"),
+    ("[ASYNC DELEGATION", "wake", "quote"),
+    ("Cronjob Response:", "cron", "quote"),
+    (turns.TODO_INJECTION_HEADER + "\n", "context_note", "turn"),
+    ("[Your active task list", "context_note", "quote"),
+    ("[Planning state preserved", "context_note", "quote"),
+    ("[Runtime note:", "context_note", "title"),
+    ("[System note:", "context_note", "title"),
+    ("[SYSTEM]", "context_note", "title"),
+    ("[System: The active model for this chat has changed to ", "context_note", "title"),
+    (turns._LENGTH_CONTINUATION_DROPPED_TOOLS_PREFIX, "continuation", "turn"),
+    ("[System: Your previous response was truncated", "continuation", "scaffold"),
+    ("[System: The previous response was cut off", "continuation", "scaffold"),
+    ("[System: Your previous tool call", "continuation", "scaffold"),
+    ("[System:", "continuation", "quote web"),
+    ("[Continuing toward your standing goal]\nGoal:", "continuation", "goal"),
+    ("[Continuing toward your standing goal — a quality gate failed]\nGoal:", "continuation", "goal"),
+    ("[Continuing toward your standing goal", "continuation", ""),
+    ("[Goal check-in", "continuation", "goal"),
 )
+_REVIEW_HARNESS_PREFIXES = (
+    "Review the conversation above and update the skill library",
+    "Review the conversation above and consider saving to memory",
+)
+_SYNTHETIC_PROMPT = re.compile(
+    r"^\s*(?:\[IMPORTANT: Background process |" + re.escape(turns.HOOK_WAKE_PREFIX) + r"|\[ASYNC (?:DELEGATION )?(?:BATCH )?COMPLETE\b|"
+    r"A background fan-out of \d+ subagent\(s\) you dispatched earlier has finished\.|"
+    r"A background subagent you dispatched earlier has finished\.)",
+    re.IGNORECASE,
+)
+
+
+def legacy_opener(text: str, purpose: str) -> bool:
+    return any(text.startswith(prefix) and purpose in uses.split() for prefix, _, uses in _LEGACY_OPENINGS)
+
+
+def legacy_synthetic(message: dict) -> bool:
+    text = turns._content_text_for_contains(message.get("content")).strip()
+    return turns._legacy_summary(message) or text in _LEGACY_TEXTS or legacy_opener(text, "turn")
 
 
 def known_origin(value: Any) -> Optional[str]:
@@ -126,7 +156,7 @@ def legacy_origin(msg: Any) -> Optional[str]:
     text = turns._content_text_for_contains(msg.get("content")).strip()
     if text in _LEGACY_TEXTS:
         return "continuation"
-    return next((origin for opening, origin in _LEGACY_OPENINGS if text.startswith(opening)), None)
+    return next((origin for opening, origin, _ in _LEGACY_OPENINGS if text.startswith(opening)), None)
 
 
 class Part(NamedTuple):
@@ -314,82 +344,44 @@ def is_human(msg: Any) -> bool:
     origin = legacy_origin(msg) if broken else origin_of(msg)
     return origin is None or origin in HUMAN
 
-# Application entry points supply a resolver, never a mode captured from the first profile.
-_mode: Callable[..., str] | None = None
-_batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
 _batch_facts: ContextVar[dict | None] = ContextVar("message_origin_facts", default=None)
-# Mismatches already logged. A long-lived process in ``shadow`` adds one per differing row, so it stops at the cap.
-_seen: set[tuple] = set()
-SEEN_MAX = 20_000
-_lock = threading.Lock()
-
-
-def bind_reader(mode: Callable[..., str]) -> None:
-    global _mode
-    _mode = mode
 
 
 @contextmanager
 def reader_batch(home=None):
-    """Read the switch once for one synchronous pass over many rows, and each row's stamp once in it: a lookup per row
-    costs more than the row's own work. *home* is the profile whose rows these are; ``None`` keeps the enclosing pass's,
-    else the active one. Also a decorator."""
-    mode = _batch_mode.get() if home is None else None
-    token = _batch_mode.set(mode or (_mode("message_origin", home) if _mode else "off"))
+    """Cache row facts for this pass. The caller’s profile no longer changes authorship."""
     facts = _batch_facts.set({})
     try:
         yield
     finally:
         _batch_facts.reset(facts)
-        _batch_mode.reset(token)
 
 
 @dataclass(frozen=True)
 class Authorship:
-    mode: str
     human: bool
     content: Any
     summary: Any
     kinds: frozenset
     parts: tuple[Part, ...] = ()  # of a row with a layout: the ones ``content`` joins
 
-    def choose(self, msg, reader, old, new):
-        if self.mode == "on":
-            return new
-        if old != new:
-            uid = msg.get("message_uid") or msg.get("id") or msg.get("_row_id") or id(msg)
-            key = (reader, str(msg.get("session_id", "")), str(uid))
-            with _lock:
-                if key not in _seen and len(_seen) < SEEN_MAX:
-                    _seen.add(key)
-                    if len(_seen) == SEEN_MAX:
-                        logging.getLogger(__name__).warning(
-                            "record_mismatch name=message_origin: %d logged, no more until a restart", SEEN_MAX)
-                    logging.getLogger(__name__).warning(
-                        "record_mismatch name=message_origin reader=%s session=%s id=%s old=%s new=%s",
-                        *key, old, new)
-        return old
-
 
 def reader(msg: Any) -> Authorship | None:
     """None delegates to that reader's historical vocabulary (they differ for unstamped rows)."""
-    if not isinstance(msg, dict) or msg.get("role") != "user" or _mode is None:
-        return None
-    mode = _batch_mode.get()
-    if mode == "off":
+    if not isinstance(msg, dict) or msg.get("role") != "user":
         return None
     cache = _batch_facts.get()
     if cache is None:
-        return _read(msg, mode)
+        return _read(msg)
     # The row is kept with its answer, so its id stays its own; a caller that rewrote it in place is read again.
     state = (msg, msg.get("content"), msg.get(ORIGIN), msg.get("display_metadata"), msg.get("display_kind"))
     held = cache.get(id(msg))
     if held is None or any(a is not b for a, b in zip(held[0], state)):
-        held = cache[id(msg)] = (state, _read(msg, mode))
+        held = cache[id(msg)] = (state, _read(msg))
     return held[1]
 
 
-def _read(msg: dict, mode: str | None) -> Authorship | None:
+def _read(msg: dict) -> Authorship | None:
     metadata = msg.get("display_metadata")
     layout = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata
     stored = known_origin(msg.get(ORIGIN))
@@ -400,14 +392,10 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
                   and turns._legacy_summary(msg)))
     if not joined and stored is None:
         return None
-    if mode is None:
-        mode = _mode("message_origin") if _mode else "off"
-    if mode not in ("on", "shadow"):
-        return None
     if parts := parts_of(msg):
         live = request_parts(parts)
         summary = _picked(parts, lambda part: part.origin == "summary")
-        return Authorship(mode, bool(live), join_parts(live), join_parts(summary) if summary else None,
+        return Authorship(bool(live), join_parts(live), join_parts(summary) if summary else None,
                           frozenset(part.origin for part in parts), live)
     if joined:
         # A stale stamp can describe only the first part. Recover a framed request by wording.
@@ -415,20 +403,20 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
         if live is None:
             # An ask the split leaves out (a refused one) is still in the row: only a bare handoff is no request.
             if stored == "summary" and not layout and handoff is not None and turns._legacy_strip(msg) is None:
-                return Authorship(mode, False, content, content, frozenset({"summary"}))
+                return Authorship(False, content, content, frozenset({"summary"}))
             return None
         if handoff is None:
             rest = turns._without_merged_continuation_marker(content)
             if rest == content:
                 return None
-            return Authorship(mode, True, rest, None, frozenset({None}))
-        return Authorship(mode, True, live["content"], handoff["content"], frozenset({"summary", None}))
+            return Authorship(True, rest, None, frozenset({None}))
+        return Authorship(True, live["content"], handoff["content"], frozenset({"summary", None}))
     # ``human`` was the default for every gateway event nobody flagged until t_724da288: a row stored then may hold a
     # harness text, so its wording decides.
     if stored in REQUESTS or (stored == "human" and legacy_origin(msg) is not None):
         return None
     kind = origin_of(msg)
-    return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
+    return Authorship(is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
 def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
@@ -447,15 +435,14 @@ def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
     return view
 
 
-def human_answer(msg, name, old):
+def human_answer(msg) -> bool:
     facts = reader(msg)
-    return facts.choose(msg, name, old, facts.human) if facts else old
+    return facts.human if facts else msg.get("role") == "user"
 
 
 @reader_batch()
-def human_count(messages, name) -> int:
-    """How many rows a person wrote; reader *name*."""
-    return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
+def human_count(messages) -> int:
+    return sum(map(human_answer, messages))
 
 
 @reader_batch()

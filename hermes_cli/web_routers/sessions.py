@@ -236,8 +236,7 @@ async def _write_or_hand_to_owner(profile: Optional[str], fn: Callable, owner_pa
 
 
 def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
-    """Open the profile's storage interface handle, run ``fn(store)``, always close. The store's readers follow
-    that profile's ``records.message_origin``, not the server's."""
+    """Run fn against the selected profile’s store, then close it."""
     from session_rules import origin
 
     def run():
@@ -949,9 +948,9 @@ def _is_untyped_scaffold_notice(message) -> bool:
         return False
     content = message.get("content")
     from session_rules import origin
-    old = isinstance(content, str) and content.lstrip().startswith("[System:")
-    facts = origin.reader(message)
-    return facts.choose(message, "web", old, not facts.human and facts.summary is None) if facts else old
+    if facts := origin.reader(message):
+        return not facts.human and facts.summary is None
+    return isinstance(content, str) and origin.legacy_opener(content.lstrip(), "web")
 
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:

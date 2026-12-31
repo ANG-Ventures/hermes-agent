@@ -73,7 +73,7 @@ def _latest_reply_region(
             prev, closer = compressed[region_end - 2], original_messages[span_end]
             from session_rules.origin import human_answer
             prompts = [o for o in original_messages[:span_start]
-                       if isinstance(o, dict) and human_answer(o, "anchor", o.get("role") == "user")]
+                       if isinstance(o, dict) and human_answer(o)]
             is_prompt = any(_same_visible_content(compressed[region_end - 1], o, _message_text(o).strip()) for o in prompts)
             closer_rid, closer_text = _durable_row_id(closer), _message_text(closer).strip()
             unique_closer = not any(
@@ -341,7 +341,7 @@ def _is_todo_snapshot_row(message: Any) -> bool:
     facts = reader(message)
     stripped = _strip_stale_todo_snapshot(content)
     old = stripped != content and _todo_snapshot_is_only_content(content, stripped)
-    return facts.choose(message, "todo", old, old and not facts.human) if facts else old
+    return old and (not facts or not facts.human)
 
 
 def _continuation_marker_outcome(

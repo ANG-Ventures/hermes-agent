@@ -115,8 +115,8 @@ CONTINUATION_PROMPT_TEMPLATE = (
 
 def is_goal_synthetic_text(text: Any) -> bool:
     """True for turns the goal loop started itself (continuations, quality-gate retries, idle check-ins)."""
-    t = str(text or "")
-    return t.startswith(("[Continuing toward your standing goal]\nGoal:", GOAL_GATE_FAILED_PREFIX, GOAL_CHECKIN_PREFIX))
+    from session_rules.origin import legacy_opener
+    return legacy_opener(str(text or ""), "goal")
 
 
 def is_goal_synthetic_event(event: Any) -> bool:
