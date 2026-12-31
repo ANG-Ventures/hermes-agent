@@ -48,19 +48,17 @@ def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry
             if not acquired:
                 continue
             pair = [root / f"{key}{suffix}" for suffix in (".part", ".ranges")]
+            removing = None
             try:
                 if any(path.exists() and grace_seconds > 0 and now - path.stat().st_mtime < grace_seconds for path in pair):
                     continue
                 for path in pair:
                     if path.exists() and (only is None or path in only):
                         if not dry_run:
-                            try:
-                                path.unlink(missing_ok=True)
-                            except OSError:
-                                if left is not None:
-                                    left.append(path)
-                                raise
+                            removing = path
+                            path.unlink(missing_ok=True)
                         removed.append(path)
-            except OSError:
-                continue  # An inaccessible partial is not evidence it is unused.
+            except OSError:  # An inaccessible partial is not evidence it is unused.
+                if removing is not None and left is not None:
+                    left.append(removing)
     return removed

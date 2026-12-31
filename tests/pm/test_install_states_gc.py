@@ -820,6 +820,28 @@ def test_every_gc_fails_and_names_an_install_state_it_half_removed(gc_home, caps
     assert _gc(main, "--installs") == 0 and not gone.exists()
 
 
+def test_a_full_gc_fails_and_names_a_partial_it_could_not_remove(gc_home, tmp_path, monkeypatch, capsys):
+    from pm import paths
+    from pm.cli import main
+
+    partials, unlink = tmp_path / "partials", Path.unlink
+    partials.mkdir()
+    for name in ("held.part", "idle.part"):
+        (partials / name).touch()
+        os.utime(partials / name, (1, 1))
+
+    def held(path, **kwargs):
+        if path.name == "held.part":
+            raise PermissionError(13, "in use", str(path))
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(paths, "partials_root", lambda: partials)
+    monkeypatch.setattr(Path, "unlink", held)
+    assert _gc(main) == 1
+    assert f"✗ left {partials / 'held.part'}: " in capsys.readouterr().out
+    assert (partials / "held.part").exists() and not (partials / "idle.part").exists()
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("evidence", [_superseded, _dropped_row, _cached_archive])
 @pytest.mark.parametrize("odd", ["pipe", "socket", "link target", "pipe in __pycache__"])
