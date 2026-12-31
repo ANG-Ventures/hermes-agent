@@ -245,6 +245,23 @@ def test_reserved_seat_is_named_as_the_reason(reserved_seat):
         wcr.resolve_route("opus", _SEAT, source="global")
 
 
+def test_reserved_alias_lane_is_the_one_named_in_the_reason(reserved_seat):
+    """Prism a9562ba7e7a9: the home's lane never listed Opus; the lane that was held is the alias's."""
+    _write_aliases(opus=f"{_SEAT}/opus")
+    with pytest.raises(wcr.Unusable, match=f"^fable_reserved: claude-opus-5-5 on {_SEAT}$"):
+        wcr.resolve_route("opus", "claude-duet", source="global")
+
+
+@pytest.mark.parametrize("meta", ["on", ["claude-fable"], 1, True, {"fable_class_families": "claude-fable"}])
+def test_malformed_relay_metadata_never_breaks_a_wake(monkeypatch, reserved_seat, meta):
+    """Prism 2caad942316e: an unreadable ``fable_reserve`` block means the default Fable families."""
+    from hermes_cli import kanban_provider_health as ph
+
+    monkeypatch.setattr(ph, "_fetch", lambda *_a: {"fable_enforced_keys": ["sub-vps-27"], "fable_reserve": meta})
+    assert ph.seat_fable_reserved(_SEAT, "claude-opus-5-5")
+    assert not ph.seat_fable_reserved(_SEAT, "claude-fable-5-2")
+
+
 def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, reserved_seat):
     from hermes_cli import kanban_provider_health as ph
 

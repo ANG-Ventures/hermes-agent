@@ -1599,9 +1599,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hung_child_seconds": 900,  # stop a child that makes no PROGRESS (token, API call
                                     # boundary, tool start/result, turn boundary) for this
                                     # long. Liveness heartbeats don't count. Independent of
-                                    # child_timeout_seconds (0 there = no budget, not no
-                                    # hang detection). Floor 60s; 0 = disabled. Default from
-                                    # measured subagent turns (max legit gap ~606s).
+                                    # child_timeout_seconds (0 there = no budget, not no hang detection).
+                                    # Floor 60s; 0 = disabled. Default: measured (max legit gap ~606s).
+        "first_call_seconds": 600,  # same, before the first model call: status error + last step. 0 = disabled
         # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
         "reasoning_effort": "",
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.

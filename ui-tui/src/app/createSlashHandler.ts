@@ -122,7 +122,13 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
       }
     }
 
-    const runCtx: SlashRunCtx = { ...ctx, enqueueArgument, flight, guarded, guardedErr, offers, sid, stale, ui }
+    const draftArgument = (arg: string) => {
+      const own = submission?.argument
+
+      ctx.composer.restoreDraft?.(own?.display.trim() ?? arg, own?.chips ?? [], destination, !own) || ctx.composer.setInput(arg)
+    }
+
+    const runCtx: SlashRunCtx = { ...ctx, draftArgument, enqueueArgument, flight, guarded, guardedErr, offers, sid, stale, ui }
 
     const found = findSlashCommand(parsed.name)
 

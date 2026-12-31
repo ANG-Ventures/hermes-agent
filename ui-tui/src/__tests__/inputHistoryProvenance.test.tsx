@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -117,7 +117,9 @@ function mount({ canonical = false, line = false, rpc = () => undefined, suggest
           composer.actions.syncTokens(value, undone)
           composer.actions.setInput(value)
         }}
+        onPaste={composer.actions.handleTextPaste}
         onSubmit={submission.submit}
+        onUndoReset={composer.actions.lineUndoReset}
         value={composer.state.input}
       />
     ) : <Text>composer</Text>
@@ -140,11 +142,11 @@ function mount({ canonical = false, line = false, rpc = () => undefined, suggest
       patchUiState({ busy: false })
       await settle()
     },
-    async key(data: string) {
+    async key(data: string, wait = 70) {
       // The cursor is on the first line and the last one, as in an input of one line.
       setInputSelection({ end: 0, start: 0 } as any)
       stdin.write(data)
-      await new Promise(resolve => setTimeout(resolve, 70))
+      await new Promise(resolve => setTimeout(resolve, wait))
       await settle()
     },
     async paste(text: string) {
@@ -767,4 +769,206 @@ it('a recalled entry that could not be saved is not sent, and ↓ still brings t
   expect(h.shown).toBe(draft)
   expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
   expect(h.detached()).toEqual([])
+})
+
+// Nothing these edits type holds a `!`: whatever command ran came from text the user did not type.
+type Harness = ReturnType<typeof mount>
+const pasted = (text: string) => `\x1b[200~${text}\x1b[201~`
+
+const EDITS: Record<string, (h: Harness) => Promise<unknown>> = {
+  'accept suggestion': h => h.key('\t', 5),
+  backspace: h => h.key('\x7f', 5),
+  'continue line': async h => {
+    await h.key('\\', 5)
+    await h.key('\r', 5)
+  },
+  down: h => h.key(DOWN, 5),
+  editor: h => h.composer.actions.openEditor(),
+  enter: async h => {
+    await h.key('\r', 5)
+    patchUiState({ busy: false })
+  },
+  'erase before cursor': h => h.key(CLEAR_LINE, 5),
+  'erase after cursor': h => h.key('\x0b', 5),
+  esc: h => h.key('\x1b'),
+  home: h => h.key('\x01', 5),
+  'open or fold paste': async h => h.composer.actions.togglePaste(h.shown.length),
+  'paste !cmd': h => h.key(pasted('!id'), 5),
+  'paste lines': h => h.key(pasted('{!id} a\nb\nc\nd\n{!id}'), 5),
+  'paste marker': h => h.key(pasted('see {!id}'), 5),
+  'queue a row that was not typed': async h => h.composer.actions.enqueue('note {!id}'),
+  redo: h => h.key(isMac ? '\x1b[121;9u' : '\x19', 5),
+  type: h => h.key('w', 5),
+  undo: h => h.key(UNDO, 5),
+  up: h => h.key(UP, 5)
+}
+
+/** An editor that keeps what it opened in `seen` and saves it unchanged; a whole `/prompt` line would open it again, forever. */
+const stubEditor = () => {
+  const editor = join(home, 'editor.sh')
+  const seen = join(home, 'seen')
+  writeFileSync(editor, `#!/bin/sh\ncat "$1" > ${seen}\n! grep -q '^/prompt' "$1"\n`, { mode: 0o755 })
+  vi.stubEnv('VISUAL', editor)
+
+  return seen
+}
+
+const runEdits = async (edits: string[], suggestion = 'try {!id}') => {
+  stubEditor()
+  const h = mount({ line: true, suggestion })
+
+  for (const edit of edits) {
+    await EDITS[edit]!(h)
+    await settle()
+  }
+
+  await EDITS.enter!(h)
+
+  return h
+}
+
+it.each([
+  ['98da250dd593: undo after Esc on an emptied queued row', ['queue a row that was not typed', 'up', 'erase before cursor', 'esc', 'undo']],
+  ['323d99bfcb31: undo after the first line of an opened paste was erased', ['paste lines', 'open or fold paste', 'home', 'erase after cursor', 'undo']],
+  ['a pasted line with a marker', ['paste marker']],
+  ['a pasted !cmd', ['paste !cmd']],
+  ['a pasted !cmd, erased and undone', ['paste !cmd', 'erase before cursor', 'undo']],
+  ['a pasted !cmd recalled with ↑', ['paste !cmd', 'enter', 'up']],
+  ['a pasted marker saved in the editor', ['paste marker', 'editor']],
+  ['a pasted marker after a continued line', ['type', 'continue line', 'paste marker']]
+])('text the user did not type runs nothing: %s', async (_name, edits) => {
+  const h = await runEdits(edits)
+
+  expect(h.commands()).toEqual([])
+  expect(h.prompts().join()).toContain('!id')
+})
+
+it('no sequence of edits runs a command the user did not type', async () => {
+  const names = Object.keys(EDITS)
+  let seed = 2696
+
+  const next = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+
+    return Math.floor((seed / 2147483648) * n)
+  }
+
+  for (let run = 0; run < Number(process.env.COMPOSER_EDIT_RUNS ?? 40); run++) {
+    const edits = Array.from({ length: 4 + next(9) }, () => names[next(names.length)]!)
+    const h = await runEdits(edits, run % 2 ? 'try {!id}' : '/prompt {!id}')
+
+    expect({ edits, ran: h.commands() }).toEqual({ edits, ran: [] })
+    unmount()
+    resetUiState()
+    patchUiState({ busyInputMode: 'queue', info: { stored_session_id: 'stored' } as any, sid: 'owner' })
+    rmSync(join(home, '.hermes_history'), { force: true })
+    rmSync(join(home, 'tui-pending-inputs'), { force: true, recursive: true })
+  }
+}, 120_000)
+
+it.each([
+  ['beside a pasted word', async (h: Harness) => {
+    await h.key('{!date} ')
+    await h.key(pasted('https://example.com'))
+  }],
+  ['around a pasted command', async (h: Harness) => {
+    await h.key('{!')
+    await h.key(pasted('date'))
+    await h.key('}')
+  }],
+  // Prism 78edf5b36436.
+  ['with an undo in it, after an opened paste was saved in the editor', async (h: Harness) => {
+    vi.stubEnv('VISUAL', 'true')
+    await h.paste(PASTE)
+    h.composer.actions.togglePaste(1)
+    await settle()
+    await h.composer.actions.openEditor()
+    await settle()
+    patchUiState({ busy: false })
+    await h.key('!date')
+    await h.key('s')
+    await h.key(UNDO)
+  }]
+])('a marker the user typed runs %s', async (_name, edit) => {
+  const h = mount({ line: true })
+
+  await edit(h)
+  await h.key('\r')
+  expect(h.commands()).toEqual(['date'])
+})
+
+it('Enter and ↑ in one read keep the continued line and its paste (Prism 801b0b86cef2)', async () => {
+  const h = mount({ line: true })
+
+  await h.key('older')
+  await h.key('\r')
+  patchUiState({ busy: false })
+  await h.key(pasted(PASTE))
+  await h.key('\\')
+  await h.key(`\r${UP}`)
+  expect(h.shown).toBe('')
+  await h.key('end')
+  await h.key('\r')
+
+  expect(h.prompts()).toEqual(['older', `${PASTE}\nend`])
+})
+
+it.each(['idle', 'busy'])('a set-aside image is detached before the sent entry can stage it again (%s, Prism b1b129524da5)', async when => {
+  const h = mount(attachPng)
+
+  await h.type('see /tmp/a.png')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.key(UP)
+  patchUiState({ busy: when === 'busy', busyInputMode: 'interrupt' })
+  await h.enter()
+
+  expect(h.calls().filter(name => /detect_drop|detach|submit/.test(name)).slice(2)).toEqual(['image.detach', 'input.detect_drop', 'prompt.submit'])
+})
+
+it.each([['Ctrl+C', ['\x03']], ['Esc Esc', ['\x1b', '\x1b']]])('%s on a draft detaches the image it shows; a send keeps it', async (_name, keys) => {
+  const h = mount(attachPng)
+
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.enter()
+  expect(h.detached()).toEqual([])
+
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+
+  for (const key of keys) {
+    await h.key(key)
+  }
+
+  expect(h.shown).toBe('')
+  expect(h.detached()).toEqual(['/tmp/a.png'])
+})
+
+it('a continued draft saved in the editor is sent once, not with its first lines twice', async () => {
+  stubEditor()
+  const h = mount({ line: true })
+
+  await h.key('one\\')
+  await h.key('\r')
+  await h.key('two')
+  await h.composer.actions.openEditor()
+  await settle()
+
+  expect(h.prompts()).toEqual(['one\ntwo'])
+})
+
+it('/prompt <text> opens the editor with <text>, a paste in it still a paste', async () => {
+  const seen = stubEditor()
+  const h = mount()
+
+  await h.type('/prompt at {!date} ')
+  await h.paste(PASTE)
+  const [, label] = h.shown.split('} ')
+  await h.enter()
+
+  expect(readFileSync(seen, 'utf8')).toBe(`at {!date} ${label}`)
+  expect(h.commands()).toEqual(['date'])
+  expect(h.prompts()).toEqual([`at OUT ${PASTE}`])
 })

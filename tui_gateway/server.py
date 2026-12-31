@@ -1656,6 +1656,7 @@ class _RuntimeFallbackResolution(NamedTuple):
     runtime: dict
     selected_model: str | None
     used_fallback: bool
+    away: dict | None = None  # why the primary was left (``resolution_away``)
 
 
 

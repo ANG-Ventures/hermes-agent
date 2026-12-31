@@ -24,13 +24,13 @@ CLIENT_TIMEOUT = SERVER_TIMEOUT + 5.0
 _CHAT_SKIPPED = 10  # skipped chats named in a chat message; the CLI prints every row
 _USAGE = ("Usage: `/model-batch --where platform=discord provider=claude-alr --model fable-t --reason \"why\"` "
           "(also `--all-active` or session ids; `--provider`, `--effort`, `--compress`, `--until +6h`), "
-          "`/model-batch --revert`, `/model-batch --status`. It lists the chats first and asks before it moves them.")
+          "`/model-batch --revert`, `/model-batch --status`. It lists the chats first and asks before it moves them, unless approvals are off.")
 
 
 # -- the table ------------------------------------------------------------------------------------
 
 _SHOWN = ("session_key", "session_id", "title", "platform", "profile", "from_model", "from_provider", "to_model",
-          "to_provider", "state", "note", "mid_turn", "others", "compressed", "tokens_before", "tokens_after")
+          "to_provider", "serving", "state", "note", "mid_turn", "others", "compressed", "tokens_before", "tokens_after")
 
 
 def view(batch: Batch, rows: list[Row], *, dry_run: bool = False, warnings: Optional[list[str]] = None) -> dict[str, Any]:
@@ -76,7 +76,8 @@ def _row_line(row: Row) -> str:
         result += f"; {row.others} more sessions of that chat follow it"
     if row.note:
         result += f": {row.note}"
-    moves = f"{route_line(row.from_model, row.from_provider)} -> {route_line(row.to_model, row.to_provider)}"
+    fallback = f" (now on its fallback {row.serving})" if row.serving else ""
+    moves = f"{route_line(row.from_model, row.from_provider)}{fallback} -> {route_line(row.to_model, row.to_provider)}"
     return f"{row.session_id}  {row.title[:40] or '(untitled)'}  {moves if row.to_provider else ''}  {result}"
 
 
@@ -156,6 +157,10 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
             return f"❌ {exc}"
         runner._track_background_task(_report(runner, event.source, started["batch"], bound.session_ids, user_id))
         return f"🔀 Batch {started['batch']} started; the result follows here."
+
+    from approval.slash_confirm import gate_on
+    if not gate_on(runner._read_user_config(), "destructive_slash_confirm"):   # approvals are off: the list is posted, nothing is asked
+        return await on_choice("once")
 
     prefix = runner._typed_command_prefix_for(event.source.platform)
     count = "this chat" if len(asked) == 1 else f"these {len(asked)} chats"

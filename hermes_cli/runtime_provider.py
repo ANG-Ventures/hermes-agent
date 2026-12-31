@@ -1607,7 +1607,9 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
         # chain, leave the caller's endpoint-specific missing-key diagnostic intact.
         if not runtime_has_credentials(primary) and get_fallback_chain(config):
             provider = str(primary.get("provider") or requested or "auto")
-            raise AuthError(f"No usable credentials for provider '{provider}'.", provider=provider, code="missing_credentials")
+            # "auto" swallows a detected login's failure to try the env keys; that failure is the reason, not a missing key.
+            raise primary.get("auth_error") or AuthError(
+                f"No usable credentials for provider '{provider}'.", provider=provider, code="missing_credentials")
         return primary, None
     except AuthError as primary_exc:
         for entry in get_fallback_chain(config):

@@ -107,16 +107,6 @@ def test_placement_precedes_spawn_and_survives_crash(db):
     assert not kc.record_placement(db, row["id"], 1, "ace-ai")
 
 
-def test_backfill_latest_remote_event_nonterminal_only(db):
-    for tid, status in (("t_11111111", "ready"), ("t_22222222", "done")):
-        card(db, tid, origin=None, status=status)
-        kb._append_event(db, tid, "worker_placed", {"host": "ace-ai"})
-        kb._append_event(db, tid, "worker_placed", {"host": "ace-media"})
-    assert kc.backfill_origin_hosts(db) == 1
-    assert db.execute("SELECT origin_host FROM tasks WHERE status='ready'").fetchone()[0] == "ace-media"
-    assert db.execute("SELECT origin_host FROM tasks WHERE status='done'").fetchone()[0] is None
-
-
 def test_transfer_clears_parent_path_atomically(db):
     parent = card(db)
     child = card(db, "t_22222222", origin=None)
@@ -314,7 +304,7 @@ def test_full_dispatch_retry_uses_remote_origin(tmp_path, monkeypatch):
         assert (placement['route'], placement['rule'], placement['host']) == ('remote-pin', 'origin', 'ace-media')
 
 
-def test_migration_backfills_once_and_drop_survives_reconnect(db):
+def test_migration_does_not_replay_old_origins_on_reconnect(db):
     from hermes_cli import kanban_db_connect as kbc
     row = card(db, origin=None)
     kb._append_event(db, row['id'], 'worker_placed', {'host': 'ace-media'})
@@ -324,7 +314,7 @@ def test_migration_backfills_once_and_drop_survives_reconnect(db):
     db.executescript(f'CREATE TABLE legacy AS SELECT {cols} FROM tasks; DROP TABLE tasks; '
                      'ALTER TABLE legacy RENAME TO tasks;')
     kbc._migrate_add_optional_columns(db)
-    assert db.execute('SELECT origin_host FROM tasks').fetchone()[0] == 'ace-media'
+    assert db.execute('SELECT origin_host FROM tasks').fetchone()[0] is None
     db.execute('UPDATE tasks SET origin_host=NULL')
     kbc._migrate_add_optional_columns(db)
     assert db.execute('SELECT origin_host FROM tasks').fetchone()[0] is None

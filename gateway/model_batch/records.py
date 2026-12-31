@@ -41,6 +41,7 @@ class Row:
     to_model: str = ""
     to_provider: str = ""
     to_alias: str = ""  # the alias /model saved with the switch: it can name another endpoint of the same lane
+    serving: str = ""  # its fallback lane, when the move only takes the chat from there back to its own lane
     command: str = ""  # the /model line that moves the chat; ``to_*`` is what that line resolves to
     state: State = "planned"
     note: str = ""
@@ -51,6 +52,9 @@ class Row:
     prior_effort: str = ""  # the /reasoning argument that restores the effort; "" = this batch sets none
     prior_saved: bool = False
     landed_effort: str = ""
+    #: The chat's pin before the switch and as the switch left it (``ChatModelPins.revision``); "" = not known.
+    prior_revision: str = ""
+    landed_revision: str = ""
     compressed: str = ""  # "" = not asked, else what the compaction did
     tokens_before: Optional[int] = None
     tokens_after: Optional[int] = None

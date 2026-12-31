@@ -52,6 +52,7 @@ from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
+from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -1315,14 +1316,6 @@ class _LateTurnStalled(Exception):
         self.reason = reason  # "hung" | "wall"
 
 
-class _ChildHung(TimeoutError):
-    """The child made no progress event for delegation.hung_child_seconds."""
-
-    def __init__(self, seconds: float) -> None:
-        super().__init__(f"no progress for {seconds:g}s")
-        self.seconds = seconds
-
-
 def _wait_child_turn(
     future: Any,
     child: Any,
@@ -1335,20 +1328,24 @@ def _wait_child_turn(
     ``FuturesTimeoutError`` exactly like ``future.result(timeout=...)``.
     ``hung_seconds`` is the liveness bound, independent of the budget: no
     progress event anywhere in the subtree for that long raises
-    ``_ChildHung``.
+    ``ChildHung``. ``delegation.first_call_seconds`` bounds the time before
+    the child's first model call; it raises ``NoFirstCall``.
     """
-    if not hung_seconds:
+    first_call = first_call_seconds()
+    if not hung_seconds and not first_call:
         return future.result(timeout=child_timeout)
     budget_deadline = (
         time.monotonic() + float(child_timeout) if child_timeout else None
     )
     outcome, raw = _supervise_child_future(
-        future, child, float(hung_seconds), budget_deadline, from_now=True
+        future, child, float(hung_seconds or "inf"), budget_deadline, from_now=True, first_call=first_call
     )
     if outcome == "done":
         return raw
+    if outcome == "no_first_call":
+        raise NoFirstCall(float(first_call or 0.0))
     if outcome == "hung":
-        raise _ChildHung(float(hung_seconds))
+        raise ChildHung(float(hung_seconds or 0.0))
     raise FuturesTimeoutError()
 
 
@@ -1359,6 +1356,7 @@ def _supervise_child_future(
     wall_deadline: Optional[float],
     *,
     from_now: bool = False,
+    first_call: Optional[float] = None,
 ) -> tuple[str, Any]:
     """Wait for a child turn's future under progress + absolute-wall bounds.
 
@@ -1371,10 +1369,14 @@ def _supervise_child_future(
     *from_now* starts the hang clock at the call instead of back-dating it by
     the subtree's existing idle time (a just-submitted turn whose agent was
     built long ago, e.g. queued behind max_concurrent_children).
+
+    *first_call* is the limit on the time before the child's first model call:
+    ``("no_first_call", None)``. No progress event restarts it: before the send
+    those are only wait tickers and retries (t_63cca41b).
     """
     poll = max(0.05, min(5.0, ceiling / 4.0))
-    last_sig = _progress_signature(child)
-    last_progress = time.monotonic() - (
+    last_sig, started = _progress_signature(child), time.monotonic()
+    last_progress = started - (
         0.0 if from_now else min(_subtree_idle_seconds(child), ceiling)
     )
     while True:
@@ -1394,6 +1396,8 @@ def _supervise_child_future(
                 # spun forever on a raised TimeoutError).
                 return "done", future.result()
         now = time.monotonic()
+        if first_call and now - started >= first_call and started_no_call(child):
+            return "no_first_call", None
         sig = _progress_signature(child)
         if sig != last_sig:
             last_sig, last_progress = sig, now
@@ -3114,7 +3118,8 @@ def _run_single_child(
             # has live descendants) keeps running; report TIMED_OUT_RUNNING
             # with live handles so the caller waits/steers instead of
             # relaunching the same brief as a second concurrent tree.
-            _hung = isinstance(_timeout_exc, _ChildHung)
+            _hung = _timeout_exc if isinstance(_timeout_exc, ChildHung) else None
+            _step = last_step(child, _worker_thread_holder["t"]) if _hung else ""  # before the stop moves it
             if isinstance(
                 _timeout_exc, (FuturesTimeoutError, TimeoutError)
             ) and not _hung and not _child_future.done():
@@ -3183,12 +3188,7 @@ def _run_single_child(
             # diagnostic to help users (and us) see what the child was doing.
             # See #14726 — without this, 0-API-call hangs are black boxes.
             diagnostic_path: Optional[str] = None
-            child_api_calls = 0
-            try:
-                _summary = child.get_activity_summary()
-                child_api_calls = int(_summary.get("api_call_count", 0) or 0)
-            except Exception:
-                pass
+            child_api_calls = calls_made(child, _hung)
             if is_timeout and child_api_calls == 0:
                 diagnostic_path = _dump_subagent_timeout_diagnostic(
                     child=child,
@@ -3196,7 +3196,7 @@ def _run_single_child(
                     # is_timeout implies a cap was configured (result(timeout=None)
                     # never raises FuturesTimeoutError); guard for the type checker.
                     timeout_seconds=float(
-                        (hung_seconds if _hung else child_timeout) or 0.0
+                        (_hung.seconds if _hung else child_timeout) or 0.0
                     ),
                     duration_seconds=float(duration),
                     worker_thread=_worker_thread_holder.get("t"),
@@ -3209,16 +3209,17 @@ def _run_single_child(
                         diagnostic_path,
                     )
 
+            _status = _hung.status if _hung else "timeout" if is_timeout else "error"
             if child_progress_cb:
                 try:
                     child_progress_cb(
                         "subagent.complete",
-                        preview=(
-                            f"Timed out after {duration}s"
-                            if is_timeout
-                            else redact_child_text(str(_timeout_exc), force=False)
+                        preview=redact_child_text(
+                            _hung.notice(duration, _step) if _hung
+                            else f"Timed out after {duration}s" if is_timeout else str(_timeout_exc),
+                            force=False,
                         ),
-                        status="timeout" if is_timeout else "error",
+                        status=_status,
                         duration_seconds=duration,
                         summary="",
                         **({"handed_to_parent": True} if _handed_to_parent else {}),
@@ -3227,13 +3228,7 @@ def _run_single_child(
                     pass
 
             if _hung:
-                _err = (
-                    f"Subagent made no progress for {hung_seconds:g}s "
-                    f"(delegation.hung_child_seconds) with {child_api_calls} "
-                    f"API call(s) completed — blocked inside one API call or "
-                    f"one tool call (liveness heartbeats are not progress). "
-                    f"It was stopped."
-                )
+                _err = _hung.describe(child_api_calls, _step)
                 if diagnostic_path:
                     _err += f" Diagnostic: {diagnostic_path}"
             elif is_timeout:
@@ -3260,18 +3255,18 @@ def _run_single_child(
 
             _error_entry = {
                 "task_index": task_index,
-                "status": "timeout" if is_timeout else "error",
+                "status": _status,
                 "summary": None,
                 "error": _err,
-                "exit_reason": "timeout" if is_timeout else "error",
+                "exit_reason": _status,
                 "api_calls": child_api_calls,
                 "duration_seconds": duration,
                 "timeout_seconds": (
-                    hung_seconds if _hung else child_timeout if is_timeout else None
+                    _hung.seconds if _hung else child_timeout if is_timeout else None
                 ),
                 "timed_out_after_seconds": duration if is_timeout else None,
                 "timeout_phase": (
-                    "no_progress" if _hung
+                    _hung.phase if _hung
                     else "before_first_llm_call" if is_timeout and child_api_calls == 0
                     else "after_llm_calls" if is_timeout
                     else None
@@ -4330,7 +4325,7 @@ def _build_children(
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
                 delegation_id=live_deleg_id,
@@ -5030,7 +5025,7 @@ def _delegate_task_impl(
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=_route_parent,
-                **_route_overrides(route),
+                **_route_overrides(route), fallback_reason=route.creds.get("fallback_reason"),
                 role=effective_role,
                 inherit_context=bool(
                     t.get("inherit_context")

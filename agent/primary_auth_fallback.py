@@ -37,12 +37,13 @@ def resolution_away(exc: Any) -> dict:
     provider id the resolver had reached. A benched pool's time is when it is tried again, never a reset:
     the bench may be our own."""
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+    from hermes_cli.fallback_config import pre_agent_fallback_reason
 
     while exc is not None and not isinstance(exc, AuthError):  # the gateway wraps it in a RuntimeError
         exc = exc.__cause__
     limited = is_rate_limited_auth_error(exc)
     wait = getattr(exc, "retry_after", None) if limited else None
-    return {"why": "rate or usage limit reached" if limited else "no usable credentials", "limited": limited,
+    return {"why": pre_agent_fallback_reason(exc), "limited": limited,
             "reset_at": None, "retry_at": time.time() + wait if wait and wait > 0 else None,
             "provider": getattr(exc, "provider", "") or ""}
 

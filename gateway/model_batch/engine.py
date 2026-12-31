@@ -12,9 +12,10 @@ import logging
 import time
 from typing import Any, Optional
 
+from gateway.chat_model_pins import ChatModelPins
 from gateway.model_batch.records import OPEN_STATES, Batch, BatchFiles, Row, new_id
 from gateway.model_batch.request import BatchRefused, BatchRequest
-from gateway.model_batch.selection import Actor, Selection, route_line, same_route, saved_choice
+from gateway.model_batch.selection import Actor, Selection, on_fallback, route_line, same_route, saved_choice
 from gateway.model_batch.turns import BUSY, run_after_turn, run_when_idle, turn_mark
 from hermes_constants import canonical_reasoning_word
 
@@ -244,10 +245,10 @@ class ModelBatches:
     async def _switch(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
         if not row.prior_saved:  # once: after a restart mid-switch the chat may already hold the target
-            prior = await asyncio.to_thread(saved_choice, self._runner, key)
+            prior, revision = await self._saved(key)
             if row.state != "waiting":  # reverted or replaced meanwhile
                 return
-            row.prior, row.prior_saved = prior, True
+            row.prior, row.prior_revision, row.prior_saved = prior, revision, True
             if batch.effort:  # the landed one before it lands: a stop in between must not hide it from a revert
                 row.prior_effort, row.landed_effort = self._effort(key), canonical_reasoning_word(batch.effort)
             if prior:  # changed since the batch was made, when it waited for a turn to end
@@ -260,26 +261,34 @@ class ModelBatches:
         if batch.effort:
             commands.append(f"/reasoning {batch.effort}")
         done = await self._run(key, source, commands)
-        now = await asyncio.to_thread(saved_choice, self._runner, key)
-        # What /model saved is the truth, also when it spells the route in another way than was foreseen.
-        if now is None or not ("/model" in done["landed"]
-                               or same_route(now, {"model": row.to_model, "provider": row.to_provider})):
+        now, revision = await self._saved(key)
+        # What /model saved is the truth, also when it spells the route in another way than was foreseen. One that
+        # landed before a restart wrote the pin; the target alone proves nothing, a chat on its fallback had it before.
+        landed = "/model" in done["landed"] or (
+            same_route(now, {"model": row.to_model, "provider": row.to_provider})
+            and (now, revision) != (row.prior, row.prior_revision))
+        if now is None or not landed:
             await self._settle(batch, row, "failed", _first_line(done["replies"]))
             return
         row.to_model, row.to_provider = now["model"], now["provider"]
-        row.to_alias = now.get("alias", "")
+        row.to_alias, row.landed_revision = now.get("alias", ""), revision
         row.landed_effort = self._effort(key) if batch.effort else ""
+        if row.serving:
+            await self._free_other_topics(key)
         await self._settle(batch, row, "reverting" if row.state == "reverting" else "switched")
         await self._runner._send_model_switch_followup(
-            source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{route_line(row.from_model, row.from_provider)}`) "
+            source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{row.serving or route_line(row.from_model, row.from_provider)}`) "
                     f"by {batch.actor}: {batch.reason}")
 
     async def _put_back(self, batch: Batch, row: Row, source: Any) -> None:
         key = row.session_key
-        now = await asyncio.to_thread(saved_choice, self._runner, key)
-        landed = same_route(now, {"model": row.to_model, "provider": row.to_provider})
-        if not landed or (now or {}).get("alias", "") != row.to_alias:
-            back = same_route(now, row.prior)
+        now, revision = await self._saved(key)
+        landed = _same_choice(now, {"model": row.to_model, "provider": row.to_provider, "alias": row.to_alias})
+        # The same model again, set by a later batch or /model, is a newer choice.
+        newer = bool(row.landed_revision) and revision != row.landed_revision
+        if not landed or newer:
+            # A batch that only took the chat off its fallback landed on the prior choice: having it is no revert.
+            back = not landed and _same_choice(now, row.prior)
             await self._settle(batch, row, "reverted" if back else "kept",
                                "" if back else "its model was changed after the batch; left as it is")
             return
@@ -288,7 +297,9 @@ class ModelBatches:
         if restore_effort:
             commands.append(f"/reasoning {row.prior_effort}")
         done = await self._run(key, source, commands)
-        if not same_route(await asyncio.to_thread(saved_choice, self._runner, key), row.prior):
+        before, (now, revision) = (now, revision), await self._saved(key)
+        # As in _switch: after a move off a fallback the prior model is there also when /model was refused.
+        if not same_route(now, row.prior) or not ("/model" in done["landed"] or (now, revision) != before):
             why = _first_line(done["replies"])
             await self._settle(batch, row, "switched", f"not reverted: {why}")
             if batch.until_tries and batch.until is None:  # the last automatic try
@@ -297,11 +308,42 @@ class ModelBatches:
                             f"stays on `{route_line(row.to_model, row.to_provider)}`: {why}. Try "
                             f"`/model-batch --revert --batch {batch.id}`.")
             return
+        await self._hand_back(row.prior_revision, revision)
         effort_back = not restore_effort or self._effort(key) == row.prior_effort
         await self._settle(batch, row, "reverted", "" if effort_back else f"its effort was not put back to {row.prior_effort}")
         await self._runner._send_model_switch_followup(
             source, f"🔀 Moved back to `{route_line(row.from_model, row.from_provider)}` (was "
                     f"`{route_line(row.to_model, row.to_provider)}`) by {batch.reverted_by}: {batch.revert_reason}")
+
+    async def _saved(self, session_key: str) -> tuple[Optional[dict[str, Any]], str]:
+        """The chat's own choice and the revision of its pin, the revision first: a change in between makes it
+        stale, so a revert leaves the chat alone."""
+        def read() -> tuple[Optional[dict[str, Any]], str]:
+            store = self._runner.session_store
+            pin = store._chat_pin_key(session_key)
+            revision = ChatModelPins(store.sessions_dir).revision(*pin) if pin else ""
+            return saved_choice(self._runner, session_key), revision
+        return await asyncio.to_thread(read)
+
+    async def _free_other_topics(self, session_key: str) -> None:
+        """The chat's other sessions share its choice, which did not change: nothing else takes them off their fallback."""
+        store = self._runner.session_store
+        pin = store._chat_pin_key(session_key)
+        for entry in store.snapshot_entries() if pin else ():
+            other = entry.session_key
+            if other == session_key or store._chat_pin_key(other, entry) != pin:
+                continue
+            if on_fallback(agent := self._runner._resident_agent_for(other)):
+                await asyncio.to_thread(self._runner._clear_fallback_for_user_route, other, agent)
+                self._runner._evict_cached_agent(other, release_after_turn=True)
+
+    async def _hand_back(self, prior: str, restored: str) -> None:
+        """A revert put back what an earlier batch had set: that batch can be reverted next."""
+        for batch in list((await self._loaded()).values()) if prior else ():
+            if rows := [row for row in batch.rows if row.landed_revision == prior]:
+                for row in rows:
+                    row.landed_revision = restored
+                await self._save(batch)
 
     async def _run(self, session_key: str, source: Any, commands: list[str]) -> dict[str, list[str]]:
         """Each command through its typed handler (``landed``, ``replies``), its reply kept for the row instead of posted. The /model
@@ -349,6 +391,11 @@ def named_rows(rows: list[Row], names: tuple[str, ...], why_not: str) -> list[Ro
     if missing := set(names) - {name for row in chosen for name in (row.session_id, row.session_key)}:
         raise BatchRefused(f"{why_not} {', '.join(sorted(missing))}")
     return chosen
+
+
+def _same_choice(a: Optional[dict[str, Any]], b: Optional[dict[str, Any]]) -> bool:
+    """The same route through the same alias, which can name another endpoint of the lane."""
+    return same_route(a, b) and (a or {}).get("alias", "") == (b or {}).get("alias", "")
 
 
 def _restore_command(prior: Optional[dict[str, Any]]) -> str:

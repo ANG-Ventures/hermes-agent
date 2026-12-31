@@ -457,6 +457,32 @@ def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     assert last(c)[1] == 'gateway'
 
 
+@pytest.mark.parametrize('author', ['coder', 'kanban', 'unverified:default'])
+@pytest.mark.parametrize('config', ["records: {actors: 'off'}", 'records: ['])
+def test_switched_off_a_label_that_cannot_rule_opens_no_board(home, board, looks, config, author):
+    """With 48 boards the look took 80 ms a comment, and under a caller's transaction it held the write lock."""
+    c, tid = board
+    (home / 'config.yaml').write_text(config)
+    kb.add_comment(c, tid, author, 'note')
+    with kb.write_txn(c):
+        kb.add_comment(c, tid, author, 'in a transaction')
+        kb._insert_comment(c, tid, author, 'kernel note', 1)
+    assert not looks
+    assert [r[3] for r in rows(c)] == ['none'] * 3
+
+
+@pytest.mark.parametrize('author', ['default', 'ace'])
+def test_switched_off_a_worker_with_the_token_is_still_no_operator(home, board, monkeypatch, author):
+    c, tid = board
+    rec.switch(home, actors='off')
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: 'daedalus')
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    kb.add_comment(c, tid, author, 'ruling')
+    with kb.write_txn(c):
+        kb.add_comment(c, tid, author, 'ruling in a transaction')
+    assert [r[3] for r in rows(c)] == ['run'] * 2
+
+
 @pytest.mark.parametrize('surface', ['tool', 'cli'])
 def test_label_check_and_proof_share_one_look(tmp_path, monkeypatch, surface):
     from tools import kanban_tools

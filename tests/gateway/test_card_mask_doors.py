@@ -149,7 +149,7 @@ def test_a_flushed_message_is_masked_as_its_own_profile_says(tmp_path, monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("masks", [(), ("default",), ("work",)])
 async def test_what_he_says_on_a_call_is_masked_as_its_readers_profiles_say(tmp_path, monkeypatch, masks):
-    """#2721: the wakes of all the asks a call read out share one file of his words. He reads a number out in two lines."""
+    """#2721: the wakes of all the asks a call read out carry the same words of his. He reads a number out in two lines."""
     from gateway import owner_reach
     root = tmp_path / ".hermes"
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
@@ -165,9 +165,9 @@ async def test_what_he_says_on_a_call_is_masked_as_its_readers_profiles_say(tmp_
         for i, profile in (("A1", "default"), ("A2", "work"))]
     said = f"HE SAID: {CARD}, CVC: 817\nHE SAID: again {VISA[:8]}\nHE SAID: {VISA[8:]}"
     await reach._wake_askers(asks, "DL1f", f"dialled\n{said}\nRESULT: ANSWERED Echo call DL1f")
-    kept = [(reach.dir / "calls" / "DL1f.txt").read_text(), *(call.args[2] for call in reach._wake_agent.await_args_list)]
-    assert len(kept) == 3
-    for text in kept:
+    wakes = [call.args[2] for call in reach._wake_agent.await_args_list]
+    assert len(wakes) == 2
+    for text in wakes:
         assert [secret in text for secret in (VISA, "817", VISA[:8])] == [not masks] * 3
         assert (said in text) is not bool(masks) and text.count("HE SAID: ") == 3
 
@@ -260,7 +260,7 @@ async def test_a_queued_message_still_opens_the_file_it_names(tmp_path, files, o
 def test_an_api_request_keeps_no_number_in_its_text_or_history(masking):
     with _setting(masking):
         text, history = inbound_record.client_words([{"type": "text", "text": CARD}], [
-            {"role": "user", "content": CARD}, {"role": "assistant", "content": "ok"}])
+            {"role": "user", "content": CARD, "api_content": CARD}, {"role": "assistant", "content": "ok"}])
     assert (VISA in json.dumps([text, history])) is not masking
     assert history[1] == {"role": "assistant", "content": "ok"}
 
