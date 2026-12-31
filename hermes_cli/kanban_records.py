@@ -353,9 +353,12 @@ def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]
         return "worker_run"
     if author.startswith(ident.UNVERIFIED_AUTHOR_PREFIX):
         return "unverified"
-    if not ident.is_operator_label(author):
-        return "machine"
-    return "operator" if ident.operator_label_proven(author) else "unverified"
+    if ident.is_operator_label(author):
+        return "operator" if ident.operator_label_proven(author) else "unverified"
+    # Another name of an operator (``apollo/operator``): as the actor stamp has it, only the token proves that one.
+    from hermes_cli import kanban_actors, kanban_db as kb
+
+    return "operator" if kanban_actors.resolve(author).operator and kb._operator_token_state() == "ok" else "machine"
 
 
 def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
