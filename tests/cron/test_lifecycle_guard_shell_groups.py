@@ -1,5 +1,7 @@
 """A script named in a group, a compound command or a called function is read like one at the top level (t_97bbc70e)."""
 
+from pathlib import Path
+
 import pytest
 
 from cron.lifecycle_guard import scan_gateway_lifecycle_detail
@@ -32,6 +34,8 @@ def refused(tmp_path):
     "{ bash -c 'bash bad.sh'; }",
     "{ eval 'bash bad.sh'; }",
     "{ cd sub; bash deep.sh; }",
+    "coproc { bash bad.sh; }",
+    "coproc worker { bash bad.sh; }",
 ])
 def test_a_script_in_a_group_is_read(refused, command):
     assert refused(command)
@@ -99,3 +103,19 @@ def test_a_script_that_does_not_run_is_allowed(refused, command):
 def test_a_script_file_that_groups_its_calls_is_read(refused, tmp_path):
     (tmp_path / "outer.sh").write_text("#!/usr/bin/env bash\nrun() { bash bad.sh; }\nif true; then run; fi\n")
     assert refused("bash outer.sh")
+
+
+@pytest.mark.parametrize("command", ["bash bad.sh; ./loop.sh", "bash bad.sh; { ./loop.sh; }"])
+def test_a_symlink_loop_does_not_hide_another_script(refused, tmp_path, monkeypatch, command):
+    """``Path.resolve`` raises RuntimeError on a loop up to Python 3.12; the raise ended the whole script walk."""
+    loop = tmp_path / "loop.sh"
+    loop.symlink_to(loop.name)
+    resolve = Path.resolve
+
+    def resolve_as_on_3_12(self, strict=False):
+        if self == loop:
+            raise RuntimeError(f"Symlink loop from {str(self)!r}")
+        return resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_as_on_3_12)
+    assert refused(command)

@@ -1209,11 +1209,14 @@ _CLOUD_PLACEHOLDER_MARKERS = script_reader.CLOUD_PLACEHOLDER_MARKERS
 
 
 def _resolve_lenient(path: Path) -> Path:
-    """``path.resolve(strict=False)``, falling back to *path* on OSError (unreadable/long) or
-    ValueError (embedded NUL from decoded binary tokenized as a path) — never crash the guard."""
+    """``path.resolve(strict=False)``, falling back to *path* on OSError (unreadable/long),
+    ValueError (embedded NUL from decoded binary tokenized as a path) or RuntimeError (a symlink
+    loop, Python 3.12 and older) — never crash the guard."""
     try:
         return path.resolve(strict=False)
-    except (OSError, ValueError):
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
+    except (OSError, ValueError, RuntimeError):
         return path
 
 
@@ -1923,11 +1926,7 @@ def _read_plist_label_payload(path: Path) -> Optional[dict]:
 
     if _is_cloud_placeholder_path(path):
         return None
-    try:
-        resolved = path.resolve(strict=False)
-    except (OSError, ValueError):
-        resolved = path
-    if _is_cloud_placeholder_path(resolved):
+    if _is_cloud_placeholder_path(_resolve_lenient(path)):
         return None
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -3234,11 +3233,7 @@ def _is_unscannable_non_executable_file(path: Path) -> bool:
     """
     if _is_cloud_placeholder_path(path):
         return False
-    try:
-        resolved = path.resolve(strict=False)
-    except (OSError, ValueError):
-        resolved = path
-    if _is_cloud_placeholder_path(resolved):
+    if _is_cloud_placeholder_path(_resolve_lenient(path)):
         return False
     try:
         metadata = os.stat(path)

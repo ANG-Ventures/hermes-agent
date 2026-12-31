@@ -66,7 +66,7 @@ class _Groups:
                 return words
             elif word == "{":
                 self._open_brace()
-            elif word == "time" and words[1:2] == ["-p"]:
+            elif (word == "time" and words[1:2] == ["-p"]) or (word == "coproc" and words[2:3] == ["{"]):
                 words = words[1:]
             words = words[1:]
         return words
