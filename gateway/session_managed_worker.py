@@ -1,6 +1,6 @@
 """Admission-owned production exec; observers never own the worker lifetime."""
 import asyncio
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
@@ -98,8 +98,6 @@ def writer_scope(agent, frame):
     from agent.session_persistence import input_origin
     from gateway.written import from_spans
     turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1') or {}
-    if 'origin' not in turn and ORIGIN_SPANS not in turn:
-        return nullcontext()
     # Spans that no longer tile the text (an expanded ``@`` reference) name nobody.
     return input_origin(agent, turn.get('origin'), list(from_spans(frame['text'], turn.get(ORIGIN_SPANS))) or None)
 

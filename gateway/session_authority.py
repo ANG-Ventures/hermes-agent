@@ -1126,8 +1126,7 @@ class SessionAuthority:
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
         host_prompts = self.sessions[request.ref.session_id].host_prompts
-        prompt = None if 'host_prompt' in payload.get('cli_turn_v1', {}) else written.host_prompt(host_prompts, payload['text'])
-        if prompt is not None:
+        if (prompt := None if 'host_prompt' in payload.get('cli_turn_v1', {}) else written.host_prompt(host_prompts, payload['text'])) is not None:
             # Committed with this input: the drain may run after a restart, or after the person typed the same text.
             payload['cli_turn_v1'] = {**payload.get('cli_turn_v1', {}), 'host_prompt': prompt}
         if _kanban_card is not None:

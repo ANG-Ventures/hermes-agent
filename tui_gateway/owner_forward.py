@@ -76,18 +76,19 @@ def discover_owner(home: Path):
 
 
 @contextlib.asynccontextmanager
-async def connect_owner(home: Path, endpoint, *, scope=None, max_size: int | None = None):
+async def connect_owner(home: Path, endpoint, *, scope=None, max_size: int | None = None, via: str | None = None):
     """A ``GatewayClient`` on ``endpoint``, the ready gateway serving ``home``; ``scope``: the
     ticket's profile scope (``"host"``: the one native Desktop holds); ``max_size``: the largest
     answer frame accepted (the client path's bound: a forwarded prompt's answer carries the
-    session's whole resume snapshot, which passes websockets' 1 MiB default on a long chat)."""
+    session's whole resume snapshot, which passes websockets' 1 MiB default on a long chat);
+    ``via``: the ticket's (``gateway.runtime_bootstrap.TICKET_VIAS``)."""
     from hermes_cli import gateway_client
     from hermes_cli.gateway_client import GATEWAY_WS_PROTOCOL, GatewayClient, _session_ticket, gateway_ws_target
     from websockets.asyncio.client import connect
 
     if max_size is None:
         max_size = gateway_client.DEFAULT_MAX_FRAME_BYTES
-    ticket = await asyncio.to_thread(_session_ticket, home, endpoint, scope=scope)
+    ticket = await asyncio.to_thread(_session_ticket, home, endpoint, scope=scope, **({"via": via} if via else {}))
     url, protocols = gateway_ws_target(endpoint, ticket)
     # Loopback owner dial: never through HTTP(S)_PROXY (websockets>=14 honours it by default).
     async with connect(url, subprotocols=protocols, open_timeout=10, proxy=None, max_size=max_size,
@@ -144,7 +145,10 @@ class _Relay:
                 logger.warning("owner relay for %s ended: %s", self.key, exc, exc_info=True)
 
     async def _run(self) -> None:
-        async with connect_owner(self.home, self.endpoint) as client:
+        from gateway.runtime_bootstrap import BACKEND_FORWARD
+        # Only this ticket lets the owner take ``host_prompt``: a client the dashboard relays never holds it.
+        via: dict[str, Any] = {} if self.host_prompt is None else {"via": BACKEND_FORWARD}
+        async with connect_owner(self.home, self.endpoint, **via) as client:
             # History is not used: only session_id. A stored transcript past the frame cap
             # (8 MiB) closed the socket before prompt.submit (#145215, kvnloo).
             attached = await client.rpc("session.resume", session_id=self.key, omit_messages=True)
@@ -177,7 +181,7 @@ class _Relay:
                 try:
                     return await client.rpc("prompt.submit", **fields, host_prompt=self.host_prompt)
                 except GatewayRPCError as exc:
-                    if str(exc) != "invalid_params":
+                    if exc.data.get("reason", str(exc)) != "invalid_params":
                         raise
                     # An owner older than this backend does not know the field, and refused before its write.
             return await client.rpc("prompt.submit", **fields)

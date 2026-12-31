@@ -19,6 +19,7 @@ from hermes_cli.gateway_client import GatewayClientError, rpc_error
 
 KEY = "chat"
 NATIVE = {"user_id": "desktop", "native_bootstrap": True}
+BACKEND = {**NATIVE, "backend_forward": True}  # the ticket ``_Relay`` dials with when it has a writer to name
 
 
 @pytest.fixture
@@ -53,7 +54,7 @@ def _wire(monkeypatch, connection, *, knows_field=True):
         async def rpc(self, method, **params):
             sent.append((method, params))
             if "host_prompt" in params and not knows_field:
-                raise rpc_error({"code": 4001, "message": "invalid_params"})
+                raise rpc_error({"code": 4001, "message": "unknown field", "data": {"reason": "invalid_params"}})
             reply = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
                 connection.dispatch({"id": 1, "method": method, "params": params}), loop))
             if "error" in reply:
@@ -61,7 +62,7 @@ def _wire(monkeypatch, connection, *, knows_field=True):
             return reply["result"]
 
     @contextlib.asynccontextmanager
-    async def connect(_home, _endpoint):
+    async def connect(_home, _endpoint, **_ticket):
         client = Client()
         client.events = asyncio.Queue()
         client.events.put_nowait(GatewayClientError("gone"))  # nothing to relay
@@ -81,7 +82,7 @@ async def _submit(session, text, **params):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("knows_field", [True, False])
 async def test_a_forwarded_text_keeps_its_writer(owner, monkeypatch, tmp_path, knows_field):
-    connection = _connection(owner, NATIVE)
+    connection = _connection(owner, BACKEND)
     sent = _wire(monkeypatch, connection, knows_field=knows_field)
     session = {"session_key": KEY, "profile_home": str(tmp_path)}
     try:
@@ -104,8 +105,8 @@ async def test_a_forwarded_text_keeps_its_writer(owner, monkeypatch, tmp_path, k
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity, sent", [
-    ({"user_id": "desktop"}, {"origin": "wake"}), ({**NATIVE, "relayed_login": True}, {"origin": "wake"}),
-    (NATIVE, {"origin": 1}), (NATIVE, {"origin": "wake", "extra": 1})])
+    ({"user_id": "desktop"}, {"origin": "wake"}), (NATIVE, {"origin": "wake"}),
+    (BACKEND, {"origin": 1}), (BACKEND, {"origin": "wake", "extra": 1})])
 async def test_a_client_does_not_name_the_writer(owner, identity, sent):
     connection = _connection(owner, identity)
     try:
