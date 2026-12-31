@@ -477,8 +477,9 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--json", action="store_true")
 
 
-def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
-    """Raises when the card's text cannot be read: an empty scope would say that nothing is out of it."""
+def _task_scope(task_id: str, given: Sequence[str] = ()) -> tuple[list[str], Optional[float]]:
+    """Raises when the card's text cannot be read: an empty scope would say that nothing is out of it.
+    ``given``: the scope the caller named instead, so the text is not read."""
     recorded = None
     mode = record_switch.mode("attrs")
     try:
@@ -507,6 +508,8 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
         return [], None
     if task is None:
         return [], None
+    if given:
+        return list(given), task.created_at
     scope = kb.card_declared_scope(task.body)[0]
     if recorded is not None and recorded != set(scope):
         attrs.differs("scope_path", task_id)
@@ -516,7 +519,7 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
 def run(args: argparse.Namespace) -> int:
     scope, since = list(args.scope), None
     if args.task:
-        task_scope, since = _task_scope(args.task)
+        task_scope, since = _task_scope(args.task, scope)
         scope = scope or task_scope
     root = Path(args.path).resolve()
     repos = [root] if (root / ".git").exists() else workspace_checkouts(root)

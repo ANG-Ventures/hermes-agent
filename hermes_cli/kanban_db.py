@@ -12932,7 +12932,8 @@ def _enforce_branch_base(
         )
     except _bb.StaleBaseError as err:
         failures = {r.repo: r.failures for r in err.reports}
-        merged = _merged_survivor_prs(metadata, survivor_pr)
+        # a merged PR shows what landed, not that it was in a scope nobody could read
+        merged = None if unread else _merged_survivor_prs(metadata, survivor_pr)
         untied: list = []
         if merged:
             prs = [(head, merge_sha) for _, head, merge_sha in merged]
@@ -23448,6 +23449,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
+_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23461,14 +23463,14 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
+    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
         return [], "any"
-    start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln, top in lines[start + 1:]:
+    for ln, top, bullet in lines[start + 1:]:
         if _ANY_HEADING_RE.match(ln):
             if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
@@ -23483,9 +23485,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
             entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
             continue
         if tokens[0].lower() == "any":
-            if top or ln.lstrip()[0] in "-*+":
+            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
                 return [], "any"
-            continue   # text inside a bullet, often an example: too little to lift the limit
+            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
     if not entries:
         # A declaration that names nothing must not widen the scope to

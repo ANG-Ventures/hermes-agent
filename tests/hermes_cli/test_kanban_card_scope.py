@@ -244,6 +244,7 @@ def test_e2e_a_scope_that_cannot_be_read_refuses_the_handback(board, tmp_path, m
         assert status == "running"
     with pytest.raises((ImportError, ZeroDivisionError)):   # `kanban base-check --task`
         bb._task_scope(tid)
+    assert bb._task_scope(tid, ["docs/"])[0] == ["docs/"]   # `--scope` still works without the card's text
 
 
 # --- surfaces: CLI stderr + tool return ------------------------------------
@@ -366,6 +367,12 @@ def test_containers_do_not_change_the_scope():
     "- src/a.py\n  ## Example\n  any\n",
     "- src/a.py\n  - ## Example\n    any\n",
     "- src/a.py\n\n<!-- x -->\n\n    any\n",
+    "- src/a.py\n  -any is the legacy flag\n",   # Prism c64c9ee9ce50
+    "- src/a.py\n-any is the legacy flag\n",
+    "- src/a.py\n      - any\n",   # CommonMark: still the paragraph
+    "- src/a.py\n\n  Example\n  -------\n  - any\n",   # Prism fa90e56b1454
+    "- src/a.py\n\n  Example\n  =======\n  - any\n",
+    "- src/a.py\n  ---\n  - any\n",   # the item's own line is the heading
 ])
 def test_an_example_under_a_scope_bullet_is_no_entry(item):
     assert kb.card_declared_scope("## Declared file scope\n" + item) == (["src/a.py"], "heading")
@@ -373,10 +380,17 @@ def test_an_example_under_a_scope_bullet_is_no_entry(item):
     assert kb.card_declared_scope(more) == (["src/a.py", "src/b.py"], "heading")
 
 
+def test_a_heading_in_a_quote_hides_nothing_of_the_item_around_it():
+    """Prism 9e7dcd8dba1a: the scope came out empty, which is unrestricted."""
+    for heading in ("> ## Context", "> Context\n  > ---", "> - ## Context"):
+        body = f"## Declared file scope\n- Files:\n  {heading}\n\n  - scripts/\n"
+        assert kb.card_declared_scope(body) == (["scripts/"], "heading")
+
+
 # --- fuzz: any container in any other, anywhere in the card ------------------
 
-EXAMPLE = ["- docs/inner.md", "* any", "any", "scope: any", "## Example", "### Example", "## Declared file scope", "",
-           "docs/other.md"]
+EXAMPLE = ["- docs/inner.md", "* any", "any", "-any", "scope: any", "## Example", "### Example", "## Declared file scope", "",
+           "docs/other.md", "\nExample\n---", "\nExample\n==="]
 
 
 def _hold(rng, kind, lines, item="note", under=""):
@@ -395,24 +409,27 @@ def _hold(rng, kind, lines, item="note", under=""):
 
 
 def fuzzed_layouts(seed, rounds):
-    """``(body, the same body without its containers)``: each pair, before the section, in it, and with no section."""
+    """``(body, the same body without its containers)``: each pair, before the section, in it, in a
+    bullet of it with an entry below, and with no section."""
     kinds, rng = ("comment", "fence", "code", "item", "quote"), random.Random(seed)
-    for outer, inner, where, _ in itertools.product(kinds, kinds, ("before", "inside", "undeclared"), range(rounds)):
+    for outer, inner, where, _ in itertools.product(kinds, kinds, ("before", "inside", "nested", "undeclared"), range(rounds)):
         if outer == inner and outer in ("comment", "fence"):
             continue   # the first end mark ends both, so this is no nesting
-        some = lambda: rng.sample(EXAMPLE, rng.randint(1, len(EXAMPLE)))  # noqa: E731
+        some = lambda: "\n".join(rng.sample(EXAMPLE, rng.randint(1, len(EXAMPLE)))).split("\n")  # noqa: E731
         held = _hold(rng, inner, some())
         # in the section a list item is an entry, and what it holds is text of the scope until a heading or a container
         lead = ["## Example"] if outer == "item" and (inner == "item" or rng.random() < .5) else []
         if outer != "item" or lead:
             held = [*lead, *some(), *held, *some()]
         held = _hold(rng, outer, held, "src/item.py", "  " if where == "inside" else "")
-        kept = held[:1] if outer == "item" and where == "inside" else []
+        kept = held[:1] if outer == "item" and where in ("inside", "nested") else []
+        if where == "nested":
+            held, kept = (["  " + line for line in [*lines, "", "- src/c.py"]] for lines in (held, kept))
         gap = [""] if rng.random() < .5 else []
         after = rng.choice([[], ["- src/b.py"], ["### Notes", "- src/b.py"], ["scope: any"]])
         end = rng.choice([[], ["## Acceptance", "- docs/x.md"]])
         section = ["## Declared file scope", "- src/a.py"]
-        before = {"before": [], "inside": section, "undeclared": ["Do it."]}[where]
+        before = {"before": [], "inside": section, "nested": [*section, "- Files:"], "undeclared": ["Do it."]}[where]
         after = [*(section if where == "before" else []), *after, *end]
         yield "\n".join([*before, *held, *gap, *after]), "\n".join([*before, *kept, "", *after])
 
