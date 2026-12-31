@@ -325,7 +325,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     return masked, None if fields is None else out
 
 
-def _renamed(path: Any, hide: Callable[[str], str]) -> Any:
+def _renamed(path: Any, hide: Callable[[str], str]) -> Any:  # noqa: atomic-write-on-loop ``spooled`` runs in the thread that writes the record
     """*path* of a cached file, or of a second one beside it when its name holds a number: the replay opens it there. The
     first stays, this process may still run the message. Raises nothing: a message is worth more than its file."""
     if not isinstance(path, str) or "://" in path or (name := hide(os.path.basename(path))) == os.path.basename(path):
