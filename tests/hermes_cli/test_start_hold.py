@@ -73,23 +73,25 @@ def test_a_date_does_not_release_the_hold(c, home, mode, written):
     assert (status(c, tid), kinds(c, tid)) == ('ready', [])
 
 
-def test_the_hold_survives_a_new_reason_and_the_merge_it_names(c, monkeypatch):
+@pytest.mark.parametrize('mode', MODES)
+def test_a_merge_named_by_a_new_reason_does_not_release_the_hold(c, home, monkeypatch, mode):
+    """Off starts the card when the PR merges."""
     from hermes_cli import kanban_pr_gate as gate
+    monkeypatch.setenv('HERMES_KANBAN_SANDBOX', '1')
+    gate.clear_cache()
+    rec.switch(home, waits=mode)
     tid = held(c)
     assert kb.block_task(c, tid, kind='capability', reason=PR)
     tick(c)
-    assert kinds(c, tid) == ['pr_merged', 'start_hold']
-    rows, refs = waits.pr_cards(c)[tid]
-
-    class Merged:
-        budget_exhausted = False
-
-        def resolve(self, ref):
-            return gate._CacheEntry('MERGED', 'a' * 40, None, time.time(), True)
-
-    assert waits.pr_outcome(c, tid, rows, refs, Merged(), {}, None, True, set()).action != 'unblocked'
+    seen = gate.prefetch_pr_gate_states(
+        c, query_fn=lambda repo, n: {'state': 'MERGED', 'mergeCommit': {'oid': 'a' * 40}}, deploy_fn=lambda *_: False)
+    gate.reevaluate_pr_gates(c, prefetched=seen)
+    gate.clear_cache()
     tick(c)
-    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    if mode == 'off':
+        assert status(c, tid) == 'ready'
+    else:
+        assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
 
 
 @pytest.mark.parametrize('way', ['api', 'raw'])
