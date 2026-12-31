@@ -2647,11 +2647,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "route_source": runtime_request.get("route_source") or "",
                 "confirmed": bool(runtime_request.get("require_model_lock")),
                 "updated_at": time.time()}}
-        system_prompt = await off_loop_if_long(system_prompt, None, None, row_content, system_prompt)
         try:  # one write: a racing create sees the row, and a held title keeps nothing
             session = _session_row(await store.aio.sessions.create_exclusive(
-                session_id, source=source, model=model_name, model_config=model_config, system_prompt=system_prompt,
-                title=None if (title := body.get("title")) is None else typed_title(str(title))))
+                session_id, source=source, model=model_name, model_config=model_config, title=None if (title := body.get("title")) is None else typed_title(str(title)),
+                system_prompt=await off_loop_if_long(system_prompt, None, None, row_content, system_prompt)))
         except SessionExists as exc:  # a live row, or a deleted id's fence: refused now, not on every turn
             return _error_response(f"{exc}: {session_id}", 409, code=exc.code)
         except RetiredSessionError:
