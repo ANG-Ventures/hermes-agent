@@ -278,22 +278,23 @@ def links_db(c):
 
 
 def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, changed=None):
-    """The id of the new link, or None when the board has it. A declaration without ``head`` takes over the inferred link
-    of the same two PRs, which could end by itself.
+    """The id of the new link, or None when the board has it. A declaration without ``head`` is explicit: it takes over
+    the inferred link of the same two PRs, which could end by itself, and one a rebuild made.
 
-    ``replay``: ``(card, when it was said)`` of a line read again. It does not bring back a link that was ended, nor, for
-    another PR of the card, a wait for a parent that was ended after it was said. A link that ended because the parent
-    is the card's own PR says nothing about the other ones."""
+    ``replay``: ``(card, when it was said)`` of a line read again. A link that was ended after that stays ended, and no
+    other PR of the card takes up the wait. An inferred link says nothing about an explicit line, nor, when the parent
+    is the card's own PR, about the card's other PRs."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
-    if head is None and _alter(c, db, source, target, changed, to_head=None, set_by=by, proof=proof):
-        return None
     if replay and c.execute(
-            f"""SELECT 1 FROM {db}.pr_links WHERE kind='lands_after' AND to_repo=? AND to_number=? AND (
-                (repo=? AND number=?) OR (ended_at>=? AND (repo,number) IN (SELECT repo,number FROM main.card_prs
-                WHERE task_id=?) AND NOT EXISTS (SELECT 1 FROM main.card_prs WHERE task_id=? AND repo=? AND number=?)))""",
-            (*target, *source, replay[1], replay[0], replay[0], *target)).fetchone():
+            f"""SELECT 1 FROM {db}.pr_links WHERE kind='lands_after' AND to_repo=? AND to_number=? AND ended_at>=?
+                AND (? OR to_head IS NULL) AND ((repo=? AND number=?) OR (
+                (repo,number) IN (SELECT repo,number FROM main.card_prs WHERE task_id=? AND role='implements') AND NOT EXISTS
+                (SELECT 1 FROM main.card_prs WHERE task_id=? AND role='implements' AND repo=? AND number=?)))""",
+            (*target, replay[1], head is not None, *source, replay[0], replay[0], *target)).fetchone():
+        return None
+    if head is None and _alter(c, db, source, target, changed, to_head=None, set_by=by, proof=proof):
         return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
@@ -302,9 +303,11 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
 
 
 def _alter(c, db, source, target, changed, **new):
-    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was."""
+    """Change the live inferred link of the two PRs, if there is one; ``changed`` gets the row as it was. A live
+    declaration (``proof``) changes a rebuilt one too: an undo of the rebuild must then leave it."""
     was = c.execute(f"SELECT * FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after' AND to_repo=? "
-                    'AND to_number=? AND to_head IS NOT NULL AND ended_at IS NULL', (*source, *target)).fetchone()
+                    "AND to_number=? AND ended_at IS NULL AND (to_head IS NOT NULL OR (proof='rebuilt' AND ?))",
+                    (*source, *target, new.get('proof', 'rebuilt') != 'rebuilt')).fetchone()
     if was is None:
         return False
     c.execute(f"UPDATE {db}.pr_links SET {','.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), was['id']))
@@ -380,14 +383,13 @@ def declarer(c, row, by, proof):
     """The proof that the author of a stored comment may declare links, or None. The comment itself says how an operator
     was proven only when ``records.actors`` is not off; the event of :func:`record_comment` always does."""
     tid = row['task_id']
-    if proof == 'worker_run':
-        return proof if implements(c, tid, row.get('run_id')) else None
-    if proof == 'operator' or proof == 'unverified' and c.execute(
+    # First: an operator who claimed a review writes with that run's id.
+    if proof == 'operator' or c.execute(
             "SELECT 1 FROM task_events WHERE task_id=? AND kind='link_declared' AND json_valid(payload) "
             "AND json_extract(payload,'$.comment_id')=? AND json_extract(payload,'$.by')=?",
             (tid, row['id'], by)).fetchone():
         return 'operator'
-    return None
+    return proof if proof == 'worker_run' and implements(c, tid, row.get('run_id')) else None
 
 
 def _implementing_run(c, tid):
@@ -396,11 +398,14 @@ def _implementing_run(c, tid):
     return run is not None and implements(c, tid, run)
 
 
-def record_comment(c, tid, author, body, *, run_id, grant_id=None):
+def record_comment(c, tid, author, body, *, run_id, grant_id=None, unproven=False):
+    """``unproven``: the process may hold an operator's proof, but not for this author (the dashboard)."""
     # Capture authority while the run and validated grant still belong to this write, not
     # after commit when a shadow callback may see another run.
     def signer(pattern):
         if re.search(pattern, body, re.I):
+            if unproven:
+                return 'unverified'
             worker_run = run_id
             if run_id is not None and not grant_id:
                 from hermes_cli.kanban import _operator_review_run_id

@@ -9739,7 +9739,8 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
-        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id)
+        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id,
+                                unproven=unproven_author)
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
         _krc.commented(conn, task_id, gate, cur.lastrowid, now)

@@ -1304,3 +1304,33 @@ def test_undo_gives_back_a_link_the_rebuild_changed(board, line):
         assert len(row()) == 1 and row() != before
     assert rebuild('--undo', '--apply') == 0
     assert row() == before
+
+
+def _explicit(c, tid):
+    run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,'implement')",
+                    (tid,)).lastrowid
+    parent, sha = PR[:-2] + '12', 'a' * 40
+    for at, body in (10, f'stacked-on: {parent}@{sha}'), (20, f'lands-after: {PR} {parent}'):
+        c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,?,?)', (tid, body, 'worker', at, run))
+    linked(c, tid, 11)
+    c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at) "
+              "VALUES('ang-ventures/hermes-agent',11,'lands_after','ang-ventures/hermes-agent',12,?,'worker','worker_run',10)", (sha,))
+
+
+def test_rebuild_keeps_an_explicit_line_after_it_ended_the_inferred_link(board):
+    c, tid = board
+    _explicit(c, tid)
+    linked(c, tid, 12)   # given while the switch was off
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT to_number,to_head FROM pr_links WHERE ended_at IS NULL')] == [(12, None)]
+
+
+def test_undo_leaves_a_link_declared_after_the_rebuild(board):
+    c, tid = board
+    _explicit(c, tid)
+    assert rebuild('--apply') == 0
+    with kb.write_txn(c):
+        state._link(c, ('ang-ventures/hermes-agent', 11), ('ang-ventures/hermes-agent', 12), 'apollo', 'operator')
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof,ended_at FROM pr_links')] == [(None, 'apollo', 'operator', None)]

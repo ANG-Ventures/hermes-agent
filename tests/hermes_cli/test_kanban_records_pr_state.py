@@ -564,7 +564,7 @@ def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, ho
                     prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
         give()
         assert _links(default) == [(11, REPO.lower(), 7, 'worker_run')]
-        default.execute('UPDATE pr_links SET ended_at=1')
+        default.execute('UPDATE pr_links SET ended_at=created_at')
         give()
         assert len(_links(default)) == 1   # an ended link stays ended
         assert 'records_default' not in [r[1] for r in c.execute('PRAGMA database_list')]
@@ -684,3 +684,56 @@ def test_a_new_pr_does_not_take_up_a_wait_that_was_ended(home, monkeypatch, agai
         c.commit()
         _give(tid, 20)
         assert [link.to_number for link in state.links(REPO, 20)] == ([7] if again else [])
+
+
+def test_an_unproven_author_declares_nothing(home):
+    """The dashboard process holds the operator's proof; the person who typed the comment does not."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='dashboard')
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}\nmerge-hold: wait', unproven_author=True)
+        _give(tid, 11)
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#8@{SHA}', unproven_author=True)
+        assert not _links(c) and not held()
+
+
+def test_an_operators_line_from_a_review_run_counts_later(home, monkeypatch):
+    from hermes_cli import kanban
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c)
+        c.execute("UPDATE task_runs SET role='review' WHERE id=?", (run,))
+        monkeypatch.setattr(kanban, '_operator_review_run_id', lambda c, t: run)
+        monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+        kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}', run_id=run)
+        _give(tid, 11)
+        assert [link[2:] for link in _links(c)] == [(7, 'operator')]
+
+
+def _said(c, tid, run, at, body):
+    c.execute("INSERT INTO task_comments(task_id,author,body,run_id,created_at) VALUES(?,'builder',?,?,?)", (tid, body, run, at))
+
+
+def test_a_reviewed_parent_is_not_the_cards_own(home, monkeypatch):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        prs.krp._link(c, tid, prs.krp._one_ref(f'{REPO}#7'), role='works_on', source='stamp')
+        _said(c, tid, run, 100, f'stacked-on: {REPO}#7@{SHA}')
+        c.execute("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at,ended_at) "
+                  "VALUES(?,11,'lands_after',?,7,?,'builder','worker_run',100,200)", (REPO.lower(), REPO.lower(), SHA))
+        c.commit()
+        _give(tid, 20)
+        assert not state.links(REPO, 20)
+
+
+def test_an_ended_explicit_line_does_not_take_over_a_newer_wait(home, monkeypatch):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 11)
+        _said(c, tid, run, 100, f'lands-after: {REPO}#11 {REPO}#12')
+        _said(c, tid, run, 300, f'stacked-on: {REPO}#12@{SHA}')
+        c.executemany("INSERT INTO pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at,ended_at) "
+                      "VALUES(?,11,'lands_after',?,12,?,'builder','worker_run',?,?)",
+                      [(REPO.lower(), REPO.lower(), None, 100, 200), (REPO.lower(), REPO.lower(), SHA, 300, None)])
+        c.commit()
+        _give(tid, 12)
+        assert not state.links(REPO, 11)
