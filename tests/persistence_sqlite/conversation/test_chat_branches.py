@@ -17,7 +17,7 @@ from persistence.authority.runtime import Branch
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import stepped_create
 from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.chat_branches import ENTRIES, branch, seed_source
+from tests.fixtures.chat_branches import ENTRIES, branch, branch_and_history, seed_source
 from tests.fixtures.storage_holder import raw_holder
 from tests.persistence_sqlite.conversation.test_create_with_transcript import (
     REPO, _assert_sound, _pause, _rows, _said)
@@ -144,7 +144,8 @@ def test_a_copy_whose_parent_was_deleted_first_names_no_file_that_is_gone(home, 
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("the heron walked past")
     text = "see <persisted-output> {} and {}, {}.\n[Image attached at: {}]"
-    source = seed_source(home, entry, [*_said(4), NewMessage(role="user", content=text.format(own, pruned, shared, image))])
+    source = seed_source(home, entry, [*_said(4), NewMessage(role="user", content=text.format(own, pruned, shared, image),
+                                                            api_content=f"sent: {own}")])
     create = SQLiteSessionRepository.create_with_transcript
 
     def deleted_first(self, spec, *args, **kwargs):
@@ -157,8 +158,11 @@ def test_a_copy_whose_parent_was_deleted_first_names_no_file_that_is_gone(home, 
             assert [file.exists() for file in (own, pruned, shared, image)] == [False, False, True, False]
         return create(self, spec, *args, **kwargs)
     monkeypatch.setattr(SQLiteSessionRepository, "create_with_transcript", deleted_first)
-    contents = [row["content"] for row in _rows(home, branch(home, entry, source))]
-    assert text.format(FILE_GONE, FILE_GONE, shared, FILE_GONE) in contents
+    child, live = branch_and_history(home, entry, source)
+    left = text.format(FILE_GONE, FILE_GONE, shared, FILE_GONE)
+    assert left in [row["content"] for row in _rows(home, child)]
+    assert str(own) not in str(_rows(home, child)) + str(live)  # nor does the chat that goes on from what the client holds
+    assert not live or left in [message["content"] for message in live]
 
 
 @pytest.mark.parametrize("chunk_rows", [2, 50])

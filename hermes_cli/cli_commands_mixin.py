@@ -30,6 +30,7 @@ from hermes_constants import display_hermes_home
 from session_rules.session_ids import new_session_id as mint_session_id
 from agent.i18n import t
 from agent.message_metadata import message_identity
+from agent.transcript_repair import adopt_content
 from agent.turn_context import extract_api_content_sidecar
 from hermes_cli.cli_agent_setup_mixin import _gateway_open, _retire_agent
 from hermes_cli.cli_commands_session_tools import (
@@ -814,18 +815,22 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             _flush_current_session(self)  # first: it gives the rows the times and ids that their copies carry too
             # The api_content sidecar lets the branch's first turn replay the parent's exact wire bytes (warm cache).
             from session_rules.recovery import without_projected_orphans
+            live = without_projected_orphans(self.conversation_history)
             transcript = [
                 {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
                  "api_content": extract_api_content_sidecar(msg),
                  **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}, **message_identity(msg, with_tool_uids=True)}
-                for msg in without_projected_orphans(self.conversation_history)]
-            self._session_db.create_session_with_transcript(
+                for msg in live]
+            copied = self._session_db.create_session_with_transcript(
                 transcript, session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
                 model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
                                                 branch_reasoning, "_branched_from": parent_session_id}, parent_session_id))
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
+        for msg, outcome in zip(live, copied or ()):  # none from a gateway's store, which writes the branch itself
+            if outcome.canonical_row:  # this CLI goes on from these messages: they name no file that is gone either
+                adopt_content(msg, outcome.canonical_row)
         _end_current_session(self, "branched", flushed=True)
         with suppress(Exception):
             self._session_db.set_session_title(new_session_id, branch_title)

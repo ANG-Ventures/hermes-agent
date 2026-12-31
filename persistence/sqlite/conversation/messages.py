@@ -51,6 +51,7 @@ from ._store.messages import (
 )
 from ._store.mutation_transcript import deactivate_message
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
+from ._store.media import FILES_TAKEN_OUT
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.retirement import RETIRED_PREFIX, clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
@@ -321,6 +322,8 @@ def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOut
     outcomes = []
     for row in rows:
         row_id, canonical = int(row["_row_id"]), row.get("_canonical_row")
+        if canonical is None and row.get(FILES_TAKEN_OUT):
+            canonical = {"content": row["content"], "api_content": row.get("api_content"), "_content_only": True}
         if row_id in fresh:
             disposition = RowDisposition.APPENDED
         elif canonical is not None and not canonical.get("_metadata_only"):

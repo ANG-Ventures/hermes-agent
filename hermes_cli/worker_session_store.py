@@ -24,13 +24,13 @@ class WorkerSessionStore(_SessionDB):
         return read
 
     def create_session_with_transcript(self, messages, *, session_id, source, **fields):
-        """Create the session holding *messages* (live message dicts), there whole or not at all."""
+        """Create the session holding *messages* (live message dicts), there whole or not at all -> their row outcomes."""
         from persistence.conversation.messages import NewMessage
         from persistence.conversation.sessions import NewSession
         self._enter()
         try:
-            self._store.sessions.create_with_transcript(
-                NewSession(session_id=session_id, source=source, **fields), [NewMessage.from_live(m) for m in messages])
+            return self._store.sessions.create_with_transcript(
+                NewSession(session_id=session_id, source=source, **fields), [NewMessage.from_live(m) for m in messages]).outcomes
         finally:
             self._leave()
 

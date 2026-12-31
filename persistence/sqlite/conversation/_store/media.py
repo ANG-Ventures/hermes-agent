@@ -12,6 +12,10 @@ PREFIX = 'gateway.media.retired.v1.'
 SPILLOVER_PREFIX = 'gateway.spillover.retired.v1.'
 
 
+#: On a message dict that ``drop_gone_files`` changed: the live message it was made from is to change too.
+FILES_TAKEN_OUT = '_files_taken_out'
+
+
 def retire_media(conn, payload, request_id='', *, media_root):
     from session_rules.media import admission_media_references, hosted_document_references
     hosted = hosted_document_references(request_id, payload, media_root) if media_root is not None else []
@@ -47,8 +51,9 @@ def drop_gone_files(message, home):
         return [file.name for folder in folders if folder.is_dir() for file in folder.iterdir()]
 
     for field in ('content', 'api_content'):
-        if message.get(field):
-            message[field] = without_gone_files(message[field], exists, inputs)
+        if message.get(field) and (left := without_gone_files(message[field], exists, inputs)) != message[field]:
+            message[field] = left
+            message[FILES_TAKEN_OUT] = True
 
 
 def note_archives(conn, names):

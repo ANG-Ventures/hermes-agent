@@ -42,6 +42,16 @@ _METADATA_ONLY = "_metadata_only"
 _CONTENT_ONLY = "_content_only"
 
 
+def adopt_content(written: dict[str, Any], canonical: dict[str, Any]) -> None:
+    """Give a live message the content its row has: another writer's, or a copy's without the files that are gone. The
+    copy names its ``api_content`` too, which is what the model is sent; the other case is an assistant row, without one."""
+    written["content"] = canonical["content"]
+    if canonical.get("api_content") is not None:
+        written["api_content"] = canonical["api_content"]
+    elif "api_content" in canonical:
+        written.pop("api_content", None)
+
+
 def sync_flushed_message_markers(batch_msgs: list[dict[str, Any]], batch_rows: list[dict[str, Any]]) -> None:
     """Stamp persistence markers and sync canonical durable fields onto live dicts after commit."""
     for written, row in zip(batch_msgs, batch_rows):
@@ -60,7 +70,7 @@ def sync_flushed_message_markers(batch_msgs: list[dict[str, Any]], batch_rows: l
                 if canonical.get(key) is not None and written.get(key) is None:
                     written[key] = canonical[key]
         elif isinstance(canonical, dict) and canonical.get(_CONTENT_ONLY):
-            written["content"] = canonical["content"]  # sidecar-exempt: assistant rows only (_CONTENT_ONLY)
+            adopt_content(written, canonical)
         elif isinstance(canonical, dict):
             for key in _SYNC_FIELDS:
                 if key in canonical and canonical[key] is not None:
