@@ -9,6 +9,7 @@ from persistence import Conflict, StoreContention
 from persistence.sqlite.admin import moved_import
 from persistence.sqlite.conversation._store import deleted_rows
 from persistence_assembly import open_persistence, open_profile_repair, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
 
 ROWS = 9
@@ -75,10 +76,15 @@ def test_nobody_sees_the_new_messages_before_the_last_write_or_the_old_ones_afte
     if stayed:
         _stay(home)
     before = (_texts(home), _found(home), home.store.messages.count_all())
-    seen = []
-    home.between(lambda _s: seen.append((_texts(home), _found(home), home.store.messages.count_all())))
+    seen, in_the_index = [], []
+
+    def look(_s):
+        seen.append((_texts(home), _found(home), home.store.messages.count_all()))
+        in_the_index.append(raw_holder(home.store)._read_one("SELECT COUNT(*) FROM messages_fts_trigram_docsize")[0])
+    home.between(look)
     assert home.bring() == ("replaced" if stayed else "imported")
     assert seen == [before] * (ROWS - 1)  # one message a write
+    assert in_the_index == [before[2] + n for n in range(1, ROWS)]  # so the last write has none of that to do
     assert _texts(home) == HERON and _found(home) == {"heron": (ROWS, ROWS), "bittern": (0, 0)}
     assert home.store.messages.count_all() == ROWS + 2
     row = home.admin.export_session_for_move("chat")
