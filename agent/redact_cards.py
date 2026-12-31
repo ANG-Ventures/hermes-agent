@@ -507,7 +507,7 @@ def shown_numbers(text: str) -> set[str]:
 def told_numbers(text: str) -> set[str]:
     """The ``shown_numbers`` of *text* that a masked one in it tells of, by its last four digits: the name of the file
     sent with these words was masked before they were."""
-    last = {_ascii_digits(m[0])[-4:] for m in _MASKED_CARD.finditer(text)}
+    last = {_ascii_digits(m[0])[-4:] for t in (text, text.replace("_", "\n")) for m in _MASKED_CARD.finditer(t)}   # as ``masked_name`` reads
     if not last:
         return set()
     told = {number for number in shown_numbers(text) if number[-4:] in last}

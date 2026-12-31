@@ -120,6 +120,18 @@ async def test_a_plugins_hook_is_given_a_command_without_the_number(tmp_path, mo
     assert "hook" in reply and _on_disk(home) is not masking
 
 
+@pytest.mark.asyncio
+@BOTH
+async def test_a_command_a_hook_writes_stores_no_number(tmp_path, monkeypatch, home, masking):
+    """A ``command:<name>`` hook runs after the message was masked."""
+    with _whatsapp(tmp_path, monkeypatch) as (runner, message), _setting(masking):
+        monkeypatch.setattr(runner.hooks, "emit_collect", AsyncMock(side_effect=lambda name, *_a: [
+            {"decision": "rewrite", "command_name": "goal", "raw_args": f"hook {CARD}"}] if name == "command:status" else []))
+        await runner.async_session_store.get_or_create_session(message("hi").source)
+        reply = await runner._handle_message(message("/status"))
+    assert "hook" in reply and _on_disk(home) is not masking
+
+
 # -- the prompt history file ----------------------------------------------------------------------------------------
 
 @BOTH
@@ -238,10 +250,11 @@ def test_a_plugin_logs_the_start_of_a_message_without_the_number(masking, limit)
 @pytest.mark.parametrize("split, hidden", [
     (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {LAST}", f"XXXX @b2 XXXX XXXX {LAST}"),
     (f"{VISA[:4]} {VISA[4:8]} valid soon {VISA[8:12]} {LAST}", f"XXXX XXXX valid soon XXXX {LAST}")])
-def test_a_number_the_files_name_told_of_is_still_hidden_in_the_words(split, hidden):
+@pytest.mark.parametrize("name", [f"{VISA}.pdf", f"{VISA[:4]}_-_{VISA[4:8]}_-_{VISA[8:12]}_-_{LAST}.pdf"], ids=["whole", "from the bridge"])
+def test_a_number_the_files_name_told_of_is_still_hidden_in_the_words(split, hidden, name):
     """The mask leaves a number split by words, unless another copy shows which one it is; the file's name was one."""
     with _setting(True):
-        path = cache_document_from_bytes(b"%PDF", f"{VISA}.pdf")
+        path = cache_document_from_bytes(b"%PDF", name)
         text, _fields = inbound_record.spooled(None, {"media_urls": [path]}, None, split)
         assert text == inbound_record.row_content(f"{split}\n{path}").split("\n")[0] == hidden
         assert inbound_record.row_content(split) == split
@@ -284,6 +297,21 @@ async def test_a_file_is_named_as_the_profile_its_message_is_for_says(tmp_path, 
     assert Path(kept).read_bytes() == b"%PDF" and (VISA in kept) is not masking
     assert event.text == f"[Document saved at: {kept}]" and event._said[0].clips == (os.path.basename(kept),)
     assert [one.name for one in get_document_cache_dir().iterdir()] == [os.path.basename(kept)]
+
+
+@pytest.mark.asyncio
+@BOTH
+async def test_whatsapp_prints_the_name_as_the_profile_the_message_is_for_says(tmp_path, monkeypatch, capsys, masking):
+    with _whatsapp(tmp_path, monkeypatch) as (runner, _message), _setting(False):   # the bot's own profile does not mask
+        [adapter] = runner.adapters.values()
+        monkeypatch.setattr(runner, "_profile_scope_for_source", lambda _source: _setting(masking))
+        monkeypatch.setattr(adapter, "_should_process_message", lambda *_a, **_k: True)
+        saved = get_document_cache_dir() / f"doc_0a0b0c0d0e0f_{VISA}.pdf"
+        saved.write_bytes(b"%PDF")
+        await adapter._build_message_event({"chatId": "1", "senderId": "1", "messageId": "1", "body": "", "hasMedia": True,
+                                            "mediaType": "document", "mediaUrls": [str(saved)]})
+    printed = capsys.readouterr().out
+    assert "Using bridge-cached document" in printed and (VISA in printed) is not masking
 
 
 @pytest.mark.asyncio
@@ -332,6 +360,17 @@ def test_two_files_whose_names_differ_only_in_what_is_hidden_stay_two_files():
             kept = [inbound_record.without_card_in_name(path) for path in (first, second)]
         assert [Path(one).read_text() for one in kept] == [first, second] and not any(VISA in one or other in one for one in kept)
         assert [inbound_record.without_card_in_name(path) for path in (first, second, gone)] == [*kept, gone]
+
+
+def test_a_deleted_file_outside_the_cache_leads_to_no_other(tmp_path):
+    (tmp_path / f"doc_0a0b0c0d0e0f_{HIDDEN}.pdf").write_bytes(b"another")
+    gone = str(tmp_path / f"doc_0a0b0c0d0e0f_{VISA}.pdf")
+    assert inbound_record.renamed_file(gone) == gone
+
+
+def test_a_name_with_quotes_keeps_its_underscores():
+    with _setting(True):
+        assert inbound_record.masked_name(f'my_"{VISA}"_bill.pdf') == f"my_{HIDDEN}_bill.pdf"
 
 
 def test_a_file_behind_a_link_in_the_cache_keeps_its_name(tmp_path):

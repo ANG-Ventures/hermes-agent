@@ -254,6 +254,7 @@ class GatewayInboundHooksMixin:
                 new_command = str(hook_result.get("command_name", "")).strip().lstrip("/")
                 if new_command:
                     event.text = f"/{new_command} {str(hook_result.get('raw_args', '')).strip()}".strip()
+                    await mask_command(event, self)   # a hook may take the number from elsewhere
                     return False, None, event.get_command()
         return False, None, None
 

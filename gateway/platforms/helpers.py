@@ -1780,8 +1780,10 @@ def loggable_text(adapter: Any, event: Any, limit: int) -> str:
     return row_content(words, getattr(adapter, "gateway_runner", None), event.source)[:limit]
 
 
-def cached_file_path(path: Any) -> Any:
+def cached_file_path(adapter: Any, source: Any, path: Any) -> Any:
     """*path* of a file something else than ``cache_*_from_bytes`` put in the platform cache, renamed when its name holds
-    a card number and the adapter's profile masks them. Also the way to a file whose old path was kept."""
+    a card number and the profile a message from *source* is for masks them. Also the way to a file whose old path was
+    kept."""
     from gateway.inbound_record import without_card_in_name
-    return without_card_in_name(path)
+    adapter._canonicalize(source)   # which profile that is
+    return without_card_in_name(path, getattr(adapter, "gateway_runner", None), source)

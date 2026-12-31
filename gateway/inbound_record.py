@@ -449,7 +449,7 @@ def masked_name(name: str, mask: Callable[[str], str] = row_content) -> str:
     if (masked := mask(apart)) == apart and once == name:
         return name
     masked = masked.replace('"', "")
-    return "".join("_" if was == "_" else now for was, now in zip(name, masked)) if len(masked) == len(name) else masked
+    return "".join("_" if was == "_" else now for was, now in zip(name, masked)) if len(masked) == len(name) else masked.replace("\n", "_")
 
 
 def _named_without_card(path: str, mask: Callable[[str], str]) -> str:
@@ -464,7 +464,7 @@ def renamed_file(path: str) -> str:
     if os.path.lexists(path):
         return path
     kept = _named_without_card(path, mask_said_content)
-    return kept if os.path.lexists(kept) else path
+    return kept if kept != path and os.path.lexists(kept) and _in_platform_cache(Path(path).parent) else path
 
 
 def without_card_in_name(path: Any, runner: Any = None, source: Any = None) -> Any:  # noqa: atomic-write-on-loop a rename
