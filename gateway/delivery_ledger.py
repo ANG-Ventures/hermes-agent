@@ -273,7 +273,8 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                             thread_id: Optional[str], content: str, since: float,
-                            adapter_profile: Optional[str] = None) -> None:
+                            adapter_profile: Optional[str] = None,
+                            routing_metadata: Optional[dict] = None) -> None:
     """Adopt a reply a killed process persisted but never ledgered. Unowned, so this boot's sweep
     claims it, and 'attempting', because a streamed reply may already be on screen: it is
     redelivered once, with the recovered marker. A no-op when the same reply was already ledgered
@@ -281,7 +282,8 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
     with _DB_LOCK, _store() as store:
         store.coordination.record_crash_left_reply(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile)
+            thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile,
+            routing_metadata=None if routing_metadata is None else json.dumps(_routing_snapshot(routing_metadata)))
 
 
 def mark_attempting(obligation_id: str) -> None:

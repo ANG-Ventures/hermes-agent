@@ -101,13 +101,12 @@ def extend_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int, pending: 
         new_expires = max(now + 60, min(new_expires, int(until)))
     with kb.write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? WHERE id = ? AND status = 'running' AND claim_lock IS ? "
-            "AND claim_expires IS NOT NULL AND claim_expires < ? AND current_run_id IS ?",
+            kb._RENEW_CLAIM + " AND claim_lock IS ? AND claim_expires IS NOT NULL AND claim_expires < ? AND id IS ?",
             (new_expires, row["id"], row["claim_lock"], now, row["current_run_id"]),
         )
         if cur.rowcount != 1:
             return False
-        run_id = kb._extend_run_claim(conn, row["id"], new_expires)  # noqa: SLF001
+        run_id = row["current_run_id"]
         kb._append_event(  # noqa: SLF001
             conn, row["id"], "claim_extended",
             {"reason": "terminal_pending", "claim_lock": row["claim_lock"],

@@ -297,6 +297,315 @@ def test_hung_child_seconds_config(fleet_home, monkeypatch, cfg, want):
     assert got == expected
 
 
+class _Clock:
+    """``spawn``'s ``time`` with a hand-moved ``monotonic``; it stands still until the child is stuck."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.epoch = time.time() - self.now
+        self.stuck = threading.Event()
+        self.on_advance = lambda: None
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.epoch + self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _ClockedFuture:
+    """A real turn future whose timed-out waits move the clock instead of taking that long."""
+
+    def __init__(self, inner, clock):
+        self._inner, self._clock = inner, clock
+
+    def result(self, timeout=None):
+        try:
+            return self._inner.result(timeout=0.002)
+        except TimeoutError:
+            if self._clock.stuck.is_set():
+                self._clock.now += timeout
+                self._clock.on_advance()
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _stuck_before_first_call(agent):
+    agent._touch_activity("starting new turn")
+    agent.stuck.set()
+    agent.interrupt_seen.wait(HANG_BOUND)
+    return {"final_response": "late", "completed": True, "api_calls": 0}
+
+
+def _stuck_building_the_client(agent):
+    """Past the loop's dispatch edge, in the real non-streaming transport, before anything is sent."""
+    return _stuck_in_transport(agent, make_client=lambda _reason: _stuck_before_first_call(agent))
+
+
+def _stuck_in_the_send(agent):
+    create = lambda **_kw: _stuck_before_first_call(agent)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    return _stuck_in_transport(agent, make_client=lambda _reason: client)
+
+
+def _stuck_in_transport(agent, make_client):
+    from agent.chat_completion_helpers import _dispatch_nonstreaming_api_request
+    from agent.interrupt_control import note_model_dispatch
+
+    agent.api_mode, agent.provider = "chat_completions", "test"
+    note_model_dispatch(agent)
+    return _dispatch_nonstreaming_api_request(agent, {"messages": []}, make_client=make_client)
+
+
+def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home, monkeypatch):
+    """Default config: 600 s without a first call is an error, also after the iteration counter moved or while the
+    request's client is built; a child whose request went out keeps the 900 s hang ceiling."""
+    from agent.subagents import spawn as delegate_tool
+
+    clock, submit = _Clock(), delegate_tool._submit_turn
+    monkeypatch.setattr(delegate_tool, "time", clock)
+    monkeypatch.setattr(delegate_tool, "_submit_turn", lambda *a, **k: _ClockedFuture(submit(*a, **k), clock))
+    _Child = _real_agent_cls()
+    parent = _Child(None, depth=0)
+
+    notices = []
+
+    def _run(calls, behavior):
+        child = _Child(f"sa-{calls}-{behavior.__name__}", parent=parent, behavior=behavior)
+        child._api_call_count = calls
+        clock.stuck.clear()
+        child.stuck = clock.stuck
+        child.tool_progress_callback = lambda event, *a, **k: notices.append((event, k.get("preview")))
+        entry = delegate_tool._run_single_child(0, "stuck goal", child, parent)
+        assert child.interrupt_seen.is_set()
+        return entry
+
+    step = "'starting new turn', in _stuck_before_first_call (tests/tools/"
+    for calls, behavior in ((0, _stuck_before_first_call), (1, _stuck_before_first_call), (1, _stuck_building_the_client)):
+        entry = _run(calls, behavior)
+        assert entry["status"] == entry["exit_reason"] == "error", entry
+        assert 600 <= entry["duration_seconds"] < 620, entry
+        assert entry["timeout_phase"] == "before_first_llm_call" and entry["api_calls"] == 0, entry
+        assert step in entry["error"], entry
+        assert notices[-1][0] == "subagent.complete" and step in notices[-1][1], notices
+
+    entry = _run(1, _stuck_in_the_send)
+    assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
+    assert 900 <= entry["duration_seconds"] < 920, entry
+
+
+class _MonitorDone(threading.Event):
+    """The stream monitor's stop event; its waits hand the turn back to the clock, one monitor pass per advance."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self._go, self._passed, self._clock = threading.Semaphore(0), threading.Semaphore(0), clock
+        clock.on_advance = self._one_pass
+
+    def set(self):
+        self._clock.stuck.clear()  # the call is over: what follows takes real time only
+        super().set()
+
+    def _one_pass(self):
+        if not self.is_set():
+            self._go.release()
+            self._passed.acquire(timeout=5)
+
+    def wait(self, timeout=None):
+        self._go.acquire(timeout=5)
+        self._passed.release()
+        return self.is_set()
+
+
+def _streaming_child(monkeypatch, make_client):
+    """A child in the real streaming call; the clock drives the real stream monitor and its 30 s wait heartbeat.
+
+    ``make_client(child, clock)`` stands in for building the request's client. Returns the result entry, the child
+    and the wait-heartbeat labels."""
+    from agent import chat_completion_stream_monitor as monitor
+    from agent.subagents import spawn as delegate_tool
+    from run_agent import AIAgent
+
+    clock, submit, beats = _Clock(), delegate_tool._submit_turn, []
+    monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "100000")
+    monkeypatch.setattr(delegate_tool, "time", clock)
+    monkeypatch.setattr(delegate_tool, "_submit_turn", lambda *a, **k: _ClockedFuture(submit(*a, **k), clock))
+    monkeypatch.setattr(monitor, "time", clock)
+    real = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="test/model",
+                   quiet_mode=True, skip_context_files=True, skip_memory=True)
+    real.api_mode = "chat_completions"
+    touch = real._touch_activity
+
+    def _touch(desc, **kw):
+        if desc.startswith("waiting for stream response"):
+            beats.append(desc)
+        touch(desc, **kw)
+
+    real._touch_activity = _touch
+    call_cls = next(c for c in vars(monitor).values() if isinstance(c, type) and "_poll_until_done" in vars(c))
+    poll = call_cls._poll_until_done
+
+    def _poll_until_done(call):
+        done, call._call_done = call._call_done, _MonitorDone(clock)
+        if done.is_set():
+            call._call_done.set()
+        clock.stuck.set()
+        poll(call)
+
+    monkeypatch.setattr(call_cls, "_poll_until_done", _poll_until_done)
+
+    def behavior(child):
+        child.get_activity_summary = real.get_activity_summary
+        monkeypatch.setattr(real, "_create_request_openai_client", lambda *a, **k: make_client(child, clock))
+        monkeypatch.setattr(real, "_close_request_openai_client", lambda *a, **k: None)
+        real._interruptible_streaming_api_call({"model": "test/model", "messages": []})
+        return {"final_response": "done", "completed": True, "api_calls": 1}
+
+    _Child = _real_agent_cls()
+    parent = _Child(None, depth=0)
+    child = _Child("sa-stream", parent=parent, behavior=behavior)
+    return delegate_tool._run_single_child(0, "stream goal", child, parent), child, beats
+
+
+def test_wait_heartbeats_do_not_keep_a_child_with_no_model_call_alive(fleet_home, monkeypatch):
+    """Client construction hangs; only the stream monitor's wait heartbeat ticks. It ends at 600 s all the same."""
+
+    def stuck_client(child, clock):
+        while not child.interrupt_seen.wait(0.01) and clock.now < 1000 + 1500:  # without the limit, give up here
+            pass
+        raise RuntimeError("the client was never built")
+
+    entry, child, beats = _streaming_child(monkeypatch, stuck_client)
+    assert len(beats) >= 10, beats
+    assert child.interrupt_seen.is_set(), entry
+    assert entry["status"] == "error" and entry["timeout_phase"] == "before_first_llm_call", entry
+    assert "started no model call in 600s" in entry["error"] and "Last step reached: " in entry["error"], entry
+    assert 600 <= entry["duration_seconds"] < 620, entry
+
+
+def test_long_first_stream_with_heartbeats_and_tokens_is_not_failed(fleet_home, monkeypatch):
+    """Once the request is out the limit is over: 1,500 s of tokens with wait heartbeats between them completes."""
+
+    def client(child, clock):
+        def tokens(**_kw):
+            for n in range(1, 16):
+                while clock.now < 1000 + 100 * n and not child.interrupt_seen.wait(0.002):
+                    pass
+                yield _chat_chunk(content="tok")
+            yield _chat_chunk(finish_reason="stop")
+
+        return SimpleNamespace(
+            base_url="https://example.com/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=tokens)))
+
+    entry, child, beats = _streaming_child(monkeypatch, client)
+    assert len(beats) >= 10, beats
+    assert entry["status"] == "completed" and not child.interrupt_seen.is_set(), entry
+    assert entry["duration_seconds"] >= 1500, entry
+
+
+def test_a_compaction_summary_token_counts_as_a_model_call():
+    """A long compaction before the first request is a child that is calling a model."""
+    from agent.auxiliary_client import _notify_aux_progress
+    from agent.conversation_compression import _run_summary_dispatch
+    from agent.subagents.hang import started_no_call
+
+    child, seen = _real_agent_cls()("sa-compact"), []
+    child.context_compressor = SimpleNamespace()
+
+    def compress(messages, **_kw):
+        seen.append(started_no_call(child))
+        _notify_aux_progress()
+        seen.append(started_no_call(child))
+        return messages
+
+    _run_summary_dispatch(
+        child, [], compress, {}, commit_fence=None, attempt_generation=None, hard_cancel_event=None)
+    assert seen == [True, False]
+
+
+@pytest.mark.parametrize("api_mode", ["chat_completions", "anthropic_messages", "codex_responses"])
+def test_streaming_wires_start_the_call_at_the_send(monkeypatch, api_mode):
+    """Building the request client is still "no call"; the SDK send is the call."""
+    from agent.subagents.hang import started_no_call
+    from run_agent import AIAgent
+
+    agent = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="test/model",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True)
+    agent.api_mode, seen = api_mode, []
+
+    def send(*_a, **_kw):
+        seen.append(("send", started_no_call(agent)))
+        raise ValueError("stop here")
+
+    def build(*_a, **_kw):
+        seen.append(("build", started_no_call(agent)))
+        return SimpleNamespace(
+            base_url="https://example.com/v1", responses=SimpleNamespace(create=send),
+            chat=SimpleNamespace(completions=SimpleNamespace(create=send)),
+            messages=SimpleNamespace(stream=lambda **_kw: SimpleNamespace(__enter__=send)))
+
+    for wire in ("openai", "anthropic"):
+        monkeypatch.setattr(agent, f"_create_request_{wire}_client", build)
+        monkeypatch.setattr(agent, f"_close_request_{wire}_client", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="stop here"):
+        agent._interruptible_streaming_api_call({"model": "test/model", "messages": [], "input": []})
+    assert seen[:2] == [("build", True), ("send", False)]
+
+
+def test_codex_app_server_turn_counts_as_a_started_call(monkeypatch):
+    """That runtime skips the generic loop, so its child must not look like one that never called the model."""
+    from agent import codex_runtime
+    from agent.subagents.hang import started_no_call
+
+    child, seen = _real_agent_cls()("sa-codex"), []
+
+    def run_turn(**_kw):
+        seen.append(started_no_call(child))
+        raise RuntimeError("stop here")
+
+    child._codex_session = SimpleNamespace(run_turn=run_turn)
+    for name in ("_ensure_codex_session", "_start_codex_thread", "_close_codex_session"):
+        monkeypatch.setattr(codex_runtime, name, lambda *a, **k: None)
+    monkeypatch.setattr(codex_runtime, "_consume_user_interrupt", lambda *a, **k: (False, None))
+    assert started_no_call(child)
+    codex_runtime.run_codex_app_server_turn(
+        child, user_message="hi", original_user_message="hi", messages=[], effective_task_id="t")
+    assert seen == [False]
+
+
+def test_last_step_survives_a_deleted_working_directory(tmp_path, monkeypatch):
+    """A relative code name ("<frozen ...>") is not resolved: that reads the cwd, and an error here skips the stop."""
+    from agent.subagents.hang import last_step
+
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    entered, release = threading.Event(), threading.Event()
+    code = compile("entered.set(); release.wait(30)", "<frozen x>", "exec")
+    worker = threading.Thread(target=exec, args=(code, {"entered": entered, "release": release}), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert last_step(_real_agent_cls()("sa-cwd"), worker) == "'init'"
+    finally:
+        release.set()
+        worker.join(10)
+
+
+@pytest.mark.parametrize("raw,want", [(None, 600.0), (0, None), (10, 60.0), (1200, 1200.0), ("soon", 600.0)])
+def test_first_call_seconds_config(monkeypatch, raw, want):
+    from agent.subagents import hang
+
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {} if raw is None else {"first_call_seconds": raw})
+    assert hang.first_call_seconds() == want
+
+
 # ── Real Chat Completions streaming loop (Argus QA r2 C1, t_4a74b712) ──────
 
 

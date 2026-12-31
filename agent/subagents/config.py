@@ -6,6 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from agent.primary_auth_fallback import AWAY_KEY
 from agent.tool_guardrails import LoopCapConfig
 from tools.delegate_tool_routing import shown_endpoint
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
@@ -615,6 +616,8 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
     named["endpoint_by_name"] = (not (v.get("base_url") if backup else explicit_base_url)
                                  and _name_owns_endpoint(configured_provider, named))
 
+    if backup:
+        named["fallback_reason"] = runtime[AWAY_KEY]["why"]  # the child is built on the backup: its result says why
     if explicit_base_url and not backup:
         _apply_primary_endpoint(named, v)
     return named

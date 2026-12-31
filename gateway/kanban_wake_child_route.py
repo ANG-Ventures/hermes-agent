@@ -224,8 +224,8 @@ def _slot_verdict(slot: str, model_id: str, wc_lane: str, lane: str) -> tuple[An
     configured = wc_lane.lower() or _alias_lane(slot)
     if configured and configured != verdict.provider:
         other = resolve(configured, model_id, resolve_aliases=False)
-        if other.ok and not _reserved(other):
-            return other, True
+        if other.ok:   # held for Fable: still the verdict, so the refusal names the lane that is held
+            return other, not _reserved(other)
     return verdict, configured not in ("", "auto") and configured == verdict.provider and verdict.ok
 
 
@@ -339,9 +339,12 @@ def planned(line: str) -> str:
     return re.sub(r", ran (on|at) ", r", to run \1 ", line)
 
 
-def no_helper_note(note: str, tried: bool) -> str:
+def no_helper_note(note: str, tried: bool, interrupted: bool = False) -> str:
     """The home's note once the parent's fork was refused: the ``ran on parent`` / ``ran at the parent's
-    effort`` it was written with did not happen. ``tried``: another route's helper did run, so the line says where none did."""
+    effort`` it was written with did not happen. ``tried``: another route's helper did run, so the line says where none did.
+    ``interrupted``: the parent's helper did run, and it was its one rerun that was refused (Prism ee7004fc3c16)."""
+    if interrupted:
+        return f"{note}; that helper was interrupted and not run again, the home chat took the wake"
     parent = re.search(r", ran on parent ([^\s;]+)", note)
     where = f" on parent {parent[1]}" if parent and tried else ""
     said = re.sub(r", ran (?:on parent [^\s;]+|at the parent's effort)", "", note)
@@ -402,8 +405,9 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
         return str(rt.get("requested_provider") or rt.get("provider") or "")
 
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
-    own = resolve(lane_of(runtime), model_id, resolve_aliases=False)
-    if not (same_vendor and own.ok) or _reserved(own):
+    # Another vendor's lane is never asked for its model list: that can be a network read.
+    own = resolve(lane_of(runtime), model_id, resolve_aliases=False) if same_vendor else None
+    if own is None or not own.ok or _reserved(own):
         try:
             _refuse_if_filtered(None, live_routing)
             runtime = _configured_slot_runtime(model_id)
@@ -423,7 +427,7 @@ def _configured_slot_runtime(model_id: str) -> dict:
     from hermes_cli.kanban_provider_health import seat_fable_reserved
 
     alias = _slot_alias(COLD_WAKE_SLOT)
-    if alias is None or not alias.provider:
+    if alias is None or str(alias.provider or "").strip().lower() in ("", "auto"):
         raise Unusable(f"model.aliases names no lane for {COLD_WAKE_SLOT}")
     if seat_fable_reserved(alias.provider, model_id):
         raise Unusable(f"fable_reserved: {shown(model_id)} on {shown(alias.provider)}")

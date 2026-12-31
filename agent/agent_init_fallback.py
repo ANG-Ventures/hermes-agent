@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, NoReturn, Optional
 
 logger = logging.getLogger("run_agent")
+
+_SPENT_REASONS = frozenset({"billing", "billing_unverified", "usage_window", "rate_limit"})
+_SPENT_KINDS = frozenset({"window", "quota"})
 
 
 def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
@@ -62,10 +66,51 @@ class InitFallbackPick:
     index: int = -1  # the picked rung's position in the walked entries
 
 
-def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[Any, Any]] = None) -> InitFallbackPick:
+def _exhausted_primary_pool(agent):
+    """The explicit primary's credential pool when it has credentials and all of them are benched, else None."""
+    explicit = (agent.provider or "").strip().lower()
+    if not explicit or explicit == "auto":
+        return None
+    with suppress(Exception):
+        from agent.credential_pool import load_pool
+        pool = load_pool(explicit)
+        if pool.has_credentials() and not pool.has_available(model=agent.model):
+            return pool
+    return None
+
+
+def init_primary_unusable_reason(agent) -> str:
+    """Why the primary resolved to no client, in plain words, for the switch notice."""
+    pool = _exhausted_primary_pool(agent)
+    return "no working API key or login" if pool is None else _pool_unusable_reason(pool, agent.model)
+
+
+def _pool_unusable_reason(pool, model) -> str:
+    """Why no login in ``pool`` can serve ``model``, from the verdicts its rows record (never their error text).
+    A revoked login counts only when no other is left: the others say what brings the provider back."""
+    from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED, model_cooldown_until
+    from agent.credential_pool_model_cooldowns import is_entitlement_bench
+    live = [e for e in pool.entries() if e.last_status != STATUS_DEAD]
+    if not live:
+        return "its login expired or was revoked"
+    benched = [e for e in live if e.last_status == STATUS_EXHAUSTED]
+    cooling = [(e, until) for e in live if (until := model_cooldown_until(e, model)) is not None]
+    lacks_model = [e for e, until in cooling if is_entitlement_bench(e, model, until, time.time())]
+    if len(cooling) > len(lacks_model) or any(
+            e.last_error_code in (402, 429) or e.cooldown_kind in _SPENT_KINDS or e.failure_reason in _SPENT_REASONS for e in benched):
+        return "usage limit reached or out of credits"
+    if lacks_model:
+        return "its plan does not include this model"
+    if any(e.last_error_code in (401, 403) or e.failure_reason in ("auth", "auth_permanent") for e in benched):
+        return "login failed"
+    return "temporarily unavailable" if benched else "no working API key or login"
+
+
+def walk_init_fallback_chain(agent, fallback_model, *, reason: str,
+                             primary: Optional[tuple[Any, Any]] = None) -> InitFallbackPick:
     """Put ``agent`` on the first fallback rung whose credentials resolve (the primary had none, or could
     not build its client). ``primary`` is the ``(provider, model)`` the user chose, for the notice; default
-    the agent's current route."""
+    the agent's current route. ``reason`` says in plain words why the primary cannot serve."""
     from agent.auxiliary_client import resolve_provider_client
     from hermes_cli.fallback_config import pre_agent_fallback_notice
     primary_provider, primary_model = primary or (agent.provider, agent.model)
@@ -94,9 +139,11 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
         agent._fallback_activated = True
         from hermes_cli.model_registry import slot_resolve
         agent._fallback_model_slot = slot_resolve(fb["model"])[1] or ""  # turn row's model_slot
-        # Shown at turn start ("⚠️ Provider fallback: X unavailable; using Y"): the user must see which provider
+        # Shown at turn start ("⚠️ Provider fallback: X unavailable (why); using Y"): the user must see which provider
         # answers. The gateway and TUI replace it with their own when they switched before building the agent.
-        agent._pending_fallback_notice = pre_agent_fallback_notice(primary_provider, primary_model, fb_provider, fb["model"])
+        agent._pending_fallback_notice = pre_agent_fallback_notice(
+            primary_provider, primary_model, fb_provider, fb["model"], {"why": reason})
+        agent._init_fallback_reason = reason  # a subagent's result names it (start_fallback_reason)
         if fb_provider.strip().lower() == "moa":
             # The chokepoint handed back the preset's aggregator client, which only proves the
             # preset resolves and its aggregator has credentials. A MoA entry means the preset
@@ -118,13 +165,8 @@ def raise_init_provider_unresolved(agent, refused) -> NoReturn:
     _refused_entries = refused
     # A burned credential pool (#119533) is otherwise indistinguishable from missing config,
     # so name it even when no fallback entries are configured.
-    _pool_exhausted = False
-    _pool = None
-    if _explicit and _explicit != "auto":
-        with suppress(Exception):
-            from agent.credential_pool import load_pool
-            _pool = load_pool(_explicit)
-            _pool_exhausted = _pool.has_credentials() and not _pool.has_available(model=agent.model)
+    _pool = _exhausted_primary_pool(agent)
+    _pool_exhausted = _pool is not None
     if _refused_entries or _pool_exhausted:
         # Neutral wording: the explicit-provider branch below raises the provider-specific
         # missing-credentials message, not the generic "No LLM provider configured" one.

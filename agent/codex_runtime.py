@@ -979,6 +979,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
             wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
             turn_kwargs.update(model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
                                service_tier=_codex_turn_service_tier(agent))
+        agent._model_call_started = True  # what is left before turn/start is RPCs with 10-15 s timeouts
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         if persistent:
