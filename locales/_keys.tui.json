@@ -129,6 +129,7 @@
   "canonical.queue.statusInputNotSaved",
   "canonical.queue.unconfirmedPrefix",
   "canonical.queue.unknownExecution",
+  "canonical.queue.untypedNotRun",
   "canonical.submit.admissionNotConfirmed",
   "canonical.submit.busyTextOnly",
   "canonical.submit.correction",

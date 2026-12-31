@@ -10,6 +10,7 @@ import type {
   SubscriptionStateResponse,
   SubscriptionUpgradeResponse
 } from '@hermes/shared/gateway-types'
+import type { HistoryEntry } from '@hermes/shared/prompt-history'
 import type { MutableRefObject, ReactNode, RefObject, SetStateAction } from 'react'
 
 import type { PasteEvent } from '../components/textInput.js'
@@ -441,24 +442,28 @@ export interface ComposerActions {
   handleTextPaste: (event: PasteEvent) => MaybePromise<ComposerPasteResult | null>
   openEditor: () => Promise<void>
   prependQueue: (item: QueueItem, destination?: SubmissionDestination) => void
-  pushHistory: (text: string) => void
+  /** Keep the composer's text for ↑, with what of it was typed. Call it before the draft is cleared. */
+  pushHistory: (draft: string) => void
   /** Put a submitted draft (text with chips + their tokens) back into the same session's empty
    *  composer; false when the session changed or the composer is in use. */
   restoreDraft: (display: string, tokens: readonly ComposerToken[], destination: SubmissionDestination, data?: boolean) => boolean
-  /** Whether `text` in the composer came from a queued row the user did not type: it is never read for shell. */
+  /** Whether `text` in the composer came from something the user did not type (a queued row, a history entry, an
+   *  earlier prompt): it is never read for shell. */
   isRowData: (text: string) => boolean
   /** Composer text for queue-edit slot `index` (local items first, then server-queued rows). */
   queueDraft: (index: number) => string
+  /** Show history entry `index` with its chips; null brings back the draft that was there before. */
+  recallHistory: (index: null | number) => void
   removeQueue: (index: number) => void
   setCompIdx: StateSetter<number>
   setComposerTokens: StateSetter<ComposerToken[]>
-  setHistoryIdx: StateSetter<null | number>
   setInput: StateSetter<string>
   setInputBuf: StateSetter<string[]>
   /** Select a queued row for editing, its chips loaded into the composer with it; null deselects, and the row's
    *  text leaves the composer unless the user changed it. */
   setQueueEdit: (index: null | number) => void
-  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[]) => QueueItem | Promise<QueueItem | undefined> | undefined
+  /** `data`: the edited text is not all typed, so the row is no longer read for shell. */
+  takeQueue: (index: number, editedDisplay?: string, tokens?: ComposerToken[], data?: boolean) => QueueItem | Promise<QueueItem | undefined> | undefined
   /** Reconcile attached payloads against tokens still present in the text. */
   syncTokens: (value: string) => void
   /** Fold an expanded paste back into its chip; returns the composer text after the fold. */
@@ -470,8 +475,7 @@ export interface ComposerActions {
 export interface ComposerRefs {
   inputGeneration: MutableRefObject<number>
   deferRestoreSubmit: MutableRefObject<null | ((value: string) => boolean)>
-  historyDraftRef: MutableRefObject<string>
-  historyRef: MutableRefObject<string[]>
+  historyRef: MutableRefObject<HistoryEntry[]>
   queueEditRef: MutableRefObject<null | number>
   queueRef: MutableRefObject<QueueItem[]>
   submitRef: MutableRefObject<(value: string) => void>

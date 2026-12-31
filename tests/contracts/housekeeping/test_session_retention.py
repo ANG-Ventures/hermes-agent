@@ -57,14 +57,19 @@ def sessions_dir(tmp_path):
 
 @pytest.fixture
 def events(monkeypatch, sessions_dir):
-    """The hook dispatches and media collections in call order, each with the transcript files present at that moment."""
+    """The hook dispatches and media collections in call order, each with the transcript files present at that moment.
+    A store whose messages leave in steps collects before the first goes and after the last: two in a row count as one."""
     seen: list = []
+
+    def collect(_store, _home):
+        if (entry := ["collect", _files(sessions_dir)]) not in seen[-1:]:
+            seen.append(entry)
 
     def hook(name, **payload):
         seen.append(["hook", name, payload, str(get_hermes_home()), _files(sessions_dir)])
 
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", hook)
-    monkeypatch.setattr(session_retention, "collect_retired_media", lambda store, home: seen.append(["collect", _files(sessions_dir)]))
+    monkeypatch.setattr(session_retention, "collect_retired_media", collect)
     return seen
 
 
@@ -114,7 +119,7 @@ def test_delete_runs_hook_then_media_collection_then_transcript_removal(backend,
     every_file = ["request_dump_s-del_1.json", "request_dump_s-other_1.json", "s-del.json", "s-del.jsonl", "s-other.json", "s-other.jsonl",
                   "session_s-del.json", "session_s-other.json"]
     others = [name for name in every_file if "s-other" in name]
-    # CONTRACT: the hook names the requested session, runs under the store's own profile home and sees the transcript files still present; the media collection waits for the chat's rows, and runs after they are gone.
+    # CONTRACT: the hook names the requested session, runs under the store's own profile home and sees the transcript files still present; the media collection runs after the transcript files are gone.
     assert events == [
         ["hook", "on_session_delete", {"session_id": "s-del", "reason": "delete", "profile": "profile-a", "sessions_dir": str(sessions_dir)},
          str(scope_a.profile_dir), every_file],

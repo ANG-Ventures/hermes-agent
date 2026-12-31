@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[en pausa: perdido al reiniciar · ↑ seleccionar, Ct
 canonical.queue.statusInputNotSaved: "entrada no guardada"
 canonical.queue.unconfirmedPrefix: "[sin confirmar · Alt+K reintentar] "
 canonical.queue.unknownExecution: "ejecución desconocida — Ctrl+X para descartar antes de reintentar"
+canonical.queue.untypedNotRun: "enviado como texto, no ejecutado: contiene texto que no se escribió aquí — vacía la entrada y escribe el comando para ejecutarlo"
 canonical.submit.admissionNotConfirmed: "admisión no confirmada — entrada conservada; usa Alt+K para reintentar con la misma identidad"
 canonical.submit.busyTextOnly: "las correcciones en curso solo aceptan texto — entrada de imagen conservada; envíala con /queue"
 canonical.submit.correction: "corrección {0}"

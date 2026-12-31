@@ -1497,7 +1497,7 @@ class MessageRepository(Protocol):
         ...
 
     def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``), in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
+        """``(content, api_content)`` of every row that references spilled-over tool results or proactive-prune originals (``session_rules.media.ARCHIVE_POINTER_MARKERS``) and is not of a deleted session, in no defined order, streamed in batches inside one read that ends when the iterator is exhausted or closed: no row cap, so memory is bounded by what the caller keeps."""
         ...
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:

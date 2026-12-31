@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[пауза: потерян при перезапус�
 canonical.queue.statusInputNotSaved: "ввод не сохранён"
 canonical.queue.unconfirmedPrefix: "[не подтверждено · Alt+K — повтор] "
 canonical.queue.unknownExecution: "неизвестное выполнение — Ctrl+X, чтобы сбросить перед повтором"
+canonical.queue.untypedNotRun: "отправлено как текст, не выполнено: содержит текст, который не был набран здесь — очистите ввод и наберите команду, чтобы выполнить её"
 canonical.submit.admissionNotConfirmed: "приём не подтверждён — ввод сохранён; Alt+K — повторить с тем же идентификатором"
 canonical.submit.busyTextOnly: "исправления во время работы принимают только текст — изображение сохранено; отправьте его через /queue"
 canonical.submit.correction: "исправление {0}"

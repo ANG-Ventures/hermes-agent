@@ -469,3 +469,56 @@ def test_lifecycle_repair_leaves_a_card_parked_on_an_event_wait(c):
     t = card(c)
     assert kb.schedule_task(c, t, event='deploy')
     assert not [change for change in plan(c) if change['id'] == t]
+
+
+def test_shadow_names_a_question_again_when_it_differs_again(c, home, caplog):
+    """Per board and card: a pass over another board, or another card's difference, neither repeats nor hides it."""
+    rec.switch(home, waits='shadow')
+    kb.create_board('other')
+    first, second = card(c), card(c)
+    for t in (first, second):
+        assert kb.block_task(c, t, kind='needs_input', reason='Which?')
+    lost = dict(c.execute("SELECT task_id,id FROM task_waits WHERE state='open'").fetchall())
+
+    def state(tid, value):
+        c.execute('UPDATE task_waits SET state=? WHERE id=?', (value, lost[tid]))
+
+    def named():
+        caplog.clear()
+        kb.needs_input_page_candidates(c)
+        with kb.connect_closing(board='other') as other:
+            kb.needs_input_page_candidates(other)
+        return [t for r in caplog.records if 'shadow difference: questions' in r.getMessage()
+                for t in (first, second) if t in r.getMessage()]
+
+    state(first, 'released')
+    assert (named(), named()) == ([first], [])
+    state(second, 'released')
+    assert named() == [second]
+    state(first, 'open')
+    assert named() == []
+    state(first, 'released')
+    assert (named(), named()) == ([first], [])
+    assert kb.unblock_task(c, first)
+    assert named() == []   # neither side asks
+    c.execute('UPDATE tasks SET block_recurrences=0')
+    assert kb.block_task(c, first, kind='needs_input', reason='Which?')
+    c.execute("UPDATE task_waits SET state='released' WHERE task_id=?", (first,))
+    assert named() == [first]
+
+
+def test_cli_schedules_on_an_event_no_tick_has_read_yet(c, home, capsys):
+    import argparse
+    from hermes_cli import kanban
+
+    rec.switch(home, waits='off')
+    gated, bare = card(c), card(c)
+    assert kb.block_task(c, gated, kind='capability', reason='unblock_when: event:deploy')
+    assert kb.block_task(c, bare, kind='capability', reason='nothing to wake it')
+    rec.switch(home, waits='on')
+    parser = argparse.ArgumentParser()
+    kanban.build_parser(parser.add_subparsers())
+    assert kanban.kanban_command(parser.parse_args(['kanban', 'schedule', gated, '--ids', bare])) == 1
+    assert [kb.get_task(c, t).status for t in (gated, bare)] == ['scheduled', 'blocked']
+    assert f'cannot schedule {bare}: needs --at' in capsys.readouterr().err
+    assert [(w.kind, w.target) for w in waits.park(c, gated)] == [('event', 'deploy')]

@@ -266,7 +266,8 @@ export function createSlashHandler(ctx: SlashHandlerContext): SlashHandler {
         }
 
         if (d.message) {
-          ctx.composer.setInput(d.message)
+          // An earlier prompt, pastes and command output included: never read for shell.
+          ctx.composer.restoreDraft?.(d.message, [], captureDestination(), true) || ctx.composer.setInput(d.message)
         }
       }
     }
