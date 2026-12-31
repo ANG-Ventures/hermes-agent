@@ -2585,7 +2585,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 delivery_parts.append(PART_LINE)
             continue
         ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
-                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+                                        turn_failure=failures.get(PART_TURN))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
             return sent
@@ -2954,6 +2954,7 @@ async def post_line(runner: Any, entry: dict, text: str) -> bool:
             err = str(getattr(res, "error", None) or res)
             failure["permanent"] = _permanent_send_error(err, getattr(res, "error_kind", None))
             raise RuntimeError(f"send not confirmed: {err}")
+        logger.info("kanban boomerang-wake: line for %s posted: %s", entry.get("task_id"), wake_queue.line_kind(text))
         return True
     except Exception as exc:
         failure["error"] = str(exc)[:300]
@@ -3389,9 +3390,8 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
-        if busy_s is not None:   # t_71436b28: posted instead once the turn part is accepted (_deliver_one)
-            handback[1]["delivered_line"] = (f"boomerang-wake {entry['task_id']}: no helper ran (this session was busy "
-                                             f"for {busy_s:.0f} s); {wake_queue.HANDED_OVER} here instead")
+        if busy_s is not None:
+            handback[1].update(wake_queue.busy_lines(entry["task_id"], busy_s))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
