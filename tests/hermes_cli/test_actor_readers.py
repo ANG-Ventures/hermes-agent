@@ -228,6 +228,32 @@ def test_a_ruling_from_before_the_switch_still_counts(home, monkeypatch):
         assert ruled(proven)
 
 
+def test_an_answer_from_before_the_switch_still_counts(home, monkeypatch, caplog):
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: None)
+    monkeypatch.setattr(kb, "_operator_token_state", lambda: "absent")
+    monkeypatch.setattr(ident, "_runs_under_operator_gateway", lambda name: False)
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        def asked(title):
+            tid = kb.create_task(conn, title=title, assignee="coder")
+            assert kb.block_task(conn, tid, reason="A or B?", kind="needs_input")
+            return tid
+
+        before, after = asked("before"), asked("after")
+        rec.switch(home, actors="off")
+        kb.add_comment(conn, before, "default", "APOLLO RULED: A")
+        assert kb._ruled_since_block(conn, before)
+        rec.switch(home, actors="on")
+        kanban_actors.backfill(conn, apply=True)
+        kb.add_comment(conn, after, "default", "APOLLO RULED: A")
+        assert kb._ruled_since_block(conn, before) and not kb._ruled_since_block(conn, after)
+        rec.switch(home, actors="shadow")
+        assert kb._ruled_since_block(conn, before) and "ruling differs" not in caplog.text
+        rec.switch(home, actors="on")
+        conn.execute("UPDATE board_identity SET slug = 'copy'")  # an imported board: only a stamp proves an answer there
+        assert not kb._ruled_since_block(conn, before)
+
+
 def test_an_imported_board_brings_no_ruling(home):
     from hermes_cli import kanban_transfer as transfer
 

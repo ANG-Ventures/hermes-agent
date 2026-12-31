@@ -19,7 +19,8 @@ The tests import the runtime, so they need an interpreter with the test dependen
 so: a check that did not run is not a pass. pytest is started here and not through ``scripts/run_tests.sh``, which would
 provision an environment for each snapshot the push hook makes.
 
-One line per red test, its message as ``note:`` lines, then one line per name in that message. ``scripts/prepush-lints.py``
+One line per red test, its message as ``note:`` lines, then one line per name in that message, and one more per call when
+the message counts them. ``scripts/prepush-lints.py``
 compares the lines that are not notes with the merge-base's: a second offender in a test main already has red is a new
 line, and fixing one of two is only a line less.
 """
@@ -83,7 +84,9 @@ GROUPS: tuple[tuple[str, ...], ...] = (
 )
 _TIMEOUT_S = 600  # limit-reason: 20 times the slowest group on a loaded pool host; a hang ends as a red, not a stuck push
 _NOTE_LINES = 25  # limit-reason: a stale call-site map prints the diff of the whole map after the line that says what to do
-_NAME = re.compile(r"'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")  # a quoted word, or one with a separator in it: code, a path
+# A quoted word, or one with a separator in it: code, a path. Or how many calls the name before it has:
+# ``(('a.py', 'f'), 3)``, ``a.py f (x3, baseline x1)``, ``'count': 3``.
+_NAME_OR_COUNT = re.compile(r"(?:'count': |\(x|\), )(?P<count>\d+)\b|'[^'\s]+'|[\w./:-]*\w[_./:]\w[\w./:-]*")
 # The check hands its snapshot's to every guard; a test that runs git in a directory of its own must not inherit them.
 _GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
@@ -111,6 +114,18 @@ def _notes(text: str) -> list[str]:
     return [f"note:   {line}" for line in lines[:_NOTE_LINES]] + more
 
 
+def _mentions(lines: list[str]) -> Counter:
+    """How often *lines* give each name; a count beside a name is that many mentions more. Line numbers are not counts."""
+    found: Counter = Counter()
+    name = ""
+    for match in (match for line in lines for match in _NAME_OR_COUNT.finditer(line)):
+        if match["count"] is None:
+            name = match[0].strip("'")
+        if name:
+            found[name] += int(match["count"] or 1)
+    return found
+
+
 def _names(text: str) -> list[str]:
     """The names a failure's message gives, once per mention: the author's own words, and what pytest's diff adds or drops.
 
@@ -119,8 +134,10 @@ def _names(text: str) -> list[str]:
     lines = [line.strip() for line in text.splitlines()]
     start = next((i for i, line in enumerate(lines) if line.removeprefix("AssertionError: ").startswith("assert ")), len(lines))
     diff = lines[next((i for i, line in enumerate(lines) if line.startswith("Full diff:")), len(lines)):]
-    said, more, less = (Counter(name.strip("'") for line in part for name in _NAME.findall(line)) for part in (
-        lines[:start], [line[1:] for line in diff if line.startswith("+")], [line[1:] for line in diff if line.startswith("-")]))
+    # Each side of the diff whole, so that a count that changed finds its name in an unchanged line.
+    said, more, less = map(_mentions, (
+        lines[:start], *([line.removeprefix(side) for line in diff if not line.startswith((other, "?"))]
+                         for side, other in (("+", "-"), ("-", "+")))))
     # The diff of a nested value prints a moved line on both sides: only what one side has more often is a finding.
     return sorted((said + (more - less) + (less - more)).elements())
 

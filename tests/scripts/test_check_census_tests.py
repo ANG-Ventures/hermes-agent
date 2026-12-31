@@ -76,6 +76,30 @@ def test_the_push_hook_refuses_one_more_finding_in_a_test_main_has_red(tmp_path,
     assert added(red(many, ok=("a.py:reg_1", "a.py:reg_2")), red(many)) == []  # a registered name is no finding
 
 
+@pytest.mark.parametrize("check", [
+    "assert not found, f'new connect: {sorted(found.items())}'",  # test_untracked_board_connect_lint.py
+    "assert not found, 'new read:\\n  ' + '\\n  '.join(f'{a} {b} (x{n}, baseline x1)' for (a, b), n in found.items())",
+    "rows = [{'callee': f'{a}.{b}', 'count': n} for (a, b), n in found.items()]\n"
+    "    assert [{**row, 'count': 1} for row in rows] == rows",  # test_kanban_callsite_map.py
+], ids=["pairs", "times", "map"])
+def test_the_push_hook_refuses_one_more_call_at_a_site_main_has_red(tmp_path, check):
+    def red(*counts):
+        found = {(f"hermes_cli/mod_{i}.py", f"_open_{i}"): n for i, n in enumerate(counts)}
+        (tmp_path / "test_x.py").write_text(f"def test_a():\n    found = {found}\n    {check}\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(4, 3), red(3, 3)) == ["census"]
+    assert added(red(2, 4), red(3, 3)) == ["census"]  # one site's fix does not pay for another's call
+    assert added(red(3, 3), red(3, 3)) == added(red(2, 3), red(3, 3)) == []
+
+
+def test_a_line_number_is_not_a_count(tmp_path):
+    def red(line):
+        return {"census": _report(tmp_path, [f"a.py::f::set (line {line})", f"b.py:{line}"])}
+    assert _hook().added(red(40), red(12)) == []
+
+
 def test_no_interpreter_with_pytest_is_red_and_says_so(monkeypatch, capsys):
     monkeypatch.setattr(census, "test_python", lambda: None)
     assert census.main() == 1

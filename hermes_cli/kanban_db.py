@@ -5785,7 +5785,6 @@ def _answered_after(conn, task_id, event_id):
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    registry = _actors.load(kanban_home() / "config" / "actors.json") if typed else None
     columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     for r in conn.execute(
         f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
@@ -5800,11 +5799,14 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         if not typed:
             return True
+        if r["actor_proof"] is None:
+            # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
+            if _krs.is_default_board(conn):
+                return True
+            continue
         # A missing registry may describe a claim via FALLBACK, but cannot
         # authorize it. Check the stamp still agrees with the author.
-        if registry is None:
-            return False
-        actor = registry.by_label.get(author.lower())
+        actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get(author.lower())
         if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
                 and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
