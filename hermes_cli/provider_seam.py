@@ -59,6 +59,7 @@ __all__ = [
     "GuardedList",
     "GuardedSet",
     "SeamCollision",
+    "UNANSWERED",
     "current",
     "publish",
     "refresh",
@@ -676,6 +677,8 @@ _refresh_state = threading.local()
 # How long a refresh called on an event-loop thread may hold that loop. A normal pass takes a few ms, so the
 # caller still sees its names and its refusal; a pass stalled on a slow disk costs the loop this much, once.
 _LOOP_WAIT_S = 0.25
+# What ``refresh`` returns when no callback answered in time: neither a refusal nor "no refusal". Compare with ``is``.
+UNANSWERED = "the provider table is still being read"
 _loop_pass = threading.Lock()  # held while a pass started from a loop thread runs
 
 
@@ -701,7 +704,9 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
 
     Callbacks read files. Called on a thread that runs an event loop, they run in a thread of their own and
     the caller waits at most ``_LOOP_WAIT_S``; past that, and while that pass is still running, it returns
-    None and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the gateway).
+    :data:`UNANSWERED` and the caller reads the committed generation (t_105248c9: a 30 s ``stat`` froze the
+    gateway). A name that generation does not know may then be one a callback would refuse: do not read it as
+    a model id (t_ad106364).
     """
     if reason not in REFRESH_REASONS:
         raise ValueError(f"unknown refresh reason: {reason!r}")
@@ -716,7 +721,7 @@ def refresh(reason: str, name: Optional[str] = None) -> Optional[str]:
 
 def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
     if not _loop_pass.acquire(blocking=False):
-        return None
+        return UNANSWERED
     done = threading.Event()
     refusals: list[Optional[str]] = []
 
@@ -738,7 +743,7 @@ def _refresh_off_loop(reason: str, name: Optional[str]) -> Optional[str]:
         return refusals[0] if refusals else None
     logger.warning("provider refresh still running after %.2fs (reason=%s); serving the cached provider table",
                    _LOOP_WAIT_S, reason)
-    return None
+    return UNANSWERED
 
 
 def _run_callbacks(reason: str, name: Optional[str]) -> Optional[str]:

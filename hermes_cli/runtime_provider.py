@@ -1510,7 +1510,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     OpenCode Zen/Go where different models route through different API surfaces)."""
     # Hot registration: publish the requested provider (only) if newly configured.
     refusal = provider_seam.refresh("request", (requested or "").strip() or None)
-    if refusal:
+    if refusal and refusal is not provider_seam.UNANSWERED:
         # t_5d8a357f: a plugin recognised the requested name as its own provider grammar and will not
         # serve it (an unserved seat pin). ValueError, not AuthError: misconfiguration, so no caller's
         # fallback chain reroutes it onto a provider the operator did not ask for.
@@ -1534,7 +1534,13 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     else:
         requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
         _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
-        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        try:
+            runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        except AuthError as exc:
+            if refusal is provider_seam.UNANSWERED and (requested or "").strip() and exc.code == "invalid_provider":
+                # Its refusal may only be late: same ValueError as above, no fallback chain (t_ad106364).
+                raise ValueError(f"Unknown provider '{requested.strip()}': {refusal}. No fallback was tried. Try again.") from exc
+            raise
     from agent.fork_ext.relay_headers import require_loopback_lane
     require_loopback_lane(runtime.get("base_url"), runtime.get("provider"), requested_provider, just_resolved=True)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)

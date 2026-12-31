@@ -1500,6 +1500,9 @@ class _Switch:
     # most likely a mistyped/unconfigured provider. Remembered so the switch is refused after
     # validation (``_refuse_unknown_slash_prefix``) instead of persisting ``<current>/X/model``.
     unknown_slash_prefix: str = ""
+    # The typed name no provider plugin has answered for yet (``provider_seam.UNANSWERED``): it may be a
+    # provider name a plugin refuses. Judged after validation (``_refuse_unanswered_name``).
+    unanswered_name: str = ""
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -2041,6 +2044,23 @@ def _refuse_unknown_slash_prefix(st: _Switch) -> Optional[ModelSwitchResult]:
         f"full id on the current provider with --provider {st.current_provider}.")
 
 
+def _refuse_unanswered_name(st: _Switch) -> Optional[ModelSwitchResult]:
+    """COMMON PATH part 2c (t_ad106364): the provider table was still being read when the name was looked
+    up, so a plugin's refusal may be missing. Refuse a name that fell through to a model id on the current
+    provider unless an alias, a catalog or the user's config vouches for that id."""
+    if not st.unanswered_name or st.explicit_provider or st.resolved_alias or st.target_provider != st.current_provider:
+        return None
+    from hermes_cli.models import _model_in_provider_catalog, _provider_keys
+    if (st.validation.get("recognized")
+            or _model_in_provider_catalog(st.new_model.lower(), _provider_keys(st.target_provider))
+            or _config_declares_model(
+                st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)):
+        return None
+    return st.fail_on_target(
+        f"Could not check whether '{st.unanswered_name}' is a provider: {provider_seam.UNANSWERED}. No model "
+        f"switch was made. Try again, or name the provider with --provider {st.current_provider} if it is a model id.")
+
+
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
     # Never the persisted api_mode: one provider serves anthropic_messages (minimax-m2.7) and chat_completions
     # (deepseek-v4-flash) models, and the old mode would strip /v1 from base_url and 404 (#16878).
@@ -2159,7 +2179,9 @@ def switch_model(
     _typed = re.split(r"[:/]", st.new_model, maxsplit=1)
     _typed_name = explicit_provider or (_typed[0] if len(_typed) > 1 else (st.new_model or None))
     refusal = provider_seam.refresh("typed", _typed_name)
-    if refusal:
+    if refusal is provider_seam.UNANSWERED:
+        st.unanswered_name = _typed_name or ""
+    elif refusal:
         # t_f1cd7951: a plugin recognised the typed name as a provider name it will not serve.
         # Refuse here; otherwise a bare token falls through to PATH B as a model id on the
         # current provider and the switch "succeeds" onto the wrong lane.
@@ -2187,7 +2209,8 @@ def switch_model(
 
     route = _route_explicit_provider if st.explicit_provider else _route_from_model_input
     try:
-        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix):
+        for step in (route, _resolve_switch_credentials, _validate_switch, _refuse_unknown_slash_prefix,
+                     _refuse_unanswered_name):
             fail = step(st)
             if fail is not None:
                 return fail

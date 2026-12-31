@@ -525,7 +525,7 @@ def test_refresh_on_a_loop_thread_serves_the_cached_table_while_a_stat_stalls(mo
             began = loop.time()
             answered = loop.create_future()
             loop.call_soon(answered.set_result, None)
-            assert provider_seam.refresh("typed", f"seam-stalled-{i}") is None
+            assert provider_seam.refresh("typed", f"seam-stalled-{i}") is provider_seam.UNANSWERED
             await answered
             gaps.append(loop.time() - began)
 
@@ -582,6 +582,88 @@ def test_switch_model_refuses_a_typed_name_a_plugin_refuses():
     res = switch_model("some-model", "openrouter", "x", explicit_provider="seam-undeclared-0",
                        probe_catalog=False)
     assert res.success is False and "no row declares this face" in res.error_message
+
+
+def _late_refusal(monkeypatch, read_s, wait_s):
+    """A plugin that refuses ``seam-undeclared-0`` after a ``read_s`` file read; returns the event that ends a read."""
+    release = threading.Event()
+
+    def cb(reason, name):
+        release.wait(read_s)
+        return "no row declares this face" if name == "seam-undeclared-0" else None
+
+    provider_seam.register_refresh(cb)
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", wait_s)
+    return release
+
+
+def _drain_refresh():
+    for thread in threading.enumerate():
+        if thread.name == "provider-refresh":
+            thread.join(30)
+
+
+async def _switch_in_loop(raw, provider="openrouter", explicit=""):
+    from hermes_cli.model_switch import switch_model
+
+    return switch_model(raw, provider, "x", explicit_provider=explicit, probe_catalog=False)
+
+
+def test_switch_model_on_a_loop_never_reads_an_unanswered_name_as_a_model_id(monkeypatch):
+    # t_ad106364 fault 1: the CLI runs /model on its UI loop. While the plugin's read stalls its refusal is
+    # missing, and the name became a model id on the current provider.
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-test")
+    listed = models.static_catalog("anthropic")[0]
+    try:
+        for raw in ("seam-undeclared-0", "seam-undeclared-0:some-model", "seam-undeclared-0/some-model"):
+            for provider in ("anthropic", "openrouter"):
+                res = asyncio.run(_switch_in_loop(raw, provider))
+                assert res.success is False, (raw, provider, res.new_model)
+                assert "No model switch was made" in res.error_message
+        # What the committed table can vouch for still switches: a listed id, and any id on a named provider.
+        for raw, explicit in ((listed, ""), ("seam-new-model", "anthropic")):
+            res = asyncio.run(_switch_in_loop(raw, "anthropic", explicit))
+            assert res.success and res.target_provider == "anthropic", (raw, res.error_message)
+        assert not release.is_set() and any(t.name == "provider-refresh" for t in threading.enumerate())
+    finally:
+        release.set()
+        _drain_refresh()
+
+
+def test_switch_model_on_a_loop_refuses_when_every_pass_is_slower_than_the_wait(monkeypatch):
+    # t_ad106364 fault 2: healthy disk, but a CPU-busy thread makes each pass outlast the wait, every time.
+    _late_refusal(monkeypatch, read_s=0.2, wait_s=0.01)
+    try:
+        for _ in range(5):
+            res = asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic"))
+            assert res.success is False, res.new_model
+            _drain_refresh()
+        monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)
+        res = asyncio.run(_switch_in_loop("seam-undeclared-0", "anthropic"))
+        assert "no row declares this face" in res.error_message  # the plugin's own reason, once it is in time
+    finally:
+        _drain_refresh()
+
+
+def test_resolve_runtime_provider_on_a_loop_walks_no_fallback_for_an_unanswered_name(monkeypatch):
+    # t_ad106364: the same lost refusal, on the request path (t_5d8a357f).
+    from hermes_cli import fallback_config, runtime_provider
+
+    release = _late_refusal(monkeypatch, read_s=60.0, wait_s=0.05)
+    walked = []
+    monkeypatch.setattr(fallback_config, "get_fallback_chain", lambda cfg: walked.append(cfg) or [])
+
+    async def resolve():
+        return runtime_provider.resolve_runtime_with_fallback({}, requested="seam-undeclared-0")
+
+    try:
+        with pytest.raises(ValueError, match="No fallback was tried"):
+            asyncio.run(resolve())
+    finally:
+        release.set()
+        _drain_refresh()
+    assert walked == []
 
 
 def test_resolve_runtime_provider_refuses_a_requested_name_a_plugin_refuses(monkeypatch):
