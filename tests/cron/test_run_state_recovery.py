@@ -1,0 +1,130 @@
+"""Offline runbook: keep current definitions and execution receipts, not an old cron tree."""
+import shutil
+import sqlite3
+from datetime import timedelta
+
+from cron import executions, jobs, occurrence_store, runtime_state, store_pair
+from tests.cron.test_occurrence_shadow import _claim, _job, _switch
+from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
+
+
+def recover(home, backup, rescue):
+    """Writers stopped and drained. rescue must be a fresh private directory outside cron."""
+    live = home / 'cron'
+    rescue.mkdir(mode=0o700)
+    stage = rescue / 'stage'
+    stage.mkdir()
+    executions.close_shared_connections()
+    runtime_state.release_anchor(live)
+    for name in ('jobs.json', 'executions.db', 'executions.db-wal', 'executions.db-shm', 'executions.db-journal'):
+        if (live / name).exists():
+            shutil.copy2(live / name, rescue / name)
+    shutil.copy2(rescue / 'jobs.json', stage / 'jobs.json')
+    shutil.copy2(backup / 'runtime_state.db', stage / 'runtime_state.db')
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        path = live / ('runtime_state.db' + suffix)
+        if path.exists():
+            path.rename(rescue / path.name)
+    store_pair.restore(stage, home)
+    try:
+        db = sqlite3.connect((live / 'executions.db').as_uri() + '?mode=ro', uri=True)
+        try:
+            records = db.execute('SELECT job_id, scheduled_instant, status, id FROM executions '
+                                 'WHERE scheduled_instant IS NOT NULL ORDER BY claimed_at, rowid').fetchall()
+        finally:
+            db.close()
+    except sqlite3.DatabaseError:
+        print('Unreadable executions.db: repair separately before restart')
+        records = []
+    results = {(jid, at): (status, eid) for jid, at, status, eid in records}
+    final = {'completed', 'failed', 'cancelled', 'missed'}
+    latest = {}
+    for (jid, at), (status, _) in results.items():
+        if status in final:
+            latest[jid] = max(at, latest.get(jid, ''))
+    held = []
+    with jobs._jobs_lock():
+        all_jobs = jobs.load_jobs()
+        by_id = {j['id']: j for j in all_jobs}
+        with runtime_state.transaction(live) as conn:
+            for row in occurrence_store.open_for(conn, None):
+                jid = row.job_id
+                if jid not in by_id:
+                    continue
+                job = by_id[jid]
+                once = job['schedule']['kind'] == 'once'
+                manual = row.cause in ('manual', 'replay', 'requeue')
+                status, eid = results.get((jid, row.due_at), (None, None))
+                if status not in final and (once or manual):
+                    job.update(enabled=False, state='paused', paused_reason='verify execution before resume')
+                    held.append((jid, row.id))
+                    continue
+                if status not in final and row.due_at > latest.get(jid, ''):
+                    continue
+                state = {'missed': 'missed', 'cancelled': 'cancelled'}.get(status, 'done' if status else 'missed')
+                if not occurrence_store.move(conn, row.id, expect=row.state, to=state, execution_id=eid):
+                    raise RuntimeError(row.id)
+                for key in ('pending_slot', 'fire_claim', 'run_claim', 'manual_run_at', 'manual_run_prompt',
+                            'manual_run_restore_at', 'restart_requeue', 'replay_pending'):
+                    job.pop(key, None)
+                job.update(last_status=status, last_run_at=latest[jid])
+                if once:
+                    jobs._complete_job_record(job)
+                else:
+                    job['next_run_at'] = jobs.compute_next_run(job['schedule'], latest[jid], timezone=job.get('timezone'))
+        jobs.save_jobs(all_jobs)
+    print('Held for operator:', held)
+    return held
+
+
+def snapshot(home, tmp_path):
+    executions.close_shared_connections()
+    runtime_state.release_anchor(home / 'cron')
+    return shutil.copytree(home / 'cron', tmp_path / 'backup')
+
+
+def damage(home):
+    runtime_state.release_anchor(home / 'cron')
+    (home / 'cron/runtime_state.db').write_bytes(b'unreadable database')
+
+
+def test_finished_and_unsafe_control(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'] + timedelta(hours=1)
+    jid = _job(schedule=at.isoformat())
+    assert not jobs.get_due_jobs()
+    backup = snapshot(home, tmp_path)
+    clock['now'] = at
+    assert jobs.get_due_jobs()
+    owner = _claim(jid)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=at.isoformat())['id']
+    executions.finish_execution(eid, success=True)
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=owner)
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == []
+    assert executions.get_execution(eid)['status'] == 'completed'
+    assert not jobs.get_due_jobs()
+    assert not jobs.claim_job_for_fire(jid)
+    # Negative control: replacing the ledger as well really does replay the one-shot.
+    executions.close_shared_connections()
+    runtime_state.release_anchor(home / 'cron')
+    (home / 'cron').rename(tmp_path / 'rescued')
+    shutil.copytree(backup, home / 'cron')
+    assert executions.get_execution(eid) is None
+    assert [j['id'] for j in jobs.get_due_jobs()] == [jid]
+
+
+def test_unproven_slots_are_paused(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'] + timedelta(hours=1)
+    once = _job(schedule=at.isoformat())
+    manual = _job(name='manual')
+    jobs.trigger_job(manual)
+    backup = snapshot(home, tmp_path)
+    clock['now'] = at
+    damage(home)
+    assert {jid for jid, _ in recover(home, backup, tmp_path / 'rescue')} == {once, manual}
+    assert not jobs.get_due_jobs()
+    for jid in (once, manual):
+        assert jobs.get_job(jid)['state'] == 'paused'
+        assert not jobs.claim_job_for_fire(jid)

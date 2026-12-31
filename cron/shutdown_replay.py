@@ -237,7 +237,8 @@ def _unstarted_slot(job, owner):
         attempt = executions.get_execution(row.execution_id)
         if (attempt and attempt['job_id'] == row.job_id and attempt['source'] == 'builtin'
                 and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
-                and not attempt.get('handoff_pending') and not attempt.get('started_at')):
+                and not attempt.get('handoff_pending') and not attempt.get('started_at')
+                and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
             return row.due_at
     return None
 
@@ -247,8 +248,8 @@ def release_orphaned_claims() -> List[str]:
 
     A claim whose every owner is a process on this host that no longer exists, on an agent-lane
     job with no ``replay_pending`` marker, was left by a stop that never drained (SIGKILL, OOM,
-    power). Nothing can tell whether that run's work survived, so the claim is released and
-    paged, never replayed. Runs before recovery because recovery's reconcile clears these claims
+    power). Only an exact, unstarted builtin attempt proves a recurring slot is owed.
+    Otherwise release and page, never replay. Runs before recovery because recovery clears these claims
     itself (``mark_job_run``) and would hide the episode.
     """
     from cron import jobs as J

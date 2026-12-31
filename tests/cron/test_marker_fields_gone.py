@@ -49,7 +49,14 @@ def test_boot_after_claim(home, clock, monkeypatch, started):
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
     attempt = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())
-    assert jobs.claim_job_for_fire(jid, execution_id=attempt['id'])
+    from cron import scheduler
+
+    def crash_before_run(*args, **kwargs):
+        raise InterruptedError
+
+    monkeypatch.setattr(scheduler, 'run_one_job', crash_before_run)
+    with pytest.raises(InterruptedError):
+        scheduler._process_due_job({'id': jid, 'execution_id': attempt['id']}, None, None, False)
     if started:
         executions.mark_execution_running(attempt['id'])
     monkeypatch.setattr(jobs, '_claim_owner_is_dead', lambda *_: True)
@@ -75,9 +82,11 @@ def test_manual_hold_restart(home, clock):
     clean(home)
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
-    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600)
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600,
+                             recover_consumed_fire=True)
     assert not jobs.get_due_jobs()
     clean(home)
+    assert _sql(home, "SELECT cause FROM occurrences WHERE hold_reason='quota'") == [('retry',)]
     assert jobs.request_restart_requeue(jid, 'restart')
     jobs.get_due_jobs()
     clean(home)
