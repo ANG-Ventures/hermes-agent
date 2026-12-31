@@ -167,15 +167,16 @@ def test_stash_keeps_the_pool_headers():
      {"x-pool-seats-total": "26", "x-pool-seats-eligible": "0",
       "x-pool-seats-busy": "0", "x-pool-ineligible-reasons": "transport:26"},
      "relay transport unavailable", "transport 26"),
-    ({"error": "draining-for-deploy"}, {}, "relay deploying", "deploy"),
+    ({"error": "draining-for-deploy"}, {}, "our own servers were restarting", "deploy"),
     ({"error": "pool at capacity"}, FULL, "relay busy", "11 of 11 eligible seats full"),
     ({"error": "no eligible sub"}, {"x-relay-error-class": "quota_seat"},
-     "seat quota", "no eligible sub for the model"),
+     "seat out of quota", "no eligible sub for the model"),
     ({"error": "upstream connect timed out"}, {"x-relay-error-class": "conn"},
-     "connection issue", "connect timeout"),
+     "could not connect", "connect timeout"),
 ])
 def test_refusal_evidence_names_the_same_cause_on_both_banners(
         _home, monkeypatch, body, headers, label, detail):
+    from agent.route_reasons import LABEL_PHRASES
     from tests.agent.test_fallback_rider_truth import _Err
 
     a = _agent(monkeypatch, [("claude-btpr", OPUS)])
@@ -190,7 +191,8 @@ def test_refusal_evidence_names_the_same_cause_on_both_banners(
     compact = a._last_fallback_event["away"]["why"]
     assert f"Model fallback ({label}):" in line, line
     assert detail in line, line
-    assert label in compact and detail in compact, compact
+    # The chat line gives the reason alone; the counts stay on the 🔄 line.
+    assert compact == LABEL_PHRASES.get(label, label)
     if label != "relay busy":
         assert "relay busy" not in line + compact
         assert "all subs at capacity" not in line

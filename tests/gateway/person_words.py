@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 #: settings, so a value they returned is not masked here.
 MASKS = frozenset({
     "mask_user_message_content", "row_content", "event_words", "spooled", "admitted",
-    "submitted", "client_words", "sent_history", "row_display", "steer_display_metadata", "_stored",
+    "submitted", "client_words", "client_request", "sent_history", "titled", "mask_title", "log_preview", "row_display", "steer_display_metadata", "_stored",
 })
 #: The mask's own questions: is the setting on, can the words hold a number.
 _MASK_ASKED = frozenset({"masking_on", "may_hold_card"})
@@ -53,6 +53,8 @@ TURN_WORDS = frozenset({
 GIVEN_WORDS = TURN_WORDS | {"prompt", "updates"}
 #: How many calls deep a value is followed into what the called functions return; one further down counts by its arguments.
 DEPTH = 3
+#: ... each with the place of what it writes; a call may name it too.
+_FILE_WORDS = ("data", "content", "text", "lines", "payload", "obj")
 _FILE_WRITERS = {"atomic_json_write": 1, "_atomic_write_json": 1, "atomic_write_text": 1, "write_text": 0, "write_bytes": 0,
                  "writelines": 0}
 _HTTP = frozenset({"post", "put", "patch", "request", "send_json", "send_str"})
@@ -591,6 +593,8 @@ class Source:
             yield f"sql {name}", call.args[1]
         if name in _FILE_WRITERS and len(call.args) > _FILE_WRITERS[name]:
             yield name, call.args[_FILE_WRITERS[name]]
+        elif name in _FILE_WRITERS and (given := [keywords[one] for one in _FILE_WORDS if one in keywords]):
+            yield name, given[0]
         elif isinstance(base, ast.Name) and base.id in ("json", "os", "pickle") and name in ("dump", "write") and call.args:
             yield f"{base.id}.{name}", call.args[base.id == "os"]
         elif name == "write" and base is not None and call.args and getattr(base, "id", "") not in ("response", "resp"):

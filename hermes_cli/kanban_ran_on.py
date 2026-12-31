@@ -11,9 +11,8 @@ import sqlite3
 import time
 from typing import Optional
 
-from agent.error_classifier import FailoverReason
-from agent.fallback_notice import fallback_reason_text
 from agent.model_identity import model_identity
+from agent.route_reasons import UNEXPLAINED, failover_phrase
 from hermes_cli.kanban_db_graph import run_events
 from hermes_cli.kanban_worker_route import WORKER_ROUTE_SUBSTITUTED_EVENT, _model_key
 
@@ -21,10 +20,7 @@ from hermes_cli.kanban_worker_route import WORKER_ROUTE_SUBSTITUTED_EVENT, _mode
 def _why(payload: dict) -> str:
     """The recorded reason in words: ``cause`` when the event has one (``reason`` may then be raw error
     text, which is never shown)."""
-    try:
-        return fallback_reason_text(FailoverReason(payload.get("cause") or payload.get("reason")))
-    except ValueError:
-        return fallback_reason_text(None)
+    return failover_phrase(payload.get("cause") or payload.get("reason")) or UNEXPLAINED
 
 
 def _same_model(a: str, b: str) -> bool:

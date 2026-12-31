@@ -277,6 +277,22 @@ def test_the_event_names_the_error_behind_a_timer_cut(board):
     assert (payload["reason"], payload["cause"]) == ("pool_stalled", "rate_limit")
 
 
+def test_the_event_says_the_connection_was_never_made(board):
+    """The chat line says "could not connect"; the card's handback line must not say "connection dropped"."""
+    import httpx
+
+    from agent import fallback_events
+    from agent.error_classifier import FailoverReason
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    fallback_events.stash_api_error(agent, httpx.ConnectError("All connection attempts failed"), None)
+    assert _failover(agent, FailoverReason.timeout) is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["reason"], payload["cause"]) == ("timeout", "connect_failed")
+
+
 def test_a_delegated_childs_failover_is_not_the_workers(board):
     from agent.delegation_context import delegated_child_context
     from agent.error_classifier import FailoverReason

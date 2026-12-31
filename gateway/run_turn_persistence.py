@@ -677,12 +677,12 @@ class GatewayTurnPersistenceMixin:
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
         from gateway.response_filters import persisted_user_metadata_for_event
-        _event_meta = persisted_user_metadata_for_event(
-            event, runner, inbound_record._turn_words(prepared.message_text, _user_entry["content"]))
+        words = inbound_record.said_words(prepared.message_text, _user_entry["content"])
+        _event_meta = persisted_user_metadata_for_event(event, runner, words)
         if prepared.persistence_owner or _event_meta:
             _user_entry["display_metadata"] = {
                 **({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
-                **inbound_record.display_metadata(event, runner), **_event_meta}
+                **inbound_record.display_metadata(event, runner, words), **_event_meta}
         from agent.session_persistence import record_origin_parts
         from gateway import written
         from gateway.session_display import admission_display, display_words

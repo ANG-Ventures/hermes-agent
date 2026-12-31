@@ -131,10 +131,17 @@ def _kept_names(manifest, prompt):
     return [row_content(name, turn='\n\n'.join([prompt, *names])) for name in names]
 
 
-def is_committed(payload, expected):
-    """Whether an admission holds *expected*, as it was sent or as the member's profile masks it."""
-    from gateway.inbound_record import submitted
-    return payload == expected or payload == submitted(expected)
+def committed_as(payload, sent):
+    """Whether an admission holds what *sent()* works out, as it was sent or as the member's profile masks it. The setting
+    may have changed since the admission, so the other one is asked too. None: it does not; else whether it was masked."""
+    from gateway.inbound_record import masked_as, masking_on, submitted
+    now = masking_on()
+    for on in (now, not now):
+        with masked_as(on):
+            expected = sent()
+            if payload == expected or payload == submitted(expected):
+                return on
+    return None
 
 
 def submission_payload(rpc, prompt, attachments=None):
@@ -160,7 +167,8 @@ def bound_submission_payload(owner, *, room_id, member_id, prompt, attachments=N
     references = []
     if transferred is not None and [item for item, data in transferred] != manifest:
         raise AuthorityRefusal('permission_denied')
-    for index, (item, kept_name) in enumerate(zip(manifest, _kept_names(manifest, prompt))):
+    kept_names = _kept_names(manifest, prompt)
+    for index, (item, kept_name) in enumerate(zip(manifest, kept_names)):
         if transferred is None:
             with _room_attachments(owner) as store:
                 saved = store.read(room_id=room_id, attachment_id=item['attachment_id'],
@@ -187,7 +195,7 @@ def bound_submission_payload(owner, *, room_id, member_id, prompt, attachments=N
     from gateway.platforms.base import get_image_cache_dir
     import hashlib
     images, documents = [], []
-    for path, item in zip(paths, manifest):
+    for path, item, kept_name in zip(paths, manifest, kept_names):
         if item['mime'] not in _ATTACHMENT_MIMES:
             documents.append(path)
             continue
@@ -196,7 +204,7 @@ def bound_submission_payload(owner, *, room_id, member_id, prompt, attachments=N
         data = Path(path).read_bytes()
         staging = get_image_cache_dir().resolve()
         staging.mkdir(parents=True, exist_ok=True)
-        target = staging / (hashlib.sha256(data).hexdigest() + Path(item['name']).suffix)
+        target = staging / (hashlib.sha256(data).hexdigest() + Path(kept_name).suffix)
         if target.exists():
             if target.is_symlink() or target.read_bytes() != data:
                 raise AuthorityRefusal('storage_unavailable')
@@ -238,7 +246,7 @@ def _attested_inputs(prompt, attachments, digests):
     root = _media_root()
     inputs = []
     for item, digest, kept_name in zip(manifest, digests, _kept_names(manifest, prompt)):
-        name = digest + Path(item['name']).suffix if item['mime'] in _ATTACHMENT_MIMES else kept_name
+        name = digest + Path(kept_name).suffix if item['mime'] in _ATTACHMENT_MIMES else kept_name
         inputs.append((item, {'path': str(root / digest / name), 'sha256': digest, 'size': item['size']}))
     return inputs
 

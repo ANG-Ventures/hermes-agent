@@ -38,6 +38,8 @@ from typing import Any, List, Optional, Tuple
 
 from agent.i18n import t
 from gateway import inbound_record, inbox_log
+from gateway.platforms.helpers import note_inbound_settled
+from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
 
 logger = logging.getLogger(__name__)
@@ -173,7 +175,7 @@ def clear_steer_place(runner: Any, key: Optional[str], adapter: Any, generation:
 
 
 def preview(event: Any) -> str:
-    text = " ".join(str(getattr(event, "text", "") or "").split())
+    text = " ".join(str(inbound_record.row_content(getattr(event, "text", "") or "")).split())   # before the cut
     tag = ""
     if getattr(event, "media_urls", None):
         tag = " [image]" if not text else " [+attachment]"
@@ -203,6 +205,21 @@ def log_items(runner: Any, op: str, key: str, items: Any, *, with_preview: bool 
                         op, key, pos, getattr(e, "message_id", None), kind, text)
     except Exception:
         logger.debug("queue_mgmt item log failed for %s (%s)", key, op, exc_info=True)
+
+
+def drop_items(runner: Any, op: str, key: str, items: Any) -> None:
+    """``log_items`` for items dropped on purpose (``/new``, ``/queue clear``, ``/queue rm``): no turn will run
+    them and no transcript row will say so, so their adapter is told they are settled. An unread steer names the
+    messages it was joined from only in its text. Never raises."""
+    items = list(items or ())
+    log_items(runner, op, key, items)
+    for event in items:
+        try:
+            if getattr(event, "message_id", None) is None and (steered := steer_origin_ids(getattr(event, "text", None))):
+                event.merged_message_ids = tuple(steered)
+            note_inbound_settled(runner._delivery_adapter_for(getattr(event, "source", None)), event)
+        except Exception:
+            logger.debug("queue_mgmt settle failed for %s (%s)", key, op, exc_info=True)
 
 
 def held_list(runner: Any, key: str) -> Optional[list[Any]]:
@@ -294,7 +311,7 @@ def hold_leftover_steer(runner: Any, key: str, event: Any, *, generation: Any = 
         state = runner._session_state(key)
         reset_gen = int(getattr(state.persistent, "user_reset_generation", 0) or 0)
         if generation is not None and reset_gen and reset_gen >= int(generation):
-            log_items(runner, "reset_drop", key, [event])
+            drop_items(runner, "reset_drop", key, [event])
             if key in runner.__dict__.get("_queue_reset_pending", ()):
                 note_reset_drop(runner, key, 1)
             else:
@@ -589,7 +606,7 @@ def _manage_chat(runner, authority, op, key, by, adapter):
         dropped = [e for e in local if not is_system_event(runner, e)]
         if dropped and not _write_store(runner, key, adapter, which, kept):
             return t('gateway.queue.unavailable')
-        log_items(runner, 'clear', key, dropped)
+        drop_items(runner, 'clear', key, dropped)
         count = len(targets) + len(dropped)
         if not count:
             return t('gateway.queue.empty')
@@ -685,7 +702,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         if not _write_store(runner, key, adapter, which, kept):
             return t("gateway.queue.unavailable")
         logger.info("queue_mgmt op=clear session=%s store=%s depth_before=%d depth_after=%d", key, which, before, len(kept))
-        log_items(runner, "clear", key, [e for e in items if not is_system_event(runner, e)])
+        drop_items(runner, "clear", key, [e for e in items if not is_system_event(runner, e)])
         if not dropped:
             return t("gateway.queue.empty")
         return t("gateway.queue.cleared_one" if dropped == 1 else "gateway.queue.cleared_other", count=dropped)
@@ -700,7 +717,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         if not _write_store(runner, key, adapter, which, items):
             return t("gateway.queue.unavailable")
         logger.info("queue_mgmt op=rm session=%s store=%s depth_before=%d depth_after=%d", key, which, before, len(items))
-        log_items(runner, "rm", key, [removed])
+        drop_items(runner, "rm", key, [removed])
         return t("gateway.queue.removed", index=idx, preview=preview(removed))
     if op.kind == "edit":
         if not op.text:
@@ -1048,7 +1065,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
         users_overflow = [e for e in overflow if not is_system_event(runner, e)]
         if reason in USER_RESET_REASONS:   # a kept mid-turn setting is dropped by the clear: count it
             note_reset_drop(runner, key, len(held) + len(users_overflow) + len(state.conversation.deferred_settings))
-            log_items(runner, "reset_drop", key, held + users_overflow)
+            drop_items(runner, "reset_drop", key, held + users_overflow)
             try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
                 state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
                 runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)

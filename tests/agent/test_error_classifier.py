@@ -868,13 +868,11 @@ class TestClassifyApiError:
         assert result.reason == FailoverReason.endpoint_not_found
 
     def test_endpoint_not_found_announce_is_not_model_unavailable(self):
-        from agent.fallback_notice import _FALLBACK_REASON_LABELS, fallback_reason_text
+        from agent.fallback_notice import fallback_reason_text
 
-        # Upstream re-keyed the label table by enum member (2026-10-01 sync); the contract is
-        # the text: an endpoint miss blames the base_url, never the model.
-        label = _FALLBACK_REASON_LABELS[FailoverReason.endpoint_not_found]
-        assert "model" not in label and "base_url" in label
-        assert "model" not in fallback_reason_text(FailoverReason.endpoint_not_found)
+        # An endpoint miss blames the base URL, never the model.
+        label = fallback_reason_text(FailoverReason.endpoint_not_found)
+        assert "model" not in label and "base URL" in label
 
     # ── Provider policy-block (OpenRouter privacy/guardrail) ──
 

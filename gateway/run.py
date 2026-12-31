@@ -7853,8 +7853,8 @@ class GatewayRunner(
             ids = list(getattr(event, "_constituent_message_ids", None) or [])
         except Exception:
             return
-        if len(ids) < 2:
-            return  # single-message turn — the turn row already carries its id
+        if len(ids) < 2 or getattr(getattr(event, "source", None), "platform", None) == Platform.DISCORD:
+            return  # one message: the turn row carries its id. Discord: its adapter records a batch itself (a row here, before the turn ran, lost the batch to a kill)
         first = str(getattr(event, "message_id", "")) if getattr(event, "message_id", None) is not None else None
         session_id = getattr(session_entry, "session_id", None)
         if session_id is None:

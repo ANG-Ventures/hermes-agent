@@ -14,6 +14,7 @@ import logging
 import os
 
 from gateway import inbound_record, written
+from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
@@ -305,6 +306,9 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         envelope['reauthorize'] = 'roles'
     if provenance is not None:
         envelope['provenance'] = provenance
+    if reply_is_private(runner._adapter_for_source(event.source), event):
+        # Its reply lane dies with this process: boot recovery must not answer it in the channel.
+        envelope['reply_private'] = True
     # Omit new defaults so an identical retry of an older text admission retains
     # its fingerprint. Explicit context (including an empty skill list) is exact.
     envelope['event'].update({name: deepcopy(getattr(event, name)) for name in _CONTEXT_FIELDS

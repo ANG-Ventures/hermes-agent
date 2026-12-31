@@ -161,13 +161,13 @@ def test_seat_names_off_renders_a_sub():
 
 def test_head_label_override_only_for_relay_sourced_transients():
     assert fp.head_label_override({"trigger_class": "conn", "class_source": "relay_header"}) == \
-        "connection issue"
+        "connection dropped"
     assert fp.head_label_override({"trigger_class": "pool_pressure",
                                    "relay_synthetic": 1}) == "relay unavailable"
     assert fp.head_label_override({"trigger_class": "conn", "class_source": "text"}) is None
     # t_d6227140: a relay quota refusal is labelled by the quota, never "rate limit".
     assert fp.head_label_override({"trigger_class": "quota_seat",
-                                   "class_source": "relay_header"}) == "seat quota"
+                                   "class_source": "relay_header"}) == "seat out of quota"
     assert fp.head_label_override({"trigger_class": "quota_seat",
                                    "class_source": "text"}) is None
 
@@ -179,7 +179,7 @@ def test_recovery_rider_fields(branch):
            "dwell_s": 18 * 60, "dwell_turns": 7, "from_model": "claude-opus-5-5",
            "trigger_class": "quota_seat"}
     r = fp.format_recovery_rider(row)
-    assert "sub-vps-6" in r and "expected" in r and "after 18m / 7 turns on Opus" in r
+    assert "sub-vps-6" in r and "saved context" in r and "after 18m / 7 turns on Opus" in r
     marker = {"warm_seat": "primary eligible", "fallback_cold": "fallback idle 64m",
               "compaction": "compaction", "fallback_failed": "fallback failed"}[branch]
     assert marker in r
@@ -285,7 +285,7 @@ def test_recovery_rider_no_seat_clause_on_plain_provider():
     r = fp.format_recovery_rider(_kimi_recovery_row())
     assert "sub" not in r and "?" not in r
     assert r == ("compaction rewrote the prefix; both caches cold, one full cache write "
-                 "(expected cold), after 30m / 2 turns on Opus")
+                 "(saved context must be read again), after 30m / 2 turns on Opus")
 
 
 @pytest.mark.parametrize("prov", ["openai-codex", "openrouter", "xai-oauth", "gemini-bridge"])
