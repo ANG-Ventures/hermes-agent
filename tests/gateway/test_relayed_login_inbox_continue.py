@@ -121,7 +121,7 @@ async def _gateway(monkeypatch):
             pytest.fail(f'the gateway refused the relayed socket: {sent}')
         raise OSError('the fixture gateway keeps no socket open')
     monkeypatch.setattr('websockets.asyncio.client.connect', dial)
-    return SimpleNamespace(authority=authority, owner=owner, admitted=admitted, home=home)
+    return SimpleNamespace(authority=authority, owner=owner, admitted=admitted, home=home, tickets=runner.session_ticket_store)
 
 
 async def _relayed_connection(rig, identity):
@@ -260,6 +260,20 @@ def test_the_mark_is_minted_only_for_an_interactive_dashboard_sign_in(tmp_path):
     assert 'via' not in grant(mint())
     for refused in (mint(via='desktop'), mint(via=True), mint(via=None), mint('native-http', via='dashboard-login')):
         assert refused['ok'] is False, refused
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_older_than_the_backends_mark_still_mints_a_plain_ticket(monkeypatch):
+    """``_session_ticket`` asks again without the ``via`` an older gateway refuses, so its caller still attaches."""
+    from hermes_cli import gateway_client, web_server_session_relay as relay_mod
+    rig = await _gateway(monkeypatch)
+    try:
+        monkeypatch.setattr('gateway.runtime_bootstrap.TICKET_VIAS', ('dashboard-login',))  # what it knew before
+        ticket = gateway_client._session_ticket(rig.home, relay_mod._resolve_gateway(rig.home).endpoint,
+                                                via='backend-forward')
+        assert 'via' not in rig.tickets.redeem(ticket, profile_id=None, purpose='interactive')
+    finally:
+        close_stores_under(rig.authority.persistence.scope.profile_dir)
 
 
 @pytest.mark.asyncio
