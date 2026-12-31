@@ -53,6 +53,7 @@ CRON_DIR = "cron"
 JOBS_REL = f"{CRON_DIR}/{JOBS_NAME}"
 DB_REL = f"{CRON_DIR}/{DB_NAME}"
 PAIR_NAMES = (JOBS_NAME, DB_NAME)
+IMPORT_NAMES = (*PAIR_NAMES, _rs.RUNTIME_MIRROR_NAME)
 _DB_SIDECARS = ("-wal", "-shm", "-journal")
 # Keys of a jobs.json payload that describe a specific database (pending generation id, mirror
 # seq/epoch). A json-only restore drops them: the database they describe is not restored with it.
@@ -82,6 +83,11 @@ def pair_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     if home == () or (len(home) == 2 and home[0] == "profiles"):
         return home
     return None
+
+
+def import_home(parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    """``pair_home``, for an archive member ``restore_members`` takes: the runtime mirror of a store too."""
+    return pair_home((*parts[:-1], JOBS_NAME) if parts[-1:] == (_rs.RUNTIME_MIRROR_NAME,) else parts)
 
 
 @contextlib.contextmanager
@@ -640,24 +646,46 @@ def _live_retirements(home: Path) -> Dict[str, List[tuple]]:
         raise PairRefused(f"could not read the cron store in {live}: {exc}; nothing restored") from exc
 
 
+def _adopt_staged_mirror(stage: Path) -> None:
+    """Move what only the runtime mirror of the staged home *stage* has into its database, and drop the mirror."""
+    from cron import jobs as cj
+
+    staged = stage / CRON_DIR
+    _sound_source_db(staged / DB_NAME)  # before a write makes an empty file a valid store
+    try:
+        with lock(stage, read_only=True):
+            _save_missing_history(cj, staged)
+    except sqlite3.Error as exc:
+        raise PairRefused(f"could not read the {DB_NAME} to restore: {exc}; live store unchanged") from exc
+    finally:
+        _rs.release_anchor(staged)
+    (staged / _rs.RUNTIME_MIRROR_NAME).unlink()
+
+
 def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                     prepare: Optional[Callable[[Path], None]] = None) -> List[str]:
-    """``hermes import``: restore a pair given as archive members. *members* maps ``jobs.json`` /
-    ``runtime_state.db`` to a callable returning a readable binary stream. Sidecars are never
-    passed (an archived -wal describes another image). Staged privately, then ``restore``.
+    """``hermes import``: restore a pair given as archive members. *members* maps ``IMPORT_NAMES``
+    to a callable returning a readable binary stream. Sidecars are never passed (an archived -wal describes
+    another image). Staged privately, then ``restore``.
     *prepare*, when given, edits the staged store first (its argument is the staged HOME, the pair
     is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there. It sees the
-    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here."""
+    retirements and clears *home* has, which ``restore`` keeps: they decide which jobs can run here.
+    The runtime mirror only gives the archived jobs without a row theirs, as a load of the source would; it is not
+    installed: it names the source's other jobs, and with records on a load here would refuse those."""
+    if set(members) == {_rs.RUNTIME_MIRROR_NAME}:
+        return []
     with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
         staged = Path(tmp) / CRON_DIR
         staged.mkdir(mode=0o700)
-        for name in (JOBS_NAME, DB_NAME):
+        for name in IMPORT_NAMES:
             opener = members.get(name)
             if opener is None:
                 continue
             fd = os.open(str(staged / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with opener() as src, os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
+        if _rs.RUNTIME_MIRROR_NAME in members:
+            _adopt_staged_mirror(Path(tmp))
         if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
             if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
                 kept = _live_retirements(home)
