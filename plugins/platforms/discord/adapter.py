@@ -6095,7 +6095,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if is_thread:
             parent_chat_id = self._get_parent_channel_id(channel)
         effective_channel = channel
-        chat_type = "thread" if is_thread else "group"
+        chat_type = self._session_chat_type(channel)  # a DM's session is not a group's: its steered rows live there
         guild = getattr(msg, "guild", None) or getattr(channel, "guild", None)
         author = getattr(msg, "author", None)
         source = self.build_source(

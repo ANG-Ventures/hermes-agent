@@ -404,6 +404,41 @@ async def test_a_message_merged_into_one_that_waited_is_finished_with_it(home):
     assert _texts(adapter)[2:] == [] and state.open_chats()[2] == []
 
 
+@pytest.mark.asyncio
+async def test_a_dm_steered_into_a_running_turn_is_not_run_again(home):
+    """Typed while a turn ran, it was steered into that turn: its row has no message id column, only the steer
+    header. The sweep looked for it in a group session a DM does not have and ran it again (1 of 1; main too)."""
+    from datetime import datetime
+
+    from agent.prompt_builder import steer_user_row
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionEntry, SessionSource
+    from tests.fixtures.storage_seed import seed_session
+
+    adapter, store, db = _build_adapter_with_store(home)
+    dm = _Chat(987161, dm_with=PERSON)
+    source = adapter.build_source(chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), user_name="alice")
+    key = store._generate_session_key(source)
+    seed_session(db, "sess-dm", "discord")
+    store._entries[key] = SessionEntry(session_key=key, session_id="sess-dm", created_at=datetime.now(),
+                                       updated_at=datetime.now(), origin=source)
+    _admits(adapter)
+    steered = dm.say(_id(600), "and one more thing")
+    await adapter._heard_message(steered)
+    event = MessageEvent(text=steered.content, message_id=str(steered.id), source=SessionSource(
+        platform=Platform.DISCORD, chat_id=str(dm.id), chat_type="dm", user_id=str(PERSON.id), message_id=str(steered.id)))
+    row = steer_user_row(GatewayRunner(config=GatewayConfig())._steer_text_with_origin(steered.content, event), agent=None)
+    append_row(db, "sess-dm", role="user", content=row["content"], display_kind=row["display_kind"])
+    _restarted(adapter)
+    _client(adapter, [], dms=[dm])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["and one more thing"], "given once, when it was heard"
+
+
 def _dealt_with_live(adapter, chat):
     """A command and a typed answer intake consumed, both heard live in ``chat``: neither leaves a transcript row."""
     command, answer = chat.say(_id(40), "/new"), chat.say(_id(30), "TYPEDANSWER the blue one")
