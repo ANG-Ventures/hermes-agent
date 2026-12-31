@@ -158,7 +158,7 @@ def settle_deletes(holder, session_ids: Iterable[str]) -> None:
         "DELETE FROM state_meta WHERE key=?", [(key,) for key, owed in _owed(holder, conn) if told.issuperset(owed.session_ids)]))
 
 
-def while_gone(holder, session_ids: Sequence[str], remove: Callable[[list[str]], None]) -> None:
+def while_gone(holder, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
     """Call *remove* with those of *session_ids* that no session has, inside the write that looked: an id can be used
     again, and no session can take one while *remove* deletes the files that carry it."""
     ids = list(session_ids)

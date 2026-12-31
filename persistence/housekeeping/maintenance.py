@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, fields
 from datetime import timedelta
-from typing import Any, Collection, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Collection, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..conversation.messages import TranscriptRow
 from ..core.identity import JsonValue, SessionId

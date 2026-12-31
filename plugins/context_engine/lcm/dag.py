@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .moved_rows import MovedRows, moved_rows
+from .moved_rows import MovedRows, delete_in_steps, moved_rows
 from .sqlite_util import guard_connection
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -295,14 +295,17 @@ class SummaryDAG:
     # -- Whose file this is ---------------------------------------------------
 
     def note_home(self, hermes_home: str) -> None:
-        """Every engine names its home before it writes a message, so ``other_homes`` misses none."""
+        """Every engine names its home before it writes a message, so ``other_homes`` misses none. "" notes nothing: a
+        script's engine has no home, and one that only deletes is no user of the file."""
         home, path = os.path.realpath(hermes_home), os.path.realpath(self.db_path)
-        if not os.path.exists(path):  # an in-memory database has no second home
+        if not hermes_home or not os.path.exists(path):  # an in-memory database has no second home
             return
         with self._db_lock:
-            if not self._conn.execute("SELECT 1 FROM lcm_homes WHERE home = ? AND store_path = ?", (home, path)).fetchone():
-                self._conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES(?, ?)", (home, path))
-                self._conn.commit()
+            conn = self._conn
+            assert conn is not None
+            if not conn.execute("SELECT 1 FROM lcm_homes WHERE home = ? AND store_path = ?", (home, path)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES(?, ?)", (home, path))
+                conn.commit()
 
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
@@ -1221,3 +1224,19 @@ class SummaryDAG:
             self.close()
         except Exception:
             pass
+
+
+def delete_messages_in_steps(engine, session_ids: set[str], budget_s: float, still_deleted) -> bool:
+    """Delete these chats' messages, in writes of about ``moved_rows.STEP_S`` -> whether none is left. One write held
+    the lock on ``lcm.db`` for over 4 s with 400,000 of them. Each write notes the ids it took, which is all that
+    ``command._delete_clean_candidates_atomically`` needs to know afterwards whose a summary is, also when it runs much later."""
+    conn = engine._store.connection
+
+    def delete_some(session_id: str, limit: int) -> int:
+        store_ids = [row[0] for row in conn.execute(
+            "SELECT store_id FROM messages WHERE session_id = ? ORDER BY store_id LIMIT ?", (session_id, limit))]
+        conn.execute("DELETE FROM messages WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps(store_ids),))
+        engine._archive_chunks_for_messages(store_ids, connection=conn)
+        SummaryDAG.note_deleted_messages(conn, store_ids)
+        return len(store_ids)
+    return delete_in_steps(conn, "messages", session_ids, budget_s, still_deleted, delete_some)

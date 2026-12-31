@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Optional
 
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE

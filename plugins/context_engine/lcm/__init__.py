@@ -355,7 +355,8 @@ def _is_own(store_path: Path, hermes_home: str) -> bool:
 
 
 def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_ids, budget_s: float, still_deleted) -> bool:
-    from .command import _delete_clean_candidates_atomically, _delete_messages_in_steps  # seconds of imports a home without LCM is spared
+    from .command import _delete_clean_candidates_atomically  # seconds of imports a home without LCM is spared
+    from .dag import delete_messages_in_steps
     from .engine import LCMEngine
     from .moved_rows import LOCK_WAIT_S, naming, wait_for_the_store
     from .sqlite_util import _temporary_sqlite_busy_timeout
@@ -367,6 +368,7 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
         engine = LCMEngine(config=config, hermes_home=hermes_home, stores_messages=False)
     try:
         conn = engine._store.connection
+        assert conn is not None
 
         def deleted_here(asked):
             """Asked under the write lock, which another home's first engine needs before it can store a message."""
@@ -384,7 +386,7 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
         with _temporary_sqlite_busy_timeout([conn], int(LOCK_WAIT_S * 1000)):
             with naming(store_path.name):
                 deleted_here(())
-                if not _delete_messages_in_steps(engine, session_ids, budget_s, deleted_here):
+                if not delete_messages_in_steps(engine, session_ids, budget_s, deleted_here):
                     return False
                 counts = _delete_clean_candidates_atomically(engine, session_ids, moved=moved, still_deleted=deleted_here)
                 logger.info("LCM forgot %d deleted session(s), with %d summary node(s)", len(session_ids), counts["nodes_deleted"])

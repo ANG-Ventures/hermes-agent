@@ -719,7 +719,7 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
     archive_dropped: bool = False, reject_active_turn_lease: bool = False) -> None:
     """Atomically replace a session's messages (/retry, /undo, /compress). DESTRUCTIVE by default (rows
     DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction) and keeps the
-    leading live rows *messages* repeats unchanged (``_unchanged_live_prefix``). Replaced rows leave the file in short writes.
+    leading live rows *messages* repeats unchanged (``kept_prefix``). Replaced rows leave the file in short writes.
     ``archive_dropped`` SOFT-archives live rows rewind-style: what rewind/edit/regenerate must use, since
     DELETE leaves nothing to recover. ``reject_active_turn_lease``: in-txn lease check for user rewrites.
 
@@ -751,6 +751,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     were set aside for ``drop_deleted_rows``. ``expected_active_ids`` pins the active set
     the replacement was computed from: a row committed since refuses (``RuntimeError``)."""
     from persistence.sqlite._state.errors import CompressionSessionClosedError
+    from persistence.sqlite.conversation._store.kept_prefix import stamp_kept_live_prefix, unchanged_live_prefix
     if reject_active_turn_lease:
         _check_transcript_write_guards(holder,
             conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True)
@@ -768,8 +769,8 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
         # Only the first len(messages)+1 live rows matter: the prefix to match plus the row whose
         # id anchors the archive UPDATE (which itself covers every later row via `id >= ?`).
         live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(messages) + 1)).fetchall()
-        same = len(messages) if archive_dropped else _unchanged_live_prefix(holder, conn, session_id, messages)
-        kept = _stamp_kept_live_prefix(holder, live, messages[:same])
+        same = len(messages) if archive_dropped else unchanged_live_prefix(holder, conn, session_id, messages)
+        kept = stamp_kept_live_prefix(live, messages[:same])
         kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
         if kept < len(live) and not archive_dropped:
             aside = set_rows_aside(conn, session_id, from_id=live[kept][0], active_only=True)
@@ -795,49 +796,6 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
     read back from the DB matches the row it came from."""
     return (role, _encode_content(_loaded_view_content(role, content)), tool_call_id,
             json.dumps(tool_calls) if tool_calls else None)
-
-
-#: Columns a message that does not say them (no key, or None) leaves as they are in the row it repeats; any other counts
-#: as emptied.
-_KEPT_UNLESS_SAID = frozenset({"timestamp", "token_count", "finish_reason", "platform_message_id", "observed", "message_uid",
-                               "tool_call_uids", "tool_call_uid"})
-#: Compared elsewhere (``_row_identity``) or derived from the others.
-_NOT_COMPARED = frozenset({"session_id", "role", "content", "tool_call_id", "tool_calls", "active", "display_identity"})
-
-
-def _unchanged_live_prefix(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]]) -> int:
-    """How many leading *messages* would write what the leading live rows hold beside their identity: a replacement can
-    change only the reasoning or the text sent to the model, and then its row has to be written."""
-    columns = [(at, name) for at, name in enumerate(_MESSAGE_WRITE_COLUMNS) if name not in _NOT_COMPARED]
-    rows = conn.execute(f"SELECT {', '.join(_MESSAGE_WRITE_COLUMNS)} FROM messages WHERE session_id = ? AND active = 1 "
-                        "ORDER BY id LIMIT ?", (session_id, len(messages)))
-    for same, (row, msg) in enumerate(zip(rows, messages)):
-        role = msg.get("role", "unknown")
-        written = _message_row_params(holder, session_id, role, msg, _parse_tool_calls(msg.get("tool_calls")),
-                                      _coerce_timestamp(msg.get("timestamp"), row["timestamp"]), keep_reasoning=role == "assistant")
-        if any(written[at] != row[at] and (written[at] or name not in _KEPT_UNLESS_SAID or msg.get(name) is not None) for at, name in columns):
-            return same
-    return len(messages)
-
-
-def _stamp_kept_live_prefix(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:
-    """Length of the in-order prefix of *messages* already present as the leading live rows; each
-    matched message gets its existing ``_row_id`` (and ``message_uid``) stamped, as a fresh insert would set them."""
-    kept = 0
-    for row, msg in zip(live, messages):
-        role = msg.get("role", "unknown")
-        # Cheap scalars first; the content compare pays decode/sanitize/encode on both sides.
-        if row[1] != role or row[3] != msg.get("tool_call_id"):
-            break
-        identity = _row_identity(role, msg.get("content"), msg.get("tool_call_id"),
-                                      _parse_tool_calls(msg.get("tool_calls")))
-        if identity != _row_identity(row[1], _decode_content(row[2]), row[3], _parse_tool_calls(row[4])):
-            break
-        msg["_row_id"] = row[0]
-        if row[5]:
-            msg[MESSAGE_UID] = row[5]
-        kept += 1
-    return kept
 
 
 def _loaded_view_content(role: str, content: Any) -> Any:

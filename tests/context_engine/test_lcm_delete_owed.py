@@ -15,7 +15,7 @@ from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine import lcm
-from plugins.context_engine.lcm import command, dag, moved_rows
+from plugins.context_engine.lcm import dag, moved_rows
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryDAG, SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
@@ -639,12 +639,12 @@ def test_a_delete_leaves_a_store_alone_that_another_home_uses_too(
 
 def test_a_home_that_starts_to_use_the_store_during_a_delete_keeps_its_messages(chats, monkeypatch, other_home):
     chats.say("a", "the walrus")
-    steps = command._delete_messages_in_steps
+    steps = dag.delete_messages_in_steps
 
     def after_the_other_started(*how):
         other_home()("the heron")
         return steps(*how)
-    monkeypatch.setattr(command, "_delete_messages_in_steps", after_the_other_started)
+    monkeypatch.setattr(dag, "delete_messages_in_steps", after_the_other_started)
     chats.delete("a")
     assert chats.rows("a") == 2 and "is also used by" in chats.text_left()
 
