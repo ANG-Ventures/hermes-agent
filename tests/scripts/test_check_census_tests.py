@@ -76,6 +76,68 @@ def test_the_push_hook_refuses_one_more_finding_in_a_test_main_has_red(tmp_path,
     assert added(red(many, ok=("a.py:reg_1", "a.py:reg_2")), red(many)) == []  # a registered name is no finding
 
 
+@pytest.mark.parametrize("check", [
+    "assert not found, f'new connect: {sorted(found.items())}'",  # test_untracked_board_connect_lint.py
+    "assert not found, 'new read:\\n  ' + '\\n  '.join(f'{a} {b} (x{n}, baseline x1)' for (a, b), n in found.items())",
+    "rows = [{'callee': f'{a}.{b}', 'count': n} for (a, b), n in found.items()]\n"
+    "    assert [{**row, 'count': 1} for row in rows] == rows",  # test_kanban_callsite_map.py
+], ids=["pairs", "times", "map"])
+def test_the_push_hook_refuses_one_more_call_at_a_site_main_has_red(tmp_path, check):
+    def red(*counts):
+        found = {(f"hermes_cli/mod_{i}.py", f"_open_{i}"): n for i, n in enumerate(counts)}
+        (tmp_path / "test_x.py").write_text(f"def test_a():\n    found = {found}\n    {check}\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(4, 3), red(3, 3)) == ["census"]
+    assert added(red(2, 4), red(3, 3)) == ["census"]  # one site's fix does not pay for another's call
+    assert added(red(3, 3), red(3, 3)) == added(red(2, 3), red(3, 3)) == []
+
+
+def test_one_site_does_not_pay_for_another_that_ends_in_the_same_words(tmp_path):
+    """test_no_sync_fs_walk_on_loop.py: ``read:.read_text`` stands before the count of every such site."""
+    def red(*counts):
+        lines = [f"a.py {site} -> read:.read_text (x{n}, baseline x1)" for site, n in zip(("watch", "send"), counts)]
+        (tmp_path / "test_x.py").write_text(f"def test_a():\n    assert False, '\\n  '.join({['new read:', *lines]})\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(4, 5), red(5, 4)) == ["census"]
+    assert added(red(5, 4), red(5, 4)) == added(red(4, 4), red(5, 4)) == []
+
+
+@pytest.mark.parametrize("stored, inherited, pushed, fixed", [
+    ((3, 1), (2, 1), (2, 2), (3, 1)),  # a call fewer in one function does not pay for one more in another
+    ((1, 0), (0, 0), (0, 1), (1, 0)),  # nor a row gone for a new row
+])
+def test_one_function_does_not_pay_for_another_that_calls_the_same(tmp_path, stored, inherited, pushed, fixed):
+    """test_kanban_callsite_map.py: the same callee stands under many functions of the map."""
+    def map_of(edit, diagnostics):
+        rows = {name: [{"kind": "store", "callee": "kanban_db.get_task", "count": n}] if n else []
+                for name, n in (("_cmd_diagnostics", diagnostics), ("_cmd_edit", edit))}
+        return {"surfaces": {"kanban.py": {"by_function": rows}}, "handlers": {"edit": "kanban._cmd_edit"}}
+
+    def red(live):
+        (tmp_path / "test_x.py").write_text(
+            f"def test_a():\n    stored = {map_of(*stored)}\n    assert stored == {map_of(*live)}, 'stale map'\n", encoding="utf-8")
+        return {"census": census.run_group(sys.executable, ("test_x.py::test_a",), tmp_path)}
+
+    added = _hook().added
+    assert added(red(pushed), red(inherited)) == ["census"]
+    assert added(red(inherited), red(inherited)) == added(red(fixed), red(inherited)) == added(red(inherited), red(pushed)) == []
+
+
+def test_one_call_is_only_the_name_and_a_huge_number_is_cut():
+    assert census._names("new: [(('a.py', 'f'), 1)]") == ["a.py", "f"]
+    assert len(census._names("new: [(('a.py', 'f'), 1700000000)]")) == census._MAX_CALLS + 1
+
+
+def test_a_line_number_is_not_a_count(tmp_path):
+    def red(line):
+        return {"census": _report(tmp_path, [f"a.py::f::set (line {line})", f"b.py:{line}"])}
+    assert _hook().added(red(40), red(12)) == []
+
+
 def test_no_interpreter_with_pytest_is_red_and_says_so(monkeypatch, capsys):
     monkeypatch.setattr(census, "test_python", lambda: None)
     assert census.main() == 1

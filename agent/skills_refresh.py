@@ -256,7 +256,8 @@ def drop_names() -> None:
     with _lock:
         for key, item in _kept.items():
             if key[0] == NAMES:
-                item.value, item.started = None, time.monotonic()  # a pass already running must not put it back
+                # A pass already running must not put it back, also one that has seen a newer write than the table had.
+                item.value, item.started, item.writes = None, time.monotonic(), _writes
 
 
 def refresh(*, everything: bool = True) -> None:
