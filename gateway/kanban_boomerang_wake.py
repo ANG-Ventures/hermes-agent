@@ -35,7 +35,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from gateway import kanban_wake_queue as wake_queue, wake_digest
+from gateway import kanban_wake_facts as wake_facts, kanban_wake_queue as wake_queue, wake_digest
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -182,8 +182,8 @@ class BoomerangWakeState:
 
     def _read_archive(self, *, shared: bool = False) -> dict:
         """key -> archived record; later lines win, a torn line (crash mid-append) is skipped. The records are the
-        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the cached ones."""
-        try:  # a wake tick reads the state a dozen times; the archive changes only when a claim ends
+        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the ones all states share."""
+        try:
             self._archived = read_keyed_jsonl(self.archive_path, "key")
         except (OSError, ValueError):
             self._archived = {}
@@ -205,21 +205,7 @@ class BoomerangWakeState:
         return {**data, "claims": hot}, cold
 
     def _append_archive(self, records: list) -> None:
-        """Append ``records`` as JSON lines, fsynced. A torn tail (crash mid-append) is closed with a
-        newline first, so a new record never joins the fragment (Prism e9d482d1e7d6 / 12cc7535efb9)."""
-        if not records:
-            return
-        payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
-        self.archive_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.archive_path, "a+b") as fh:
-            fh.seek(0, os.SEEK_END)
-            if fh.tell():
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    payload = b"\n" + payload
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
+        wake_queue.append_records(self.archive_path, records)
 
     def _atomic_write(self, path: Path, blob: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2598,7 +2584,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 delivery_parts.append(PART_LINE)
             continue
         ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
-                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+                                        turn_failure=failures.get(PART_TURN))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
             return sent
@@ -2967,6 +2953,7 @@ async def post_line(runner: Any, entry: dict, text: str) -> bool:
             err = str(getattr(res, "error", None) or res)
             failure["permanent"] = _permanent_send_error(err, getattr(res, "error_kind", None))
             raise RuntimeError(f"send not confirmed: {err}")
+        logger.info("kanban boomerang-wake: line for %s posted: %s", entry.get("task_id"), wake_queue.line_kind(text))
         return True
     except Exception as exc:
         failure["error"] = str(exc)[:300]
@@ -3300,9 +3287,9 @@ def _hook_pass_off() -> Optional[Path]:
 
 
 class WakeHookRefused(Exception):
-    def __init__(self, line: str):
+    def __init__(self, line: str, approval: bool = False):
         super().__init__(line)
-        self.line = line
+        self.line, self.approval = line, approval   # approval: a human's yes was needed and not given
 
 
 def _card_status(entry: dict) -> str:
@@ -3402,9 +3389,8 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
-        if busy_s is not None:   # t_71436b28: posted instead once the turn part is accepted (_deliver_one)
-            handback[1]["delivered_line"] = (f"boomerang-wake {entry['task_id']}: no helper ran (this session was busy "
-                                             f"for {busy_s:.0f} s); {wake_queue.HANDED_OVER} here instead")
+        if busy_s is not None:
+            handback[1].update(wake_queue.busy_lines(entry["task_id"], busy_s))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
@@ -3468,7 +3454,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     runs an operator override off it, and never the parent's own model."""
     from run_agent import AIAgent
     from gateway.channel_pin import fallback_chain_for_source
-    from gateway.kanban_wake_child_route import NoColdLane, cold_route
+    from gateway.kanban_wake_child_route import NoColdLane, cold_route, session_of, wake_lane
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
     # Fail closed on an unreadable provider_routing: building the parent anyway would send the
@@ -3481,7 +3467,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_provider, refusal = runtime.get("provider"), None
+    home_route, refusal = (wake_lane(session_of(model, runtime)), model), None   # the lane an override is read against, its model
     chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
@@ -3496,7 +3482,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
-    agent._wake_home_provider = home_provider   # the lane an override's bare model is read against
+    agent._wake_home_provider, agent._wake_home_model = home_route  # ty: ignore[missing-attribute]
     agent._cold_refusal = refusal
     return agent
 
@@ -3649,7 +3635,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
 
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
-    from gateway.kanban_wake_child_route import delegate_kwargs, ran_on, route_name
+    from gateway.kanban_wake_child_route import child_text, delegate_kwargs, ran_on, route_name
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3658,10 +3644,11 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
-    fresh = {"context": FRESH_BRIEF} if mode != "fork" else {}
+    fresh = {"context": wake_facts.FRESH_BRIEF if wake_facts.has_facts(goal) else FRESH_BRIEF} if mode != "fork" else {}
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
     from agent.agent_runtime_helpers import _pre_tool_block_message
+    from hermes_cli.plugins import ApprovalRefused
 
     seen = {"goal": goal, **(fresh or {"inherit_context": True, "inherit_mode": "fork"})}
     off = _hook_pass_off()
@@ -3670,7 +3657,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     else:
         block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
         if block is not None:
-            raise WakeHookRefused(str(block))
+            raise WakeHookRefused(str(block), isinstance(block, ApprovalRefused))
     token, refusal = DETACHED_FROM_PARENT_TURN.set(parent), []
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
@@ -3700,7 +3687,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # t_c4e82186: the provider's safety filter refused the child; nothing here rewords
         # it or falls back on its own, and the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
-    return str(res.get("status") or "failed"), str(res.get("summary") or res.get("error") or "")
+    return str(res.get("status") or "failed"), child_text(res)
 
 
 def _refused_reason(entry: dict, status: str) -> str:
@@ -3783,14 +3770,35 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: An
 async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState, parent: Any, mode: str,
                              goal: Optional[str] = None) -> tuple:
     """One child run on a worker thread, its session id noted on the claim while it runs. None starts once
-    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a). ``goal``: default build_goal."""
+    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a). ``goal``: default build_goal, with the
+    gateway's own reads when they are on (t_a4c738df)."""
+    def on_thread(func: Any, *args: Any) -> Any:
+        return asyncio.get_running_loop().run_in_executor(_CHILD_THREADS, contextvars.copy_context().run, func, *args)
+
+    def started(text: str) -> Any:
+        return wake_queue.recorded(entry, state, on_thread(wake_queue.unless_stopped, entry, state, run_child, parent, text, mode))
+
     if _shutdown_reason(runner):
         return "interrupted", _shutdown_reason(runner)
+    plain = goal or build_goal(entry)
+    brief = plain if goal else await on_thread(wake_facts.add_facts, entry, plain)
+    if brief != plain:   # the reads took seconds: a stop or a cancel in them starts no child
+        live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
+        if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
+            return "interrupted", "claim closed before the child started"
+        if _shutdown_reason(runner):
+            return "interrupted", _shutdown_reason(runner)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
-        return await wake_queue.recorded(entry, state, asyncio.get_running_loop().run_in_executor(
-            _CHILD_THREADS, contextvars.copy_context().run, wake_queue.unless_stopped, entry, state, run_child,
-            parent, goal or build_goal(entry), mode))
+        try:
+            return await started(brief)
+        except WakeHookRefused as exc:
+            if brief == plain or exc.approval:   # a refused approval is final: no second start without the text it was asked for
+                raise
+            # A hook judges the whole brief, so a card's own text can get it vetoed. The plain one is judged anew.
+            logger.warning("kanban boomerang-wake: %s brief with facts refused (%s); starting on the plain one",
+                           entry.get("task_id"), _first_line(exc.line, 160))
+            return await started(plain)
     except wake_queue.WakeStopped:
         return await wake_queue.stopped(runner, entry, state, retry=goal is not None)
     finally:
@@ -4034,7 +4042,7 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     out: dict = {}
     notes = []
     label = _wcr.shown(entry["wake_model"]) if entry.get("wake_model") else "config"
-    lane = getattr(parent, "_wake_home_provider", None) or getattr(parent, "provider", None)
+    lane = getattr(parent, "_wake_home_provider", None) or _wcr.wake_lane(parent)
     bad = None
     try:
         value, source = _wcr.requested(entry.get("wake_model"), sids)

@@ -138,13 +138,14 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
 
 
 def closed_card_news(kind: Any, payload: Any) -> bool:
-    """t_28b3f37c: main-train's owner notice (hermes-home main_train.Kanban._boomerang through
-    card_mechanical_wake.emit) tells the session behind a merged PR that the PR turned main red. The
-    card it names is usually closed already, so a done/archived status does not make it stale."""
+    """A mechanical wake its sender meant for a closed card too, so a done/archived status does not make it stale.
+    hermes-home wake_request writes the sender's ``closed_ok`` into the event (t_90bd3c58). main-train's owner notice
+    (main_train.Kanban._boomerang, t_28b3f37c) calls card_mechanical_wake.emit itself and is known by its episode."""
     p = payload if isinstance(payload, dict) else {}
     return (kind == "mechanical_wake" and p.get("by") == "card-mechanical-wake"
-            and p.get("source") == "main-train"
-            and str(p.get("episode") or "").startswith("main-train-owner:"))
+            and (p.get("closed_ok") is True
+                 or (p.get("source") == "main-train"
+                     and str(p.get("episode") or "").startswith("main-train-owner:"))))
 
 
 def is_stale(status: Optional[str], kind: str, payload: Any = None) -> bool:

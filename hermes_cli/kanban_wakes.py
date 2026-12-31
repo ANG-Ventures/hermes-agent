@@ -355,7 +355,7 @@ def _import_pending(conn, *, row, profile):
 _BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
 
 
-def _boom_read(conn, *, profile, event=None, events=None):
+def _boom_read(conn, *, profile, closed=None, events=None):
     if events is not None:   # the comparison of shadow: one detail or None for each event asked for
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_shadow'").fetchone():
             return [None] * len(events)
@@ -368,12 +368,17 @@ def _boom_read(conn, *, profile, event=None, events=None):
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
     if not marker:
         return None
-    # A closed claim can be recorded beside a delivery that somebody else settled: by event, the holder is not asked.
-    where = ("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?" if event else
-             _BOOM_HOT)
-    rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE "
-                        + where + " AND json_extract(detail,'$.gateway_profile')=?", (*(event or ()), profile))
-    return [json.loads(marker[0] or '[]') if marker else [], [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in rows]]
+
+    def rows(where, *args):
+        return [[wid, gen, n, json.loads(detail)] for wid, gen, n, detail in conn.execute(
+            "SELECT id,gen,attempts,detail FROM owed_wakes WHERE " + where
+            + " AND json_extract(detail,'$.gateway_profile')=?", (*args, profile))]
+
+    if closed is not None:   # the rows of each of these events
+        # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
+        return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
+                for key in closed]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT)]
 
 
 def _boom_hot(conn, profile):
