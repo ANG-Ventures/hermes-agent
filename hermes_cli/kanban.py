@@ -61,7 +61,7 @@ from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -3497,6 +3497,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
     return 0
 
 
+@ask_once()     # the label's check and the comment's proof ask the same
 def _cmd_comment(args: argparse.Namespace) -> int:
     """Append a comment, attributed to the session that invoked this CLI.
 

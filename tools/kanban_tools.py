@@ -22,7 +22,7 @@ from agent import execution
 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import harness_of, inherited_card, safe_comment_provenance, verified_profile_author
+from hermes_cli.kanban_identity import ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -1515,6 +1515,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
 
 
 @_kanban_handler("kanban_comment")
+@ask_once()     # the label's check and the comment's proof ask the same
 def _handle_comment(args: dict, **kw) -> str:
     """Append a comment to a task's thread."""
     _reject_delegated_child_mutation("kanban_comment")

@@ -444,6 +444,27 @@ def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
     assert last(c)[1] == (None if mode == 'off' else 'gateway')
 
 
+@pytest.mark.parametrize('surface', ['tool', 'cli'])
+def test_label_check_and_proof_share_one_look(tmp_path, monkeypatch, surface):
+    from tools import kanban_tools
+    from hermes_cli import kanban
+    rec.switch(rec.isolate(tmp_path, monkeypatch), actors='shadow')
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    kb.init_db()
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='comment test')
+        seen = []
+        monkeypatch.setattr(ident, '_ancestry', lambda: seen.append('worker') or [])
+        monkeypatch.setattr(ident, '_operator_gateway_pids', lambda name: seen.append('gateway') or frozenset())
+        if surface == 'tool':
+            assert json.loads(kanban_tools._handle_comment({'task_id': tid, 'body': 'note'}))['ok']
+        else:
+            assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
+        assert last(c)[:2] == ('unverified:default', 'none')
+    assert seen == ['worker', 'gateway']
+
+
 @pytest.mark.parametrize('verb', ['unblock', 'triage', 'send back'])
 def test_a_verb_that_comments_looks_before_the_write_lock(board, looks, verb):
     c, _ = board
