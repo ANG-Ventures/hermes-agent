@@ -297,12 +297,20 @@ def _refused_now(conn: sqlite3.Connection, transport: Any, card: str, field: str
 
 
 def _comment_waits(conn: sqlite3.Connection, transport: Any, card: str) -> bool:
-    """A comment of ``card`` is not in Linear and the send filter does not withhold it. The filter is asked now: the flush
-    stops at a refused card text, so nothing is recorded yet about a comment newer than it."""
-    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
-    return any(kind == "comment" and not comment_withheld(conn, key, transport.real_text)
-               and not transport.refused_texts(kind, key, cap._state(conn, kind, key) or {}, True)
-               for kind, key, _ in lo.unconfirmed(conn, card))
+    """A comment of ``card`` is not in Linear and the send filter does not withhold it. The filter is asked now, in the
+    masked form a send would make: the flush stops at a refused card text, so it recorded nothing of a newer comment."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_secret_release as sr
+    masks = transport.masking and not sr.native_bound(conn, card)
+    for kind, key, _ in lo.unconfirmed(conn, card):
+        if kind != "comment" or comment_withheld(conn, key, transport.real_text):
+            continue
+        state = cap._state(conn, kind, key) or {}
+        if masks:
+            state = {**state, "body": km.coming(conn, kind, key, "comment", state.get("body"))}
+        if not transport.refused_texts(kind, key, state, True):
+            return True
+    return False
 
 
 def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
