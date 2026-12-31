@@ -7,7 +7,7 @@ there whole or not at all.
 
 A claim beside the mark (``COPY_CLAIM_PREFIX``) says until when the rows are being written; each step renews it. Once it
 has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out. The claim
-also names the parent: when that is deleted meanwhile, its rows go after the copy has ended.
+also names the parent: when that is deleted or loses messages meanwhile, those rows go after the copy has ended.
 """
 
 from __future__ import annotations
