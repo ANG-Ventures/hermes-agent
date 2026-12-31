@@ -343,6 +343,31 @@ def test_person_submit_admits_on_the_store_pool_while_default_is_saturated(tmp_p
 
 
 @pytest.mark.usefixtures("authority_cwd_in_tmp")
+@pytest.mark.asyncio
+async def test_claim_after_empty_list_stamps_the_arriving_turn(tmp_path, monkeypatch):
+    from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
+
+    authority, actor, ref = await _real_local_session(tmp_path, monkeypatch)
+    original = SQLiteAdmissionRepository.claim
+
+    def admit_then_claim(repo, **kwargs):
+        assert kwargs['head'] is None and 'past_hold' not in kwargs
+        repo.admit(epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id,
+                   request_id='late', payload={'text': 'arrived after list'})
+        # Model a store that can claim arrivals. SQLite normally asks for a rescan
+        # when given an explicitly empty head; omit it to return a real claimed row.
+        del kwargs['head']
+        return original(repo, **kwargs)
+
+    monkeypatch.setattr(SQLiteAdmissionRepository, 'claim', admit_then_claim)
+    claimed, first = await authority._claim_next(ref, authority.sessions[ref.session_id])
+    assert first is None
+    assert claimed['request_id'] == 'late' and claimed['status'] == 'started'
+    assert 'past_hold' not in claimed
+    assert authority.claimed[claimed['admission_id']].request_id == 'late'
+
+
+@pytest.mark.usefixtures("authority_cwd_in_tmp")
 def test_local_queued_turn_claims_on_the_store_pool_while_default_is_saturated(tmp_path, monkeypatch):
     """F2 (#169185 review): a real local (desktop/TUI) queued turn through ``SessionAuthority._claim_next``:
     the deferred-pick read, the finalized row's reopen (a tracked write) and the claim all run on the
