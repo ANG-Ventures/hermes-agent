@@ -201,9 +201,9 @@ def _delete(store: _Folder, name: str, recorded: str | None) -> OnDisk:
 
 def _write_mark(store: _Folder, name: str, digest: str) -> OnDisk:
     path = store.path / MARKS / name
-    if store.directory(entry_component(name)) is None:
-        return OnDisk(None)  # nothing installed under that name, nothing to mark
     try:
+        if store.directory(entry_component(name)) is None:
+            return OnDisk(None)  # nothing installed under that name, nothing to mark
         if store.lstat(MARKS) is None:
             store.mkdir(MARKS)
         with store.folder(MARKS) as marks:

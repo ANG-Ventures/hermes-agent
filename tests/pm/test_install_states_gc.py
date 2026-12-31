@@ -733,6 +733,17 @@ def test_marking_a_tool_never_writes_or_deletes_through_a_link(tools_home, tmp_p
     assert (store / "faketool-2").is_dir()
 
 
+def test_a_name_that_leaves_the_store_is_refused_and_does_not_stop_the_others(tools_home, tmp_path):
+    from pm.store_door import MARKS, change
+
+    _states, store = tools_home
+    _tool(store.parent / "outside")
+    results = change(store, mark={"../outside": "0" * 64, "faketool-2": "0" * 64})
+    assert results["../outside"].path is None and results["../outside"].error
+    assert results["faketool-2"].path == store / MARKS / "faketool-2"
+    assert not (store / "outside").exists() and (store.parent / "outside" / "bin").is_file()
+
+
 def test_a_mark_is_replaced_not_written_in_place(tools_home, tmp_path):
     from pm.store_door import MARKS, change
 
