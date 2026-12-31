@@ -462,7 +462,7 @@ def pin_refusal_event(row: Any, head_label: Optional[str]) -> Dict[str, Any]:
         return {}
     out: Dict[str, Any] = {"pin_rider": pin_refusal_rider(row)}
     bench = row.get("same_err_backoff_s")  # fallback_wiring.same_error_on_failover
-    if bench:
+    if bench and row.get("pin_refusal") != "fable_reserved":  # lifts at the weekly reset, not after a bench
         # The restore waits for the later of the bench and the sticky cooldown (restore_allowed).
         out["pin_retry_at"] = hermes_time.deadline_clock() + max(float(bench), float(row.get("cooldown_s") or 0))
     return out
