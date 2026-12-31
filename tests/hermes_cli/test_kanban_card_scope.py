@@ -406,7 +406,9 @@ def test_a_rule_right_under_any_kind_of_entry_keeps_the_section_open(last):
     entry = last.strip("`").removeprefix("repo: ").split()[0]
     body = f"## Declared file scope\nsrc/a.py\n{last}\n---\n- docs/x.md\n"
     assert kb.card_declared_scope(body) == (sorted(["src/a.py", entry, "docs/x.md"]), "heading")
+    # for CommonMark it is a heading, so a bare `any` below it stays too little, also as a bullet's continuation line
     assert kb.card_declared_scope(body + "\nany\n") == kb.card_declared_scope(body)
+    assert kb.card_declared_scope(body + "any\n") == kb.card_declared_scope(body)
 
 
 @pytest.mark.parametrize("rule", ["---", "==="])
@@ -414,6 +416,23 @@ def test_an_underline_does_not_end_a_section_that_has_no_entry_yet(rule):
     """The scope came out empty, which is unrestricted."""
     for mark in ("#", "##"):
         assert kb.card_declared_scope(f"{mark} Declared file scope\nMakefile\n{rule}\n") == (["Makefile"], "heading")
+
+
+@pytest.mark.parametrize("heading", ["Any options\n===", "Any options\n---", "Options:\n==="])
+def test_no_any_below_a_heading_that_comes_before_the_first_entry_lifts_the_limit(heading):
+    """Prism e04899409601: the section stays open there, so a bullet of the next section lifted the limit."""
+    body = f"## Declared file scope\n\n{heading}\n- docs/example.md\n- any\n"
+    assert kb.card_declared_scope(body) == (["docs/example.md"], "heading")
+    assert kb.card_declared_scope(body + "\nscope: any\n") == ([], "any")
+    # a path over a rule is no such heading
+    assert kb.card_declared_scope("## Declared file scope\nsrc/a.py\n---\n- any\n") == ([], "any")
+
+
+@pytest.mark.parametrize("heading", ["Input/Output", "**Input/Output**", "Read/write access"])
+def test_a_heading_with_a_slash_is_no_path(heading):
+    """Prism 2f407f19c4f7: it was kept as an entry, and so were the files of the next section."""
+    body = f"## Declared file scope\n- src/a.py\n\n{heading}\n---\n- docs/example.md\n"
+    assert kb.card_declared_scope(body) == (["src/a.py"], "heading")
 
 
 @pytest.mark.parametrize("example", [

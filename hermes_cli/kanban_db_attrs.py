@@ -167,7 +167,7 @@ def _begins_with_path(tokens: list[str], is_path: Callable[[str], object]) -> bo
     """Whether a line reads as a scope entry, not as a heading that mentions a path (``Any src/x.py``)."""
     first = tokens[1] if tokens[0].endswith(":") and len(tokens) > 1 else tokens[0]
     # ``is_path`` is made for prose: it knows no ``scripts/`` and no ``evals/**``
-    return bool(is_path(first)) or first.endswith("/") or all("/" in token for token in tokens)
+    return bool(is_path(first)) or first.endswith("/") or "/*" in first
 
 
 def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], object]) -> Optional[list[str]]:
@@ -175,6 +175,7 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
     from its own heading on. ``level``: of that heading."""
     entries: list[str] = []
     nested = False   # below another heading, also one inside a bullet or a quote: a bare ``any`` there declares nothing
+    past = False     # below a heading that would have ended the section, had it an entry: no ``any`` there does
     for ln, top, bullet, example, underlined, headings in section[1:]:
         nested = nested or headings > section[0].headings
         if example and not top:
@@ -189,10 +190,12 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
             continue
         # a heading too, but ``---`` right under a path was meant as a rule: the path stays an entry;
         # and an empty scope is unrestricted, so a section does not end before its first entry
-        if entries and underlined and not (underlined == 2 and _begins_with_path(tokens, is_path)):
-            if underlined <= level:
+        if underlined and not (underlined == 2 and _begins_with_path(tokens, is_path)):
+            if entries and underlined <= level:
                 break
-            continue
+            if entries or not ln.strip("= \t"):
+                continue   # ``===`` itself is no entry
+            past = past or underlined <= level
         if tokens[0].endswith(":"):
             # A label (``owner/repo:`` / ``Files:``). Paths on the same line
             # are still entries; dropping them emptied the scope, and an empty
@@ -200,7 +203,7 @@ def scope_entries(section: list[CardLine], level: int, is_path: Callable[[str], 
             entries.extend(t for t in tokens[1:] if is_path(t))
             continue
         if tokens[0].lower() == "any":
-            if (bullet or top and not nested) and _ENTRY_TEXT.match(ln):
+            if not past and (bullet or top and not nested) and _ENTRY_TEXT.match(ln):
                 return None
             continue   # text inside a bullet or below a sub-heading, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
