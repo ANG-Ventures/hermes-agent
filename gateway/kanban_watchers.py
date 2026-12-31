@@ -2433,8 +2433,7 @@ class GatewayKanbanWatchersMixin:
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
-                            **({"board": board_slug, "task_id": sub["task_id"]}
-                               if recorded else {}),
+                            runner=self, board=board_slug, task_id=sub["task_id"],
                         )
                         if _alerts_entry is not None:
                             _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
@@ -4506,7 +4505,7 @@ class GatewayKanbanWatchersMixin:
                                     slug, summary,
                                 )
                                 last_workspace_refusal_warn[slug] = (summary, now_s)
-                        _log_dispatch_tick(logger, slug, res)
+                        await service(_log_dispatch_tick, logger, slug, res)  # resolves routes: file reads
                         # Stranded subtrees: children held in ``todo`` behind a
                         # parent only a human can clear. This CANNOT reach the
                         # stall detector below — that gate requires a non-empty

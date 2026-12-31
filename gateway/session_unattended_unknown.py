@@ -327,6 +327,8 @@ def _handoff(authority, store, ref, row, group):
     ids = {member['admission_id'] for member in group}
     if any(h['admission_id'] in ids for h in store.worker_executions.detached_holds(epoch=authority.epoch)):
         raise AuthorityRefusal('unknown_execution')
+    if any(member['payload']['native_text_v1'].get('reply_private') for member in group):
+        return 'legacy'  # what it wrote, or would write now, was for its sender alone
     if store.admissions.find(principal_id=_RECOVERY, session_id=ref.session_id, request_id=turn.turn_id):
         return 'queued'
     if mark is None:

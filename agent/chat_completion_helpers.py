@@ -33,6 +33,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.served_model import forget_duet_served_model, note_duet_served_model
 from agent.errors import EmptyStreamError, ProviderStreamParseError
 from agent.notice_text import NoticeKind, NoticeText
 from agent.confab_notice import (
@@ -47,7 +48,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import shown_failure
+from agent.fallback_notice import recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -56,7 +57,7 @@ from agent.route_reasons import MODEL_OUT, UNEXPLAINED, USAGE_OUT, failover_phra
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
-from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
+from agent.request_compat import apply_stream_policy, rejects_stream_options, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
 from agent.model_metadata import is_local_endpoint, _ceil_chars_to_tokens
 from agent.usage_pricing import has_chat_usage_counts
@@ -730,6 +731,7 @@ def _record_successful_api_call(
     # drop or mis-gate this call's ledger row.
     _route = _serving_route(agent, dispatch)
     provider = _route["provider"].strip().lower()
+    note_duet_served_model(agent, response, provider)
     if "seat_attribution" in pool_capabilities(provider) and not hasattr(response, "pool_headers"):
         _note_api_call_recording_failure(agent)
         logger.warning(
@@ -2230,6 +2232,7 @@ def interruptible_api_call(agent, api_kwargs: dict, *, dispatch: Optional[dict] 
     per-request client (interrupts close only that one); a stale-call detector
     kills the connection and raises so the main retry loop can back off / rotate
     credentials / fall back."""
+    forget_duet_served_model(agent)
     # Nested-pool contexts (cron, delegated children) wedge on a worker thread
     # (#62151): run inline. See should_use_direct_api_call.
     # One fresh correlation id per HTTP attempt (bridge lanes only); the ledger
@@ -4404,12 +4407,11 @@ def _announce_fallback_switch(
         # Kanban worker: put the swap on the card's run (t_4fe0700a) so
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
-        _shown = shown_failure(display_reason if display_reason is not None else reason, _ledger_row)
         record_worker_route_substitution(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
-            cause=None if _shown == reason else str(getattr(_shown, "value", _shown)),  # what the banner says
+            cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True
@@ -4756,18 +4758,6 @@ def _build_partial_stream_stub(role, full_content, full_reasoning, model_name, u
 _SSE_CONN_PHRASES = ("connection lost", "connection reset", "connection closed", "connection terminated",
     "network error", "network connection", "terminated", "peer closed", "broken pipe",
     "upstream connect error")
-
-
-def _rejects_stream_options(exc: BaseException) -> bool:
-    """A 400/422 whose body names ``stream_options`` as an unknown/extra field: strict
-    OpenAI-compatible endpoints (Azure AI Foundry MaaS, Pydantic ``extra_forbidden``) reject
-    the usage extension outright (#9705). Distinct from "stream not supported", which turns
-    streaming off on this route (``_disable_streaming`` is a route verdict)."""
-    if getattr(exc, "status_code", None) not in (400, 422):
-        return False
-    body = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
-    return "stream_options" in body and any(
-        k in body for k in ("extra", "not supported", "unrecognized", "unexpected", "unknown"))
 
 
 def _wait_stream_retry_backoff(agent, delay: float, cancelled=None) -> None:
@@ -5512,6 +5502,7 @@ class _StreamingCall(StreamingWaitMonitor):
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
+            duet_receipt.note_chunk(chunk, self._attempt_duet_headers)
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
                 usage_obj = usage if usage and (usage_obj is None or has_chat_usage_counts(usage)) else usage_obj  # {} never replaces counts
@@ -6090,7 +6081,7 @@ class _StreamingCall(StreamingWaitMonitor):
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
         _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
 
-        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
+        if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and rejects_stream_options(e):
             # Nothing streamed yet: drop the usage extension on this route and re-open.
             self.agent._stream_options_unsupported = True
             self._compat_retries = 1
@@ -6487,6 +6478,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     streaming codex runner; cron turns and delegated children run inline."""
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+    forget_duet_served_model(agent)
     if agent.api_mode == "codex_responses":
         return _stream_codex_passthrough(agent, api_kwargs, on_first_delta)
     if agent.api_mode == "bedrock_converse":

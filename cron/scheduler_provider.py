@@ -285,7 +285,7 @@ class CronScheduler(ABC):
         clobbered, and neither is a job that has since run again.
         """
         from cron.executions import list_executions
-        from cron.jobs import load_jobs, mark_job_run
+        from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
         reconciled = 0
@@ -306,6 +306,13 @@ class CronScheduler(ABC):
             marker = job.get("replay_pending")
             if isinstance(marker, dict) and marker.get("run_id") == row.get("id"):
                 continue  # the stop drain marked this run for replay (cron/shutdown_replay.py)
+            # The pre-pass released this exact unstarted attempt back to due.
+            # Keep the unknown audit record, but do not consume the restored slot.
+            if (row.get("source") == "builtin" and not row.get("started_at") and row.get("id")
+                    and any(slot.state == "due" and slot.cause == "schedule"
+                            and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
+                            for slot in deciding_rows(job_id))):
+                continue
             mark_job_run(
                 job_id, False,
                 "Interrupted: the scheduler process exited before this run's "

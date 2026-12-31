@@ -8,6 +8,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from gateway import ask_taps
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.parked_route_refusal import PARKED_ROUTE_NOTICE
 from gateway.platforms.base import SendResult
@@ -105,9 +106,9 @@ async def test_a_discord_tap_leaves_its_question_open(outage):
 def test_a_discord_question_whose_owner_cannot_be_checked_is_typed(outage):
     adapter = discord(ask_owner_id=OWNER)
     bot = _source(user_id=OTHER, is_bot=True)
-    assert ask_buttons.tap_owner(adapter, bot) == OWNER
+    assert ask_taps.tap_owner(adapter, bot) == OWNER
     outage()
-    assert ask_buttons.tap_owner(adapter, bot) is None
+    assert ask_taps.tap_owner(adapter, bot) is None
 
 
 def test_the_discord_sweep_does_not_read_an_outage_as_a_new_chat(outage, tmp_path):

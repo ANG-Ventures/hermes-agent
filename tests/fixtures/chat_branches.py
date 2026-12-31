@@ -101,7 +101,7 @@ def _branch_cli(home, source_id):
         HermesCLI._handle_branch_command(cli, "/branch")
     finally:
         cli._session_db.close()
-    return cli.session_id
+    return cli.session_id, cli.conversation_history
 
 
 def _branch_tui(home, source_id):
@@ -111,7 +111,7 @@ def _branch_tui(home, source_id):
             [m.as_openai_message() for m in store.messages.read_resume_conversations(source_id).display], source_id, store)
         server._persist_branch(store, "child", source_id, "Branch", history, source="desktop", cwd=None,
                                profile_name="default", model="m", copy_fields=server._BRANCH_COPY_FIELDS, compensate=True)
-    return "child"
+    return "child", history
 
 
 def _branch_seed(home, source_id):
@@ -124,7 +124,7 @@ def _branch_seed(home, source_id):
     session = {"session_key": "child", "parent_session_id": source_id, "seeded": True, "history": history,
                "history_lock": threading.Lock(), "source": "desktop", "profile_home": str(home), "cwd": str(home)}
     assert server._persist_session_row_for_submit(1, session, "") is None
-    return "child"
+    return "child", history
 
 
 def _branch_gateway(home, source_id):
@@ -136,8 +136,15 @@ def _branch_gateway(home, source_id):
         return store.get_or_create_session(_telegram()).session_id
 
 
-def branch(home, entry, source_id) -> str:
-    child = {"runtime": _branch_runtime, "cli": _branch_cli, "tui": _branch_tui, "seed": _branch_seed,
-             "gateway": _branch_gateway}[entry](home, source_id)
+def branch_and_history(home, entry, source_id) -> tuple[str, list]:
+    """The child's id, and the messages the client holds and goes on from; none where the child is read from the store."""
+    if entry in ("runtime", "gateway"):
+        child, history = {"runtime": _branch_runtime, "gateway": _branch_gateway}[entry](home, source_id), []
+    else:
+        child, history = {"cli": _branch_cli, "tui": _branch_tui, "seed": _branch_seed}[entry](home, source_id)
     assert child != source_id
-    return child
+    return child, history
+
+
+def branch(home, entry, source_id) -> str:
+    return branch_and_history(home, entry, source_id)[0]

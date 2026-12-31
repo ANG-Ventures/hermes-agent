@@ -88,16 +88,36 @@ def test_a_script_that_prints_the_deferred_sentence_and_exits_1_is_stored_as_fai
     job = _job(env, "echo 'Script exited with code 76'\nexit 1\n")
     if fire == "run_one_job":
         sched.run_one_job(job)
-        row = _stored(job["id"])[1]
-        assert row["status"] == "failed"
-        assert _columns(row) == ("failed", 1, None)
     else:
         sched.run_job_now(job["id"])
-    got = _stored(job["id"])[0]
+    got, row = _stored(job["id"])
+    assert row["status"] == "failed"
+    assert _columns(row) == ("failed", 1, None)
     assert got["last_status"] == "error"
     assert got["last_error"] == "Script exited with code 1\nstdout:\nScript exited with code 76"
     assert got["last_outcome"] == {"v": 1, "kind": "failed", "rc": 1, "cut_by": None, "refire": False,
                                    "at": got["last_run_at"]}
+
+
+def test_a_good_hand_run_of_a_script_replaces_its_kept_failure(env, monkeypatch):
+    """A failed row is kept for a day; the fixed script's ``cron run --wait`` must be the newer attempt."""
+    import cron.scheduler as sched
+    from cron import executions
+
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 1)
+    job = _job(env, "exit 1")
+    sched.run_one_job(job)
+    failed = _stored(job["id"])[1]
+    assert failed["status"] == "failed"
+
+    _script(env, "echo fixed")
+    assert sched.run_job_now(job["id"])["success"]
+    other = executions.create_execution("unrelated", source="builtin")
+    executions.finish_execution(other["id"], success=True)
+
+    got, row = _stored(job["id"])
+    assert (got["last_status"], row["status"]) == ("ok", "completed")
+    assert executions.get_execution(failed["id"]) is not None
 
 
 @pytest.mark.parametrize("body, fields, columns, row_status, last_status", [

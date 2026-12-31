@@ -29,6 +29,7 @@ from gateway.run_compression_hold import CompressionLockRead, compression_active
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import note_inbound_settled
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
 from gateway.session_authorities import all_authorities
@@ -130,10 +131,11 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
-        if not line["text"] or not _is_deadman_wake(event):
+        # A page that repeats a card adds no text, except out of the wake window: no other turn carries it.
+        if not line["text"] or not _is_deadman_wake(event) or (released and state.get("waited")):
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
-            line["text"] = wake_digest.line_text(event)
+            wake_digest.set_line(line, event, keep_older=state.get("waited"))
         line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
@@ -198,10 +200,10 @@ def _render_wake_digest(state: dict) -> str:
     head = f"[wake digest] {n} more card{'s' if n != 1 else ''} need you: {', '.join(cards) or '-'}"
     if other:
         head += f" (+{len(other)} other wake{'s' if len(other) != 1 else ''} below)"
-    lines = [head, "These wakes arrived past the session's wake budget; each card is named once. Read a card "
+    lines = [head, f"{wake_digest.why_combined(state)}; each card is named once. Read a card "
                    "with `hermes kanban show <id>` before acting on it."]
     for card, line in cards.items():
-        lines.append(f"- {card} ({', '.join(line['kinds'])}): {line['text']}")
+        lines.append(f"- {card} ({', '.join(line['kinds'])}): {'; also: '.join([line['text'], *line.get('also', ())])}")
     for card, line in cards.items():   # the child's read, kept whole (Prism c4c851944a6d)
         if line.get("full"):
             lines.append(wake_digest.reads_block(card, line["full"]))
@@ -2214,9 +2216,7 @@ class GatewayBusySessionMixin:
 
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
-
-        Returns True when the message was consumed as an approval response.
-        """
+        Returns True when the message was consumed as an approval response."""
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
         # has_blocking_approval so a conversational "yes" never fires a command.
@@ -2252,6 +2252,7 @@ class GatewayBusySessionMixin:
                         session_key, _verb, _normalized_args,
                     )
                     _adapter = self._delivery_adapter_for(event.source)
+                    note_inbound_settled(_adapter, event)
                     if _adapter and _reply:
                         _text, _eph_ttl = _adapter._unwrap_ephemeral(_reply)
                         if _text:

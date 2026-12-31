@@ -199,7 +199,7 @@ def test_an_event_passed_over_on_a_failed_try_is_not_taken_for_posted(one_board,
     with kbc.connect() as conn:
         conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))  # else the wake is stale and dropped
     homes = [SimpleNamespace(session_id="alerts-home")]
-    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a: homes.pop() if homes else None)
+    monkeypatch.setattr(kanban_alerts_home, "live_alerts_home", lambda *a, **kw: homes.pop() if homes else None)
 
     async def not_taken(*args, **kwargs):
         raise RuntimeError("the home did not take the wake")
@@ -238,7 +238,7 @@ def test_a_fault_outside_the_lines_never_gives_the_batch_up(one_board, monkeypat
     _card(("timed_out", {"limit_seconds": 60}), ("status", {"status": "ready"}), mode="notify+wake")
     faults = [1] * 12
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if faults:
             faults.pop()
             raise OSError("session store unreadable")
@@ -257,7 +257,7 @@ def test_only_an_events_own_failures_count_towards_giving_it_up(one_board, monke
     before, at_line = [1] * 11, ["first", "second"]
     real = kanban_lifecycle_inbox.foreign_card
 
-    def lookup(*args):
+    def lookup(*args, **kwargs):
         if before:
             before.pop()
             raise OSError("session store unreadable")

@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional
+
+from agent.memory_provider import spawn_context_thread
 
 logger = logging.getLogger(__name__)
 
@@ -71,62 +74,72 @@ class StoredRouteUnread(WakeRefused):
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 
 
-def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> Optional[str]:
+# While a session's item is open, another card in the same busy queue adds nothing to it for this long.
+SUPPRESSION_REFILE_S = 24 * 3600
+
+
+def _filed_lately(lib: Any, inbox: Any, text: str) -> bool:
+    """The item *text* would go to is still open and was sent within SUPPRESSION_REFILE_S."""
+    item = inbox.get(lib.item_id(WAKE_REFUSAL_PRODUCER, lib.family_key(text))) or {}
+    return (item.get("state") not in (None, "resolved")
+            and time.time() - float(item.get("counted_ts") or 0) < SUPPRESSION_REFILE_S)
+
+
+def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str], *, once: bool = False) -> None:
+    """File one agent-inbox item, on its own thread: the callers run on the event loop, and the library is loaded and
+    the inbox read and written with plain file I/O (over 20 s on 2026-12-31, t_ab37987a). *build_text* gets the
+    library. *once*: nothing is sent while its item is open (``_filed_lately``). Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate does; no fleet
+    root or any error only logs (fail open)."""
+    def _file() -> None:
+        try:
+            from pathlib import Path
+            from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+            from hermes_constants import get_hermes_home
+            root = _fleet_root(Path(get_hermes_home()))
+            lib = _load_lib(root) if root is not None else None
+            if lib is None:
+                logger.warning("%s not filed: no agent inbox library", what)
+                return
+            inbox, text = lib.Inbox(lib.inbox_dir(root)), build_text(lib)
+            if once and _filed_lately(lib, inbox, text):
+                logger.info("%s: the session's agent inbox item is already open", what)
+                return
+            item = inbox.record(WAKE_REFUSAL_PRODUCER, "warn", text)
+            logger.warning("%s: agent inbox item %s", what, item.get("id"))
+        except Exception as exc:
+            logger.warning("%s not filed in the agent inbox: %r", what, exc)
+
+    spawn_context_thread(_file, name="wake-agent-inbox").start()
+
+
+def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> None:
     """File ONE agent-inbox item for a session whose busy queue is at its cap and refuses wakes
     (t_4a891379). The caller latches it per episode; its sender still gets ``WakeNotAccepted``.
-    The fault key makes it one item per session. Loads ``scripts/lib/agent_inbox.py`` from the fleet
-    root the way the cron #alerts gate does; no fleet root or any error only logs (fail open)."""
-    try:
-        from pathlib import Path
-        from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
-        from hermes_constants import get_hermes_home
-        root = _fleet_root(Path(get_hermes_home()))
-        lib = _load_lib(root) if root is not None else None
-        if lib is None:
-            logger.warning("wake refusal for %s not filed: no agent inbox library", session_key)
-            return None
-        meta = getattr(event, "metadata", None) or {}
-        what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
-                                         meta.get("wake_sub"), meta.get("wake_name"), meta.get("card_id")) if v)
-        text = (f"gateway: session {session_key} cannot take wakes: busy queue at cap ({depth}/{cap})\n"
-                f"Refused a wake ({what}) with WakeNotAccepted; its sender retries, and every further wake "
-                "is refused until the session's running turn drains the queue. The session is the fault, "
-                "not the sender.\n"
-                f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:busy-queue-wake-refused")
-        item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", text)
-        logger.warning("wake refused at cap for %s: agent inbox item %s", session_key, item.get("id"))
-        return item.get("id")
-    except Exception as exc:
-        logger.warning("wake refusal for %s not filed in the agent inbox: %r", session_key, exc)
-        return None
+    The fault key makes it one item per session."""
+    meta = getattr(event, "metadata", None) or {}
+    what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
+                                     meta.get("wake_sub"), meta.get("wake_name"), meta.get("card_id")) if v)
+    _file_in_agent_inbox(f"wake refused at cap for {session_key}", lambda lib: (
+        f"gateway: session {session_key} cannot take wakes: busy queue at cap ({depth}/{cap})\n"
+        f"Refused a wake ({what}) with WakeNotAccepted; its sender retries, and every further wake "
+        "is refused until the session's running turn drains the queue. The session is the fault, "
+        "not the sender.\n"
+        f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:busy-queue-wake-refused"))
 
 
-def record_deadman_suppression(session_key: str, card: str) -> Optional[str]:
-    """File ONE agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
-    wake is still waiting, unread, in the session's queue (t_fae510f4): the card has waited past
-    tier 2 and the session has taken no turn for it. The caller latches it per episode (the queued
-    slot); the fault key makes it one item per session and card. Fails open like
-    :func:`record_wake_refusal`."""
-    try:
-        from pathlib import Path
-        from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
-        from hermes_constants import get_hermes_home
-        root = _fleet_root(Path(get_hermes_home()))
-        lib = _load_lib(root) if root is not None else None
-        if lib is None:
-            logger.warning("deadman suppression for %s in %s not filed: no agent inbox library", card, session_key)
-            return None
-        text = (f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
-                "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
-                "The page was not queued again (it would only repeat that wake); the session is the fault: "
-                "its running turn has not drained the queue.\n"
-                f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued")
-        item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", text)
-        logger.warning("deadman tier 2 for %s suppressed in %s: agent inbox item %s", card, session_key, item.get("id"))
-        return item.get("id")
-    except Exception as exc:
-        logger.warning("deadman suppression for %s in %s not filed in the agent inbox: %r", card, session_key, exc)
-        return None
+def record_deadman_suppression(session_key: str, card: str) -> None:
+    """File ONE agent-inbox item per busy session when a review-deadman tier-2 page is suppressed because the card's
+    wake is still waiting, unread, in the session's queue (t_fae510f4). The caller latches it per card (the queued
+    slot); the fault is the session, so the other cards waiting there join its open item (t_181fc8cd: one busy thread
+    filed six in a day). A session that is still, or again, not reading is filed again after SUPPRESSION_REFILE_S;
+    each card is one line in gateway.log."""
+    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", lambda lib: (
+        f"gateway: session {session_key} has not read its card wakes past review deadman tier 2\n"
+        f"First card: {card}. Nothing is lost: the card's handback waits in this session's queue and is read when the "
+        "running turn ends. Until then nobody has read it, so a card that cannot wait needs its owner to act on it "
+        "directly. The session is the fault, not the card. Other cards waiting there: "
+        "grep 'deadman tier 2' gateway.log.\n"
+        f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:deadman-suppressed-queued"), once=True)
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
@@ -165,12 +178,17 @@ def session_owned_by_profile(config: Any, profile: Optional[str], session_id: An
 async def offer(adapter: Any, event: Any) -> bool:
     """Hand *event* to the adapter; whether it was accepted. ``WakeRefused``: the chat is alive, its saved queue
     refused the wake, and the caller keeps it."""
+    from gateway import kanban_wake_window
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     event._gateway_accepted = False
+    if await kanban_wake_window.take(adapter, event):
+        return True
     try:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:
         raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
+    if event._gateway_accepted is True:
+        kanban_wake_window.note_direct(adapter, event)
     return event._gateway_accepted is True
 
 
@@ -188,6 +206,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
         raise WakeRefused("gateway is draining; retry after restart", reason="runtime_draining")
     if not await offer(adapter, event):
         raise WakeNotAccepted()
+    if getattr(event, "_in_wake_window", False):
+        return  # on disk: a drain that begins now sends it after the boot
     # handle_message can await before it claims or queues the event (Telegram topic recovery, the
     # busy handler's profile scope). A drain seen here dooms the stored event: the drain gate refuses
     # a claimed turn and the pending discard drops a queued follow-up. Refuse it so the producer

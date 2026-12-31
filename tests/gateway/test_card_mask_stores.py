@@ -242,10 +242,11 @@ def test_a_turn_sent_to_a_pool_computer_stores_no_number(tmp_path, monkeypatch, 
     async def steps(rig, store, _key, session_id, turn):
         waiting = turn(SAID, [])
         sent = await sent_to(rig, waiting)
+        # before the stop: one that lands between the send and the row's write leaves no row to wait for
+        rows = await async_wait_until(lambda: store.load_transcript(session_id), what="the sent message's row")
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        rows = await async_wait_until(lambda: store.load_transcript(session_id))
         assert sent["message"] == rows[-1]["content"] == (MASKED if masking else SAID)
         assert (VISA in json.dumps([kept, rows], default=str)) is not masking
     with _setting(masking):

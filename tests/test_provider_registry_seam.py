@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextvars
 import copy
 import json
 import os
@@ -504,6 +505,65 @@ def test_refresh_returns_the_first_refusal_and_skips_a_failing_callback():
     provider_seam.register_refresh(lambda reason, name: "second" if name == "seam-refused" else None)
     assert provider_seam.refresh("typed", "seam-refused") == "no row declares it"
     assert provider_seam.refresh("typed", "seam-other") is None
+
+
+def test_refresh_on_a_loop_thread_serves_the_cached_table_while_a_stat_stalls(monkeypatch):
+    # t_105248c9: a callback's file stat took 30 s under disk load and froze the gateway's event loop.
+    stat_s, release, calls, gaps = 5.0, threading.Event(), [], []
+
+    def slow_stat(reason, name):
+        calls.append((name, threading.current_thread()))
+        release.wait(stat_s)
+        release.set()
+
+    provider_seam.register_refresh(slow_stat)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        # One dispatcher tick resolves many routes: only the first may wait at all.
+        for i in range(40):
+            began = loop.time()
+            answered = loop.create_future()
+            loop.call_soon(answered.set_result, None)
+            assert provider_seam.refresh("typed", f"seam-stalled-{i}") is None
+            await answered
+            gaps.append(loop.time() - began)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        for _name, thread in calls:
+            if thread is not threading.main_thread():
+                thread.join(10)
+    assert sum(gaps) < stat_s / 2
+    assert [name for name, _thread in calls] == ["seam-stalled-0"]
+    # The stalled pass is over: the next lookup refreshes again.
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)
+    asyncio.run(_refresh_in_loop("seam-after"))
+    assert calls[-1][0] == "seam-after"
+
+
+async def _refresh_in_loop(name):
+    return provider_seam.refresh("typed", name)
+
+
+def test_refresh_on_a_loop_thread_keeps_the_refusal_and_the_callers_context(monkeypatch):
+    monkeypatch.setattr(provider_seam, "_LOOP_WAIT_S", 30.0)  # a loaded runner must not decide this test
+    home = contextvars.ContextVar("seam-home", default="launch")
+    seen: list = []
+
+    def cb(reason, name):
+        seen.append(home.get())
+        return "no row declares it"
+
+    provider_seam.register_refresh(cb)
+    token = home.set("bound-profile")
+    try:
+        assert asyncio.run(_refresh_in_loop("seam-refused")) == "no row declares it"
+    finally:
+        home.reset(token)
+    assert seen == ["bound-profile"]
 
 
 def test_switch_model_refuses_a_typed_name_a_plugin_refuses():

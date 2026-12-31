@@ -162,7 +162,7 @@ def _masked(rec: dict, turn_text: str, numbers: set[str], masked_before: bool) -
     numbers = numbers | card_numbers(turn_text, said=True)
     if not all(_hides(words, numbers, masked_before) for words in masked.values()):
         return _without_words(rec)
-    masked = dict(zip(masked, hidden_across(list(masked.values()), numbers), strict=True))
+    masked = dict(zip(masked, hidden_across(list(masked.values()), numbers, list(said.values())), strict=True))
     return rec if masked == said else {**rec, **masked, "redacted": True, "edited": True}
 
 
@@ -230,13 +230,14 @@ def _masked_said(said: Any, turn_text: str, numbers: set[str], masked_before: bo
     unreadable (``WITHDRAWN``). ``masked_before``: any number or CVC his words show is hidden (``_hides``). A number that
     begins in one message, or in a caption, and ends in the next, or in the transcript, is masked in both."""
     from agent.redact_cards import mask_alike
-    out = []
+    out, was = [], []
     for typed, clips, spoken in said:
         one = Said(mask_alike(typed, turn_text, all_values=masked_before), tuple(clips),
                    tuple(mask_alike(s, turn_text, all_values=masked_before) for s in spoken))
         clean = all(_hides(words, numbers, masked_before) for words in (one.typed, *one.heard))
         out.append(one if clean else Said(WITHDRAWN))
-    pieces = iter(hidden_across([w for one in out for w in (one.typed, *one.heard)], numbers))
+        was += [typed, *spoken] if clean else [WITHDRAWN]
+    pieces = iter(hidden_across([w for one in out for w in (one.typed, *one.heard)], numbers, was))
     return tuple(Said(next(pieces), one.clips, tuple(next(pieces) for _ in one.heard)) for one in out)
 
 
@@ -254,7 +255,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     owning profile's mask on, no copy of the words holds a card number that any of them shows, nor a CVC or expiry the
     turn on *text* would hide (t_264969f2, t_ed967b30). The text reads as the live mask leaves it. Reads the config: off
     the loop."""
-    from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, shown_numbers
+    from agent.redact_cards import card_numbers, marks_every_value, mask_alike, shown_numbers, told_numbers
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
     said = [words for one in held.get("_said") or () for words in (one[0], *one[2])]
@@ -278,8 +279,8 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     files += [clip for one in held.get("_said") or () for clip in one[1]]
     names += files
     copies = said_words(copies, *files)
-    numbers = card_numbers(said_words(turn_text, copies, written.join_parts(writers)), said=True)
-    masked_before = holds_masked_card(turn_text)
+    numbers = card_numbers(said_words(turn_text, copies, written.join_parts(writers)), said=True) | told_numbers(said_words(turn_text, copies))
+    masked_before = marks_every_value(turn_text, numbers)
     if masked_before:
         numbers |= shown_numbers(said_words(copies, *around, " ".join(said)))
     if rec:
@@ -411,14 +412,111 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
 
 def log_preview(words: Any, runner: Any = None, source: Any = None) -> str:
     """The start of a person's *words* for a log line, on one line. Masked before it is cut: a cut number is none."""
-    return (row_content((words or "")[:_LONG], runner, source))[:80].replace("\n", " ")
+    shown = row_content((words or "")[:_LONG], runner, source).replace("\n", " ")
+    return row_content(shown, runner, source)[:80]
+
+
+def typed_title(title: Any, runner: Any = None, source: Any = None) -> Any:
+    """A session *title* a person typed, masked before and after what stood on several lines, or around a character nobody
+    sees, is joined as the store does. One too long stays so, for the store to refuse; as typed with the setting off."""
+    from persistence.conversation.sessions import clean_title
+    if not masking_on(runner, source):
+        return title
+    return row_content(clean_title(row_content(title, runner, source)) or "", runner, source)
+
+
+async def mask_command(event: Any, runner: Any) -> None:
+    """Mask the text of a slash command before anything reads its arguments: most commands store or send them on their
+    own (a goal, a card, a side question), where no turn masks them. Any other text is left to its turn."""
+    if event.get_command():
+        event.text = await off_loop_for(event, "", runner, lambda one, _text: event_words(one.text, one, runner))
+
+
+def typed_words(value: Any) -> Any:
+    """``row_content`` of every text in *value* (JSON): the arguments of a goal or loop call."""
+    return _each(value, row_content)
+
+
+#: How the gateway and the WhatsApp bridge begin the name of a received file: twelve random digits make it one file's own.
+_CACHED_NAME = re.compile(r"[a-z]+_[0-9a-f]{12}_")
+
+
+def masked_name(name: str, mask: Callable[[str], str] = row_content) -> str:
+    """A file's *name* with no card number; the quotes the mask puts around a bare JSON number are no part of a name.
+    The bridge writes ``_`` for a line break, a blank and any other sign, so each is also read as a line break, which may
+    stand anywhere in a number."""
+    apart = (once := mask(name)).replace("_", "\n")
+    if (masked := mask(apart)) == apart and once == name:
+        return name
+    masked = masked.replace('"', "")
+    return "".join("_" if was == "_" else now for was, now in zip(name, masked)) if len(masked) == len(name) else masked.replace("\n", "_")
+
+
+def _named_without_card(path: str, mask: Callable[[str], str]) -> str:
+    folder, name = os.path.split(path)
+    own = _CACHED_NAME.match(name)
+    return os.path.join(folder, own[0] + masked_name(name[own.end():], mask)) if own else path
+
+
+def renamed_file(path: str) -> str:
+    """Where the file once at *path* is now, if ``without_card_in_name`` renamed it; else *path*."""
+    from agent.redact_cards import mask_said_content
+    if os.path.lexists(path):
+        return path
+    kept = _named_without_card(path, mask_said_content)
+    return kept if kept != path and os.path.lexists(kept) and _in_platform_cache(Path(path).parent) else path
+
+
+def without_card_in_name(path: Any, runner: Any = None, source: Any = None) -> Any:  # noqa: atomic-write-on-loop a rename
+    """*path* of a received file in the platform cache, renamed when its name holds a card number. Asking again for the
+    old path gives the new one: the random part of the name stays, so no other file has it. A file named otherwise, or
+    outside the cache, is one of the user's or the agent's own and stays, as do the retained inputs (``native-inputs``),
+    which are named by their bytes. Raises nothing."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return path
+    kept = _named_without_card(path, lambda name: row_content(name, runner, source))
+    try:
+        if kept == path or not _in_platform_cache(Path(path).parent):
+            return path
+        if os.path.lexists(path):
+            os.rename(path, kept)
+    except OSError as exc:   # no traceback: it quotes the path
+        if not os.path.lexists(kept):   # else another reader of the message was first
+            logger.warning("a received file kept a card number in its name: %s", type(exc).__name__)
+            return path
+    return kept if os.path.lexists(kept) else path
+
+
+def _in_platform_cache(folder: Path) -> bool:
+    from gateway.platforms.base import _profile_dirs
+    from hermes_constants import get_hermes_home, get_routing_process_hermes_home
+    folder = folder.resolve()   # a link in the cache may lead to a folder of the user's own
+    if "native-inputs" in folder.parts:
+        return False
+    homes = {Path(get_hermes_home()), Path(get_routing_process_hermes_home()), *_profile_dirs()}
+    kinds = ("cache", "document_cache", "image_cache", "audio_cache", "video_cache")
+    return any(folder.is_relative_to((home / kind).resolve()) for home in homes for kind in kinds)
+
+
+def name_cached_files(event: Any, runner: Any) -> None:
+    """``without_card_in_name`` for the files of an arriving *event*, as the profile it is routed to says: the adapter
+    cached them before anyone knew which one that is. The event names them by the new path everywhere."""
+    renamed = {old: new for old in event.media_urls or ()
+               if (new := without_card_in_name(old, runner, event.source)) != old}
+    if not renamed:
+        return
+    event.media_urls = [renamed.get(path, path) for path in event.media_urls]
+    for old, new in renamed.items():
+        event.text = (event.text or "").replace(old, new)
+    names = {os.path.basename(old): os.path.basename(new) for old, new in renamed.items()}
+    if event._said:
+        event._said = tuple(Said(one[0], tuple(names.get(clip, clip) for clip in one[1]), one[2]) for one in event._said)
 
 
 def titled(title: Any, runner: Any = None, source: Any = None) -> Any:
-    """The stored form of a session *title* a person typed (``sanitize_title``, whose ``ValueError`` it raises), masked
-    before and after: the store joins what stood on several lines."""
+    """The stored form of ``typed_title`` (``sanitize_title``, whose ``ValueError`` it raises)."""
     from persistence.conversation.sessions import sanitize_title
-    return row_content(sanitize_title(row_content(title, runner, source)), runner, source)
+    return sanitize_title(typed_title(title, runner, source))
 
 
 def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
@@ -463,6 +561,7 @@ def client_words(text: Any, history: Any, runner: Any = None, source: Any = None
     def masked(row: Any, copy: Any) -> Any:
         if not isinstance(row, dict):
             return row
+        copy = said_words(copy, *(row.get(name) for name in _MESSAGE_WORDS[:2]))   # a CVC is known by the number near it
         return {**row, **{name: hide(row[name], turn=copy) if name != "tool_calls" else _each(row[name], hide)
                           for name in _MESSAGE_WORDS if row.get(name)}}
     return hide(text), history and [masked(row, copy) for row, copy in zip(history, chain(beside, repeat("")))]
@@ -474,11 +573,11 @@ def client_request(text: Any, history: Any, instructions: Any) -> tuple:
     return text, history and rows[1:], rows[0]["content"]
 
 
-async def sent_history(rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> list:
-    """*rows* as a remote server may get them: those stored before the setting was on still hold a number."""
+async def sent_history(text: Any, rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> tuple:
+    """``(text, rows)`` as a remote server may get them: rows stored before the setting was on still hold a number."""
     if not masking_on(runner, source):
-        return rows
-    return (await asyncio.to_thread(client_words, "", rows, runner, source, beside))[1]
+        return text, rows
+    return await asyncio.to_thread(client_words, text, rows, runner, source, beside)
 
 
 def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:
@@ -492,6 +591,12 @@ def mark_merged(target: Any, *others: Any) -> None:
     ``_said`` is that of the batch. Rebinds a fresh ``metadata`` dict, so a shallow copy's source
     event keeps its own record."""
     target._written = written.merged(target, others)
+    if others:
+        # The turn's row will carry one message id. An adapter that reads its chats again after a restart (Discord)
+        # asks here which other messages the turn stands for, or it finds them in no row and runs them again.
+        ids = [mid for e in (target, *others) for mid in (
+            getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
+        target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))

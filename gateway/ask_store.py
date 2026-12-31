@@ -1,7 +1,7 @@
 """Saved questions nobody waits for (``clarify(wait=false)``): the record every surface shares.
 
-One JSON file per question message under ``<HERMES_HOME>/gateway/asks``. The Discord buttons
-(``plugins/platforms/discord/ask_buttons.py``) look a tap up here, the asking agent closes a question
+One JSON file per question message under ``<HERMES_HOME>/gateway/asks``. The lasting buttons
+(``gateway/ask_taps.py``; Discord and Telegram) look a tap up here, the asking agent closes a question
 here, and the dashboard's "Needs you" list (``hermes_cli/kanban_needs_you.py``) reads it. A question is
 open until it is answered or closed; the file goes with its last open question.
 
@@ -96,7 +96,7 @@ class Tap:
     choice: str
     choice_index: int  # from 0
     tapped_by: str
-    tapped_at: float  # the platform's time, Unix seconds
+    tapped_at: float  # the platform's time, Unix seconds; ours on Telegram, which gives none
     interaction_id: str
     channel_id: str
     message_id: str
@@ -137,6 +137,13 @@ def card_text(q: dict) -> str:
         t("gateway.clarify.problem", number=q["prefix"], question=q["question"]),
         *(t("gateway.clarify.option_line", index=option_mark(i), choice=choice) for i, choice in enumerate(q["choices"])),
         t("gateway.clarify.rec", choice=f"{option_mark(0)}{why}")])
+
+
+def settled_text(q: dict) -> str:
+    """``card_text`` with the answer, or that the question was closed, under it."""
+    if q["answer"] is not None:
+        return f"{card_text(q)}\n{t('gateway.clarify.answered', response=q['answer'])}"
+    return f"{card_text(q)}\n{t('gateway.clarify.closed')}" if q.get("closed_at") else card_text(q)
 
 
 def typed_text(questions: list[dict]) -> str:

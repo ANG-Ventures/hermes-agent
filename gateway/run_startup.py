@@ -18,7 +18,7 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
-from gateway import owner_reach, owner_receipts
+from gateway import kanban_wake_window, owner_reach, owner_receipts
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.drain_notice import drop_unwanted_notices, hand_over, restart_notices_off, stays_until_answered
@@ -1083,10 +1083,10 @@ class GatewayStartupMixin:
                 continue  # no final reply to deliver: the turn resumes
             if text:
                 await asyncio.to_thread(
-                    record_crash_left_reply,
-                    obligation_id=compute_obligation_id(key, f"crash:{token}", text), session_key=key,
-                    platform=str(getattr(origin.platform, "value", origin.platform)), chat_id=origin.chat_id,
-                    thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile)
+                    record_crash_left_reply, obligation_id=compute_obligation_id(key, f"crash:{token}", text),
+                    session_key=key, platform=str(getattr(origin.platform, "value", origin.platform)),
+                    chat_id=origin.chat_id, thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile,
+                    routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})  # a relay needs them
             if await self.async_session_store.clear_turn_active(key, token) and text:
                 ledgered += 1
         return ledgered
@@ -1959,11 +1959,10 @@ class GatewayStartupMixin:
         """Spawn the long-lived supervised background watchers."""
         for method in self._PRE_RECONNECT_WATCHERS:
             self._spawn_supervised(getattr(self, method), method[1:])
+        kanban_wake_window.resume(self)  # the wakes the last process held, whether or not the notifier runs
         if self._failed_platforms:
-            logger.info(
-                "Starting reconnection watcher for %d failed platform(s): %s",
-                len(self._failed_platforms), ", ".join(p.value for p in self._failed_platforms),
-            )
+            logger.info("Starting reconnection watcher for %d failed platform(s): %s",
+                        len(self._failed_platforms), ", ".join(p.value for p in self._failed_platforms))
         # Supervised: an escaping exception is restarted with backoff instead of stranding queued
         # platforms (the ensure hook only runs on a NEW fatal). ``on_spawn`` keeps the handle current.
         self._spawn_reconnect_watcher()

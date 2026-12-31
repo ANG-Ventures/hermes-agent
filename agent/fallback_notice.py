@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 from agent.error_classifier import FailoverReason
-from agent.route_reasons import UNEXPLAINED, failover_phrase
+from agent.route_reasons import CONNECT_FAILED, UNEXPLAINED, failover_phrase
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,18 @@ def shown_failure(reason: FailoverReason | None, ledger_row: dict | None) -> Fai
         except ValueError:
             return ledger_row["reason"]
     return reason
+
+
+def recorded_cause(reason: FailoverReason | None, shown: FailoverReason | None, ledger_row: dict | None) -> str | None:
+    """What a kanban worker records beside ``reason`` when the chat line names another failure, else None."""
+    from agent.fallback_policy import head_label_override
+    try:
+        if ledger_row and head_label_override(ledger_row) == CONNECT_FAILED:
+            return "connect_failed"
+    except Exception:  # health: allow BLE001 -- a label failure must not cost the chat its switch line
+        logger.debug("no head label for the recorded cause", exc_info=True)
+    shown = shown_failure(shown if shown is not None else reason, ledger_row)
+    return None if shown == reason else str(getattr(shown, "value", shown))
 
 
 def record_fallback_trigger(agent, reason: FailoverReason | None, error_text: str) -> None:

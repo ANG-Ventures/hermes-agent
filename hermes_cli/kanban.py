@@ -62,7 +62,7 @@ from hermes_cli.kanban_open_pr import ClosedUnmergedPrError, RoutedPrOpenError
 from hermes_cli.kanban_supersede_content import SupersededContentError
 from hermes_cli.kanban_receipt import EXIT_NO_RECEIPT, ReceiptRequiredError
 from hermes_cli.kanban_handback_head import StaleHandbackHeadError
-from hermes_cli.kanban_identity import ask_once, is_operator_label, safe_comment_provenance
+from hermes_cli.kanban_identity import ask_once, needs_operator_proof, safe_comment_provenance
 from hermes_constants import get_default_hermes_root
 
 
@@ -3542,7 +3542,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     if grant_id is not None:
         return _granted_comment(args, body, grant_id)
     author, claimed = _comment_author(args.author)
-    if claimed is not None and is_operator_label(claimed):
+    if claimed is not None and needs_operator_proof(claimed):
         # A silent downgrade exited 0 while every operator-trust reader
         # ignored the row (182 in 24 h, t_6572add1): refuse, write nothing.
         token_file = str(kb.operator_token_path()).replace(str(Path.home()), "~", 1)
@@ -3612,8 +3612,8 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     wrote an operator-labelled comment from any worker shell (Prism gate spec
     §8b). ``--author`` may never raise a caller above its own identity:
 
-    * an OPERATOR label (``is_operator_label``: ruling authors, operator
-      profiles, ``human:*``) other than the caller's own name needs the
+    * an OPERATOR label (``needs_operator_proof``: ruling authors, operator
+      profiles, ``human:*``, ``apollo/operator``) other than the caller's own name needs the
       operator token from EVERY caller. The caller's profile is env-derived and
       its worker ancestry cannot be proven in every topology (a reparented,
       setsid'd helper), so missing ancestry never grants it (Prism
@@ -3632,14 +3632,14 @@ def _comment_author(requested: Optional[str]) -> tuple[str, Optional[str]]:
     Otherwise the caller writes as itself; the requested label survives only
     as ``claimed_author`` on the ``commented`` event, for forensics.
     """
-    from hermes_cli.kanban_identity import is_operator_label, worker_ancestor_profile
+    from hermes_cli.kanban_identity import worker_ancestor_profile
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     caller = _profile_author()
     want = (requested or "").strip()
     if not want or want == caller or kb._operator_token_state() == "ok":
         return want or caller, None
-    if (caller.strip().lower() in RULING_AUTHORS and not is_operator_label(want)
+    if (caller.strip().lower() in RULING_AUTHORS and not needs_operator_proof(want)
             and worker_ancestor_profile() is None):
         return want, None
     return caller, want
@@ -6013,9 +6013,8 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
     receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
     idempotent). Prints codes and counts, never a label."""
     import sqlite3
-    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
-    from hermes_cli import kanban_linear_say as say
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_say as say, kanban_linear_transport as klt, linear_client as lc
 
     counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
     confirmed = {}
@@ -6031,8 +6030,9 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
+                ca.require_attributed(conn)
                 polled = checkpoint.invalidate(conn)
-            except (checkpoint.CheckpointError, OSError) as exc:
+            except (checkpoint.CheckpointError, OSError, ca.CommentsNotMoved) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
         for card, keys in tr.attribution_cards():
@@ -6150,7 +6150,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
         paced, polled, rep = exc, None, li.PollReport()
-    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
@@ -6283,7 +6283,7 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
             archived = klr.unenrol(conn, named=args.name or (), poll=poll)
         except klr.SyncError as exc:
             return _err(f"kanban: {exc}", 2)
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
             print(f"poll: failed: {type(exc).__name__}: {exc}; nothing unenrolled")
             return 3
     for name in archived:

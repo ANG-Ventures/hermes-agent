@@ -88,6 +88,9 @@ def carry_inbound_dedup(predecessor: Any, adapter: Any) -> None:
         current = getattr(adapter, name, None)
         if isinstance(previous, MessageDeduplicator) and isinstance(current, MessageDeduplicator) and current is not previous:
             current.absorb(previous)
+    adopt = getattr(adapter, "adopt_inbound_memory", None)  # what the adapter itself keeps of inbound it took
+    if callable(adopt):
+        adopt(predecessor)
 
 
 def hand_over_held_inbound(source: Any, target: Any) -> None:
@@ -348,6 +351,14 @@ def sender_may_see_activity(adapter: Any, event: Any) -> bool:
         verdict = True
     event._activity_authorized = verdict
     return verdict
+
+
+def note_inbound_settled(adapter: Any, event: Any) -> None:
+    """The gateway acted on ``event`` and no transcript row will say so (a typed answer to a question, a typed
+    approval). An adapter that reads its chats again after a restart takes this to not run the message again."""
+    note = getattr(adapter, "note_inbound_settled", None)
+    if callable(note):
+        note(event)
 
 
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:
@@ -1758,3 +1769,21 @@ def consume_detached_handler_exception(task: asyncio.Task) -> None:
 def append_text(existing: Optional[str], new: Optional[str]) -> str:
     """``existing\\nnew`` when both non-empty; the non-empty one otherwise."""
     return f"{existing}\n{new}" if existing else (new or "")
+
+
+def loggable_text(adapter: Any, event: Any, limit: int) -> str:
+    """The first *limit* characters of an arriving message for a DEBUG line, with no card number where the profile the
+    message is for masks them (``security.mask_card_numbers_user_messages``)."""
+    from gateway.inbound_record import row_content
+    adapter._canonicalize(event.source)   # which profile that is
+    words = (event.text or "")[:limit + 200]   # a number cut at the limit is still seen whole
+    return row_content(words, getattr(adapter, "gateway_runner", None), event.source)[:limit]
+
+
+def cached_file_path(adapter: Any, source: Any, path: Any) -> Any:
+    """*path* of a file something else than ``cache_*_from_bytes`` put in the platform cache, renamed when its name holds
+    a card number and the profile a message from *source* is for masks them. Also the way to a file whose old path was
+    kept."""
+    from gateway.inbound_record import without_card_in_name
+    adapter._canonicalize(source)   # which profile that is
+    return without_card_in_name(path, getattr(adapter, "gateway_runner", None), source)

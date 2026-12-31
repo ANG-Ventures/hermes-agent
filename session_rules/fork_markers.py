@@ -30,16 +30,20 @@ def defuse_steer_origin(text: str) -> str:
     return text.replace(STEER_ORIGIN_HEADER, STEER_ORIGIN_HEADER.replace("(JSON", "(quoted JSON", 1))
 
 
-def steer_origin_names(text: Any, platform_message_id: str) -> bool:
-    """True when an origin JSON in *text* (one per steer joined into the row) has this ``message_id``.
-    The steer's own words and the reply it quotes do not count: they can hold any id."""
-    if not isinstance(text, str):
-        return False
-    for line in _STEER_ORIGIN_JSON.findall(text):
+def steer_origin_ids(text: Any) -> list[str]:
+    """The ``message_id`` of every origin JSON in *text*, one per steer joined into it. The steer's own words and
+    the reply it quotes do not count: they can hold any id."""
+    ids = []
+    for line in _STEER_ORIGIN_JSON.findall(text) if isinstance(text, str) else ():
         try:
             origin = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(origin, dict) and str(origin.get("message_id", "")) == platform_message_id:
-            return True
-    return False
+        if isinstance(origin, dict) and origin.get("message_id") is not None:
+            ids.append(str(origin["message_id"]))
+    return ids
+
+
+def steer_origin_names(text: Any, platform_message_id: str) -> bool:
+    """True when an origin JSON in *text* (one per steer joined into the row) has this ``message_id``."""
+    return platform_message_id in steer_origin_ids(text)

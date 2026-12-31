@@ -27,6 +27,7 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from gateway.platforms.helpers import note_inbound_settled
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -342,11 +343,9 @@ class GatewayInboundMixin(
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
             return ""
-        logger.info(
-            "Gateway turn paused by global emergency stop (platform=%s chat=%s)",
-            getattr(getattr(source, "platform", None), "value", "unknown"),
-            getattr(source, "chat_id", None) or "unknown",
-        )
+        note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        logger.info("Gateway turn paused by global emergency stop (platform=%s chat=%s)",
+                    getattr(getattr(source, "platform", None), "value", "unknown"), getattr(source, "chat_id", None) or "unknown")
         return _paused_notice
 
     @staticmethod
@@ -1448,9 +1447,7 @@ class GatewayInboundMixin(
             logger.debug("Skill command check failed (non-fatal): %s", e)
         return None
 
-    async def _hm_pending_reply_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str
-    ) -> Optional[str]:
+    async def _hm_pending_reply_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
         Only events that may control the gateway (``allow_gateway_control``) can answer them, never
         an admitted turn: it was offered here before its commit, or a slash command queued it."""
@@ -1462,11 +1459,12 @@ class GatewayInboundMixin(
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+        if _reply is not None:
+            note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return _reply
 
-    async def _hm_pre_turn_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
-    ) -> tuple[bool, Optional[str]]:
+    async def _hm_pre_turn_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str,
+                                      is_internal: bool) -> tuple[bool, Optional[str]]:
         """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
         intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
         a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
@@ -1627,18 +1625,16 @@ class GatewayInboundMixin(
             replied(self, event)  # refused for good: a stored message is not handed over again
             return None
         event, source, is_internal = _admitted
+        await inbound_record.mask_command(event, self)
         self._hm_model_effort_typo(event)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
-        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission,
-        # not on the adapter's raw inbound: profile routing, the ignored-channel
-        # guard, plugin hooks and user authorization all reject events above,
-        # and a rejected event must not be able to clear a refusal belonging to
-        # an active turn. This is also the single entry point every lane shares
-        # — Discord interaction passthrough builds its own MessageEvent and
-        # calls handle_message directly, so a teardown on the relay's inbound
-        # handler left those turns muted.
+        # TERMINAL-DECLINE LATCH TEARDOWN. Deliberately placed AFTER admission, not on the adapter's raw inbound: profile
+        # routing, the ignored-channel guard, plugin hooks and user authorization all reject events above, and a rejected
+        # event must not be able to clear a refusal belonging to an active turn. This is also the single entry point every
+        # lane shares — Discord interaction passthrough builds its own MessageEvent and calls handle_message directly, so
+        # a teardown on the relay's inbound handler left those turns muted.
 
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:

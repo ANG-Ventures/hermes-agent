@@ -38,7 +38,8 @@ Log lines (grep ``kanban wake deferred``):
 * ``kanban wake deferred-fire for <task> on <platform>/<chat> after <N>m: ceiling <S>s reached (still: <reason>)``
 * ``kanban wake deferred dropped for <task> on <platform>/<chat>: <why>``
 * ``kanban wake deferred-fire failed for <task> …; kept for retry``
-* ``kanban wake: <N> wake(s) held, the routing index in <state.db> cannot be read …`` (once, then every 5 min)
+* ``kanban wake: <N> wake(s) held, the routing index in <state.db> cannot be read …`` (once, then every 5 min; the same
+  for the conversation store)
 """
 from __future__ import annotations
 
@@ -48,6 +49,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -55,7 +57,7 @@ from typing import Any, Callable, Iterable, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 from gateway.inbound_record import off_loop
-from gateway.kanban_home_link import held_wakes
+from gateway.kanban_home_link import CHATS, ROUTES, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
@@ -69,6 +71,7 @@ DEFAULT_CEILING_S = 1200
 # ``needs_input`` arrives as a ``blocked`` event with payload kind needs_input.
 DEFER_KINDS = frozenset({"review_requested", "blocked", "block_loop_detected"})
 DEFER_TEXT_KINDS = DEFER_KINDS
+_STATE_LOCK = threading.Lock()
 
 
 def state_path() -> Path:
@@ -140,23 +143,54 @@ class PendingWakes:
         self.rows: dict[str, dict] = {}
         # True while the in-memory rows differ from disk after a failed write;
         # :func:`tick` retries the write every poll until it lands.
-        import threading
         self.import_lock = threading.Lock()
         self.prepared = False
         # Rows without a receipt yet, because their board or the conversation store could not be read: they wait.
         self.unimported: set[str] = set()
+        self.unlisted: set[str] = set()     # those of them that wait for the conversation store
         self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
-        self._load()
+        # gateway/kanban_wake_window.py: the wakes that wait there (in this file too), when each chat last got one,
+        # when to ask a chat again that refused, the sends under way and the task that watches.
+        self.window: list[dict] = []
+        self.window_sent: dict[str, float] = {}
+        self.window_retry: dict[str, float] = {}
+        self.window_sends: dict[str, Any] = {}
+        self.window_watch: Any = None
+        self.write_lock = threading.Lock()
+        # Why the file could not be read, "" once it was. Until then its wakes are unknown: nothing is added and
+        # nothing is written over them (Prism c0abbb1fb456). ``_state`` tries again each time it is asked.
+        self.unread = "not read yet"
+        self.load()
 
-    def _load(self) -> None:
+    def load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+            raw = self._read()
+        except OSError as exc:
+            if self.unread != str(exc):     # once, not at every try
+                logger.warning("kanban wake deferred: cannot read state %s: %s; retrying", self.path, exc)
+            self.unread = str(exc) or repr(exc)
             return
-        rows = raw.get("pending") if isinstance(raw, dict) else None
+        rows, window = raw.get("pending"), raw.get("window")
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
+        self.window = [r for r in window if isinstance(r, dict)] if isinstance(window, list) else []
+        self.unread = ""
+
+    def _read(self) -> dict:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return raw
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            pass
+        # No later read can help a damaged file. It is kept beside the new one, and beside an earlier damaged one.
+        aside = self.path.with_name(f"{self.path.name}.damaged-{time.time_ns()}")
+        os.replace(self.path, aside)
+        logger.error("kanban wake deferred: state %s is damaged; kept as %s", self.path, aside.name)
+        return {}
 
     def ready(self, on: bool, known: bool) -> list[tuple[str, dict]]:
         """``known`` False: the board's home has not said its mode, and every wake waits. The mode says what may end a
@@ -169,13 +203,19 @@ class PendingWakes:
         Raises ``OSError`` when the state is not durable: callers must not
         acknowledge (advance a cursor past) an event whose wake is only in memory.
         """
-        data = {"pending": self.rows}
+        with self.write_lock:   # the window's wakes come from other tasks: the last write holds the latest state
+            self._write()
+
+    def _write(self) -> None:
+        if self.unread:
+            raise OSError(f"{self.path} is not read yet: {self.unread}")
+        data = json.dumps({"pending": self.rows, **({"window": self.window} if self.window else {})})
         tmp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".pending-wakes-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
+                fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
@@ -451,11 +491,14 @@ def _recorded_drop_reason(row: dict) -> Optional[str]:
 
 
 def _state(runner: Any) -> PendingWakes:
-    state = getattr(runner, "_kanban_pending_wakes", None)
-    if state is None:
-        state = PendingWakes(state_path())
-        runner._kanban_pending_wakes = state
-    return state
+    with _STATE_LOCK:   # asked from the loop and from threads: two copies would each lose the other's wakes
+        state = getattr(runner, "_kanban_pending_wakes", None)
+        if state is None:
+            state = PendingWakes(state_path())
+            runner._kanban_pending_wakes = state
+        elif state.unread:
+            state.load()
+        return state
 
 
 def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
@@ -475,38 +518,22 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
         conn.close()
 
 
-def _wake_mode(runner: Any) -> tuple[str, bool]:
-    """``(mode, known)`` of ``records.owed_wakes`` where the board is. Not known: the board is away and its home has
-    not answered since the board came to it or this gateway started, or the pointer to it cannot be read."""
-    from gateway.kanban_home_link import home_link
-    from hermes_cli import kanban_coordinator, record_switch
-
-    here = record_switch.mode("owed_wakes")
-    link = home_link(runner)
-    try:
-        pointer = kanban_coordinator.away()
-    except (OSError, ValueError):
-        return link.wake_mode or here, False
-    if pointer is None:
-        return here, True
-    mode = link.mode_at(pointer)
-    return mode or here, mode is not None
-
-
 def prepare(runner: Any) -> None:
     """Import this profile's legacy mirror before either watcher can claim its events. An import cannot be taken back:
     it waits until the board's home has said *on*."""
     from gateway.kanban_owner_wake import _active_profile
 
-    mode, known = _wake_mode(runner)
+    mode, known = wake_mode(runner)
     if mode == "on" and not known:
         return
     if mode != "on":
         state = getattr(runner, "_kanban_pending_wakes", None)
         if state is not None:
-            state.prepared = False
+            state.prepared, state.unlisted = False, set()
         return
     state = _state(runner)
+    if state.unread:    # the next call tries again
+        return
     with state.import_lock:
         if not state.prepared:
             _import(state, _active_profile(runner))
@@ -515,12 +542,15 @@ def prepare(runner: Any) -> None:
 def _import(state, profile):
     """A row that cannot be imported costs itself only: it stays, and the next call tries it again."""
     from hermes_cli import conversations, kanban_wakes
-    state.unimported = set()
+    state.unimported, state.unlisted = set(), set()
     for key, row in list(state.rows.items()):
         if row.get("wake_refs") and not row.get("has_legacy_wake"):
             continue
         try:
             state.rows[key] = kanban_wakes.import_pending(row, profile)
+        except conversations.ConversationStoreUnavailable:
+            state.unimported.add(key)
+            state.unlisted.add(key)
         except Exception as exc:  # health: allow BLE001 -- one bad row or board must not stop the others
             if not _ended_with_board(state, key, row):
                 state.unimported.add(key)
@@ -537,13 +567,14 @@ def _import(state, profile):
             if conversations.get(row["sub"].get("conversation_id")) is None:
                 logger.info("kanban wake deferred: %s is for a chat this gateway does not have; left to its own", key)
                 continue
-        except conversations.ConversationStoreUnavailable as exc:
+        except conversations.ConversationStoreUnavailable:
             state.unimported.add(key)
-            logger.warning("kanban wake deferred: %s not taken from the board (%s); retrying", key, exc)
+            state.unlisted.add(key)
             continue
         if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
             state.rows[key] = row
             state.unimported.discard(key)
+            state.unlisted.discard(key)
     if state.rows or state.unsaved:
         try:
             state.write()
@@ -573,11 +604,14 @@ async def record(runner: Any, **fields: Any) -> dict:
     """Add one pending row and make it durable before returning.
 
     Raises ``OSError`` when the write fails; the row is rolled back first so a
-    retried claim does not leave a memory-only twin that fires later.
+    retried claim does not leave a memory-only twin that fires later. So does a
+    state file that cannot be read.
     """
     import asyncio
 
     state = _state(runner)
+    if state.unread:
+        raise OSError(f"{state.path} is not read yet: {state.unread}")
     key = row_key(fields.get("board"), fields["sub"])
     previous = state.rows.get(key)
     refs = fields.get("wake_refs")
@@ -594,7 +628,7 @@ async def record(runner: Any, **fields: Any) -> dict:
         try:
             await asyncio.to_thread(state.write)
         except OSError:
-            if not refs or _wake_mode(runner)[0] != "on":
+            if not refs or wake_mode(runner)[0] != "on":
                 raise
             # Already durable on the board. Keep it in the tick and retry the mirror.
             state.unsaved = True
@@ -743,9 +777,12 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
 
 
 def _report_kept(runner, row, exc) -> None:
-    if isinstance(exc, StoredRouteUnread):
-        held_wakes(runner).hold()       # said once for all of them
-        return
+    from hermes_cli.conversations import ConversationStoreUnavailable
+
+    for fault, store in ((StoredRouteUnread, ROUTES), (ConversationStoreUnavailable, CHATS)):
+        if isinstance(exc, fault):
+            held_wakes(runner, store).hold()       # said once for all of them
+            return
     logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                    row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
 
@@ -770,17 +807,35 @@ def _report_lost(key, on, filed, held) -> None:
                        "the file", key, lost)
 
 
+def _chats_unread() -> tuple[Path, bool]:
+    from hermes_cli import conversations
+
+    try:
+        conversations.get("")
+    except conversations.ConversationStoreUnavailable:
+        return conversations.conversations_db_path(), True
+    return conversations.conversations_db_path(), False
+
+
 async def tick(runner: Any, *, now: Optional[float] = None,
                downgrade: Optional[Callable[[dict], Optional[str]]] = None) -> int:
     """:func:`_fire_due`. It is the last step of a notifier tick, so it also reports the wakes this tick held because
-    the routing index cannot be read, the notifier's own included."""
+    the routing index or the conversation store cannot be read, the notifier's own included."""
+    import asyncio
+
     try:
         return await _fire_due(runner, now, downgrade)
     finally:
-        held = held_wakes(runner)
+        held = held_wakes(runner, ROUTES)
         if held.silence is not None:
             store = runner.session_store
             held.ticked(store.routing_index_path(), await off_loop(runner, store.routes_unread))
+        held = held_wakes(runner, CHATS)
+        for _ in _state(runner).unlisted:
+            held.hold()
+        if held.silence is not None:
+            path, unread = await asyncio.to_thread(_chats_unread)
+            held.ticked(path, unread or bool(held.held))    # damage can cost one chat's row and not the probe
 
 
 async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Callable[[dict], Optional[str]]]) -> int:
@@ -798,7 +853,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
     from gateway.kanban_watchers_notifier import claimant_id
 
     try:
-        mode, known = await asyncio.to_thread(_wake_mode, runner)
+        mode, known = await asyncio.to_thread(wake_mode, runner)
         await asyncio.to_thread(prepare, runner)
     except Exception as exc:
         logger.exception("kanban deferred import unavailable (%s); retrying", exc)

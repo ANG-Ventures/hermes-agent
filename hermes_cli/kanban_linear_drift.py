@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from hermes_cli import kanban_linear_parts as pt, linear_client as lc
+from hermes_cli import kanban_comment_archive as ca, kanban_linear_parts as pt, linear_client as lc
 from hermes_cli.kanban_linear_request import LinearError, QuotaPaced
 
 WINDOW = 250   # the most ids of one kind in a request (Linear's page limit)
@@ -249,8 +249,9 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
         return not {known.get(card, ("", 0))[0], _code(nodes.get(tr._card_iid(card)), tr.team_id)} & {ARCHIVED, TRASHED}
 
     doubt = {iid for iid in w.issues.values() if _code(nodes.get(iid), tr.team_id) in (DELETED, MOVED)}
-    lost = {key: state["task_id"] for key, cid in w.comments.items() if (cid not in there or there[cid])
-            and (state := cap._state(conn, "comment", key)) and gone(key, state["task_id"])}
+    lost = {key: card for key, cid in w.comments.items() if (cid not in there or there[cid])
+            and (card := (cap._state(conn, "comment", key) or {}).get("task_id") or cap.linear_moved_card(conn, key))
+            and gone(key, card)}
     doubt |= {iid for card in lost.values() if (iid := tr._card_iid(card))}
     if tr.comment_parts:
         doubt |= {iid for key, card in lost.items() if (iid := tr._comment_home(card, key)[1])}
@@ -271,15 +272,18 @@ def _look_again(conn: sqlite3.Connection, tr: Any, w: Window, reply: tuple) -> t
     return nodes, {key: card for key, card in lost.items() if gone(key, card)}
 
 
-def _send_again(conn: sqlite3.Connection, keys: list) -> None:
+def _send_again(conn: sqlite3.Connection, card: str, keys: list) -> None:
     """Take back the confirmation of ``keys`` and capture them as new, in this order: the flush after this sends what
     Linear does not hold, under the ids they have. One that is not confirmed is on its way already. A comment edited here
     since keeps its confirmation, by which the flush refuses the new text under the old id; that stops its card, so it
-    goes last. Its checkpoint receipt goes all the same: Linear no longer holds what that proved."""
+    goes last. Its checkpoint receipt goes all the same: Linear no longer holds what that proved. Moved comments of
+    ``card`` are brought back first: only their text on the board can be sent."""
     def has(table: str, key: tuple) -> bool:
         return conn.execute(f"SELECT 1 FROM {table} WHERE kind = ? AND key = ?", key).fetchone() is not None
 
     with lo._txn(conn):
+        if any(kind == "comment" for kind, _ in keys):
+            ca.bring_back(conn, [card], required=False)
         keys = [k for k in keys if has("kanban_linear_out_confirmed", k)]
         edited = [k for k in keys if k[0] == "comment" and has("kanban_capture_dirty", k)]
         again = [k for k in keys if k not in edited]
@@ -343,13 +347,13 @@ def _handle(conn: sqlite3.Connection, tr: Any, card: str, iid: str, node: Option
     ours = tr._native_issue(card) is None
     if code == DELETED and ours:
         comments = sorted(cap.linear_comment_ids(conn, [card]), key=int)
-        _send_again(conn, [("card", card), *(("comment", key) for key in comments),
+        _send_again(conn, card, [("card", card), *(("comment", key) for key in comments),
                            *(("link", key) for key in _links(conn, card, removed=False))])
         _note(conn, card, code)   # until :func:`settle`
         return lo.PENDING
     back = code == MOVED and ours and node is not None and _move_back(tr, card, iid, node)
     # Unconfirmed also when nothing can be sent: a checkpoint must not promise a card a rebuild will not find.
-    _send_again(conn, [("card", card)])
+    _send_again(conn, card, [("card", card)])
     _note(conn, card, "" if back else code, stops=not back)
     return lo.PENDING if back else lo.CONFLICT
 
@@ -397,7 +401,7 @@ def check(conn: sqlite3.Connection, tr: Any) -> Found:
                 _note(conn, name)
         for key, card in sorted(lost.items(), key=lambda kv: int(kv[0])):
             if _code(nodes.get(tr._card_iid(card)), tr.team_id) != DELETED:   # else it goes with its issue
-                _send_again(conn, [("comment", key)])
+                _send_again(conn, card, [("comment", key)])
                 if tr.comment_parts and pt.part_of(conn, key) > 1:
                     part = nodes.get(tr._comment_home(card, key)[1])
                     if part is None or part.get("trashed"):   # not sent: the flush refuses it and names the part

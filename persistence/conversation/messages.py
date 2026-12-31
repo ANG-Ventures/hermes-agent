@@ -305,7 +305,7 @@ class RowDisposition(Enum):
 
 @dataclass(frozen=True, slots=True)
 class RowOutcome:
-    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata) the caller takes into its live dict, ``None`` when there is nothing to take."""
+    """Per-row result of ``append_batch`` in batch order: the row's stamp, what happened to it, and ``canonical_row``, the durable row (or lent metadata, or the content of a copied row whose files were gone) the caller takes into its live dict, ``None`` when there is nothing to take."""
 
     id: MessageId
     disposition: RowDisposition

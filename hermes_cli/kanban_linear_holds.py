@@ -19,6 +19,7 @@ from hermes_cli import kanban_db as kb
 
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
+DISPATCHER = "kanban-dispatcher"   # the author of ``kanban_db._insert_dispatcher_comment``
 OVER_CAP, BODY_OVER_CAP = "linear_comment_over_cap", "linear_body_over_cap"
 # A refusal of the card's own title or body that only an edit or a release ends; unreadable secret stores pass by themselves.
 _TEXT_REFUSED = re.compile(r"card \S+: (egress:(?!secret_store_unreadable:)[a-z_]+:(?:title|body))")
@@ -127,6 +128,15 @@ def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool, masks:
         text and not sr.released(conn, "comment", key, field, text) and (
             sr.known(conn, lo.text_hash(text)) or sr.remembered_secret(conn, "comment", key, field, lo.text_hash(text)))
         for field, text in (("comment", state.get("body")), ("author", state.get("author"))))
+
+
+def comment_holds_claim(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
+    """The unsent comment ``key`` holds a claim: not one the send filter withholds, and not the dispatcher's own note. A
+    dispatch pass writes its collision warning seconds before it claims the card, so that note refused the pass its own
+    card whenever the claim's flush ran out of time (t_01dae1d5). ``linear-sync`` sends it."""
+    from hermes_cli import kanban_db_capture as cap
+    author = (cap._state(conn, "comment", key) or {}).get("author")
+    return author != DISPATCHER and not comment_withheld(conn, key, real_text)
 
 
 # --- holds ----------------------------------------------------------------------------------------------------------
