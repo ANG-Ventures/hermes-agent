@@ -9,6 +9,7 @@ import pytest
 from agent.error_classifier import FailoverReason
 from agent.fallback_notice import fallback_reason_text
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_superseded_open
 from hermes_cli.kanban_ran_on import ran_on_line
 
 T0 = 1798700000
@@ -70,6 +71,22 @@ CASES = [
 ]
 
 
+def _park(conn, tid, run_id):
+    """A completion whose closed PR has an open superseder goes to review through its own path."""
+    target = {"closed": "o/r#1", "successor": "o/r#2", "token": "CLOSED: SUPERSEDED-BY #2"}
+    assert kanban_superseded_open.park(conn, tid, [target], expected_run_id=run_id, summary="shipped it",
+                                       metadata={}, own_prs=["o/r#1"])
+
+
+def test_a_card_parked_on_a_superseding_pr_says_it_too(claimed):
+    conn, tid, run_id = claimed(_hop(0, OPUS, SOL, "billing"))
+    line = f"Ran on {SOL} instead of {OPUS} from {_at(0)}: billing or quota exhausted"
+    _park(conn, tid, run_id)
+    assert kb.get_run(conn, run_id).summary.endswith(f"shipped it\n{line}")
+    [event] = [e for e in kb.list_events(conn, tid) if e.kind == "review_requested"]
+    assert event.payload["ran_on"] == line
+
+
 @pytest.mark.parametrize("hand_back", [_complete, _review])
 @pytest.mark.parametrize("hops, line", CASES)
 def test_the_handback_ends_with_the_line_only_when_the_model_changed(claimed, hand_back, hops, line):
@@ -84,15 +101,27 @@ def test_the_handback_ends_with_the_line_only_when_the_model_changed(claimed, ha
 
 
 def test_an_earlier_run_of_the_card_is_not_this_runs_model(claimed):
-    conn, tid, first = claimed(_hop(0, OPUS, SOL))
-    assert ran_on_line(conn, tid, first) and ran_on_line(conn, tid, first + 1) is None
+    conn, _, first = claimed(_hop(0, OPUS, SOL))
+    assert ran_on_line(conn, first) and ran_on_line(conn, first + 1) is None
+
+
+@pytest.mark.parametrize("source, target, changed", [
+    ("gpt-5.4", "openai/gpt-5.4", False),              # Codex -> OpenRouter
+    ("anthropic/claude-opus-4.6", "claude-opus-4-6", False),
+    ("gpt-5.4", "openai/gpt-5.4-mini", True),
+    ("org-a/house-model", "org-b/house-model", True),  # unknown ids: the namespace is part of the name
+    ("custommodel", "CustomModel", True),
+])
+def test_another_spelling_of_the_same_model_is_no_change(claimed, source, target, changed):
+    conn, _, run_id = claimed(_hop(0, source, target))
+    assert bool(ran_on_line(conn, run_id)) is changed
 
 
 @pytest.mark.parametrize("extra, words", [
-    ({"cause": "rate_limit"}, "rate limit"), ({}, "authentication failed")])
+    ({"cause": "rate_limit"}, "rate limit"), ({}, "provider failure")])
 def test_a_start_up_fallback_gives_the_cause_not_the_raw_error(claimed, extra, words):
-    conn, tid, run_id = claimed(_hop(0, OPUS, SOL, "Codex credential is in cooldown.", stage="auth", **extra))
-    assert ran_on_line(conn, tid, run_id).endswith(f": {words}")
+    conn, _, run_id = claimed(_hop(0, OPUS, SOL, "Codex credential is in cooldown.", stage="auth", **extra))
+    assert ran_on_line(conn, run_id).endswith(f": {words}")
 
 
 def test_an_unreadable_event_does_not_stop_the_handback(claimed):

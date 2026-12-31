@@ -4488,6 +4488,7 @@ def _announce_fallback_switch(
             stage="runtime", from_provider=old_provider, from_model=old_model,
             to_provider=fb_provider, to_model=fb_model,
             reason=getattr(reason, "value", reason),
+            cause=getattr(display_reason, "value", display_reason),  # what the banner says
         )
         # Chat announce — gated on model.announce_route_change (default on).
         _announce_on = True

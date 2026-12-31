@@ -13928,7 +13928,7 @@ def complete_task(
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
         run_summary, ran_on = _kro.add_to_handback(
-            conn, task_id, _current_run_id(conn, task_id), summary if summary is not None else result)
+            conn, _current_run_id(conn, task_id), summary if summary is not None else result)
         run_id = _end_run(
             conn, task_id, outcome=run_outcome, status="done", summary=run_summary, metadata=metadata)
         # If complete_task was called on a never-claimed task (ready or
@@ -16771,7 +16771,7 @@ def _request_review_txn(
             staged_copies.extend(_stage_completion_artifacts(
                 conn, task_id, metadata, now, uploaded_by="kanban_request_review",
             ))
-        run_summary, ran_on = kanban_ran_on.add_to_handback(conn, task_id, _current_run_id(conn, task_id), summary)
+        run_summary, ran_on = kanban_ran_on.add_to_handback(conn, _current_run_id(conn, task_id), summary)
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="review_requested", status="review", summary=run_summary,
             metadata=metadata, synthesize=bool(summary or metadata), profile=implementer)

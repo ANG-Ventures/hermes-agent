@@ -83,6 +83,16 @@ def _one_line(msg: str) -> str:
     return first if len(first) <= LINE_CHARS else first[: LINE_CHARS - 1] + "…"
 
 
+# The model disclosure a done / ready line carries below its header (``kanban_ran_on``, t_ac8c514d).
+_RAN_ON_RE = re.compile(r"\nRan on \S+ instead of \S+ from \d\d:\d\d.*$")
+
+
+def _ran_on(msg: str) -> str:
+    """The message's ``\\nRan on X instead of Y ...`` line, else empty."""
+    hit = _RAN_ON_RE.search((msg or "").rstrip())
+    return hit.group(0) if hit else ""
+
+
 def _compact(msg: str, repeats: int = 1) -> str:
     """``✔ t_x [board] title`` (board shown only off default), clipped to COMPACT_CHARS.
     ``repeats`` > 1 renders the id as ``t_x×N`` (r143)."""
@@ -202,17 +212,31 @@ def render(lines: list[str], dropped: int = 0, folds: Optional[list] = None) -> 
     if dropped:
         tail.append(f"-# {dropped} older line(s) dropped while this channel was unreachable")
     tail.append(FAMILY_TAG)
-    full = [m if m.startswith("⏳") and " cards landed" in m else _one_line(m) for m in lines]
+    full = [m if m.startswith("⏳") and " cards landed" in m else _one_line(m) + _ran_on(m) for m in lines]
     if len("\n".join([head] + full + tail)) <= MAX_MESSAGE_CHARS:
         return "\n".join([head] + full + tail)
     budget = MAX_MESSAGE_CHARS - len(head) - sum(len(t) + 1 for t in tail) - 80
-    compact = [_compact(m, reps.get(i, 1)) for i, m in enumerate(kept)]
+    compact = [_compact(m, reps.get(i, 1)) + _ran_on(m) for i, m in enumerate(kept)]
     if sum(len(c) + 1 for c in compact) <= budget:
         return "\n".join([head] + compact + tail)
     # Titles do not fit: one line per transition kind listing every card id, so the
     # day's card flow stays readable in one post (r142 C: titled-compact dropped 102
     # of 671 ids at a 30 min window).
-    return "\n".join([head] + _grouped_ids(raw, budget) + tail)
+    notes = _ran_on_notes(kept, budget // 2)
+    return "\n".join([head] + _grouped_ids(raw, budget - sum(len(n) + 1 for n in notes)) + notes + tail)
+
+
+def _ran_on_notes(lines: list[str], budget: int) -> list[str]:
+    """``t_x: Ran on X instead of Y ...`` per card that has it, for the tier that lists ids only."""
+    notes = [f"{key[2]}: {_ran_on(m).strip()}" for m in lines if _ran_on(m) and (key := _repeat_key(m))]
+    out: list[str] = []
+    for i, note in enumerate(notes):
+        if len(note) + 1 > budget - 40:  # room for the tally line
+            out.append(f"+{len(notes) - i} more ran on another model")
+            break
+        out.append(note)
+        budget -= len(note) + 1
+    return out
 
 
 _KIND_WORDS = {"👀": "ready", "✔": "done", "↩️": "closed", "↩": "closed", "⏸": "blocked", "⏳": "landed"}
