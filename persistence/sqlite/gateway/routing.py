@@ -516,6 +516,12 @@ class SQLiteRoutingRepository:
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
 
+    def routes_of_key(self, session_key: str) -> dict[str, str]:
+        with translated():
+            holder = self._store.holder()
+            rows = holder._read_all("SELECT scope, entry_json FROM gateway_routing WHERE session_key = ?", (session_key,))
+        return {r["scope"]: r["entry_json"] for r in rows}
+
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
         with translated():
             holder = self._store.holder()

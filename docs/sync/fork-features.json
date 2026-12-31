@@ -9481,5 +9481,55 @@
       "cli"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_openai_door_voice_key.py"
+  },
+  {
+    "feature": "one table of provider ids (hermes_cli/provider_ids.py): the four alias tables are views of it, `qwen` is `alibaba` for every caller, and a saved catalogue key (`kimi-for-coding`) lists its provider's models",
+    "tests": [
+      "tests/hermes_cli/test_provider_ids.py"
+    ],
+    "paths": [
+      "hermes_cli/provider_ids.py",
+      "hermes_cli/providers.py",
+      "hermes_cli/auth.py",
+      "hermes_cli/auth_*.py",
+      "hermes_cli/models.py",
+      "hermes_cli/models_*.py",
+      "plugins/model-providers/alibaba/__init__.py",
+      "plugins/model-providers/qwen-oauth/__init__.py"
+    ],
+    "why": "Upstream keeps four hand-written alias tables that disagree, and its qwen-oauth plugin claims `qwen`. In a merge, move an alias upstream adds into PROVIDER_IDS instead of taking its table back. Cards t_e7fee763 (#1619), t_43403f44.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
+  },
+  {
+    "feature": "Batch model switch for live chats: hermes sessions set-model and /model-batch, with compaction, revert and --until",
+    "tests": [
+      "tests/gateway/model_batch/test_batch.py",
+      "tests/gateway/model_batch/test_cli.py"
+    ],
+    "paths": [
+      "gateway/model_batch/*.py",
+      "gateway/slash_commands_model*.py",
+      "gateway/slash_commands_session*.py",
+      "gateway/run_watchers*.py",
+      "gateway/run_startup*.py",
+      "gateway/run_bootstrap*.py",
+      "hermes_cli/sessions_set_model.py",
+      "hermes_cli/commands*.py"
+    ],
+    "why": "The owner moves a batch of chats onto a lane or seat whose allowance is about to lapse and back. It hangs on small hooks in upstream files (the quiet mode of _run_agent_route_commands, _source_as_user, the watcher list, the control-socket verb, the CommandDef); a merge that drops one leaves the command listed but dead. Card t_3a66d7d5.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
   }
 ]

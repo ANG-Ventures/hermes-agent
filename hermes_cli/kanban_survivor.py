@@ -4254,7 +4254,7 @@ def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, 
             )
             if proc.returncode != 0:
                 raise SurvivorUnavailable('survivor_unavailable: remote workspace held: ' + (proc.stderr or '')[:200])
-            return True
+            return kanban_workspaces.removed(conn, task_id, remote_host.name, str(path))
         if not path:
             raise SurvivorUnavailable("survivor_unavailable: deletion target missing")
         workspace = Path(path).expanduser().resolve(strict=True)

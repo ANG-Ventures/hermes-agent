@@ -24,6 +24,7 @@ from persistence.conversation.messages import (
 )
 from persistence.conversation.sessions import TitleSource
 from tests._delegation_ledger import ledger_path, ledger_transaction
+from tests.fixtures.handle_repositories import HandleRepositories as _HandleRepositories
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -75,12 +76,6 @@ def _stores_open_as(monkeypatch, make_store):
     """Every store the gateway opens through the storage interface is ``make_store(<the store's file>)``."""
     monkeypatch.setattr(persistence_assembly, "open_persistence",
                         lambda scope, **_kwargs: make_store(persistence_assembly.store_location(scope)))
-
-
-class _HandleRepositories:
-    """A fake store that is its own storage handle: every repository it is read through is the fake itself."""
-
-    sessions = messages = lineage = coordination = property(lambda self: self)
 
 
 class _ResumeStore(_HandleRepositories):

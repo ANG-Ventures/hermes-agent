@@ -102,10 +102,12 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool]]:
-    """``(line, top)`` for each line of a card that can declare something: not one in a fenced code block, an HTML
-    comment or a block quote. ``top``: it stands in no list item and is not indented like code. CommonMark says where a
-    block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``."""
+def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str, bool, bool]]:
+    """``(line, top, bullet)`` for each line of a card that can declare something: not one in a code block (fenced or
+    indented), an HTML comment or a block quote, nor one from a heading inside a list item to the end of that item.
+    ``top``: it stands in no list item and is not indented like code. ``bullet``: a list item begins on it, and it is
+    no heading. CommonMark says where a block ends, so nothing begun inside a container reaches past it. Empty if no line reads as one of ``declarations``. Raises when markdown-it is missing or
+    fails: a caller must not take that for a card that declares nothing."""
     lines = (body or "").splitlines()
     if not any(rule.match(line) for line in lines for rule in declarations):
         return []
@@ -114,22 +116,34 @@ def card_lines(body: Optional[str], *declarations: re.Pattern) -> list[tuple[str
     indent = [len(text) - len(text.lstrip()) for text in (line.expandtabs(4) for line in lines)]
     markdown, tokens = MarkdownIt("commonmark"), []
     markdown.block.parse("\n".join(lines).replace("\0", " "), markdown, {}, tokens)
-    hidden, nested = set(), set()
+    hidden, nested, bullets, items = set(), set(), set(), []
     for token in tokens:
-        if token.type == "fence" or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
+        if token.type in ("fence", "code_block") or token.type == "html_block" and token.content.lstrip().startswith("<!--"):
             hidden.update(range(*token.map))
         elif token.type == "blockquote_open":
             # a line that only goes on with the quote's text, at the margin, was meant as a line of the card
-            hidden.update(i for i in range(*token.map) if indent[i] > 1 or lines[i].lstrip().startswith(">"))
+            hidden.update(i for i in range(*token.map) if indent[i] or lines[i].lstrip().startswith(">"))
+            items.append([])   # a heading in the quote says nothing about the item around it
         elif token.type == "list_item_open":
             first, end = token.map
-            nested.update(i for i in range(first, end) if i == first or indent[i] > 1)   # so was this one
-    return [(line, i not in nested and indent[i] < 4) for i, line in enumerate(lines) if i not in hidden]
+            items.append([i for i in range(first, end) if i == first or indent[i]])   # so was this one
+            nested.update(items[-1])
+            bullets.add(first)
+        elif token.type in ("list_item_close", "blockquote_close"):
+            items.pop()
+        elif token.type == "heading_open" and items and items[-1]:
+            own, start = items[-1][0], token.map[0]
+            # underlining makes the item's own line a heading too: `- src/a.py` over `---` still names a path, but
+            # `- any` there is no bullet that lifts the limit
+            hidden.update(i for i in items[-1] if i >= start and (i != own or token.markup.startswith("#")))
+            if start == own:
+                bullets.discard(own)
+    return [(line, i not in nested and indent[i] < 4, i in bullets) for i, line in enumerate(lines) if i not in hidden]
 
 
 def declared_no_pr(body: Optional[str]) -> Optional[str]:
     """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
-    for line, _top in card_lines(body, _NO_PR):
+    for line, _top, _bullet in card_lines(body, _NO_PR):
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None
@@ -381,12 +395,28 @@ def body_before(conn, task_id) -> Optional[str]:
     return (task.body if task else None) or ""
 
 
+def _marked(conn, task_id) -> dict:
+    """``{placement pair: (ids of its rows marked BY_HAND, whether a person took the pair out)}``. Taken out: the newest
+    row of the text's own line has the mark, whatever became of a flag beside it; or no row is left, and the newest has
+    it. A host is one pair under all its names, however each row stored it."""
+    rows = conn.execute("SELECT id, name, value, source, set_by, removed_at FROM task_attrs WHERE task_id=? "
+                        "AND name IN (?,?,?) ORDER BY id", (task_id, *PLACEMENT)).fetchall()
+    if not any(mark == BY_HAND for *_, mark, _ in rows):
+        return {}   # nearly every card: no need to read the registry
+    pairs, registry = {}, pin_registry()[1:]
+    for rid, name, value, source, mark, removed_at in rows:
+        pair = name, _host_id(value, registry) if name == "host" else value
+        pairs.setdefault(pair, []).append((rid, source == "body", mark == BY_HAND, removed_at is None))
+    return {pair: ([rid for rid, _, by_hand, _ in found if by_hand],
+                   [by_hand for _, line, by_hand, _ in found if line][-1:] == [True]
+                   or found[-1][2] and not any(live for *_, live in found))
+            for pair, found in pairs.items()}
+
+
 def removed_by_hand(conn, task_id) -> set:
-    """The placement pairs whose newest row a person took out. A pair no row ever recorded is not among them, nor one
-    an edit closed: with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
-    return {(name, value) for name, value, mark, _ in conn.execute(
-        "SELECT name, value, set_by, MAX(id) FROM task_attrs WHERE task_id=? AND name IN (?,?,?) GROUP BY name, value",
-        (task_id, *PLACEMENT)) if mark == BY_HAND}
+    """The placement pairs a person took out. A pair no row ever recorded is not among them, nor one an edit closed:
+    with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
+    return {pair for pair, (_, taken_out) in _marked(conn, task_id).items() if taken_out}
 
 
 def before_edit(conn, task_id, body, studio):
@@ -418,18 +448,27 @@ def generated(conn, task_id, pairs) -> bool:
     return all(r.source == "reroute" for r in read_attrs(conn, task_id) if (r.name, r.value) in pairs)
 
 
+def pinned_by_hand(rows) -> bool:
+    """Whether a person set the pin that counts. Such a pin was never taken without a reason, so no undo leaves it bare."""
+    return [r.source in ("flag", "operator") for r in rows if r.name == "host" and r.source != "body"][-1:] == [True]
+
+
 def _generated(row):
     return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
 
 
-def _resolved(rows):
-    """Each row with its ``(name, value)``, a host by the name the router resolves: a pin by alias is the same pin."""
+def _host_id(value, registry):
+    """The name the router resolves a host to: a pin by alias is the same pin."""
     from hermes_cli import kanban_worker_pool as pool
 
+    return pool._resolve_pin_words((value,), *registry)[0] or value
+
+
+def _resolved(rows):
+    """Each row with its ``(name, value)``, a host by :func:`_host_id`."""
     registry = pin_registry()[1:] if any(r.name == "host" and r.source != "body" for r in rows) else ((), {})
     for row in rows:
-        host = pool._resolve_pin_words((row.value,), *registry)[0] if row.name == "host" else None
-        yield row, (row.name, host or row.value)
+        yield row, (row.name, _host_id(row.value, registry) if row.name == "host" else row.value)
 
 
 def _retired(rows, before, after, body):
@@ -473,10 +512,10 @@ def _apply_edit(conn, task_id, old, body, studio):
             for r in read_attrs(conn, task_id, "requires")
     ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
-    for pair in before - after:   # the line is gone, and with it what a person said about it
-        conn.execute("UPDATE task_attrs SET set_by=NULL WHERE task_id=? AND name=? AND value=? AND set_by=?",
-                     (task_id, *pair, BY_HAND))
-    return before & after & removed_by_hand(conn, task_id)
+    marked = _marked(conn, task_id)
+    for pair in (before - after) & marked.keys():   # the line is gone, and with it what a person said about it
+        conn.executemany("UPDATE task_attrs SET set_by=NULL WHERE id=?", [(rid,) for rid in marked[pair][0]])
+    return {pair for pair in before & after & marked.keys() if marked[pair][1]}
 
 
 def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,

@@ -371,3 +371,20 @@ def test_new_date_during_the_gate_keeps_the_deployment_wait(board, monkeypatch):
     monkeypatch.setattr(kb, 'write_txn', late)
     gate.reevaluate_pr_gates(c, prefetched=snap)
     assert moved and [w.kind for w in waits.open_waits(c, tid) if w.kind != 'time'] == ['pr_deployed']
+
+
+@pytest.mark.parametrize('reason, action', [
+    ('unblock_when: pr_merged:o/r#1\n\nSee `add unblock_when:\n`', 'unblocked'),                 # closes on the next line
+    ('unblock_when: pr_merged:o/r#1\n\nSee `the\nempty unblock_when:`', 'unblocked'),            # opens on the line before
+    ('unblock_when: pr_merged:o/r#1\n- see `add unblock_when:\n  ` there', 'unblocked'),
+    ('unblock_when: pr_merged:o/r#1\n\nA stray `\n\nCorrection: unblock_when:\n\nand `', None),  # no span crosses a block
+    ('unblock_when: pr_merged:o/r#1\n- a stray `\n- Correction: unblock_when:\n- and `', None),
+    ('unblock_when: pr_merged:o/r#1\nSee `x`.\nCorrection: unblock_when:\nSee `y`.', None),
+    ('unblock_when: pr_merged:o/r#1\n\nA literal \\` here.\nCorrection: unblock_when:\nSee `y`.', None),   # escaped: opens nothing
+    ('unblock_when: pr_merged:o/r#1\n\nA path \\\\`x\nadd unblock_when:\n`', 'unblocked'),   # an escaped backslash, then a span
+    ('unblock_when: pr_merged:o/r#1\n\nA path `C:\\` here.\nCorrection: unblock_when:\nSee `y`.', None)])   # no escapes in a span
+def test_a_quoted_empty_marker_can_wrap_its_line(board, reason, action):
+    c, _ = board
+    tid = block(c, reason)
+    assert [o.action for o in tick(c)] == ([action] if action else [])
+    assert kb.get_task(c, tid).status == ('ready' if action else 'blocked')

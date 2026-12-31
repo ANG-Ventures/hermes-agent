@@ -364,3 +364,29 @@ def test_send_back_before_any_review_keeps_the_declared_verdict(c, working):
     assert (ok, how) == (True, "in_flight" if working else "requeued")
     waits.reconcile(c, [tid])
     assert [w.id for w in waits.open_waits(c, tid, scope="review")] == [wid]
+
+
+def test_send_back_before_the_first_review_does_not_end_it_when_it_parks(c):
+    tid = kb.create_task(c, title="turn", assignee="builder")
+    wid, = kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    ok, how = kb.request_sendback(c, tid, payload={"source": "ci-red", "reason": "fix", "summary": "fix"})
+    assert (ok, how) == (True, "requeued")
+    c.execute("UPDATE task_events SET created_at=created_at-30 WHERE kind='sendback'")
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="ready", reviewer="human:one", force=True)
+    assert kb.block_task(c, tid, kind="deferred", until=int(time.time()) + 600, reason="later")
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == "review"
+    waits.reconcile(c, [tid])
+    assert [(w.id, w.target) for w in waits.open_waits(c, tid, scope="review")] == [(wid, "o/r#1")]
+
+
+def test_send_back_after_a_demoted_review_ends_the_declared_verdict(c):
+    tid = review(c)
+    old, = kb.card_records("waits", ["open", tid, "verdict:o/r#1"], conn=c, on="human:one")
+    c.execute("UPDATE task_waits SET opened_at=opened_at-60")
+    c.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))   # as a reopened parent leaves it
+    assert waits._was_reviewed(c, tid, 0) is False
+    ok, how = kb.request_sendback(c, tid, payload={"source": "ci-red", "reason": "fix", "summary": "fix"})
+    assert (ok, how) == (True, "requeued")
+    assert waits._was_reviewed(c, tid, 0) is True

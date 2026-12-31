@@ -471,7 +471,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--json", action="store_true")
 
 
-def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
+def _task_scope(task_id: str, given: Sequence[str] = ()) -> tuple[list[str], Optional[float]]:
+    """Raises when the card's text cannot be read: an empty scope would say that nothing is out of it.
+    ``given``: the scope the caller named instead, so the text is not read."""
+    recorded = None
     mode = record_switch.mode("attrs")
     try:
         from hermes_cli import kanban_db as kb
@@ -489,8 +492,7 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
                     scope = [] if paths == ["any"] else paths
                     if mode == "on":
                         return scope, task.created_at
-                    if set(scope) != set(kb.card_declared_scope(task.body)[0]):
-                        attrs.differs("scope_path", task_id)
+                    recorded = set(scope)
         finally:
             conn.close()
     except Exception as exc:  # board unreachable: measure without card context
@@ -500,13 +502,18 @@ def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
         return [], None
     if task is None:
         return [], None
-    return kb.card_declared_scope(task.body)[0], task.created_at
+    if given:
+        return list(given), task.created_at
+    scope = kb.card_declared_scope(task.body)[0]
+    if recorded is not None and recorded != set(scope):
+        attrs.differs("scope_path", task_id)
+    return scope, task.created_at
 
 
 def run(args: argparse.Namespace) -> int:
     scope, since = list(args.scope), None
     if args.task:
-        task_scope, since = _task_scope(args.task)
+        task_scope, since = _task_scope(args.task, scope)
         scope = scope or task_scope
     root = Path(args.path).resolve()
     repos = [root] if (root / ".git").exists() else workspace_checkouts(root)

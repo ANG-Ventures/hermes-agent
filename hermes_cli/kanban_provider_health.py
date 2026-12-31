@@ -521,6 +521,37 @@ def _is_fable_class(model, data: dict | None) -> bool:
     return resolved.startswith(tuple(fams))
 
 
+def _withheld_for_fable(data: dict, sub: str, model) -> bool:
+    """Whether the relay's seat table withholds ``sub`` from ``model`` (``fable_enforced_keys``)."""
+    keys = data.get("fable_enforced_keys")
+    return bool(model) and isinstance(keys, list) and sub in keys and not _is_fable_class(model, data)
+
+
+# How long :func:`seat_fable_reserved` keeps a relay's seat table. A reservation lasts hours.
+_SEAT_TABLE_TTL_S = 60.0
+_SEAT_TABLES: dict[str, tuple[float, dict | None]] = {}
+
+
+def seat_fable_reserved(provider, model) -> bool:
+    """Whether ``provider`` is a one-seat lane whose seat answers ``fable_reserved`` for ``model``.
+
+    Read from the family relay's ``/health`` seat table, kept :data:`_SEAT_TABLE_TTL_S`; the seat itself
+    is never asked. A pool is never reserved (its relay picks another seat); an unread table is no evidence.
+    """
+    route = pool_route(provider)
+    if route is None or route[1] is None:
+        return False
+    url = configured_pool_health_urls().get(route[0])
+    if not _valid_url(url):
+        return False
+    now = time.monotonic()
+    read_at, data = _SEAT_TABLES.get(url, (None, None))
+    if read_at is None or now - read_at >= _SEAT_TABLE_TTL_S:
+        data = _fetch(url, {}, provider)
+        _SEAT_TABLES[url] = (now, data)
+    return data is not None and _withheld_for_fable(data, route[1], model)
+
+
 def _worker_model(task):
     """The model the worker RUNS for the card's stored pin: resolved through the assignee
     profile's own aliases, as worker startup does (Prism 64500228eca7)."""
@@ -552,8 +583,7 @@ def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: b
     """
     data = _fetch(relay_url, cache, provider) if _valid_url(relay_url) else None
     if data is not None:
-        if (model and isinstance(data.get("fable_enforced_keys"), list)
-                and sub in data["fable_enforced_keys"] and not _is_fable_class(model, data)):
+        if _withheld_for_fable(data, sub, model):
             _note_probe_state(relay_url, provider, "capped",
                               f"{sub} in fable_enforced_keys", scope=sub)
             return {"reason": "fable_reserved", "provider": provider, "sub": sub,

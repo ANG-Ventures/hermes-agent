@@ -1,4 +1,5 @@
-"""t_42fb9f29: the chat line of a wake whose helper gave no result says lost only when the wake was not delivered."""
+"""t_42fb9f29: the chat line of a wake whose helper gave no result says lost only when the wake was not delivered.
+t_14c4efd2: it also says when a later wake of the card is open, and is posted at once whatever that wake does."""
 
 import asyncio
 
@@ -7,6 +8,7 @@ import pytest
 from gateway import kanban_boomerang_wake as ah
 from gateway.config import Platform
 from gateway.session import SessionSource
+from hermes_cli import kanban_db as kb
 from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
 
 env = boom.env   # the fixture
@@ -97,3 +99,51 @@ def test_a_subscribed_chat_that_is_not_the_owners_is_not_told_it_has_the_wake(en
                                    "delivered to the card's owner session, not to this chat"]
     assert set(chats) == {boom.CHAT}
     assert ah.BoomerangWakeState().handbacks() == {}
+
+
+def _two_wakes(env):
+    """One card with the claims of two events, both children running."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    first = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, "completed", {})
+    return tid, first, boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
+
+
+@pytest.mark.parametrize("turn_refused", [False, True])
+def test_the_recorded_restart_says_a_later_wake_is_queued(env, turn_refused):
+    """2026-12-30 03:48, t_2c73d6d7: a restart cut two helpers of one card. The first wake got the card's one retry and
+    waited in the queue, so the second was `retry spent` and re-surfaced (delivered=True); 0.3 s later the retry
+    started. The chat was told `lost` and nothing about the retry."""
+    tid, first, second = _two_wakes(env)
+    boom._kill(env, first)
+    boom._kill(env, second)
+    env["adapter"].fail_turns = int(turn_refused)
+    assert boom._reconcile(env) == 2
+    assert env["dispatched"][-1]["key"] == f"{first['key']}#restart1"
+    line = (f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent); the wake was NOT delivered" if turn_refused
+            else f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was delivered to this session")
+    assert env["adapter"].sent == [f"{line}; a later wake for this card is queued"]
+    boom._reconcile(env)   # a refused turn is still owed; the line is not
+    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"] and len(env["adapter"].sent) == 1
+
+
+@pytest.mark.parametrize("lost, other, says", [
+    ("first", {"state": "claimed"}, "; a later wake for this card is queued"),
+    ("first", {"state": "running"}, "; a later wake for this card has started"),
+    ("first", {"state": "terminal", "outcome": "surfaced", "resurface_delivered": True}, ""),
+    ("second", {"state": "running"}, ""),   # the other wake is the earlier one
+    ("first", None, ""),   # the claims cannot be read
+])
+def test_another_wake_of_the_card_never_removes_the_line(env, monkeypatch, lost, other, says):
+    tid, *pair = _two_wakes(env)
+    mine, its = pair if lost == "first" else pair[::-1]
+    state = ah.BoomerangWakeState()
+    if other:
+        state.update_claim(its["key"], **other)
+    else:
+        monkeypatch.setattr(ah.BoomerangWakeState, "claims", lambda _self: 1 / 0)
+    env["adapter"].fail_turns = 1
+    asyncio.run(ah._lost(env["runner"], mine, "timeout", state))
+    assert env["adapter"].sent == [f"⚠️ boomerang-wake lost {tid} (reason: timeout){says}"]

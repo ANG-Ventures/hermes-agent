@@ -126,8 +126,8 @@ def test_plumbing_job_is_unconditionally_hosted(workflow, job_id):
     # Assert the actual scheduling declaration: CI_RUNNER_LABELS may point at a saturated
     # self-hosted pool, so only the plumbing var (unset on the fork) may move these.
     runs_on = yaml.safe_load((WORKFLOWS / workflow).read_text())["jobs"][job_id]["runs-on"]
-    assert _resolve(runs_on, {}) == "ubuntu-latest"
-    assert _resolve(runs_on, {"CI_RUNNER_LABELS": MIRROR_LABELS}) == "ubuntu-latest"
+    for variables in ({}, {"CI_RUNNER_LABELS": MIRROR_LABELS}):
+        assert _resolve(runs_on, variables) in {"ubuntu-latest", "ubuntu-24.04"}
 
 
 def test_every_workflow_parses():

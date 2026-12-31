@@ -36,6 +36,22 @@ def resolve_provider_base_url(provider_id: str, api_key: str, default: str, env_
     return default_api_key_base_url(api_key, default, env_url)
 
 
+def catalog_probe_base_url(provider_id: str, creds: dict[str, Any]) -> str:
+    """Endpoint a catalog probe may send ``creds["api_key"]`` to: a pooled key's own URL when its row names one
+    other than the registry default (inference keeps that URL too), else ``creds["base_url"]``."""
+    base_url = str(creds.get("base_url") or "").strip()
+    if creds.get("source") != f"credential_pool:{provider_id}":
+        return base_url
+    from agent.credential_pool import load_pool
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    pool = load_pool(provider_id)
+    key = creds.get("api_key")
+    row = next((e for e in (pool.peek(), *pool.entries()) if e is not None and key in (e.access_token, e.runtime_api_key)), None)
+    row_url = str(row.runtime_base_url or "").strip().rstrip("/") if row else ""
+    return base_url if row_url in ("", PROVIDER_REGISTRY[provider_id].inference_base_url.rstrip("/")) else row_url
+
+
 def provider_env_base_url(pconfig: Any) -> str:
     if pconfig.id == "actual":
         from hermes_cli.config import read_raw_config

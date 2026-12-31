@@ -87,6 +87,13 @@ def catalog_id(provider_id: str) -> str:
     return _CATALOG_ID_OF.get(provider_id, provider_id)
 
 
+def id_of_catalog_key(name: str) -> str:
+    """Hermes's id when *name* is a provider's catalogue key (``/model --provider kimi`` saves
+    ``kimi-for-coding``); any other name returns itself."""
+    own = provider_id(name)
+    return own if catalog_id(own) == name else name
+
+
 def is_shorthand(text: str) -> bool:
     """Whether *text* is a vendor word that names a provider only when typed as one."""
     return text.strip().lower() in _SHORTHAND

@@ -95,8 +95,8 @@ SLICE_OWNED_TESTS = frozenset({
 # (name, file, exact text, replacement, scenario, first step it must change; None = module check)
 MUTANTS = (
     ("cli_timed_wake_time", CLI_REL,
-     "                expected_run_id=_worker_run_id_for(tid),\n                wake_at=wake_at,\n            ):\n",
-     "                expected_run_id=_worker_run_id_for(tid),\n                wake_at=wake_at + 1,\n            ):\n",
+     "                    expected_run_id=_worker_run_id_for(tid),\n                    wake_at=wake_at,\n                )\n",
+     "                    expected_run_id=_worker_run_id_for(tid),\n                    wake_at=wake_at + 1,\n                )\n",
      "lifecycle", "schedule_timed"),
     ("cli_batch_read_own_connection", CLI_REL,
      "kb.SqliteRecordStore(conn).get_task(task_id)\n            if task is None:\n",
@@ -404,6 +404,30 @@ LATER_LINE_EDITS = (
     ("hermes_cli/kanban.py",
      'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "expect_waits", "start_beside")}',
      'expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment")}'),
+    # #2665 lets schedule_task itself refuse a park that nothing wakes, and names the reason. Two rows leave the routed
+    # call between them to the revert.
+    ("hermes_cli/kanban.py",
+     '''            why = ""
+            try:
+                parked = already or kb.''',
+     '''            if not already and not kb.'''),
+    ("hermes_cli/kanban.py",
+     '''    tid,
+                    reason=reason,
+                    wait=getattr(args, "wait", None),
+                    expected_run_id=_worker_run_id_for(tid),
+                    wake_at=wake_at,
+                )
+            except NothingWakes:
+                parked, why = False, ": needs --at, --now, --until or unblock_when: event:<name>"
+            if not parked:
+''',
+     '''tid,
+                reason=reason,
+                expected_run_id=_worker_run_id_for(tid),
+                wake_at=wake_at,
+            ):
+'''),
 )
 
 _MARK = 37  # conflict-marker width; no source line starts with 37 '<', '|', '=' or '>'

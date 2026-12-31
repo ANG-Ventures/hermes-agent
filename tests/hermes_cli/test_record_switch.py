@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 import pytest
 
@@ -18,6 +19,12 @@ def _record_switches_look_every_time():
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     return rec.isolate(tmp_path, monkeypatch)
+
+
+def _here():
+    """The log writer's thread may still be redacting an earlier test's warnings: it reads the environment and stats the
+    config too."""
+    return threading.current_thread() is threading.main_thread()
 
 
 def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
@@ -109,7 +116,7 @@ def test_ten_thousand_reads_cost_one_stat_and_one_home_resolution(home, monkeypa
         rec.switch(home, prs="off")
     path, stats, homes = str(home / "config.yaml"), [], []
     stat, kanban_home = os.stat, kb.kanban_home
-    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: (str(p) == path and stats.append(p), stat(p, *a, **kw))[1])
+    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: (str(p) == path and _here() and stats.append(p), stat(p, *a, **kw))[1])
     monkeypatch.setattr(kb, "kanban_home", lambda: (homes.append(1), kanban_home())[1])
     assert {record_switch.mode("prs") for _ in range(10_000)} == {"off"}
     # The first read of a file that is there stats it three times: here, and around the parse.
@@ -174,7 +181,7 @@ def test_the_remembered_home_depends_on_every_variable_kanban_home_reads(home, t
         monkeypatch.setenv(name, str(tmp_path) if env[name] == "x" else env[name])
     kb.kanban_home()   # what its first call imports reads the environment too
     encode, read = os.environ.encodekey, set()
-    monkeypatch.setattr(os.environ, "encodekey", lambda name: (read.add(encode(name)), encode(name))[1])
+    monkeypatch.setattr(os.environ, "encodekey", lambda name: (_here() and read.add(encode(name)), encode(name))[1])
     kb.kanban_home()
     asked = frozenset(read) - {encode("PATH")}   # tests/home_io_guard.py reads it, not kanban_home()
     assert encode("HERMES_KANBAN_SANDBOX") in asked and asked <= set(known)

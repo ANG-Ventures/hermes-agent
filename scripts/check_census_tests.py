@@ -7,7 +7,7 @@ The code that trips it is new code somewhere else, so the author runs their own 
 and main turns red. It did three times on 2026-12-30 (#2408, #2420, #2427). ``scripts/check`` runs this file as ``census``.
 
 A new test of that kind gets a row in ``GROUPS`` when its own call takes under 10 s; the pin-writer test takes 25 s and is
-here because it is one of the three. Too slow for a check before each push, measured 2026-12-30 (call or fixture seconds):
+here because it is one of the three; the card-mask one takes 25 to 35 s and is here because three PRs in a row missed a writer. Too slow for a check before each push, measured 2026-12-30 (call or fixture seconds):
 test_no_network_reachable_from_loop 113, test_every_function_scoped_first_party_import_is_preloaded 74,
 test_no_atomic_write_on_loop_platform_plugins 64, test_no_atomic_write_reachable_from_loop 62,
 test_every_aiagent_construction_site_has_a_hook_registering_host 57,
@@ -72,6 +72,7 @@ GROUPS: tuple[tuple[str, ...], ...] = (
         _GATEWAY + "turn_lease_flush_window.py::test_r2_every_raw_generation_bump_records_the_invalidation_watermark",
         _GATEWAY + "whatsapp_optin_gate.py::test_no_synthetic_is_connected_caller_bypasses_the_probe",
     ),
+    (_GATEWAY + "person_words.py::test_every_writer_of_a_persons_words_goes_through_the_card_mask",),
     (
         _GATEWAY + "wake_kind_producer_contract.py::test_every_gateway_wake_producer_names_its_kind",
         _GATEWAY + "no_agent_construction_on_event_loop.py::test_one_hop_session_store_calls_on_loop_only_shrink",

@@ -373,14 +373,15 @@ def worker_ancestor_profile() -> Optional[str]:
 
 
 class _ActorReads:
-    """What one :class:`actor_evaluation` has read: the switch once, each label once."""
+    """What one :class:`actor_evaluation` has read: the switch once, the registry once, each label once."""
 
-    __slots__ = ("actors", "mode", "open")
+    __slots__ = ("actors", "mode", "open", "registry")
 
     def __init__(self) -> None:
         self.open = True
         self.mode: Optional[record_switch.Mode] = None
         self.actors: dict[str, kanban_actors.Actor] = {}
+        self.registry: Optional[kanban_actors.Registry] = None
 
 
 _actor_reads: contextvars.ContextVar[Optional[_ActorReads]] = contextvars.ContextVar("actor_reads", default=None)
@@ -436,6 +437,16 @@ def resolve_actor(label: str) -> kanban_actors.Actor:
     if label not in reads.actors:
         reads.actors[label] = kanban_actors.resolve(label)
     return reads.actors[label]
+
+
+def actor_registry() -> kanban_actors.Registry:
+    """:func:`kanban_actors.current_registry`; a failed read is not shared."""
+    reads = _open_reads()
+    if reads is None:
+        return kanban_actors.current_registry()
+    if reads.registry is None:
+        reads.registry = kanban_actors.current_registry()
+    return reads.registry
 
 
 _DIFFERED: set[tuple] = set()   # (reader, label, answers) this process has logged

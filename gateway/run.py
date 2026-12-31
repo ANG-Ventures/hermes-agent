@@ -2344,7 +2344,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
 
     if fallback_entry is not None:
         # The entry's model is what this agent sends (#112600); the caller pops the notice (#74349).
-        from agent.primary_auth_fallback import RUNTIME_KEY  # and the primary's failed login (#147212)
+        from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY  # and the primary's failed login (#147212)
         # The rung's own tier (``service_tier: priority`` on the entry) rides construction, gated for
         # the rung's route; normal or omitted sends none. The session's tier is the primary's and
         # never applies here (t_73729dda): the turn path drops it for a pre-agent rung.
@@ -2355,7 +2355,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default")}
+                    fallback_entry.get("model") or "default", runtime.get(AWAY_KEY))}
 
     capabilities = runtime.get("capabilities")
     capabilities = (
@@ -9105,7 +9105,7 @@ class GatewayRunner(
         store = getattr(self, "_auto_resume_attempt_store", None)
         if store is None:
             from gateway.auto_resume import AutoResumeAttemptStore
-            store = AutoResumeAttemptStore(_state_home() / "state" / "auto_resume_attempts.json")
+            store = AutoResumeAttemptStore(get_process_hermes_home() / "state" / "auto_resume_attempts.json")  # the home its boot reads
             self._auto_resume_attempt_store = store
         return store
 
@@ -9115,7 +9115,7 @@ class GatewayRunner(
         if coordinator is None or coordinator.boot_id != current_boot_id:
             from gateway.deferred_restart import DeferredRestartCoordinator
 
-            coordinator = DeferredRestartCoordinator(_state_home(), boot_id=current_boot_id)
+            coordinator = DeferredRestartCoordinator(_hermes_home, boot_id=current_boot_id)  # the home its boot reads
             self._deferred_restart_coordinator = coordinator
         return coordinator
 
