@@ -219,6 +219,33 @@ def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tm
     assert kb.get_task(conn, tid).assignee == "worker"
 
 
+@pytest.mark.parametrize("claim_kept", [False, True])
+@pytest.mark.parametrize("then", ["on", "shadow", "off"])
+def test_a_retry_of_round_two_names_its_builder_when_only_round_one_s_hand_off_is_left(conn, tmp_path, then, claim_kept):
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.claim_review_task(conn, tid)   # an exit of round one that ends nothing
+    board._send_back(conn, tid, expected_run_id=kb.get_task(conn, tid).current_run_id)
+    assert kb.assign_task(conn, tid, "bob") and kb.claim_task(conn, tid)
+    board._review(conn, tid, reviewer="reviewer-a")
+    assert kb.claim_review_task(conn, tid)
+    conn.execute("DELETE FROM task_events WHERE id=(SELECT max(id) FROM task_events WHERE task_id=? AND kind='review_requested')", (tid,))
+    if not claim_kept:
+        conn.execute("DELETE FROM task_events WHERE kind='claimed' AND run_id=(SELECT current_run_id FROM tasks WHERE id=?)", (tid,))
+
+    def crash():
+        assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=9, release_claim=True, end_run=True)
+        assert kb.get_task(conn, tid).status == "review"
+        return [json.loads(e[0])["implementer"] for e in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested' ORDER BY id", (tid,))]
+    assert crash() == ["worker", "bob"]
+    assert kb.claim_review_task(conn, tid)
+    assert crash() == ["worker", "bob"]   # the hand-off of this round is there now
+    assert board._cycles(conn, tid) == [("worker", "reviewer-a", "changes_requested"), ("bob", "reviewer-a", None)]
+    rec.switch(tmp_path / ".hermes", reviews=then)
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "bob"
+
+
 def test_retry_makes_up_no_implementer_the_hand_off_does_not_name(conn, tmp_path):
     tid = kb.create_task(conn, title="t", assignee="reviewer-a")
     board._review(conn, tid, reviewer="reviewer-a")
@@ -475,6 +502,27 @@ def test_a_builder_named_while_parked_needs_no_known_implementer(conn, tmp_path,
     assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "review"
     assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
     assert kb.get_task(conn, tid).assignee == "builder-b"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("parked,woken,gets_it", [
+    ("builder-b", "reviewer-b", "worker"),    # the stamp of the park is stale: the last choice was a reviewer
+    ("builder-b", None, "builder-b"),         # it still holds
+])
+def test_a_reviewer_named_while_nothing_was_recorded_gets_no_sendback(
+        conn, tmp_path, caplog, mode, parked, woken, gets_it):
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, tid, parked)
+    rec.switch(tmp_path / ".hermes", reviews="off")
+    assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "review"
+    if woken:
+        assert kb.assign_task(conn, tid, woken)
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    caplog.clear()
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == gets_it
+    assert "field=assignment" not in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])

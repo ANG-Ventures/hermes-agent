@@ -182,7 +182,7 @@ def _undo(c, links):
         now = c.execute('SELECT * FROM review_cycles WHERE id=?', (row_id,)).fetchone()
         if now is None:
             continue
-        if _end(now) != _end(wrote) or not was and c.execute('SELECT 1 FROM pr_verdicts WHERE cycle_id=?', (row_id,)).fetchone():
+        if _end(now) != _end(wrote) or _judged(c, row_id, was, wrote) or not was and c.execute('SELECT 1 FROM pr_verdicts WHERE cycle_id=?', (row_id,)).fetchone():
             live.add(row_id)
         elif was:
             old = json.loads(was)
@@ -225,18 +225,35 @@ def _end(cycle):
     return row['closed_at'], row['close_event']
 
 
+def _judged(c, row_id, was, wrote):
+    """A rebuild reopened the cycle, and live work has posted a verdict in it since."""
+    return bool(was and _end(was)[0] is not None and _end(wrote)[0] is None and c.execute(
+        "SELECT 1 FROM pr_verdicts WHERE cycle_id=? AND id>? AND id NOT IN (SELECT row_id FROM records_rebuilt "
+        "WHERE tab='pr_verdicts')", (row_id, json.loads(wrote or '{}').get('verdicts', 0))).fetchone())
+
+
 def _note_cycle(c, tid, had):
-    """Note what this rebuild did to the card's last cycle, which was ``had`` before."""
+    """Note what this rebuild did to the card's last cycle, which was ``had`` before. Where nothing live came between
+    this rebuild and an earlier one, an undo goes back to before both: the end and the reviewer each on their own."""
     from hermes_cli import kanban_db as kb
 
     now = kb._last_cycle(c, tid)
     if now is None or had and tuple(now) == tuple(had):
         return
-    was = json.dumps(dict(had)) if had and had['id'] == now['id'] else None
+    was = dict(had) if had and had['id'] == now['id'] else None
     noted = c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (now['id'],)).fetchone()
-    if was and noted and _end(noted[1]) == _end(had):   # nothing live came between: an undo goes back to before both
-        was = noted[0]
-    c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)", (now['id'], was, json.dumps(dict(now))))
+    if was and noted:
+        first = json.loads(noted[0] or 'null')
+        ended = _end(noted[1]) != _end(had) or _judged(c, now['id'], *noted)
+        renamed = json.loads(noted[1] or '{}').get('reviewer', had['reviewer']) != had['reviewer']
+        if first is None:   # the earlier rebuild wrote the row: it goes, unless live work has used it
+            was = was if ended or renamed else None
+        else:
+            was.update({k: first[k] for k in ((() if ended else ('closed_at', 'close_event', 'outcome'))
+                                              + (() if renamed else ('reviewer',)))})
+    wrote = {**dict(now), 'verdicts': _last(c, 'pr_verdicts')}
+    c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)",
+              (now['id'], was and json.dumps(was), json.dumps(wrote)))
 
 
 def _cycle(c, tid, assignee, created):
@@ -247,12 +264,14 @@ def _cycle(c, tid, assignee, created):
     first = done = None
     for eid, kind, payload, at in c.execute(
             "SELECT id,kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN ('review_requested',"
-            "'changes_requested','sendback','completed','archived','reopened') ORDER BY id", (tid,)):
+            "'changes_requested','sendback','completed','archived','triage_resolved','reopened') ORDER BY id", (tid,)):
         said = kb._json_dict(payload)
         if kind == 'reopened' and said.get('to_status') == 'review':   # goes on with the review the completion ended
             first, done = done or first, None
+        elif kind == 'triage_resolved' and said.get('to') == 'todo':   # the review goes on
+            continue
         elif kind != 'review_requested':
-            first, done = None, first if kind == 'completed' else None
+            first, done = None, first if kind == 'completed' or (kind, said.get('to')) == ('triage_resolved', 'done') else None
         elif first is None or (said.get('source') == 'lifecycle_entry_repair'
                                and reviews._entered_again(c, tid, first[0], eid + 1)):
             first = (eid, said.get('implementer'), at)
@@ -293,7 +312,7 @@ def _review_block(c, tid):
     row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
     if row is None or not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return False
-    return (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
+    return (reviews.review_run(c, tid, row[1])
             or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
 
 
@@ -302,7 +321,7 @@ def _review(c, tid, status, assignee, created):
     from hermes_cli import kanban_db as kb
 
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
-    if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
+    if not (status == 'review' or status == 'running' and reviews.review_run(c, tid, kb._current_run_id(c, tid))
             or parked and kb._event_resume(c, tid) == 'review' or status == 'blocked' and _review_block(c, tid)):
         return None
     had = kb._last_cycle(c, tid)

@@ -1232,3 +1232,124 @@ def test_undo_leaves_a_review_that_live_work_resumed(board, tmp_path):
     assert c.execute('SELECT 1 FROM review_assignments WHERE task_id=?', (tid,)).fetchone()
     assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
     assert kb.get_task(c, tid).assignee == 'worker'
+
+
+@pytest.mark.parametrize('seeded', [False, True])   # the cycle is the first rebuild's own, or live work's
+def test_undo_after_two_rebuilds_leaves_the_reviewer_named_between_them(board, tmp_path, seeded):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    home = tmp_path / '.hermes'
+    boards.switch(home, reviews='off' if seeded else 'on')
+    tid = _in_review(c, reviewer='reviewer-a')
+    for unrecorded, live in (('reviewer-b', 'reviewer-c'), ('reviewer-d', None)):
+        boards.switch(home, reviews='off')
+        assert kb.assign_task(c, tid, unrecorded)
+        assert rebuild('--open-cards', '--apply') == 0
+        assert [r[0] for r in c.execute('SELECT reviewer FROM review_cycles')] == [unrecorded]
+        if live:
+            boards.switch(home, reviews='on')
+            assert kb.assign_task(c, tid, live)
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT reviewer,outcome FROM review_cycles')] == [('reviewer-c', None)]
+
+
+def test_undo_after_a_live_end_gives_back_the_reviewer_of_before_both_rebuilds(board, tmp_path):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    home = tmp_path / '.hermes'
+    boards.switch(home, reviews='on')
+    tid = _in_review(c, reviewer='reviewer-a')
+    boards.switch(home, reviews='off')
+    assert kb.assign_task(c, tid, 'reviewer-b')
+    assert rebuild('--open-cards', '--apply') == 0
+    boards.switch(home, reviews='on')
+    assert kb.block_task(c, tid, kind='needs_input', reason='x')   # live work ends it, and names nobody
+    boards.switch(home, reviews='off')
+    assert kb.unblock_task(c, tid)
+    assert rebuild('--open-cards', '--apply') == 0
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT reviewer,outcome FROM review_cycles')] == [('reviewer-a', 'withdrawn')]
+
+
+@pytest.mark.parametrize('again', [False, True])
+@pytest.mark.parametrize('posted', ['live', 'unrecorded'])
+def test_undo_leaves_a_reopened_review_that_got_a_live_verdict(board, tmp_path, posted, again):
+    from tests.hermes_cli.test_kanban_records_reviews import NO, _in_review
+
+    c, _ = board
+    home = tmp_path / '.hermes'
+    boards.switch(home, reviews='on')
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.block_task(c, tid, kind='needs_input', reason='x')
+    boards.switch(home, reviews='off')
+    assert kb.unblock_task(c, tid)
+    assert rebuild('--open-cards', '--apply') == 0
+
+    def outcomes():
+        return [r[0] for r in c.execute('SELECT outcome FROM review_cycles')]
+    assert outcomes() == [None]
+    boards.switch(home, reviews='on' if posted == 'live' else 'off')
+    kb.add_comment(c, tid, 'worker', NO)
+    boards.switch(home, reviews='off')
+    if again or posted == 'unrecorded':
+        if again:
+            assert kb.assign_task(c, tid, 'reviewer-b')
+        assert rebuild('--open-cards', '--apply') == 0
+    assert c.execute("SELECT count(*) FROM pr_verdicts WHERE verdict='changes_requested'").fetchone()[0] == 1
+    stamp = [tuple(r) for r in c.execute('SELECT * FROM review_assignments')]
+    assert rebuild('--undo', '--apply') == 0
+    assert outcomes() == [None if posted == 'live' else 'withdrawn']   # a verdict only a rebuild wrote is no live work
+    if posted == 'live' and not again:
+        assert [tuple(r) for r in c.execute('SELECT * FROM review_assignments')] == stamp
+
+
+@pytest.mark.parametrize('to,builder', [('done', 'builder-b'), ('todo', 'worker')])
+def test_a_review_resolved_in_triage_is_seeded_with_who_built_this_round(board, tmp_path, to, builder):
+    from hermes_cli.kanban_status_move import _set_status_direct
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review, _review
+
+    c, _ = board
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.block_task(c, tid, kind='needs_input', reason='x')
+    assert kb.unblock_task(c, tid)
+    assert kb.block_task(c, tid, kind='needs_input', reason='x') and kb.get_task(c, tid).status == 'triage'
+    if to == 'todo':
+        _behind_a_parent(c, tid)
+    assert kb.triage_resolve_task(c, tid, to=to, actor='apollo', reason='go on')[0]
+    if to == 'done':
+        assert _set_status_direct(c, tid, 'ready')
+        assert kb.assign_task(c, tid, 'builder-b') and kb.claim_task(c, tid)
+        _review(c, tid, reviewer='reviewer-a')
+        assert kb.block_task(c, tid, kind='deferred', reason='x', until=int(time.time()) + 3600)
+    assert rebuild('--open-cards', '--apply') == 0
+    assert [r[0] for r in c.execute('SELECT implementer FROM review_cycles')] == [builder]
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    if to == 'done':
+        assert kb.unblock_task(c, tid)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == builder
+
+
+def test_a_review_run_is_known_by_its_role_when_its_claim_is_gone(board, tmp_path, capsys):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    stalled, running = (_in_review(c, reviewer='reviewer-a') for _ in range(2))
+    for tid in (stalled, running):
+        assert kb.claim_review_task(c, tid)
+    run = kb.get_task(c, stalled).current_run_id
+    c.execute("UPDATE tasks SET status='blocked',block_kind='capability',claim_lock=NULL,current_run_id=NULL WHERE id=?", (stalled,))
+    c.execute("UPDATE task_runs SET status='stalled',outcome='stalled',ended_at=1 WHERE id=?", (run,))
+    kb._append_event(c, stalled, 'blocked', {'reason': 'worker progress stalled'}, run_id=run)
+    c.execute("DELETE FROM task_events WHERE kind='claimed' AND task_id IN (?,?)", (stalled, running))
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert 'unblock them first: 0' in capsys.readouterr().out
+        assert {tuple(r) for r in c.execute('SELECT task_id,implementer,outcome FROM review_cycles')} == {
+            (stalled, 'worker', 'withdrawn'), (running, 'worker', None)}
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.unblock_task(c, stalled) and kb.get_task(c, stalled).status == 'review'
+    assert kb.request_sendback(c, stalled, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, stalled).assignee == 'worker'

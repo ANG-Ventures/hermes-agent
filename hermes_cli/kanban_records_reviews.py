@@ -260,14 +260,23 @@ def _ended_by_event(conn: sqlite3.Connection, task_id: str, after: int, before: 
     return end
 
 
-def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) -> bool:
-    """The newest status move ``which`` took the card out of review, or out of a reviewer's run."""
+def review_run(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
+    """The run was a reviewer's, whatever the switch says: its role is written with the switch off too, and outlives
+    its ``claimed`` event."""
     from hermes_cli.kanban_db import _retry_status_for_run
 
+    if run_id is None:
+        return False
+    row = conn.execute("SELECT role FROM task_runs WHERE task_id = ? AND id = ?", (task_id, run_id)).fetchone()
+    return row[0] == "review" if row and row[0] else _retry_status_for_run(conn, task_id, run_id) == "review"
+
+
+def _was_review(conn: sqlite3.Connection, task_id: str, which: str, bound: int) -> bool:
+    """The newest status move ``which`` took the card out of review, or out of a reviewer's run."""
     row = conn.execute("SELECT old_status, old_run_id FROM task_status_audit WHERE task_id = ? AND old_status IS NOT "
                        f"new_status AND {which} ORDER BY id DESC LIMIT 1", (task_id, bound)).fetchone()
     return row is not None and (row[0] == "review" or (
-        row[0] == "running" and row[1] is not None and _retry_status_for_run(conn, task_id, row[1]) == "review"))
+        row[0] == "running" and review_run(conn, task_id, row[1])))
 
 
 def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> bool:
@@ -309,9 +318,10 @@ def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: i
 
 def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) -> bool:
     """The card was ready, done or archived after it entered the review of ``row`` (:func:`_open_row`) and has moved on.
-    Whoever moved it: the file's own trigger writes the audit. A completion that ``reopen_task`` voided does not count."""
-    opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? ORDER BY id DESC LIMIT 1",
-                          (task_id, row[1] or 0)).fetchone()
+    Whoever moved it: the file's own trigger writes the audit. A completion that ``reopen_task`` voided does not count.
+    With the event that opened the cycle gone, an older hand-off is another round's: the times tell the entry."""
+    opened = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id <= ? AND EXISTS (SELECT 1 FROM "
+                          "task_events WHERE id = ?) ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, row[1])).fetchone()
     gone = json.loads(opened[0] or "{}").get("review_exit_id") if opened else None
     entries = "FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND old_status != 'review'"
     entered = conn.execute(f"SELECT min(id) {entries} AND id > ?", (task_id, gone)).fetchone()[0] or gone \
@@ -435,11 +445,19 @@ def _assignment(conn: sqlite3.Connection, task_id: str, seen: _Seen, in_review: 
 
 def assignment_stamp(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     """Was the card given to its assignee in review: 1, 0, or None when its last cycle has no stamp. A later cycle must
-    not inherit an older stamp."""
-    row = conn.execute("SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+    not inherit an older stamp. When the card was given to somebody after the stamp (the switch was off), the events
+    tell."""
+    from hermes_cli.kanban_db import _review_cycle_scan
+
+    row = conn.execute("SELECT a.in_review, a.event_id FROM review_cycles c LEFT JOIN review_assignments a "
                        "ON a.task_id = c.task_id AND a.cycle_id = c.id WHERE c.task_id = ? ORDER BY c.id DESC LIMIT 1",
                        (task_id,)).fetchone()
-    return row[0] if row else None
+    if row is None or row[0] is None:
+        return None
+    given = conn.execute(f"SELECT 1 {_EVENTS} ('assigned', 'review_requested') AND id > ? AND NOT (json_valid(payload) "
+                         "AND json_extract(payload, '$.source') IS 'lifecycle_entry_repair') LIMIT 1",
+                         (task_id, row[1])).fetchone()
+    return int(_review_cycle_scan(conn, task_id)[1]) if given else row[0]
 
 
 def sendback_target(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> Optional[str]:
