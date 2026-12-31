@@ -341,10 +341,11 @@ def test_a_number_typed_again_and_again_on_lines_is_no_column_of_figures():
 
 
 def test_only_a_block_of_bare_figures_is_a_column():
-    """Prism 6d3958d02fc6."""
+    """Prism 6d3958d02fc6, 65719b230786."""
     rows = "\n".join([*_FOUR, *"123456"])
     with _setting(True):
-        assert VISA not in _digits(inbound_record.row_content(f"Card number: {rows}"))
+        for words in (f"Card number: {rows}", f"pay 7 {rows}", "\n".join([*"123456", *_FOUR]) + " 7 is mine"):
+            assert VISA not in _digits(inbound_record.row_content(words))
 
 
 def test_two_copies_of_a_column_of_figures_are_no_repeated_number():
@@ -573,6 +574,33 @@ def test_a_file_outside_the_workspace_is_not_read_to_compare(tmp_path, monkeypat
         context_references._resolve_path(room, f"{HIDDEN}.txt", allowed_root=room)
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_a_file_of_another_profile_is_not_read_to_compare(tmp_path, monkeypatch, same):
+    """Prism 566c0b129888."""
+    from agent import context_references
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    own, other = (tmp_path / ".hermes" / "profiles" / name for name in ("own", "other"))
+    for home in (own, other):
+        (home / "work").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(own))
+    (own / "work" / f"{HIDDEN}.txt").write_text("words")
+    (other / "work" / "theirs.txt").write_text("words" if same else "other")
+    (own / "work" / f"{VISA}.txt").symlink_to(other / "work" / "theirs.txt")
+    monkeypatch.setattr(context_references.filecmp, "cmp", lambda *_a, **_k: pytest.fail("read it"))
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(own / "work", f"{HIDDEN}.txt", allowed_root=tmp_path, own_home=own)
+
+
+def test_a_link_of_the_masked_name_is_not_taken_for_the_file(tmp_path):
+    """Prism 24c944e2f352, third round."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("the one he meant")
+    (tmp_path / "other.txt").write_text("another")
+    (tmp_path / f"{HIDDEN}.txt").symlink_to(tmp_path / "other.txt")
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(tmp_path, f"{HIDDEN}.txt", allowed_root=tmp_path)
+
+
 def test_a_tool_result_keeps_the_id_of_its_call():
     """Prism 97813226331b."""
     history = [{"role": "assistant", "content": "", "tool_calls": [{"id": f"call_{VISA}", "function": {"arguments": "{}"}}]},
@@ -673,7 +701,7 @@ def test_a_number_of_15_digits_before_a_line_of_one_digit():
     """Prism b5c813a9474c."""
     amex = "3412567890" + "12347"
     with _setting(True):
-        for words in (f"Card: {amex}\n1", [{"type": "text", "text": f"Card: {amex}"}, {"type": "text", "text": "1"}]):
+        for words in (f"Card: {amex}\n1", f"Amex: {amex[:4]}\n{amex[4:8]}\n{amex[8:12]}\n{amex[12:]}\n1 item", [{"type": "text", "text": f"Card: {amex}"}, {"type": "text", "text": "1"}]):
             assert amex not in _digits(inbound_record.row_content(words))
 
 

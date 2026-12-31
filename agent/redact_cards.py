@@ -159,6 +159,12 @@ def _in_hash(text: str, start: int, end: int) -> bool:
     return hi - lo > end - start and _HASH.fullmatch(text, lo, hi) is not None
 
 
+def _beside_words(text: str, start: int, end: int) -> bool:
+    """Whether a word stands in the first or the last line of [start, end): those are no lines of bare figures."""
+    before, after = _BREAK.split(text[max(0, start - 200):start])[-1], _BREAK.split(text[end:end + 200], maxsplit=1)[0]
+    return any(ch.isalpha() for ch in before + after)
+
+
 def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
     """``_card_spans`` of what a person typed."""
     for run in _SAID_RUN.finditer(text):
@@ -166,15 +172,12 @@ def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
             continue
         groups = [g for g in _GROUP.finditer(run[0]) if g[0][0] != "\\"]
         found: List[Tuple[str, int, List[Tuple[int, int]]]] = []
-        before = text[text.rfind("\n", 0, run.start()) + 1:run.start()].strip()
-        after = text[run.end():].split("\n", 1)[0].strip()
         for first, past, down in _said_ends(run[0], groups):
             part = [(run.start() + g.start(), run.start() + g.end()) for g in groups[first:past]]
             digits = _ascii_digits("".join(text[s:e] for s, e in part))
             if (luhn(digits) and digits not in PLACEHOLDERS and (has_network_prefix(digits) or not strict)
                     and not _in_hash(text, part[0][0], part[-1][1])):
-                bare = not (first == 0 and before or past == len(groups) and after)
-                found.append((digits, down if bare else 0, part))
+                found.append((digits, 0 if down and _beside_words(text, part[0][0], part[-1][1]) else down, part))
         # Twice in ONE column: the copies of a message are looked at together, each a block of its own.
         times = Counter((digits, down) for digits, down, _start in {(digits, down, part[0][0]) for digits, down, part in found})
         yield from (part for digits, down, part in found if not down or times[digits, down] > 1)
