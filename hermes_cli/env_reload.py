@@ -1,0 +1,265 @@
+"""``/reload`` for a profile that lists ``secrets.inherit_env`` names: what a fresh load of its files would give.
+
+:func:`note_load` ends every ``load_hermes_dotenv`` with a receipt of the files that load read. :func:`replay` reads
+the same files again. If none changed, ``/reload`` leaves every name as the load left it. If one did, each name a layer
+sets, or once set, gets what a process started now with the same launch environment would load, so no value outlives the
+line it came from. Secret sources are not asked again: what they last wrote stands for them.
+
+A profile that lists no name keeps ``reload_env``'s own rules, and nothing here applies to it.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from typing import Collection, Mapping, NamedTuple
+
+from hermes_cli.config_env_refs import process_env_key
+from hermes_cli.env_inherit import listed_patterns
+from hermes_cli.profile_env import is_global_env, load_env_file
+from hermes_constants import is_launch_only_env_key, hermes_home_key
+
+
+class _Receipt(NamedTuple):
+    """The last load or ``/reload`` of a home. Digests only: this is not a second store of secrets."""
+
+    project: Path | None  # the project .env a load of the home last named; a later load without one keeps it
+    layers: tuple[str, ...] | None  # what each layer held; None: a layer changed since the names were last settled
+    left: Mapping[str, str]  # every name a layer set since the process started -> what os.environ was left with
+
+
+_RECEIPTS: dict[str, _Receipt] = {}  # by home key
+
+
+class _Layers(NamedTuple):
+    inherited: dict[str, str]
+    own: list | None  # (name, raw value) pairs; None: no such file
+    op: list | None
+    project: list | None
+    managed: list | None
+    fills: dict[str, str]  # what a secret source wrote where nothing else had a value
+    overrides: dict[str, str]  # and what it wrote over the files
+
+
+class _Set(NamedTuple):
+    value: str | None  # None: unset
+    base: str | None  # what the name holds without any layer
+    layer: str  # "launch" (no layer sets it), "inherited", "source" or "file"
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(repr(value).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _digests(layers: _Layers) -> tuple[str, ...]:
+    return tuple(map(_digest, layers))
+
+
+def _assignments(path: Path | None) -> list | None:
+    from hermes_cli.env_loader import _dotenv_assignments
+
+    try:
+        return None if path is None else [(process_env_key(n), v) for n, v in _dotenv_assignments(path)]
+    except OSError:
+        return None
+
+
+def _read_layers(home: Path, project: Path | None, elsewhere: bool | None = None) -> _Layers:
+    """Not under the publication lock: which names may be inherited can run plugin discovery."""
+    from hermes_cli import env_loader as loader, managed_scope
+
+    managed_dir = managed_scope.get_managed_dir()
+    writes = {name: value for name, (_source, value, _prior) in
+              loader._SECRET_SOURCE_WRITES_BY_HOME.get(hermes_home_key(home), {}).items()}
+    overrides = loader.get_secret_source_record(home)[1]
+    return _Layers(
+        {n: v for n, v in loader.inherited_env(home, elsewhere=elsewhere).items() if n not in writes},
+        _assignments(home / ".env"), _assignments(home / ".op.env"), _assignments(project),
+        _assignments(managed_dir / ".env" if managed_dir is not None else None),
+        {n: v for n, v in writes.items() if n not in overrides}, {n: v for n, v in writes.items() if n in overrides})
+
+
+def _named(layers: _Layers) -> set[str]:
+    """The names *layers* may set. A launch-only name and a card's pin are never a file's to set."""
+    from agent.delegation_context import given_with_the_card
+    from hermes_cli.env_loader import _SPAWN_CREDENTIAL_KEYS
+
+    files = (layers.own, layers.op, layers.project, layers.managed)
+    names = {name for file in files for name, _value in file or ()}
+    names |= layers.inherited.keys() | layers.fills.keys() | layers.overrides.keys()
+    return {name for name in names if not is_launch_only_env_key(name) and not given_with_the_card(name)
+            and name not in _SPAWN_CREDENTIAL_KEYS}
+
+
+def note_load(home: Path, project: Path | None, elsewhere: bool) -> None:
+    """Record what the load of *home* that just ended read and left. A load never unsets a deleted line's value, so
+    after a change it leaves the names unsettled and the next ``/reload`` settles them. *elsewhere* is the load's
+    answer to ``_home_runs_elsewhere``."""
+    key = hermes_home_key(home)
+    last = _RECEIPTS.get(key)
+    left = last.left if last else {}
+    project = project or (last.project if last else None)
+    if not listed_patterns(home, elsewhere):
+        _RECEIPTS[key] = _Receipt(project, None, left)
+        return
+    _note_lines(home, project)
+    layers = _read_layers(home, project, elsewhere)
+    digests: tuple[str, ...] | None = _digests(layers)
+    if last and (last.layers is None or any(
+            old != new for field, old, new in zip(_Layers._fields, last.layers, digests)
+            if field != "project" or last.project is not None)):  # the first load to name a project file changes none
+        digests = None
+    _RECEIPTS[key] = _Receipt(project, digests, {
+        name: _digest(os.environ.get(name)) for name in left.keys() | _named(layers)})
+
+
+class Unlisted:
+    """The profile lists no name: ``reload_env``'s own rules stand for every one."""
+
+    names: Collection[str] = frozenset()  # decided here, not by reload_env's own rules
+    published: Collection[str] = frozenset()  # those of them a file's value goes to
+
+    def settle(self, staged: dict[str, str]) -> None:
+        pass
+
+    def record(self) -> None:
+        pass
+
+
+class Replay(Unlisted):
+    """What ``/reload`` makes of the names *home*'s layers set. :meth:`settle` puts them into a staged environment,
+    :meth:`record` notes where each came from once that is published."""
+
+    def __init__(self, home: Path, known: Collection[str]) -> None:
+        from hermes_cli import env_loader as loader
+
+        self._home, self._key = home, hermes_home_key(home)
+        last = _RECEIPTS.get(self._key, _Receipt(None, None, {}))
+        self._project, self._layers = last.project, _read_layers(home, last.project)
+        self._files = {path: file for path, file in (
+            (home / ".env", self._layers.own), (home / ".op.env", self._layers.op),
+            (self._project, self._layers.project)) if path is not None}
+        self._last, self._changes = last.left, {}
+        self.names, self.published = last.left.keys() | _named(self._layers), set()
+        self._readable = not any(map(loader.dotenv_unreadable, self._files))
+        if not self._readable:  # what the profile sets is not known: only what it inherited goes, as in a load
+            loader.publish_inherited_env(home)
+            return
+        with loader.dotenv_publication_lock():
+            fresh = self._compose(known)
+            unchanged = last.layers == _digests(self._layers)
+            self._changes = {name: fresh[name] for name in self.names
+                             if not (unchanged and last.left.get(name) == _digest(os.environ.get(name)))}
+        self.published = {name for name, new in self._changes.items() if new.layer in ("file", "inherited")}
+
+    def _compose(self, known: Collection[str]) -> dict[str, _Set]:
+        """The layers of ``load_hermes_dotenv`` in its order, over the environment without them."""
+        from hermes_cli import env_loader as loader
+        from hermes_cli.env_loader import cleaned_credential
+
+        inherited, own, op, project, managed, fills, overrides = self._layers
+        env = loader.dotenv_lookup_from(dict(os.environ), loader.dotenv_publication_record())
+        bases = {name: self._base(name, known) for name in self.names}
+        for name, base in bases.items():
+            env.pop(name, None)
+            if base is not None:
+                env[name] = base
+        origin: dict[str, str] = {}
+
+        def put(values: Mapping[str, str | None], layer: str) -> None:
+            for name, value in values.items():
+                if value is not None and name in self.names:
+                    env[name], origin[name] = cleaned_credential(name, value), layer
+
+        def load(file: list | None, *, override: bool) -> None:
+            values = loader._resolve_dotenv_assignments(file or [], env, override=override)
+            put({n: v for n, v in values.items() if override or n not in env}, "file")
+
+        put(inherited, "inherited")
+        load(own, override=True)
+        if own is not None:
+            for name in loader._PROFILE_MANAGED_ENV_KEYS - inherited.keys() - {name for name, _value in own}:
+                env.pop(name, None)
+        if not env.get("OP_SERVICE_ACCOUNT_TOKEN"):
+            load(op, override=False)
+        load(project, override=own is None)
+        put({n: v for n, v in fills.items() if not env.get(n)}, "source")
+        put(overrides, "source")
+        load(managed, override=True)
+        return {name: _Set(env.get(name), bases[name], origin.get(name, "launch")) for name in self.names}
+
+    def _base(self, name: str, known: Collection[str]) -> str | None:
+        """What *name* holds when no layer sets it: what this process was launched with, except a copy of a line since
+        deleted, which a parent Hermes process loaded and handed down."""
+        from hermes_cli import env_loader as loader
+
+        current, record = os.environ.get(name), loader._DOTENV_PUBLISHED.get(name)
+        launch = (loader._LAUNCH_ENVIRON or {}).get(name, loader._PROCESS_START_ENV.get(name))
+        if is_global_env(name) and name not in known:  # PATH and the like: code of this process adds to them
+            if record is not None and current == record[1]:
+                return record[0]
+            return launch if name in self._last else current
+        if launch is None or not launch.strip():
+            return launch
+        carried = {raw for file in self._files.values() for n, raw in file or () if n == name}
+        carried.add(self._layers.inherited.get(name))
+        seen = (loader._DOTENV_SEEN.get((loader._env_path_key(path), name), ())
+                for path in (*self._files, self._home / loader._INHERITED_NOTES))
+        gone = launch not in carried and any(launch.strip() in values for values in seen)
+        return None if gone else loader.cleaned_credential(name, launch)
+
+    def settle(self, staged: dict[str, str]) -> None:
+        """Put this profile's names into *staged*, over what ``reload_env`` made of its own file alone."""
+        for name in self.names:
+            value = self._changes[name].value if name in self._changes else os.environ.get(name)
+            staged.pop(name, None)
+            if value is not None:
+                staged[name] = value
+
+    def record(self) -> None:
+        """Note the new origins the way a load does, for the next load, a routed child and the next ``/reload``."""
+        from hermes_cli import env_loader as loader
+
+        if not self._readable:
+            return
+        with loader.dotenv_publication_lock():
+            load_pass = next(loader._DOTENV_PASSES)
+            for name, (value, base, layer) in self._changes.items():
+                loader._INHERITED_LIVE.pop(name, None)
+                loader._DOTENV_PUBLISHED.pop(name, None)
+                if layer == "launch":
+                    loader.restore_launch_claim(name)
+                    continue
+                if layer != "source":
+                    loader._DOTENV_PUBLISHED[name] = (base, value, load_pass)
+                if layer == "inherited":
+                    loader._INHERITED_LIVE[name] = value
+                    values = loader._INHERITED_SEEN.get(name, (set(), None))[0]
+                    loader._INHERITED_SEEN[name] = (values | {value}, base)
+                if value.strip():
+                    loader._release_bridge_claim(name)
+            loader._LOADED_DOTENV_KEYS.update(
+                name for file in self._files.values() for name, _value in file or () if name in self.names)
+            loader._MANAGED_DOTENV_KEYS.update(n for n, _value in self._layers.managed or () if n in self.names)
+            _RECEIPTS[self._key] = _Receipt(self._project, _digests(self._layers), {
+                name: _digest(os.environ.get(name)) for name in self.names})
+        _note_lines(self._home, self._project)
+
+
+def _note_lines(home: Path, project: Path | None) -> None:
+    """Remember what the files beside ``.env`` carry, whether or not a load took it, so :meth:`Replay._base` can tell a
+    launch value from a deleted line's."""
+    from hermes_cli.env_loader import note_dotenv_values
+
+    for path in (home / ".env", home / ".op.env", project):
+        if path is not None:
+            note_dotenv_values(path, load_env_file(path))
+
+
+def replay(home: Path, known: Collection[str]) -> Unlisted:
+    from hermes_cli.env_loader import publish_inherited_env
+
+    if listed_patterns(home):
+        return Replay(home, known)
+    publish_inherited_env(home)  # one that lists nothing any more gives back what it inherited
+    return Unlisted()
