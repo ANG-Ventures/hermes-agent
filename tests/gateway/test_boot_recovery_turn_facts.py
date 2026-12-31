@@ -51,9 +51,11 @@ async def _boot(home, phase):
                 if phase == 'reply':
                     assert db.turn_facts.finish(turn_id=turn.turn_id, user_row=user, reply_row=reply)
             elif phase != 'early':
-                tool = 'write_file' if phase == 'unsafe' else 'read_file'
+                tool = 'write_file' if phase in ('unsafe', 'observed') else 'read_file'
                 db.messages.append(sid, NewMessage(role='assistant', content='', tool_calls=[
                     {'id': 'c', 'type': 'function', 'function': {'name': tool, 'arguments': '{}'}}]))
+                if phase == 'observed':
+                    db.messages.append(sid, NewMessage(role='user', content='side chatter', observed=True))
             if phase in ('user_stop', 'user_reset'):
                 assert db.turn_facts.stop(turn_id=turn.turn_id, cause=phase)
             os.kill(os.getpid(), signal.SIGKILL)
@@ -104,7 +106,7 @@ def _process(home, phase):
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize('case', ['cut', 'wake', 'early', 'user_stop', 'user_reset', 'unsafe', 'reply', 'flush', 'again', 'limit', 'handoff'])
+@pytest.mark.parametrize('case', ['cut', 'wake', 'early', 'user_stop', 'user_reset', 'unsafe', 'observed', 'reply', 'flush', 'again', 'limit', 'handoff'])
 def test_boot(tmp_path, case):
     (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
     if case == 'limit':
@@ -123,7 +125,9 @@ def test_boot(tmp_path, case):
         assert (runs[i][2], runs[i][4]) == (str(i + 1), runs[i-1][3])
     if case in ('reply', 'flush'):
         assert events.count('stored answer') == 1
-    if case not in ('unsafe', 'limit'):
+    if case == 'observed':
+        assert events.count('not be run again') == 1
+    elif case not in ('unsafe', 'limit'):
         assert 'not be run again' not in events
 
 
