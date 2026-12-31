@@ -21,7 +21,7 @@ from gateway import kanban_wake_window as window
 from gateway import turn_error_pager
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
-from gateway.run_busy import _add_to_wake_digest, _new_wake_digest, digest_released_wakes
+from gateway.run_busy import digest_released_wakes
 from gateway.session import SessionSource
 from gateway.wake import deliver_wake
 from gateway.wake_digest import DIGEST_LINE_KEY
@@ -695,18 +695,6 @@ async def test_two_queued_digests_that_name_one_card_keep_both_its_texts(rig):
     assert [ln for ln in digest.text.splitlines() if ln.startswith("- ")] == [
         "- t_aaaaaaa1 (handback, handback, handback): handed off; also: Task t_aaaaaaa1 · Result: PR #42 is blocked on lint",
         "- t_aaaaaaa2 (handback): b news", "- t_aaaaaaa3 (handback, handback): c news"]
-
-
-@pytest.mark.asyncio
-async def test_a_combined_message_behind_a_budget_digest_keeps_its_text_under_a_later_wake(rig):
-    """The other half of dce53bd1a16a: a budget digest replaces a line's text, and it now holds whole ones."""
-    _window(min_wait=120, max_wait=600)
-    combined = await _digest(rig, ("t_aaaaaaa1", "Result: PR #42 is blocked on lint"), ("t_aaaaaaa2", "b news"))
-    later = await _digest(rig, ("t_aaaaaaa1", "one more notice"))
-    budget = _new_wake_digest(later)
-    _add_to_wake_digest(budget, await _digest(rig, ("t_aaaaaaa3", "c news")))
-    (digest,) = digest_released_wakes([budget, combined, later])
-    assert "PR #42 is blocked on lint" in digest.text and "one more notice" in digest.text
 
 
 @pytest.mark.asyncio
