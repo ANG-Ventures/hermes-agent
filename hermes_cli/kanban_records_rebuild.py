@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_cli import kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -89,7 +89,7 @@ def _author(c, row):
     if by.startswith('unverified:'):
         return by, 'unverified', None
     # A dashboard display name can be identical to an operator label.
-    if is_operator_label(by):
+    if is_operator_label(by) or kanban_actors.resolve(by).operator and row.get('actor_proof') == 'token':
         return by, 'operator' if row.get('actor_proof') in ('gateway', 'token') else 'unverified', None
     return by, 'machine', None
 
@@ -173,7 +173,14 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')}")
+    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
+    for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
+                                        'AND was IS NOT NULL').fetchall():
+        old, now = json.loads(was), c.execute(f'SELECT * FROM {links}.pr_links WHERE id=?', (row_id,)).fetchone()
+        if now and dict(now) == json.loads(wrote):   # else live work has changed it since, or declared it again
+            c.execute(f'UPDATE OR IGNORE {links}.pr_links SET to_head=?,set_by=?,proof=?,ended_at=? WHERE id=?',
+                      (*(old[k] for k in ('to_head', 'set_by', 'proof', 'ended_at')), row_id))
+        yield
     for table, proof in _PROOF.items():
         yield from _delete(c, table, f"{proof}='rebuilt' AND rowid {noted(table)}")
     # A cycle that live work ended, resumed or posted a verdict in is live history by now, and so is its stamp.
@@ -182,7 +189,7 @@ def _undo(c, links):
         now = c.execute('SELECT * FROM review_cycles WHERE id=?', (row_id,)).fetchone()
         if now is None:
             continue
-        if _end(now) != _end(wrote) or not was and c.execute('SELECT 1 FROM pr_verdicts WHERE cycle_id=?', (row_id,)).fetchone():
+        if _used(c, now, was, wrote):
             live.add(row_id)
         elif was:
             old = json.loads(was)
@@ -225,18 +232,40 @@ def _end(cycle):
     return row['closed_at'], row['close_event']
 
 
+def _used(c, cycle, was, wrote):
+    """Live work has ended or resumed the cycle since the rebuild that left the note, or posted a verdict in one that
+    this rebuild wrote or reopened. An older rebuild's note does not say which verdicts came later: none count."""
+    return _end(cycle) != _end(wrote) or (not was or _end(was)[0] is not None and _end(wrote)[0] is None) and c.execute(
+        "SELECT 1 FROM pr_verdicts WHERE cycle_id=? AND id>? AND id NOT IN (SELECT row_id FROM records_rebuilt "
+        "WHERE tab='pr_verdicts')", (cycle['id'], json.loads(wrote or '{}').get('verdicts', None if was else 0))).fetchone() is not None
+
+
+def _cycle_note(c, row_id):
+    return c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (row_id,)).fetchone()
+
+
 def _note_cycle(c, tid, had):
-    """Note what this rebuild did to the card's last cycle, which was ``had`` before."""
+    """Note what this rebuild did to the card's last cycle, which was ``had`` before. Where nothing live came between
+    this rebuild and an earlier one, an undo goes back to before both: the end and the reviewer each on their own."""
     from hermes_cli import kanban_db as kb
 
     now = kb._last_cycle(c, tid)
     if now is None or had and tuple(now) == tuple(had):
         return
-    was = json.dumps(dict(had)) if had and had['id'] == now['id'] else None
-    noted = c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='review_cycles' AND row_id=?", (now['id'],)).fetchone()
-    if was and noted and _end(noted[1]) == _end(had):   # nothing live came between: an undo goes back to before both
-        was = noted[0]
-    c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)", (now['id'], was, json.dumps(dict(now))))
+    was = dict(had) if had and had['id'] == now['id'] else None
+    noted = _cycle_note(c, now['id'])
+    if was and noted:
+        first = json.loads(noted[0] or 'null')
+        ended = _used(c, had, *noted)
+        renamed = json.loads(noted[1] or '{}').get('reviewer', had['reviewer']) != had['reviewer']
+        if first is None:   # the earlier rebuild wrote the row: it goes, unless live work has used it
+            was = was if ended or renamed else None
+        else:
+            was.update({k: first[k] for k in ((() if ended else ('closed_at', 'close_event', 'outcome'))
+                                              + (() if renamed else ('reviewer',)))})
+    wrote = {**dict(now), 'verdicts': _last(c, 'pr_verdicts')}
+    c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('review_cycles',?,?,?)",
+              (now['id'], was and json.dumps(was), json.dumps(wrote)))
 
 
 def _cycle(c, tid, assignee, created):
@@ -247,12 +276,14 @@ def _cycle(c, tid, assignee, created):
     first = done = None
     for eid, kind, payload, at in c.execute(
             "SELECT id,kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN ('review_requested',"
-            "'changes_requested','sendback','completed','archived','reopened') ORDER BY id", (tid,)):
+            "'changes_requested','sendback','completed','archived','triage_resolved','reopened') ORDER BY id", (tid,)):
         said = kb._json_dict(payload)
         if kind == 'reopened' and said.get('to_status') == 'review':   # goes on with the review the completion ended
             first, done = done or first, None
+        elif kind == 'triage_resolved' and said.get('to') == 'todo':   # the review goes on
+            continue
         elif kind != 'review_requested':
-            first, done = None, first if kind == 'completed' else None
+            first, done = None, first if kind == 'completed' or (kind, said.get('to')) == ('triage_resolved', 'done') else None
         elif first is None or (said.get('source') == 'lifecycle_entry_repair'
                                and reviews._entered_again(c, tid, first[0], eid + 1)):
             first = (eid, said.get('implementer'), at)
@@ -299,7 +330,7 @@ def _review_block(c, tid):
                           or role and role[0] == 'review') else None
     if not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return None
-    was = (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
+    was = (reviews.review_run(c, tid, row[1])
             or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
     return 'seed' if was else None
 
@@ -309,7 +340,7 @@ def _review(c, tid, status, assignee, created):
     from hermes_cli import kanban_db as kb
 
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
-    if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
+    if not (status == 'review' or status == 'running' and reviews.review_run(c, tid, kb._current_run_id(c, tid))
             or parked and kb._event_resume(c, tid) == 'review'):
         block = _review_block(c, tid) if status == 'blocked' else None
         if block != 'seed':
@@ -332,11 +363,12 @@ def _review(c, tid, status, assignee, created):
     given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
     if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
-        was = _stamp(c, tid)
-        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
+        was, known = _stamp(c, tid), reviews.assignment_stamp(c, tid)
+        reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1] if known is None else bool(known))
+        noted = had and _cycle_note(c, had['id'])   # an undo leaves the stamp live work has used, as it leaves the cycle
         c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
-                  'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was THEN was ELSE excluded.was END,wrote=excluded.wrote',
-                  (was, _stamp(c, tid), tid))
+                  'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was AND NOT ? THEN was ELSE excluded.was END,wrote=excluded.wrote',
+                  (was, _stamp(c, tid), tid, bool(noted and _used(c, had, *noted))))
         # A new row has its reviewer. An older one follows the hand-over the stamp is about.
         if had and had[0] == kb._last_cycle(c, tid)[0] and (reviewer := kb._event_reviewer(c, tid)):
             c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))
@@ -595,11 +627,23 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
         if ('pr_links' in tables and 'card_prs' in tables
-                and (proof == 'operator' or proof == 'worker_run' and state.implements(c, tid, run))
-                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
-            made = state._comment_links(c, tid, body, by, proof, local=local)
-            for link in () if journal else made:
-                _note(c, 'pr_links', link)
+                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())
+                and (may := state.declarer(c, row, by, proof))):
+            changed = []
+            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed)
+            if not journal:
+                for link in made:
+                    _note(c, 'pr_links', link)
+                if changed:
+                    _note_links(c, changed, 'main' if local else state.links_db(c))
+
+
+def _note_links(c, changed, db):
+    """Links the rebuild changed. One it made itself has a note without ``was``: an undo deletes it."""
+    for was in changed:
+        wrote = json.dumps(dict(c.execute(f'SELECT * FROM {db}.pr_links WHERE id=?', (was['id'],)).fetchone()))
+        c.execute("INSERT INTO records_rebuilt VALUES('pr_links',?,?,?) ON CONFLICT(tab,row_id) DO UPDATE SET "
+                  'wrote=excluded.wrote WHERE was IS NOT NULL', (was['id'], json.dumps(was), wrote))
 
 
 def _hold(c, row, by, proof, grant, copy):

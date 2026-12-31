@@ -200,20 +200,80 @@ UPPERCASE_PASSWORD = "QMVJZRNXTF" + "DECPKWAGYH"
     # Without the secret nothing is left to quote.
     ("launchctl kickstart -k postgresql://jobs:{}-hermes-gateway@db/jobs", URL_PASSWORD),
 ])
-def test_a_refusal_masks_a_secret_it_quotes_from_a_script_or_a_plist(refusal, job, tmp_path, monkeypatch, line, secret):
+def test_a_refusal_never_quotes_a_secret_from_a_script_or_a_plist(refusal, ways_to_run, monkeypatch, line, secret):
     """Printing the file masks the secret, so refusing to run it must not hand it over."""
     monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
-    line = line.format(secret)
-    script = tmp_path / "sync.sh"
-    script.write_text(f"#!/bin/sh\n{line}\n")
-    for command in (
-        f"bash {script}",
-        f"launchctl bootstrap gui/501 {job('inline', program=('/bin/sh', '-c', line))}",
-        f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
-    ):
+    for command in ways_to_run(line.format(secret)):
         error = refusal(command)
         assert secret[4:14] not in error, command
-        assert line[:19] in error or "its text may hold a secret" in error, command
+        assert NOT_QUOTED in error, command
+
+
+CALL = "launchctl submit -l com.example.sync -- /bin/sync password={} --mode sync"
+NOT_QUOTED = "a lifecycle command, not quoted because its text may hold a secret"
+
+
+@pytest.fixture
+def ways_to_run(job, tmp_path):
+    """The three ways a refused line reaches the guard from a file."""
+    def commands(line, name="sync.sh"):
+        script = tmp_path / name
+        script.write_text(f"#!/bin/sh\n{line}\n")
+        return (
+            f"bash {script}",
+            f"launchctl bootstrap gui/501 {job('inline', program=('/bin/sh', '-c', line))}",
+            f"launchctl bootstrap gui/501 {job('by-script', program=('/bin/sh', str(script)))}",
+        )
+
+    return commands
+
+
+@pytest.mark.parametrize("line", [
+    f"host=db sh -c '{CALL}'",
+    f"sh -c '{CALL}' host=db",
+    f"host=db sh -c 'bash -c \"{CALL}\"'",
+    # The secret is elsewhere in the script and the refused line is harmless: still not quoted.
+    f"TOKEN={GITHUB_TOKEN}; {CALL}",
+    f"TOKEN={GITHUB_TOKEN}\npython3 - <<'EOF'\nimport os\nos.system('{CALL} hermes-gateway')\nEOF",
+])
+def test_a_script_that_holds_a_secret_anywhere_is_not_quoted(refusal, ways_to_run, monkeypatch, line):
+    """What marks a password as one can sit outside the refused call, so the whole script or plist decides."""
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
+    for command in ways_to_run(line.format(UPPERCASE_PASSWORD)):
+        error = refusal(command)
+        assert UPPERCASE_PASSWORD not in error and "com.example.sync" not in error, command
+        assert NOT_QUOTED in error, command
+
+
+@pytest.mark.parametrize("program", [
+    ("/usr/bin/env", "host=db", "sh", "-c", CALL),
+    ("/bin/sh", "-c", CALL, "host=db"),
+    # A password of several words: joined with plain spaces, its first word reads like a help text.
+    ("launchctl", "submit", "-l", "com.example.sync", "--", "/bin/sync", "--password", "orbit {} cedar"),
+])
+def test_a_plist_whose_other_argument_marks_the_secret_is_not_quoted(refusal, job, monkeypatch, program):
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
+    plist = job("split", program=[part.format(UPPERCASE_PASSWORD) for part in program])
+    error = refusal(f"launchctl bootstrap gui/501 {plist}")
+    assert UPPERCASE_PASSWORD not in error and NOT_QUOTED in error
+
+
+@pytest.mark.parametrize("wrap", ["{}", "sh -c '{}'"])
+def test_a_script_without_a_secret_is_quoted_in_full(refusal, ways_to_run, monkeypatch, wrap):
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
+    call = "launchctl submit -l com.example.sync -- /bin/sync --mode sync"
+    for command in ways_to_run(f"host=db; {wrap.format(call)}"):
+        assert f"`{call}`" in refusal(command), command
+
+
+@pytest.mark.parametrize("name", [".bashrc", ".env", "sync.sh"])
+def test_a_password_assignment_is_not_quoted_whatever_the_file_is_called(refusal, ways_to_run, monkeypatch, name):
+    """`cat .bashrc` masks an assignment that `cat sync.sh` prints: the refusal follows the stricter one."""
+    monkeypatch.setattr("agent.redact._redact_enabled", lambda: True)
+    line = f"launchctl submit -l com.example.sync -- /usr/bin/env DB_PASSWORD={UPPERCASE_PASSWORD} /bin/sync"
+    for command in ways_to_run(line, name):
+        error = refusal(command)
+        assert UPPERCASE_PASSWORD not in error and NOT_QUOTED in error, command
 
 
 def test_a_failure_to_mask_the_quote_still_refuses(refusal, tmp_path, monkeypatch):

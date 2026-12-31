@@ -1519,15 +1519,10 @@ export function useMainApp(gw: GatewayClient) {
    * reconciled against the tokens still in the text — deleting an
    * `[[ Image N ]]` is how the user unattaches it.
    */
-  const updateInput = useCallback<StateSetter<string>>(
-    next => {
-      composerActions.setInput(prev => {
-        const value = typeof next === 'function' ? next(prev) : next
-
-        composerActions.syncTokens(value)
-
-        return value
-      })
+  const updateInput = useCallback(
+    (value: string, undone = false) => {
+      composerActions.syncTokens(value, undone)
+      composerActions.setInput(value)
     },
     [composerActions]
   )

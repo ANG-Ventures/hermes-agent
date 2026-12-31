@@ -3299,12 +3299,12 @@ def _emit_fallback_announce(
                 "new_provider": new_provider,
                 "old_window": old_window,
                 "new_window": new_window,
-                # WHY the primary failed — the same reason surfaced in the chat
-                # announce, stored so out-of-band consumers (the cron fallback
-                # notice) can report the cause ("rate limit", "provider
-                # overloaded", "auth failed", …) instead of guessing. Both the
-                # short label and the raw reason value are kept.
+                # WHY this hop's source failed — the same reason surfaced in the chat
+                # announce, stored so out-of-band consumers report the cause instead
+                # of guessing. Both the short label and the raw reason value are kept.
                 "reason_label": _fallback_reason_label(reason),
+                "first_hop": _fbc.first_hop(getattr(agent, "_last_fallback_event", None), old_provider,
+                                            old_model, _fallback_reason_label(reason)),
                 # The head label the 🔄 line rendered (head override included),
                 # reused by the chat-pin notice (t_40a9186f).
                 "head_label": _reason_label if kind != "recovery" else None,

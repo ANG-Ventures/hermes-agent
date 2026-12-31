@@ -136,7 +136,7 @@ it('a stale turn id, a newer turn or another session never paints', () => {
 
 /** The real input handler on an idle canonical session's empty composer. */
 function mount(suggestion: null | string) {
-  const setInput = vi.fn()
+  const setUntypedInput = vi.fn()
   const dispatchSubmission = vi.fn()
   const stdin = new FakeInput()
   const stdout = Object.assign(new PassThrough(), { columns: 80, isTTY: false, rows: 24 })
@@ -145,7 +145,7 @@ function mount(suggestion: null | string) {
     useInputHandlers({
       actions: { countPrompts: () => 2, dispatchSubmission, openBacktrack: vi.fn(), sys: vi.fn() },
       composer: {
-        actions: { clearIn: vi.fn(), setInput },
+        actions: { clearIn: vi.fn(), setUntypedInput },
         refs: { queueRef: { current: [] } },
         state: { completions: [], historyIdx: null, input: '', inputBuf: [], queueEditIdx: null, tokens: [] },
         suggestion
@@ -168,20 +168,20 @@ function mount(suggestion: null | string) {
 
   unmount = () => instance.unmount()
 
-  return { dispatchSubmission, setInput, stdin }
+  return { dispatchSubmission, setUntypedInput, stdin }
 }
 
 const primed = () => vi.waitFor(() => expect($backtrackPrime.get()).toEqual({ count: 2, sid: 'owner' }))
 
 it('Tab and Right arrow fill the draft with the ghost and never send it', async () => {
-  const { dispatchSubmission, setInput, stdin } = mount('run the tests')
+  const { dispatchSubmission, setUntypedInput, stdin } = mount('run the tests')
 
   stdin.send('\t')
-  await vi.waitFor(() => expect(setInput).toHaveBeenCalledWith('run the tests'))
+  await vi.waitFor(() => expect(setUntypedInput).toHaveBeenCalledWith('run the tests'))
   stdin.send('\x1b[C')
-  await vi.waitFor(() => expect(setInput).toHaveBeenCalledTimes(2))
+  await vi.waitFor(() => expect(setUntypedInput).toHaveBeenCalledTimes(2))
 
-  expect(setInput.mock.calls).toEqual([['run the tests'], ['run the tests']])
+  expect(setUntypedInput.mock.calls).toEqual([['run the tests'], ['run the tests']])
   expect(dispatchSubmission).not.toHaveBeenCalled()
 })
 
@@ -192,17 +192,17 @@ it('Esc dismisses the painted ghost and still primes backtrack', async () => {
   onEvent(frame('message.complete', { text: 'done' }))
   onEvent(frame('prompt.suggestion', { text: 'run the tests', turn_id: 't1' }))
 
-  const { setInput, stdin } = mount(painted())
+  const { setUntypedInput, stdin } = mount(painted())
 
   stdin.send('\x1b')
   await primed()
 
   expect(painted()).toBeNull()
-  expect(setInput).not.toHaveBeenCalled()
+  expect(setUntypedInput).not.toHaveBeenCalled()
 })
 
 it('without a ghost, Tab and Right arrow do nothing new and Esc still primes backtrack', async () => {
-  const { setInput, stdin } = mount(null)
+  const { setUntypedInput, stdin } = mount(null)
 
   stdin.send('\t')
   stdin.send('\x1b[C')
@@ -210,7 +210,7 @@ it('without a ghost, Tab and Right arrow do nothing new and Esc still primes bac
   // Input is handled in order: once the Esc primed, the Tab and Right arrow were already handled.
   await primed()
 
-  expect(setInput).not.toHaveBeenCalled()
+  expect(setUntypedInput).not.toHaveBeenCalled()
 })
 
 it('typing followed by Tab or Right in one stdin read never overwrites the typed draft', async () => {
@@ -226,7 +226,7 @@ it('typing followed by Tab or Right in one stdin read never overwrites the typed
     useInputHandlers({
       actions: { countPrompts: () => 2, dispatchSubmission: vi.fn(), openBacktrack: vi.fn(), sys: vi.fn() },
       composer: {
-        actions: { clearIn: vi.fn(), setInput },
+        actions: { clearIn: vi.fn(), setInput, setUntypedInput: setInput },
         liveInputRef,
         refs: { queueRef: { current: [] } },
         state: { completions: [], historyIdx: null, input, inputBuf: [], queueEditIdx: null, tokens: [] },

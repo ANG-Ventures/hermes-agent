@@ -692,6 +692,44 @@ async def test_a_folded_wake_the_other_queue_spooled_is_known_by_its_bare_text(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('digest', [False, True])
+async def test_a_saved_read_of_a_deadman_page_without_the_marker_is_kept(monkeypatch, digest):
+    """Prism 834aafa0f49a: the code before the marker saved it; its card entry names the child."""
+    from gateway import saved_wakes as sw
+
+    merge = sw._merge_wake
+
+    def merge_wake(event, payload, previous, **kw):
+        payload = merge(event, payload, previous, **kw)
+        if payload['text'] == READ:   # as that code saved the row
+            del payload['wake_child_read']
+        return payload
+
+    monkeypatch.setattr(sw, '_merge_wake', merge_wake)
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, READ, 't_00000009', wake_sub='deadman', kanban_owner_wake=True,
+                   kanban_wake_cards=[{'task_id': 't_00000009', 'delegation_id': 'del-1'}])
+        assert 'wake_child_read' not in saved_wakes(authority, owner)[-1].payload
+        await wake(send, 'notice', 't_00000009')
+        assert saved_wakes(authority, owner)[-1].payload['text'].count(READ) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
+async def test_a_saved_notice_that_says_the_same_as_a_read_does_not_replace_it(monkeypatch, digest):
+    """Prism 37bdb50a70e8, in a saved row."""
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(8 if digest else 0):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await wake(send, READ, 't_00000009', wake_sub='boomerang', wake_child_read=True)
+        await wake(send, READ, 't_00000009')
+        await wake(send, 'newest', 't_00000009')
+        assert saved_wakes(authority, owner)[-1].payload['text'].count(READ) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('digest', [False, True])
 @pytest.mark.parametrize('waiting, later', [('page', FAILSAFE), ('notice', {})])
 async def test_an_unpinned_wake_does_not_unpin_the_waiting_one(monkeypatch, digest, waiting, later):
     """Prism d0f7c2ccba90: newer text in the slot of an owner wake does not take it to the next conversation."""

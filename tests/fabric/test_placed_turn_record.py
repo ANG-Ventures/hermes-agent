@@ -6,6 +6,7 @@ message. The pool computer had it and answered it with the next one; once the ch
 the transcript from the start of the turn (the agent writes it); a turn sent to a pool computer had it only when the
 turn's result came back."""
 import asyncio
+import os
 
 import pytest
 
@@ -363,6 +364,32 @@ def test_a_coordinator_that_refuses_the_gateways_token_is_said_at_once(tmp_path,
         said = (await asyncio.wait_for(turn("hello", []), 20))["final_response"]
         assert "FABRIC_COORDINATOR_TOKEN" in said and "HTTP 403" in said and "Nothing ran" in said
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_coordinator_is_sent_the_token_of_the_file_the_profile_names(tmp_path, monkeypatch):
+    """Card t_5c01f9c7: the token had to be a line of the profile's `.env`, a file no reviewed writer changes on
+    the coordinator's computer. A profile names the coordinator's own minted file instead; its own secret, when
+    set, still wins, and a file that is not there sends no token."""
+    from fabric.session import stub
+    sent = []
+
+    async def steps(rig, _store, _key, _session_id, turn):
+        minted = tmp_path / "session-lease"
+        minted.write_text("of-the-minted-file\n")
+        rig.config["fabric"]["coordinator"]["token_file"] = str(minted)
+        monkeypatch.setattr(stub, "http_post", lambda _url, token: sent.append(token) or rig.coord.post)
+        assert (await answered(rig, turn("hello", [])))["final_response"] == "host-b answers"
+        assert sent == ["of-the-minted-file"]
+        monkeypatch.setenv(fabric_turn.TOKEN_NAME, "of-the-profile")
+        assert fabric_turn.coordinator_token(rig.config) == "of-the-profile"
+        monkeypatch.delenv(fabric_turn.TOKEN_NAME)
+        minted.write_text("of-the-minted-file\nand a second line\n")     # Prism 221d45466d29: not one token
+        assert fabric_turn.coordinator_token(rig.config) == ""
+        minted.unlink()
+        assert fabric_turn.coordinator_token(rig.config) == ""
+        os.mkfifo(minted)       # no writer: a read of it would hold the turn with nothing said
+        assert fabric_turn.coordinator_token(rig.config) == ""
     chat(tmp_path, monkeypatch, steps)
 
 
