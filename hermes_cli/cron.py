@@ -1214,6 +1214,7 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("monitor_script", "monitor_script"), ("monitor_url", "monitor_url"),
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
                    ("interpreter", "interpreter"), ("force_model", "force_model"),
+                   ("pin_sub_reason", "pin_sub"),
                    ("timezone", "timezone"), ("grace_minutes", "grace_minutes"),
                    ("jitter_seconds", "jitter_seconds"), ("catch_up", "catch_up"),
                    ("wrap_response", "wrap_response"))

@@ -174,7 +174,7 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
                     task_id, open_only=False, conn=conn))
                 cards.append(d)
             conn.close()
-        except sqlite3.Error:
+        except (sqlite3.Error, _prs.rec.RecordsUnreadable):
             bad.append(slug)
     return cards, bad
 

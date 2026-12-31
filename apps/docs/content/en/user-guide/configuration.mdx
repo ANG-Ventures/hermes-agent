@@ -294,7 +294,7 @@ records:
   cron_occurrences: "off"
 ```
 
-`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. `"on"` does the same as `"shadow"` for now. A change takes effect without a restart.
+`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. With `"on"` the rows decide. While they cannot be read, a recurring job runs by its own fields and a one-shot waits. A change takes effect without a restart.
 
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 

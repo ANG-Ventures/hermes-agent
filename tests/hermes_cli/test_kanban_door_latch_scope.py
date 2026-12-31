@@ -31,7 +31,9 @@ This fork already lands source contracts on kanban code (see test_kanban_placeme
 from __future__ import annotations
 
 import ast
+import functools
 import time
+import unicodedata
 import warnings
 from pathlib import Path
 
@@ -67,12 +69,29 @@ def _exc_names(node):
     return out
 
 
+def _parse(src):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)          # other modules' escape sequences are not this test's
+        return ast.parse(src)
+
+
+@functools.lru_cache(maxsize=None)
+def _check_syntax(src):
+    """Raise SyntaxError for a source that does not parse; each distinct text is parsed once for this test module."""
+    _parse(src)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _forget_checked_sources():
+    """A pooled worker runs other files after this one: do not keep the package's text alive for them."""
+    yield
+    _check_syntax.cache_clear()
+
+
 class _Module:
     def __init__(self, name, src):
         self.name = name
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)      # other modules' escape sequences are not this test's
-            self.tree = ast.parse(src)
+        self.tree = _parse(src)
         self.parent = {}
         for p in ast.walk(self.tree):
             for c in ast.iter_child_nodes(p):
@@ -102,8 +121,23 @@ def _is_latch(call):
             and isinstance(call.func.value, ast.Name))
 
 
-def _load(sources):
-    return {name: _Module(name, src) for name, src in sources.items()}
+class _Modules:
+    """The modules of ``sources``: all must parse, but only the few that can matter to a latch get indexed."""
+
+    def __init__(self, sources):
+        for src in sources.values():
+            _check_syntax(src)
+        self._sources = sources
+        self._indexed = {}
+
+    def get(self, name):
+        if name not in self._indexed and name in self._sources:
+            self._indexed[name] = _Module(name, self._sources[name])
+        return self._indexed.get(name)
+
+    def with_latch_sites(self):
+        """Every module that can hold a ``.latch(`` call: its text has the word (identifiers are NFKC-normalised)."""
+        return [self.get(name) for name, src in self._sources.items() if "latch" in unicodedata.normalize("NFKC", src)]
 
 
 def _real_sources():
@@ -113,7 +147,7 @@ def _real_sources():
 def _latch_regions(mods):
     """[(site label, module, [statements whose exceptions reach the latch])] for every latch call in hermes_cli."""
     out = []
-    for m in mods.values():
+    for m in mods.with_latch_sites():
         for call in (n for n in ast.walk(m.tree) if _is_latch(n)):
             if m.aliases.get(call.func.value.id, call.func.value.id) not in ("kanban_priority_faults", "faults"):
                 continue
@@ -174,7 +208,7 @@ def _guarded(m, call):
 
 def offenders(sources):
     """Every reservation verb reachable from a latch region without a Refused guard, as ``site -> module.fn:line``."""
-    mods = _load(sources)
+    mods = _Modules(sources)
     regions = _latch_regions(mods)
     found = []
     for label, m, stmts in regions:

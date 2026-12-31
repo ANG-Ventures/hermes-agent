@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2193,9 +2193,9 @@ class GatewayBusySessionMixin:
     async def _send_busy_drain_notice(self, event: MessageEvent, session_key: str, effective_mode: str) -> None:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""
         adapter = self._delivery_adapter_for(event.source)
-        if not adapter:
+        if not adapter or await carry_silently(self, event, session_key):
             return
-        if queued := self._queue_during_drain_enabled(effective_mode):
+        if queued := queues_in_drain(self, event, session_key, effective_mode):
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
@@ -2580,7 +2580,7 @@ class GatewayBusySessionMixin:
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True
 
-        effective_mode = self._effective_busy_input_mode(event.source)
+        effective_mode = replay_busy_mode(event, self._effective_busy_input_mode(event.source))
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)
             return True
@@ -2645,6 +2645,8 @@ class GatewayBusySessionMixin:
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
 
+        if getattr(event, "_followup_files", ()) and not refused:
+            return  # a replay after a restart that says nothing in this chat
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never
         # stamps the "last ack" timestamp.
         if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":

@@ -181,6 +181,45 @@ def test_imported_wake_keeps_its_route_when_a_recorded_one_joins(rig, monkeypatc
     assert turns(rig) == ["chat-1"] and set(rig.states()) == {("delivered",)}
 
 
+def test_imported_wake_without_its_rows_goes_by_its_own_route(rig):
+    mixed(rig)
+    rec.switch(rig.home, owed_wakes="on")
+    defer.prepare(rig.runner())
+    row, = defer._state(rig.runner()).rows.values()
+    assert "_wake_key" in row["sub"] and not row.get("has_legacy_wake")
+    rec.switch(rig.home, owed_wakes="off")
+    rig.sql("DELETE FROM owed_wakes")
+    assert fire(rig) == (1, {})
+    event, = rig.adapter.handled
+    assert "gateway_session_key" not in event.metadata      # the stored chat still resolves
+
+
+def test_wake_deferred_in_shadow_keeps_its_route_when_one_of_on_joins(rig, monkeypatch):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    handoff(rig)
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert len(row["wake_refs"]) == 2 and "_wake_key" in row["sub"]
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)
+    assert fire(rig) == (1, {})
+    assert turns(rig) == ["chat-1"] and set(rig.states()) == {("delivered",)}
+
+
+def test_recorded_wake_follows_its_conversation_to_a_new_key(rig, monkeypatch):
+    rig.tick(paused=True)
+    moved = rig.store.get_or_create_session(replace(rig.entry.origin, user_id="renamed")).session_key
+    old, lookup = rig.entry.session_key, rig.store.lookup_by_session_key
+    assert moved != old and conversations.rekey(rig.cid, moved)
+    monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None if key == old else lookup(key))
+    rig.sql(f"UPDATE owed_wakes SET attempts={notifier.MAX_SEND_FAILURES - 1}")
+    assert fire(rig) == (1, {})
+    event, = rig.adapter.handled
+    assert event.metadata["gateway_session_key"] == moved and rig.states() == [("delivered",)]
+
+
 def test_recorded_wake_whose_chat_is_gone_ends(rig, monkeypatch):
     rig.tick(paused=True)
     monkeypatch.setattr(rig.store, "lookup_by_session_key", lambda key: None)

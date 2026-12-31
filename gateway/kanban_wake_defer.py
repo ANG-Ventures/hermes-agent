@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from gateway.inbound_record import off_loop
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
 from hermes_cli.kanban_wakes import legacy_key
@@ -121,6 +122,11 @@ def deferred_line(first_seen: float, reason: str, now: Optional[float] = None) -
     now = time.time() if now is None else now
     minutes = max(0, int((now - float(first_seen)) // 60))
     return f"(deferred {minutes}m under {reason})"
+
+
+def _has_own_route(row: dict) -> bool:
+    """Part of the payload did not go by the stored chat: the subscription's address is a route for it."""
+    return bool(row.get("has_legacy_wake")) or "legacy_session_key" in row
 
 
 class PendingWakes:
@@ -222,10 +228,13 @@ class PendingWakes:
             if "_wake_key" in sub:
                 row["sub"]["_wake_key"] = session_key
             row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
-        if existing and row.get("wake_refs") and (row.get("has_legacy_wake") or "legacy_session_key" in existing):
-            # The key of the part that came without a record, for when no recorded wake is left to give the row its
-            # chat. An import gives that part a receipt; its key stays.
-            row["legacy_session_key"] = legacy_key(existing) if wake_refs else session_key or ""
+        if existing and "_wake_key" in row["sub"]:
+            # The key of the part that did not go by the stored chat, for when that chat or its record is gone. A
+            # receipt says nothing about it: *shadow* and an import give that part one too.
+            if "_wake_key" not in sub:
+                row["legacy_session_key"] = session_key or ""
+            elif _has_own_route(existing) or "_wake_key" not in existing["sub"]:
+                row["legacy_session_key"] = legacy_key(existing)
         self.rows[key] = row
         return row
 
@@ -623,36 +632,47 @@ def _at_address(row, sub):
     return {k: v for k, v in sub.items() if k != "_wake_key"}, legacy_key(row)
 
 
-def _wake_route(runner, plat, adapter, row, sub, profile, on):
+async def _wake_route(runner, plat, adapter, row, sub, profile, on):
     """``(sub, session key, source)`` a push wake goes out as. A stored key that names no chat any more gives way to
-    the subscription's address; in *on* it raises ``StoredRouteGone`` for a wake that never had another route."""
+    the key its conversation has now, then to the subscription's address; in *on* a wake that never had that route
+    raises."""
+    import asyncio
     from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
 
-    def build(sub, key):
-        return sub, key, runner._build_wake_source(plat, adapter, sub, profile=profile,
-                                                   creator_session_key=key or None)[0]
+    async def build(sub, key):
+        source, _identity = await off_loop(runner, runner._build_wake_source, plat, adapter, sub, profile=profile,
+                                           creator_session_key=key or None)
+        return sub, key, source
 
     try:
-        return build(sub, row.get("session_key") or "")
-    except StoredRouteGone as exc:
-        if on and "legacy_session_key" not in row and not row.get("has_legacy_wake"):
+        return await build(sub, row.get("session_key") or "")
+    except StoredRouteGone:
+        pass
+    try:
+        chat = await asyncio.to_thread(conversations.get, sub["conversation_id"])
+        if not chat or chat.state != "live" or not chat.session_key:
+            raise StoredRouteGone("stored wake route unavailable")
+        return await build({**sub, "_wake_key": chat.session_key}, chat.session_key)
+    except (StoredRouteGone, conversations.ConversationStoreUnavailable) as exc:
+        if on and not _has_own_route(row):
             raise
         logger.warning("kanban wake deferred: %s for %s; sent to the subscription's address", exc, row["task_id"])
-        return build(*_at_address(row, sub))
+        return await build(*_at_address(row, sub))
 
 
 async def _send_wake(runner, adapter, plat, row, sub, profile, text, on):
     from gateway.wake import adapter_supports_push, deliver_wake
     from gateway.wake_kind import KANBAN, kanban_wake_sub, wake_meta
 
-    if row.get("has_legacy_wake") and not row.get("wake_refs"):   # no recorded wake is left to give the row its chat
+    if _has_own_route(row) and not row.get("wake_refs"):   # no recorded wake is left to give the row its chat
         sub, key = _at_address(row, sub)
         row = {**row, "session_key": key}
     if not adapter_supports_push(adapter):
         await deliver_wake(adapter, text=text, session_id=row.get("session_key") or row["chat_id"], profile=profile,
                            wake_kind=KANBAN)
         return
-    sub, key, source = _wake_route(runner, plat, adapter, row, sub, profile, on)
+    sub, key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
     card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text)
     await deliver_wake(
         adapter, text=text, session_id=key, source=source, wake_kind=KANBAN,

@@ -2,7 +2,7 @@
 (docs/ontology/a1-providers-messages-cron.md, section 9; the table is in ``runtime_state._SCHEMA``).
 
 Writers take the open occurrence transaction under the jobs lock. The slot mirror follows the
-committed job fields; active_row reads that mirror for the on-mode planners. Nothing here commits.
+committed job fields; active_row reads the rows that decide for the on-mode planners. Nothing here commits.
 
 ``owner`` names one acquisition, not one scheduler: ``claim_owner()``, taken new for each claim, in the form of
 ``fire_claim["by"]`` (``cron.jobs._machine_id()``, then a random token). The first part says which scheduler has the
@@ -27,6 +27,7 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import Iterator, Literal, Optional
 
+from cron.constants import FIRE_CLAIM_SKEW_SECONDS
 from cron.occurrences import LedgerUnavailable, scheduled_instant
 
 Cause = Literal["schedule", "manual", "catch_up", "retry", "requeue", "replay"]
@@ -35,6 +36,10 @@ HoldReason = Literal["quota", "unreachable", "spread", "dispatch"]
 
 _CLOSED = ("done", "missed", "cancelled")
 _IS_OPEN = "state IN ('due','claimed','running','held','interrupted')"  # as idx_occ_open spells it
+# A run that ended well before the slot it is booked on proves nothing about that slot, as in
+# ``occurrences.proves_slot``. Not unixepoch(): that needs SQLite 3.38.
+_PROVES_SLOT = ("CAST(strftime('%s', updated_at) AS INTEGER) >= "
+                f"CAST(strftime('%s', due_at) AS INTEGER) - {FIRE_CLAIM_SKEW_SECONDS}")
 
 
 @dataclass(frozen=True)
@@ -87,11 +92,12 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def open_for(conn: sqlite3.Connection, job_id: str) -> list[Occurrence]:
-    """The open occurrences of *job_id*, earliest slot first. ``[]``: read, and nothing open."""
+def open_for(conn: sqlite3.Connection, job_id: Optional[str]) -> list[Occurrence]:
+    """The open occurrences of *job_id* (None: of every job), earliest slot first. ``[]``: read, and nothing open."""
     with _store_errors():
-        rows = conn.execute(f"SELECT {_COLUMNS} FROM occurrences WHERE job_id=? AND {_IS_OPEN}"
-                            " ORDER BY due_at, created_at, id", (job_id,)).fetchall()
+        rows = conn.execute(f"SELECT {_COLUMNS} FROM occurrences WHERE {'job_id=? AND ' if job_id is not None else ''}"
+                            f"{_IS_OPEN} ORDER BY due_at, created_at, id",
+                            () if job_id is None else (job_id,)).fetchall()
     return [Occurrence(*row) for row in rows]
 
 
@@ -196,8 +202,6 @@ def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
 
 def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
     """Count every committed comparison, not just the first warning per process."""
-    conn.execute("CREATE TABLE IF NOT EXISTS occurrence_stats (id INTEGER PRIMARY KEY, "
-                 "writes INTEGER NOT NULL, mismatches INTEGER NOT NULL, last_write TEXT NOT NULL)")
     conn.execute("INSERT INTO occurrence_stats VALUES(1, 1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
                  "writes=writes+1, mismatches=mismatches+excluded.mismatches, last_write=excluded.last_write",
                  (mismatches, _now()))
@@ -210,20 +214,21 @@ def set_hold(conn: sqlite3.Connection, occ_id: str, reason: HoldReason, until: s
                      (reason, until, _now(), occ_id, reason, until))
 
 
-def active_row(job: dict, *, state: State, at: Optional[str] = None) -> Optional[Occurrence]:
-    """C3 readers. A missing mirror (off, initial migration or interrupted second commit)
-    leaves the committed marker in charge. Never authorize a replay from a stale row alone."""
-    from cron import jobs, runtime_state
-    from hermes_cli.record_switch import profile_mode
+def end_quota_hold(conn: sqlite3.Connection, occ_id: str) -> None:
+    """The provider answered before the deadline of this row."""
+    with _store_errors():
+        conn.execute("UPDATE occurrences SET state='due', hold_reason=NULL, not_before=NULL, updated_at=? "
+                     "WHERE id=? AND state='held' AND hold_reason='quota'", (_now(), occ_id))
 
-    directory = jobs._current_cron_store().cron_dir
-    if not job.get("id") or profile_mode("cron_occurrences", directory.parent) != "on":
-        return None
-    with runtime_state.connect(directory, create=False) as conn:
-        if conn is None:
-            return None
-        return next((r for r in open_for(conn, str(job["id"])) if r.state == state
-                     and (at is None or r.due_at == scheduled_instant(at))), None)
+
+def active_row(job: dict, *, state: State, at: Optional[str] = None) -> Optional[Occurrence]:
+    """C3 readers. None leaves the committed fields in charge: the switch is not on, the rows of this job do not
+    decide (no ``occ:`` marker: a write the mirror skipped may be behind them), or the store cannot be read."""
+    from cron import jobs
+
+    rows = jobs.deciding_rows(str(job["id"])) if job.get("id") else []
+    slot = scheduled_instant(at)
+    return next((r for r in rows if r.state == state and (at is None or r.due_at == slot)), None)
 
 
 def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) -> None:
@@ -235,13 +240,18 @@ def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) 
     at = scheduled_instant(marker.get("marked_at" if replay else "at"))
     if not at:
         return
-    cut = next((r for r in open_for(conn, jid) if r.state == "interrupted"), None)
+    run_id = marker.get("run_id")
+    cuts = sorted((r for r in open_for(conn, jid) if r.state == "interrupted"),
+                  key=lambda r: (run_id is not None and r.execution_id == run_id, r.updated_at, r.created_at))
+    for older in cuts[:-1]:  # one re-fire is owed, for the newest interruption
+        move(conn, older.id, expect="interrupted", to="done")
+    cut = cuts[-1] if cuts else None
     if cut is None:
         # The watchdog may have spooled this request before shadow was enabled.
         cut = plan(conn, jid, at, "manual", schedule_key=key)
         move(conn, cut.id, expect="due", to="interrupted")
     conn.execute("UPDATE occurrences SET execution_id=coalesce(?, execution_id), updated_at=? WHERE id=?",
-                 (marker.get("run_id"), at, cut.id))
+                 (run_id, at, cut.id))
 
 
 class ClaimLost(Exception):
@@ -257,11 +267,25 @@ def retryable_attempt(jid, instant):
             "AND status IN ('failed','unknown','cancelled') LIMIT 1", (jid, instant)).fetchone() is not None
 
 
-def newest_done(conn: sqlite3.Connection, jid: str) -> Optional[str]:
-    # An extra manual run (including its retries) never consumes a scheduled slot.
+def newest_done(conn: sqlite3.Connection, jid: Optional[str]) -> dict[str, str]:
+    """The newest scheduled slot that is over, by job: of *jid*, or of every job (None)."""
+    # An extra manual run (including its retries) never consumes a scheduled slot. A slot run again does: that run's
+    # row is a retry on the instant of the slot's own row.
     with _store_errors():
-        return conn.execute("SELECT max(due_at) FROM occurrences WHERE job_id=? AND state='done' "
-                            "AND cause IN ('schedule','catch_up')", (jid,)).fetchone()[0]
+        return dict(conn.execute("SELECT job_id, max(due_at) FROM occurrences WHERE state='done' "
+                                 "AND (cause IN ('schedule','catch_up') OR cause='retry' AND EXISTS (SELECT 1 FROM "
+                                 "occurrences own WHERE own.job_id=occurrences.job_id AND own.due_at=occurrences.due_at "
+                                 "AND own.cause='schedule')) AND (? IS NULL OR job_id=?) "
+                                 f"AND {_PROVES_SLOT} GROUP BY job_id", (jid, jid)).fetchall())
+
+
+def slot_kept(conn: sqlite3.Connection, jid: str, at: str) -> bool:
+    """Some row, open or over, stands for the slot *at*. False: none was made, all were lost, or every run booked on
+    it ended before it. Only the slot's own row says that it was given up: a cancelled repeat of it says nothing."""
+    with _store_errors():
+        return conn.execute(f"SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND ({_IS_OPEN} OR state='done' AND "
+                            f"{_PROVES_SLOT} OR state IN ('missed','cancelled') AND cause='schedule')",
+                            (jid, at)).fetchone() is not None
 
 
 @dataclass(frozen=True)
@@ -318,14 +342,18 @@ def _project(job, rows):
         from cron.jobs import NEXT_RUN_EXPR_KEY
         job[NEXT_RUN_EXPR_KEY] = row.schedule_key
     if row.hold_reason == 'quota':
-        job['quota_hold_until'] = at
+        job['quota_hold_until'] = job['next_run_at']  # this instant, and spelled alike: readers compare the text
 
 
 def _adopt(conn, job, jid):
-    from cron.jobs import _follow_slots, _slots_of
+    """The fields decided until now: bring the rows of *job* in step with them. Returns where open rows were not
+    (a write the mirror skipped), as ``jobs._occurrence_mismatches`` does."""
+    from cron.jobs import _follow_slots, _occurrence_mismatches, _slots_of
     slots = _slots_of(job)
+    rows = open_for(conn, jid)
+    behind = _occurrence_mismatches(conn, jid, slots, job) if rows else []
     # A failed shadow release can leave a hold on the right instant.
-    for row in open_for(conn, jid):
+    for row in rows:
         if row.state in ('due', 'held') and row.due_at == slots.next_at:
             if row.cause != slots.cause and row.cause not in ('requeue', 'replay'):
                 move(conn, row.id, expect=row.state, to='cancelled')
@@ -333,16 +361,29 @@ def _adopt(conn, job, jid):
         if row.state == 'held' and row.hold_reason != 'quota' and not job.get('unreachable_retry'):
             move(conn, row.id, expect='held', to='due')
     _follow_slots(conn, jid, slots, {}, job)
+    return behind
+
+
+def _lost(conn, jid, value, latest):
+    """The job waits for the slot *value*, which has no row, open or over: it was lost, not used up."""
+    at = scheduled_instant(value)
+    return bool(at and (not latest or latest < at) and not slot_kept(conn, jid, at))
+
+
+def _dispatched(job):
+    """The slot a tick handed out and nobody has claimed."""
+    pending = job.get('pending_slot')
+    return pending.get('scheduled_at') if isinstance(pending, dict) else None
 
 
 def _advance_closed(conn, job, jid, latest, enabled):
-    from cron.jobs import _stamp_next_run_expr, compute_next_run, _follow_slots, _slots_of
+    from cron.jobs import _stamp_next_run_expr, _hermes_now, compute_next_run, _follow_slots, _slots_of
 
     slots = _slots_of(job)
     at = slots.next_at
     if not at or slots.cause != 'schedule' or slots.owner:
         return
-    schedule = job.get('schedule') or {}
+    schedule, state = job.get('schedule') or {}, None
     if not enabled and latest and latest >= at:
         if schedule.get('kind') == 'once':
             # enabled/state are definitions, not SQLite runtime fields. Persist
@@ -352,39 +393,63 @@ def _advance_closed(conn, job, jid, latest, enabled):
             _follow_slots(conn, jid, _slots_of(job), {}, job)
             return
         after = latest
-    elif schedule.get('kind') in ('interval', 'cron') and conn.execute(
-            "SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule' AND state='missed'",
-            (jid, at)).fetchone():
+    elif schedule.get('kind') in ('interval', 'cron') and (state := conn.execute(
+            "SELECT state FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule' "
+            "AND state IN ('missed','cancelled')", (jid, at)).fetchone()):
         after = at
     else:
         return
     if nxt := compute_next_run(schedule, after, timezone=job.get('timezone')):
+        if enabled and state == ('cancelled',) and datetime.fromisoformat(nxt) > _hermes_now():
+            return  # nothing runs in place of a cancelled slot; the job goes on with the slot after it
         job['next_run_at'] = nxt
         _stamp_next_run_expr(job)
         _follow_slots(conn, jid, _slots_of(job), {}, job)
+
+
+@dataclass(frozen=True)
+class Reconciled:
+    changed: dict[str, dict]  # the runtime row of each job whose fields the rows corrected
+    decisions: dict[str, Decision]
+    rows: dict[str, list[Occurrence]]  # open, of each job the rows decide for
+    behind: list[tuple]  # (job, field, by the fields, by the rows) of rows found out of step at their adoption
+    lost: list[str]  # jobs that waited for a slot without a row
 
 
 def reconcile(conn, local, *, enabled, named=None):
     """Per-job authority survives process restarts and partial (runs_on) scans.
     Publish the direction together with all repairs, never before them.
     """
+    from cron import extra_fire
     from cron import runtime_state as rs
-    changed = {}
-    done = {}
+    out = Reconciled({}, {}, {}, [], [])
+    changed, done = out.changed, out.decisions
+    one = str(local[0]['id']) if len(local) == 1 else None  # a scan reads each table once, not once per job
+    markers = {k for (k,) in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*' AND (? IS NULL OR k=?)",
+                                          (one, f'occ:{one}'))}
+    waiting, newest = {}, newest_done(conn, one)
+    for row in open_for(conn, one):
+        waiting.setdefault(row.job_id, []).append(row)
+    adopted = 0
     for job in local:
         jid = str(job['id'])
         marker = 'occ:' + jid
-        known = conn.execute(
-            "SELECT 1 FROM mirror_state WHERE k=?", (marker,)).fetchone()
-        if not known:
+        rows, latest = waiting.get(jid, []), newest.get(jid)
+        if marker not in markers:
             if not enabled:
                 continue
-            _adopt(conn, job, jid)
+            adopted += bool(rows)
+            out.behind.extend((jid, *found) for found in _adopt(conn, job, jid))
             conn.execute('INSERT INTO mirror_state(k,v) VALUES (?,1)', (marker,))
-        rows = open_for(conn, jid)
+            rows = open_for(conn, jid)
+        elif enabled and (_lost(conn, jid, _dispatched(job), latest)
+                          # a queued run-now has a second row, of the slot under it
+                          or (not rows or extra_fire.queued(job)) and _lost(conn, jid, job.get('next_run_at'), latest)):
+            _adopt(conn, job, jid)
+            out.lost.append(jid)
+            rows = open_for(conn, jid)
         copy = dict(job)
         _project(copy, rows)
-        latest = newest_done(conn, jid)
         if not rows or not enabled:
             _advance_closed(conn, copy, jid, latest, enabled)
             rows = open_for(conn, jid)
@@ -395,8 +460,11 @@ def reconcile(conn, local, *, enabled, named=None):
                 "SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule' "
                 "AND state IN ('cancelled','missed')", (jid, named)).fetchone()
             done[jid] = Decision(latest, bool(stale) or _blocked(copy, rows, latest))
+            out.rows[jid] = rows
         else:
             conn.execute('DELETE FROM mirror_state WHERE k=?', (marker,))
     if changed:
         rs.upsert_rows(conn, changed)
-    return changed, done
+    if adopted:
+        record_comparison(conn, len(out.behind))
+    return out

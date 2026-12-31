@@ -100,9 +100,16 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
     return f'[Replying to{who}: "{reply_text}"]'
 
 
+MAYBE_ANSWERED = ("[Gateway note: this message may already have been answered before a crash. "
+                  "Do not repeat an action that was already done.]")
+
+
 def with_reply_pointer(event: Any, source: Any, message_text: str) -> str:
     """*message_text* behind the pointer to the message *event* replies to, for a turn-opening message and a
-    mid-turn steer alike; unchanged when it is no reply or the quoted text is gone (a deleted message)."""
+    mid-turn steer alike; unchanged when it is no reply or the quoted text is gone (a deleted message).
+    A message a crashed process had in work says so first."""
+    if getattr(event, "_maybe_answered", False) is True:
+        message_text = f"{MAYBE_ANSWERED}\n\n{message_text}"
     if not (getattr(event, "reply_to_text", None) and event.reply_to_message_id):
         return message_text
     # Always inject the reply-to pointer even when the quoted text is already in history:

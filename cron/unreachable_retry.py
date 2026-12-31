@@ -200,7 +200,9 @@ def is_retry_fire(job: dict[str, Any], next_run: str) -> bool:
     state = job.get(STATE_KEY) or {}
     row = active_row(job, state="held", at=next_run)
     if row and row.hold_reason == "unreachable":
-        return row.cause == "retry" and row.schedule_key == (job.get("schedule") or {}).get("expr")
+        # Only a cron job has an expression to compare; the row of an interval job is keyed "every 30m".
+        schedule = job.get("schedule") or {}
+        return row.cause == "retry" and (schedule.get("kind") != "cron" or row.schedule_key == schedule.get("expr"))
     return state.get("at") == next_run and state.get("expr") == (job.get("schedule") or {}).get("expr")
 
 
