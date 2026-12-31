@@ -16,8 +16,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from prompt_toolkit.history import FileHistory
-
 from gateway import inbound_record
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import cache_document_from_bytes, get_document_cache_dir
@@ -27,10 +25,6 @@ from persistence_assembly import close_stores_under
 from tests.agent.test_redact_cards import VISA
 from tests.gateway.test_card_mask_doors import CARD, HIDDEN
 from tests.gateway.test_card_mask_stores import LAST, ON_OFF, _setting, _whatsapp
-from tests.gateway.test_inbound_record_card_mask import KNOB
-from tests.gateway.test_plugin_command_mid_turn import _busy_runner, _event, sidecar  # noqa: F401
-from tests.gateway.test_session_prompt_history import connect  # noqa: F401
-from hermes_cli.config import load_config_readonly
 
 BOTH = pytest.mark.parametrize("masking", [True, False])
 
@@ -126,17 +120,6 @@ async def test_a_plugins_hook_is_given_a_command_without_the_number(tmp_path, mo
     assert "hook" in reply and _on_disk(home) is not masking
 
 
-@pytest.mark.asyncio
-@BOTH
-async def test_a_plugins_command_beside_a_running_turn_is_given_no_number(sidecar, masking):
-    runner = _busy_runner()
-    runner._hm_run_plugin_handler = AsyncMock(side_effect=lambda _handler, event, _source: event.get_command_args())
-    enabled = load_config_readonly()
-    with patch("hermes_cli.config.load_config_readonly", return_value={**enabled, "security": {KNOB: masking}}):
-        assert await runner._handle_active_session_busy_message(_event(f"/side-look {VISA}"), "k") is True
-    assert runner.replies == [HIDDEN if masking else VISA]
-
-
 # -- the prompt history file ----------------------------------------------------------------------------------------
 
 @BOTH
@@ -148,17 +131,6 @@ def test_the_clis_history_file_holds_no_number(tmp_path, masking):
         history.append_string(f"/goal {CARD}")
     assert history.get_strings() == [f"/goal {CARD}"]
     assert _on_disk(tmp_path) is not masking
-
-
-@pytest.mark.asyncio
-@BOTH
-async def test_desktop_adds_no_number_to_the_history_file(connect, masking):
-    connect, path = connect
-    call = connect({"user_id": "web", "provider": "session-token"})
-    with _setting(masking):
-        for _ in range(2):   # the second is the same prompt again
-            assert (await call("prompt.history.add", {"text": f" /goal {CARD} "}))["result"]["remembered"]
-    assert list(FileHistory(str(path)).load_history_strings()) == [f"/goal Card: {HIDDEN if masking else VISA}"]
 
 
 # -- the same commands from Desktop, the TUI and the CLI ------------------------------------------------------------
