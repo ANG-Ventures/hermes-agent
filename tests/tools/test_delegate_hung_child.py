@@ -297,6 +297,78 @@ def test_hung_child_seconds_config(fleet_home, monkeypatch, cfg, want):
     assert got == expected
 
 
+class _Clock:
+    """``spawn``'s ``time`` with a hand-moved ``monotonic``."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+class _ClockedFuture:
+    """A real turn future whose timed-out waits move the clock instead of taking that long."""
+
+    def __init__(self, inner, clock):
+        self._inner, self._clock = inner, clock
+
+    def result(self, timeout=None):
+        try:
+            return self._inner.result(timeout=0.002)
+        except TimeoutError:
+            self._clock.now += timeout
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _stuck_before_first_call(agent):
+    agent._touch_activity("starting new turn")
+    agent.interrupt_seen.wait(HANG_BOUND)
+    return {"final_response": "late", "completed": True, "api_calls": 0}
+
+
+def test_child_with_no_model_call_ends_as_error_naming_its_last_step(fleet_home, monkeypatch):
+    """Default config: 600 s without a first call is an error; a child in a call keeps the 900 s hang ceiling."""
+    from agent.subagents import spawn as delegate_tool
+
+    clock, submit = _Clock(), delegate_tool._submit_turn
+    monkeypatch.setattr(delegate_tool, "time", clock)
+    monkeypatch.setattr(delegate_tool, "_submit_turn", lambda *a, **k: _ClockedFuture(submit(*a, **k), clock))
+    _Child = _real_agent_cls()
+    parent = _Child(None, depth=0)
+
+    def _run(calls):
+        child = _Child(f"sa-{calls}-stuck", parent=parent, behavior=_stuck_before_first_call)
+        child._api_call_count = calls
+        entry = delegate_tool._run_single_child(0, "stuck goal", child, parent)
+        assert child.interrupt_seen.is_set()
+        return entry
+
+    entry = _run(0)
+    assert entry["status"] == entry["exit_reason"] == "error", entry
+    assert 600 <= entry["duration_seconds"] < 620, entry
+    assert entry["timeout_phase"] == "before_first_llm_call", entry
+    assert "'starting new turn', in _stuck_before_first_call (tests/tools/" in entry["error"], entry
+
+    entry = _run(1)
+    assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
+    assert 900 <= entry["duration_seconds"] < 920, entry
+
+
+@pytest.mark.parametrize("raw,want", [(None, 600.0), (0, None), (10, 60.0), (1200, 1200.0), ("soon", 600.0)])
+def test_first_call_seconds_config(monkeypatch, raw, want):
+    from agent.subagents import hang
+
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {} if raw is None else {"first_call_seconds": raw})
+    assert hang.first_call_seconds() == want
+
+
 # ── Real Chat Completions streaming loop (Argus QA r2 C1, t_4a74b712) ──────
 
 
