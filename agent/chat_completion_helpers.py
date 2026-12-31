@@ -4446,7 +4446,7 @@ def _announce_fallback_switch(
             _cool = max(0.0, _rl_until - hermes_time.deadline_clock())
         _policy_extra = _fw.post_failover(
             agent, _plan, failing=(old_provider, old_model),
-            fallback=(fb_provider, fb_model), fallback_index=agent._fallback_index - 1,
+            fallback=(fb_provider, fb_model), fallback_index=agent._fallback_index - 1, cooldown_s=_cool,
         )
         _ledger_row = None
         try:

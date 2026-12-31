@@ -130,10 +130,16 @@ def test_leave_stay_return_is_exactly_two_lines(chat):
     assert chat.turn() == []
 
 
-def test_a_cause_without_a_time_promises_none(chat):
-    chat.monkeypatch.setattr(fallback_wiring, "post_failover", lambda *a, **kw: {})
+def test_a_drain_without_a_time_promises_none(chat):
     chat.down["primary/model"] = drained()
     assert chat.turn() == [f"⚠️ replying on {B}, not {A} — pinned seat drained; back when it is available"]
+
+
+def test_a_reserved_seat_states_the_relays_own_reset(chat):
+    chat.down["primary/model"] = refusal(
+        503, "pinned sub unavailable: fable_reserved; a pinned request is never re-routed", retry_after="3000")
+    [left] = chat.turn()
+    assert re.fullmatch(rf"⚠️ .* — pinned seat unavailable: fable reserved; its limit resets {CLOCK}", left), left
 
 
 def test_two_hops_keep_the_first_reason(chat):
@@ -252,3 +258,13 @@ def test_a_sign_in_fallback_keeps_its_own_line_and_gets_a_return_line(chat):
     agent._pre_agent_fallback, agent._primary_runtime = False, {"provider": "openrouter", "model": "primary/model"}
     reply(agent._primary_runtime)
     assert posted == [f"✅ back on {A}"]
+
+
+def test_an_identical_refusal_after_a_return_tells_the_twenty_minute_bench(chat):
+    """The real bench, nothing patched: a drained seat asked again is benched for 20 minutes."""
+    chat.down["primary/model"] = drained()
+    assert len(chat.turn()) == 1
+    [still] = chat.turn()
+    assert still.startswith(f"⚠️ still replying on {B}, not {A} — pinned seat drained; next try after ")
+    back_at = chat.store.get_session_metadata(KEY, route_episode.METADATA_KEY)["back_at"]
+    assert back_at - time.time() == pytest.approx(1200, abs=30)

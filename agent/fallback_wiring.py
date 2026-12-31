@@ -540,15 +540,17 @@ def pre_failover(agent: Any, reason: Any,
 
 
 def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
-                  fallback: Tuple[Any, Any], fallback_index: Optional[int]) -> Dict[str, Any]:
+                  fallback: Tuple[Any, Any], fallback_index: Optional[int],
+                  cooldown_s: Optional[float] = None) -> Dict[str, Any]:
     """After an entry activated: arm the sticky writer (B1 guard inside
     ``fp.arm_sticky``). Returns the extra failover-row fields."""
     extra = _arm_after_failover(agent, plan, failing=failing, fallback=fallback, fallback_index=fallback_index)
-    extra.update(_notice_times(agent, plan, extra.get("sticky_until_epoch")))
+    extra.update(_notice_times(agent, plan, cooldown_s, extra.get("sticky_until_epoch")))
     return extra
 
 
-def _notice_times(agent: Any, plan: FailoverPlan, sticky_until: Optional[float]) -> Dict[str, Any]:
+def _notice_times(agent: Any, plan: FailoverPlan, cooldown_s: Optional[float],
+                  sticky_until: Optional[float]) -> Dict[str, Any]:
     """What the failed call and our own gates say about the return (notice only, not ledger columns).
     ``retry_at`` is the epoch :func:`restore_allowed` waits for: the later of cooldown and sticky."""
     from agent.retry_utils import parse_retry_after_seconds
@@ -559,8 +561,7 @@ def _notice_times(agent: Any, plan: FailoverPlan, sticky_until: Optional[float])
         out["retry_after_s"] = after
     if plan.stated_reset_s:
         out["stated_reset_s"] = plan.stated_reset_s
-    benched_s = (getattr(agent, "_rate_limited_until", 0) or 0) - hermes_time.deadline_clock()
-    retry_at = max(time.time() + benched_s if benched_s > 0 else 0.0, sticky_until or 0.0)
+    retry_at = max(time.time() + cooldown_s if cooldown_s else 0.0, sticky_until or 0.0)
     if retry_at:
         out["retry_at"] = retry_at
     return out
