@@ -254,7 +254,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     owning profile's mask on, no copy of the words holds a card number that any of them shows, nor a CVC or expiry the
     turn on *text* would hide (t_264969f2, t_ed967b30). The text reads as the live mask leaves it. Reads the config: off
     the loop."""
-    from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, shown_numbers
+    from agent.redact_cards import card_numbers, marks_every_value, mask_alike, shown_numbers
     held = fields or {}
     around = (held.get("channel_context"), held.get("reply_to_text"))
     said = [words for one in held.get("_said") or () for words in (one[0], *one[2])]
@@ -279,7 +279,7 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     names += files
     copies = said_words(copies, *files)
     numbers = card_numbers(said_words(turn_text, copies, written.join_parts(writers)), said=True)
-    masked_before = holds_masked_card(turn_text)
+    masked_before = marks_every_value(turn_text, numbers)
     if masked_before:
         numbers |= shown_numbers(said_words(copies, *around, " ".join(said)))
     if rec:
@@ -411,14 +411,23 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
 
 def log_preview(words: Any, runner: Any = None, source: Any = None) -> str:
     """The start of a person's *words* for a log line, on one line. Masked before it is cut: a cut number is none."""
-    return (row_content((words or "")[:_LONG], runner, source))[:80].replace("\n", " ")
+    shown = row_content((words or "")[:_LONG], runner, source).replace("\n", " ")
+    return row_content(shown, runner, source)[:80]
+
+
+def typed_title(title: Any, runner: Any = None, source: Any = None) -> Any:
+    """A session *title* a person typed, masked before and after what stood on several lines, or around a character nobody
+    sees, is joined as the store does. One too long stays so, for the store to refuse; as typed with the setting off."""
+    from persistence.conversation.sessions import clean_title
+    if not masking_on(runner, source):
+        return title
+    return row_content(clean_title(row_content(title, runner, source)) or "", runner, source)
 
 
 def titled(title: Any, runner: Any = None, source: Any = None) -> Any:
-    """The stored form of a session *title* a person typed (``sanitize_title``, whose ``ValueError`` it raises), masked
-    before and after: the store joins what stood on several lines."""
+    """The stored form of ``typed_title`` (``sanitize_title``, whose ``ValueError`` it raises)."""
     from persistence.conversation.sessions import sanitize_title
-    return row_content(sanitize_title(row_content(title, runner, source)), runner, source)
+    return sanitize_title(typed_title(title, runner, source))
 
 
 def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
@@ -463,6 +472,7 @@ def client_words(text: Any, history: Any, runner: Any = None, source: Any = None
     def masked(row: Any, copy: Any) -> Any:
         if not isinstance(row, dict):
             return row
+        copy = said_words(copy, *(row.get(name) for name in _MESSAGE_WORDS[:2]))   # a CVC is known by the number near it
         return {**row, **{name: hide(row[name], turn=copy) if name != "tool_calls" else _each(row[name], hide)
                           for name in _MESSAGE_WORDS if row.get(name)}}
     return hide(text), history and [masked(row, copy) for row, copy in zip(history, chain(beside, repeat("")))]
@@ -474,11 +484,11 @@ def client_request(text: Any, history: Any, instructions: Any) -> tuple:
     return text, history and rows[1:], rows[0]["content"]
 
 
-async def sent_history(rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> list:
-    """*rows* as a remote server may get them: those stored before the setting was on still hold a number."""
+async def sent_history(text: Any, rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> tuple:
+    """``(text, rows)`` as a remote server may get them: rows stored before the setting was on still hold a number."""
     if not masking_on(runner, source):
-        return rows
-    return (await asyncio.to_thread(client_words, "", rows, runner, source, beside))[1]
+        return text, rows
+    return await asyncio.to_thread(client_words, text, rows, runner, source, beside)
 
 
 def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:

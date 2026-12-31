@@ -1489,7 +1489,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.branch.no_conversation")
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         stay_here, fresh, branch_title = parse_branch_flags(inbound_record.row_content(event.get_command_args(), self, source))
-        branch_title = inbound_record.row_content(branch_title, self, source)   # one line already
+        branch_title = inbound_record.typed_title(branch_title, self, source)
         if not branch_title:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")
