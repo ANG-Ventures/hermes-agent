@@ -24,6 +24,11 @@ def reply_reached_turn(runner: Any, event: Any) -> None:
             adapter.close_replied_ask(event)
 
 
+# A form of several messages pings once: the ones after the first carry ``metadata["silent"]``, which Telegram sends
+# without a notification. False = every question pings.
+LATER_QUESTIONS_SILENT = True
+
+
 class AsksMixin:
     send: Any
     _asks_dir: Path
@@ -39,9 +44,14 @@ class AsksMixin:
         question, with buttons that never expire; questions whose buttons cannot be used share one typed message.
         Returns the first failure, else the first message, whose ``raw_response["questions"]`` are the questions it holds."""
         typed, results = [], []
+
+        def routed() -> Optional[dict[str, Any]]:
+            reached = LATER_QUESTIONS_SILENT and any(sent.success for sent, _held in results)
+            return {**(metadata or {}), "silent": True} if reached else metadata
+
         for question in questions:
             sent = await self._ask_cards.send(
-                self, chat_id, question, source=source, session_key=session_key, metadata=metadata
+                self, chat_id, question, source=source, session_key=session_key, metadata=routed()
             ) if self._ask_cards else None
             if sent is None:
                 typed.append(question)
@@ -49,7 +59,7 @@ class AsksMixin:
                 results.append((sent, [question]))
         if typed:
             results.append((await self._send_typed_ask(
-                chat_id, typed, source=source, session_key=session_key, metadata=metadata), typed))
+                chat_id, typed, source=source, session_key=session_key, metadata=routed()), typed))
         result, held = next((r for r in results if not r[0].success), results[0])
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
         result.raw_response = {**raw, "questions": held}
