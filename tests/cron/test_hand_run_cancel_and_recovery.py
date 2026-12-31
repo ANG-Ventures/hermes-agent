@@ -86,9 +86,11 @@ def test_cancel_stops_a_hand_run_script(hermes_env):
     assert not cancel_requested(row["id"])
 
 
-def test_a_cancel_the_ledger_cannot_book_still_leaves_the_job_alone(hermes_env, monkeypatch):
+def test_a_cancel_the_ledger_cannot_book_is_booked_by_recovery(hermes_env, monkeypatch):
     import cron.scheduler as sched
-    from cron.cancellation import request_cancel
+    from cron.cancellation import cancel_requested, request_cancel
+    from cron.jobs import _job_output_dir
+    from cron.scheduler_provider import InProcessCronScheduler
 
     job = _job(hermes_env, "sleep 20\n")
     before = _schedule(job["id"])
@@ -106,6 +108,30 @@ def test_a_cancel_the_ledger_cannot_book_still_leaves_the_job_alone(hermes_env, 
 
     assert sched.run_job_now(job["id"])["error"] == "Cancelled: wrong job"
     assert _schedule(job["id"]) == before
+
+    run = _row(job["id"])["id"]
+    _owner_gone(run)
+    InProcessCronScheduler().recover_interrupted()
+
+    row = _row(job["id"])
+    assert (row["status"], row["error"]) == ("cancelled", "wrong job")
+    assert _schedule(job["id"]) == before
+    assert not cancel_requested(run)
+    assert not list(_job_output_dir(job["id"]).glob("*.md"))
+
+
+def test_a_cancel_request_alone_does_not_book_a_dead_hand_run_cancelled(hermes_env):
+    """The CLI died before it acted on the request: whether the script stopped is not known."""
+    from cron.cancellation import request_cancel
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    job = _job(hermes_env, "echo hi\n")
+    _killed_hand_run(job["id"], "s.mark_execution_running = die")
+    request_cancel(_row(job["id"])["id"], reason="wrong job")
+
+    InProcessCronScheduler().recover_interrupted()
+
+    assert _row(job["id"])["status"] == "unknown"
 
 
 def test_a_hand_run_killed_before_its_script_leaves_the_one_shot_pending(hermes_env):
@@ -153,6 +179,31 @@ def test_a_newer_attempt_does_not_drop_the_output_of_an_orphaned_hand_run(hermes
     mark_job_run(job["id"], True, None)
     assert executions.finish_execution(newer, success=True)
     before = _schedule(job["id"])
+
+    InProcessCronScheduler().recover_interrupted()
+    _settle_script_outcomes()
+
+    doc, = _job_output_dir(job["id"]).glob("*.md")
+    assert "survived" in doc.read_text(encoding="utf-8")
+    assert _schedule(job["id"]) == before
+
+
+def _prune(run: str) -> None:
+    """What retention does to an ``unknown`` row once enough other runs finished after it."""
+    from cron import executions
+
+    with executions._transaction() as conn:
+        conn.execute("DELETE FROM executions WHERE id=?", (run,))
+
+
+def test_an_orphaned_hand_run_whose_row_was_pruned_leaves_the_one_shot_pending(hermes_env):
+    from cron.jobs import _job_output_dir
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job = _job(hermes_env, "echo survived\n")
+    before = _schedule(job["id"])
+    _killed_hand_run(job["id"], "s.save_job_output = die")
+    _prune(_row(job["id"])["id"])
 
     InProcessCronScheduler().recover_interrupted()
     _settle_script_outcomes()
@@ -211,6 +262,38 @@ def test_the_receipt_of_a_dead_agent_hand_run_leaves_the_one_shot_pending(
     assert _schedule(job["id"]) == before
     assert _row(job["id"])["status"] == row_status
     assert len(list(_job_output_dir(job["id"]).glob("*.md"))) == docs
+    assert journal.exists() is (status == "unknown")
+
+
+@pytest.mark.parametrize("status", ["terminal", "unknown"])
+def test_an_agent_hand_run_whose_row_was_pruned_leaves_the_one_shot_pending(hermes_env, monkeypatch, status):
+    from cron import scheduler_authority
+    from hermes_cli import gateway_client
+
+    job, run, journal = _agent_hand_run(monkeypatch, status=status)
+    before = _schedule(job["id"])
+    journal.unlink()  # written by the real admission below
+
+    class LostPeer:
+        async def rpc(self, method, **_params):
+            if method == "cron.submit":
+                return {"session_id": "s", "admission_id": "a"}
+            raise ConnectionError("gateway gone")
+
+    @asynccontextmanager
+    async def lost():
+        yield LostPeer()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gateway_client, "connect_gateway", lost)
+        with pytest.raises(scheduler_authority.CronExecutionUnknown):
+            scheduler_authority.run_canonical_job(dict(job), execution_id=run)
+    assert journal.exists()
+    _prune(run)
+
+    scheduler_authority.reconcile_pending()
+
+    assert _schedule(job["id"]) == before
     assert journal.exists() is (status == "unknown")
 
 

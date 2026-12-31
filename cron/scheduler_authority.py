@@ -87,6 +87,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     from hermes_constants import get_hermes_home
     from storage_user_copy import error_type_name
     from utils import atomic_json_write
+    from cron.executions import started_by_hand
 
     request_id = execution_id or job.get('execution_id')
     if not request_id:
@@ -98,7 +99,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     # ``run_instructions``: what a person asked of this run, for the delivery a recovery finishes. ``params``
     # cannot say it: its ``extra_prompt`` may be an event's data or carry the late-fire note.
     record: dict[str, Any] = {'params': params, 'receipt': None, 'run_instructions': (
-        None if job.get('_run_prompt_from_event') else job.get('_run_prompt'))}
+        None if job.get('_run_prompt_from_event') else job.get('_run_prompt')),
+        'hand_run': started_by_hand(request_id)}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
@@ -240,13 +242,13 @@ def _retire_deleted_job(state, params, journal):
     return True
 
 
-def _retire_cancelled_hand_run(state, row, params, journal):
+def _retire_cancelled_hand_run(state, params, journal):
     """Book a hand run whose cancel its CLI could not record (ledger locked, CLI killed): nothing is saved,
     delivered or written on the job. The cancel marker is left for exactly this."""
     from cron.cancellation import CancelRequest, clear_cancel
-    from cron.executions import is_hand_run, recover_receipted_execution
+    from cron.executions import recover_receipted_execution
     request = CancelRequest(params['request_id'])
-    if state['status'] in {'queued', 'started'} or not is_hand_run(row) or not request.is_set():
+    if state['status'] in {'queued', 'started'} or not request.is_set():
         return False
     recover_receipted_execution(params['request_id'], params['job_id'], success=False, error=request.reason,
                                 cancelled=True)
@@ -304,7 +306,9 @@ def reconcile_pending(*, allow_connect=True):
                     state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
                 else:
                     state = asyncio.run(observe())
-            if _retire_deleted_job(state, params, journal) or _retire_cancelled_hand_run(state, row, params, journal):
+            hand = bool(record.get('hand_run')) or is_hand_run(row)
+            if _retire_deleted_job(state, params, journal) or (
+                    hand and _retire_cancelled_hand_run(state, params, journal)):
                 continue
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
@@ -314,7 +318,7 @@ def reconcile_pending(*, allow_connect=True):
                 state = {'status': 'terminal', 'job': current,
                          'result': [False, f'# Cron Job: {params["job_id"]} (FAILED)\n\n{error}\n', '', error]}
             if state['status'] != 'terminal':
-                if state['status'] == 'unknown' and not record.get('pause_recorded') and not is_hand_run(row):
+                if state['status'] == 'unknown' and not record.get('pause_recorded') and not hand:
                     reason = 'Canonical cron unknown; no automatic re-execution'
                     record['pause_recorded'] = _pause_identity(pause_job(params['job_id'], reason=reason))
                     atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
@@ -340,7 +344,7 @@ def reconcile_pending(*, allow_connect=True):
                 _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
                                      verbose=False, execution_token=None)
                 fail_empty_response(delivery, answer)
-            if finish_completed_run(delivery, None, params['request_id'], recovered=True):
+            if finish_completed_run(delivery, None, params['request_id'], recovered=True, hand_run=hand):
                 _lift_pause(params['job_id'], record.get('pause_recorded'))
         except Exception:
             logging.getLogger(__name__).warning('Cron receipt recovery deferred: %s', journal, exc_info=True)

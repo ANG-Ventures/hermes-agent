@@ -56,7 +56,7 @@ def _classify_delivery_outcome(
     return "suppressed"
 
 
-def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False,
+def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False, hand_run=False,
                          adapters=None, loop=None) -> bool:
     """mark_job_run (owner-fenced) + execution ledger row for a run that reached delivery.
 
@@ -99,11 +99,10 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     mark_kwargs["silent"] = bool(d.success and not d.should_deliver)
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
-    from cron.executions import FIRER_FINISHED_STATES, get_execution, is_hand_run, recover_receipted_execution
+    from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
-    # A dead hand run took no slot: its result is delivered, the job's schedule and repeat stay as they are.
-    unmarked = scheduler.self_removal_delivery_allowed(job["id"]) or (
-        recovered and is_hand_run(get_execution(execution_id)))
+    # ``hand_run`` (recovery only): a dead hand run took no slot: its result is delivered, the job's schedule and repeat stay as they are.
+    unmarked = hand_run or scheduler.self_removal_delivery_allowed(job["id"])
     marked = unmarked or scheduler.mark_job_run(job["id"], d.success, d.error, **mark_kwargs)
     if fire_owner is not None and not marked:
         scheduler.finish_execution(

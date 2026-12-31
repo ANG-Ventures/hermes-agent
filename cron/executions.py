@@ -554,6 +554,15 @@ def is_hand_run(record: Optional[dict[str, Any]]) -> bool:
     return record is not None and record.get("source") == HAND_RUN_SOURCE
 
 
+def started_by_hand(execution_id: str) -> bool:
+    """``is_hand_run`` for a receipt about to be written. The receipt keeps the answer because retention can prune
+    the row first. Best-effort: a ledger that cannot be read must not cost the run its receipt."""
+    try:
+        return is_hand_run(get_execution(execution_id))
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def create_execution(
     job_id: str, *, source: str, scheduled_instant: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -967,7 +976,10 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
 def recover_interrupted_executions() -> int:
     """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
     dead, plus rows whose live owner holds a claim older than the derived stale bound (the
-    process is not killed)."""
+    process is not killed). A hand run whose cancel stopped it but could not be booked is ``cancelled``."""
+    from cron.cancellation import clear_cancel, stopped_reason
+    from cron.jobs_error_text import sanitize_persisted_error
+
     now = _hermes_now().isoformat()
     changed = 0
     recovered: list[dict[str, Any]] = []
@@ -1020,17 +1032,20 @@ def recover_interrupted_executions() -> int:
                 < HANDOFF_ADOPTION_GRACE_SECONDS
             ):
                 continue
+            stopped = stopped_reason(row["id"])
+            status = "unknown" if stopped is None else "cancelled"
+            detail = reason if stopped is None else sanitize_persisted_error(stopped)
             # The SELECT ran outside a write transaction and the liveness probe takes time: the
             # owner may have stamped progress since, so act only on the snapshot that was judged.
             cur = conn.execute(
                 """UPDATE executions
-                   SET status='unknown', finished_at=?, error=?,
+                   SET status=?, finished_at=?, error=?,
                        handoff_pending=0, handoff_started_at=NULL
                    WHERE id=? AND status=? AND process_id=? AND pid=?
                      AND handoff_pending=?
                      AND handoff_started_at IS ?
                      AND claimed_at=? AND progress_at IS ?""",
-                (now, reason, row["id"], row["status"], row["process_id"], row["pid"],
+                (status, now, detail, row["id"], row["status"], row["process_id"], row["pid"],
                  row["handoff_pending"], row["handoff_started_at"],
                  row["claimed_at"], row["progress_at"]),
             )
@@ -1045,6 +1060,8 @@ def recover_interrupted_executions() -> int:
         if changed:
             _prune_unlocked(conn)
     for record in recovered:
+        if record["status"] == "cancelled":
+            clear_cancel(record["id"])
         _emit_execution_state(record)
     _end_orphaned_cron_sessions(orphan_windows)
     return changed

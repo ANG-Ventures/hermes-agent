@@ -106,7 +106,24 @@ def cancel_requested(execution_id: str) -> bool:
 def clear_cancel(execution_id: str) -> None:
     """Called by the run itself once it has wound down, so a finished attempt leaves no marker."""
     with contextlib.suppress(ValueError, OSError):
-        _marker_path(execution_id).unlink(missing_ok=True)
+        marker = _marker_path(execution_id)
+        marker.unlink(missing_ok=True)
+        marker.with_suffix(".stopped").unlink(missing_ok=True)
+
+
+def _confirm_stopped(execution_id: str) -> None:
+    """Leave word for recovery that the cancel took effect. The request alone does not say so: a script can
+    outlive a CLI that was killed right after the request."""
+    with contextlib.suppress(ValueError, OSError):
+        _marker_path(execution_id).with_suffix(".stopped").touch()
+
+
+def stopped_reason(execution_id: str) -> Optional[str]:
+    """The reason of a cancel that stopped its run but never reached the ledger; None for any other run."""
+    with contextlib.suppress(ValueError, OSError):
+        if _marker_path(execution_id).with_suffix(".stopped").exists():
+            return CancelRequest(execution_id).reason
+    return None
 
 
 class _CancelEventLike(Protocol):
@@ -250,7 +267,8 @@ def run_hand_job(run_job, job: dict[str, Any], execution_id: str):
         try:
             scheduler.finish_execution(execution_id, success=False, error=request.reason, cancelled=True)
         except (sqlite3.Error, OSError):  # recovery books the row; the job must not be written for it
-            unbooked = True  # the marker stays: it tells receipt recovery that this run was cancelled
+            unbooked = True  # the marker stays: it tells recovery that this run was cancelled
+            _confirm_stopped(execution_id)
             logger.warning("Job '%s': could not book the cancelled hand run %s", job["id"], execution_id, exc_info=True)
         raise HandRunCancelled(f"Cancelled: {request.reason}")
     finally:
