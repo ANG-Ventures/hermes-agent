@@ -731,18 +731,6 @@ def carried_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[
                      new=lambda: _kws.carried_to(conn, task_id, path), unreadable=_kws.UNREADABLE_HOST)
 
 
-def carried_ids(conn, task_ids) -> set:
-    """The ``task_ids`` that may have been carried (one query; :func:`carried_host` decides custody)."""
-    ids = [t for t in task_ids if t]
-    if not ids:
-        return set()
-    marks = ",".join("?" * len(ids))
-    if _kws.record_switch.mode(_kws.NAME) == "on":
-        return set(ids)   # an event that is gone must not hide a row
-    return {r[0] for r in conn.execute(f"SELECT DISTINCT task_id FROM task_events WHERE kind=? AND task_id IN ({marks})",
-                                       (CARRIED_EVENT, *ids))}
-
-
 def carry_path_shared(conn, task_id: str, workspace_path: Optional[str]) -> bool:
     """True when another card points at ``workspace_path`` or already carried it (Prism e25ae3385b2f): a carry
     copies onto the same path on the pool host, so a shared directory would overwrite that card's remote work.
