@@ -188,8 +188,8 @@ class Replay:
         self._conn = conn
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
         # Read before the replay adds anything: a line is compared with what the snapshot had.
-        self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
-                         if "seq" in self._columns else ())
+        rows = conn.execute("SELECT * FROM close_conditions WHERE seq IS NOT NULL") if "seq" in self._columns else ()
+        self._had = {row["task_id"]: row for row in (dict(zip(self._columns, r)) for r in rows)}
         self._keeps_lines = bool(conn.execute(
             "SELECT 1 FROM pragma_table_info('task_events') WHERE name='line_id'").fetchone())
         self._line = "line_id" if self._keeps_lines else "NULL"
@@ -218,9 +218,15 @@ class Replay:
         newest = self._newest is not None and record.get("line_id") == self._newest
         self._anchored |= newest
         if newest or (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
-                      and tid in self._had and payload.get("seq") == self._had[tid]):
+                      and self._is_had(tid, payload)):
             if not self._end or self._follows(record, self._end)[0]:
                 self._end = record
+
+    def _is_had(self, tid: str, row: dict) -> bool:
+        """Is it the snapshot's row? The whole row says so: after a restore without the journal another close can get
+        the same ``seq``."""
+        had = self._had.get(tid)
+        return had is not None and "seq" in row and all(row[c] == had[c] for c in had.keys() & row.keys())
 
     @staticmethod
     def _follows(record: dict, end: dict) -> tuple[bool, bool]:
@@ -323,7 +329,8 @@ class Replay:
                 logging.getLogger(__name__).warning(
                     "journal replay: %d close condition(s) lost (snapshot predates close_conditions)", len(self._rows))
             return 0, len(self._rows) + self._dropped
-        newer = {tid: row for tid, row in self._rows.items() if tid not in self._had or row["seq"] > self._had[tid]}
+        newer = {tid: row for tid, row in self._rows.items() if tid not in self._had
+                 or (row["seq"] >= self._had[tid]["seq"] and not self._is_had(tid, row))}
         restored = 0
         for tid, row in newer.items():
             self._conn.execute("SAVEPOINT close_row")

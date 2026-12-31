@@ -1076,6 +1076,32 @@ def test_events_keep_their_order_when_the_clock_was_set_back(conn, tmp_path, clo
     assert [r[0] for r in rows] == [first, again]
 
 
+@pytest.mark.parametrize("again", [("set", "evidence: page loads"), ("met", "read again")])
+def test_a_close_of_the_same_version_in_another_history_is_not_the_end_of_the_snapshot(
+        conn, monkeypatch, tmp_path, clock, again):
+    """Prism 0826817851d2: restored without its journal, and closed again with the clock set back."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    old = _snapshot(conn, tmp_path).rename(tmp_path / "old.db")
+    clock(5.5)
+    assert _cli("records", "close", "met", tid, "read") == 0
+    snapshot, version = _snapshot(conn, tmp_path), close.close_condition(tid).seq
+    _back_to(conn, old)
+    clock(7.5)
+    kb.add_comment(conn, tid, "worker", "between the two closes")
+    assert _cli("records", "close", again[0], tid, again[1]) == 0
+    before = close.close_condition(tid)
+    if before.seq != version:
+        raise RuntimeError("the two closes must have the same version")   # not the expected failure
+    for _ in range(2):   # the recovered board is a good snapshot too
+        _recover(conn, snapshot)
+        assert [c.body for c in kb.list_comments(conn, tid)] == ["between the two closes"]
+        assert [e["action"] for e in _close_events(conn)] == ["met", again[0]]
+        assert close.close_condition(tid) == before
+        snapshot = _snapshot(conn, tmp_path)
+
+
 def test_replay_into_a_board_with_the_linear_checkpoint_triggers(conn, monkeypatch, tmp_path):
     """SQLite cannot even prepare a write on such a board without the function its triggers call."""
     from hermes_cli import kanban_linear_checkpoint as checkpoint
