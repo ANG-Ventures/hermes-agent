@@ -59,7 +59,8 @@ def _is_open(change):
 
 #: Shadow: the events this process compared once, so a claim older than the switch is recorded, not reported.
 _COMPARED: set = set()
-#: Shadow: the events whose last record failed or was cut. Their rows are old, which is no mismatch.
+#: Shadow: the events whose last record failed or was cut. Their rows are old, which is no mismatch. Each read compares
+#: them, also those whose claim closed or went, until the row is written or matches, or the board is gone.
 _CUT: set = set()
 
 
@@ -115,6 +116,7 @@ class RowState(ah.BoomerangWakeState):
         for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
+            _CUT.difference_update((self.path, ah.claim_key(board, *change[:2])) for change in batches[board])
 
     def _open_events(self, data):
         """Shadow: what can still change, by event. The closed claims of the archive (15,000) are not folded."""
@@ -124,22 +126,30 @@ class RowState(ah.BoomerangWakeState):
 
     def _compare(self, data):
         self.before = self._open_events(data)
+        items = {key: item for key, item in self.before.items() if item.get('claim')}
+        owed = {key for path, key in _CUT if path == self.path} - items.keys()
+        if owed:   # what the files say of them now; not in ``before``, or the next write would take them for removed
+            now = _by_event({**data, 'claims': {k: v for k, v in self._claims_of(data).items()
+                                                if k.partition('#')[0] in owed}})
+            items.update((key, now.get(key) or dict(attempts=0, handbacks={}, dead_letters={})) for key in owed)
         boards = {}
-        for key, item in self.before.items():
-            if item.get('claim'):
-                board, task, event = key.split('|')
-                boards.setdefault(board, []).append([task, int(event)])
+        for key in items:
+            board, task, event = key.split('|')
+            boards.setdefault(board, []).append([task, int(event)])
         older, seen, unmirrored = {}, set(), self.path in wake_queue.UNMIRRORED
         for board, events in boards.items():
             rows = self._op('boom_read', board, events=events)
+            if rows is None:   # the board is gone, and its rows with it
+                _CUT.difference_update((self.path, ah.claim_key(board, *event)) for event in events)
+                continue
             for (task, event), row in zip(events, rows, strict=True):
                 key = ah.claim_key(board, task, event)
-                differs = (row or {}).get('claim') != self.before[key]['claim']
+                differs = (row or {}).get('claim') != items[key].get('claim')
                 if not differs:
                     _CUT.discard((self.path, key))   # the cut call did write it
                 if differs and (unmirrored or (self.path, key) in _CUT
                                 or row is None and (self.path, key) not in _COMPARED):
-                    older[key] = copy.deepcopy(self.before[key])
+                    older[key] = copy.deepcopy(items[key])
                 elif differs and (self.path, key, 'told') not in _COMPARED:
                     _COMPARED.add((self.path, key, 'told'))
                     logger.warning('record_mismatch name=owed_wakes key=%s boomerang', key)
@@ -150,11 +160,9 @@ class RowState(ah.BoomerangWakeState):
         wake_queue.UNMIRRORED.discard(self.path)
 
     def _record(self, events):
-        """Shadow: the rows of these events. Until all are written, each is one that a cut may have left old."""
-        marks = {(self.path, key) for key in events}
-        _CUT.update(marks)
+        """Shadow: the rows of these events. Until its board has answered, each is one that a cut may have left old."""
+        _CUT.update((self.path, key) for key in events)
         self._commit(events)
-        _CUT.difference_update(marks)
 
     def _by_event_rows(self, keys):
         """*On*: key -> its rows, the closed ones too; no entry without one. One call to each board."""

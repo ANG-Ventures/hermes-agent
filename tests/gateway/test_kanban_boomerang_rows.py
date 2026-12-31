@@ -619,6 +619,57 @@ def test_a_cut_write_hides_no_mismatch_of_another_card(rig, monkeypatch, caplog)
     assert told(caplog) == [other['key']]
 
 
+@pytest.mark.parametrize('end', ['closed', 'removed', 'board gone'])
+def test_a_cut_write_of_a_claim_that_left_the_file_is_recorded_later(rig, monkeypatch, caplog, end):
+    """Prism 251a49bc0e50: no read compares a closed claim, so its row stayed open and its mark for good."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board('second')
+    e, other = dict(entry(rig), board='second', key=f'second|{rig.tid}|1'), entry(rig, 2)
+    rec.switch(rig.home, owed_wakes='shadow')
+    monkeypatch.setattr(kanban_wake_rows, '_CUT', set())
+    cost = [1.0]
+    slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    assert state.claim(e['key'], e) and state.claim(other['key'], other)
+    state.claims()
+    cost[0] = 250.0     # two boards are read, the record of the write is cut
+    state.update_claim(e['key'], state='terminal', outcome='approve')
+    assert {key for _, key in kanban_wake_rows._CUT} == {e['key']}
+    if end == 'removed':
+        state.archive_path.unlink()
+    elif end == 'board gone':
+        kb.remove_board('second')
+    cost[0] = 1.0
+    caplog.clear()
+    state.claims()
+    assert not kanban_wake_rows._CUT
+    assert not [r for r in caplog.records if 'record_mismatch' in r.msg]
+    if end != 'board gone':
+        row, = wakes.gateway_op('boom_read', 'second', profile=state.profile, events=[[rig.tid, 1]])
+        assert (row.get('claim') or {}).get('outcome') == ('approve' if end == 'closed' else None)
+        assert (row.get('claim') or {}).get('state') != 'running'
+
+
+def test_a_cut_on_one_board_hides_no_mismatch_of_a_board_that_answered(rig, monkeypatch, caplog):
+    """Prism 64db84284df4: the rows of the first board were written; only those of the second are owed."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board('second')
+    first, away = entry(rig), dict(entry(rig, 3), board='second', key=f'second|{rig.tid}|3')
+    rec.switch(rig.home, owed_wakes='shadow')
+    monkeypatch.setattr(kanban_wake_rows, '_COMPARED', set())
+    monkeypatch.setattr(kanban_wake_rows, '_CUT', set())
+    files(first, away)
+    cost = [200.0]      # two reads and the record of the first board; the second board's is cut
+    slow_home(monkeypatch, cost)
+    state = bw.BoomerangWakeState()
+    state.claims()
+    assert {key for _, key in kanban_wake_rows._CUT} == {away['key']}
+    rig.sql("UPDATE boomerang_shadow SET detail=json_set(detail,'$.claim.status','wrong')")
+    cost[0] = 1.0
+    state.claims()
+    assert told(caplog) == [first['key']]
+
+
 def test_no_call_is_sent_once_the_time_is_used_up(monkeypatch):
     monkeypatch.setattr(co, '_send', lambda *_a, **_k: pytest.fail('sent'))
     away = co.Pointer(state=co.AWAY, home='b-host', ssh='b')
