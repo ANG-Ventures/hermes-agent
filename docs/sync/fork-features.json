@@ -7775,8 +7775,9 @@
     ]
   },
   {
-    "feature": "chats keep the fork's in-process queue while upstream's session authority runs: gateway.chat_queue_in_process, on unless set to false",
+    "feature": "chat admission belongs to the session authority; startup requires explicit records.turn_facts on",
     "tests": [
+      "tests/gateway/test_no_in_process_queue.py",
       "tests/gateway/test_chat_queue_in_process_switch.py",
       "tests/gateway/test_retry_authority_refusal.py"
     ],

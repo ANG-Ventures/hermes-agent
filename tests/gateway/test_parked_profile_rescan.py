@@ -26,7 +26,8 @@ def multiplexed(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(root))
     beta = root / 'profiles' / 'beta'
     beta.mkdir(parents=True, mode=0o700)
-    (beta / 'config.yaml').write_text('{}')
+    for home in (root, beta):
+        (home / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
     homes = [('default', root), ('beta', beta)]
     config = GatewayConfig()
     config.multiplex_profiles = True

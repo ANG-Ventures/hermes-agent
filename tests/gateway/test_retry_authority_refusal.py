@@ -33,6 +33,7 @@ class _FakeAdapter:
 def served(tmp_path, monkeypatch):
     root = tmp_path / '.hermes'
     root.mkdir(mode=0o700)
+    (root / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(root))
     homes = [('default', root)]
@@ -230,23 +231,3 @@ async def test_an_admitted_carrier_retry_keeps_the_scaffold_and_resends_the_ask(
     active = runner.session_store.load_transcript(sid)
     assert len(active) == 1 and active[0]['display_kind'] == 'hidden' and 'REAL ASK' not in active[0]['content']
     task.cancel()
-
-
-@pytest.mark.asyncio
-async def test_retry_in_a_chat_on_the_in_process_queue_rewrites_before_the_resend(served):
-    """Fork default (``chat_queue_in_process``): the re-send is never admitted, so a rewrite bound to its
-    admission would never run and the retried turn would follow the exchange it replaces."""
-    runner, root = served
-    runner.chat_queue_in_process = True
-    source, sid, sent = await _exchange(runner, root)
-    seen = []
-
-    async def turn(event):
-        seen.extend(_contents(runner, sid))
-        sent.append(event.text)
-        return 'resent'
-    runner._handle_message = turn
-
-    assert await _retry(runner, root, source) == 'resent'
-    assert sent == ['retry me']
-    assert seen == [], 'the re-sent turn still saw the exchange it replaces'

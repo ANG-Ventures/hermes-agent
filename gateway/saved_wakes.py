@@ -1,4 +1,4 @@
-"""Kanban wakes that wait in a busy chat's saved queue (``gateway.chat_queue_in_process: false``): how one is admitted,
+"""Kanban wakes that wait in a busy chat's saved queue: how one is admitted,
 folded into the wake or digest that waits for its card already, and split at a /new. The rules are the in-process
 queue's (``gateway.run_busy``); what differs is that the waiting wake is a committed row, merged inside the store's write.
 """

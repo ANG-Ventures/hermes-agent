@@ -435,11 +435,10 @@ class GatewayPluginInjectionMixin:
         platform did not deliver: refuse such an origin here, so the plugin gets ``False`` instead of
         a ``True`` for a turn the dispatch then drops. Dispatch rechecks."""
         from gateway.session_authorities import authority_for_home
-        from gateway.run_busy import chat_queue_in_process
         from gateway.session_automation import committed_route_envelope
         authority = authority_for_home(self, plugin_home) if plugin_home is not None else None
-        if authority is None or chat_queue_in_process(self, source):
-            return True  # no authority (or fork: it does not own chats): the adapter's normal session path
+        if authority is None:
+            return True  # no authority: the adapter's normal session path
         entry = self.session_store.lookup_by_session_key(self._session_key_for_source(source))
         if entry is not None and committed_route_envelope(authority, entry) is not None:
             return True
@@ -465,9 +464,8 @@ class GatewayPluginInjectionMixin:
             return False
         session_key = self._session_key_for_source(source)
         async with self._plugin_injection_scope(source):
-            from gateway.run_busy import chat_queue_in_process
             from gateway.session_authorities import active_authority
-            if active_authority(self) is not None and not chat_queue_in_process(self, source):
+            if active_authority(self) is not None:
                 # The FIFO admits a producer turn only into a session that already holds a
                 # committed human turn (its connector provenance is borrowed, never minted), so
                 # an origin with no session yet is refused rather than run outside the FIFO.
@@ -501,9 +499,8 @@ class GatewayPluginInjectionMixin:
         in-process lane beside an admitted turn. ``None`` means no authority serves this scope and
         the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
         from gateway.session_authorities import active_authority
-        from gateway.run_busy import chat_queue_in_process
         authority = active_authority(self)
-        if authority is None or chat_queue_in_process(self, source):
+        if authority is None:
             return None
         import json
         import uuid

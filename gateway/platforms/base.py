@@ -4992,12 +4992,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         event._gateway_accepted = self._start_session_processing(event, session_key)
 
     def _shared_runtime_owns_input(self, event: MessageEvent) -> bool:
-        """True when a non-command input belongs to the shared runtime's session authority. Never for a
-        chat that keeps the fork's in-process queue (/queue verbs, hold, steer, person-first, spool)."""
-        from gateway.run_busy import chat_queue_in_process
+        """True when a non-command input belongs to the shared runtime session authority."""
         runner = getattr(self._message_handler, '__self__', None)
-        if chat_queue_in_process(runner, event.source):
-            return False
         return getattr(runner, 'session_authority', None) is not None and not event.get_command()
 
     def _pending_recovery_owners(self, event: MessageEvent, session_key: str) -> list:

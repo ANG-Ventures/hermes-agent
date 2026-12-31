@@ -178,9 +178,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     """
     event._gateway_accepted = False
     # A draining gateway answers new work with a drain notice and discards queued follow-ups,
-    # so a wake admitted now would never run. Refuse it so the caller keeps it for a retry. Fork: a chat
-    # on the in-process queue spools it for the next boot instead (t_cff27691).
-    if _runner_draining(adapter) and not _drain_spools_wake(adapter, event):
+    # so refuse the wake and let the producer retry.
+    if _runner_draining(adapter):
         raise WakeRefused("gateway is draining; retry after restart", reason="runtime_draining")
     if not await offer(adapter, event):
         raise WakeNotAccepted()
@@ -189,8 +188,6 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # a claimed turn and the pending discard drops a queued follow-up. Refuse it so the producer
     # retries it after the restart.
     if _runner_draining(adapter):
-        if _drain_spools_wake(adapter, event):
-            return  # left unmarked, so the drain gates spool it rather than run it
         raise WakeRefused("gateway began draining during admission; retry after restart",
                           reason="runtime_draining")
     # No drain began before or during admission, so the producer takes this receipt as final and
@@ -200,15 +197,6 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
 
 def _runner_draining(adapter: Any) -> bool:
     return getattr(getattr(adapter, "gateway_runner", None), "_draining", False) is True
-
-
-def _drain_spools_wake(adapter: Any, event: Any) -> bool:
-    """Fork: True when the draining runner keeps *event* in the restart spool, answered after the boot."""
-    from gateway.run_busy import chat_queue_in_process
-    runner = getattr(adapter, "gateway_runner", None)
-    if not chat_queue_in_process(runner, event.source):
-        return False
-    return bool(runner._queue_during_drain_enabled(runner._effective_busy_input_mode(event.source)))
 
 
 # Marks a deliver_wake event, so the busy path admits it as the gateway's own wake (identityless,
@@ -256,9 +244,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         from gateway.dead_home_wake import dead_home_of
         runner = getattr(adapter, "gateway_runner", None)
         is_dead = getattr(adapter, "_is_dead_channel", None)
-        from gateway.run_busy import chat_queue_in_process
         if (runner is not None and (local or (wake_kind is None and not metadata))
-                and not chat_queue_in_process(runner, source)
                 and not (callable(is_dead) and dead_home_of(source, is_dead))):
             from gateway.session_automation import admit_route_wake
             from persistence.core.errors import AuthorityRefusal

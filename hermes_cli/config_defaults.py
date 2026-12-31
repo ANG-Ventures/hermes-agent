@@ -3026,10 +3026,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # gateway that died between finalize and platform ACK redelivers on next boot (ambiguous cases carry a
         # "recovered reply — may be a duplicate" marker; at-least-once). Disable to lose in-flight final responses.
         "delivery_ledger": True,
-        # Fork: a chat message that arrives mid-turn goes to the in-process queue, which the /queue verbs,
-        # /stop hold, steer, person-first order and restart spool act on. false moves chats to the session
-        # authority's durable queue instead, which those do not see.
-        "chat_queue_in_process": True,
         # Seconds the gateway waits for a single messaging platform to finish connecting during startup (and
         # on reconnect). Discord in particular can blow past the old fixed 30s when an account has many
         # slash commands to sync (#19776: 90-173 skills → ~28-31s sync). Raise this if your gateway hits

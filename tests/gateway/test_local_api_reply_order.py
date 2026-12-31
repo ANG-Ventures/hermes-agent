@@ -1,6 +1,6 @@
 """LOCAL and API sessions under the default chat queue: a client that never takes its reply holds nothing.
 
-These sessions use the session authority's queue whatever ``gateway.chat_queue_in_process`` says, but no
+These sessions use the session authority's queue, but no
 adapter task sends their reply (a LOCAL viewer reads the event stream, an API caller its own HTTP response),
 so the queue never waits for one (``session_ingress.previous_reply_out``). Real GatewayRunner, authority,
 drain, SQLite, viewer mailboxes, API routes and sockets; the agent turn is a stand-in.
@@ -65,7 +65,6 @@ async def sessions(tmp_path, monkeypatch):
     from gateway.session_results import execution_result
 
     runner = GatewayRunner(GatewayConfig())
-    assert runner.chat_queue_in_process is True, 'the default, which LOCAL and API sessions do not follow'
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     api = APIServerAdapter(PlatformConfig(enabled=True, extra={'key': KEY}))
     api.gateway_runner = runner

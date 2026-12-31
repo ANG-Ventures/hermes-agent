@@ -16,11 +16,8 @@ SOURCE = SessionSource(platform=Platform.TELEGRAM, chat_id=CHAT, chat_type="dm",
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("in_process", [True, False], ids=["fork-queue", "durable-queue"])
-async def test_prose_that_cancels_a_clarify_keeps_the_chats_busy_mode_on_the_fork_queue(tmp_path, monkeypatch, in_process):
-    """Upstream lets that message take over the turn; in a fork chat queue still queues and steer still steers."""
+async def test_prose_that_cancels_a_clarify_takes_over_the_turn(tmp_path, monkeypatch):
     runner = GatewayBoot(monkeypatch, tmp_path).runner
-    runner.chat_queue_in_process = in_process
     monkeypatch.setattr(clarify_gateway, "get_pending_for_session", lambda *_a, **_k: SimpleNamespace(clarify_id="c1"))
     monkeypatch.setattr(clarify_gateway, "attempt_text_response", lambda *_a: clarify_gateway.TEXT_REJECTED_PROSE)
     monkeypatch.setattr(runner, "_refused_clarify", lambda *_a: None)
@@ -29,7 +26,7 @@ async def test_prose_that_cancels_a_clarify_keeps_the_chats_busy_mode_on_the_for
 
     assert await runner._hm_clarify_reply(event, SOURCE, KEY) is None  # it goes on to the busy handler
     runner._release_pending_clarify.assert_awaited_once()
-    assert runner._clarify_takeover(event, KEY) is not in_process
+    assert runner._clarify_takeover(event, KEY) is True
 
 
 @pytest.mark.asyncio

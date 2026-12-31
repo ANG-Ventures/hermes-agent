@@ -522,9 +522,8 @@ def _write_store(runner: Any, key: str, adapter: Any, which: str, items: list[An
 
 
 def chat_authority(runner, source):
-    from gateway.run_busy import chat_queue_in_process
     from gateway.session_authorities import active_authority
-    if source is None or chat_queue_in_process(runner, source):
+    if source is None:
         return None
     return active_authority(runner)
 

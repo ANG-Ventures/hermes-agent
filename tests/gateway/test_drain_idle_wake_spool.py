@@ -1,23 +1,10 @@
-"""A wake delivered to an IDLE session during a restart drain must not be lost.
-
-t_cff27691: the kanban notifier keeps ticking while the gateway drains, so it
-can call ``deliver_wake`` (internal MessageEvent -> ``adapter.handle_message``)
-into an idle session. ``_handle_message`` refused it at the generic
-``if self._draining`` gate ("not accepting new work") without spooling, after
-the notifier had already advanced its cursor, so the wake was gone.
-
-Busy sessions already park such events (``_handle_active_session_busy_message``
--> pending slot -> restart spool); this covers the idle path. Oracle: the
-on-disk restart spool (``take_followups``), independent of the run.py code.
-"""
-
-import asyncio
+"""A wake refused during drain stays with its producer for retry."""
 
 import pytest
 
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import MessageEvent, MessageType
-from gateway.wake import deliver_wake
+from gateway.wake import WakeRefused, deliver_wake
 from tests.gateway.restart_test_helpers import (
     RestartTestAdapter,
     make_restart_runner,
@@ -38,35 +25,20 @@ def _draining_runner(*, restart_requested: bool, mode: str = "queue"):
     runner, adapter = make_restart_runner(adapter)
     adapter.set_message_handler(runner._handle_message)
     adapter.gateway_runner = runner  # as the running gateway wires it
-    runner.chat_queue_in_process = True
     runner._busy_input_mode = mode
     runner._draining = True
     runner._restart_requested = restart_requested
     return runner, adapter
 
 
-async def _settle(adapter):
-    for _ in range(50):
-        tasks = [t for t in getattr(adapter, "_background_tasks", set()) if not t.done()]
-        if not tasks:
-            break
-        await asyncio.gather(*tasks, return_exceptions=True)
-    await asyncio.sleep(0)
-
-
 @pytest.mark.asyncio
-async def test_idle_session_wake_during_restart_drain_is_spooled(home):
+async def test_idle_session_wake_during_restart_drain_is_refused(home):
     runner, adapter = _draining_runner(restart_requested=True)
     src = make_restart_source(chat_id="4242")
 
-    await deliver_wake(adapter, text="kanban: t_x done", source=src)
-    await _settle(adapter)
-
-    records, _stale = rf.take_followups()
-    assert [r["text"] for r in records] == ["kanban: t_x done"], records
-    assert records[0]["source"]["chat_id"] == "4242"
-    # Replays as the same internal event (no user-auth gate on boot).
-    assert (records[0].get("event") or {}).get("internal") is True
+    with pytest.raises(WakeRefused, match="gateway is draining"):
+        await deliver_wake(adapter, text="kanban: t_x done", source=src)
+    assert rf.take_followups()[0] == []
     # The user-facing refusal is not posted for a system wake.
     assert not any("not accepting new work" in s for s in adapter.sent), adapter.sent
 

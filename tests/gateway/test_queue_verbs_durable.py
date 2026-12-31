@@ -9,7 +9,7 @@ from tests.gateway.test_obligation_wake_freshness import decisions  # noqa: F401
 
 
 @asynccontextmanager
-async def chat(monkeypatch, in_process, **where):
+async def chat(monkeypatch, **where):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
@@ -24,7 +24,6 @@ async def chat(monkeypatch, in_process, **where):
     monkeypatch.setattr('gateway.session_results.turn_facts_mode', lambda store: 'on')
     runner = GatewayRunner(GatewayConfig())
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token='fixture-token', typing_indicator=False))
-    runner.chat_queue_in_process = in_process
     runner.adapters = {Platform.DISCORD: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     runner._wire_adapter_handlers(adapter)
@@ -65,24 +64,18 @@ async def chat(monkeypatch, in_process, **where):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('in_process', [False, True])
-async def test_busy_stop(monkeypatch, in_process):
-    async with chat(monkeypatch, in_process) as (_, _, authority, owner, _, send):
+async def test_busy_stop(monkeypatch):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         reply = await send('/stop')
         rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
         result = [(row.request_id, row.status.value, row.outcome) for row in rows]
-        print('stop', in_process, str(reply), result)
-        if in_process:  # A stale durable row is not the adapter's FIFO.
-            assert result == [('B', 'terminal', 'cancelled')]
-        else:
-            assert result == [('B', 'queued', None)]
-            assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
+        assert result == [('B', 'queued', None)]
+        assert authority.persistence.admissions.queue_hold(session_id=owner) == {'B'}
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
                               '\nAutomatic work is paused. Send a message or /queue run to resume.' +
-                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1)))
-        if not in_process:
-            assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
+                              '\n' + t('gateway.stop.queue_held', count=1))
+        assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
 
 
 @pytest.mark.asyncio
@@ -93,7 +86,7 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
     from gateway.session_ingress_context import native_callback
     from hermes_constants import get_hermes_home
 
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, _, send):
         live = authority.sessions[owner]
         if end == 'mixed':
             await wake(send, 'saved', 't_00000001')
@@ -128,7 +121,7 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
 
 @pytest.mark.asyncio
 async def test_stop_then_new(monkeypatch):
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, _, send):
         monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
         store = authority.persistence.admissions
         await send('/stop')
@@ -139,68 +132,42 @@ async def test_stop_then_new(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('memory', [True, False])
-async def test_stop_mixed_wake(monkeypatch, memory):
-    from gateway import queue_mgmt
-    async with chat(monkeypatch, memory) as (runner, adapter, authority, owner, key, send):
-        if not memory:
-            await wake(send, 'notice', 't_00000001')
-        else:
-            from gateway.platforms.event import MessageEvent
-            runner._enqueue_fifo(key, MessageEvent(text='notice', source=authority.sessions[owner].source,
-                                 internal=True, wake_kind='kanban', metadata={'hermes_gateway_wake': True}), adapter)
-            assert [e.text for e in queue_mgmt.active_items(runner, key, adapter)] == ['notice']
+async def test_stop_mixed_wake(monkeypatch):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
+        await wake(send, 'notice', 't_00000001')
         await send('/stop')
-        if memory:
-            assert [e.text for e in queue_mgmt.held_list(runner, key)] == ['notice']
-        else:
-            store = authority.persistence.admissions
-            rows = store.list(session_id=owner)
-            assert [r.author_kind for r in rows] == ['person', 'wake']
-            assert store.queue_hold(session_id=owner) == {r.request_id for r in rows}
+        store = authority.persistence.admissions
+        rows = store.list(session_id=owner)
+        assert [r.author_kind for r in rows] == ['person', 'wake']
+        assert store.queue_hold(session_id=owner) == {r.request_id for r in rows}
 
 
 @pytest.mark.asyncio
 async def test_queue_commands(monkeypatch):
-    from gateway import queue_mgmt
     from gateway.session_authority import admission_row
     from gateway.session_queue_hold import queue_order
-    from gateway.platforms.event import MessageEvent
 
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
-        source = authority.sessions[owner].source
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         replies = []
         async def ack(event, adapter, message):
             replies.append(message)
         monkeypatch.setattr(runner, '_send_busy_reply', ack)
-        for memory in (False, True):
-            runner.chat_queue_in_process = memory
-            if memory:
-                runner._enqueue_fifo(key, MessageEvent(text='B', source=source), adapter)
-            answers = []
-            for verb in ['list', 'add C', 'edit 1 D', 'move 2 1', 'list', 'rm 2', 'clear', 'list']:
-                reply = await send('/queue ' + verb)
-                await asyncio.sleep(0)
-                answers.append(reply if reply is not None else replies.pop(0))
-                if memory:
-                    order = [e.text for e in queue_mgmt.active_items(runner, key, adapter)]
-                else:
-                    rows = authority.persistence.admissions.list(session_id=owner)
-                    order = [row.payload['text'] for row in sorted(rows, key=lambda row: queue_order(admission_row(row)))]
-                print(memory, verb, answers[-1], order)
-                answers.append(order)
-            if not memory:
-                durable = answers
-                assert answers[1] == ['B'] and answers[7] == ['C', 'D']
-            else:
-                assert answers == durable
+        answers = []
+        for verb in ['list', 'add C', 'edit 1 D', 'move 2 1', 'list', 'rm 2', 'clear', 'list']:
+            reply = await send('/queue ' + verb)
+            await asyncio.sleep(0)
+            answers.append(reply if reply is not None else replies.pop(0))
+            rows = authority.persistence.admissions.list(session_id=owner)
+            order = [row.payload['text'] for row in sorted(rows, key=lambda row: queue_order(admission_row(row)))]
+            answers.append(order)
+        assert answers[1] == ['B'] and answers[7] == ['C', 'D']
 
 
 @pytest.mark.asyncio
 async def test_digest_reopen(monkeypatch):
     from persistence_assembly import open_persistence
     from gateway import queue_mgmt
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         from gateway.wake import deliver_wake
         original = authority.persistence
         adapter._active_sessions[key] = asyncio.Event()
@@ -229,7 +196,7 @@ async def test_digest_reopen(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_releases_held_admission(monkeypatch):
     from agent.i18n import t
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         store = authority.persistence.admissions
         store.hold_queue(epoch=authority.epoch, session_id=owner, request_ids=['B'])
         authority.sessions[owner].held_requests.add('B')
@@ -245,7 +212,7 @@ async def test_refusal_and_separate_caps(monkeypatch):
     from gateway import queue_mgmt
     from gateway.session_ingress import ALREADY_ADMITTED_REPLY
     from persistence.core.errors import StoreUnavailable
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 1)
         assert await send('/queue add full') == t('gateway.queue.cap_reached', cap=1)
         await send('wake', internal=True, allow_gateway_control=False, wake_kind='kanban',
@@ -268,7 +235,7 @@ async def wake(send, text, card, **meta):
 async def test_run_adapter_wake(monkeypatch):
     from gateway import queue_mgmt
     from agent.i18n import t
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         await send('/queue rm 1')  # No pending person in this adapter-only case.
         await send('/stop')
         await wake(send, 'parked', 't_00000001')
@@ -281,7 +248,7 @@ async def test_run_adapter_wake(monkeypatch):
 @pytest.mark.asyncio
 async def test_stop_saved_wake(monkeypatch):
     from gateway.session_contract import SessionRef
-    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, key, send):
         await wake(send, 'saved', 't_00000001')
         await send('/queue rm 1')  # Isolate the saved wake; mixed holds are tested separately.
         await send('/stop')
@@ -296,7 +263,7 @@ async def test_stop_saved_wake(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_deadman_keeps_result(monkeypatch):
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         await wake(send, 'full result', 't_00000001', wake_sub='boomerang')
         await wake(send, 'page', 't_00000001', wake_name='kanban review deadman')
         row, = [r for r in authority.persistence.admissions.list(session_id=owner) if r.author_kind == 'wake']
@@ -305,7 +272,7 @@ async def test_deadman_keeps_result(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_digest_keeps_card_after_slot_opens(monkeypatch):
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(9):
             await wake(send, f'first {n}', f't_{n:08x}')
         await send('/queue clear')
@@ -324,7 +291,7 @@ async def test_claim_rechecks_freshness(monkeypatch, obligation):
     from gateway import kanban_wake_freshness as freshness
     from gateway.session_contract import SessionRef
     from gateway.session_ingress import execute_admission
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, key, send):
         card = 't_00000001'
         meta = {freshness.META_KEY: [freshness.card_entry('', card, ['review_requested'], 1, 'review')]}
         if obligation:
@@ -352,7 +319,7 @@ async def test_new_native_message_resumes_saved_wake(monkeypatch):
     from gateway.session_ingress_context import native_callback
     from hermes_constants import get_hermes_home
 
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, _, send):
         live = authority.sessions[owner]
         ref = SessionRef(authority.profile_id, owner)
         await wake(send, 'saved', 't_00000001')
@@ -380,7 +347,7 @@ async def test_folded_obligation_rechecks_saved_text(monkeypatch, mixed, decisio
 
     path, boards, _ = decisions
     ids = ['ob_66296ecbf9d0', 'ob_2baa438fdfca']
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         await wake(send, 'notice', 't_a486319d')
         text, meta = fresh.obligation_wake(_text(ids if mixed else ids[:1]), now=100)
         await wake(send, text, 't_a486319d', **meta)
@@ -422,7 +389,7 @@ async def test_owner_wake_is_saved_and_folds_with_the_notifiers(monkeypatch):
     from gateway.session_ingress import execute_admission
     from gateway.wake import deliver_wake
 
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         entry = busy(runner, adapter, key)
         await deliver_wake(adapter, text='notifier', source=entry.origin, wake_kind='kanban',
                            metadata={'card_id': 't_00000001'})
@@ -455,7 +422,7 @@ async def test_wake_without_a_saved_person_keeps_the_adapter_queue(monkeypatch):
     from gateway import queue_mgmt
     from gateway.wake import deliver_wake
 
-    async with chat(monkeypatch, False, chat_type='thread', chat_id='42', thread_id='43') as (
+    async with chat(monkeypatch, chat_type='thread', chat_id='42', thread_id='43') as (
             runner, adapter, authority, owner, key, send):
         runner.session_store.reset_session(key)
         entry = busy(runner, adapter, key)
@@ -470,7 +437,7 @@ async def test_first_busy_wake_after_new_is_saved(monkeypatch):
     """A direct chat borrows its predecessor's sender, but no message has opened the fresh session yet."""
     from gateway.wake import deliver_wake
 
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         fresh = runner.session_store.reset_session(key).session_id
         entry = busy(runner, adapter, key)
         await deliver_wake(adapter, text='card', source=entry.origin, wake_kind='kanban',
@@ -486,7 +453,7 @@ async def test_refused_busy_wake_is_not_a_dead_chat(monkeypatch, failure):
     from gateway.wake import WakeRefused, deliver_wake
     from persistence.core.errors import AuthorityRefusal, StoreUnavailable
 
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         entry = busy(runner, adapter, key)
         error = AuthorityRefusal('stale_epoch') if failure == 'refusal' else StoreUnavailable('locked')
 
@@ -512,7 +479,7 @@ def category(row):
     (['diagnostic', 'diagnostic'], 'diagnostic')])
 async def test_digest_with_a_result_is_never_muted(monkeypatch, kinds, expected):
     """Prism c4dfe06907e9: a diagnostic reply is suppressed whole in a chat that hides warnings."""
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8):
             await wake(send, f'first {n}', f't_{n:08x}')
         for n, kind in enumerate(kinds, 8):
@@ -524,7 +491,7 @@ async def test_digest_with_a_result_is_never_muted(monkeypatch, kinds, expected)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('waiting, page', [('result', 'diagnostic'), ('diagnostic', 'result')])
 async def test_deadman_page_keeps_the_waiting_notices_category(monkeypatch, waiting, page):
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         await wake(send, 'notice', 't_00000001', notification_category=waiting)
         await wake(send, 'page', 't_00000001', wake_name='kanban review deadman', notification_category=page)
         row, = saved_wakes(authority, owner)
@@ -535,7 +502,7 @@ async def test_deadman_page_keeps_the_waiting_notices_category(monkeypatch, wait
 @pytest.mark.parametrize('digest', [False, True])
 async def test_unpinned_deadman_page_joins_the_pinned_wake(monkeypatch, digest):
     """Prism 01db92445018: the control page carries no gateway_session_* binding."""
-    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         before = len(saved_wakes(authority, owner))
@@ -554,7 +521,7 @@ async def test_commands_reach_what_stop_holds(monkeypatch):
     from gateway import queue_mgmt
     from gateway.platforms.event import MessageEvent
 
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         source = authority.sessions[owner].source
 
         def hold(*texts):
@@ -589,7 +556,7 @@ FAILSAFE = {**PAGE, 'wake_sub': 'deadman-failsafe'}
 @pytest.mark.parametrize('digest_pinned', [False, True])
 async def test_card_in_a_digest_takes_no_second_slot(monkeypatch, digest_pinned):
     """Prism 38ca45a37e86: a slot is free again, and the card's next wake carries another binding than the digest."""
-    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, key, send):
         pin = {'gateway_session_key': key, 'gateway_session_id': owner}
         for n in range(8):
             await wake(send, f'first {n}', f't_{n:08x}')
@@ -607,7 +574,7 @@ async def test_card_in_a_digest_takes_no_second_slot(monkeypatch, digest_pinned)
 @pytest.mark.parametrize('waiting, page, expected', [('diagnostic', 'result', 'result'), ('result', 'diagnostic', 'result')])
 async def test_page_that_adds_a_card_to_a_digest_is_not_muted(monkeypatch, waiting, page, expected):
     """Prism 0152ed85c1a7: only a page about a card the digest names already is an annotation."""
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, 'notice', 't_00000008', notification_category=waiting)
@@ -625,7 +592,7 @@ async def test_new_leaves_pinned_wakes_out_of_the_fresh_conversation(monkeypatch
     paged = []
     monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
                         lambda event, reason, key=None: paged.append(event.metadata['card_id']))
-    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, adapter, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, 'for the chat', 't_00000008')
@@ -649,7 +616,7 @@ async def test_failsafe_page_folded_in_the_saved_queue_files_one_item(monkeypatc
     """As in the in-process queue: the card waited past tier 2 and its session took no turn for it."""
     filed = []
     monkeypatch.setattr('gateway.wake.record_deadman_suppression', lambda key, card: filed.append(card))
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, 'notice', 't_00000009')
@@ -671,7 +638,7 @@ async def test_a_notice_keeps_the_childs_read_that_waits(monkeypatch, digest, su
     """Prism 31b73f20e270 / 5253c3bff0f6: a boomerang turn's text is the only full copy of the child's read.
     43f019f2464f: the read of a deadman page shows that page's sub-kind. c698d7787586: it stays a result."""
     child = {'wake_sub': sub, 'wake_child_read': True}
-    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, READ, 't_00000009', **child, gateway_session_key=key, gateway_session_id=owner)
@@ -710,7 +677,7 @@ async def test_a_read_saved_before_the_list_shape_stays_whole(monkeypatch, diges
         return payload
 
     monkeypatch.setattr(sw, '_merge_wake', merge_wake)
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         sent = [(READ, {'wake_sub': 'boomerang', 'wake_child_read': True}), *((text, {}) for text in waiting)]
@@ -735,7 +702,7 @@ async def test_a_read_saved_before_the_list_shape_stays_whole(monkeypatch, diges
 async def test_a_saved_card_keeps_its_newest_eight_reads_and_says_what_went(monkeypatch, digest):
     """Prism 6497b094383b: the in-process queue's bound (test_wake_digest_keeps_child_read), in a saved row."""
     child = {'wake_sub': 'boomerang', 'wake_child_read': True}
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         for n in range(1, 10):
@@ -763,7 +730,7 @@ async def test_a_folded_wake_the_other_queue_spooled_is_known_by_its_bare_text(m
     child = {'wake_sub': 'boomerang', 'wake_child_read': True}
     folded = ("second read\n\n[2 earlier notices for this card: boomerang, handback]\n\n"
               "--- t_00000009, the child's read:\nfirst read")
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, folded, 't_00000009', **child, wake_kept_reads=['first read'], wake_folded=2,
@@ -790,7 +757,7 @@ async def test_a_saved_read_of_a_deadman_page_without_the_marker_is_kept(monkeyp
         return payload
 
     monkeypatch.setattr(sw, '_merge_wake', merge_wake)
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, READ, 't_00000009', wake_sub='deadman', kanban_owner_wake=True,
@@ -804,7 +771,7 @@ async def test_a_saved_read_of_a_deadman_page_without_the_marker_is_kept(monkeyp
 @pytest.mark.parametrize('digest', [False, True])
 async def test_a_saved_notice_that_says_the_same_as_a_read_does_not_replace_it(monkeypatch, digest):
     """Prism 37bdb50a70e8, in a saved row."""
-    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+    async with chat(monkeypatch) as (_, _, authority, owner, _, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, READ, 't_00000009', wake_sub='boomerang', wake_child_read=True)
@@ -823,7 +790,7 @@ async def test_an_unpinned_wake_does_not_unpin_the_waiting_one(monkeypatch, dige
     paged = []
     monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
                         lambda event, reason, key=None: paged.append(event.metadata['card_id']))
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         await wake(send, waiting, 't_00000009', gateway_session_key=key, gateway_session_id=owner,
@@ -840,7 +807,7 @@ async def test_an_unpinned_wake_does_not_unpin_the_waiting_one(monkeypatch, dige
 @pytest.mark.parametrize('digest', [False, True])
 async def test_a_wake_moved_by_new_keeps_its_cards_slot(monkeypatch, digest):
     """Prism 4cbe715c3b39: the card's next wake finds the moved one."""
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, key, send):
         for n in range(8 if digest else 0):
             await wake(send, f'first {n}', f't_{n:08x}')
         if digest:
@@ -863,7 +830,7 @@ async def test_a_moved_wake_never_replaces_a_newer_one(monkeypatch):
     """A wake for the same card can reach the fresh session before the old one is moved there: both stay."""
     from gateway import session_automation
 
-    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+    async with chat(monkeypatch) as (runner, _, authority, owner, key, send):
         await wake(send, 'older', 't_00000009')
         agent = runner._session_state(key).turn.agent
         fresh = runner.session_store.reset_session(key).session_id

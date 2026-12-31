@@ -494,16 +494,6 @@ async def _busy_accepted() -> None:
         await hook()
 
 
-def chat_queue_in_process(runner: Any, source: Any) -> bool:
-    """Fork: True when *source*'s chat keeps the in-process queue although a session authority runs.
-
-    The turn-lease flush window and restart spool still act on the in-process queue.
-    LOCAL and API sessions always use the authority. An absent attribute means upstream behaviour."""
-    if getattr(runner, "chat_queue_in_process", False) is not True:
-        return False
-    return getattr(source, "platform", None) not in (None, Platform.LOCAL, Platform.API_SERVER)
-
-
 def _strip_slot(text: str, slot: str) -> Optional[str]:
     """Remainder after ``slot`` when ``text`` starts with it as a WHOLE slot, else None.
 
@@ -3106,7 +3096,7 @@ class GatewayBusySessionMixin:
         preset on its own row instead (``session_moa_turn``)."""
         from gateway.session_authorities import active_authority
         from gateway.session_ingress import executing_admission
-        if (active_authority(self) is None or chat_queue_in_process(self, event.source)
+        if (active_authority(self) is None
                 or executing_admission.get() or event.internal or event.get_command()):
             return False
         state = self._peek_session_state(session_key)
@@ -3188,7 +3178,7 @@ class GatewayBusySessionMixin:
         from gateway.session_ingress import executing_admission
         from hermes_cli.commands import is_gateway_known_command
         command = event.get_command()
-        if (not command or event.internal or active_authority(self) is None or chat_queue_in_process(self, source)
+        if (not command or event.internal or active_authority(self) is None
                 or executing_admission.get() or self._hm_quick_command(command)[1] is not None
                 or is_gateway_known_command(command)):
             return False, None

@@ -43,14 +43,14 @@ def read_day(lines, day):
     return day_events
 
 
-def child(home, phase, events=(), memory=False):
-    config = f'records: {{turn_facts: "on"}}\ngateway: {{chat_queue_in_process: {str(memory).lower()}}}\ndisplay: {{busy_input_mode: steer}}\n'
+def child(home, phase, events=(), *, checkout=None):
+    config = 'records: {turn_facts: "on"}\ngateway: {chat_queue_in_process: false}\ndisplay: {busy_input_mode: steer}\n'
     (home / 'config.yaml').write_text(config)
     (home / 'schedule').write_text(json.dumps(events))
     env = {'HOME': str(home), 'HERMES_HOME': str(home), 'PATH': os.environ['PATH'],
            'HERMES_DISABLE_LAZY_INSTALLS': '1', 'TELEGRAM_ALLOWED_USERS': 'fixture-user',
            'HERMES_GATEWAY_BUSY_ACK_ENABLED': 'false',  # compare commands, not unsolicited steer notices
-           'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
+           'PYTHONPATH': str(checkout or Path(__file__).resolve().parents[2])}
     run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
                          env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=None if phase == 'reconnect' else subprocess.DEVNULL, timeout=330)
     assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut') else 0), (phase, run.returncode)
@@ -59,9 +59,10 @@ def child(home, phase, events=(), memory=False):
         return json.loads((home / 'result').read_text())
 
 
-def compare(day):
+def compare(day, baseline):
+    """Use a separate checkout of the G1-26 durable worker, never a second candidate run."""
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-        return child(Path(a), 'day', day, True), child(Path(b), 'day', day)
+        return child(Path(a), 'day', day, checkout=baseline), child(Path(b), 'day', day)
 
 
 def differences(left, right):
@@ -198,12 +199,6 @@ async def worker(home, phase):
         reply = 'reply to ' + event.text
         if execution_result.get() is not None:
             execution_result.get()['result'] = {'completed': True, 'final_response': reply, 'messages': []}
-        if runner.chat_queue_in_process:
-            # The fake replaces run_turn, including its recursive drain. Use its actual selector,
-            # not the adapter's idle rescue (which cannot see the runner's overflow FIFO).
-            while (following := runner._select_and_dequeue(quick_key, adapter)) is not None:
-                await adapter.send(source.chat_id, reply)
-                reply = await turn(following, source, quick_key, run_generation)
         return reply
     runner._handle_message_with_agent = turn
 
@@ -270,10 +265,6 @@ async def worker(home, phase):
                   sum(r.outcome == 'cancelled' for r in rows), 'held', len(db.admissions.queue_hold(session_id=sid)),
                   file=sys.stderr, flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
-    elif phase == 'back':
-        assert runner.chat_queue_in_process
-        await say('42', 'back', 'back')
-        await async_wait_until(lambda: 'back' in adapter.replies, timeout=15)
     else:
         sid, original = json.loads((home / 'original').read_text())
         await recover_profile_native_sessions(runner, owner)
@@ -307,7 +298,6 @@ def drill(root):
         if phase == 'cut':
             check_recovery(result, original)
             recovered = result, original
-            assert child(home, 'back', memory=True)['sent'] == ['back']
         else:
             assert not result['runs'] and not result['sent'] and result['cause'] == 'user_stop', result
             assert result['pending'] == result['hold'] == list('01234'), result
@@ -323,30 +313,36 @@ if __name__ == '__main__':
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     parser.add_argument('--drill', action='store_true')
     parser.add_argument('--transport', action='store_true')
+    parser.add_argument('--baseline', type=Path, help='clean G1-26 checkout for day comparisons')
     parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
     parser.add_argument('logs', nargs='*', type=Path)
     args = parser.parse_args()
     if args.worker:
         asyncio.run(worker(Path.cwd(), args.worker))
     elif args.transport:
-        for memory in (True, False):
-            print('chat_queue_in_process', memory, flush=True)
-            with tempfile.TemporaryDirectory() as tmp:
-                child(Path(tmp), 'send-cut', memory=memory)
-                child(Path(tmp), 'send-back', memory=memory)
-            with tempfile.TemporaryDirectory() as tmp:
-                child(Path(tmp), 'reconnect', memory=memory)
+        with tempfile.TemporaryDirectory() as tmp:
+            child(Path(tmp), 'send-cut')
+            child(Path(tmp), 'send-back')
+        with tempfile.TemporaryDirectory() as tmp:
+            child(Path(tmp), 'reconnect')
     elif args.drill:
         with tempfile.TemporaryDirectory() as tmp:
             drill(Path(tmp))
-        print('resume=1 queued=5 held=5 rollback=1')
+        print('resume=1 queued=5 held=5')
     else:
         if not args.day or not args.logs:
             parser.error('provide --day YYYY-MM-DD and gateway log files')
         day = read_day((line for path in args.logs for line in path.read_text().splitlines()), args.day)
         if not day:
             parser.error('no native chat records')
-        a, b = compare(day)
+        if not args.baseline:
+            parser.error('provide --baseline pointing to the pinned parent checkout')
+        baseline = args.baseline.resolve()
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=baseline, stdin=subprocess.DEVNULL, text=True)
+        if head.strip() != '15847ec9c97272ba1abfed19d34eed39c2f0aee3':
+            parser.error('baseline must be G1-26 at 15847ec9c972')
+        a, b = compare(day, baseline)
+        assert a['sent'] == b['sent'], 'reply order changed'
         delta = differences(a, b)
         for mid, fields in sorted(delta.items()):
             print('msg_id=', mid, *sorted(fields))
