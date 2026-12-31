@@ -68,8 +68,7 @@ RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
 WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
-SENT_STATUS = "sent_status"   # likewise, no revision: the state our last accepted status write gave the issue, until a confirm
-UNRECORDED = "unrecorded"     # likewise: "<when first seen> <digest>" of the old record :func:`record_awaited` lets a card wait on
+UNRECORDED = "unrecorded"     # likewise: "<since when> <digest>" of the record :func:`await_record` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
 BEHIND_WITHIN = 300       # seconds after our write in which a read from before it is only late; later it is judged as it is
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
@@ -272,14 +271,12 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
 
 
-def mark_written(conn, iid: str, at: Optional[str], status: Optional[str] = None) -> None:
+def mark_written(conn, iid: str, at: Optional[str]) -> None:
     """t_c1caab00: ``at``, the ``updatedAt`` in Linear's answer to our write: an older read is from before it. In the
-    transaction that keeps the receipt of that write. ``status``: the state it gave the issue, on a board without receipts."""
+    transaction that keeps the receipt of that write."""
     if at:
         conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
         _mark(conn, iid, [WRITTEN], at)
-        if status:
-            _mark(conn, iid, [SENT_STATUS], status)
 
 
 def written_at(conn, iid: str) -> str:
@@ -290,28 +287,24 @@ def written_at(conn, iid: str) -> str:
         return ""
 
 
-def sent_status(conn, iid: str) -> str:
-    try:
-        return _watermark(conn, iid, SENT_STATUS)
-    except sqlite3.OperationalError:
-        return ""
-
-
-def record_awaited(conn, iid: str, record: str) -> bool:
-    """t_e67f0ca8: Linear shows an accepted write of ours and still the ``record`` from before it. True for
-    :data:`BEHIND_WITHIN` from the first time on: sending again starts no new wait, only another record does."""
+def await_record(conn, iid: str, record: str) -> None:
+    """t_e67f0ca8: Linear took our write and does not show it, or its ``record``, yet: nothing is sent to the issue until it does."""
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
-    since, _, seen = _watermark(conn, iid, UNRECORDED).partition(" ")
-    if seen != record:
-        since = str(lq.now())
-        _mark(conn, iid, [UNRECORDED], f"{since} {record}")
-    return lq.now() - float(since) < BEHIND_WITHIN
+    _mark(conn, iid, [UNRECORDED], f"{lq.now()} {record}")
 
 
-def forget(conn, iid: str, *fields: str) -> None:
-    """The waits above are over: the card is confirmed, or held."""
-    with contextlib.suppress(sqlite3.OperationalError):   # no poll and no dated write yet
-        conn.executemany("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", [(iid, f) for f in fields])
+def awaited_record(conn, iid: str) -> tuple[str, bool]:
+    """The record the issue waits for ('': none), and whether that is for less than :data:`BEHIND_WITHIN` so far."""
+    try:
+        since, _, record = _watermark(conn, iid, UNRECORDED).partition(" ")
+    except sqlite3.OperationalError:   # no poll and no dated write yet
+        return "", False
+    return record, bool(record) and lq.now() - float(since) < BEHIND_WITHIN
+
+
+def end_wait(conn, iid: str) -> None:
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNRECORDED))
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:

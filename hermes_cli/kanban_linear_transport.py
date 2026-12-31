@@ -542,7 +542,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
         self._planned_comments: Optional[dict] = None  # by issue: initial wire metadata and planned index additions
         self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
-        self._before_update = {}
+        self._before_update, self.record_sent = {}, {}   # issue id -> the digest of the last record sent for its card
         self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
         viewer = self._memo("viewer", "Viewer", {}).get("viewer") or {}  # before any write is possible
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
@@ -750,7 +750,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 if meta is None or node is None:
                     continue
                 ack = self._issue_ack(node["id"])   # our state write landed and the record did not
-                if self._behind(node, ack):
+                if self._behind(node, ack) or self._record_behind(node["id"], meta):
                     continue
                 state = node.get("state") or {}
                 entries = [h for h in (node.get("history") or {}).get("nodes") or []
@@ -758,7 +758,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
                 sent = ack[2].lower() if ack and ("stateId" in ack[4].split() or state.get("name") != ack[2]) else (
-                    not self.large and li.sent_status(self.conn, node["id"]).lower() or meta["card"]["status"])   # what ``_status_request`` judges the live state against
+                    meta["card"]["status"])   # what ``_status_request`` judges the live state against
                 kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(
                     state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
@@ -1004,8 +1004,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                             self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
                     return
         elif op in ("IssueCreate", "IssueUpdate"):
-            self._date_written(inp.get("id") if op == "IssueCreate" else variables.get("id"), reply.get("issue"),
-                               inp.get("stateId"))
+            self._date_written(inp.get("id") if op == "IssueCreate" else variables.get("id"), reply.get("issue"))
         if op in ("IssueCreate", "IssueUpdate") and "description" in inp:
             kind, oid, sent, node, field = ("card", inp.get("id") if op == "IssueCreate" else variables.get("id"),
                                             inp["description"], reply.get("issue"), "description")
@@ -1270,8 +1269,9 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         return meta
 
     def pending_issue_ack(self, card: str) -> bool:
-        iid = self._card_iid(card) if self.large else None
-        return iid is not None and lo.issue_ack(self.conn, iid) is not None
+        iid = self._card_iid(card)
+        return iid is not None and (lo.issue_ack(self.conn, iid) is not None if self.large else
+                                    bool(li.awaited_record(self.conn, iid)[0]))
 
     def _require_card_record(self, issue: dict, task: str) -> None:
         if self.large and (self._card_record(issue, task) is None or self._issue_ack(issue["id"]) is not None):
@@ -1492,7 +1492,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             live_status, live_priority = self._native_values(issue)
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
-            self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, **rest,
+            self._put_card(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, **rest,
                                          "native": iid, "native_kept": self._first_kept(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
@@ -1593,7 +1593,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             del meta["card"]["status"], meta["card"]["priority"]
         if native:   # the app's claim that this record belongs to the person's issue it sits on (recovery reads it)
             meta["native"] = iid
-        self._put_meta(iid, rev.key, meta)
+        self._put_card(iid, rev.key, meta)
 
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
@@ -1830,7 +1830,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         state = ["record", key, card.get("status"), card.get("priority")] if proof and self.as_of else None
         return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "",
                                    issue if native or self._native_issue(key) else None,   # a person's own, as it is
-                                   (issue["id"], self._exact(json.dumps([card, meta.get("native_kept")], sort_keys=True))))
+                                   (issue["id"], self._record_digest(meta)))
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint
