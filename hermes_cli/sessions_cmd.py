@@ -1607,12 +1607,18 @@ def _cmd_import_unit(args):
     return cmd_import_unit(args)
 
 
+def _cmd_set_model(args):
+    from hermes_cli.sessions_set_model import cmd_set_model
+    return cmd_set_model(args)
+
+
 _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
     "set-journal-mode": _cmd_set_journal_mode,  # offline: must not open the store it converts
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "import-unit": _cmd_import_unit,  # opens the unit's store and the profile's itself
+    "set-model": _cmd_set_model,  # the running gateway does it, over its control socket
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
     # a session's own file: each opens the profile-repair door itself
     "prepare": _cmd_session_files, "heat": _cmd_session_files, "fold": _cmd_session_files, "release": _cmd_session_files,

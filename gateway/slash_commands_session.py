@@ -224,6 +224,8 @@ class ManualCompressionOutcome:
     text: str
     status: Literal["compressed", "noop", "no_provider", "failed"]
     message_count: Optional[int] = None
+    before_tokens: Optional[int] = None  # estimated request size, when a compaction ran
+    after_tokens: Optional[int] = None
 
 
 async def _compress_codex_app_server_outcome(
@@ -987,7 +989,8 @@ class GatewaySessionCommandsMixin:
             # Off-loop + bounded: teardown can block on subprocess/network/SQLite.
             await self._cleanup_agent_resources_off_loop(tmp_agent, context="manual compression",  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                                                          session_key=session_key)
-        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count)
+        return ManualCompressionOutcome(reply_text, "compressed", message_count=after_count,
+                                        before_tokens=result.before_tokens, after_tokens=result.after_tokens)
 
     async def _build_manual_compression_agent(self, session_id: str, model, runtime_kwargs: dict):
         """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""

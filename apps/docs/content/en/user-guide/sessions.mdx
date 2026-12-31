@@ -823,6 +823,39 @@ byte for byte.
 - **Without the command** nothing changes: sessions keep replaying their
   stored prompt as before.
 
+### Move Many Chats to Another Model [#move-many-chats-to-another-model]
+
+`/model` changes one chat. To move many at once, for example onto a subscription
+whose allowance is about to lapse, ask the running gateway:
+
+```bash
+# What would change? Nothing is touched.
+hermes sessions set-model --where platform=discord active=6 --provider openrouter --model gpt-5.5 --dry-run
+
+# Move them, compact each one first, and put them back in six hours
+hermes sessions set-model --where platform=discord active=6 --provider openrouter --model gpt-5.5 \
+  --compress --until +6h --reason "credit lapses tonight"
+
+hermes sessions set-model --status
+hermes sessions set-model --revert
+```
+
+In a chat, `/model-batch` takes the same flags. It shows the list and asks first.
+
+- **Which chats:** session ids, `--all-active` (active in the last 24 hours), or `--where` with `platform`,
+  `profile`, `provider`, `model` (what the chat runs now), `title` (text in it) and `active` (hours, or `30m`, `2d`).
+  A comma means any of the values; several keys must all match. CLI, TUI and Desktop windows are not included.
+- **Where to:** `--model`, `--provider` or both. With only `--provider` each chat keeps its model. `--effort` also sets
+  the reasoning effort. A model the lane does not list is refused with the list. A provider that is one seat needs
+  `--pin-sub REASON`, a flagship model `--allow-flagship REASON`, and a model with a cost or data-use warning `--yes`.
+- **When:** each chat is switched through its own `/model`, between turns. A chat in mid-turn is switched when that
+  turn ends. `--reason` is posted in every chat that moves.
+- **Back:** `--revert` restores the model, lane and effort each chat had. A chat whose model somebody changed in the
+  meantime is left alone. `--until` does it at a time (`+6h`, epoch seconds or ISO-8601), also after a restart.
+- **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
+  provider (`model_catalog.excluded_providers`) or cannot run the model, and a chat that already runs there. Yours are
+  the chats of the ids in `gateway.owner_reach.owner_ids`.
+
 ### Repair Stranded Gateway Sessions
 
 If a gateway conversation ever "jumps back in time" after a restart — resuming

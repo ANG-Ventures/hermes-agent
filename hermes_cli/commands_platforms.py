@@ -444,7 +444,9 @@ _SLACK_VIA_HERMES_ONLY = frozenset({
     # Fork-only commands demoted so the cap never drops help/restart/usage (fork parity set).
     "boomerang", "merge", "resume-handoff",
     # overview: the fleet operator's session card overview, used from Discord (t_66ffcd4f).
-    "overview"})
+    "overview",
+    # model-batch: the owner moves many chats at once, rarely; `/hermes model-batch` reaches it.
+    "model-batch"})
 
 
 def _sanitize_slack_name(raw: str) -> str:

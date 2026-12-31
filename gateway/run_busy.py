@@ -2674,7 +2674,7 @@ class GatewayBusySessionMixin:
     _PLAIN_COMMANDS = (
         "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
-        "profile", "login", "update", "version", "autoprune",
+        "profile", "login", "update", "version", "autoprune", "model-batch",
         "overview",   # fork-only (t_66ffcd4f): handler in gateway/slash_commands.py
     )
     # Dispatched only on the idle path (busy dispatch has its own allowlist).

@@ -1,0 +1,220 @@
+"""Which chats a request names, where each would go, and why one of them may not be moved."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
+
+from gateway.channel_pin import pick_refusal
+from gateway.config import Platform
+from gateway.model_batch.records import Row
+from gateway.model_batch.request import BatchRefused, BatchRequest, active_seconds
+
+#: A local window (CLI, TUI, Desktop) or an API client is not a chat this gateway can post in.
+_NOT_CHATS = frozenset({Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK})
+_CHECKS_AT_ONCE = 8  # each may ask the chat platform and the lane
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Who asked. ``ids``: per platform, the user ids whose own chats this actor may move."""
+
+    name: str
+    ids: Mapping[str, frozenset[str]]
+    admin_only: bool = False  # not the owner: must be a listed slash-command admin of every chat
+
+
+def same_route(a: Optional[Mapping[str, Any]], b: Optional[Mapping[str, Any]]) -> bool:
+    """Whether two choices run the same model on the same lane; a slot name equals the id it stands for."""
+    from hermes_cli.model_registry import slot_resolve
+
+    if not a or not b:
+        return not a and not b
+    return (a.get("provider") or "") == (b.get("provider") or "") and slot_resolve(a.get("model"))[0] == slot_resolve(b.get("model"))[0]
+
+
+def saved_choice(runner: Any, session_key: str) -> Optional[dict[str, Any]]:
+    """The chat's own /model choice without endpoint or key; None when it follows the configuration. A model
+    picked for one turn (``--once``) is not the chat's choice."""
+    from gateway.session import sanitize_model_override_identity
+
+    pin = runner.session_store.get_model_override(session_key)
+    if pin is None:
+        state = runner._peek_session_state(session_key)
+        if state is not None and state.conversation.one_turn_restore is None:
+            pin = state.conversation.model_override
+    return sanitize_model_override_identity(pin)
+
+
+def profile_of(session_key: str) -> str:
+    name = session_key.split(":")[1]
+    return "default" if name == "main" else name
+
+
+def acting_source(runner: Any, entry: Any, actor: Actor) -> tuple[Any, str]:
+    """``(source, "")`` to run commands in *entry*'s chat as the actor, else ``(None, why not)``."""
+    from gateway.slash_access import policy_for_runner_source
+
+    if entry.origin is None:
+        return None, "it has no chat to post in"
+    platform = entry.origin.platform.value
+    ids = actor.ids.get(platform)
+    if not ids:
+        return None, f"no owner id is known for {platform} (gateway.owner_reach.owner_ids)"
+    if actor.admin_only:
+        policy = policy_for_runner_source(runner, runner._restored_source(entry))
+        ids = frozenset(uid for uid in ids if policy.enabled and policy.is_admin(uid))
+    for user_id in sorted(ids):
+        if (source := runner._source_as_user(entry, user_id)) is not None:
+            return source, ""
+    return None, "it is another person's chat"
+
+
+def route_line(model: str, provider: str) -> str:
+    return "/".join(part for part in (provider, model) if part) or "the configured default"
+
+
+class Selection:
+    """One request's view of the gateway's chats."""
+
+    def __init__(self, runner: Any, request: BatchRequest, actor: Actor):
+        self._runner, self._request, self._actor = runner, request, actor
+        self._target: tuple[str, str] = ("", "")
+        self._verdicts: dict[tuple[str, str, str], asyncio.Future[str]] = {}  # (profile, model, provider) -> refusal
+        self.warnings: list[str] = []
+
+    async def rows(self) -> list[Row]:
+        self._target = await asyncio.to_thread(self._checked_target)
+        entries = self._entries()
+        gate = asyncio.Semaphore(_CHECKS_AT_ONCE)
+
+        async def one(entry: Any) -> Optional[Row]:
+            async with gate:
+                return await self._row(entry)
+
+        rows = [row for row in await asyncio.gather(*map(one, entries)) if row is not None]
+        self._skip_shared_choices(rows)
+        return rows
+
+    # -- the target -------------------------------------------------------------------------------
+
+    def _checked_target(self) -> tuple[str, str]:
+        """``(model, provider)`` with aliases resolved, past the same checks a card's set-model passes. Blocking."""
+        from hermes_cli.model_policy import canonical_model_pair, firepower_guard_error, pinned_sub_provider_error
+        from hermes_cli.model_registry import UnknownModel, require
+        from hermes_cli.model_selection_guards import selection_warnings
+
+        request = self._request
+        model, provider = canonical_model_pair(request.model, request.provider or None)
+        model, provider = model or "", provider or ""
+        if not provider:
+            raise BatchRefused(f"no lane is known for model {model!r}; add --provider")
+        for error in (firepower_guard_error(model, request.allow_flagship, reason_field="--allow-flagship"),
+                      pinned_sub_provider_error(model or None, provider, pin_sub_reason=request.pin_sub)):
+            if error:
+                raise BatchRefused(error)
+        if model:
+            try:
+                require(provider, model)
+            except UnknownModel as exc:
+                raise BatchRefused(f"unknown model {exc.model!r} on {provider}; it serves: {', '.join(exc.valid_ids)}") from None
+            # The third guard, a large context read again without cache, is what a batch move is.
+            self.warnings = [w.message for w in selection_warnings(
+                model, provider=provider, include_kinds=("cost", "data_policy"))]
+        return model, provider
+
+    # -- the chats --------------------------------------------------------------------------------
+
+    def _entries(self) -> list[Any]:
+        entries = self._runner.session_store.snapshot_entries()
+        wanted = self._request.session_ids
+        if wanted:
+            named = {name: entry for entry in entries for name in (entry.session_id, entry.session_key)}
+            if missing := [name for name in wanted if name not in named]:
+                raise BatchRefused(f"this gateway has no live session {', '.join(missing)}; nothing was changed")
+            return list({named[name].session_key: named[name] for name in wanted}.values())
+        oldest = time.time() - active_seconds(self._request)
+        platforms = {p.lower() for p in self._request.filter("platform")}
+        profiles = {p.lower() for p in self._request.filter("profile")}
+        chosen = [entry for entry in entries
+                  if entry.updated_at.timestamp() >= oldest
+                  and entry.origin is not None and entry.origin.platform not in _NOT_CHATS
+                  and (not platforms or entry.origin.platform.value in platforms)
+                  and (not profiles or profile_of(entry.session_key) in profiles)]
+        return sorted(chosen, key=lambda entry: entry.updated_at.timestamp(), reverse=True)
+
+    async def _row(self, entry: Any) -> Optional[Row]:
+        """The chat's row, or None when a filter on its title or its current model leaves it out."""
+        runner, key = self._runner, entry.session_key
+        platform = entry.origin.platform.value if entry.origin is not None else ""
+        row = Row(session_key=key, session_id=entry.session_id, title=entry.display_name or "", platform=platform,
+                  profile=profile_of(key))
+        if entry.origin is None or entry.origin.platform in _NOT_CHATS:
+            return self._skipped(row, "it is not a chat; use /model in that window")
+        async with runner._async_profile_scope_for_source(runner._restored_source(entry)):
+            if runner.persistence is not None:
+                row.title = await runner.persistence.aio.sessions.get_title(entry.session_id) or row.title
+            now = (await asyncio.to_thread(runner._agent_route_status, key))["model"]
+            row.from_model, row.from_provider = now["model"] or "", now["provider"] or ""
+            if not self._matches(row):
+                return None
+            row.to_model, row.to_provider = self._target[0] or row.from_model, self._target[1]
+            source, why = acting_source(runner, entry, self._actor)
+            if source is not None:
+                row.acting_user = str(source.user_id or "")
+                why = await self._refusal(row, source)
+        return self._skipped(row, why) if why else row
+
+    def _matches(self, row: Row) -> bool:
+        from hermes_cli.model_registry import slot_resolve
+
+        providers, models = self._request.filter("provider"), self._request.filter("model")
+        titles = self._request.filter("title")
+        return ((not providers or row.from_provider.lower() in {p.lower() for p in providers})
+                and (not models or slot_resolve(row.from_model)[0] in {slot_resolve(m)[0] for m in models})
+                and (not titles or any(text.casefold() in row.title.casefold() for text in titles)))
+
+    async def _refusal(self, row: Row, source: Any) -> str:
+        """Why this chat cannot go to its target, else ``""``. Runs in the chat's profile scope."""
+        runner = self._runner
+        if pinned := pick_refusal(runner, source):
+            return pinned.removeprefix("❌ ")
+        if same_route({"model": row.from_model, "provider": row.from_provider},
+                      {"model": row.to_model, "provider": row.to_provider}):
+            return "it already runs there"
+        if refused := await runner._agent_route_target_refusal(source):
+            return refused
+        asked = (row.profile, row.to_model, row.to_provider)
+        if asked not in self._verdicts:
+            self._verdicts[asked] = asyncio.ensure_future(asyncio.to_thread(self._profile_refusal, row))
+        return await self._verdicts[asked]
+
+    def _profile_refusal(self, row: Row) -> str:
+        """Why the chat's PROFILE cannot run the target: its config excludes the lane, or ``/model`` refuses it."""
+        from gateway.run import _load_gateway_config
+
+        excluded = ((_load_gateway_config() or {}).get("model_catalog") or {}).get("excluded_providers") or []
+        if row.to_provider.lower() in {str(p).strip().lower() for p in excluded}:
+            return f"profile {row.profile} excludes provider {row.to_provider} (model_catalog.excluded_providers)"
+        _, error = self._runner._preview_agent_model_switch(
+            row.session_key, f"{row.to_model} --provider {row.to_provider}")
+        return (error or "").removeprefix("❌ ")
+
+    @staticmethod
+    def _skipped(row: Row, why: str) -> Row:
+        row.state, row.note = "skipped", why
+        return row
+
+    def _skip_shared_choices(self, rows: list[Row]) -> None:
+        """A chat's participants can have a session each and share ONE model choice: move it once."""
+        movers: dict[Any, Row] = {}
+        for row in rows:
+            choice = self._runner.session_store._chat_pin_key(row.session_key)
+            if row.state == "skipped" or choice is None:
+                continue
+            if first := movers.get(choice):
+                self._skipped(row, f"it shares the model choice of {first.session_id}")
+            else:
+                movers[choice] = row

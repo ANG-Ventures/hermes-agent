@@ -71,6 +71,10 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         from gateway.thread_archive import watch
         await watch(self)
 
+    async def _model_batch_watcher(self) -> None:
+        from gateway.model_batch.engine import engine_of
+        await engine_of(self).watch()
+
     async def _cache_edge_watcher(self):
         """Claim each idle chat's cache edge on the owners' cadence (``CHECK_INTERVAL_SECONDS``), not the
         300 s housekeeping pass: the edge falls ~50 s before a 5m entry dies, so a 5-minute scan
