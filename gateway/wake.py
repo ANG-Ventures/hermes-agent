@@ -193,7 +193,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # a claimed turn and the pending discard drops a queued follow-up. Refuse it so the producer
     # retries it after the restart.
     if _runner_draining(adapter):
-        if _drain_spools_wake(adapter, event):
+        from gateway.drain_notice import keeps_card_wake
+        if _drain_spools_wake(adapter, event) or keeps_card_wake(adapter.gateway_runner, event):
             return  # left unmarked, so the drain gates spool it rather than run it
         raise WakeRefused("gateway began draining during admission; retry after restart",
                           reason="runtime_draining")

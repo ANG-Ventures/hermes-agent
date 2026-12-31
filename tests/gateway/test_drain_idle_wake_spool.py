@@ -12,10 +12,12 @@ on-disk restart spool (``take_followups``), independent of the run.py code.
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.fork_ext import restart_followups as rf
+from gateway.kanban_owner_wake import deliver_turn
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.wake import deliver_wake
 from tests.gateway.restart_test_helpers import (
@@ -97,7 +99,7 @@ async def test_user_message_to_idle_session_during_drain_still_refused(home):
 
 @pytest.mark.asyncio
 async def test_internal_event_not_spooled_when_stopping_not_restarting(home):
-    """Plain stop (no restart) has no next boot to replay into: refused, and the chat is not told."""
+    """Only a card wake is kept on a plain stop: any other internal event is refused, and the chat is not told."""
     runner, _adapter = _draining_runner(restart_requested=False)
     event = MessageEvent(
         text="wake", message_type=MessageType.TEXT,
@@ -105,3 +107,62 @@ async def test_internal_event_not_spooled_when_stopping_not_restarting(home):
     )
     assert await runner._handle_message(event) is None
     assert rf.take_followups()[0] == []
+
+
+# t_9488ed0e: a SIGTERM (launchd) drains without ``_restart_requested``. The card wake it caught was refused after its
+# producer had counted it as delivered (t_3c4d99ff, 2026-12-30 04:19).
+
+
+def _owner_wake(runner, src):
+    entry = SimpleNamespace(origin=src, session_key=runner._session_key_for_source(src), session_id="s1")
+    card = {"task_id": "t_x", "board": "default",
+            "items": [{"kind": "blocked", "trigger": "needs_input", "event_id": 1, "event_ts": 1.0}]}
+    return deliver_turn(runner, entry, "kanban: t_x blocked", [card])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["queue", "interrupt"])
+async def test_owner_wake_caught_by_a_shutdown_is_delivered_once_after_the_next_start(home, mode):
+    runner, adapter = _draining_runner(restart_requested=False, mode=mode)
+    assert await _owner_wake(runner, make_restart_source(chat_id="4242")) is True
+    await _settle(adapter)
+
+    booted, booted_adapter = _draining_runner(restart_requested=False, mode=mode)
+    booted._draining = False
+    got = []
+
+    async def _handle(event):
+        got.append(event)
+
+    booted_adapter.handle_message = _handle
+    assert await booted._load_restart_followups() == 1
+    await booted._drain_startup_restore_queue()
+    assert [(e.text, e.internal, e.source.chat_id) for e in got] == [("kanban: t_x blocked", True, "4242")]
+    assert rf.take_followups()[0] == []  # nothing left for a third start
+
+
+@pytest.mark.asyncio
+async def test_card_wake_whose_admission_a_shutdown_overtakes_is_kept_once(home):
+    """The producer must not be told "refused" as well: it would send again what the spool replays."""
+    runner, adapter = _draining_runner(restart_requested=False)
+    runner._draining = False
+    take_in = adapter.handle_message
+
+    async def _shutdown_begins(event):
+        runner._draining = True
+        await take_in(event)
+
+    adapter.handle_message = _shutdown_begins
+    await deliver_wake(adapter, text="kanban: t_x done", source=make_restart_source(chat_id="5"), wake_kind="kanban")
+    await _settle(adapter)
+    assert [r["text"] for r in rf.take_followups()[0]] == ["kanban: t_x done"]
+
+
+@pytest.mark.asyncio
+async def test_card_wake_for_a_busy_chat_in_a_shutdown_is_kept_and_accepted(home):
+    runner, _adapter = _draining_runner(restart_requested=False)
+    event = MessageEvent(text="wake", message_type=MessageType.TEXT, internal=True, wake_kind="kanban",
+                         source=make_restart_source(chat_id="6"))
+    await runner._send_busy_drain_notice(event, runner._session_key_for_source(event.source), "queue")
+    assert event._gateway_accepted is True
+    assert [r["text"] for r in rf.take_followups()[0]] == ["wake"]
