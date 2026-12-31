@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, GatewayClientError
+from hermes_cli.gateway_client import BRANCH_RPC_TIMEOUT, FINITE_CREATE_RPC_TIMEOUT, GatewayClientError
 from hermes_cli.gateway_connection import RESUME_REFUSALS, GatewayConnection
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,12 @@ _COUNTED_REPAIRS = frozenset({"prune_empty_ghost_sessions", "finalize_orphaned_c
 # Launch options main's ``cli.main`` takes that are creation policy on the gateway session.
 _LAUNCH_POLICY = ("model", "provider", "toolsets", "reasoning", "api_key", "base_url", "max_turns",
                   "ignore_rules", "checkpoints", "pass_session_id", "skills")
+
+
+def _finite_run():
+    """This process answers one ``-q``/``-Q`` prompt and exits (``cli_single_query`` sets the marker first)."""
+    from gateway.session_context import get_session_env
+    return get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
 
 
 def _noop(*_a, **_k):
@@ -237,7 +243,8 @@ class GatewaySessionStore:
             params = self._create_params(launch, title, record_cwd)
             if prepared is not None:
                 prepared["params"] = params
-        snapshot = self._call("session.create", abandon, **params)
+        timeout = FINITE_CREATE_RPC_TIMEOUT if _finite_run() else None
+        snapshot = self._call("session.create", abandon, timeout=timeout, **params)
         warning = (snapshot.get("info") or {}).get("config_warning")
         if warning:
             print(f"Warning: {warning}", file=sys.stderr)
@@ -282,8 +289,7 @@ class GatewaySessionStore:
         if get_session_env("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1":
             from hermes_cli.gateway_chat import served_source
             return served_source(source, sources)
-        finite = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
-        return ONESHOT_SOURCE if finite and ONESHOT_SOURCE in sources else "cli"
+        return ONESHOT_SOURCE if _finite_run() and ONESHOT_SOURCE in sources else "cli"
 
     def client_env(self):
         """This shell's ``client_env`` when the gateway takes it."""
