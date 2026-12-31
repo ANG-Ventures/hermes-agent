@@ -1618,6 +1618,17 @@ def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def no_definition_message(job_id: str, jobs_file: Path) -> str:
+    """Why a retirement cannot be cleared, and how to get the definition: an import brings no ``jobs.runtime.json``,
+    where a sender with records off had the only copy outside git."""
+    rel = f"cron/{jobs_file.name}"
+    return (f"nothing to restore: no definition of job {job_id} is left here, it is only in git. In the repository that "
+            f"tracks {rel}, `git log -1 --format=%H -S'{job_id}' -- {rel}` names the commit that removed the job and "
+            f"`git show <commit>^:{rel}` has its entry (on the agent it was imported from, {RUNTIME_MIRROR_NAME} may "
+            f"too). Add that entry to the jobs list of {jobs_file}, then clear the retirement again; it stands and "
+            "nothing was written")
+
+
 def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any]],
                        last_defs: Dict[str, Dict[str, Any]]) -> None:
     """Record the *entries* (``retired_entry``) that have no record yet, keep the definition each job has in

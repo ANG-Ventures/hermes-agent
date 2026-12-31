@@ -2548,8 +2548,7 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             raise ValueError(f"job_local {job_id!r} does not match its definition id; nothing written")
         listed = [j for j in disk if isinstance(j, dict) and str(j.get("id")) == job_id]
         if kept is None and not listed:  # cleared, it would be a job nothing defines: every load would refuse
-            raise RuntimeError(f"nothing to restore: no definition of job {job_id} is left here, it is only in git. "
-                               "Put it back in jobs.json first; the retirement stands and nothing was written")
+            raise RuntimeError(_rs.no_definition_message(job_id, _current_cron_store().jobs_file))
         if kept is not None and any(_rs.strip_runtime(j) != kept for j in listed):
             _write_shown_file([kept if isinstance(j, dict) and str(j.get("id")) == job_id else j for j in disk])
         job = None  # still hidden by an override nobody can read

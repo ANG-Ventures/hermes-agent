@@ -34,7 +34,7 @@ from hermes_cli.backup_atomic import (
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_leave_out import left_out_record, manifest_record, names_to_leave_out, print_left_out, say_left_alone
+from hermes_cli.backup_leave_out import archive_comment, left_out_record, manifest_record, names_to_leave_out, print_left_out, say_left_alone
 from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
@@ -498,8 +498,8 @@ _EXCLUDED_PREFIXES = (
 # drives the container-boot reconciler (a foreign value leaves the gateway stuck "starting" and
 # disconnected from the Nous portal); PID/lock/registry files reference source PIDs. Mirrors
 # ``container_boot._STALE_RUNTIME_FILES``; import filters too because older backups predate the
-# backup-side exclusions.
-_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
+# backup-side exclusions. ``jobs.runtime.json`` lists the SOURCE's jobs: no cron load here accepts it with records on.
+_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json", "jobs.runtime.json"}
 
 # zipfile.open() drops Unix mode bits on extract; restore tightens these to 0600.
 # vault.key / vault.json.enc: the local credential vault (agent/vault_store.py)
@@ -1066,7 +1066,7 @@ def run_backup(args) -> bool:
     """Create a zip backup of the Hermes home directory.
 
     True when every selected file landed in the archive (or there was nothing to back up); False
-    when the zip was written but is incomplete — it is kept so the rest can still be restored, and
+    when the zip was written but is incomplete — it is kept, marked, so the rest can still be restored, and
     the caller turns False into exit status 1 so a cron/systemd timer never publishes a "successful"
     archive that is missing state.db. Hard failures keep raising ``SystemExit``.
     """
@@ -1131,7 +1131,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     files_to_add, cron_homes = _split_cron_pairs(files_to_add)
     with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
             archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.comment = left_out = left_out_record(hermes_root)
         # ``--routines-paused``: the names of the jobs paused in the archive's copies (None: archive them as they are).
         paused_names: Optional[list[str]] = [] if getattr(args, "routines_paused", False) else None
         total_bytes = _write_zip_entries(
@@ -1198,6 +1197,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
             finally:
                 tmp_bundle.unlink(missing_ok=True)
         errors += linked_while_copied(hermes_root, profiles=True)
+        zf.comment = archive_comment(left_out := left_out_record(hermes_root), errors)
 
     elapsed = time.monotonic() - t0
     zip_size = out_path.stat().st_size
@@ -2831,7 +2831,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
     try:
         with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
                 archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            zf.comment = left_out_record(hermes_root)
             _write_zip_entries(
                 zf, plain_files, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
@@ -2843,6 +2842,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
                 print(f"  ✗ Backup: {error}.")
                 linked.append(error)
                 errors.append(error)
+            zf.comment = archive_comment(left_out_record(hermes_root), errors)
     except (OSError, _SQLiteSnapshotError) as exc:
         # The hidden partial is already gone; ``out_path`` may be a previous valid backup: keep it.
         logger.warning("Full-zip backup: zip write failed: %s", exc)

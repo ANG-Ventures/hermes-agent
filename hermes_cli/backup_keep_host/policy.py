@@ -37,6 +37,9 @@ included), under the same ``exclusive_maintenance`` reservation, so nothing here
   part. Kept: databases (restored page by page, never unlinked under a live reader), logs and the
   host's runtime records. A profile only the destination has is left exactly as it is, except on
   an undo: the undo point lists the profiles the agent had, and one the transfer brought is removed.
+* So nothing is written when the archive is marked incomplete, or lacks the ``cron/jobs.json`` of a home
+  that has jobs here (an incomplete one of an older release has no mark). An undo point is exempt from the
+  second: the agent it holds had no jobs.
 
 The undo point is a full ``hermes backup`` of the destination (memory-provider files outside the
 home included), taken under the reservation after the gateway drained, in
@@ -56,6 +59,7 @@ from __future__ import annotations
 import copy
 import json
 import secrets
+import sqlite3
 import zipfile
 from collections import deque
 from collections.abc import Mapping
@@ -100,6 +104,7 @@ from hermes_cli.backup import (
     _iter_backup_files,
     _prune_prefixed_zips,
 )
+from hermes_cli.backup_leave_out import incomplete_mark
 from hermes_cli.backup_restore import (
     _auth_restore_target,
     _before_member_publish,
@@ -375,6 +380,18 @@ class KeepHostImport:
                 raise KeepHostRefused(f"{folder.as_posix()} is a linked folder; nothing was restored. "
                                       "Replace the link with a real folder, or import without --keep-host")
 
+    def refuse_dropped_jobs(self) -> None:
+        """The replace removes a job list the archive lacks, and every job with it."""
+        if _PROFILES_MANIFEST in self.rels:  # an undo point
+            return
+        lists = {f"{home}cron/{store_pair.JOBS_NAME}": self.root / home
+                 for home in ("", *(f"profiles/{name}/" for name in sorted(self.profiles)))}
+        if lost := [rel for rel, home in lists.items() if rel not in self.rels and _has_jobs(home)]:
+            raise KeepHostRefused(
+                f"the backup has no {', '.join(lost)}, and this agent has scheduled jobs there, which the replace would "
+                "remove; nothing was restored. If the backup should bring jobs, make it again and check that it says "
+                "\"Backup complete\"; if these jobs should go, remove them first (hermes cron remove <job>)")
+
     def _marker(self) -> Path:
         return self.root / "backups" / UNFINISHED_MARKER
 
@@ -395,6 +412,7 @@ class KeepHostImport:
             if named_profile_delete_incomplete(self.root / "profiles" / name):
                 raise KeepHostRefused(f"profiles/{name} is still being deleted, or its delete was interrupted; "
                                       "nothing was restored. Finish that delete, then try again")
+        self.refuse_dropped_jobs()
         reused = self._unfinished_undo()
         try:
             self.before = _profile_names(self.root)
@@ -755,6 +773,16 @@ def _write_config_member(zf: zipfile.ZipFile, member: str, target: Path, mode: O
         atomic_config_replace(staged, merged)
 
 
+def _has_jobs(home: Path) -> bool:
+    """Whether the cron store of *home* has a job, by a read that changes nothing. One that cannot be read may have."""
+    with cron_jobs.use_cron_store(home):
+        try:
+            jobs = cron_jobs._effective_disk_jobs(cron_jobs._peek_jobs_unlocked())
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            return True
+    return jobs is None or bool(jobs)
+
+
 def _pausable(cron_jobs: Any, job: dict[str, Any]) -> bool:
     """A job that could fire: runnable and not finished (a recurring job in error still fires)."""
     return cron_jobs.is_job_runnable(job) and not (
@@ -871,6 +899,9 @@ def keep_host_import(args, zf: zipfile.ZipFile, members: list[str], prefix: str,
             raise KeepHostRefused("--routines-paused needs --keep-host")
         yield None
         return
+    if mark := incomplete_mark(zf.comment):
+        raise KeepHostRefused(f"{mark} when it was made, and --keep-host removes what a backup does not have. Make the "
+                              "backup again (it names each file it could not add), or import without --keep-host")
     policy = KeepHostImport(root, members, prefix, Path(args.zipfile).expanduser(), external, zf,
                             messaging_off=getattr(args, "messaging_off", False),
                             routines_paused=getattr(args, "routines_paused", False))

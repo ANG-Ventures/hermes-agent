@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import _backup, _import, _run, _write
+from .helpers import _backup, _import, _run, _tree, _undo_point, _write
 
 
 def _jobs(home: Path) -> dict[str, dict]:
@@ -223,13 +223,13 @@ def test_moving_a_transferred_routine_over_runs_each_occurrence_once(homes, monk
 
 @pytest.mark.parametrize("retired", [False, True])
 @pytest.mark.parametrize("mirror_first", [False, True])
-def test_a_backup_without_routines_leaves_an_empty_store_that_works(homes, monkeypatch, retired, mirror_first):
+def test_an_undo_to_no_routines_leaves_an_empty_store_that_works(homes, monkeypatch, retired, mirror_first):
     """The prune lists ``jobs.json`` and ``jobs.runtime.json``; removing the store takes both."""
     from cron import jobs as cron_jobs
     from hermes_cli.backup_keep_host import policy
     src, dst, tmp = homes
-    (src / "cron/jobs.json").unlink()
-    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
+    archive = _undo_point(dst)  # of an agent that had no jobs
     settings = {"HERMES_CRON_DEFINITIONS_ONLY": "1", "HERMES_CRON_OVERRIDES": "only"}
     with (dst / ".env").open("a") as env:
         env.writelines(f"{key}={value}\n" for key, value in settings.items())
@@ -253,12 +253,12 @@ def test_a_backup_without_routines_leaves_an_empty_store_that_works(homes, monke
     assert set(_jobs(dst)) == {"New"}
 
 
-def test_a_backup_without_routines_removes_a_store_with_a_damaged_database(homes, monkeypatch):
+def test_an_undo_to_no_routines_removes_a_store_with_a_damaged_database(homes, monkeypatch):
     from cron import jobs as cron_jobs
     from cron import runtime_state
     src, dst, tmp = homes
-    (src / "cron/jobs.json").unlink()
-    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
+    archive = _undo_point(dst)  # of an agent that had no jobs
     monkeypatch.setenv("HERMES_HOME", str(dst))
     cron_jobs.mark_job_run(cron_jobs.create_job("Check.", "every 1h", name="Old")["id"], True)
     runtime_state.release_anchor(dst / "cron")
@@ -397,3 +397,141 @@ def test_a_paused_backup_refuses_to_drop_a_clear_its_retired_json_needs(homes, m
         assert not [name for name in archive.namelist() if "runtime_state" in name]
     _import(monkeypatch, dst, tmp / "paused.zip")
     assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "paused")]
+
+
+def _refused(monkeypatch, capsys, home: Path, archive: Path, **flags) -> str:
+    """The import stopped before its first write; what it printed."""
+    def files() -> dict[str, str]:  # a reader maps SQLite's shared-memory file
+        return {rel: digest for rel, digest in _tree(home).items() if not rel.endswith("-shm")}
+
+    before = files()
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as stop:
+        _run(monkeypatch, home, archive, keep_host=True, **flags)
+    assert stop.value.code == 1 and files() == before
+    out = capsys.readouterr().out
+    assert "Import refused; no files restored" in out
+    return out
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "from-an-older-release"])
+def test_an_incomplete_paused_backup_does_not_empty_the_job_list_here(homes, monkeypatch, capsys, marked):
+    """t_7fa25a0d: with records on, a removed job makes ``--routines-paused`` leave the job list out. The kept
+    archive, imported by hand, removed every job here and ended with status 0."""
+    from cron import jobs as cron_jobs
+    from hermes_cli.backup import run_backup
+    src, dst, tmp = homes
+    _records_on(monkeypatch, src, dst)
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.create_job("Check.", "every 1h", name="Mine")
+    monkeypatch.setenv("HERMES_HOME", str(src))
+    (src / "cron/jobs.json").unlink()
+    gone = [cron_jobs.create_job("Check.", "every 1h", name=name)["id"] for name in ("Live", "Gone")][1]
+    cron_jobs.remove_job(gone)
+    archive = tmp / "kept.zip"
+    assert not run_backup(Namespace(output=str(archive), routines_paused=True))
+    with zipfile.ZipFile(archive, "a") as zf:
+        assert "cron/jobs.json" not in zf.namelist()
+        if not marked:
+            zf.comment = b""
+
+    out = _refused(monkeypatch, capsys, dst, archive, routines_paused=True)
+
+    assert ("Incomplete backup: 1 file(s)" if marked else "has no cron/jobs.json") in out
+    assert {name: job["state"] for name, job in _jobs(dst).items()} == {"Mine": "scheduled"}
+    # Without --keep-host nothing is removed: the rest of such an archive can still be restored, and says so.
+    _import(monkeypatch, dst, archive)
+    assert set(_jobs(dst)) == {"Mine"} and (dst / "SOUL.md").read_text() == "source persona\n"
+    assert ("Incomplete backup: 1 file(s)" in capsys.readouterr().out) is marked
+
+
+@pytest.mark.parametrize("home", ["", "profiles/writer"])
+def test_a_backup_without_a_job_list_is_refused_only_where_there_are_jobs(homes, monkeypatch, capsys, home):
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    _write(src, "profiles/writer/config.yaml", "display:\n  skin: ares\n")
+    _write(dst, "profiles/writer/config.yaml", "display:\n  skin: mono\n")
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    with cron_jobs.use_cron_store(dst / home):
+        job = cron_jobs.create_job("Check.", "every 1h", name="Mine")
+
+    out = _refused(monkeypatch, capsys, dst, archive)
+
+    assert f"has no {home + '/' if home else ''}cron/jobs.json" in out
+    with cron_jobs.use_cron_store(dst / home):
+        cron_jobs.remove_job(job["id"])
+    _import(monkeypatch, dst, archive, keep_host=True)
+    assert (dst / "SOUL.md").read_text() == "source persona\n"
+
+
+def test_a_job_list_that_cannot_be_read_counts_as_jobs(homes, monkeypatch, capsys):
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    _write(dst, "cron/jobs.json", '{"jobs": [{"id": "a"')
+    assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, _backup(monkeypatch, src, tmp / "src.zip"))
+
+
+def test_an_incomplete_backup_is_no_replacement_for_an_agent(homes, monkeypatch, capsys):
+    """What it could not add would be removed here, whatever file that is."""
+    from hermes_cli import backup
+    src, dst, tmp = homes
+    real = backup._write_zip_file
+
+    def failing(zf, path, arcname):
+        if arcname == "memories/MEMORY.md":
+            raise OSError("unreadable")
+        return real(zf, path, arcname)
+
+    monkeypatch.setattr(backup, "_write_zip_file", failing)
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    monkeypatch.setattr(backup, "_write_zip_file", real)
+
+    assert "Incomplete backup: 1 file(s)" in _refused(monkeypatch, capsys, dst, archive)
+
+
+def test_an_import_job_whose_definition_is_only_in_git_says_how_to_get_it_back(homes, monkeypatch):
+    """Prism 9ecacc46087e: a sender with records off has it in ``jobs.runtime.json`` alone, which no import
+    brings. The commands the refusal names work as printed."""
+    import re
+    import shlex
+    import subprocess
+
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                              check=True, capture_output=True, encoding="utf-8").stdout
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_HOME", str(src))
+    (src / "cron/jobs.json").unlink()
+    gone = [cron_jobs.create_job("Check.", "every 1h", name=name)["id"] for name in ("Kept", "Gone")][1]
+    cron_jobs.mark_job_run(gone, True)
+    cron_jobs.maybe_flush_runtime_mirror(force=True)
+    git("init", "-q")
+    git("add", "-f", "cron/jobs.json")
+    git("commit", "-qm", "jobs")
+    doc = json.loads((src / "cron/jobs.json").read_text())
+    doc["jobs"] = [job for job in doc["jobs"] if job["id"] != gone]
+    (src / "cron/jobs.json").write_text(json.dumps(doc))
+    _write(src, "cron/retired.json", json.dumps([{"id": gone, "retired_at": "2026-12-25T10:00:00Z"}]))
+    git("commit", "-qam", "retire")
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    _records_on(monkeypatch, dst)
+    _import(monkeypatch, dst, archive, keep_host=True, routines_paused=True)
+
+    with pytest.raises(RuntimeError, match="nothing to restore") as refusal:
+        cron_jobs.clear_retired_job(gone, by="ace", why="needed")
+
+    find, show = re.findall(r"`git ([^`]+)`", str(refusal.value))
+    commit = git(*shlex.split(find)).strip()
+    listed = json.loads(git(*show.replace("<commit>", commit).split()))["jobs"]
+    entry = next(job for job in listed if job["id"] == gone)
+    assert str(dst / "cron/jobs.json") in str(refusal.value)
+    doc = json.loads((dst / "cron/jobs.json").read_text())
+    doc["jobs"].append(entry)
+    (dst / "cron/jobs.json").write_text(json.dumps(doc))
+    assert cron_jobs.clear_retired_job(gone, by="ace", why="needed")
+    assert {job["name"] for job in cron_jobs.load_jobs()} == {"Kept", "Gone"}
