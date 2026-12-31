@@ -21,7 +21,7 @@ from gateway import kanban_wake_child_route as wcr
 pytestmark = pytest.mark.usefixtures("claude_lane_table")
 
 SEAT, FABLE, OPUS = "claude-alx-27", "claude-fable-5-2", "claude-opus-5-6"
-SEATS = ("claude-alx-27", "claude-apx-3", "claude-bpx-4")
+SEATS = ("claude-alx-27", "claude-apx-3", "claude-bpx-4", "custom:claude-alx-27")
 SEAT_COPY = ("Claude ALX-27 (sub#27 relay pin via claude-alr), Seat R rejected the request and retrying won't help. Pick "
              "another model with /model, or check the details in `~/.hermes/logs/agent.log`.\n\nProvider said: HTTP 503: "
              '{"error":"pinned sub unavailable: fable_reserved; a pinned request is never re-routed"}')
@@ -45,7 +45,8 @@ def _home(monkeypatch):
 
 
 def _parent(lane, model=FABLE, **extra):
-    return SimpleNamespace(provider=lane, requested_provider=lane, model=model, session_id="home", **extra)
+    return SimpleNamespace(**{"provider": lane, "requested_provider": lane, "model": model, "session_id": "home",
+                              "base_url": "", "api_mode": "anthropic_messages", **extra})
 
 
 def _delegate(lane, model):
@@ -87,7 +88,14 @@ def test_a_seat_the_operator_names_is_kept():
 
 def test_with_no_alias_the_child_takes_the_seats_family_pool(_home):
     _home.clear()
-    assert [lane_for_child(seat, FABLE, OPUS) for seat in SEATS] == ["claude-alr", "claude-apr", "claude-bpr"]
+    assert [lane_for_child(seat, FABLE, OPUS) for seat in SEATS] == ["claude-alr", "claude-apr", "claude-bpr", "claude-alr"]
+
+
+def test_a_chat_on_its_own_endpoint_is_on_no_seat_whatever_its_lane_is_called(monkeypatch):
+    monkeypatch.setattr("agent.fable_seat_route._lane_endpoint", lambda *_a: "http://127.0.0.1:1/seat/v1")
+    for url, moved_to in (("http://127.0.0.1:1/seat", "claude-alr"), ("http://127.0.0.1:2/mine", None)):
+        parent = _parent(SEAT, base_url=url)
+        assert child_config._resolve_delegation_credentials({"model": OPUS}, parent)["provider"] == moved_to
 
 
 # --- the chat line ---------------------------------------------------------------------------------

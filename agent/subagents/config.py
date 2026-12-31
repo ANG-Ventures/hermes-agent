@@ -652,10 +652,10 @@ def _lane_off_parent_pin(parent_agent, model: str) -> Optional[str]:
     (``lane_for_child``), else None: the child inherits the parent's lane."""
     if not isinstance(getattr(parent_agent, "provider", None), str):
         return None
-    from agent.fable_seat_route import lane_for_child, session_lane  # health: allow PLC0415 -- keep model_tools startup lazy
-    lane = session_lane(parent_agent)
-    child_lane = lane_for_child(lane, getattr(parent_agent, "model", None), model)
-    return None if child_lane == lane else child_lane
+    from agent import fable_seat_route as seat  # health: allow PLC0415 -- keep model_tools startup lazy
+    lane = seat.session_lane(parent_agent)
+    child_lane = seat.lane_for_child(lane, getattr(parent_agent, "model", None), model)
+    return None if child_lane == lane or seat.on_another_endpoint(parent_agent, lane) else child_lane
 
 def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     """Child credential bundle from the ``delegation`` config section. Three branches: ``base_url`` set → direct

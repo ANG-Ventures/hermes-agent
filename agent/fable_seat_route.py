@@ -54,25 +54,39 @@ def lane_for_child(lane: str, parent_model: Any, model: str) -> str:
     def model_id(name: Any) -> str:
         return str(slot_resolve(str(name or ""))[0] or "").lower()
 
-    if not is_sub_pin_route(None, lane) or model_id(parent_model) == model_id(model):
+    seat = lane.strip().lower().removeprefix("custom:")   # the same ``providers:`` entry under its other name
+    if not is_sub_pin_route(None, seat) or model_id(parent_model) == model_id(model):
         return lane
     alias = _alias_row(model)
-    return (alias.provider if alias is not None else sub_pin_family_pool(lane)) or lane
+    return (alias.provider if alias is not None else sub_pin_family_pool(seat)) or lane
 
 
-def _off_the_lane(provider: str, model: str, base_url: Optional[str]) -> bool:
-    """Whether a route's own ``base_url`` is another endpoint than the lane's: the lane's name then pins no seat."""
-    if not base_url:
-        return False
+def _endpoint(base_url: Any, api_mode: Any) -> str:
+    """What a client of this wire appends its path to; "" without a URL. Only the Messages client adds ``/v1``
+    itself, so its URL may come without; on the other wires ``/seat`` and ``/seat/v1`` are two endpoints."""
+    from agent.model_metadata import _localhost_to_ipv4
     from hermes_cli.route_identity import normalize_route_base_url
+
+    url = _localhost_to_ipv4(normalize_route_base_url(str(base_url or "").split("?", 1)[0])).rstrip("/")
+    return url.removesuffix("/v1") + "/v1" if url and api_mode == "anthropic_messages" else url
+
+
+def _lane_endpoint(lane: str, model: str) -> str:
+    """The lane's own :func:`_endpoint`; "" when it has none."""
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
-    try:
-        own = resolve_runtime_provider(requested=provider, target_model=model).get("base_url")
-    except (RuntimeError, ValueError):  # no endpoint to compare with: take the name at its word
-        return False
-    urls = [normalize_route_base_url(str(url or "").rstrip("/")) for url in (base_url, own)]
-    return urls[0] != urls[1]
+    # A lane with no usable key is refused, but still has an address: any key gets it, and this one is never sent.
+    for key in (None, "address-only"):
+        with suppress(RuntimeError, ValueError):
+            own = resolve_runtime_provider(requested=lane, explicit_api_key=key, target_model=model)
+            return _endpoint(own.get("base_url"), own.get("api_mode"))
+    return ""
+
+
+def on_another_endpoint(agent: Any, lane: str) -> bool:
+    """Whether the session runs on another endpoint than its lane's own: the lane's name then pins no seat."""
+    live, own = _endpoint(agent.base_url, agent.api_mode), _lane_endpoint(lane, agent.model)
+    return bool(live and own) and live != own  # no endpoint to compare with: take the name at its word
 
 
 def _seat_reserved(provider: str, model: str) -> bool:
@@ -84,23 +98,24 @@ def _seat_reserved(provider: str, model: str) -> bool:
     return lane.startswith("claude-") and seat_fable_reserved(lane, model)
 
 
-def lane_off_reserved_seat(provider: Optional[str], model: str,
-                           base_url: Optional[str] = None) -> Optional[tuple[str, str, Optional[str]]]:
-    """None when ``provider`` (at the route's own ``base_url``, if it has one) may be asked for ``model``; else the
-    ``(provider, model, api_key)`` that ``model.aliases`` names for it, the key None unless the alias has its own.
-    Raises :class:`ReviewSeatReserved` when there is no such alias, or it cannot be used."""
+def lane_off_reserved_seat(agent: Any, model: str) -> Optional[tuple[str, str, Optional[str]]]:
+    """None when the session's own lane may be asked for ``model``; else the ``(provider, model, api_key)`` that
+    ``model.aliases`` names for it, the key None unless the alias has its own. Raises :class:`ReviewSeatReserved`
+    when there is no such alias, or it cannot be used."""
     from hermes_cli.model_switch import direct_alias_api_key
 
-    if not provider or not _seat_reserved(provider, model) or _off_the_lane(provider, model, base_url):
+    provider = session_lane(agent)
+    if not _seat_reserved(provider, model) or on_another_endpoint(agent, provider):
         return None
     alias = _alias_row(model)
     if alias is None or _seat_reserved(alias.provider, alias.model):
         raise ReviewSeatReserved(f"{provider} is reserved for Fable and model.aliases names no other lane for {model}")
-    if alias.key_blank:  # no other key stands in for it, as on a start or a pick
-        raise ReviewSeatReserved(f"{provider} is reserved for Fable and the api_key of the {model} alias is empty")
+    key = direct_alias_api_key(alias) or None
+    if alias.key_blank or (alias.key_env and not key):  # no other key stands in for the one the alias names
+        raise ReviewSeatReserved(f"{provider} is reserved for Fable and the key of the {model} alias is empty")
     logger.info("Background review: %s is reserved for Fable; %s runs on %s/%s", provider, model,
                 alias.provider, alias.model)
-    return alias.provider, alias.model, direct_alias_api_key(alias) or None
+    return alias.provider, alias.model, key
 
 
 def report_skipped_review(agent: Any, error: ReviewSeatReserved, explicit: bool) -> None:
