@@ -159,16 +159,32 @@ def session_owned_by_profile(config: Any, profile: Optional[str], session_id: An
 
 async def offer(adapter: Any, event: Any) -> bool:
     """Hand *event* to the adapter; whether it was accepted. ``WakeRefused``: the chat is alive, its saved queue
-    refused the wake, and the caller keeps it."""
+    refused the wake, and the caller keeps it. A card wake a drain overtakes is stored here, before the answer: the
+    drain gates store it only after an idle chat has accepted it, too late to tell the caller that the write failed."""
     from gateway import kanban_wake_window
+    from gateway.drain_notice import keeps_card_wake
     from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
     event._gateway_accepted = False
     if await kanban_wake_window.take(adapter, event):
         return True
+    runner = getattr(adapter, "gateway_runner", None)
+    overtaken = False
+
+    def _admit(_session_key: str) -> bool:  # the adapter asks right before it claims or queues the event
+        nonlocal overtaken
+        overtaken = _runner_draining(adapter) and keeps_card_wake(runner, event)
+        return not overtaken
+
+    event._admission_check = _admit
     try:
         await adapter.handle_message(event)
     except (AuthorityRefusal, *STORE_FAILURES) as exc:
         raise WakeRefused(str(exc), reason=getattr(exc, "reason", None)) from exc
+    if overtaken:
+        event._gateway_accepted = await runner._preserve_followup_across_restart(
+            runner._session_key_for_source(event.source), event, None)
+        if not event._gateway_accepted:
+            raise WakeRefused("gateway is draining and could not store the wake", reason="runtime_draining")
     return event._gateway_accepted is True
 
 
@@ -195,7 +211,7 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     if _runner_draining(adapter):
         from gateway.drain_notice import keeps_card_wake
         if _drain_spools_wake(adapter, event) or keeps_card_wake(adapter.gateway_runner, event):
-            return  # left unmarked, so the drain gates spool it rather than run it
+            return  # stored by ``offer``, or left unmarked so the drain gates and the stop spool it, not run it
         raise WakeRefused("gateway began draining during admission; retry after restart",
                           reason="runtime_draining")
     # No drain began before or during admission, so the producer takes this receipt as final and

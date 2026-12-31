@@ -212,23 +212,23 @@ async def _admitted(runner: Any, batch: list) -> set[int]:
 
 
 def keeps_card_wake(runner: Any, event: Any) -> bool:
-    """A card wake for a chat on the in-process queue: a drain keeps it whatever began the drain, a SIGTERM too, and
-    in every busy mode. Its producer may have counted it as delivered by then (t_9488ed0e)."""
+    """A card wake for a chat on the in-process queue: a drain stores it whatever began the drain, a SIGTERM too, and
+    in every busy mode (t_9488ed0e). Not when the caller queues it in this drain."""
     from gateway.dead_home_wake import wake_cards
     from gateway.run_busy import chat_queue_in_process
     from gateway.wake_kind import KANBAN
     return (getattr(event, "internal", False) and chat_queue_in_process(runner, event.source)
-            and bool(getattr(event, "wake_kind", None) == KANBAN or wake_cards(event)))
+            and bool(getattr(event, "wake_kind", None) == KANBAN or wake_cards(event))
+            and not runner._queue_during_drain_enabled(runner._effective_busy_input_mode(event.source)))
 
 
 async def carry_silently(runner: Any, event: Any, route: str) -> bool:
     """With restart notices off, keep a person's message for the next process instead of answering it with a
     drain notice. False when the caller must answer as usual: notices on, an internal turn, what is never kept
-    (above), or a message that could not be stored (silence would then lose it). A card wake is kept too, unless
-    the caller queues it in this drain; its producer is told it was taken, so it does not send it again."""
+    (above), or a message that could not be stored (silence would then lose it). A card wake is kept too
+    (``keeps_card_wake``); its producer is told it was taken, so it does not send it again."""
     from gateway.session_ingress import executing_admission
-    if keeps_card_wake(runner, event) and not runner._queue_during_drain_enabled(
-            runner._effective_busy_input_mode(event.source)):
+    if keeps_card_wake(runner, event):
         event._gateway_accepted = await runner._preserve_followup_across_restart(route, event, None)
         return event._gateway_accepted
     if getattr(event, "internal", False) or not restart_notices_off(runner, event.source):

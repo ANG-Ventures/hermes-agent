@@ -19,7 +19,7 @@ import pytest
 from gateway.fork_ext import restart_followups as rf
 from gateway.kanban_owner_wake import deliver_turn
 from gateway.platforms.base import MessageEvent, MessageType
-from gateway.wake import deliver_wake
+from gateway.wake import WakeRefused, deliver_wake
 from tests.gateway.restart_test_helpers import (
     RestartTestAdapter,
     make_restart_runner,
@@ -166,3 +166,67 @@ async def test_card_wake_for_a_busy_chat_in_a_shutdown_is_kept_and_accepted(home
     await runner._send_busy_drain_notice(event, runner._session_key_for_source(event.source), "queue")
     assert event._gateway_accepted is True
     assert [r["text"] for r in rf.take_followups()[0]] == ["wake"]
+
+
+def _shutdown_during_admission(runner, adapter):
+    """A SIGTERM lands while ``handle_message`` runs, before the chat is claimed."""
+    runner._draining = False
+    take_in = adapter.handle_message
+
+    async def _shutdown_begins(event):
+        runner._draining = True
+        await take_in(event)
+
+    adapter.handle_message = _shutdown_begins
+
+
+def _card_wake(runner, adapter, producer):
+    src = make_restart_source(chat_id="7")
+    if producer == "owner":
+        return _owner_wake(runner, src)
+    return deliver_wake(adapter, text="kanban: t_x blocked", source=src, wake_kind="kanban")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", ["owner", "deliver_wake"])
+async def test_card_wake_is_stored_before_its_producer_is_told_it_was_taken(home, producer):
+    runner, adapter = _draining_runner(restart_requested=False)
+    _shutdown_during_admission(runner, adapter)
+    await _card_wake(runner, adapter, producer)
+    assert [r["text"] for r in rf.take_followups()[0]] == ["kanban: t_x blocked"]  # no task of the chat ran yet
+    await _settle(adapter)
+    assert len(rf.take_followups()[0]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer", ["owner", "deliver_wake"])
+async def test_card_wake_a_shutdown_cannot_store_stays_with_its_producer(home, monkeypatch, producer):
+    monkeypatch.setattr(rf, "spool_followup", lambda **_kw: None)  # the disk is full
+    runner, adapter = _draining_runner(restart_requested=False)
+    _shutdown_during_admission(runner, adapter)
+    with pytest.raises(WakeRefused):
+        await _card_wake(runner, adapter, producer)
+    assert not adapter._active_sessions
+
+
+@pytest.mark.asyncio
+async def test_card_wake_queued_behind_a_turn_as_a_shutdown_begins_is_stored_by_the_stop(home):
+    """The busy handler had queued it when the SIGTERM came: the queue is not discarded, the stop stores it."""
+    runner, adapter = _draining_runner(restart_requested=False)
+    runner._draining = False
+    src = make_restart_source(chat_id="7")
+    key = runner._session_key_for_source(src)
+    adapter._active_sessions[key] = asyncio.Event()
+
+    async def _queues_then_shutdown(event, session_key):
+        runner._queue_or_replace_pending_event(session_key, event)
+        runner._draining = True
+        return True
+
+    adapter._busy_session_handler = _queues_then_shutdown
+    adapter._heal_stale_session_lock = lambda _key: False
+    await deliver_wake(adapter, text="kanban: t_x done", source=src, wake_kind="kanban")
+    assert adapter._pending_messages[key].text == "kanban: t_x done"
+    await runner._spool_queued_for_restart()  # what stop() runs before it waits for the turns
+    assert not adapter._pending_messages
+    assert [r["text"] for r in rf.take_followups()[0]] == ["kanban: t_x done"]
