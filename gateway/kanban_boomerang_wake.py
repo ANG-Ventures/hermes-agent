@@ -35,7 +35,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from gateway import kanban_wake_queue as wake_queue, wake_digest
+from gateway import kanban_wake_facts as wake_facts, kanban_wake_queue as wake_queue, wake_digest
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
 from hermes_cli.sqlite_util import is_busy_error
@@ -3287,9 +3287,9 @@ def _hook_pass_off() -> Optional[Path]:
 
 
 class WakeHookRefused(Exception):
-    def __init__(self, line: str):
+    def __init__(self, line: str, approval: bool = False):
         super().__init__(line)
-        self.line = line
+        self.line, self.approval = line, approval   # approval: a human's yes was needed and not given
 
 
 def _card_status(entry: dict) -> str:
@@ -3644,10 +3644,11 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     # child of that session: the 12-06 21:42:55 /stop killed four, 0.2-3 s later.
     from tools.delegate_tool_fork import FORK_REFUSAL, LiveParentForkRefused
 
-    fresh = {"context": FRESH_BRIEF} if mode != "fork" else {}
+    fresh = {"context": wake_facts.FRESH_BRIEF if wake_facts.has_facts(goal) else FRESH_BRIEF} if mode != "fork" else {}
     # t_7ad272f2: the start is seen by every pre_tool_call hook, once, through invoke_tool's own hook pass.
     # A hook's MODIFIED args are ignored here: the gateway wrote this brief, and the call below is unchanged.
     from agent.agent_runtime_helpers import _pre_tool_block_message
+    from hermes_cli.plugins import ApprovalRefused
 
     seen = {"goal": goal, **(fresh or {"inherit_context": True, "inherit_mode": "fork"})}
     off = _hook_pass_off()
@@ -3656,7 +3657,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     else:
         block, _ = _pre_tool_block_message(parent, "delegate_task", seen, "", f"boomerang-wake-{secrets.token_hex(6)}", [])
         if block is not None:
-            raise WakeHookRefused(str(block))
+            raise WakeHookRefused(str(block), isinstance(block, ApprovalRefused))
     token, refusal = DETACHED_FROM_PARENT_TURN.set(parent), []
     run = wake_queue.child_run(route_name(route) if route and route.get("model") else ran_on(parent), mode)
     refusal_token = FORK_REFUSAL.set(refusal)
@@ -3769,14 +3770,35 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: An
 async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState, parent: Any, mode: str,
                              goal: Optional[str] = None) -> tuple:
     """One child run on a worker thread, its session id noted on the claim while it runs. None starts once
-    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a). ``goal``: default build_goal."""
+    the gateway's shutdown has swept the wake children (Prism 7f53f6051b6a). ``goal``: default build_goal, with the
+    gateway's own reads when they are on (t_a4c738df)."""
+    def on_thread(func: Any, *args: Any) -> Any:
+        return asyncio.get_running_loop().run_in_executor(_CHILD_THREADS, contextvars.copy_context().run, func, *args)
+
+    def started(text: str) -> Any:
+        return wake_queue.recorded(entry, state, on_thread(wake_queue.unless_stopped, entry, state, run_child, parent, text, mode))
+
     if _shutdown_reason(runner):
         return "interrupted", _shutdown_reason(runner)
+    plain = goal or build_goal(entry)
+    brief = plain if goal else await on_thread(wake_facts.add_facts, entry, plain)
+    if brief != plain:   # the reads took seconds: a stop or a cancel in them starts no child
+        live = await asyncio.to_thread(state.get_claim, entry["key"]) or entry
+        if live.get("state") in (STATE_CANCELLED, STATE_TERMINAL):
+            return "interrupted", "claim closed before the child started"
+        if _shutdown_reason(runner):
+            return "interrupted", _shutdown_reason(runner)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
-        return await wake_queue.recorded(entry, state, asyncio.get_running_loop().run_in_executor(
-            _CHILD_THREADS, contextvars.copy_context().run, wake_queue.unless_stopped, entry, state, run_child,
-            parent, goal or build_goal(entry), mode))
+        try:
+            return await started(brief)
+        except WakeHookRefused as exc:
+            if brief == plain or exc.approval:   # a refused approval is final: no second start without the text it was asked for
+                raise
+            # A hook judges the whole brief, so a card's own text can get it vetoed. The plain one is judged anew.
+            logger.warning("kanban boomerang-wake: %s brief with facts refused (%s); starting on the plain one",
+                           entry.get("task_id"), _first_line(exc.line, 160))
+            return await started(plain)
     except wake_queue.WakeStopped:
         return await wake_queue.stopped(runner, entry, state, retry=goal is not None)
     finally:
