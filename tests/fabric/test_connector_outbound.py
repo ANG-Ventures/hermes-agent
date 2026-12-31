@@ -7,6 +7,7 @@ same action, the test runs both and compares what Discord was left with.
 import asyncio
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from contextlib import suppress
@@ -1108,3 +1109,44 @@ async def test_the_holder_acts_only_in_a_chat_a_message_came_from_or_the_config_
     assert [answer["success"] for answer in allowed] == [True] * 3, allowed
     server.chats.add(("discord", "1", "60"), {"source": {"chat_id": "60"}})  # the stranger writes to the bot
     assert (await _raw(host, op="send", chat_id="60", content="an answer"))["success"]
+
+
+# ---- Prism round 1 on #2587 ------------------------------------------------------------------------------------------
+
+def test_a_file_from_before_the_chat_table_knows_the_chats_of_what_it_holds(tmp_path):
+    """Its pending messages are given to the gateway, and the replies to their chats were refused."""
+    old = Buffer(path=tmp_path / "holder.db")
+    old.add(("discord", "1", "50"), {"source": {"chat_id": "50", "thread_id": "51"}})
+    old._db.execute("DROP TABLE chat")
+    old._db.commit()
+    old._db.close()
+    again = Buffer(path=tmp_path / "holder.db")
+    assert again.knows_chat("50") and again.knows_chat("51") and not again.knows_chat("52")
+
+
+def test_a_files_note_a_locked_file_refused_is_written_with_its_event(tmp_path):
+    """The note is written before the event is: refused after sqlite's 5 s, it cost the whole message."""
+    buffer = Buffer(path=tmp_path / "holder.db")
+    other = sqlite3.connect(tmp_path / "holder.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    buffer.note_file("abc", "/cache/notes.png")
+    assert buffer.file("abc") == "/cache/notes.png"
+    other.execute("ROLLBACK")
+    other.close()
+    buffer.add(("discord", "1", "13"), {"source": {"chat_id": "13"}, "media": [{"url": "x/relay/media/abc"}]})
+    assert Buffer(path=tmp_path / "holder.db").file("abc") == "/cache/notes.png"
+
+
+@pytest.mark.asyncio
+async def test_an_archived_threads_receipt_is_posted_only_in_a_chat_of_ours(held, server, caplog):
+    """The adapter posts it in the thread's parent, which the holder's check of the send did not see."""
+    client, posted = held._client, []
+    thread = client.channels[13]
+    for parent_id in (60, 12):  # a parent no message came from, then the fixture's
+        client.channels[parent_id] = thread.parent = parent = fake_channel(client, Channel, parent_id)
+        plain = parent.send
+        parent.send = AsyncMock(wraps=plain)
+        await held._archived_thread_receipt(thread, "13", f"reply {parent_id}", None, {"notify": True})
+        posted.append(parent.send.await_count)
+    assert posted == [0, 1], caplog.text
+    assert "no receipt in chat 60" in caplog.text, caplog.text

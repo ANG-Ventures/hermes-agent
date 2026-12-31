@@ -32,6 +32,8 @@ MAX_ENTRIES = 10_000
 KEEP_S = 7 * 24 * 3600.0
 #: sqlite's own wait for a locked file, which every write but a bounded ``add`` has.
 _BUSY_MS = 5000
+#: The wait of a file's note, which is made on the event loop before its event is written.
+_NOTE_BUSY_MS = 200
 
 
 @dataclass(eq=False)
@@ -50,11 +52,19 @@ class Entry:
     failed: int = 0
 
 
+def _chats_of(event: Mapping[str, Any]) -> list[str]:
+    """The chat and the thread *event* came from."""
+    source = event.get("source") or {}
+    return [str(source[name]) for name in ("chat_id", "thread_id") if source.get(name)]
+
+
 class Buffer:
     def __init__(self, max_entries: int = MAX_ENTRIES, path: Optional[Path] = None) -> None:
         self._max = max_entries
         self.path = path
         self._entries: dict[str, Entry] = {}  # in arrival order
+        #: media id -> path of the file notes a locked file refused, until the next ``add`` writes them.
+        self._files_owed: dict[str, str] = {}
         #: Entries the bound dropped, for whoever tells their chats; the teller empties it.
         self.dropped: list[Entry] = []
         #: What whoever opened the file says was lost with the file before it; "" for nothing.
@@ -74,6 +84,10 @@ class Buffer:
             # The chats (and threads) a message was taken from: the only ones, beside what the config names, the
             # holder sends to. Kept for good: a chat that was quiet for a month is still one of the bot's.
             self._db.execute("CREATE TABLE IF NOT EXISTS chat (chat_id TEXT PRIMARY KEY, at REAL NOT NULL)")
+            # A file from before the table: the chats of the messages it still holds, whose answers are to come.
+            self._db.executemany("INSERT OR IGNORE INTO chat VALUES (?, ?)", [
+                (chat_id, time.time()) for (event,) in self._db.execute("SELECT event FROM entry")
+                for chat_id in _chats_of(json.loads(event))])
             self._db.execute("CREATE TABLE IF NOT EXISTS born (one INTEGER PRIMARY KEY CHECK (one = 1), at REAL NOT NULL)")
             # host NULL: the session was released at that epoch. A file from before this table has no row.
             self._db.execute("CREATE TABLE IF NOT EXISTS held (session_id TEXT PRIMARY KEY, host TEXT, "
@@ -102,13 +116,15 @@ class Buffer:
                                           (json.dumps(chat), json.dumps(event))).lastrowid
                 self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
                                      [(message_id, time.time()) for message_id in message_ids])
-                source = event.get("source") or {}
-                self._db.executemany("INSERT OR REPLACE INTO chat VALUES (?, ?)", [
-                    (str(source[name]), time.time()) for name in ("chat_id", "thread_id") if source.get(name)])
+                self._db.executemany("INSERT OR REPLACE INTO chat VALUES (?, ?)",
+                                     [(chat_id, time.time()) for chat_id in _chats_of(event)])
+                self._db.executemany("INSERT OR REPLACE INTO file VALUES (?, ?, ?)",
+                                     [(media_id, path, time.time()) for media_id, path in self._files_owed.items()])
                 self._forget_old()
         finally:
             if busy_s is not None:
                 self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+        self._files_owed.clear()
         entry = self._entries[str(number)] = Entry(str(number), chat, event)
         if len(self._entries) > self._max:
             dropped = next(iter(self._entries.values()))
@@ -192,9 +208,19 @@ class Buffer:
 
     # -- the files the events name ------------------------------------------------------------------------------------
     def note_file(self, media_id: str, path: str) -> None:
-        with self._db:
-            self._db.execute("INSERT OR REPLACE INTO file VALUES (?, ?, ?)", (media_id, path, time.time()))
+        """A file that another process has locked does not cost the message its file: the note is written
+        with the event that names it (``add``, which waits for the file as long as it says)."""
+        self._db.execute(f"PRAGMA busy_timeout = {_NOTE_BUSY_MS}")
+        try:
+            with self._db:
+                self._db.execute("INSERT OR REPLACE INTO file VALUES (?, ?, ?)", (media_id, path, time.time()))
+        except sqlite3.OperationalError:
+            self._files_owed[media_id] = path
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
 
     def file(self, media_id: str) -> Optional[str]:
+        if media_id in self._files_owed:
+            return self._files_owed[media_id]
         row = self._db.execute("SELECT path FROM file WHERE media_id = ?", (media_id,)).fetchone()
         return row[0] if row is not None else None

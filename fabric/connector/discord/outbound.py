@@ -140,6 +140,19 @@ class DiscordOutbound:
         self._typing_at: dict[str, float] = {}
         self._heard: Any = None
         self._uploads = Path(tempfile.mkdtemp(prefix="connector-uploads-"))
+        receipt = adapter._archived_thread_receipt
+
+        async def receipt_in_our_chat(channel: Any, target: str, content: str, reply_to: Optional[str],
+                                      metadata: Optional[dict[str, Any]]) -> None:
+            # The adapter says in the parent channel that an archived thread refused a reply: only where the
+            # holder may post at all.
+            parent_id = adapter._get_parent_channel_id(channel) or (metadata or {}).get("parent_chat_id")
+            if parent_id and not await self._is_our_chat(str(parent_id)):
+                logger.warning("connector: no receipt in chat %s for the reply archived thread %s refused: %s",
+                               parent_id, target, _NOT_OUR_CHAT)
+                return
+            await receipt(channel, target, content, reply_to, metadata)
+        adapter._archived_thread_receipt = receipt_in_our_chat
         server.outbound = self.handle
         server.app.router.add_post("/relay/media", self._receive_file)
         self._listen_for_presses()
