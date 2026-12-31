@@ -4140,9 +4140,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     try:
         _close_on_main(body, "edit")
         _ksb.check_edit(started_by, owner_notices)
-        kb.check_task_model(model_override, getattr(args, "force_model", None))
     except ValueError as exc:
         return _err(str(exc), 2)
+    try:
+        kb.check_task_model(model_override, getattr(args, "force_model", None))
+    except ValueError as exc:
+        return _err(f"kanban: {exc}")
 
     rc = 0
     with kbc.connect_closing() as conn:
