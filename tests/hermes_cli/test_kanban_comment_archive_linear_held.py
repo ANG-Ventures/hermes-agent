@@ -300,7 +300,8 @@ def test_the_attribution_upgrade_is_refused_while_moved_comments_need_it(tmp_pat
     step = cli("linear-sync", "--attribution-upgrade")
     assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
     _archive().unlink()
-    assert "cannot" not in (step := cli("linear-sync", "--attribution-upgrade"))["stdout"] and step["exit"] == 3, step
+    step = cli("linear-sync", "--attribution-upgrade")
+    assert step["exit"] == 3 and "cannot be read" in step["stdout"] and "confirmed" not in step["stdout"], step
 
 
 # --- the archive is away for a while ------------------------------------------------------------------------------------------

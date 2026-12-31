@@ -538,25 +538,25 @@ def enrol_restore(conn: sqlite3.Connection, board: Optional[str]) -> None:
     _write_back(conn, others)
 
 
-def attribution_refusal(conn: sqlite3.Connection) -> str:
-    """Why ``linear-sync --attribution-upgrade`` may not run: it reads comments off the board, and Linear holds moved ones
-    without author and time. '' when it may."""
+def require_attributed(conn: sqlite3.Connection) -> None:
+    """Refuse ``linear-sync --attribution-upgrade``, which reads comments off the board, while Linear holds a moved one
+    without author and time."""
     from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
 
     sent = {int(key) for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment'")}
     marks = {card: mark for card, mark in moved(conn).items() if not sent.isdisjoint(mark[0]) and lo.included(conn, card)}
     if not marks:
-        return ""
+        return
     try:
         with _archive(_path(conn).with_name(ARCHIVE_NAME)) as arch:
             held = _held(arch, marks)
-        rows = [r for mine in held.values() for r in mine]
-        proven = cp.proven_comments(conn, rows, attributed=True)
-        cards, why = {*_lost(held, marks), *(r["task_id"] for r in rows if r["id"] not in proven)}, ""
     except (CommentsNotMoved, sqlite3.Error) as exc:
-        cards, why = set(marks), f" ({exc})"
-    return "" if not cards else (f"the comments of {_names(cards)} are in {ARCHIVE_NAME}, and Linear may hold them without "
-                                 f"author and time{why}: run `hermes kanban comment-archive restore --all`, then again")
+        raise CommentsNotMoved(f"the comments of {_names(marks)} are in {ARCHIVE_NAME}, which cannot be read ({exc})") from exc
+    rows = [r for mine in held.values() for r in mine]
+    proven = cp.proven_comments(conn, rows, attributed=True)
+    if cards := {*_lost(held, marks), *(r["task_id"] for r in rows if r["id"] not in proven)}:
+        raise CommentsNotMoved(f"the comments of {_names(cards)} are in {ARCHIVE_NAME}, and Linear holds them without author "
+                               "and time: run `hermes kanban comment-archive restore --all`, then again")
 
 
 # --- the verb ----------------------------------------------------------------------------------------------------------
