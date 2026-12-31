@@ -7,13 +7,16 @@ t_6444442e and t_be90fbdb). Now, for such a card:
 
 * a handback to review (``review_requested``) is a turn in the subscribed session, the hold lane included
   (``kanban_owner_wake.TRIGGER_HANDBACK``; the notifier's own wake when that one was delivered);
-* every other owner-wake event the notifier has no line for is ONE line in the subscribed chat, never a turn.
+* every other owner-wake event the notifier has no line for is ONE line in the subscribed chat, never a turn;
+* an event that needs a reader (:data:`INBOX_KINDS`) while NO chat is subscribed is one agent-inbox item (t_39664f57:
+  the handback of t_f6417f62 reached nobody for 4 h, 2026-12-29).
 
 Off switch, read per event (no restart): while :data:`OFF` exists under the fleet root, both are as before.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, Iterable, Optional
 
@@ -23,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
+INBOX_KEY = "|inbox"   # the same, for the events that go to the agent inbox when no chat is subscribed
+INBOX_KINDS = frozenset({"blocked", "review_requested", "changes_requested", "crashed"})
 LINE_MAX = 600
 RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
 _PERMANENT = frozenset({"forbidden", "not_found"})   # SEND_ERROR_KINDS no later try of the same bot and chat mends
@@ -40,6 +45,53 @@ def is_line(kind: Any) -> bool:
     from gateway.kanban_watchers_notifier import TERMINAL_KINDS
 
     return kind not in TERMINAL_KINDS
+
+
+def hold_for_inbox(state: Any, slug: str, r: Any, now: float) -> None:
+    """Hold a scanned event of an operator-homed card next to its wake: whether a chat is subscribed is read when the
+    tick delivers (:func:`to_inbox`). A row scanned again while its event is held adds nothing."""
+    if r["kind"] not in INBOX_KINDS or not routes(r["home_sid"]):
+        return
+    card = state.pending.setdefault(f"{slug}|{r['task_id']}{INBOX_KEY}", {
+        "board": slug, "task_id": str(r["task_id"]), "home_sid": "", "title": "", "items": []})
+    if all(i["event_id"] != int(r["id"]) for i in card["items"]):
+        card["items"].append({"event_id": int(r["id"]), "kind": r["kind"], "trigger": r["kind"], "queued_at": now,
+                              "event_ts": r["created_at"], "reason": _why(r["payload"])})
+
+
+def _why(payload: Any) -> str:
+    try:
+        p = json.loads(payload or "{}")
+    except ValueError:
+        return ""
+    why = (p.get("reason") or p.get("summary") or p.get("error")) if isinstance(p, dict) else ""
+    return str(why or "").strip()[:LINE_MAX]
+
+
+async def to_inbox(card: dict, current: dict) -> list[dict]:
+    """File each held event of a card that still has an operator home and no subscription; the events the inbox did not
+    take are returned, for the next tick."""
+    from gateway.dead_home_wake import file_card_event
+
+    if current.get("subs") or current.get("home_conversation_id") or not routes(card["home_sid"]):
+        return []
+    owed = []
+    for item in card["items"]:
+        title = " ".join(card["title"].split())[:160]
+        try:
+            iid = await asyncio.to_thread(
+                file_card_event, card["board"], card["task_id"], card["home_sid"], item["event_id"],
+                f"kanban: {card['task_id']} \"{title}\" (board {card['board']}): {item['kind']}, and no chat is "
+                f"subscribed to the card (home {card['home_sid']})", item["reason"] or "(no reason given)")
+        except Exception as exc:  # health: allow BLE001 -- an inbox that did not take one event is asked again
+            logger.warning("kanban operator-home: %s of %s (event %s) not filed (%r); held for retry", item["kind"],
+                           card["task_id"], item["event_id"], exc)
+            owed.append(item)
+            continue
+        logger.log(logging.INFO if iid else logging.WARNING,
+                   "kanban operator-home: %s of %s (event %s) has no subscribed chat; agent inbox item %s",
+                   item["kind"], card["task_id"], item["event_id"], iid)
+    return owed
 
 
 def is_handback(actor_profile: Any, home_sid: Any) -> bool:
@@ -77,6 +129,24 @@ def render(card: dict, item: dict) -> str:
 
     text = " ".join(f"📌 Kanban {card['task_id']} — {card.get('title') or ''}: {describe(item)}".split())
     return text if len(text) <= LINE_MAX else text[:LINE_MAX - 1] + "…"
+
+
+async def settled(runner: Any, state: Any, key: str, card: dict, current: dict, now: float) -> bool:
+    """Whether these are the inbox events or the lines of an operator-homed card. Lines not any more, once the card has
+    a session for its home or the switch is off: then they take the owner path. What was not sent stays in ``card``."""
+    from gateway.kanban_owner_wake import TRIGGER_HOME_MOVED
+
+    if key.endswith(INBOX_KEY):
+        card["items"] = await to_inbox(card, current)
+        return True
+    if not key.endswith(LINE_KEY) or current.get("home_conversation_id") or not routes(card["home_sid"]):
+        return False
+    owed = await post_lines(runner, card, current, now)
+    for i in card["items"]:
+        if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
+            state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
+    card["items"] = owed
+    return True
 
 
 async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list[dict]:
