@@ -273,16 +273,25 @@ def test_a_verdict_on_every_open_prism_key_reaches_the_operator(sent_back, monke
 @pytest.mark.parametrize("found,expected", [
     ([(K1, THIS_PR, [A])], "review"),              # the comment itself cleared the PR's last open key
     ([(K1, THIS_PR, [M, B])], "review"),           # raised at an earlier commit of this PR
-    ([(K1, THIS_PR, [C])], "ready"),               # raised only at a head this PR no longer has
+    ([(K1, THIS_PR, [C])], "review"),              # raised before a rebase: that head is no longer on the PR
     ([(K1, OTHER_PR, [A])], "ready"),              # another PR's finding (Prism c2b1c05f7d53)
     ([(K1, (THIS_PR[0], 9), [A])], "ready"),       # another PR of the same repo
     ([], "ready"),                                 # no such finding
 ])
 def test_a_verdict_answers_only_a_finding_of_this_pr(sent_back, monkeypatch, found, expected):
-    """With no key left open, only a verdict on a finding of the card's own PR, at or before its head, answers."""
+    """With no key left open, only a verdict on a finding of the card's own PR answers."""
     _prism((), found, "ARM")
-    monkeypatch.setattr(nh, "_gh_json", lambda args: [{"sha": M}, {"sha": A}])   # pulls/670/commits
     card = _answer(sent_back, monkeypatch, f"prism-verdict: {K1} not-a-bug no caller")
+    assert card.status == expected
+    assert card.assignee == ("_review-hold" if expected == "review" else "builder")
+
+
+@pytest.mark.parametrize("keys,expected", [((K1,), "review"), ((K2,), "ready")])
+def test_a_verdict_on_a_finding_raised_before_a_rebase_is_a_handback(sent_back, monkeypatch, keys, expected):
+    """t_6654f479, the state of claude-pool 1117: the P1 is open at the rebased head, its index entry has only the
+    heads the force-push discarded. Another finding's verdict still leaves the open one unanswered."""
+    _prism((K1,), [(K1, THIS_PR, [B, C]), (K2, THIS_PR, [B])])
+    card = _answer(sent_back, monkeypatch, *(f"prism-verdict: {k} not-a-bug no caller" for k in keys))
     assert card.status == expected
     assert card.assignee == ("_review-hold" if expected == "review" else "builder")
 
