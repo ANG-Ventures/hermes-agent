@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -409,6 +410,13 @@ def test_every_command_registers_the_scope_it_runs_in_once(host):
         res = host.sh("set -u\n" + reg + 'echo "[${_vr_c-}${_vr_b-}${_vr_d-}${_vr_f-}]"')
         assert (res.stdout, res.stderr, res.returncode) == ("[]\n", "", 0)
     assert [p.name for p in host.registered()] == [f"{BOOT}_session-11.scope", f"{BOOT}_session-12.scope"]
+
+
+def test_the_register_line_is_what_the_worker_shell_reads_a_runs_temp_folder_from():
+    """t_7d23e208: hermes-home's scripts/fleet-worker-shell.sh matches this text in every command it is sent."""
+    reg = ssh_env._register_scope(ssh_env.run_control_scope(158977, "t_c5b5f1f8"))
+    found = re.search(r'_vr_d="\$HOME/\.hermes-run/scopes/run([0-9]{1,12})-t_([0-9a-f]{4,8})', reg)
+    assert found and found.groups() == ("158977", "c5b5f1f8")
 
 
 def test_the_register_names_the_scope_the_command_runs_in(host):

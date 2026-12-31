@@ -101,10 +101,10 @@ class TestClarifyChoiceViewConstruction:
             clarify_id="cidZ",
             allowed_user_ids=set(),
         )
-        # 78 chars + single-char ellipsis in the body, plus "1. " prefix.
+        # 78 chars + single-char ellipsis in the body, plus "A. " prefix.
         # Uses U+2026 (…) instead of "..." to fit the 80-char Discord cap.
         first_label = view.children[0].label
-        assert first_label.startswith("1. ")
+        assert first_label.startswith("A. ")
         assert first_label.endswith("\u2026")
         # Final label total <= 80 (Discord cap on button labels)
         assert len(first_label) <= 80
@@ -128,7 +128,7 @@ class TestClarifyChoiceViewConstruction:
         first_label = view.children[0].label
         assert first_label.endswith("\u2026")
         assert len(first_label) <= 80
-        body = first_label[len("1. "):].rstrip("\u2026")
+        body = first_label[len("A. "):].rstrip("\u2026")
         last_char = body[-1]
         assert last_char in {"-", ",", ".", ")", " "}, (
             f"Label cuts mid-word at {last_char!r}: {first_label!r}"
@@ -283,7 +283,7 @@ class TestDiscordSendClarify:
         # test_discord_lazy_install_views.py.)
         assert isinstance(kwargs["view"], _discord_adapter.ClarifyChoiceView)
         assert [(b.label, b.custom_id) for b in kwargs["view"].children] == [
-            ("1. red", "clarify:cidM:0"), ("2. green", "clarify:cidM:1"), ("3. blue", "clarify:cidM:2"),
+            ("A. red", "clarify:cidM:0"), ("B. green", "clarify:cidM:1"), ("C. blue", "clarify:cidM:2"),
             ("\u270f\ufe0f Other (type answer)", "clarify:cidM:other"), ("Skip", "clarify:cidM:skip")]
 
     @pytest.mark.asyncio
@@ -341,8 +341,22 @@ class TestDiscordSendClarify:
 
 
 @pytest.mark.asyncio
+async def test_a_multi_select_card_keeps_its_numbers():
+    from approval import clarify_gateway as cm
+
+    adapter = _make_adapter()
+    channel = MagicMock(send=AsyncMock(return_value=MagicMock(id=1)))
+    adapter._client.get_channel = MagicMock(return_value=channel)
+    cm.register("cidMu", "sk-Mu", "Which?", ["red", "x" * 60], multi_select=True)
+    await adapter.send_clarify("9001", "Which?", ["red", "x" * 60], "cidMu", "sk-Mu")
+    sent = channel.send.call_args.kwargs
+    assert sent["view"].children[0].label == "1. red" and "\n1. red\n2. xxx" in sent["content"]
+    cm.clear_session("sk-Mu")
+
+
+@pytest.mark.asyncio
 async def test_many_long_choices_fit_content_and_render_literally():
-    """A dozen long options (#78115): the numbered list lands in content within Discord's
+    """A dozen long options (#78115): the lettered list lands in content within Discord's
     2000-char cap, keeps a line for every button, and escapes markdown so each option reads as typed."""
     adapter = _make_adapter()
     channel = MagicMock()
@@ -358,9 +372,8 @@ async def test_many_long_choices_fit_content_and_render_literally():
     content = channel.send.call_args.kwargs["content"]
     assert len(content) <= 2000
     assert "Which plan?" in content
-    assert r"1. Option 1: refactor the \*auth\*" in content and " *auth* " not in content
-    listed = [ln for ln in content.splitlines() if ln[:1].isdigit()]
-    assert [ln.split(". ", 1)[0] for ln in listed] == [str(n) for n in range(1, 13)]
+    assert r"A. Option 1: refactor the \*auth\*" in content and " *auth* " not in content
+    assert [ln.split(". ", 1)[0] for ln in content.splitlines() if ". Option" in ln] == list("ABCDEFGHIJKL")
     # Options sharing a long opening still read differently once shortened (their ends survive).
     same_start = ["Refactor the auth module, keep exports stable and migrate callers " * 4 + f"then ship to {env}"
                   for env in ("staging", "canary", "prod", "nowhere")]
@@ -397,7 +410,7 @@ def test_only_the_question_line_is_marked(question, body):
 
 def test_a_long_question_leaves_room_for_the_line_under_it():
     body = card_body("word " * 1000, ["y" * 900, "z" * 900])
-    assert "[truncated]" in body and "1. y" in body and "2. z" in body
+    assert "[truncated]" in body and "A. y" in body and "B. z" in body
     assert len(small(body, "u" * 900)) <= 2000
 
 

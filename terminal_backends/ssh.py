@@ -164,7 +164,8 @@ def _register_scope(control_scope: str) -> str:
     with its scope. The release reads the run's peak from every scope named here (kanban_headroom). A host without
     scopes (macOS) registers nothing. Then it starts the scope's memory sampler, which does nothing if one runs:
     in its own session, so a kill of the command's process group leaves it, and exec'd, so its argv never holds
-    the command's text (a later ``pgrep -f``)."""
+    the command's text (a later ``pgrep -f``). hermes-home's ``fleet-worker-shell`` reads the ``_vr_d=`` part too: the
+    run's temp folder is named by it."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
         return ""
     return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
