@@ -285,15 +285,18 @@ def _cycle_at(c, tid, cid, at):
 
 def _review_block(c, tid):
     """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
-    the card's last status move, tells whether it stopped a review."""
+    the card's last status move, tells whether it stopped a review. A block whose event was pruned left only the
+    status move."""
     from hermes_cli import kanban_db as kb
 
     event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
                             'sendback', 'completed', 'reopened')
-    row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
-    if row is None or not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
+    kind, payload, run = c.execute('SELECT kind,payload,run_id FROM task_events WHERE id=?', (event,)).fetchone() or (None,) * 3
+    if kind in ('blocked', 'gave_up') and not kb._json_dict(payload).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
         return False
-    return (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
+    if kind != 'blocked':
+        return reviews._was_review(c, tid, "new_status='blocked' AND id<=?", sys.maxsize)
+    return (run is not None and kb._retry_status_for_run(c, tid, run) == 'review'
             or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
 
 

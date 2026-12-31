@@ -1232,3 +1232,36 @@ def test_undo_leaves_a_review_that_live_work_resumed(board, tmp_path):
     assert c.execute('SELECT 1 FROM review_assignments WHERE task_id=?', (tid,)).fetchone()
     assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
     assert kb.get_task(c, tid).assignee == 'worker'
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+def test_a_blocked_review_with_a_pruned_block_event_is_seeded(board, tmp_path, capsys, claimed):
+    """Prism 04919142f65a: only the status audit still shows that the block stopped a review."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, working = board
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.assign_task(c, working, 'worker') and kb.claim_task(c, working)   # blocked from work, not from review
+    if claimed:
+        assert kb.claim_review_task(c, tid)
+    for card in (tid, working):
+        assert kb.block_task(c, card, kind='needs_input', reason='x')
+    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert 'unblock them first: 0' in capsys.readouterr().out
+        assert [tuple(r) for r in c.execute('SELECT task_id,implementer,reviewer FROM review_cycles')] == [
+            (tid, 'worker', 'reviewer-a')]
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+    assert kb.unblock_task(c, working) and kb.get_task(c, working).status == 'ready'
+
+
+def test_a_sent_back_card_blocked_since_is_no_review(board):
+    c, _ = board
+    tid = _park(c, 'demoted')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    c.execute("UPDATE tasks SET status='blocked' WHERE id=?", (tid,))
+    c.execute("DELETE FROM task_events WHERE task_id=? AND kind!='review_requested'", (tid,))
+    assert rebuild('--open-cards', '--apply') == 0
+    assert not c.execute('SELECT 1 FROM review_cycles').fetchone()
