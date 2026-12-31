@@ -207,28 +207,25 @@ def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_
 
 def _row_authored(conn, profiles, task_id, candidates):
     from hermes_cli import kanban_db as kb, kanban_records_prs as prs
-    from hermes_cli.kanban_open_pr import recorded_pr_refs
     from hermes_cli.kanban_pr_gate import parse_pr_refs
 
     rows = prs.prs_for_card(task_id, open_only=False, conn=conn) if task_id else []
-    for key in candidates:
-        for ref in parse_pr_refs(key, default_repo=None):
-            rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False, conn=conn))
-    out = set()
+    asked = [prs._key(ref.repo, ref.number) for key in candidates for ref in parse_pr_refs(key, default_repo=None)]
+    for key in asked:
+        rows.extend(prs.cards_for_pr(*key, open_only=False, conn=conn))
+    # A run that handed the PR back is its author, whatever the card's link to it says now. Only a correction that calls
+    # the link a mistake takes that away.
+    mistakes = {(row.task_id, row.repo, row.number) for row in rows if row.end_reason == "mistake"}
+    out = {f"{repo}#{number}" for card, repo, number in prs.authored(conn, profiles, task_id, asked)
+           if (card, repo, number) not in mistakes}
     for row in rows:
-        # A transfer ends ownership, not authorship. Repeated handbacks do
-        # not replace the link's run id, so protect later authors as well.
-        if row.end_reason == "mistake":
+        # The runs of a card that has or had the PR are its authors too: a transfer ends ownership, not authorship, and a
+        # helper pushes without a hand-back. A link that an approval made, or that the rebuild may have made from one,
+        # says nothing about a push.
+        if row.end_reason == "mistake" or row.role == prs.WORKS_ON and row.source in ("stamp", "rebuilt"):
             continue
-        key = f"{row.repo}#{row.number}"
-        runs = [run for run in kb.list_runs(conn, row.task_id) if run.profile in profiles]
-        # A card that works on another card's PR pushes to it too, so its worker may not sign for it. Only a link that
-        # an approval made, or that the rebuild may have made from one, says nothing about a push: then a run must
-        # have handed the PR back. Any other source counts, also a correction whose earlier row is gone.
-        if row.role == prs.WORKS_ON and row.source in ("stamp", "rebuilt"):
-            runs = [run for run in runs if key in _pr_keys(recorded_pr_refs(run.metadata))]
-        if runs:
-            out.add(key)
+        if any(run.profile in profiles for run in kb.list_runs(conn, row.task_id)):
+            out.add(f"{row.repo}#{row.number}")
     return out
 
 

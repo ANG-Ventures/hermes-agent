@@ -225,6 +225,55 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
     record_handback(conn, task_id, metadata, run_id=run_id)
 
 
+def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
+    """``{PR: named as the run's own work}`` of a hand-back. A PR that is only survivor evidence has another author.
+    A run routed before ``own_prs`` names its PR in ``auto_routed_open_prs`` only, beside PRs its prose mentioned: as
+    ``recorded_pr_refs`` reads it, it may not sign for them, and none is called its own work."""
+    from hermes_cli.kanban_open_pr import _iter_strings, authored_pr_refs, extract_pr_refs
+
+    own = {_key(r.repo, r.number) for r in extract_pr_refs(*authored_pr_refs(metadata))}
+    routed = _iter_strings(metadata.get("auto_routed_open_prs")) if metadata and "own_prs" not in metadata else ()
+    return {key: key in own for key in sorted(own | {_key(r.repo, r.number) for r in extract_pr_refs(*routed, metadata=metadata)})}
+
+
+def record_authors(conn: sqlite3.Connection, run_id: Optional[int]) -> None:
+    """The PRs the run handed back, from its row as stored: call it after the write of the metadata."""
+    def rows() -> None:
+        from hermes_cli.kanban_db import _json_dict
+
+        run = conn.execute("SELECT task_id, profile, metadata FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+        if run is None:
+            return
+        conn.execute("DELETE FROM pr_authors WHERE run_id = ?", (run_id,))   # edited: the new hand-back is what counts
+        write_authors(conn, run_id, run[0], run[1], _json_dict(run[2]), source="handback", at=int(time.time()))
+    if run_id is not None:
+        rec.write(conn, "prs", rows)
+
+
+def write_authors(conn: sqlite3.Connection, run_id: int, task_id: str, profile: Optional[str], metadata: dict, *,
+                  source: str, at: int) -> None:
+    conn.executemany("INSERT OR IGNORE INTO pr_authors (run_id, repo, number, task_id, profile, own, source, created_at) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     [(run_id, *key, task_id, profile, own, source, at) for key, own in authors_of(metadata).items()])
+
+
+def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """The PRs the card's runs named as their own work, in the order of the runs."""
+    with rec._reading(task_id):
+        return [f"{r[0]}#{r[1]}" for r in conn.execute(
+            "SELECT repo, number FROM pr_authors WHERE task_id = ? AND own ORDER BY run_id, repo, number", (task_id,))]
+
+
+def authored(conn: sqlite3.Connection, profiles: list[str], task_id: Optional[str], prs: list[tuple[str, int]]) -> set:
+    """``(card, repo, number)`` of every PR that a run of one of ``profiles`` handed back, on the card or among ``prs``."""
+    asked = [("task_id = ?", (task_id,))] if task_id else []
+    asked += [("repo = ? AND number = ?", key) for key in prs]
+    with rec._reading(task_id or str(prs)):
+        return {tuple(r) for which, params in asked for r in conn.execute(
+            f"SELECT task_id, repo, number FROM pr_authors WHERE {which} AND profile IN ({', '.join('?' * len(profiles))})",
+            (*params, *profiles))}
+
+
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
     """An approval that names a fleet PR this board has no row for: the card works on it."""
     if "review_coverage:" not in body:

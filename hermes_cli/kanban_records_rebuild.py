@@ -19,9 +19,9 @@ from hermes_cli import kanban_records_close as close, kanban_records_decisions a
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
 from hermes_cli import kanban_records_reviews as reviews, kanban_records_schema as schema, kanban_sign_grants as grants
 
-_TABLES = ('card_prs', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
+_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
 # What records.prs, reviews and decisions read. The other tables belong to switches of their own.
-_MANDATORY_TABLES = ('card_prs', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions')
+_MANDATORY_TABLES = ('card_prs', 'pr_authors', 'review_cycles', 'review_assignments', 'pr_verdicts', 'decisions')
 _OPEN = "t.status NOT IN ('done','archived')"
 # Archiving a card that was never done leaves completed_at empty; the status audit has the time.
 _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
@@ -184,6 +184,7 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
+    yield from _delete(c, 'pr_authors', "source='rebuilt'")
     yield from _delete(c, f'{links}.pr_links', f"proof IN {state.REBUILT} AND id {noted('pr_links')[:-1]} AND was IS NULL)")
     for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
                                         'AND was IS NOT NULL').fetchall():
@@ -1001,6 +1002,17 @@ def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False, 
              machine=machine, verdict_proof=verdict_proof)
 
 
+def _authors(c, scope):
+    """Steps. Every run says itself what it handed back, so GitHub is not asked."""
+    from hermes_cli import kanban_db as kb
+
+    for run, tid, profile, said, at in c.execute(
+            'SELECT r.id,r.task_id,r.profile,r.metadata,coalesce(r.ended_at,r.started_at,0) FROM task_runs r '
+            f"JOIN tasks t ON t.id=r.task_id WHERE {scope} AND r.metadata IS NOT NULL").fetchall():
+        prs.write_authors(c, run, tid, profile, kb._json_dict(said), source='rebuilt', at=at)   # adds what is missing
+        yield
+
+
 def _fill(c, scope, states, copy, local, apply):
     """Owners first, in the order of the hand-backs over all cards: the first one implements an open PR."""
     from hermes_cli import kanban_db as kb
@@ -1054,6 +1066,7 @@ def _fill(c, scope, states, copy, local, apply):
             yield _supersede(c, tid)
         for item in own:
             yield _owner(c, states, copy, scope, item)
+        yield from _authors(c, scope)
         for tid in cards:
             yield from card(tid)
             yield

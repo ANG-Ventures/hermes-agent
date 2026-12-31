@@ -55,6 +55,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_impl ON card_prs(repo, number)
 CREATE INDEX IF NOT EXISTS idx_card_prs_pr ON card_prs(repo, number);
 CREATE INDEX IF NOT EXISTS idx_card_prs_task ON card_prs(task_id);
 
+-- Who worked on a PR: one row for each PR that a run's hand-back declared. card_prs says which card has the PR now.
+CREATE TABLE IF NOT EXISTS pr_authors (
+    run_id      INTEGER NOT NULL,
+    repo        TEXT NOT NULL,      -- lower case, as in card_prs
+    number      INTEGER NOT NULL,
+    task_id     TEXT NOT NULL,
+    profile     TEXT,               -- the run's
+    own         INTEGER NOT NULL,   -- 1: named as the run's own work (pr_url, own_prs); 0: under pr or pr_urls only
+    source      TEXT NOT NULL,      -- handback | rebuilt | imported
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, repo, number)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_task ON pr_authors(task_id);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_pr ON pr_authors(repo, number);
+
 CREATE TABLE IF NOT EXISTS review_cycles (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id      TEXT NOT NULL,
@@ -358,8 +373,8 @@ COLUMNS = (
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
-CARD_TABLES = ("card_prs", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
-               "task_waits", "task_attrs", "run_workers", "owed_wakes")
+CARD_TABLES = ("card_prs", "pr_authors", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions",
+               "pr_holds", "task_waits", "task_attrs", "run_workers", "owed_wakes")
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set:
@@ -573,6 +588,7 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
                  "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
+    conn.execute("UPDATE pr_authors SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
