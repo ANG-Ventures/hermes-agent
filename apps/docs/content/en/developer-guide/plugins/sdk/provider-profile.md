@@ -55,6 +55,7 @@ ProviderProfile(
     *,
     supports_streaming: bool | None = None,
     native_images_over_aux_vision: bool = False,
+    keyless_door: bool = False,
     unsupported_request_shapes: frozenset = frozenset(),
     owns_transcript: bool = False,
     codex_subscription_backend: bool = False,

@@ -562,8 +562,11 @@ A stacked child may also be opened against `main` with the parent named only on 
 **Record.** `pr_links` with `lands_after` and `superseded_by`. The intended base is `card_prs.base_ref`.
 
 **Writers.** `records pr-link` (base) and `records lands-after <pr> <pr>`; the kernel for a `stacked-on:` or `lands-after:` line that starts a comment line by the
-implementer or an operator. The line workers write, `stacked-on: <repo>#<parent>@<sha> <note>`, is about the card's PRs in the parent's repo. It is
-often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
+implementer or an operator. The line workers write, `stacked-on: <repo>#<parent>@<sha> <note>`, is about the card's PRs in the parent's repo. A number
+without a repo gives no new link once the card has PRs in more than one repo. It is
+often posted before the PR exists, so a card's earlier lines are read again when it is given a PR. That gives no live link to a parent GitHub
+reports closed unmerged. A parent can still close later: a reader asks GitHub for the parent of each live link. Merged: met. Open, unanswered or
+closed unmerged: the PR waits, and for a closed parent the reader reports it, since the branch may hold the parent's commits. Prose such as "depends on #12" in a handoff stops being a dependency. The handback refuses such prose
 in a PR body and names the verb, so a dependency is not lost silently.
 
 **Readers to convert.** `kanban-review-merge-pass.py`, `lib/landable.py`, `restack-onto-main.py`.

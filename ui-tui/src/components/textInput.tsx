@@ -1205,7 +1205,7 @@ export function TextInput({
         flushParentChange()
         self.current = true
         emittedValueRef.current = next
-        cbChange.current(next)
+        cbChange.current(next, ...(track ? [] : [true]))
         // A full Ink repaint just happened. Mark it so any fast-echo backspace
         // later in this IME recompose burst is suppressed (it would write
         // "\b \b" against a baseline Ink just invalidated, stranding the U+202F
@@ -1905,7 +1905,8 @@ interface TextInputProps {
   liveValueRef?: MutableRefObject<string>
   mask?: string
   mouseApiRef?: MutableRefObject<null | TextInputMouseApi>
-  onChange: (v: string) => void
+  /** `undone`: undo or redo put this value back, the user did not type it now. */
+  onChange: (v: string, undone?: boolean) => void
   onPaste?: (e: PasteEvent) => PasteInsert | Promise<PasteResult> | null
   onSubmit?: (v: string) => void
   placeholder?: string

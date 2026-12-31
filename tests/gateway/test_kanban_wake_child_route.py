@@ -141,15 +141,15 @@ def _lists(monkeypatch, **lanes):
     monkeypatch.setattr(model_registry, "catalog_for", lambda p, **_k: table.get(p, ()))
 
 
-_OPUS = ("claude-opus-5-5",)
-_DUET = ("duet", "opus-t", "fable-t", "sonnet-t")
+_OPUS_LIST = ("claude-opus-5-5",)
+_DUET_LIST = ("duet", "opus-t", "fable-t", "sonnet-t")
 
 
 @pytest.mark.parametrize("source", ["card", "session", "global"])
 def test_slot_the_parent_lane_does_not_list_runs_on_its_alias_lane(monkeypatch, source):
     """The 12-31 wakes: a claude-duet home, ``wake_child.model: opus``, ``opus: claude-alr/opus``."""
     _write_aliases(opus="claude-alr/opus")
-    _lists(monkeypatch, claude_duet=_DUET, claude_alr=_OPUS)
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
     route = wcr.resolve_route("opus", "claude-duet", source=source)
     assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-alr")
 
@@ -168,7 +168,7 @@ def test_slot_on_its_alias_lane_runs_while_the_list_cannot_be_read(monkeypatch):
 def test_alias_lane_never_overrides_a_listing_parent_or_wake_child_provider(monkeypatch):
     _write_aliases(opus="claude-alr/opus")
     assert wcr.resolve_route("opus", "claude-elr", source="card")["provider"] == "claude-elr"
-    _lists(monkeypatch, claude_duet=_DUET, claude_alr=_OPUS)
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
     with pytest.raises(wcr.Unusable, match="unknown: claude-opus-5-5 on claude-duet"):
         wcr.resolve_route("opus", "claude-alr", delegation_cfg=_cfg(provider="claude-duet"))
 
@@ -187,7 +187,7 @@ def test_slot_with_no_usable_configured_lane_stays_unusable(monkeypatch, aliases
 
 def test_alias_lane_only_applies_to_a_slot_and_keeps_the_filter_rule(monkeypatch):
     _write_aliases(opus="claude-alr/opus")
-    _lists(monkeypatch, claude_duet=_DUET, claude_alr=_OPUS)
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=_OPUS_LIST)
     with pytest.raises(wcr.Unusable, match="unknown"):   # a bare id names no slot
         wcr.resolve_route("claude-opus-5-5", "claude-duet", source="global")
     with pytest.raises(wcr.Unusable, match="routing filters"):
