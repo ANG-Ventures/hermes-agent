@@ -73,7 +73,7 @@ under `$HERMES_HOME/plugins/model-providers/` for a private plugin).
 | `build_api_kwargs_extras(**ctx)` | `(extra_body_additions, top_level_kwargs)` — Kimi puts reasoning_effort top-level, Qwen splits `enable_thinking`/`thinking_budget`. |
 | `supported_reasoning_efforts(model)` | Declared per-model reasoning-effort vocabulary for gateways that 400 on unknown levels (Ramp Router reads its live catalog). `None` = defer to transport defaults, `()` = model takes no reasoning params, tuple = clamp target. Must be cache-only — called on the request hot path. |
 | `reasoning_effort_overrides(model)` | Declared vendor mapping consulted before the nearest-weaker clamp (Kimi K3 `medium → high`). Read only with `supports_reasoning_effort`. |
-| `fetch_models(*, api_key)` | Live catalog fetch — default hits `{models_url or base_url}/models` with Bearer auth. Override for no-REST providers (Bedrock), OAuth catalogs (Anthropic), or public catalogs (OpenRouter). |
+| `fetch_models(*, api_key)` | Live catalog fetch — default hits `models_url`, else `{base_url}/models` (`{base_url}/v1/models` on an `anthropic_messages` profile), with Bearer auth. Override for no-REST providers (Bedrock), OAuth catalogs (Anthropic), or public catalogs (OpenRouter). |
 
 ### Reasoning effort is a capability flag, not a provider name
 

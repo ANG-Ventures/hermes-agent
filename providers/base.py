@@ -783,6 +783,10 @@ class ProviderProfile:
              at /api/v1)
           3. self.base_url + "/models"  (standard OpenAI-compat fallback)
 
+        On an ``anthropic_messages`` profile "/models" in 1 and 3 is "/v1/models" unless the base
+        already ends in "/v1": the Messages client posts to base_url + "/v1/messages", and a relay
+        mounted at ".../anthropic" answers 404 at ".../anthropic/models" (t_6fc2d7de).
+
         The default implementation sends Bearer auth when api_key is given
         and forwards self.default_headers. Override to customise auth, path,
         response shape, or to return None for providers with no REST catalog.
@@ -797,14 +801,20 @@ class ProviderProfile:
         custom_base = bool(caller_base) and (
             caller_base.rstrip("/") != (self.base_url or "").rstrip("/")
         )
+
+        def listing_url(base: str) -> str:
+            root = base.rstrip("/")
+            versioned = self.api_mode != "anthropic_messages" or root.endswith("/v1")
+            return root + ("/models" if versioned else "/v1/models")
+
         if custom_base:
-            url = caller_base.rstrip("/") + "/models"
+            url = listing_url(caller_base)
         else:
             url = (self.models_url or "").strip()
             if not url:
                 if not effective_base:
                     return None
-                url = effective_base.rstrip("/") + "/models"
+                url = listing_url(effective_base)
 
         import json
         import urllib.request
