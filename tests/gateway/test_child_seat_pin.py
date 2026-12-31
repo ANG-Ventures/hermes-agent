@@ -99,6 +99,10 @@ def test_a_chat_on_its_own_endpoint_is_on_no_seat_whatever_its_lane_is_called(mo
         runtime = {"provider": SEAT, "requested_provider": SEAT, "base_url": url, "api_mode": "anthropic_messages"}
         ran_on = wcr.cold_route(FABLE, runtime, None)[1]
         assert ran_on == ({"provider": moved_to} if moved_to else runtime)
+    # The seat lists Fable only and is held for it: neither says anything of the chat's own endpoint.
+    monkeypatch.setattr("hermes_cli.model_registry.catalog_for", lambda *_a, **_k: (FABLE,))
+    monkeypatch.setattr("hermes_cli.kanban_provider_health.seat_fable_reserved", lambda *_a: True)
+    assert wcr.cold_route(FABLE, runtime, None)[1] == runtime
 
 
 @pytest.mark.parametrize("filters", [{"provider_data_collection": "deny"}, {"providers_allowed": ["Anthropic"]}])
@@ -159,6 +163,25 @@ def test_a_failed_wake_child_posts_no_line_and_any_other_failed_child_does():
     _finish_a_failed_child(parent)
     assert [kw["status"] for kw in events] == ["failed", "failed"]   # both still reach the agents view
     assert [progress.renders_failure_notice(kw) for kw in events] == [False, True]
+
+
+def test_a_real_failed_childs_line_gives_the_reason_and_never_its_seat():
+    """Through the runner every delegate_task child uses: its event must carry the classified reason."""
+    from agent.subagents.spawn import _run_single_child
+    from tests.tools.test_delegate_output_schema import _StubChild, _StubParent
+
+    lines: list = []
+    parent = _StubParent()
+    parent.session_id = "home"
+    parent._delegate_spinner = SimpleNamespace(print_above=lines.append)
+    child = _StubChild([])
+    child.run_conversation = lambda **_kw: {"final_response": SEAT_COPY, "failed": True, "completed": False,
+                                            "error": SEAT_COPY, "failure_reason": "pin_refused", "messages": []}
+    child.tool_progress_callback = progress._build_child_progress_callback(0, "read the card", parent)
+    assert _run_single_child(0, "read the card", child, parent)["status"] == "failed"
+    (line,) = [text for text in lines if "Subagent failed" in text]
+    assert "pinned seat is keeping the rest of its week for Fable. Details: /agents." in line
+    assert not any(word in line for word in ("ALX", "sub#27", "/model", "smaller task"))
 
 
 def test_the_wake_line_gives_the_reason_in_plain_words(monkeypatch):

@@ -3513,8 +3513,6 @@ def _run_single_child(
             }
         )[:40]
 
-        _output_tail = _extract_output_tail(result, max_entries=8, max_chars=600)
-
         # Parent copy + live progress: scrub before anything is shortened (a cut can hide a secret's marker).
         summary = redact_summary(summary, isinstance(_output_schema, dict), False)
         entry = redact_child_result(entry, _output_schema, force=False)
@@ -3538,7 +3536,9 @@ def _run_single_child(
             "api_calls": int(api_calls) if isinstance(api_calls, (int, float)) else 0,
             "files_read": _files_read,
             "files_written": _files_written,
-            "output_tail": _output_tail,
+            "output_tail": _extract_output_tail(result, max_entries=8, max_chars=600),
+            # Without it the notice falls back to the child's own copy, which names its seat (t_afe3da49).
+            **({"failure_reason": entry["failure_reason"]} if entry.get("failure_reason") else {}),
         }
         if _cost_usd is not None:
             try:

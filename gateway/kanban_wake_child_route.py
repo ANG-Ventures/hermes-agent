@@ -426,9 +426,10 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list],
     elsewhere = lane != home_lane and on_another_endpoint(session_of(model, runtime), home_lane)
     if elsewhere:
         lane = home_lane
-    # Another vendor's lane is never asked for its model list: that can be a network read.
-    own = resolve(lane, model_id, resolve_aliases=False) if same_vendor else None
-    usable = own is not None and own.ok and (elsewhere or not _reserved(own))
+    # Another vendor's lane is never asked for its model list: that can be a network read. Nor is the seat asked
+    # for a chat on its own endpoint: its list says nothing of that endpoint.
+    own = resolve(lane, model_id, resolve_aliases=False) if same_vendor and not elsewhere else None
+    usable = (same_vendor and elsewhere) or (own is not None and own.ok and not _reserved(own))
     if not usable or lane != home_lane:
         try:
             _refuse_if_filtered(None, live_routing)
