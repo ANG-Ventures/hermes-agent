@@ -210,14 +210,6 @@ CASES = {
         ["apps/desktop/src/lib/tool-render-class.ts"],
         _lanes(python=True, frontend=True, desktop=True),
     ),
-    "desktop SSH marker programs → python + frontend": (
-        ["apps/desktop/electron/remote-update-marker-programs.ts"],
-        _lanes(python=True, frontend=True, desktop_updater=True, desktop=True),
-    ),
-    "desktop marker constants → python + frontend": (
-        ["apps/desktop/electron/update-marker-judge.ts"],
-        _lanes(python=True, frontend=True, e2e_desktop_update=True, desktop=True),
-    ),
     # The published CIMD document is asserted about by the Python suite, so a
     # lone edit there must not skip the lane that would catch a bad edit.
     "cimd document → python + site": (
@@ -315,6 +307,9 @@ CASES = {
     # tests-js/owner-reach-client-polls.test.ts compares it with the clients' timers.
     "owner reach request list → python + frontend": (
         ["gateway/owner_reach_requests.py"], _lanes(python=True, frontend=True, scan=True),
+    ),
+    "Hermes's SSH marker programs → python + frontend": (
+        ["hermes_cli/gateway_connections_ssh_programs.py"], _lanes(python=True, frontend=True, scan=True),
     ),
     # tests-js/desktop-build-cache-inputs.test.mjs checks the key owner against the Node graph.
     "desktop cache key owner → python + frontend": (

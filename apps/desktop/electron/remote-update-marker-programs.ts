@@ -14,7 +14,7 @@
  * as a PowerShell native argument, and PowerShell 5.1 does not escape them.
  *
  * Hermes ships the same Python in `hermes_cli/gateway_connections_ssh_programs.py`:
- * change both (`tests/hermes_cli/test_remote_marker_programs.py` compares them).
+ * change both (`tests-js/remote-marker-programs.test.mjs` compares them).
  */
 
 import { CREATE_TIME_TOLERANCE_S, OWN_CT_EPSILON_S, V1_MAX_AGE_S } from './update-marker-judge'
