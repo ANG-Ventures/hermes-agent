@@ -812,6 +812,90 @@ def test_a_post_the_journal_missed_is_not_a_copy_of_the_next_one(conn, monkeypat
     assert close.close_condition(tid).comment_id == second
 
 
+def _back_to(conn, snapshot):
+    """Restore the live board without its journal."""
+    with sqlite3.connect(snapshot) as copy:
+        copy.backup(conn)
+    copy.close()
+
+
+@pytest.mark.parametrize("first, again", [("comment", "comment"), ("set", "set")])
+def test_an_equal_event_of_a_lost_history_is_not_the_end_of_the_snapshot(
+        conn, monkeypatch, tmp_path, clock, first, again):
+    """Prism 139c874fa19c and 5b1cd543fcc7: card, kind, second, payload and comment id are all the same."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+
+    def write(what):
+        if what == "set":
+            assert _cli("records", "close", "set", other, "manual") == 0
+        else:
+            kb.add_comment(conn, other, "worker", "looks fine")
+
+    clock(10.5)
+    tid, other = (kb.create_task(conn, title=t, close_when="evidence: page loads") for t in ("one", "two"))
+    old = _snapshot(conn, tmp_path)
+    clock(0.5)
+    write(first)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    _back_to(conn, old)
+    with monkeypatch.context() as m:
+        if again == "set":
+            m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        write(again)
+    before = [close.close_condition(t) for t in (tid, other)]
+    assert before[0].state == "open"
+    _recover(conn, _snapshot(conn, tmp_path))
+    assert [close.close_condition(t) for t in (tid, other)] == before
+
+
+def test_a_renumbered_comment_does_not_hide_a_later_equal_post(conn, tmp_path, clock):
+    """Prism 6322b0c2df80: the line of the copy is in the snapshot's part of the journal, so replay skips it."""
+    clock(0.5)
+    tid, lost = kb.create_task(conn, title="live"), kb.create_task(conn, title="lost")
+    for n in range(3):
+        kb.add_comment(conn, lost, "worker", f"note {n}")
+    cid = kb.add_comment(conn, tid, "worker", "looks fine")
+    conn.execute("DELETE FROM task_comments WHERE task_id=?", (lost,))
+    conn.execute("UPDATE task_comments SET id=1 WHERE id=?", (cid,))   # as a replay before #2306 left it
+    clock(10.5)
+    kb.create_task(conn, title="later")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.5)
+    twin = kb.add_comment(conn, tid, "worker", "looks fine")
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [1, twin]
+
+
+def test_a_comment_whose_event_names_no_id_does_not_hide_a_later_equal_post(conn, monkeypatch, tmp_path, clock):
+    """Prism caef76f7ad38: the event of a send-back's review_coverage comment has only its author and length."""
+    clock(0.1)
+    tid = kb.create_task(conn, title="live")
+    with monkeypatch.context() as m:
+        m.setenv(journal.JOURNAL_DISABLED_ENV, "off")
+        first = kb.add_comment(conn, tid, "worker", "looks fine")
+    conn.execute("UPDATE task_events SET payload=json_remove(payload, '$.comment_id') WHERE kind='commented'")
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.7)
+    second = kb.add_comment(conn, tid, "worker", "looks fine")
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [first, second]
+
+
+def test_a_recovered_board_can_be_the_next_snapshot(conn, monkeypatch, tmp_path, clock):
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    clock(10.5)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    assert _cli("records", "close", "set", tid, "evidence: page loads") == 0
+    _recover(conn, snapshot)
+    snapshot = _snapshot(conn, tmp_path)
+    clock(0.5)
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before, events = close.close_condition(tid), _close_events(conn)
+    _recover(conn, snapshot)
+    assert (close.close_condition(tid), _close_events(conn)) == (before, events) and len(events) == 2
+
+
 def test_close_events_keep_their_order_when_the_clock_was_set_back(conn, monkeypatch, tmp_path, clock):
     """Prism 5c01f2bbce9e: the newest close event by id says which comments a close covers."""
     monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))

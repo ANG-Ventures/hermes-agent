@@ -64,6 +64,7 @@ KANBAN_PATH_PINS = ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB",
 # stays the real clock. Masked to presence only.
 VOLATILE_COLUMNS = {
     ("task_events", "boottime"),
+    ("task_events", "line_id"),   # random, one per event
     ("board_identity", "board_id"),   # random, one per board file
 }
 

@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import re
 import sqlite3
 import time
-from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
-from hermes_cli import kanban_close_on_guard as guard, kanban_journal
+from hermes_cli import kanban_close_on_guard as guard
 
 _CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
 _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
@@ -179,20 +177,6 @@ def _id(value: object) -> int | None:
     return value if type(value) is int and 1 <= value < 2**63 else None
 
 
-def _event(text: str | None) -> dict | None:
-    """The payload of an event row. None when it cannot be read."""
-    try:
-        payload = json.loads(text or "{}")
-    except (TypeError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _marked(payload: dict) -> dict:
-    """To compare events: with the mark that a recovery puts on some of those it brings back."""
-    return {**payload, "replayed": True}
-
-
 class Replay:
     """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A gate is ordered
     by comment id and a close event covers comments up to an id, so ids keep their meaning: a comment comes back under
@@ -205,56 +189,45 @@ class Replay:
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
                          if "seq" in self._columns else ())
-        self._newest, self._equal = self._newest_event()
-        self._places, self._end = [], -1   # of the lines equal to the newest event; of the snapshot's last line
-        self._own: set[int] = set()   # comments that have the id their journal line names
+        self._keeps_lines = bool(conn.execute(
+            "SELECT 1 FROM pragma_table_info('task_events') WHERE name='line_id'").fetchone())
+        closed = conn.execute("SELECT line_id FROM task_events WHERE kind=? OR id=(SELECT max(id) FROM task_events) "
+                              "ORDER BY id", (EVENT_KIND,)).fetchall() if self._keeps_lines else []
+        self._newest = closed[-1][0] if closed else None
+        self.had_events = {r[0] for r in closed}   # the close events, by line
+        self._posted = {(r[0], r[1]) for r in conn.execute(
+            "SELECT task_id, json_extract(payload, '$.comment_id') FROM task_events "
+            "WHERE kind='commented' AND json_valid(payload)")}
+        self._anchored, self._end = False, -1   # is the newest event's line in the file; where the snapshot ends
         last_id = 0
         for record in entries:
             last_id = max(last_id, self._named_id(record))
             self._look(record)
-        if self._places:   # an equal line behind those the snapshot has is a later event
-            self._end = max(self._end, sorted(self._places)[:self._equal][-1])
         if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
             conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
         self._rows: dict[str, dict] = {}
         self._dropped = 0
-        self._had_events = Counter((r[0], r[1], str(r[2]), _id(r[3])) for r in conn.execute(
-            "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
-            "FROM task_events WHERE kind=?", (EVENT_KIND,)))
-
-    def _newest_event(self) -> tuple[tuple, int]:
-        """The snapshot's newest event, and how many equal ones it has: two events of one second can be equal."""
-        row = self._conn.execute(
-            "SELECT task_id, kind, created_at, payload FROM task_events ORDER BY id DESC LIMIT 1").fetchone()
-        payload = _event(row[3]) if row else None
-        if payload is None:
-            return (), 0
-        rows = self._conn.execute(
-            "SELECT payload FROM task_events WHERE task_id IS ? AND kind=? AND created_at=?", tuple(row[:3]))
-        newest = _marked(payload)
-        return (*row[:3], newest), sum(_marked(_event(r[0]) or {}) == newest for r in rows)
 
     def _look(self, record: dict) -> None:
-        """Find where in the file the snapshot ends, and which comments kept their id."""
-        tid, kind, payload = record.get("task_id"), record.get("kind"), record.get("payload") or {}
-        if not isinstance(payload, dict):
-            return
-        if (tid, kind) == self._newest[:2] and _marked(payload) == self._newest[3] and (
-                self._newest[2] <= kanban_journal.stamp(record) < self._newest[2] + 1):
-            self._places.append(record.get("pos", -1))
-        elif kind == JOURNAL_KIND and isinstance(tid, str) and tid in self._had and payload.get("seq") == self._had[tid]:
+        """Find where in the file the snapshot ends."""
+        tid, payload = record.get("task_id"), record.get("payload")
+        newest = self._newest is not None and record.get("line_id") == self._newest
+        self._anchored |= newest
+        if newest or (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
+                      and tid in self._had and payload.get("seq") == self._had[tid]):
             self._end = max(self._end, record.get("pos", -1))
-        if kind == "comment_body" and (cid := _id(payload.get("comment_id"))):
-            row = self._conn.execute("SELECT task_id, body, created_at FROM task_comments WHERE id=?", (cid,)).fetchone()
-            if row and tuple(row) == (tid, payload.get("body"), payload.get("created_at") or row[2]):
-                self._own.add(cid)
 
     def after_snapshot(self, record: dict) -> bool:
         """Was the line written after the last one the snapshot has? By its place in the file, so a clock that was set
         back does not hide it. A write that a restore without the journal took away stands before the lines of what the
         board did next, so it stays away. No answer (False) when the snapshot's newest event has no line: the journal
-        was off, or something wrote past it, and then only the time is left to go by."""
-        return bool(self._places) and record.get("pos", -1) > self._end
+        was off, or an older build wrote it, and then only the time is left to go by."""
+        return self._anchored and record.get("pos", -1) > self._end
+
+    def line_id(self, record: dict) -> str | None:
+        """The ``line_id`` to restore an event with. None on a snapshot from before the column."""
+        value = record.get("line_id")
+        return value if self._keeps_lines and isinstance(value, str) else None
 
     @staticmethod
     def _named_id(record: dict) -> int:
@@ -271,27 +244,12 @@ class Replay:
         cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
-    def has_comment(self, payload: dict, equal: list[int]) -> bool:
+    def has_comment(self, tid: str | None, payload: dict, equal: list[int]) -> bool:
         """Is the comment on the board? ``equal``: the ids of the comments with its card, author, text and second. One
-        under an id that is not its own is the copy an earlier recovery renumbered, and stands for one line. One under
-        its own id, by its journal line or its event, is another post, unless this line's id is not free."""
-        if _id(payload.get("comment_id")) in equal:
-            return True
-        if copies := [cid for cid in equal if cid not in self._own and not self._posted(cid)]:
-            self._own.add(copies[0])
-            return True
-        return bool(equal) and self.comment_id(payload) is None
-
-    def _posted(self, cid: int) -> bool:
-        """Does an event of the card say that the comment was written under this id? One posted with the journal off has
-        no line. An event that a recovery brought back names the id from before it."""
-        events = [_event(r[0]) or {} for r in self._conn.execute(
-            "SELECT payload FROM task_events WHERE kind='commented' "
-            "AND task_id=(SELECT task_id FROM task_comments WHERE id=?)", (cid,))]
-        return any(e.get("comment_id") == cid and not e.get("replayed") for e in events)
-
-    def restored(self, cid: int) -> None:
-        self._own.add(cid)
+        under another id is this comment when the snapshot has the event of this post: an earlier recovery renumbered
+        it. Without that event it is another post, unless this line's id is not free."""
+        cid = _id(payload.get("comment_id"))
+        return bool(equal) and (cid in equal or (tid, cid) in self._posted or self.comment_id(payload) is None)
 
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:
@@ -305,18 +263,6 @@ class Replay:
     def _drop(self, tid: str | None, why: object) -> None:
         self._dropped += 1
         logging.getLogger(__name__).warning("journal replay: %s close condition dropped: %r", tid, why)
-
-    def had_event(self, tid: str, payload: dict, second: int) -> bool:
-        """One line for one event of the snapshot: two closes of a card in one second are two events."""
-        key = (tid, second, str(payload.get("action")), _id(payload.get("through_comment")))
-        self._had_events[key] -= 1
-        return self._had_events[key] >= 0
-
-    def passed(self, record: dict) -> None:
-        """A line that is not replayed. It stands for its event of the snapshot, so an equal later one is another."""
-        tid, payload = record.get("task_id"), record.get("payload")
-        if record.get("kind") == EVENT_KIND and isinstance(tid, str) and isinstance(payload, dict):
-            self.had_event(tid, payload, int(kanban_journal.stamp(record)))
 
     def finish(self) -> tuple[int, int]:
         """``(restored, dropped)``. A snapshot from before the table has no place for the rows. A fault of the file or

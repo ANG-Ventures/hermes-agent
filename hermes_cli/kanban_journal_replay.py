@@ -31,12 +31,14 @@ What replay restores, and what it deliberately does not:
 
 Which lines are replayed: those later than the snapshot's newest second, and those
 that stand in the file after the line of the snapshot's newest event, whatever
-the clock said when they were written.
+the clock said when they were written. The event and its line have the same random
+``line_id``.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
-body, created_at) match, or when they match a comment that an earlier recovery
-gave another id; a line without an id is matched on those four alone.
+body, created_at) match, or when they match under another id and the snapshot has
+the event of this post (an earlier recovery renumbered it); a line without an id is
+matched on those four alone.
 """
 
 from __future__ import annotations
@@ -133,6 +135,12 @@ def _event_payload(kind: str, payload: dict) -> dict:
     return {**payload, "replayed": True} if kind == "commented" else payload
 
 
+def _insert_event(conn: sqlite3.Connection, line_id: Optional[str], *row: object) -> None:
+    cols = ["task_id", "run_id", "kind", "payload", "created_at"] + ["line_id"] * bool(line_id)
+    conn.execute(f"INSERT INTO task_events ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                 [*row, line_id][:len(cols)])
+
+
 def replay_into(
     board: Optional[str],
     snapshot: Path,
@@ -179,7 +187,6 @@ def replay_into(
             result.entries_read += 1
             ts = kanban_journal.stamp(record)
             if ts <= watermark and (since is not None or not closes.after_snapshot(record)):
-                closes.passed(record)
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -224,7 +231,7 @@ def replay_into(
                     dupe_args.append(grant_id)
                 # An equal comment under another id is a second post, as long as this id is free.
                 comment_id = closes.comment_id(payload)
-                if closes.has_comment(payload, [r[0] for r in conn.execute(dupe_sql, dupe_args)]):
+                if closes.has_comment(task_id, payload, [r[0] for r in conn.execute(dupe_sql, dupe_args)]):
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -263,7 +270,6 @@ def replay_into(
                     + ", ".join("?" * len(cols)) + ")",
                     vals,
                 )
-                closes.restored(cur.lastrowid or 0)
                 if has_actors:  # a snapshot can predate the actor columns
                     from hermes_cli.kanban_actors import stamp_comment
 
@@ -323,7 +329,7 @@ def replay_into(
 
             payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
-            run_id = record.get("run_id")
+            run_id, line_id = record.get("run_id"), closes.line_id(record)
             if kind in ("placement", "allocation") and run_id is not None:
                 # One placement row per run, as ``_write_placement`` keeps it (t_4b313c15, Prism 12234d70b060):
                 # a full record replaces an ``unrecorded`` placeholder in place, any other prior record stands,
@@ -339,25 +345,17 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-                conn.execute(
-                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (task_id, run_id, kind, pl, int(ts)),
-                )
+                _insert_event(conn, line_id, task_id, run_id, kind, pl, int(ts))
                 result.events_restored += 1
                 continue
             dupe = conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone() if kind != kanban_records_close.EVENT_KIND else closes.had_event(task_id, payload, int(ts))
+            ).fetchone() if kind != kanban_records_close.EVENT_KIND or not line_id else line_id in closes.had_events
             if dupe:
                 continue
-            conn.execute(
-                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (task_id, record.get("run_id"), kind, pl, int(ts)),
-            )
+            _insert_event(conn, line_id, task_id, run_id, kind, pl, int(ts))
             result.events_restored += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()

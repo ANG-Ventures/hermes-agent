@@ -216,6 +216,7 @@ def append(
     run_id: Optional[int] = None,
     ts: Optional[float] = None,
     seq: Optional[int] = None,
+    line_id: Optional[str] = None,
     into: Optional[OpenJournal] = None,
 ) -> bool:
     """Append one mutation record. Returns True when it reached the disk (with ``into``: when ``into`` has the
@@ -229,6 +230,7 @@ def append(
     ``ts``: the clock reading the event row was stamped with. Replay matches rows by their second, so a
     second reading taken here could fall into the next one and restore the event twice.
     ``seq``: its place in the commit order, for a caller that took it under the lock and writes the line later.
+    ``line_id``: random, and also in the event row the line is for.
     """
     if disabled():
         return False
@@ -241,6 +243,7 @@ def append(
         "actor": actor,
         "run_id": run_id,
         "payload": payload if payload is not None else {},
+        **({"line_id": line_id} if line_id else {}),
     }
     try:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
