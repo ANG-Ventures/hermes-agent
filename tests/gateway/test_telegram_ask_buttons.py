@@ -109,6 +109,29 @@ async def test_each_question_is_its_own_message_and_a_tap_answers_that_question(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("questions, silent", [
+    ([_question()], [None]),
+    ([_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)], [None, True, True, True, True]),
+    # The typed one goes last, through the ordinary send, which "all" and ``notify`` make ping.
+    ([_question("Pay?", irreversible=True, prefix="1. "), _question("Q2?", prefix="2. ")], [None, True]),
+])
+async def test_only_the_first_message_of_a_form_pings(questions, silent):
+    adapter = _adapter()
+    adapter._notifications_mode = "all"
+    await _ask(adapter, *questions, metadata={"notify": True})
+    assert [post.get("disable_notification") for post in _posts(adapter)] == silent
+
+
+@pytest.mark.asyncio
+async def test_a_first_question_telegram_refused_leaves_the_ping_to_the_next():
+    adapter = _adapter()
+    sent = SimpleNamespace(message_id=9002, chat_id=42, message_thread_id=None)
+    adapter._bot.send_message = AsyncMock(side_effect=[RuntimeError("Bad Request"), sent, sent])
+    await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+    assert [post.get("disable_notification") for post in _posts(adapter)] == [None, None, True]
+
+
+@pytest.mark.asyncio
 async def test_a_tap_after_a_restart_answers_the_asking_session_once_and_is_recorded():
     asked = _adapter()
     await _ask(asked, _question(ref="1fa54486"))
