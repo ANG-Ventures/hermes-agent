@@ -1,0 +1,97 @@
+"""The model-options payload reads a profile's secrets and checks its plugin config once, however many providers exist.
+
+It did both per provider: on the default gateway ``GET /p/argus/api/model/options`` took 404 s (t_84b088a6). These
+tests count the reads through the real builder; none of them reads a clock.
+"""
+
+import contextvars
+import threading
+
+import pytest
+
+import providers
+from hermes_cli import secret_snapshot
+from hermes_cli.config import get_env_value_prefer_dotenv
+from hermes_cli.inventory import build_model_options_payload, load_picker_context
+from hermes_cli.shared_reads import shared_reads
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+_PLUGIN = """from providers import register_provider
+from providers.base import ProviderProfile
+register_provider(ProviderProfile(name="shared-reads-demo", base_url="http://127.0.0.1:9/v1"))
+"""
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    plugin = home / "plugins" / "model-providers" / "shared-reads-demo"
+    plugin.mkdir(parents=True)
+    (plugin / "__init__.py").write_text(_PLUGIN, encoding="utf-8")
+    (plugin / "plugin.yaml").write_text("name: shared-reads-demo\nkind: model-provider\n", encoding="utf-8")
+    (home / "config.yaml").write_text("model:\n  default: m\n  provider: deepseek\n", encoding="utf-8")
+    (home / ".env").write_text("DEEPSEEK_API_KEY=first-key-0123456789\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: {})
+    monkeypatch.setattr("hermes_cli.model_catalog.get_catalog", lambda **k: {})
+    monkeypatch.setattr("hermes_cli.models.provider_model_ids", lambda provider, **k: [f"{provider}-model"])
+    return home
+
+
+def _count(monkeypatch, module, name):
+    calls, real, me = [], getattr(module, name), threading.get_ident()
+
+    def counted(*args, **kwargs):
+        if threading.get_ident() == me:  # background refreshes read live, on their own threads
+            calls.append(args)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(module, name, counted)
+    return calls
+
+
+def test_model_options_reads_the_profile_once_not_once_per_provider(home, monkeypatch):
+    build_model_options_payload(load_picker_context(), include_unconfigured=True)  # the first plugin scan
+    assert providers.get_provider_profile("shared-reads-demo"), "the home needs a provider plugin: its config is stamped"
+    context = load_picker_context()
+    secrets = _count(monkeypatch, secret_snapshot, "current_profile_secret_snapshot")
+    stamps = _count(monkeypatch, providers, "_config_stamp")
+
+    payload = build_model_options_payload(context, include_unconfigured=True)
+
+    assert len(payload["providers"]) > 20, "too few providers to tell a fixed cost from a per-provider one"
+    assert any(row["slug"] == "deepseek" and row.get("authenticated") is not False for row in payload["providers"])
+    assert len(secrets) == 1
+    # A name no plugin provides still forces one check of its own per TTL (``_miss_recheck_due``).
+    assert len(stamps) < len(payload["providers"])
+
+
+def test_reads_are_live_outside_a_listing_and_in_threads_it_starts(home):
+    def key():
+        return get_env_value_prefer_dotenv("DEEPSEEK_API_KEY")
+
+    with shared_reads():
+        assert key() == "first-key-0123456789"
+        (home / ".env").write_text("DEEPSEEK_API_KEY=second-key-0123456789\n", encoding="utf-8")
+        with shared_reads():
+            assert key() == "first-key-0123456789"
+        seen = []
+        context = contextvars.copy_context()
+        worker = threading.Thread(target=lambda: seen.append(context.run(key)))
+        worker.start()
+        worker.join(30)
+        assert seen == ["second-key-0123456789"]
+    assert key() == "second-key-0123456789"
+
+
+def test_a_listing_never_answers_one_profile_from_another(home, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".env").write_text("DEEPSEEK_API_KEY=other-key-0123456789\n", encoding="utf-8")
+    with shared_reads():
+        assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "first-key-0123456789"
+        token = set_hermes_home_override(str(other))
+        try:
+            assert get_env_value_prefer_dotenv("DEEPSEEK_API_KEY") == "other-key-0123456789"
+        finally:
+            reset_hermes_home_override(token)
