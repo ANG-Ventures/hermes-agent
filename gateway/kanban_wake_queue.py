@@ -30,7 +30,6 @@ import logging
 import os
 import re
 import time
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -543,7 +542,7 @@ def start_check(runner: Any, claim: dict, state: Any, at_child: bool = False) ->
         told, whole = _card_now(claim, card, ev, snap)
         # The child answers with what the claim allowed, for the revision it was made for, and only for what it reads.
         keep = keep or not whole or (disp.row, snap["pr"], snap["head"]) != tuple(claim.get(k) for k in ("row", "pr", "head"))
-        home = {"card_now": told + (_REFUSED if keep and _refuses(claim) else "")}   # the parent is the claimed home's
+        home = {"card_now": told + (_REFUSED if keep and _refuses(claim, since, snap) else "")}   # the parent is the claimed home's
     if keep:
         return StartCheck("start", fields=home)   # the card moved: the old, stricter snapshot refuses a write on it
     return StartCheck("start", fields={
@@ -562,13 +561,12 @@ def _is_noise(event: Any) -> bool:
     return ah._moved_noise((event.actor_session_id, event.kind, json.dumps(event.payload), event.created_at), None)
 
 
-def _refuses(claim: dict) -> bool:
-    """The executor's own answer, now, to a write for ``claim`` as it stands."""
-    from gateway import kanban_boomerang_wake as ah
-    from hermes_cli import kanban_db as kb
-
-    with closing(ah._readonly(kb, claim.get("board"))) as conn:
-        return ah._moved(claim, kb, conn) is not None
+def _refuses(claim: dict, since: list, snap: dict) -> bool:
+    """The executor's rule (``_moved``) on the facts already read: it refuses a write for ``claim`` as it stands."""
+    skipped = "commented" if claim.get("row") == "own_repo_review_all_keys_answered" else None
+    pr = (claim.get("pr"), claim.get("head"))
+    return (snap["status"] != claim.get("status") or (any(pr) and (snap["pr"], snap["head"]) != pr)
+            or any(e.kind != skipped and not _is_noise(e) for e in since))
 
 
 def _card_now(claim: dict, card: Any, ev: Any, snap: dict) -> tuple[str, bool]:
