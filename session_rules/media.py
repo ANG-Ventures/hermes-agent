@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any, Callable
 
 
 _API_IMAGE_NAME = re.compile(r'api_[0-9a-f]{32}\.(png|jpg|gif|webp)')
@@ -76,6 +77,41 @@ def retirement_candidates_in_text(*texts) -> set:
     ``cache/pruned/<name>`` reference."""
     spill = SPILLOVER_SUBDIR + "/"
     return {ref.removeprefix(spill) for ref in archive_refs_in_text(*texts)}
+
+
+#: Stands in a copied message for the path of a file that went with the chat the message was copied from.
+FILE_GONE = '[file deleted with the original chat]'
+_KEPT_FILE_RE = re.compile(
+    r"spillover(?:/|\\+)(?P<spilled>[A-Za-z0-9_.-]+)|cache/pruned/(?P<pruned>[A-Za-z0-9_.-]+)"
+    r"|native-inputs(?:/|\\+)(?P<digest>[0-9a-f]{64})(?:/|\\+)[^\s/\\\"'\]|]+")
+_KEPT_FILE_MARKERS = (*ARCHIVE_POINTER_MARKERS, 'native-inputs')
+_NOT_IN_A_PATH = frozenset(' \t\r\n"\'`<>()[]|')
+
+
+def without_gone_files(content: Any, exists: Callable[[str], bool]) -> Any:
+    """*content* of a message with ``FILE_GONE`` for each path of an archive or a retained input that *exists* denies. It is
+    asked with the path below the profile home: ``cache/spillover/x.txt``, ``native-inputs/<sha256>``. Of a list of parts
+    only the texts change: an image part holds the bytes or an address of its own."""
+    if isinstance(content, list):
+        return [without_gone_files(part, exists) if isinstance(part, dict) else part for part in content]
+    if isinstance(content, dict):
+        return {**content, 'text': without_gone_files(content['text'], exists)} if isinstance(content.get('text'), str) else content
+    if not isinstance(content, str) or not any(marker in content for marker in _KEPT_FILE_MARKERS):
+        return content
+    kept, at = [], 0
+    for match in _KEPT_FILE_RE.finditer(content):
+        if match['digest']:
+            path = 'native-inputs/' + match['digest']
+        else:  # a full stop may end the sentence, not the name
+            path = f"{SPILLOVER_SUBDIR}/{match['spilled']}" if match['spilled'] else f"{PRUNED_SUBDIR}/{match['pruned']}"
+        if exists(path) or exists(path.rstrip('.')):
+            continue
+        start = match.start()
+        while start > at and content[start - 1] not in _NOT_IN_A_PATH:
+            start -= 1
+        kept += [content[at:start], FILE_GONE]
+        at = match.end()
+    return ''.join(kept) + content[at:]
 
 
 def spillover_names_in_text(*texts) -> set:

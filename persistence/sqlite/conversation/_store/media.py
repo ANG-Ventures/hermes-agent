@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 
 PREFIX = 'gateway.media.retired.v1.'
@@ -31,6 +32,21 @@ def archives_named(conn, where, value):
     for texts in conn.execute(f"SELECT content, api_content FROM messages WHERE {where} AND {SPILLOVER_SQL_FILTER}", (value,)):
         names |= retirement_candidates_in_text(*(text for text in texts if isinstance(text, str)))  # not a damaged row's bytes
     return names
+
+
+def drop_gone_files(message, home):
+    """For one message about to be copied from a chat that was deleted first: its files may be gone, and a copy names none
+    that is. *home* is the profile's. A file that is there stays: from the write on, the copy's message names it."""
+    from session_rules.media import without_gone_files
+
+    def exists(path):
+        if not path.startswith('native-inputs/'):
+            return (Path(home) / path).exists()
+        roots = (Path(home) / documents / path for documents in ('cache/documents', 'document_cache'))
+        return any(root.is_dir() and any(root.iterdir()) for root in roots)
+    for field in ('content', 'api_content'):
+        if message.get(field):
+            message[field] = without_gone_files(message[field], exists)
 
 
 def note_archives(conn, names):

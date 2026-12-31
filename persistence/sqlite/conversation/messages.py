@@ -56,7 +56,7 @@ from ._store.retirement import RETIRED_PREFIX, clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
 from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
-from ._store.stepped_create import parent_rows_kept
+from ._store.stepped_create import parent_files_kept
 from ._store.todo import get_latest_todo_result
 from ._store.tool_preview import get_display_message
 from ._store.transcript_paging import get_messages_page
@@ -380,8 +380,12 @@ class SQLiteMessageRepository:
         shared_index = {} if len(chunks) > 1 else None
         needs_seed = _needs_tail_seed(dicts) if len(chunks) > 1 else None
         try:
-            with _refusals(holder, session_id), parent_rows_kept(holder, session_id) if len(chunks) > 1 else nullcontext():
+            # Only a copy of another chat asks for chunks.
+            with _refusals(holder, session_id), (parent_files_kept(holder, session_id, self._store.scope.profile_dir)
+                                                 if chunk_rows is not None else nullcontext()) as before_chunk:
                 for idx_c, chunk in enumerate(chunks):  # one write transaction each
+                    if before_chunk is not None:
+                        before_chunk(chunk)
                     inserted = _append_chunk(holder,
                         session_id, chunk,
                         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,

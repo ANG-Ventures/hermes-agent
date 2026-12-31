@@ -45,16 +45,16 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
             # Compensation guard (#93959 review): if the title write fails AFTER the child committed, the caller
             # reports a failed seed and the first submit writes it again under the same id. Roll back just this
             # child so that retry is clean.
+            for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
+                row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
+            sync_flushed_message_markers(durable, rows)  # first: they are in, whatever fails below
             last_row_id = max((int(o.id) for o in copied.outcomes), default=0)
             if patch_cfg := getattr(persistence.sessions, "patch_model_config", None):
                 patch_cfg(new_key, {"_fork_after_row_id": last_row_id})
-            for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
-                row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
             if title_source == "user":
                 persistence.sessions.set_title(new_key, title)
             else:
                 persistence.sessions.set_auto_title(new_key, title, source=TitleSource(title_source))
-            sync_flushed_message_markers(durable, rows)
         except Exception as exc:
             from storage_errors import is_disk_full_error
             if compensate and not is_disk_full_error(exc):
@@ -93,6 +93,17 @@ def _seed_branch_row(record: dict, key: str, parent_session_id: str, history: li
     except Exception:
         logger.warning("seeded-branch persistence failed for %s; falling back to lazy row creation", key,
                        exc_info=True)
+        with contextlib.suppress(Exception):
+            _note_seed_kept(record, key)
+
+
+def _note_seed_kept(record: dict, key: str) -> None:
+    """The child stayed, whole, although a write after its copy failed (a full disk: it cannot be taken back). The first
+    prompt then copies no second seed, and writes the fork boundary."""
+    with _session_db(record) as db, _persistence_for(db) as persistence:  # ty: ignore[unresolved-reference]
+        if persistence is not None and (rows := persistence.messages.read_transcript(key)):
+            record["_fork_boundary_due"] = max(int(row.id) for row in rows)
+            record["_branch_seed_persisted"] = True
 
 
 def _seed_row(record: dict) -> None:
