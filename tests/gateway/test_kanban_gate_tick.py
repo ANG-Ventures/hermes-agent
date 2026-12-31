@@ -215,3 +215,14 @@ async def test_unreadable_load_fails_closed_only_where_the_sampler_exists(
     tick.band, tick.allowance = "admitting", (None, None)
     await _run_ticks(tick)
     assert tick.calls[0][1] == limit
+
+
+@pytest.mark.asyncio
+async def test_route_announcement_is_built_off_the_event_loop(tick, monkeypatch):
+    # t_105248c9: naming each spawn's route resolves its provider from files; a slow disk froze the gateway 30 s.
+    built_on = []
+    monkeypatch.setattr(watchers, "_format_spawn_routes",
+                        lambda *a, **kw: built_on.append(threading.get_ident()) or "routes=-")
+    tick.local_spawns = {"default": 1}
+    await _run_ticks(tick)
+    assert built_on and threading.get_ident() not in built_on
