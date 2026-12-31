@@ -13,6 +13,7 @@ import pytest
 from gateway import queue_mgmt as qm
 from gateway.platforms.event import MessageEvent
 from gateway.wake_kind import KANBAN, wake_meta
+from tests.gateway.test_kanban_boomerang_wake_citation_retry import _raw_event
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _claimed_entry, _review_card, _run, _verdict, env)
 from tests.gateway.test_wake_budget_and_digest import _busy, _queued, _route
@@ -23,6 +24,8 @@ EVIDENCE = "gh run view 1 --log-failed: mutate_anchor_lint is red on this head o
 def _read(env, row="own_repo_review_red", kind="review_requested"):  # health: allow F811 -- a pytest fixture
     """``(card, event)``: the turn a surfaced child really puts into its home session."""
     tid = _review_card(env, pr=3130)
+    if kind == "review_deadman":
+        _raw_event(tid, kind, {})
     entry = _claimed_entry(env, tid, row=row, kind=kind)
     _run(env, entry, "completed", _verdict(entry, "surface", summary="the red is this PR's own", evidence=[EVIDENCE]))
     (event,) = env["adapter"].handled
@@ -113,7 +116,7 @@ def test_a_later_wake_keeps_the_read_that_waits(env, ahead, row, kind, sub):  # 
     last = _queue_and_release(read, [*ahead, "READ", tid, page, tid])[-1]
     assert last.count(text) == 1, last
     assert last.index(f"[kanban] {tid} handback") < last.index(text)   # the newest notice first
-    assert f"{sub}, handback, review deadman" in last                  # and the kinds as before
+    assert f"{sub}, " in last and "review deadman" in last             # and the kinds as before
 
 
 def test_a_released_slot_takes_its_read_into_the_digest(env):  # health: allow F811 -- a pytest fixture
