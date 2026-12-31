@@ -84,6 +84,17 @@ def test_a_session_lane_without_opus_uses_the_configured_opus_lane(monkeypatch, 
     assert _cold_child(_runner(model, provider))[:2] == ("claude-alr", OPUS)
 
 
+def test_a_session_seat_reserved_for_fable_uses_the_configured_opus_lane(monkeypatch):
+    """t_a88e2722: the seat lists Opus and answers it 503 ``fable_reserved``."""
+    from hermes_cli import kanban_provider_health as ph
+
+    monkeypatch.setattr(ph, "seat_fable_reserved", lambda provider, _model: provider == "claude-btpr")
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
+    assert _cold_child(_runner())[:2] == ("claude-alr", OPUS)
+    monkeypatch.setattr(ph, "seat_fable_reserved", lambda *_a: True)   # the alias lane too
+    assert "fable_reserved" in _resolve(_runner())[0]._cold_refusal
+
+
 def test_warm_fork_of_the_same_fable_parent_still_starts_on_fable():
     live = _warm_parent()   # one completed turn on a Fable id
     parent, mode = _resolve(_runner(live=live))
