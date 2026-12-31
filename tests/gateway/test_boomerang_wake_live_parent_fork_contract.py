@@ -75,9 +75,9 @@ def test_a_wake_that_hits_the_parent_wait_bound_leaves_one_log_line(env, caplog)
 
 
 @pytest.mark.parametrize("turn", ["refused", "dead_lettered"])
-def test_bound_line_says_failed_when_the_wake_was_not_delivered(env, turn):
-    """t_71436b28: the plain line claims a delivery, so a turn still owed, or given up on before the line went
-    out, keeps the ``failed`` line."""
+def test_bound_line_says_failed_only_when_the_wake_was_given_up_on(env, turn):
+    """t_71436b28: the plain line claims a delivery, so neither case gets it. t_afe3da49: a turn given up on before
+    the line went out keeps the ``failed`` line; one still owed does not, because the wake is tried again."""
     tid = wd._card(env)
     wd._worker_close(tid)
     entry = wd._claimed_entry(env, tid)
@@ -104,4 +104,6 @@ def test_bound_line_says_failed_when_the_wake_was_not_delivered(env, turn):
         assert ah.PART_TURN in state.handbacks()[entry["delegation_id"]]["parts"]
     assert env["adapter"].handled == []
     lines = [s for s in env["adapter"].sent if "boomerang-wake" in s]
-    assert len(lines) == 1 and lines[0].startswith(f"⚠️ boomerang-wake failed {tid}: child failed: dispatch failed: live")
+    says = (f"⚠️ boomerang-wake failed {tid}: child failed: dispatch failed: live" if turn == "dead_lettered" else
+            f"boomerang-wake {tid}: no helper ran (this session was busy for 300 s); the wake is not handed over yet")
+    assert len(lines) == 1 and lines[0].startswith(says)

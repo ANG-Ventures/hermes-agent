@@ -201,6 +201,7 @@ def test_the_relay_seat_table_is_never_read_on_the_event_loop(monkeypatch, claud
     """``seat_fable_reserved`` does a blocking HTTP read. Through the real dispatcher, the cold swap
     (``_db_parent``) and an override (``_wake_route``) both make it on a worker thread."""
     from hermes_cli import kanban_provider_health as ph
+    from hermes_cli import model_switch
 
     on_loop = []
 
@@ -211,16 +212,19 @@ def test_the_relay_seat_table_is_never_read_on_the_event_loop(monkeypatch, claud
             on_loop.append(False)
         else:
             on_loop.append(True)
-        return {"fable_enforced_keys": ["sub-vps-27"]}
+        return {"fable_enforced_keys": []}
 
     class NeverKept(dict):   # every lookup reads, so no call site hides behind an earlier one's table
         def __setitem__(self, *_a):
             pass
 
+    # The table is read only for a one-seat lane: here the one the operator named for Opus.
     monkeypatch.setitem(CATALOG, "claude-alx-27", (OPUS, FABLE))
+    monkeypatch.setattr(model_switch, "_load_direct_aliases", lambda *_a: (
+        {"opus": model_switch.DirectAlias(model="opus", provider="claude-alx-27", base_url="")}, True))
     monkeypatch.setattr(ph, "_SEAT_TABLES", NeverKept())
     monkeypatch.setattr(ph, "_fetch", fetch)
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
-    children, _reasons = _dispatched(monkeypatch, _runner(provider="claude-alx-27"), card=card)
-    assert children and set(children) == {("claude-alr", OPUS)}
+    children, _reasons = _dispatched(monkeypatch, _runner(provider="claude-alx-26"), card=card)
+    assert children and set(children) == {("claude-alx-27", OPUS)}
     assert len(on_loop) >= (2 if card else 1) and not any(on_loop)

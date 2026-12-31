@@ -2598,7 +2598,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 delivery_parts.append(PART_LINE)
             continue
         ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
-                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+                                        turn_failure=failures.get(PART_TURN))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
             return sent
@@ -2967,6 +2967,7 @@ async def post_line(runner: Any, entry: dict, text: str) -> bool:
             err = str(getattr(res, "error", None) or res)
             failure["permanent"] = _permanent_send_error(err, getattr(res, "error_kind", None))
             raise RuntimeError(f"send not confirmed: {err}")
+        logger.info("kanban boomerang-wake: line for %s posted: %s", entry.get("task_id"), wake_queue.line_kind(text))
         return True
     except Exception as exc:
         failure["error"] = str(exc)[:300]
@@ -3402,9 +3403,8 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
-        if busy_s is not None:   # t_71436b28: posted instead once the turn part is accepted (_deliver_one)
-            handback[1]["delivered_line"] = (f"boomerang-wake {entry['task_id']}: no helper ran (this session was busy "
-                                             f"for {busy_s:.0f} s); {wake_queue.HANDED_OVER} here instead")
+        if busy_s is not None:
+            handback[1].update(wake_queue.busy_lines(entry["task_id"], busy_s))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
@@ -3468,7 +3468,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     runs an operator override off it, and never the parent's own model."""
     from run_agent import AIAgent
     from gateway.channel_pin import fallback_chain_for_source
-    from gateway.kanban_wake_child_route import NoColdLane, cold_route
+    from gateway.kanban_wake_child_route import NoColdLane, cold_route, session_of, wake_lane
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
     # Fail closed on an unreadable provider_routing: building the parent anyway would send the
@@ -3481,7 +3481,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
-    home_provider, refusal = runtime.get("provider"), None
+    home_route, refusal = (wake_lane(session_of(model, runtime)), model), None   # the lane an override is read against, its model
     chain = fallback_chain_for_source(runner, home.origin, home.session_key)
     try:
         model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
@@ -3496,7 +3496,7 @@ def _db_parent(runner: Any, home: Any) -> Any:
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
-    agent._wake_home_provider = home_provider   # the lane an override's bare model is read against
+    agent._wake_home_provider, agent._wake_home_model = home_route  # ty: ignore[missing-attribute]
     agent._cold_refusal = refusal
     return agent
 
@@ -3649,7 +3649,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
 
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
-    from gateway.kanban_wake_child_route import delegate_kwargs, ran_on, route_name
+    from gateway.kanban_wake_child_route import child_text, delegate_kwargs, ran_on, route_name
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
@@ -3700,7 +3700,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
         # t_c4e82186: the provider's safety filter refused the child; nothing here rewords
         # it or falls back on its own, and the owner line must say what was lost.
         return "refused", str(res.get("summary") or res.get("error") or "")
-    return str(res.get("status") or "failed"), str(res.get("summary") or res.get("error") or "")
+    return str(res.get("status") or "failed"), child_text(res)
 
 
 def _refused_reason(entry: dict, status: str) -> str:
@@ -4034,7 +4034,7 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     out: dict = {}
     notes = []
     label = _wcr.shown(entry["wake_model"]) if entry.get("wake_model") else "config"
-    lane = getattr(parent, "_wake_home_provider", None) or getattr(parent, "provider", None)
+    lane = getattr(parent, "_wake_home_provider", None) or _wcr.wake_lane(parent)
     bad = None
     try:
         value, source = _wcr.requested(entry.get("wake_model"), sids)

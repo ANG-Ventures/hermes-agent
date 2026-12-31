@@ -51,6 +51,49 @@ def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(en
     assert len(env["dispatched"]) == 1
 
 
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_wake_of_a_busy_session_never_says_failed_and_its_line_is_logged(env, caplog, refused):
+    """t_afe3da49: a handover refused once is tried again, so "boomerang-wake failed" was false; and a line that was
+    posted left no trace in the log (12-31: which of the two went out could not be told from it)."""
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid)
+    env["adapter"].fail_turns = int(refused)
+
+    async def busy(*_args, **_kw):
+        raise ah.ParentStillBusy(300.0)
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", busy)
+    with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
+        asyncio.run(boom._REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    line = (f"boomerang-wake {tid}: no helper ran (this session was busy for 300 s); "
+            + ("the wake is not handed over yet" if refused else f"{wq.HANDED_OVER} here instead; whether a turn ran "
+                                                                 "on it is not known"))
+    assert env["adapter"].sent == [line]
+    assert (f"kanban boomerang-wake: line for {tid} posted: 'boomerang-wake', wake handed over: "
+            + ("not said" if refused else "yes")) in caplog.messages
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]   # the wake carried on either way
+
+
+@pytest.mark.parametrize("why", ["ended", "permanent", "busy"])
+def test_a_busy_sessions_line_says_failed_once_the_wake_can_no_longer_be_handed_over(env, why):
+    """The line goes out in the same pass that learns the turn has nowhere to land."""
+    tid = boom._card(env)
+    row = {"task_id": tid, "board": None, "route": {"platform": "discord", "chat_id": "c1"}, "parts": ["turn", "line"],
+           "home_sid": "gone", "turn": "wake", "action": "land", "created_at": time.time(),
+           "line": f"⚠️ boomerang-wake failed {tid}: busy", **wq.busy_lines(tid, 300.0)}
+
+    async def refuse(*_args):
+        ah._SEND_FAILURE.get({}).update(error="no", permanent=why == "permanent")
+        return False
+
+    env["monkeypatch"].setattr(ah, "resurface", refuse)
+    env["monkeypatch"].setattr(ah, "_ended_home", lambda *_a: {"end_reason": "closed"} if why == "ended" else None)
+    asyncio.run(ah._deliver_one(env["runner"], ah.BoomerangWakeState(), "del-1", row, backoff=True))
+    assert env["adapter"].sent == [row["owed_line"] if why == "busy" else row["line"]]
+
+
 @pytest.mark.parametrize("reason, delivered, line", [
     ("gateway restart, retry spent", True,
      "boomerang-wake {tid}: helper cut by a gateway restart (retry spent); " + boom.HANDED_OVER),
@@ -217,7 +260,7 @@ def test_no_line_of_an_accepted_wake_says_delivered(monkeypatch, row, home, late
     post = AsyncMock(return_value=True)
     monkeypatch.setattr(ah, "post_line", post)
     handback = {"task_id": "t_1", "delegation_id": "d", **ROWS[row]}
-    assert asyncio.run(wq.send_part(None, None, handback, ah.PART_LINE, {}, handled=False, arrived=True, turn_failed=False))
+    assert asyncio.run(wq.send_part(None, None, handback, ah.PART_LINE, {}, handled=False, arrived=True, turn_failure=None))
     text = post.await_args.args[2]
     assert "delivered" not in text.lower()
     assert "the wake was handed over" in text and "; whether a turn ran on it is not known" in text
@@ -264,7 +307,7 @@ def test_a_read_that_never_returns_keeps_one_thread_and_no_later_line_waits_for_
         for _ in range(5):
             began = time.monotonic()
             await wq.send_part(None, None, {"task_id": "t_1", "delegation_id": "d", **ROWS["cut"]}, ah.PART_LINE, {},
-                               handled=False, arrived=True, turn_failed=False)
+                               handled=False, arrived=True, turn_failure=None)
             waits.append(time.monotonic() - began)
 
     monkeypatch.setattr(wq, "_route_is_home", hangs)
@@ -299,7 +342,7 @@ def test_twenty_lines_at_once_share_one_read_that_never_returns(monkeypatch):
         began = time.monotonic()
         await asyncio.gather(*(wq.send_part(
             None, None, {"task_id": f"t_{n}", "delegation_id": "d", **wq.lost_lines(f"t_{n}", "timeout")}, ah.PART_LINE, {},
-            handled=False, arrived=True, turn_failed=False) for n in range(20)))
+            handled=False, arrived=True, turn_failure=None) for n in range(20)))
         return time.monotonic() - began
 
     monkeypatch.setattr(wq, "_route_is_home", hangs)
