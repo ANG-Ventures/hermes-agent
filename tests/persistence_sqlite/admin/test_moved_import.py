@@ -107,6 +107,20 @@ def test_a_chat_written_to_meanwhile_keeps_what_was_written_and_the_import_is_re
     assert home.bring() == "replaced" and _texts(home) == HERON
 
 
+@pytest.mark.parametrize("write, read", [
+    (lambda store: store.sessions.set_title("chat", "my name for it"), lambda row: row["session"]["title"] == "my name for it"),
+    (lambda store: seed_usage(store, "chat", model="mine", input_tokens=3), lambda row: [use["model"] for use in row["usage"]] == ["mine"]),
+], ids=["title", "usage"])
+def test_a_name_or_usage_written_meanwhile_is_not_overwritten(home, write, read):
+    _stay(home)
+    once = iter([True])
+    home.between(lambda _s: [write(home.store) for _ in once])
+    with pytest.raises(Conflict):
+        home.bring()
+    assert read(home.admin.export_session_for_move("chat")) and _texts(home) == BITTERN
+    _assert_whole(home)
+
+
 def test_a_chat_deleted_meanwhile_does_not_come_back(home, tmp_path):
     _stay(home)
     home.between(lambda _s: home.store.sessions.delete("chat", media_root=str(tmp_path / "media")))

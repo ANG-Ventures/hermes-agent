@@ -36,6 +36,15 @@ logger = logging.getLogger("hermes_state")
 Outcome = Literal["present", "imported", "replaced"]
 
 
+def _state(conn, session_id: str) -> tuple:
+    """All that a replacement overwrites: the messages (by ``_stamp``), the session's row and its usage. Empty: no such session."""
+    if not (stamp := _stamp(conn, session_id)):
+        return ()
+    row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+    usage = conn.execute("SELECT * FROM session_model_usage WHERE session_id=? ORDER BY rowid", (session_id,)).fetchall()
+    return stamp, tuple(row), tuple(map(tuple, usage))
+
+
 class _Import:
     """One session on its way in: how many of its messages are written, and how the session here looked at the start."""
 
@@ -50,7 +59,7 @@ class _Import:
     def step(self, conn) -> tuple[int, tuple, Optional[Outcome]]:
         """Write messages for ``STEP_S`` seconds, and the session after the last one -> what the commit makes true."""
         deadline = time.monotonic() + STEP_S
-        here = _stamp(conn, self.session_id)
+        here = _state(conn, self.session_id)
         if here and not self.replace:
             return self.written, here, "present"
         if self.before is not None and here != self.before:
