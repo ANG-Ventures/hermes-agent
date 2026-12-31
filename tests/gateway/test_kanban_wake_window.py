@@ -364,6 +364,17 @@ async def test_a_combined_wake_says_all_it_says_alone(rig):
 
 
 @pytest.mark.asyncio
+async def test_a_deadman_page_behind_another_wake_of_its_card_keeps_its_text(rig):
+    """Prism dbf3cea496dc: the busy queue drops a repeated page's text; here no other turn carries it."""
+    _window(min_wait=120, max_wait=600)
+    await rig.wake("t_aaaaaaa1", "handed off for review", sub="review", kinds=("review_requested",))
+    await rig.wake("t_aaaaaaa1", "Escalate PR #42 to the operator now", sub="deadman-failsafe",
+                   meta={"wake_name": "kanban review deadman"})
+    (text,) = await rig.at(120)
+    assert "Escalate PR #42 to the operator now" in text and "handed off for review" in text
+
+
+@pytest.mark.asyncio
 async def test_a_line_its_producer_built_leads_and_the_whole_text_follows(rig):
     _window(min_wait=120, max_wait=600)
     await rig.wake("t_aaaaaaa1", "Card one. Reason: held. Rebase it first.", meta={DIGEST_LINE_KEY: "o/r#7: held."})
@@ -611,6 +622,9 @@ async def test_a_damaged_file_is_kept_beside_the_new_one(rig):
     assert _on_disk() == ([], ["t_aaaaaaa1 news"])
     (kept,) = path.parent.glob("*.damaged-*")
     assert kept.read_text() == '{"pending": {"a"'
+    path.write_text("[")                                              # again, in the same second
+    defer.PendingWakes(path)
+    assert sorted(p.read_text() for p in path.parent.glob("*.damaged-*")) == ["[", '{"pending": {"a"']
 
 
 @pytest.mark.asyncio

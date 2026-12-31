@@ -186,8 +186,8 @@ class PendingWakes:
             return {}
         except ValueError:
             pass
-        # No later read can help a damaged file. It is kept beside the new one.
-        aside = self.path.with_name(f"{self.path.name}.damaged-{int(time.time())}")
+        # No later read can help a damaged file. It is kept beside the new one, and beside an earlier damaged one.
+        aside = self.path.with_name(f"{self.path.name}.damaged-{time.time_ns()}")
         os.replace(self.path, aside)
         logger.error("kanban wake deferred: state %s is damaged; kept as %s", self.path, aside.name)
         return {}
