@@ -9105,7 +9105,7 @@ class GatewayRunner(
         store = getattr(self, "_auto_resume_attempt_store", None)
         if store is None:
             from gateway.auto_resume import AutoResumeAttemptStore
-            store = AutoResumeAttemptStore(_state_home() / "state" / "auto_resume_attempts.json")
+            store = AutoResumeAttemptStore(_hermes_home / "state" / "auto_resume_attempts.json")  # the home its boot reads
             self._auto_resume_attempt_store = store
         return store
 
