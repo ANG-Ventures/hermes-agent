@@ -92,11 +92,8 @@ class RunnerParent:
     def request_stop(self, *_signal_args) -> None:
         self._stopping = True
 
-    def _drain_announced(self) -> bool:
-        runner = self.current
-        if runner is None:
-            time.sleep(_POLL_S)
-            return False
+    @staticmethod
+    def _drain_announced(runner: _Runner) -> bool:
         ready, _, _ = select.select([runner.fd], [], [], _POLL_S)
         return bool(ready) and os.read(runner.fd, 1) == b"d"
 
@@ -116,7 +113,9 @@ class RunnerParent:
                 except OSError as exc:
                     _say(f"runner start failed: {exc}")
                     code, start_at = 1, time.monotonic() + RESPAWN_S
-            if self._drain_announced():
+            if self.current is None:
+                time.sleep(_POLL_S)
+            elif self._drain_announced(self.current):
                 self.draining.append(self.current)
                 self.current, start_at = None, 0.0
             self._reap_draining()

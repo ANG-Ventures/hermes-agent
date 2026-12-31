@@ -10,7 +10,7 @@ import pytest
 
 from cron import lanes
 from tests.cron.test_cron_script_runner import (  # noqa: F401 - fixtures
-    HARNESS, REPO_ROOT, _child_env, _clear_scheduler_shutdown, _hb, _job, _rows, _script, _wait_for,
+    HARNESS, REPO_ROOT, _child_env, _clear_scheduler_shutdown, _cli_rc, _hb, _job, _rows, _script, _wait_for,
     procs, root)
 from hermes_cli import cron_runner_parent
 from hermes_cli.cron_runner_parent import RunnerParent
@@ -28,7 +28,8 @@ sys.exit(parent.run())
 
 @pytest.mark.slow_test(180, reason="real runner subprocesses")
 @pytest.mark.parametrize("end", [signal.SIGTERM, signal.SIGKILL])
-def test_the_next_runner_owns_the_lane_while_the_old_one_finishes_its_script(root, tmp_path, procs, end):  # noqa: F811
+def test_the_next_runner_owns_the_lane_while_the_old_one_finishes_its_script(
+        root, tmp_path, procs, end):  # health: allow F811 -- pytest fixtures
     release, skew, log = tmp_path / "release", tmp_path / "skew", tmp_path / "runner.log"
     _script(root, "long.sh", f"while [ ! -e {release} ]; do sleep 0.1; done")
     _script(root, "quick.sh", "true")
@@ -71,6 +72,16 @@ def test_the_next_runner_owns_the_lane_while_the_old_one_finishes_its_script(roo
     assert parent.wait(40) == (0 if end == signal.SIGTERM else -signal.SIGKILL)
     _wait_for(lambda: not lanes.runner_pid_alive(new, pid_start), 40, what="the runner's exit")
     assert "reason=unrecorded" not in log.read_text(encoding="utf-8")
+
+
+def test_cron_runner_starts_the_parent(monkeypatch):
+    import hermes_cli.main as cli_main
+
+    called = []
+    monkeypatch.setattr(cron_runner_parent, "main", lambda: called.append(True) or 0)
+    monkeypatch.delenv(cron_runner_parent.LINK_ENV, raising=False)
+    monkeypatch.setattr(sys, "argv", ["hermes", "cron", "runner"])
+    assert _cli_rc(cli_main) in (0, None) and called == [True]
 
 
 def _fake(tmp_path, *bodies):

@@ -124,7 +124,7 @@ def note_exit(reason: str, code) -> None:
         except (OSError, ValueError):
             record = None
         if not isinstance(record, dict) or record.get("pid") != os.getpid():
-            if record and lanes.runner_pid_alive(record.get("pid"), record.get("pid_start")):
+            if isinstance(record, dict) and lanes.runner_pid_alive(record.get("pid"), record.get("pid_start")):
                 return  # the next runner's record: a drained runner must not close it
             record = {"pid": os.getpid(), "started_at": None}
         record["exit"] = {"at": _now_iso(), "reason": reason, "code": code}
