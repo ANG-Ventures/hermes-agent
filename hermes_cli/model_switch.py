@@ -1500,6 +1500,7 @@ class _Switch:
     # most likely a mistyped/unconfigured provider. Remembered so the switch is refused after
     # validation (``_refuse_unknown_slash_prefix``) instead of persisting ``<current>/X/model``.
     unknown_slash_prefix: str = ""
+    typed_colon_id: str = ""  # step c's input (``qwen:7b``), restored when the server lists only that
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1605,13 +1606,10 @@ def _convert_vendor_colon_slug(st: _Switch) -> None:
     cur_norm = str(st.current_provider).strip().lower()
     if colon_pos <= 0 or "/" in raw_input or cur_norm.startswith("custom") or cur_norm == "ollama":
         return
-    left = raw_input[:colon_pos].strip().lower()
-    right = raw_input[colon_pos + 1:].strip()
-    if not left or not right:
+    left, right = raw_input[:colon_pos].strip().lower(), raw_input[colon_pos + 1:].strip()
+    if not left or not right or not (is_aggregator(st.current_provider) or _names_known_provider(left, st)):
         return
-    if not is_aggregator(st.current_provider) and not _names_known_provider(left, st):
-        return
-    st.new_model = f"{left}/{right}"
+    st.new_model, st.typed_colon_id = f"{left}/{right}", raw_input.strip()
     logger.debug("Converted vendor:model '%s' to slug '%s'", raw_input, st.new_model)
 
 
@@ -1947,6 +1945,7 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
     """COMMON PATH part 2: normalize the model name for the target provider, validate it, and
     accept config-declared models the remote catalog lacks."""
     from hermes_cli.models_local import _get_ollama_request_headers
+    from hermes_cli.models_validate import verdict_or_typed
     from hermes_cli import models as _models_facade  # validate_requested_model is a patch seam there
     st.new_model = _resolve_named_custom_model_id(st.new_model, st.target_provider, st.custom_providers)
     # A slot (``sol``, e.g. from ``sol: cpa/sol``) is stored as the slot, unnormalized (the
@@ -1989,9 +1988,10 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         if not st.probe_catalog:
             # Re-resolution of an already-accepted route: no live probe.
             raise _SkipCatalogProbe
-        validation = _models_facade._validate_requested_model_seam()(
-            probe_id, validate_as, api_key=st.api_key, base_url=st.base_url,
-            api_mode=st.api_mode or None, headers=headers)
+        validation, as_typed = verdict_or_typed(lambda model_id: _models_facade._validate_requested_model_seam()(
+            model_id, validate_as, api_key=st.api_key, base_url=st.base_url,
+            api_mode=st.api_mode or None, headers=headers), probe_id, "" if st.provider_changed else st.typed_colon_id)
+        st.new_model = as_typed or st.new_model
     except _SkipCatalogProbe:
         validation = {"accepted": True, "persist": True, "recognized": False, "message": None}
     except Exception as e:
