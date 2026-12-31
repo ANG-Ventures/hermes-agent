@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import copy
 import logging
+import mimetypes
 import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_provider_health as health
 from hermes_cli.kanban_tick_steps import route_memo
@@ -68,8 +69,10 @@ def credit(lane: Optional[dict], chat: Optional[dict], min_lapse: float, now: fl
         return None
     if not chat or chat.get("ok") is not True or chat.get("killed") is not False:
         return None
-    lapsing = _number((lane.get("lapsing") or {}).get("h24"))
-    seats = _number(lane.get("seatsUsable"))
+    view, models = lane.get("lapsing"), chat.get("models")
+    if not isinstance(view, dict) or not isinstance(models, list):
+        return None
+    lapsing, seats = _number(view.get("h24")), _number(lane.get("seatsUsable"))
     try:
         ends = datetime.fromisoformat(lane["switchOff"]).timestamp()
     except (KeyError, TypeError, ValueError):
@@ -77,26 +80,37 @@ def credit(lane: Optional[dict], chat: Optional[dict], min_lapse: float, now: fl
     if lapsing is None or seats is None or lapsing < min_lapse or now >= ends:
         return None
     cap = min(max(1, int(lapsing // USD_PER_CARD)), int(seats // 2))
-    return Credit(lapsing, cap, frozenset(chat.get("models") or ()))
+    return Credit(lapsing, cap, frozenset(m for m in models if isinstance(m, str)))
 
 
 def _settings() -> Optional[float]:
     """``min_lapse_usd`` while the switch is on, else None. Read on every start, so a change needs no restart."""
     from hermes_cli.config import load_config_readonly
-    cfg = (load_config_readonly().get("kanban") or {}).get("duet_credit")
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    try:
+        cfg = (load_config_readonly().get("kanban") or {}).get("duet_credit")
+    except ConfigBackendUnavailable:        # a SystemExit: it would end the tick
+        return None
     return _number(cfg.get("min_lapse_usd")) if isinstance(cfg, dict) and cfg.get("enabled") is True else None
 
 
 def _read_profile() -> _Profile:
     """The bound profile's route. Its cards move only from a shared subscription pool, and only when its first fallback
-    is the same model: that is where a refusal in the middle of a run lands. A foreign lane's brain is Claude Code."""
+    is the same model: that is where a refusal in the middle of a run lands. A foreign lane's brain is Claude Code.
+    The model is the one the worker runs: startup sends ``model.default`` through the profile's own aliases."""
     from hermes_cli.config import load_config_readonly
     from hermes_cli.fallback_config import get_fallback_chain
+    from hermes_cli.model_switch import resolve_startup_model_route
     cfg = load_config_readonly()
     model = cfg.get("model")
     if not isinstance(model, dict) or cfg.get("foreign_lane"):
         return _Profile(None, None)
-    provider, twin = model.get("provider"), twin_of(model.get("default"))
+    provider, served = model.get("provider"), model.get("default")
+    started = resolve_startup_model_route(served, current_provider=provider or "", alias_config=cfg,
+                                          user_providers=cfg.get("providers"), custom_providers=cfg.get("custom_providers"))
+    if started is not None:
+        provider, served = started.provider or provider, started.model
+    twin = twin_of(served)
     route, chain = health.pool_route(provider), get_fallback_chain(cfg)
     same = route is not None and route[1] is None and bool(chain) and twin_of(chain[0].get("model")) == twin
     return _Profile(provider, twin if same else None)
@@ -104,17 +118,20 @@ def _read_profile() -> _Profile:
 
 def _profile(assignee: str) -> _Profile:
     from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_cli.profiles import resolve_profile_env
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     try:
         home = resolve_profile_env(assignee)
-        token = set_hermes_home_override(home)
-        try:
+        with _worker_profile_scope(home):
             return route_memo("duet_profile", home, _read_profile)
-        finally:
-            reset_hermes_home_override(token)
     except (OSError, ValueError, ConfigBackendUnavailable):   # the last is a SystemExit: it would end the tick
         return _Profile(None, None)
+
+
+def _is_image(attachment: Any) -> bool:
+    """By name too: most images on the board carry no content type (1,161 of 1,936 on 2026-12-31)."""
+    kinds = (attachment.content_type, mimetypes.guess_type(attachment.filename)[0])
+    return any((kind or "").startswith("image/") for kind in kinds)
 
 
 def _may_move(conn: sqlite3.Connection, task: Any) -> bool:
@@ -125,18 +142,19 @@ def _may_move(conn: sqlite3.Connection, task: Any) -> bool:
         return False
     if work_policy(task).unit_runner or _OPT_OUT.search(task.body or ""):
         return False
-    return not kb.list_runs(conn, task.id) and not any(
-        (a.content_type or "").startswith("image/") for a in kb.list_attachments(conn, task.id))
+    return not kb.list_runs(conn, task.id) and not any(map(_is_image, kb.list_attachments(conn, task.id)))
 
 
 def selection(conn: sqlite3.Connection, task_id: str, assignee: str, host: Any, *, lane: Any, cache: dict,
-              now: float) -> Optional[tuple[tuple[str, str], dict]]:
+              now: float, banned: Callable[[str, str, str], bool]) -> Optional[tuple[tuple[str, str], dict]]:
     """``((model, provider), why)`` for a start on the twin, in the shape of the dispatcher's fallback selection; None
     leaves the card on its route. ``host``: the pool host it is placed on, or None. ``lane``: an operator's lane
-    override, which is a route somebody chose. ``cache``: the tick's health reads."""
+    override, which is a route somebody chose. ``cache``: the tick's health reads. ``banned``: the dispatcher's
+    worker-model ban for a route it picks itself; a profile's standing grant covers the twin of its own model."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import running_rerouted
     from hermes_cli.kanban_loop_host import loops_on_host
+    from hermes_cli.model_policy import profile_flagship_allowance
     min_lapse = _settings()
     if min_lapse is None or lane is not None:
         return None
@@ -147,6 +165,8 @@ def selection(conn: sqlite3.Connection, task_id: str, assignee: str, host: Any, 
         return None
     profile, on_duet = _profile(assignee), running_rerouted(conn, REASON)
     if profile.twin not in have.models or on_duet >= have.cap:
+        return None
+    if banned(task_id, profile.twin, assignee) and not profile_flagship_allowance(assignee, profile.twin):
         return None
     task.assignee = assignee
     moved = copy.copy(task)

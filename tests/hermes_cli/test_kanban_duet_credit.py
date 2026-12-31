@@ -34,10 +34,10 @@ def slots(home):  # noqa: F811
         "opus": "claude-opus-5-6", "fable": "claude-fable-5-2", "sonnet": "claude-sonnet-5-6", "sol": "gpt-6.2-sol"}}))
 
 
-def _config(home, **duet_credit):
+def _config(home, *, kanban=None, **duet_credit):
     (home / "config.yaml").write_text(json.dumps(
         {"kanban": {"pool_health_urls": _urls(), "flagship_profile_allowances": {"w": "a Fable profile, for a test"},
-                    "duet_credit": {"enabled": True, **duet_credit}}}))
+                    "duet_credit": {"enabled": True, **duet_credit}, **(kanban or {})}}))
 
 
 def _worker(home, name="w", model="claude-alr/opus", provider="claude-alr", first="opus", **extra):
@@ -57,6 +57,10 @@ def _tick(conn):
         return 424242
     kb.dispatch_once(conn, spawn_fn=spawn, max_spawn=50, max_in_progress=50)
     return seen
+
+
+def _ask(conn, tid, assignee, host=None, lane=None):
+    return duet.selection(conn, tid, assignee, host, lane=lane, cache={}, now=time.time(), banned=lambda *a: False)
 
 
 ON_ITS_OWN_ROUTE = (None, None)
@@ -86,6 +90,8 @@ def test_an_unpinned_card_starts_on_the_twin_and_says_why(home, doors, slot):
     ("the lane is down", lambda d: d.bodies.pop(duet.LANE_HEALTH)),
     ("the provider is killed", lambda d: d.chat.update(killed=True)),
     ("the provider is down", lambda d: d.bodies.pop(duet.CHAT_HEALTH)),
+    ("the lane's figure is malformed", lambda d: d.lane.update(lapsing="unknown")),
+    ("the provider's models are malformed", lambda d: d.chat.update(models=1)),
     ("the model is not served", lambda d: d.chat.update(models=["duet", "fable-t"])),
 ])
 def test_the_card_starts_at_once_on_its_own_route_when(home, doors, why, change):
@@ -130,8 +136,8 @@ def test_a_lane_override_is_untouched(home, doors):
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="x", assignee="w")
         lane = SimpleNamespace(model="opus", provider="claude-dtlr")
-        assert duet.selection(conn, tid, "w", None, lane=lane, cache={}, now=time.time()) is None
-        assert duet.selection(conn, tid, "w", None, lane=None, cache={}, now=time.time()) is not None
+        assert _ask(conn, tid, "w", lane=lane) is None
+        assert _ask(conn, tid, "w") is not None
 
 
 def test_excluded_cards(home, doors):
@@ -140,12 +146,13 @@ def test_excluded_cards(home, doors):
     with kb.connect_closing() as conn:
         opted_out = kb.create_task(conn, title="a", assignee="w", body="Build it.\nno-duet: needs Bash")
         image = kb.create_task(conn, title="b", assignee="w")
-        conn.execute("INSERT INTO task_attachments (task_id, filename, stored_path, content_type, created_at) "
-                     "VALUES (?, 's.png', '/x/s.png', 'image/png', 1)", (image,))
+        untyped = kb.create_task(conn, title="d", assignee="w")
+        kb.add_attachment(conn, image, filename="shot", stored_path="/x/shot", content_type="image/png")
+        kb.add_attachment(conn, untyped, filename="s.PNG", stored_path="/x/s.PNG")
         brain = kb.create_task(conn, title="c", assignee="w")
         conn.execute("UPDATE tasks SET brain = 'clrf' WHERE id = ?", (brain,))
         conn.commit()
-        assert _tick(conn) == dict.fromkeys((opted_out, image, brain), ON_ITS_OWN_ROUTE)
+        assert _tick(conn) == dict.fromkeys((opted_out, image, untyped, brain), ON_ITS_OWN_ROUTE)
 
 
 @pytest.mark.parametrize("profile", [
@@ -154,6 +161,8 @@ def test_excluded_cards(home, doors):
     {"provider": "cpa", "model": "cpa/sol"},                    # no twin
     {"model": "claude-alr/claude-opus-4-1"},                    # not the version Duet serves
     {"model": "claude-alr/fable"},                              # its first fallback is another model
+    {"model": "opus", "model_aliases": {"opus": {"model": "claude-sonnet-5-6", "provider": "claude-alr"}}},     # runs Sonnet
+    {"model": "opus", "model_aliases": {"opus": {"model": "claude-opus-5-6", "provider": "cpa"}}},      # runs elsewhere
 ])
 def test_excluded_profiles(home, doors, profile):
     _config(home)
@@ -161,8 +170,36 @@ def test_excluded_profiles(home, doors, profile):
     _worker(home, "other", **profile)
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="x", assignee="plain")
-        assert duet.selection(conn, tid, "plain", None, lane=None, cache={}, now=time.time()) is not None
-        assert duet.selection(conn, tid, "other", None, lane=None, cache={}, now=time.time()) is None
+        assert _ask(conn, tid, "plain") is not None
+        assert _ask(conn, tid, "other") is None
+
+
+def test_an_alias_is_read_as_the_model_it_runs(home, doors):
+    _config(home)
+    _worker(home, model="mine", model_aliases={"mine": {"model": "claude-opus-5-6", "provider": "claude-alr"}})
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        assert _tick(conn) == {tid: ("opus-t", "claude-duet")}
+
+
+@pytest.mark.parametrize("grants, route", [({}, ON_ITS_OWN_ROUTE), ({"w": "granted"}, ("opus-t", "claude-duet"))])
+def test_a_banned_twin_starts_only_under_the_profiles_grant(home, doors, grants, route):
+    """The gate judged ``opus``; the ban names ``opus-t``."""
+    _config(home, kanban={"banned_worker_model_substrings": ["opus-t"], "flagship_profile_allowances": grants})
+    _worker(home)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="w")
+        assert _tick(conn) == {tid: route}
+
+
+def test_an_unreadable_config_is_off(home, doors, monkeypatch):
+    from hermes_cli import config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    def down():
+        raise ConfigBackendUnavailable("down")
+    monkeypatch.setattr(config, "load_config_readonly", down)
+    assert duet._settings() is None
 
 
 def test_no_more_cards_than_the_lapse_needs(home, doors):
@@ -213,7 +250,7 @@ def test_a_host_that_cannot_run_the_duet_loop_keeps_the_card_on_its_route(home, 
                         lambda conn, task, host: served or task.provider_override != "claude-duet")
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="x", assignee="w")
-        got = duet.selection(conn, tid, "w", SimpleNamespace(name="gpu-box"), lane=None, cache={}, now=time.time())
+        got = _ask(conn, tid, "w", host=SimpleNamespace(name="gpu-box"))
         assert (got is not None) is moves
 
 

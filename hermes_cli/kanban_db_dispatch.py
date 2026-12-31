@@ -8825,7 +8825,8 @@ def _dispatch_once_locked(
             continue
         if fallback_selection is None:
             fallback_selection = _duet.selection(conn, row["id"], row_assignee, placed_host, cache=health_cache,
-                                                 lane=_lane_override_for(row_assignee), now=time.time())
+                                                 lane=_lane_override_for(row_assignee), now=time.time(),
+                                                 banned=fallback_flagship_banned)
             if fallback_selection is not None:
                 admitted_routes.pop(row["id"], None)    # it spends nothing of the pool it was admitted on
         _exempt = _host_loop(row, placed_host, row_assignee, fallback_selection)     # no start here
