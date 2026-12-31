@@ -1940,8 +1940,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "telegram": {
         "reactions": False,  # add 👀/✅/❌ reactions to messages during processing
-        # per-chat/topic ephemeral system prompts (topics inherit from parent group)
-        "channel_prompts": {},
+        "ask_buttons": True, "ask_owner_id": "",  # as the discord keys of these names
+        "channel_prompts": {},  # per-chat/topic ephemeral system prompts (topics inherit from parent group)
         "allowed_chats": "",  # if set, ONLY respond in these group/supergroup chat IDs
         "extra": {
             # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,

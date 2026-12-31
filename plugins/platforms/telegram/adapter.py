@@ -259,7 +259,7 @@ from plugins.platforms.telegram.telegram_text_photo_pairing import (
     wait_text_flush)
 from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin, flood_wait_seconds
 from plugins.platforms.telegram.telegram_media_retry import unconfirmed_media_result as _unconfirmed
-from plugins.platforms.telegram import telegram_flood_window as _flood_window
+from plugins.platforms.telegram import ask_buttons, telegram_flood_window as _flood_window
 from plugins.platforms.telegram.telegram_media_fetch import (
     cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
@@ -480,6 +480,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
     MEDIA_GROUP_WAIT_SECONDS = 1.5  # default album debounce; extra.media_group_wait_seconds overrides
     HELD_INBOUND_MAX = 64  # inbound events held across a disconnect window; oldest dropped first
     _GENERAL_TOPIC_THREAD_ID = "1"
+    _ask_cards, _handle_ask_callback = ask_buttons, ask_buttons.handle_tap  # clarify(wait=false): buttons that never expire
     # send() can race a disconnect blip; failing "Not connected" (retryable=False) parks the answer in the
     # delivery ledger until next boot, so wait briefly for _bot (or a replacement adapter) instead.
     _RECONNECT_WAIT_SECONDS = 15.0
@@ -4633,11 +4634,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
                         await handler(query, data, chat_id)
                 return
         # Prompt cards are bound to the chat that got them; a tap with no card (one this process did not
-        # send to the tapper's own DM) fails closed. gt: cards come from a script and need none.
+        # send to the tapper's own DM) fails closed. gt: cards come from a script, ask: names its record: neither needs one.
         for prefix, handler, needs_card in (
             ("gt:", self._handle_gmail_triage_callback, False), ("ea:", self._handle_exec_approval_callback, True),
             ("sc:", self._handle_slash_confirm_callback, True), ("cl:", self._handle_clarify_callback, True),
-            ("update_prompt:", self._handle_update_prompt_callback, True)):
+            ("update_prompt:", self._handle_update_prompt_callback, True), ("ask:", self._handle_ask_callback, False)):
             if data.startswith(prefix):
                 if needs_card and query.message is None:
                     await answer_callback(query, _toast("platform.telegram.slash_confirm.already_resolved"))
@@ -6755,7 +6756,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
             text=expand_link_entities(message), message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.message_id), platform_update_id=update_id,
             user_id=source.user_id, user_name=source.user_name,
-            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
+            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, native_reply=bool(reply_to_id) or None,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
             auto_skill=topic_skill,
             channel_prompt=group_identity_prompt(self, message, channel_prompt),
@@ -6935,7 +6936,7 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
     _bridge_gate(
         "group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS",
         telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats"))
-    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics"):
+    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics", "ask_buttons", "ask_owner_id"):
         if _key in telegram_cfg:
             extras.setdefault(_key, telegram_cfg[_key])
     # Pass through telegram-specific extra keys but EXCLUDE generic shared-config keys: _merge_platform_map

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import plugins.platforms.discord.adapter as discord_adapter
 import pytest
+from gateway import ask_taps
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -206,7 +207,7 @@ async def test_a_tap_that_cannot_be_saved_is_still_delivered_and_an_older_record
     with pytest.raises(asyncio.CancelledError):
         await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     assert _taps(adapter)["1fa54486"]["choice"] == "Yes, ship it"
-    ask_buttons._IN_FLIGHT.clear()
+    ask_taps.IN_FLIGHT.clear()
 
     monkeypatch.setattr(ask_store, "atomic_json_write", MagicMock(side_effect=OSError("disk full")))
     restarted = _adapter()
@@ -744,7 +745,7 @@ def test_the_reply_mark_survives_a_merge_and_a_restart():
 async def test_a_posted_question_whose_message_id_cannot_be_saved_still_takes_taps(monkeypatch):
     """The next question is posted too; only closing by a reply is lost."""
     adapter = _adapter()
-    monkeypatch.setattr(ask_buttons, "_save_message", MagicMock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(ask_taps, "save_message", MagicMock(side_effect=OSError("disk full")))
     buttons = await _two_messages(adapter)
     assert len(buttons) == 4
     adapter.send.assert_not_awaited()  # not asked a second time as text
