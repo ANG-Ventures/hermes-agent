@@ -7,13 +7,15 @@ import json
 import pytest
 
 from hermes_cli import kanban_comment_archive as ca, kanban_db as kb, kanban_linear_checkpoint as cp
-from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_open_pr as op
+from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_secret_release as sr
+from hermes_cli import kanban_open_pr as op, kanban_supersede_content as sc
 from hermes_cli.kanban_archive_read import MOVED_TABLE
 from tests.hermes_cli import linear_fake as lf, test_kanban_linear_drift as dr
 from tests.hermes_cli.test_kanban_comment_archive import AS_OF, _archive, _comments, _moved, _open, _run, _spoil
 from tests.hermes_cli.test_kanban_comment_archive_linear_held import (
     AGO, ALSO, HELD, OPEN, _close, _make, _synced)
 from tests.hermes_cli.test_kanban_linear_reenrol import CONTINUES, _rows, _take_out, _unenrol
+from tests.hermes_cli.test_kanban_linear_switch import _operator
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
@@ -26,12 +28,12 @@ def fake(tmp_path, monkeypatch, all_assignees_spawnable):
 
 # --- 0b43f20b18e2: the archive gate ----------------------------------------------------------------------------------------
 @pytest.fixture
-def decided(fake, monkeypatch):
+def decided(fake, monkeypatch, request):
     """HELD's only PR was closed unmerged, and the comment that says why was moved to the archive. Its id."""
     monkeypatch.setattr(op, "_default_query", lambda: lambda repo, n: {"state": "CLOSED"})
     monkeypatch.setattr(op, "_default_terminal_record", lambda: lambda *a: None)   # no decision on the PR's own thread
     with _open() as conn:
-        cid = kb.add_comment(conn, HELD, "apollo", "PR #5 CLOSED: REJECTED -- the other way won")
+        cid = kb.add_comment(conn, HELD, "apollo", getattr(request, "param", "PR #5 CLOSED: REJECTED -- the other way won"))
     with _open(write=True) as conn:
         conn.execute("INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at, metadata) VALUES "
                      "(?, 'done', 'completed', ?, ?, ?)",
@@ -62,6 +64,26 @@ def test_a_close_decision_that_cannot_be_read_is_named(decided, lose):
     with _open() as conn:   # one on the board is enough all the same
         kb.add_comment(conn, HELD, "apollo", "PR #5 CLOSED: REJECTED")
     assert cli("archive", HELD)["exit"] == 0
+
+
+@pytest.mark.parametrize("decided", ["PR #5 SUPERSEDED-BY abc1234"], indirect=True)
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_commit_named_in_a_comment_must_carry_the_content_of_the_pr(decided, monkeypatch, moved):
+    """Prism 313289343517: it was enough that the commit is on the default branch."""
+    lacks = ["a.py"]
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)   # with it the gate never asks for the ancestry of a commit
+    monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: True)
+    monkeypatch.setattr(op, "_default_close_record", lambda: None)
+    monkeypatch.setattr("hermes_cli.kanban_superseded_open.pr_thread", lambda repo, n: None)
+    monkeypatch.setattr(sc, "default_content_check", lambda: lambda repo, n, sha: {"sha": sha, "default": "main", "differs": lacks})
+    if not moved:
+        assert _run("restore", HELD)["restored"] == [HELD]
+    with _open() as conn, pytest.raises(sc.SupersededContentError, match="a.py"):
+        kb.archive_task(conn, HELD)
+    assert _rows(f"SELECT status FROM tasks WHERE id = '{HELD}'") == [("done",)]
+    lacks.clear()
+    with _open() as conn:
+        assert kb.archive_task(conn, HELD)
 
 
 # --- 3bab89e77fd5: the list of refused texts --------------------------------------------------------------------------------
@@ -114,6 +136,21 @@ def test_triage_is_refused_as_the_enrolment_is_when_the_archive_lacks_one(fake):
     assert step["exit"] == 2 and f"{ca.ENROL_MISSING}:{HELD}/" in step["stderr"], step
 
 
+def test_triage_after_linear_on_lists_what_the_next_sync_judges(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 86733ca63d69: ``linear-on`` makes the next enrolment go on without ``reenrol_continues`` in the config."""
+    from agent import redact
+
+    _make(tmp_path, monkeypatch, AS_OF)
+    _run()
+    _operator(monkeypatch)
+    assert cli("linear-off")["exit"] == 0 and cli("linear-on")["exit"] == 0
+    monkeypatch.setattr(redact, "egress_rules", lambda text: ("vendor_key",) if text.startswith("alpha") else ())
+    listed = {(t["card"], t["field"]) for t in json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]}
+    assert _moved() == [HELD, ALSO] and {HELD, ALSO} <= {card for card, field in listed if field.startswith("comment:")}
+    cli("linear-sync")   # it brings them back and is refused the same texts
+    assert _moved() == [] and {(t["card"], t["field"]) for t in json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]} == listed
+
+
 # --- 993815d735c8: the receipts of an earlier enrolment ----------------------------------------------------------------------
 def test_a_roll_back_of_an_unfinished_enrolment_still_knows_whose_the_archived_comments_are(tmp_path, monkeypatch,
                                                                                           all_assignees_spawnable):
@@ -136,6 +173,47 @@ def test_a_roll_back_of_an_unfinished_enrolment_still_knows_whose_the_archived_c
     _synced()
     assert _comments() == before and len(fake.comments) == 6
     assert len([n for n in _run()["dropped"] if n.startswith(cp.PROOF)]) == 2   # all read back: nothing is kept
+
+
+def _proofs():
+    return [n for n, in _rows(f"SELECT name FROM sqlite_master WHERE name GLOB '{cp.PROOF}_*' AND type = 'table' ORDER BY rowid")]
+
+
+def _left_out(conn, bodies):
+    conn.execute("INSERT INTO kanban_linear_out_excluded VALUES (?)", (HELD,))
+
+
+def _barred(conn, bodies):
+    conn.execute(sr.KNOWN_SCHEMA)
+    conn.executemany(f"INSERT INTO {sr.KNOWN_TABLE} VALUES (?)", [(lo.text_hash(body),) for body in bodies])
+
+
+@pytest.mark.parametrize("never", [_left_out, _barred])
+def test_the_receipts_kept_for_refused_comments_are_in_one_table_and_end(fake, monkeypatch, never):
+    """Prism 3bb0e368abfe: each roll back could leave one more table, for good."""
+    from agent import redact
+
+    with _open() as conn:
+        one, two = [(str(kb.add_comment(conn, HELD, "lane-a", body)), body) for body in ("text one", "text two")]
+    _synced()
+    refused = {one[1]}
+    monkeypatch.setattr(redact, "egress_rules", lambda text: ("vendor_key",) if text in refused else ())
+    _unenrol()
+    cli("linear-sync")            # the second enrolment reads back all but ``one``
+    _unenrol()
+    refused.add(two[1])
+    cli("linear-sync")            # the third all but both
+    first, second = _proofs()
+    with _open(write=True) as conn:
+        conn.execute(f'UPDATE "{first}" SET digest = \'older\' WHERE key = ?', (two[0],))
+    newest = dict(_rows(f"SELECT key, digest FROM \"{second}\" WHERE kind = 'comment'"))
+    want = {one[0]: dict(_rows(f'SELECT key, digest FROM "{first}"'))[one[0]], two[0]: newest[two[0]]}
+    assert first in _run()["dropped"] and _proofs() == [second]
+    assert dict(_rows(f'SELECT key, digest FROM "{second}"')) == want
+    assert _run()["dropped"] == [] and _proofs() == [second]   # the operator can still release them
+    with _open(write=True) as conn:
+        never(conn, [one[1], two[1]])
+    assert _run()["dropped"] == [second] and _proofs() == []
 
 
 # --- c15a148ff52d: the size check ----------------------------------------------------------------------------------------------
