@@ -112,6 +112,20 @@ def _cycle(c, tid, assignee, created):
               (tid, implementer, reviewer, at, event))
 
 
+def _review_block(c, tid):
+    """An event of an older stall escalation or typed breaker block names no phase to go back to. The run it ended, or
+    the card's last status move, tells whether it stopped a review."""
+    from hermes_cli import kanban_db as kb
+
+    event = reviews._newest(c, tid, *reviews.BLOCKS, 'gave_up', 'scheduled', 'unblocked', 'changes_requested',
+                            'sendback', 'completed', 'reopened')
+    row = c.execute("SELECT payload,run_id FROM task_events WHERE id=? AND kind='blocked'", (event,)).fetchone()
+    if row is None or not kb._json_dict(row[0]).keys().isdisjoint(kb.RESUME_PHASE_KEYS):
+        return False
+    return (row[1] is not None and kb._retry_status_for_run(c, tid, row[1]) == 'review'
+            or reviews._was_review(c, tid, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id<=?", sys.maxsize))
+
+
 def _review(c, tid, status, assignee, created):
     """Seed the review the card is in, or waits to go back to, and say what the records still cannot tell about it."""
     from hermes_cli import kanban_db as kb
@@ -119,8 +133,9 @@ def _review(c, tid, status, assignee, created):
     reviews.close_ended(c, tid)
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
     if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
-            or parked and kb._event_resume(c, tid) == 'review'):
+            or parked and kb._event_resume(c, tid) == 'review' or status == 'blocked' and _review_block(c, tid)):
         return None
+    had = kb._last_cycle(c, tid)
     if not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid))):
         _cycle(c, tid, assignee, created)
         row = reviews._open_row(c, tid)
@@ -138,6 +153,9 @@ def _review(c, tid, status, assignee, created):
     if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
         reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
+        # A new row has its reviewer. An older one follows the hand-over the stamp is about.
+        if had and had[0] == kb._last_cycle(c, tid)[0] and (reviewer := kb._event_reviewer(c, tid)):
+            c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))
     return None if kb._row_get(kb._last_cycle(c, tid), 'implementer') else 'unnamed'
 
 

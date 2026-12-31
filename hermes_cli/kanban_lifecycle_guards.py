@@ -173,6 +173,9 @@ def _trigger_definitions() -> dict[str, str]:
                 'implementer', COALESCE(
                     (SELECT profile FROM task_runs WHERE task_id=NEW.id AND length(profile)>0
                      AND role IS NOT 'review'
+                     AND NOT EXISTS (SELECT 1 FROM task_events c WHERE c.task_id=NEW.id
+                         AND c.run_id=task_runs.id AND c.kind='claimed' AND json_valid(c.payload)
+                         AND json_extract(c.payload, '$.source_status')='review')
                      AND (id=OLD.current_run_id OR outcome IN ('completed','review_requested'))
                      ORDER BY id IS OLD.current_run_id DESC, id DESC LIMIT 1),
                     CASE WHEN OLD.current_run_id IS NULL

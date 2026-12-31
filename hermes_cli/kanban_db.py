@@ -12548,7 +12548,8 @@ class ExternalCloseError(ValueError):
 # ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
 # ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
 _REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
-                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled")
+                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled",
+                      "block_loop_detected")
 # Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
 # ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
 # phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
@@ -12556,7 +12557,7 @@ _REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "block
 _REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
 
 
-def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
+def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize):
     """``(swaps, last_assignment_in_review)`` for the latest review cycle, from the event ORDER (not a payload
     field, so a reassignment written by any version counts; Prism 1953ce5049b5).
 
@@ -12565,23 +12566,30 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
     as in review again (2a08733c4d2a, 3ad3e981f866).
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
-    ``(None, True)`` when the card was never reviewed."""
+    A card brought back to review keeps that answer: the trigger's ``review_requested`` of such a wake assigns nobody.
+    ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read."""
     rr = conn.execute(
         # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
-        "SELECT max(id) FROM task_events WHERE task_id = ? AND +kind = 'review_requested'", (task_id,),
+        "SELECT COALESCE(max(CASE WHEN json_valid(payload) AND json_extract(payload, '$.source') = "
+        "'lifecycle_entry_repair' THEN NULL ELSE id END), min(id)) FROM task_events "
+        "WHERE task_id = ? AND +kind = 'review_requested' AND id < ?", (task_id, before),
     ).fetchone()[0]
     if rr is None:
         return None, True
-    kinds = tuple(dict.fromkeys(("assigned", *_REVIEW_EXIT_KINDS, *_REVIEW_RESUME_KINDS)))
+    kinds = tuple(dict.fromkeys(("assigned", "review_requested", *_REVIEW_EXIT_KINDS, *_REVIEW_RESUME_KINDS)))
     marks = ",".join("?" for _ in kinds)
     swaps: list = []
     in_review = True
     last_in_review = True
     for row in conn.execute(
-        f"SELECT kind, payload FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({marks}) ORDER BY id",
-        (task_id, rr, *kinds),
+        f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id > ? AND id < ? AND kind IN ({marks}) ORDER BY id",
+        (task_id, rr, before, *kinds),
     ):
         kind = row["kind"]
+        if kind == "review_requested":
+            swaps, in_review = [], True
+            last_in_review = last_in_review or not _krv.brought_back(conn, task_id, row["id"])
+            continue
         if kind == "assigned":
             last_in_review = in_review
             a = _json_dict(row["payload"]).get("assignee")
@@ -15643,7 +15651,7 @@ def block_task(
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {"kind": kind, "reason": reason, "classified_in_place": True,
-                                                     **declared, "source_status": _resume_status_from_events(conn, task_id)})
+                                                     **declared, "source_status": _krv.parked_phase(conn, task_id)})
             _krv.record_blocked_again(conn, task_id)
             return True
         source_status = (

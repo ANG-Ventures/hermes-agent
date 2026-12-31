@@ -43,8 +43,12 @@ def plan(conn: sqlite3.Connection) -> list[dict]:
 
 
 def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
+    from hermes_cli import kanban_db_connect as dbc, kanban_records_reviews as reviews
+
+    prior_factory, conn.row_factory = conn.row_factory, sqlite3.Row
     # Re-plan under the same reserved lock that protects the writes.
     conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+    dbc._post_commit_open(conn)   # with the switch at shadow the records are written after the commit
     try:
         changes = plan(conn)
         if apply:
@@ -67,13 +71,8 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                 else:
                     from hermes_cli import kanban_db as kb
                     # Classification must not change the phase an unblock resumes.
-                    prior_factory = conn.row_factory
-                    conn.row_factory = sqlite3.Row
-                    try:
-                        source_status = kb._resume_status_from_events(conn, tid)
-                        block_source = kb._latest_block_source(conn, tid)
-                    finally:
-                        conn.row_factory = prior_factory
+                    source_status = reviews.parked_phase(conn, tid)
+                    block_source = kb._latest_block_source(conn, tid)
                     payload = {"kind": "needs_input", "reason": change["reason"],
                                "source_status": source_status}
                     if block_source == "initial_status":
@@ -81,10 +80,12 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                     conn.execute("UPDATE tasks SET status='blocked',block_kind='needs_input' WHERE id=?", (tid,))
                     conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                                  (tid, "blocked", json.dumps(payload), now))
+                    reviews.record_blocked_again(conn, tid)
                 conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
                              (tid, "lifecycle_repaired", json.dumps(change), now))
             remaining = plan(conn)
             conn.commit()
+            dbc._post_commit_run(conn)
         else:
             remaining = changes
             conn.rollback()
@@ -92,6 +93,9 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
     except BaseException:
         conn.rollback()
         raise
+    finally:
+        dbc._post_commit_drop(conn)
+        conn.row_factory = prior_factory
 
 
 def main() -> None:

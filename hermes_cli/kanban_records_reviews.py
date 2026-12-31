@@ -277,6 +277,22 @@ def _blocked(conn: sqlite3.Connection, task_id: str, after: int, before: int) ->
     return row is not None and row[0] in BLOCKS
 
 
+def brought_back(conn: sqlite3.Connection, task_id: str, entry: int) -> bool:
+    """The trigger wrote the hand-off event ``entry`` because a verb brought the card back to its review. The verb's own
+    event comes next, after the comment it may add."""
+    then = conn.execute("SELECT kind FROM task_events WHERE task_id = ? AND id > ? AND kind != 'commented' ORDER BY id LIMIT 1",
+                        (task_id, entry)).fetchone()
+    return then is not None and then[0] in ("unblocked", "promoted", "reopened")
+
+
+def parked_phase(conn: sqlite3.Connection, task_id: str) -> str:
+    """The phase a blocked card goes back to, for one more block event on it. A review that only the events know (no
+    cycle was written for it) stays one, or neither ``records rebuild`` nor a rollback could find it again."""
+    from hermes_cli.kanban_db import _event_resume, _resume_status_from_events
+
+    return "review" if _event_resume(conn, task_id) == "review" else _resume_status_from_events(conn, task_id)
+
+
 def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: int) -> bool:
     """Between the two events a raw move brought the card back to review after its review had ended."""
     for event, left in conn.execute(
@@ -284,9 +300,7 @@ def _entered_again(conn: sqlite3.Connection, task_id: str, after: int, before: i
             "AND json_extract(payload, '$.source') = 'lifecycle_entry_repair'", (task_id, after, before)).fetchall():
         came = conn.execute("SELECT old_status FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
                             "old_status != 'review' AND id > ? ORDER BY id LIMIT 1", (task_id, left)).fetchone()
-        then = conn.execute("SELECT kind FROM task_events WHERE task_id = ? AND id > ? ORDER BY id LIMIT 1",
-                            (task_id, event)).fetchone()
-        if then and then[0] in ("unblocked", "promoted", "reopened"):
+        if brought_back(conn, task_id, event):
             continue
         if came and came[0] in OUT or _blocked(conn, task_id, after, event):
             return True
@@ -312,7 +326,10 @@ def _ended_raw(conn: sqlite3.Connection, task_id: str, row: tuple, seen: _Seen) 
 def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tuple]:
     """The open cycle (:func:`_open_row`) the card is in at ``seen``, before its event. A row whose review ended with
     nothing recorded (the switch was off, a raw move) is closed here as the board tells it: it would lend its name to a
-    later review. A row that goes on gets the reviewer of the card's newest hand-over."""
+    later review. A row that goes on gets the reviewer of the card's newest hand-over in review: who was named while the
+    card waited outside it holds the review only once the card is back (:func:`record_resume`)."""
+    from hermes_cli.kanban_db import _review_cycle_scan
+
     row = _open_row(conn, task_id)
     if row is None or (row[1] or 0) > seen.event:
         return None
@@ -326,11 +343,12 @@ def _current(conn: sqlite3.Connection, task_id: str, seen: _Seen) -> Optional[tu
     if _ended_raw(conn, task_id, row, seen):
         _close(conn, task_id, row, WITHDRAWN, seen, None, raw=True)
         return None
-    given = conn.execute(f"SELECT kind, payload {_EVENTS} ('assigned', 'review_requested') AND id > ? AND id < ? "
+    given = conn.execute(f"SELECT payload {_EVENTS} ('review_requested') AND id > ? AND id < ? "
                          "ORDER BY id DESC LIMIT 1", (task_id, row[1] or 0, seen.event)).fetchone()
-    if given:
-        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?", (
-            json.loads(given[1]).get("assignee" if given[0] == "assigned" else "reviewer"), row[0]))
+    swaps = _review_cycle_scan(conn, task_id, seen.event)[0]
+    if swaps or given:
+        conn.execute("UPDATE review_cycles SET reviewer = ? WHERE id = ?",
+                     (swaps[-1] if swaps else json.loads(given[0]).get("reviewer"), row[0]))
     return row
 
 
@@ -444,15 +462,17 @@ def record_review(conn: sqlite3.Connection, task_id: str, implementer: Optional[
 
 
 def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[str], *, status: str) -> None:
-    """A card in review, or one that waits outside it and comes back (todo, scheduled), was given to another reviewer.
-    A block closed the cycle: :func:`record_resume` names the reviewer of that time."""
+    """A card in review was given to another reviewer. One that waits outside it (todo, scheduled, blocked) keeps the
+    reviewer who held it: :func:`record_resume` names the new one when the card is back."""
     seen = rec.prepare("reviews", lambda: _seen(conn, task_id, "assigned", "review_requested"))
     if seen is None:
         return
 
     def rows() -> None:
-        if status != "ready":
+        if status in ("review", "running"):
             _hand_over(conn, task_id, reviewer, seen, in_review=status == "review")
+        elif status != "ready":
+            _current(conn, task_id, seen)
         _assignment(conn, task_id, seen, status == "review")
     rec.write(conn, "reviews", rows)
 

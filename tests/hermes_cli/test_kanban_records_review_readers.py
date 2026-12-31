@@ -1,10 +1,12 @@
 """Review routing survives removal of event history."""
+import contextlib
 import json
 import sqlite3
 
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_lifecycle_repair import repair
 from hermes_cli.kanban_records_reviews import fill_open_run_roles
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli import test_kanban_records_reviews as board
@@ -355,3 +357,71 @@ def test_sendback_of_a_parked_review_records_who_held_it(conn, tmp_path, mode, p
     assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
     assert board._cycles(conn, tid) == [("worker", "human:one", "changes_requested")]
     assert kb.get_task(conn, tid).assignee == "human:two"
+
+
+def _trip(conn, tid):
+    assert kb.claim_review_task(conn, tid)
+    assert kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=1, release_claim=True, end_run=True)
+
+
+def test_retry_of_a_run_without_a_role_never_names_the_reviewer(conn, tmp_path):
+    rec.switch(tmp_path / ".hermes", reviews="off")
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.claim_review_task(conn, tid)
+    conn.execute("UPDATE task_runs SET role=NULL")
+    conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,))
+    assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=2,
+                                       release_claim=True, end_run=True)
+    assert kb._review_handoff_implementer(conn, tid) == "worker"
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_lifecycle_repair_of_a_breaker_block_keeps_the_cycle(conn, tmp_path, caplog, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn)
+    _trip(conn, tid)
+    with contextlib.closing(sqlite3.connect(kb.kanban_db_path())) as raw:   # as its command line opens the board
+        assert repair(raw, apply=True)["after"] == 0
+    _comes_back_to_its_cycle(conn, tid)
+    assert "record_mismatch" not in caplog.text and "dropped" not in caplog.text
+
+
+@pytest.mark.parametrize("by", ["block", "repair"])
+def test_typing_an_old_breaker_block_keeps_its_phase(conn, tmp_path, by):
+    home = tmp_path / ".hermes"
+    rec.switch(home, reviews="off")
+    tid = board._in_review(conn)
+    _trip(conn, tid)
+    rec.switch(home, reviews="on")
+    if by == "block":
+        assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    else:
+        repair(conn, apply=True)
+    assert kb._event_resume(conn, tid) == "review"
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("comment", [False, True])
+def test_waking_a_scheduled_review_keeps_the_operator_s_choice(conn, tmp_path, caplog, mode, comment):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="deferred", reason="wait", until=int(kb.time.time()) + 3600)
+    assert kb.assign_task(conn, tid, "builder-b")
+    assert kb.unblock_task(conn, tid, **({"comment": ("apollo", "go on", None, None)} if comment else {}))
+    assert kb.get_task(conn, tid).status == "review"
+    kb.link_tasks(conn, kb.create_task(conn, title="parent", assignee="worker"), tid)
+    assert not kb.claim_review_task(conn, tid)
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "builder-b"
+    if mode != "off":
+        assert board._cycles(conn, tid) == [("worker", "builder-b", "changes_requested")]
+    assert "record_mismatch" not in caplog.text
+
+
+def test_a_raw_entry_after_an_outside_assignment_is_a_new_review(conn, tmp_path):
+    rec.switch(tmp_path / ".hermes", reviews="off")
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, tid, "reviewer-b")
+    board._raw(conn, tid, "review")
+    assert kb._review_cycle_scan(conn, tid) == ([], True)
