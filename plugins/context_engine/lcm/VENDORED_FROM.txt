@@ -107,6 +107,11 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `delete_messages_in_steps` takes the messages out in writes of 0.1 s before `_delete_clean_candidates_atomically`.
     dag.py `trim_deleted_messages` drops the ids in lcm_deleted_messages that no summary names.
     Canary: tests/context_engine/test_lcm_delete_owed.py.
+    The search indexes (t_96bc3f1e, 2026-12-30): index_pass.py (fork-only) merges them once a week at most, so that the
+    words of deleted chats leave them; dag.py `note_deleted_messages` and `stage_delete_session_scope` mark it due.
+    `held_sessions` names deleted chats that still have rows. moved_rows.py takes its steps in 0.02 s. config.py has the
+    two settings, `weekly_cleanup` and `weekly_cleanup_max_word_mb`.
+    Canary: tests/context_engine/test_lcm_index_pass.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside

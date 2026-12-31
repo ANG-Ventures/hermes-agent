@@ -112,7 +112,7 @@ def perform_api_call(
     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
     api_call_count: Any, api_request_id: Any, effective_task_id: Any, turn_id: Any,
-    interrupted: Any, _turn_calls: Any = None,
+    interrupted: Any, _turn_calls: Any = None, messages: Any = None, conversation_history: Any = None,
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
@@ -174,7 +174,7 @@ def perform_api_call(
         agent._inflight_request_route = _dispatch_route_snapshot(agent, _call_route)
         # Past here the request may reach the provider: no steer row it carries can be handed back.
         # Not before the byte check above: a request it refuses was never sent.
-        note_model_dispatch(agent)
+        note_model_dispatch(agent, messages, conversation_history)
         dispatch_pressure = 0
         if _use_streaming:
             # A managed Relay stream can rewrite the payload inside the transport.

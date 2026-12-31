@@ -326,7 +326,7 @@ it("keeps a saved row and sends nothing when a composer edit cannot remove the o
 
 // /queue edit and /queue move save through savePendingInput directly, outside useQueue.
 function slash(queue: ReturnType<typeof useQueue>, command: string) {
-  const plan = planQueueSlash(command, command)
+  const plan = planQueueSlash(command)
 
   if (plan.kind === 'enqueue') {
     throw new Error(`not a queue management command: ${command}`)

@@ -52,28 +52,25 @@ export const compactPreview = (s: string, max: number) => {
 
 export const estimateTokensRough = (text: string) => (!text ? 0 : (text.length + 3) >> 2)
 
-export const edgePreview = (s: string, head = 16, tail = 28) => {
-  const one = s.replace(WS_RE, ' ').trim().replace(/\]\]/g, '] ]')
+/**
+ * An attached file's name shown inside a `[[ … ]]` chip: it cannot close the chip, and its `{!cmd}` is no
+ * marker. A chip is plain characters in the composer, so one backspace turns its label into typed text.
+ */
+export const chipText = (s: string) => s.replace(/\](?=\])/g, '] ').replaceAll('{!', '{ !')
 
-  return !one
-    ? ''
-    : one.length <= head + tail + 4
-      ? one
-      : `${one.slice(0, head).trimEnd()}.. ${one.slice(-tail).trimStart()}`
-}
-
-export const pasteTokenLabel = (text: string, lineCount: number) => {
-  const preview = edgePreview(text)
-
+/**
+ * A paste's chip says only how long the paste is. The label is plain characters the user can cut or edit, so it
+ * holds none of the pasted text; `taken` are the labels in use, so that each chip stands for one paste.
+ */
+export const pasteTokenLabel = (lineCount: number, taken: readonly { label: string }[] = []) => {
   const chip = t('libText.text.pasteLinesChip', compactNumber(lineCount))
+  let label = `[[ ${chip} ]]`
 
-  if (!preview) {
-    return `[[ ${chip} ]]`
+  for (let n = 2; taken.some(token => token.label === label); n++) {
+    label = `[[ ${chip} (${n}) ]]`
   }
 
-  const [head = preview, tail = ''] = preview.split('.. ', 2)
-
-  return tail ? `[[ ${head.trimEnd()}.. ${chip} .. ${tail.trimStart()} ]]` : `[[ ${preview} ${chip} ]]`
+  return label
 }
 
 const THINKING_STATUS_RE = new RegExp(`^(?:${VERBS.join('|')})\\.{0,3}$`, 'i')

@@ -299,7 +299,8 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
 
 
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity",
-                                   "side_checkpoint", "fts_integrity_check_interval_hours"}
+                                   "side_checkpoint", "fts_integrity_check_interval_hours",
+                                   "weekly_cleanup", "weekly_cleanup_max_word_mb"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -431,6 +432,21 @@ def side_checkpoint_enabled() -> bool:
     """``lcm.side_checkpoint`` (default off): WAL checkpoints of lcm.db on a side thread, not inside a commit."""
     raw = _hermes_lcm_value("side_checkpoint")
     return raw is True or str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def weekly_cleanup_enabled() -> bool:
+    """``lcm.weekly_cleanup`` (default on): the weekly look for deleted chats that still have rows, and the index pass."""
+    return not _config_bool_disabled(_hermes_lcm_value("weekly_cleanup"))
+
+
+#: A merge step that wrote a word of 39.7 MB (2.3 million rows, 18 bytes each) held the write lock of lcm.db for 485 to 530 ms
+#: in 3 runs on a host at load 315; one of 37.8 MB for 112 to 151 ms on a host at load 24.
+WEEKLY_CLEANUP_MAX_WORD_MB = 40
+
+
+def weekly_cleanup_max_word_mb() -> int:
+    """``lcm.weekly_cleanup_max_word_mb``: an index whose commonest word takes more is not merged; 0: none is."""
+    return _hermes_lcm_int("weekly_cleanup_max_word_mb", WEEKLY_CLEANUP_MAX_WORD_MB)
 
 
 INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"

@@ -925,12 +925,12 @@ class SessionAuthority:
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
             request_id=request_id, payload=payload, fence=fence, rewrite=rewrite, resume=resume,
-            raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
+            raw=raw, masks=partial(inbound_record.masking_on, self.runner, source), owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
             refused=refused)
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
-                            raw=None, owner_raw=None, relay_arrival=None, resume=False):
+                            raw=None, owner_raw=None, relay_arrival=None, resume=False, masks=lambda: False):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
@@ -947,7 +947,7 @@ class SessionAuthority:
                 self._raw_publishing += 1
         try:
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
-                                             request_id=request_id, payload=payload, raw=raw)
+                                             request_id=request_id, payload=payload, raw=raw, masks=masks)
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),

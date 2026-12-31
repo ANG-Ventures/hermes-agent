@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 
-import { looksLikeSlashCommand } from '@hermes/shared/slash'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -9,6 +8,7 @@ import { isServerQueued } from '../app/pendingBubbles.js'
 import { captureDestination, type SubmissionDestination } from '../app/submissionDestination.js'
 import { $uiState, getUiState, patchUiState } from '../app/uiStore.js'
 import { expandTokens, imageAttachments } from '../domain/attachments.js'
+import { tokenChips } from '../domain/pasteExpand.js'
 import { t } from '../i18n/runtime.js'
 import {
   isPendingInputUnsaved,
@@ -22,7 +22,15 @@ import {
 } from '../lib/pendingInputs.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
 
-export interface QueueItem {
+/** Says that a row's `display` is what the user typed, and names the chips in it, which `text` holds expanded. */
+export interface TypedInput {
+  chips: ComposerToken[]
+  typed: true
+}
+
+export const typedInput = (chips: readonly ComposerToken[]): TypedInput => ({ chips: [...chips], typed: true })
+
+export interface QueueItem extends Partial<TypedInput> {
   display: string
   text: string
   queued?: boolean
@@ -39,17 +47,29 @@ export interface QueueItem {
   goalResume?: string
   legacyAttempted?: boolean
   settle?: (accepted: boolean) => void
-  /** In memory only: an edit's text before `expand` fills in the pastes it added. */
-  typed?: { expand: (value: string) => string; text: string }
 }
 
 export const queueItem = (text: string, display = text): QueueItem => ({ display, text })
+
+/**
+ * The chips of a row that says it was typed. Only such a row is read for `!` and `{!cmd}`; any other (a
+ * slash command's expansion, text from elsewhere, a record of an older TUI) is data: undefined.
+ */
+export const typedChips = (item: QueueItem) => (item.typed === true && Array.isArray(item.chips) ? item.chips : undefined)
+
+/** A row that shows a label for text the user did not type, such as `/review foo` for a skill body. */
+export const isExpansion = (item: QueueItem) => !typedChips(item) && item.text !== item.display
+
+const chipContent = (chip: ComposerToken) => (chip.kind === 'paste' ? chip.text : chip.path)
+
+const sameContent = (a: ComposerToken[], b: ComposerToken[]) =>
+  a.length === b.length && a.every((chip, i) => chipContent(chip) === chipContent(b[i]!))
 
 export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
 
-/** `tokens`: the chips the edit added; the row's own label already stands for its expanded text. */
+/** `tokens`: the composer's chips, the row's own included (they are loaded with it). A row that is data stays data. */
 export function takeQueueItem(
   queue: QueueItem[],
   index: number,
@@ -66,23 +86,24 @@ export function takeQueueItem(
     return item
   }
 
-  // A sent slash command's expansion is resolved text: an edit must not scan it for `{!cmd}` again.
-  const keepsRow = editedDisplay.includes(item.display)
-  const resolved = keepsRow && looksLikeSlashCommand(item.display) ? item.preparedText : undefined
-  const body = resolved ?? item.text
-  // The row's text stands in as NUL while the new chips expand, so a chip label inside it stays put.
-  const text = expandTokens(tokens)(editedDisplay.replace(item.display, '\0')).replace('\0', () => body)
-  const rest = editedDisplay.replace(item.display, '')
-  const added = imageAttachments(rest, tokens)
-  const pasted = resolved === undefined && tokens.some(token => token.kind === 'paste' && rest.includes(token.label))
+  const own = typedChips(item)
+  const chips = tokenChips(editedDisplay, tokens).map(chip => chip.token)
 
-  if (text === body && !added.length) {
-    return { ...item, display: editedDisplay }
+  // A label shows only the length of its paste, so the same text can hold an edited one.
+  if (editedDisplay === item.display && (!own || sameContent(chips, tokenChips(item.display, own).map(chip => chip.token)))) {
+    return item
   }
+
+  // A typed row's images are chips in the text; a data row's stay, next to the ones the edit adds.
+  const attachments = [
+    ...(item.attachments ?? []).filter(({ path }) => !own?.some(chip => chip.path === path)),
+    ...imageAttachments(own ? editedDisplay : editedDisplay.replace(item.display, ''), tokens)
+  ]
 
   // New text is a new submission (fresh id, no prior attempt), but the edit keeps what the
   // user queued it with: attachments, destination and the busy-control intent.
   const {
+    attachments: _a,
     failed: _f,
     goalResume: _g,
     inFlight: _i,
@@ -90,19 +111,15 @@ export function takeQueueItem(
     preparedText: _p,
     settle: _s,
     submissionId: _id,
-    typed: _t,
     ...kept
   } = item
 
   return {
     ...kept,
-    ...(added.length ? { attachments: [...(item.attachments ?? []), ...added] } : {}),
-    ...(resolved === undefined ? {} : { preparedText: text }),
-    ...(pasted
-      ? { typed: { expand: (value: string) => expandTokens(tokens)(value), text: editedDisplay.replace(item.display, () => body) } }
-      : {}),
+    ...(attachments.length ? { attachments } : {}),
+    ...(own ? typedInput(chips) : {}),
     display: editedDisplay,
-    text
+    text: expandTokens(chips)(editedDisplay)
   }
 }
 
@@ -118,12 +135,19 @@ export function removeAtInPlace<T>(arr: T[], i: number): T[] {
   return arr
 }
 
+const liveServerRows = () => (getUiState().info?.pending_submissions ?? []).filter(isServerQueued)
+
 interface PendingQueue {
   revision?: number
   destination?: SubmissionDestination
   edit: number | null
+  /** The admission being edited, when it is a row the gateway holds: its place moves as rows before it go. */
+  editServer?: string
   items: QueueItem[]
 }
+
+/** Where `item` is now; null once another client sent or removed it. */
+const rowIndex = (items: QueueItem[], item: QueueItem) => (items.includes(item) ? items.indexOf(item) : null)
 
 /** Drop row `i`; the row being edited stays the one being edited, or none when it is the one dropped. */
 function dropRow(queue: PendingQueue, i: number): void {
@@ -214,9 +238,10 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
       target.items = rebuildQueue(loadPendingInputs(owner), [...target.items, ...source.items])
 
       if (edited) {
-        target.edit = target.items.indexOf(edited)
+        target.edit = rowIndex(target.items, edited)
       }
 
+      target.editServer ??= source.editServer
       queues.current.delete(oldKey)
       queues.current.set(newKey, target)
     }
@@ -239,7 +264,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
     if (queue.revision !== pendingInputRevision) {
       const edited = queue.edit === null ? undefined : queue.items[queue.edit]
       queue.items = rebuildQueue(loadPendingInputs(destination), queue.items)
-      queue.edit = edited ? queue.items.indexOf(edited) : null
+      queue.edit = edited ? rowIndex(queue.items, edited) : null
       queue.revision = pendingInputRevision
     }
 
@@ -293,16 +318,37 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
     [getQueue]
   )
 
+  // Indexes past the local items address server rows (read live, not from
+  // render state: key handlers run between renders).
+  const serverRowAt = useCallback(
+    (index: number) => {
+      const local = queueRef.current.length
+
+      return index >= local ? liveServerRows()[index - local] : undefined
+    },
+    [queueRef]
+  )
+
   const queueEditRef = useMemo(
     () => ({
       get current() {
-        return getQueue().edit
+        const { edit, editServer, items } = getQueue()
+
+        if (editServer === undefined) {
+          return edit
+        }
+
+        const at = liveServerRows().findIndex(row => row.admission_id === editServer)
+
+        return at < 0 ? null : items.length + at
       },
       set current(value: number | null) {
-        getQueue().edit = value
+        const queue = getQueue()
+        queue.editServer = value === null ? undefined : serverRowAt(value)?.admission_id
+        queue.edit = queue.editServer === undefined ? value : null
       }
     }),
-    [getQueue]
+    [getQueue, serverRowAt]
   )
 
   const serverRows = (ui.info?.pending_submissions ?? []).filter(isServerQueued)
@@ -318,17 +364,6 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
           : t('canonical.queue.serverRow', String(row.status), String(row.user))
     )
   ]
-
-  // Indexes past the local items address server rows (read live, not from
-  // render state: key handlers run between renders).
-  const serverRowAt = useCallback(
-    (index: number) => {
-      const local = queueRef.current.length
-
-      return index >= local ? (getUiState().info?.pending_submissions ?? []).filter(isServerQueued)[index - local] : undefined
-    },
-    [queueRef]
-  )
 
   const queueDraft = useCallback(
     (index: number) => serverRowAt(index)?.user ?? queueRef.current[index]?.display ?? '',
@@ -367,13 +402,20 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const draft = useCallback(
-    (text: string, display: string, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => {
+    (
+      text: string,
+      display: string,
+      destination?: SubmissionDestination,
+      attachments?: QueueItem['attachments'],
+      typed?: TypedInput
+    ) => {
       const owner = pendingInputOwner(destination ?? captureDestination())
       const queue = getQueue(owner)
 
       const item: QueueItem = {
         ...queueItem(text, display),
         ...(attachments?.length ? { attachments } : {}),
+        ...typed,
         submissionId: randomUUID(),
         destination: owner,
         createdAt: nextQueueCreatedAt(queue.items.at(-1)?.createdAt)
@@ -385,8 +427,14 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const enqueue = useCallback(
-    (text: string, display = text, destination?: SubmissionDestination, attachments?: QueueItem['attachments']) => {
-      const { queue, item } = draft(text, display, destination, attachments)
+    (
+      text: string,
+      display = text,
+      destination?: SubmissionDestination,
+      attachments?: QueueItem['attachments'],
+      typed?: TypedInput
+    ) => {
+      const { queue, item } = draft(text, display, destination, attachments, typed)
       savePendingInput(item)
       queue.items.push(item)
       syncQueue()
@@ -488,8 +536,14 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   // One durable write: the row joins the queue only once its attempt is journaled,
   // so a failed write leaves the composer as the draft's only copy.
   const stage = useCallback(
-    (text: string, display = text, destination = captureDestination(), attachments?: QueueItem['attachments']) => {
-      const { queue, item } = draft(text, display, destination, attachments)
+    (
+      text: string,
+      display = text,
+      destination = captureDestination(),
+      attachments?: QueueItem['attachments'],
+      typed?: TypedInput
+    ) => {
+      const { queue, item } = draft(text, display, destination, attachments, typed)
       item.queued = false
       claim(queue, item)
       queue.items.push(item)
@@ -522,7 +576,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const takeQ = useCallback(
-    (i: number, editedDisplay?: string, tokens?: ComposerToken[]) => {
+    (i: number, editedDisplay?: string, tokens: ComposerToken[] = []) => {
       const queue = getQueue()
       const server = serverRowAt(i)
 
@@ -538,7 +592,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
         }
 
         const text = editedDisplay ?? server.user
-        const { item } = draft(text, text, queue.destination)
+        const { item } = draft(expandTokens(tokens)(text), text, queue.destination, imageAttachments(text, tokens))
         savePendingInput({ ...item, inFlight: true })
         item.inFlight = true
         queue.items.push(item)
