@@ -103,7 +103,7 @@ def record_trip(entry: Dict[str, Any]) -> None:
     """Append one trip line with a single ``O_APPEND`` write: no lock, no read, so it is cheap
     enough for the watchdog thread to finish before its hard ``os._exit`` (t_db4c9214: on a daemon
     thread 3 of 8 trips lost their line), and two writers cannot drop each other's line (Prism
-    2777c74d0091). ``trim_trips`` bounds the file off that path. Never raises."""
+    2777c74d0091). The runner's start bounds the file (``trim_trips``). Never raises."""
     try:
         path = trips_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +118,8 @@ def record_trip(entry: Dict[str, Any]) -> None:
 
 
 def trim_trips(lock_timeout: float = 1.0) -> None:
-    """Keep the last ``_KEEP_LINES`` lines; a no-op below that. Never raises."""
+    """Keep the last ``_KEEP_LINES`` lines; a no-op below that. Not while a trip may be recorded:
+    ``record_trip`` takes no lock. Never raises."""
     try:
         path = trips_path()
         with _file_lock(path, timeout=lock_timeout):

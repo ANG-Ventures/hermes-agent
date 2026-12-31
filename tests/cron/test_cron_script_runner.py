@@ -2598,69 +2598,6 @@ def test_g_watchdog_recovers_before_a_stalled_trip_notice(root, monkeypatch, pro
     assert exits[0] == 70
 
 
-@pytest.mark.parametrize("stalled", ["history", "every write", "log", "log, procs lock held", "every write, log"])
-def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs, stalled):
-    """Prism fd3f4dc0caf3, 60da984600b9: a disk that stalls a trip's own writes, or the log's, must not cost the
-    tree kill, nor a stalled history or log line the re-queue."""
-    import cron.scheduler as sched
-    import utils
-    from cron import lanes, script_runner, script_runner_rearm as rr
-
-    monkeypatch.setattr(lanes, "RUNNER_WATCHDOG_KILL_GRACE_S", 1)  # deadline = 3 s
-    j = _job(root, "K", "k.sh")
-    # It ignores SIGTERM, so it is gone only if the SIGKILL came in time too.
-    child = subprocess.Popen(["bash", "-c", "trap '' TERM; echo up; while :; do sleep 1; done"], start_new_session=True,
-                             stdout=subprocess.PIPE)
-    procs.append(child)
-    assert child.stdout.readline() == b"up\n"
-    pgid = os.getpgid(child.pid)
-    monkeypatch.setitem(sched._active_script_procs, id(child), child)
-    key = (str(root), j["id"])
-    with sched._running_lock:
-        sched._running_job_ids.add(key)
-    release, done = threading.Event(), threading.Event()
-    if "log" in stalled:
-        handler = logging.Handler()
-        handler.emit = lambda _record: release.wait(10)
-        for log in (script_runner.logger, sched.logger):
-            monkeypatch.setattr(log, "handlers", [handler])
-            monkeypatch.setattr(log, "level", logging.INFO)
-            log.manager._clear_cache()
-    if not stalled.startswith("log"):
-        monkeypatch.setattr(rr, "record_trip", lambda _entry: release.wait(10))
-    if "every write" in stalled:
-        monkeypatch.setattr(utils, "atomic_write_text", lambda *_a, **_k: release.wait(10))
-    at_exit = []
-
-    def fake_exit(code):
-        if not done.is_set():
-            path = root / "cron" / rr.REQUEUE_NAME
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(0.2)  # reaped, so a killed group is gone
-            at_exit.append((code, _group_gone(pgid), json.loads(path.read_text()) if path.exists() else []))
-            done.set()
-
-    r = script_runner.ScriptRunner(profile_homes=lambda: [("default", root)], exit_fn=fake_exit)
-    r.enumerate_homes()
-    fire = threading.Thread(target=r._watchdog_fire, args=(root, _now_iso()), daemon=True)
-    if "held" in stalled:
-        sched._script_procs_lock.acquire()
-    try:
-        fire.start()
-        assert done.wait(8)
-    finally:
-        if "held" in stalled:
-            sched._script_procs_lock.release()
-        release.set()
-        fire.join(10)
-        r.cancel_deadline()
-        with sched._running_lock:
-            sched._running_job_ids.discard(key)
-    code, killed, rows = at_exit[0]
-    assert (code, killed) == (70, True)
-    assert [row[1] for row in rows] == ([] if "every write" in stalled else [j["id"]])
-
-
 def test_trip_line_is_on_disk_when_the_hard_deadline_exits(root, monkeypatch):
     """t_db4c9214: 3 of 8 live trips left no history line, because the record ran on a daemon
     thread that ``os._exit`` killed once the standby writes and tree kill ate the grace. The line

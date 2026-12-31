@@ -975,13 +975,12 @@ class ScriptRunner:
 
     def _notify_trip(self, entry: dict) -> None:
         """#alerts page on the 2nd trip in 24 h (the 1st is self-healing and posts its #logs
-        receipt when the re-armed runner ticks); ``entry`` is already in the history. Never
-        raises."""
+        receipt when the re-armed runner ticks). ``entry`` is counted from memory: its history
+        line may still be on its way (Prism 07294afdaf5e). Never raises."""
         try:
             from cron import script_runner_rearm as rearm_policy
 
-            rearm_policy.trim_trips()
-            trips = rearm_policy.recent_trips()
+            trips = [t for t in rearm_policy.recent_trips() if t["epoch"] != entry["epoch"]] + [entry]
             if len(trips) >= 2:
                 rearm_policy.page_alerts(
                     f"🔴 cron script runner watchdog: {len(trips)} trips in 24 h; latest "
@@ -1111,7 +1110,7 @@ class ScriptRunner:
                 pgid = proc.pid
                 os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — POSIX-only runner (macOS LaunchAgent, spec §2)
                 groups.append((proc, pgid))
-            except Exception:
+            except OSError:
                 continue  # not logged: a stalled log would hold back the other groups' signals
 
         def alive(item) -> bool:
@@ -1419,6 +1418,8 @@ def _run(exit_info: Dict[str, Any]) -> int:
         script_runner_rearm.apply_pending_requeues()
         # Drain-killed runs whose tree outlived SIGKILL re-fire once it is gone (t_fa0b5cff).
         script_runner_rearm.apply_gated_refires()
+        # Only here, with no trip under way: the trim would drop a line appended beside it.
+        script_runner_rearm.trim_trips()
     stop = threading.Event()
     kwargs = runner.start_kwargs(stop)
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # windows-footgun: ok — POSIX-only runner (macOS LaunchAgent, spec §2)
