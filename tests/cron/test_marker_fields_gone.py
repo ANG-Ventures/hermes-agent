@@ -155,7 +155,7 @@ def _other_owner(home, jid):
 def _live_under_a_newer_attempt(monkeypatch, jid, attempt):
     """The row's attempt has a live owner, and the job's newest attempt a dead one: the check of the newest attempt
     alone would let it through."""
-    executions.create_execution(jid, source='builtin', scheduled_instant=SLOT)
+    executions.create_execution(jid, source='manual')
     with executions._transaction() as conn:
         assert conn.execute('UPDATE executions SET pid=4242 WHERE id=?', (attempt,)).rowcount == 1
     monkeypatch.setattr(executions, '_owner_is_live', lambda pid, *_: pid == 4242)
