@@ -86,7 +86,8 @@ def test_codex_user_interrupt_is_reported_and_cleared():
     agent._interrupt_requested = True
     agent._interrupt_message = "new correction"
 
-    def clear_interrupt():
+    def clear_interrupt(*, hard_cancel):
+        assert hard_cancel is False  # not the user's Stop: buffered steers survive
         agent._interrupt_requested = False
         agent._interrupt_message = None
 

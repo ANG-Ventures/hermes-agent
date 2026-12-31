@@ -403,10 +403,11 @@ def note_model_response(agent) -> None:
 
 
 def _undispatched_steer_rows(agent) -> list:
-    """``[(stage_id, row, parts)]``: transcript rows built from a steer or redirect drain,
-    appended to ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch``
-    clears it). ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies
-    made by pre-dispatch pruning still match."""
+    """``[(stage_id, row, parts)]``: transcript rows built from a steer drain, or from a redirect drain that
+    carried a ticket (a plain redirect is saved at once, with the draft it corrects), appended to
+    ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch`` clears it).
+    ``stage_id`` lives on ``row[_STEER_STAGE_KEY]`` until dispatch or take-back so copies made by
+    pre-dispatch pruning still match."""
     return vars(agent).setdefault("_steer_undispatched_rows", [])
 
 
@@ -469,12 +470,12 @@ def _join_shared_words(agent, row: Optional[dict] = None) -> None:
     agent._opener_mark = True
 
 
-def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:
+def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict, *, plain: bool) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).get(drain_attr, (None, None))
         if drained == expected_text and any(part.shared for part in parts or ()):
             _join_shared_words(agent, row)
-        if drained == expected_text and parts:
+        if drained == expected_text and parts and (plain or any(part.ticket is not None for part in parts)):
             seq = vars(agent).get("_steer_stage_seq", 0) + 1
             vars(agent)["_steer_stage_seq"] = seq
             row[_STEER_STAGE_KEY] = seq
@@ -482,15 +483,15 @@ def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) ->
 
 
 def stage_steer_row(agent, steer_text: str, row: dict) -> None:
-    """Record the row a drain of *steer_text* became: until a
-    request carrying it is dispatched, ``take_back_undispatched_steers`` can still return it unread."""
-    _stage_drained_row(agent, "_steer_last_drain", steer_text, row)
+    """Record the row a drain of *steer_text* became: until a request carrying it is dispatched,
+    ``take_back_undispatched_steers`` can still return it unread."""
+    _stage_drained_row(agent, "_steer_last_drain", steer_text, row, plain=True)
 
 
 def stage_redirect_row(agent, redirect_text: str, row: dict) -> None:
-    """Record the row a redirect drain of *redirect_text* became, using its own drain slot so a
-    subsequent tool-tail steer drain cannot clobber it."""
-    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row)
+    """Record the row a redirect drain of *redirect_text* became, when it held a ticket, using its own
+    drain slot so a subsequent tool-tail steer drain cannot clobber it."""
+    _stage_drained_row(agent, "_redirect_last_drain", redirect_text, row, plain=False)
 
 
 def detach_undispatched_steer_rows(agent, messages: list) -> list[dict]:
