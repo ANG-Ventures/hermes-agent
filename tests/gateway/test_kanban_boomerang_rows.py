@@ -10,7 +10,6 @@ import pytest
 from gateway import kanban_boomerang_wake as bw, session_ask
 from gateway.kanban_watchers_notifier import claimant_id
 from hermes_cli import kanban_wakes as wakes
-from hermes_state import SessionDB
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
 
 
@@ -478,54 +477,13 @@ def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: 
     assert not bw.BoomerangWakeState().handbacks()
 
 
-@pytest.mark.parametrize('outcome, silent', [('surfaced', True), ('dropped', False)])
-@pytest.mark.parametrize('events', [(1, 2), (2, 1)])   # a deferred page is claimed again after a newer event
-def test_a_later_closed_wake_is_found(request, outcome, silent, events):
-    # t_14c4efd2: ``claims`` gives the open rows only
+def test_a_lost_line_names_a_later_open_wake(request):
+    # t_14c4efd2, on the board rows
     r = request.getfixturevalue('rig')
     state = bw.BoomerangWakeState()
-    mine, later = (entry(r, eid) for eid in events)
+    mine, later = entry(r, 1), entry(r, 2)
     assert state.claim(mine['key'], mine) and state.claim(later['key'], later)
-    state.update_claim(later['key'], state='terminal', outcome=outcome)
-    assert later['key'] not in state.claims()
-    found = bw.wake_queue._later_wake(state, dict(claim_key=mine['key'], task_id=r.tid, board='default'))
-    assert (found or {}).get('key') == (later['key'] if silent else None)
-
-
-@pytest.mark.parametrize('ends', ['ran', 'never ran', 'later wake closed'])
-def test_a_lost_line_waits_for_the_wakes_own_turn(request, monkeypatch, ends):
-    # t_14c4efd2, on the board rows: held while the turn can still arrive, posted only when it did not
-    r = request.getfixturevalue('rig')
-    state, runner = bw.BoomerangWakeState(), r.runner()
-    mine, later = entry(r, 1) | dict(wake_text='JOB FAILED rc=7'), entry(r, 2)
-    assert state.claim(mine['key'], mine) and state.claim(later['key'], later)
-    sent, refuse = [], ends == 'later wake closed'
-
-    async def send(_runner, _entry, text):
-        sent.append(text)
-        return True
-
-    async def refused(_event):
-        return None
-
-    monkeypatch.setattr(bw, 'post_line', send)
-    if refuse:
-        monkeypatch.setattr(r.adapter, 'handle_message', refused)
-    asyncio.run(bw._lost(runner, mine, 'timeout', state))
-    (did, row), = bw.BoomerangWakeState().handbacks().items()
-    assert sent == [] and row['parts'] == (['turn', 'line'] if refuse else ['line'])
-    if refuse:
-        state.update_claim(later['key'], state='terminal', outcome='dropped')
-    else:
-        assert row['taken']['session_id'] == r.entry.session_id
-        state.update_handback(did, taken=row['taken'] | dict(at=time.time() - 600))
-    if ends == 'ran':
-        db = SessionDB(db_path=r.home / 'state.db')
-        db.create_session(r.entry.session_id, source='telegram', session_key=r.entry.session_key)
-        db.append_message(r.entry.session_id, 'user', 'JOB FAILED rc=7')
-        db.close()
-    asyncio.run(bw.deliver_handbacks(runner, state))
-    lost = f'⚠️ boomerang-wake lost {r.tid} (reason: timeout)'
-    assert sent == {'ran': [], 'never ran': [f'{lost}; the session took the wake but no turn ran with it'],
-                    'later wake closed': [lost]}[ends]
-    assert list(state.handbacks()) == ([did] if refuse else [])
+    state.update_claim(mine['key'], state='terminal', outcome='lost')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == '; a later wake for this card has started'
+    state.update_claim(later['key'], state='terminal', outcome='dropped')
+    assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == ''

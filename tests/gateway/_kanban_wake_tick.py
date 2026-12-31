@@ -1,11 +1,9 @@
-"""One real kanban notifier tick, and turns that ran, for the boomerang-wake tests, on the ``env`` of ``test_kanban_boomerang_wake_dispatch``."""
+"""One real kanban notifier tick for the boomerang-wake tests, on the ``env`` of ``test_kanban_boomerang_wake_dispatch``."""
 from __future__ import annotations
 
 import asyncio
 
 from gateway import kanban_boomerang_wake as ah
-from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
 from tests.waiting import async_wait_until
 
 
@@ -46,15 +44,3 @@ def tick(env) -> list:
         mp.setattr(asyncio, "sleep", real_sleep)
         mp.setattr(ah, "run_entry", run_entry)
     return env["adapter"].handled
-
-
-def ran(env) -> None:
-    """The home session ran every turn it took: its transcript has their text."""
-    db = SessionDB(db_path=get_hermes_home() / "state.db")
-    try:
-        for turn in env["adapter"].handled:
-            sid, key = (turn.metadata[k] for k in ("gateway_session_id", "gateway_session_key"))
-            db.create_session(sid, source="discord", session_key=key)
-            db.append_message(sid, "user", f"[Wed 08:12] {turn.text}")
-    finally:
-        db.close()
