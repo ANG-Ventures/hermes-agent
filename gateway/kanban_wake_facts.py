@@ -109,13 +109,17 @@ def _facts(entry: dict, diff_lines: int) -> str:
 
     deadline = time.monotonic() + READ_LIMIT_S
     out: list = []
-    pr = _named_pr(entry)
+    # A job's own wake is about the PR its event names, known only once the card is read.
+    job = entry.get("row") == "mechanical_wake"
+    claimed = _claimed_pr(entry)
+    pr = None if job else claimed
     card_read = _start(_read_card, entry)
     pr_read = _start(_get, _pull(pr)) if pr else None
     card = _take(out, f"Card {entry['task_id']}", card_read, deadline, lambda read: read[0])
-    if pr is None and card and card[1]:
-        pr = card[1][0]
-        pr_read = _start(_get, _pull(pr))
+    if pr is None and card:
+        _, handback_prs, event_prs = card
+        pr = next(iter([*(event_prs if job else []), *([claimed] if claimed else []), *handback_prs]), None)
+        pr_read = _start(_get, _pull(pr)) if pr else None
     show = f"`hermes kanban --board {entry.get('board') or 'default'} show {entry['task_id']}`"
     again = f"card: {show}"
     if pr and pr_read:
@@ -124,7 +128,8 @@ def _facts(entry: dict, diff_lines: int) -> str:
                   f"diff: `{_diff_command(pr)}`")
         _pr_sections(out, pr, pr_read, deadline, diff_lines)
     else:
-        out.append("## PR: none found on the card." if card else
+        out.append(f"## PR: none found in {'the event, ' if job else ''}the claim, the card's title, its result or its "
+                   "last ended run. The card's body and comments were not searched for one." if card else
                    "## PR: unknown, the card was not read. Look for one on the card.")
     rules = rules_text(entry.get("row") or "")
     if rules:
@@ -140,21 +145,21 @@ def _facts(entry: dict, diff_lines: int) -> str:
 
 # --- the card ---------------------------------------------------------------------------------------------------
 
-def _named_pr(entry: dict) -> Optional[tuple]:
-    """The PR the wake is about: for a job's own wake the first one its text names, else the claim's own PR."""
-    from hermes_cli import kanban_open_pr as _op
-
-    if entry.get("row") == "mechanical_wake":
-        for ref in _op.extract_pr_refs(entry.get("wake_text")):
-            if _op.is_fleet_ref(ref):
-                return ref.repo, int(ref.number)
+def _claimed_pr(entry: dict) -> Optional[tuple]:
     repo, _, number = str(entry.get("pr") or "").partition("#")
     return (repo, int(number)) if number else None
 
 
-def _read_card(entry: dict) -> tuple[str, list]:
-    """The card as ``kanban show`` prints it, less its history, and the fleet PRs its last handback names."""
-    from hermes_cli import kanban_db as kb, kanban_open_pr as _op
+def _fleet_prs(*texts: Any, metadata: Any = None) -> list:
+    from hermes_cli import kanban_open_pr as _op
+
+    return [(ref.repo, int(ref.number)) for ref in _op.extract_pr_refs(*texts, metadata=metadata) if _op.is_fleet_ref(ref)]
+
+
+def _read_card(entry: dict) -> tuple[str, list, list]:
+    """The card as ``kanban show`` prints it, less its history, the fleet PRs its last handback names, and those the
+    waking event's own text names."""
+    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_notify import read_wake_card
     from hermes_cli.kanban_output import _fmt_ts
 
@@ -169,8 +174,7 @@ def _read_card(entry: dict) -> tuple[str, list]:
     running = [run for run in found[0] if not run.ended_at]
     event = next((e for e in card.events if e.id == int(entry["event_id"])), None)
     last = ended[-1] if ended else None
-    prs = [(ref.repo, int(ref.number)) for ref in _op.extract_pr_refs(
-        task.result, last and last.summary, task.title, metadata=last and last.metadata) if _op.is_fleet_ref(ref)]
+    prs = _fleet_prs(task.result, last and last.summary, task.title, metadata=last and last.metadata)
     lines = [f"Task {task.id}: {task.title}", f"  status:    {task.status}", f"  assignee:  {task.assignee or '-'}",
              f"  PRs:       {', '.join(f'{repo}#{number}' for repo, number in prs) or '-'}"]
     if event:
@@ -192,7 +196,7 @@ def _read_card(entry: dict) -> tuple[str, list]:
         lines += [f"{name}: {_cut(text, RESULT_MAX)}" for name, text in (
             ("summary", last.summary), ("error", last.error),
             ("metadata", json.dumps(last.metadata, ensure_ascii=False) if last.metadata else "")) if text]
-    return "\n".join(lines), prs
+    return "\n".join(lines), prs, _fleet_prs(((event and event.payload) or {}).get("text"))
 
 
 # --- the PR (REST only) -------------------------------------------------------------------------------------------
@@ -238,9 +242,13 @@ def _pr_sections(out: list, pr: tuple, pr_read: tuple, deadline: float, diff_lin
     _take(out, f"Changed files of {name}", files, deadline, lambda read: _files_text(pr, pull, *read, diff_lines))
 
 
-def _read_files(pr: tuple) -> tuple[list, str]:
-    """The changed files, then the PR's head as it is after that read."""
-    return _get(f"{_pull(pr)}/files?per_page={FILES_PAGE}"), _get(_pull(pr))["head"]["sha"]
+def _read_files(pr: tuple) -> tuple[list, tuple]:
+    """The changed files, then the PR's head and base as they are after that read."""
+    return _get(f"{_pull(pr)}/files?per_page={FILES_PAGE}"), _ends(_get(_pull(pr)))
+
+
+def _ends(pull: dict) -> tuple:
+    return pull["head"]["sha"], pull["base"]["sha"]
 
 
 def _pull_text(pull: dict) -> str:
@@ -261,9 +269,12 @@ def _read_checks(repo: str, head: str) -> str:
     runs = _ow._gh_pages(f"repos/{repo}/commits/{head}/check-runs", "check_runs", read=_gh)
     if runs is None:
         raise LookupError("check runs unread")
-    workflows, superseded = _ow._workflow_runs(repo, head, _gh) if _ow._needs_workflow_map(runs) else ({}, frozenset())
+    mapped = _ow._needs_workflow_map(runs)
+    workflows, superseded = _ow._workflow_runs(repo, head, _gh) if mapped else ({}, frozenset())
     counts = Counter(str(run.get("conclusion") or run.get("status")) for run in runs)
     lines = ["check runs: " + (", ".join(f"{n} {result}" for result, n in counts.most_common()) or "none")]
+    if mapped and not workflows:
+        lines.append("reruns could not be checked (no workflow runs read): a red listed here may be an older run")
     lines += [f"{'review, not CI' if is_review_run(run) else 'red'}: {run.get('name')} <{run.get('html_url')}> "
               f"{(run.get('output') or {}).get('title') or ''}".rstrip()
               for run in _ow.red_check_runs(runs, workflows, superseded)]
@@ -280,7 +291,7 @@ def _read_checks(repo: str, head: str) -> str:
     return "\n".join(lines)
 
 
-def _files_text(pr: tuple, pull: dict, rows: list, head_after: str, diff_lines: int) -> str:
+def _files_text(pr: tuple, pull: dict, rows: list, ends_after: tuple, diff_lines: int) -> str:
     total, changed = pull["changed_files"], pull["additions"] + pull["deletions"]
     listed = [f"{row['status']} +{row['additions']} -{row['deletions']} {row['filename']}" for row in rows]
     if total > len(rows):
@@ -288,8 +299,8 @@ def _files_text(pr: tuple, pull: dict, rows: list, head_after: str, diff_lines: 
     diff = "\n".join(f"\n--- {row['filename']}\n{row.get('patch') or '[no text from GitHub: binary, renamed or too large]'}"
                      for row in rows)
     head = pull["head"]["sha"]
-    if head_after != head:
-        why = "the PR's head moved while it was read"
+    if ends_after != _ends(pull):
+        why = "the PR's head or base moved while it was read"
     elif changed > diff_lines or total > len(rows) or len(diff) > DIFF_MAX_CHARS:
         why = (f"{changed} changed lines in {total} files, {len(diff)} characters read, are over the size limit "
                f"({diff_lines} lines, {FILES_PAGE} files, {DIFF_MAX_CHARS} characters)")

@@ -373,6 +373,12 @@ def text_hash(text: Optional[str]) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+def title_form(title: Any) -> Any:
+    """t_a56ff25e: ``title`` as Linear stores it, each run of spaces one space (measured live 2026-12-31). Never a line break:
+    egress reads a secret by where its line starts."""
+    return re.sub(" {2,}", " ", title) if isinstance(title, str) else title
+
+
 def origin_led(text: Optional[str]) -> bool:
     """H1: the first non-empty line of ``text`` begins ``origin:`` (the kernel header's form). On Linear's text this is
     the unsupported record (:data:`ORIGIN_LINE`)."""
@@ -680,7 +686,11 @@ def _guard(field: str, value: Any) -> str:
     """What the store keeps of a guarded value: the exact text's hash, or the priority's Linear bucket. Two values
     with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal). A
     stored body guard is over Linear's text, never the local header (:func:`split_body`)."""
-    return value if field == LINEARS_PRIORITY else str(priority_bucket(value)) if field == "priority" else text_hash(value)
+    if field == LINEARS_PRIORITY:
+        return value
+    if field == "priority":
+        return str(priority_bucket(value))
+    return text_hash(title_form(value) if field == "title" else value)
 
 
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
@@ -1081,7 +1091,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
         if wired:   # a card taken in from Linear is stored encoded: what leaves is the text itself
             sent = lambda: _text_values(_texts(leaves()))   # noqa: E731
-        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
+        if all(held.get(f) == _guard(f, texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
             return sr._secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
         # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern

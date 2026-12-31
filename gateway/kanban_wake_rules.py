@@ -13,9 +13,6 @@ _DIRTY = "boomerang/references/dirty-pr-child-reads.md"
 _TRAIN = "boomerang/references/main-train-inherited-replay-red-child-reads.md"
 _WORKER = "kanban-worker/SKILL.md"
 
-#: The most characters of quoted text one row carries.
-MAX_CHARS = 1500
-
 _MOVED = (_WAKES, (
     "re-read the card's status, assignee and the PR head twice, first and again right before the verdict.",
     "A moved card or head means `surface` with \"no action needed\" and your read of the old head as carry-forward "

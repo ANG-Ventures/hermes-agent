@@ -82,6 +82,18 @@ def apply_stream_policy(kwargs: dict, agent: Any) -> None:
         kwargs.pop("stream_options", None)
 
 
+def rejects_stream_options(exc: BaseException) -> bool:
+    """A 400/422 whose body names ``stream_options`` as an unknown/extra field: strict
+    OpenAI-compatible endpoints (Azure AI Foundry MaaS, Pydantic ``extra_forbidden``) reject
+    the usage extension outright (#9705). Distinct from "stream not supported", which turns
+    streaming off on this route (``_disable_streaming`` is a route verdict)."""
+    if getattr(exc, "status_code", None) not in (400, 422):
+        return False
+    body = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
+    return "stream_options" in body and any(
+        k in body for k in ("extra", "not supported", "unrecognized", "unexpected", "unknown"))
+
+
 def resolve_request_compat(*, model: str, provider: str = "", base_url: str = "", profile: Any = None,
                            supports_prompt_cache_key: bool = False, config: dict | None = None,
                            role_model: str | None = None) -> RequestCompat:

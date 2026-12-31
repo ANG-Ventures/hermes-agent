@@ -37,7 +37,7 @@ def github(monkeypatch):
     tokens that may read, None = any."""
     answers = {
         PULL: {"title": "Fix the reader", "state": "open", "merged_at": None, "draft": False, "labels": [{"name": "hold"}],
-               "head": {"sha": HEAD, "ref": "fix/reader"}, "base": {"ref": "main"}, "mergeable_state": "blocked",
+               "head": {"sha": HEAD, "ref": "fix/reader"}, "base": {"ref": "main", "sha": "c" * 40}, "mergeable_state": "blocked",
                "additions": 2, "deletions": 0, "changed_files": 2},
         f"{PULL}/files": [_file("gateway/reader.py", "@@ -1 +1,2 @@\n+READER_LINE"), _file("tests/test_reader.py", "+TEST_LINE")],
         f"repos/{REPO}/commits/{HEAD}/check-runs": {"check_runs": [
@@ -126,9 +126,9 @@ def test_the_first_reads_and_the_rules_are_in_the_brief(env, github):
 
 
 def test_every_wake_row_has_short_rules():
-    from gateway.kanban_wake_rules import MAX_CHARS, rules_text
+    from gateway.kanban_wake_rules import rules_text
 
-    assert {row: len(rules_text(row)) for row in ah.ALLOWED if not 0 < len(rules_text(row)) <= MAX_CHARS} == {}
+    assert {row: len(rules_text(row)) for row in ah.ALLOWED if not 0 < len(rules_text(row)) <= 1500} == {}
 
 
 @pytest.mark.parametrize("limit, inside", [({}, True), ({"brief_diff_lines": 2}, True), ({"brief_diff_lines": 1}, False)])
@@ -140,14 +140,16 @@ def test_a_diff_over_the_line_limit_is_a_file_list_and_a_command(env, github, li
     assert ("Diff left out: 2 changed lines in 2 files" in brief and "(1 lines, 100 files, 20000 characters). Read it with: gh api" in brief) is not inside
 
 
-def test_a_diff_of_another_head_is_left_out(env, github):
+@pytest.mark.parametrize("moves", [{"head": {"sha": "b" * 40, "ref": "fix/reader"}}, {"base": {"ref": "main", "sha": "d" * 40}}],
+                         ids=["head", "base"])
+def test_a_diff_of_another_head_or_base_is_left_out(env, github, moves):
     """Only deletions in the new file list: no row says which head it belongs to."""
-    before, moved = github[PULL], {**github[PULL], "head": {"sha": "b" * 40, "ref": "fix/reader"}}
+    before, moved = github[PULL], {**github[PULL], **moves}
     github[PULL] = lambda: moved if f"{PULL}/files?per_page=100" in github["calls"] else before
     github[f"{PULL}/files"] = [_file("gateway/reader.py", "-READER_LINE", status="removed")] * 2
     _switch(brief_facts=True)
     brief = _brief(env, _handed_back(env))
-    assert "READER_LINE" not in brief and "the PR's head moved while it was read" in brief
+    assert "READER_LINE" not in brief and "the PR's head or base moved while it was read" in brief
 
 
 def test_a_failed_or_slow_read_is_one_line_and_the_helper_starts(env, github):
@@ -206,20 +208,51 @@ def test_a_full_status_page_says_it_may_be_incomplete(env, github, rows, full):
     assert ("this list may be incomplete" in _brief(env, _handed_back(env))) is full
 
 
-@pytest.mark.parametrize("text", [
-    f"your PR {REPO}#88 is named by main-train",
-    f"{REPO}#88 waits on {REPO}#71; see https://github.com/{REPO}/pull/88"])
-def test_a_job_wake_reads_the_pr_its_text_names(env, github, text):
+@pytest.mark.parametrize("workflow_runs, unread", [
+    (None, True),
+    ({"workflow_runs": [{"id": n, "check_suite_id": n, "workflow_id": 5, "event": "push", "conclusion": "failure"}
+                        for n in (8, 9)]}, False)])
+def test_reds_say_when_reruns_could_not_be_checked(env, github, workflow_runs, unread):
+    """lint failed, then passed in a rerun of its workflow: only the workflow runs tell the two apart from two checks."""
+    github[f"repos/{REPO}/commits/{HEAD}/check-runs"] = {"check_runs": [
+        {"id": 1, "name": "lint", "conclusion": "failure", "html_url": "https://ci/lint", "check_suite": {"id": 8}},
+        {"id": 2, "name": "lint", "conclusion": "success", "check_suite": {"id": 9}}]}
+    github[f"repos/{REPO}/actions/runs"] = workflow_runs
+    _switch(brief_facts=True)
+    brief = _brief(env, _handed_back(env))
+    assert ("red: lint" in brief) is unread
+    assert ("reruns could not be checked" in brief and "may be an older run" in brief) is unread
+
+
+@pytest.mark.parametrize("text, title", [
+    (f"main-train stopped on {REPO}#88", "The job's own PR"),
+    (f"{REPO}#88 waits on {REPO}#71; see https://github.com/{REPO}/pull/88", "The job's own PR"),
+    ("the job stopped: rc=1", "Fix the reader")])   # names none: the claim's PR
+def test_a_job_wake_reads_the_pr_its_event_names(env, github, text, title):
+    """The rendered wake puts the card's title, which names #71, before the event's own text."""
     github[f"repos/{REPO}/pulls/88"] = {**github[PULL], "title": "The job's own PR"}
     _switch(brief_facts=True)
-    entry = _handed_back(env, row="mechanical_wake", wake_text=text)
-    assert "The job's own PR" in _brief(env, entry)
+    tid = _card(env, title=f"Follow-up to {REPO}#71")
+    _worker_close(tid)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+                     (tid, "mechanical_wake", json.dumps({"source": "main-train", "text": text}), int(time.time())))
+    entry = _claimed_entry(env, tid, row="mechanical_wake", kind="mechanical_wake", pr=f"{REPO}#71", head=HEAD,
+                           wake_text=f"Follow-up to {REPO}#71: {text}")
+    brief = _brief(env, entry)
+    assert re.findall(r"^> title: (.*)$", brief, re.M) == [title]
 
 
 def test_a_claim_without_a_pr_uses_the_one_the_handback_names(env, github):
     _switch(brief_facts=True)
     assert "> title: Fix the reader" in _brief(env, _handed_back(env, pr=None, head=None))
-    assert "## PR: none found on the card." in _brief(env, _handed_back(env, pr=None, head=None, summary="measured"))
+
+
+def test_no_pr_found_says_where_the_gateway_looked(env, github):
+    _switch(brief_facts=True)
+    brief = _brief(env, _handed_back(env, pr=None, head=None, summary="measured", body=f"see {REPO}#71"))
+    assert ("## PR: none found in the claim, the card's title, its result or its last ended run. The card's body and "
+            "comments were not searched for one.") in brief
 
 
 def test_a_claim_closed_during_the_reads_starts_no_child(env, github):

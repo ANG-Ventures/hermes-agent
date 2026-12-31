@@ -17,6 +17,14 @@ status since the older one was claimed (its verdict would be refused as ``state 
 takes the older one's place in line and carries its text; the older claim closes with outcome ``merged``
 and ``merged_into``, in the same write. A ``mechanical_wake`` never merges either way: each one reports its
 own job. A wake whose child has started is never merged.
+
+The line of a lost wake ends with "; a later wake for this card ..." when :func:`_later_wake` finds one. That read
+chooses words only, so a slow one never holds the line: when it takes over ``WORDING_WAIT_S``, or is skipped because
+an earlier one has not ended, the line goes out without the suffix. A line without it does not say that there is no
+later wake. The read waits for ``kanban_boomerang_wake._LOCK``, which every read and write of the wake state holds.
+With ``records.owed_wakes`` on **or in shadow** that includes asking the cards' boards, over ssh when they are on
+another computer: one hold may then last ``kanban_coordinator.CALL_S`` (see ``kanban_wake_rows``). So nothing on the
+event loop may take that lock, and building a ``BoomerangWakeState`` takes it.
 """
 from __future__ import annotations
 
@@ -39,6 +47,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
+from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -356,7 +365,7 @@ def keep_started_names(data: dict, archived: dict) -> None:
         claims[name] = dict(claim, key=name)
         if claim.get("state") != ah.STATE_TERMINAL:
             claims[key] = archived.get(key) or dict(claim, state=ah.STATE_TERMINAL, outcome="redispatched_after_restart",
-                                                    redispatched_as=name)
+                                                    redispatched_as=name, reason=RESTART_CUT)
         for did, row in ah.BoomerangWakeState._handbacks_of(data).items():
             if row.get("claim_key") == key:
                 data["handbacks"][did] = dict(row, claim_key=name)
@@ -766,7 +775,7 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 LOST_PREFIX = "⚠️ boomerang-wake lost "
 HANDED_OVER = "the wake was handed over"   # the session accepted it; a busy queue, a stop or a crash can still lose it
 TO_HERE = " to this session"
-# limit-reason: two local reads take ms; the same reads of a board on another computer may take 600 s each (CALL_S)
+# limit-reason: two local reads take ms; each may wait for a board on another computer for 600 s (CALL_S)
 WORDING_WAIT_S = 10.0
 _WORDING_READS = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-line-read")
 _unanswered: Optional[Future] = None   # the read that outlived its wait; until it ends, lines go out without a read
@@ -784,6 +793,21 @@ def lost_lines(task_id: str, reason: str) -> dict:
         "line": f"{LOST_PREFIX}{task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
         "delivered_line": accepted + TO_HERE,
         "delivered_away_line": accepted + " to the card's owner session, not to this chat"}
+
+
+def busy_lines(task_id: str, busy_s: float) -> dict:
+    """The chat lines of a wake that could start no helper because its session stayed busy: ``delivered_line`` once
+    the session accepted the wake (t_71436b28), ``owed_line`` while a refused wake is still tried again (t_afe3da49).
+    One that was given up on keeps the row's ``line``, which says failed."""
+    why = f"boomerang-wake {task_id}: no helper ran (this session was busy for {busy_s:.0f} s); "
+    return {"owed_line": why + "the wake is not handed over yet", "delivered_line": f"{why}{HANDED_OVER} here instead"}
+
+
+def line_kind(text: str) -> str:
+    """Which line this is, for the log: its fixed opening words and whether it says the wake was handed over. The rest
+    can hold a card's own text."""
+    opening = " ".join(word for word in text.split(":", 1)[0].split() if not word.startswith(("t_", "(")))
+    return f"{opening!r}, wake handed over: {'yes' if HANDED_OVER in text else 'not said'}"
 
 
 def _route_is_home(runner: Any, handback: dict) -> bool:
@@ -843,8 +867,8 @@ def _later_wake(state: Any, handback: dict) -> str:
 
 
 async def send_part(runner: Any, state: Any, handback: dict, part: str, failure: dict, *, handled: bool,
-                    arrived: bool, turn_failed: bool) -> bool:
-    """One part of a pending handback; ``failure`` says why it was not taken."""
+                    arrived: bool, turn_failure: Optional[dict]) -> bool:
+    """One part of a pending handback; ``failure`` says why it was not taken, ``turn_failure`` why its turn just was not."""
     from gateway import kanban_boomerang_wake as ah
 
     token = ah._SEND_FAILURE.set(failure)
@@ -852,7 +876,8 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
         if part == ah.PART_TURN:
             return await ah.resurface(runner, handback, handback.get("turn"))
         if handled:
-            return await ah._deliver_handled_line(runner, handback, handback, turn_failed=turn_failed)
+            refused = turn_failure is not None or bool(handback.get("turn_failed"))
+            return await ah._deliver_handled_line(runner, handback, handback, turn_failed=refused)
         # ``delivered_line``: only on the turn part's receipt (``arrived``), never for a turn that is still owed or
         # was dead-lettered. That receipt is the session's acceptance, not a turn, so the line never says delivered.
         accepted = handback.get("delivered_line") if arrived else None
@@ -864,7 +889,10 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
             later = await _for_wording(_later_wake, state, handback, unread="")
         if accepted:   # the replace: a line stored by a gateway from before t_b43bcc62
             accepted = accepted.replace("the wake was delivered", HANDED_OVER) + "; whether a turn ran on it is not known"
-        return await ah.post_line(runner, handback, str(accepted or handback.get("line") or "") + later)
+        # Refused, but not for good: the turn is tried again, so its wake has not failed.
+        owed = turn_failure is not None and not (turn_failure.get("ended") or turn_failure.get("permanent"))
+        line = accepted or (handback.get("owed_line") if owed else None) or handback.get("line")
+        return await ah.post_line(runner, handback, str(line or "") + later)
     finally:
         ah._SEND_FAILURE.reset(token)
 
@@ -939,6 +967,7 @@ def unless_stopped(entry: dict, state: Any, run: Callable[..., tuple], *args: An
     and has its own switch."""
     if entry.get("event_id") is not None:
         refuse_if_stopped(state)
+        CARD_EVENT_HELPER.set(True)   # in this child's own copy of the context (_run_child_watched)
     return run(*args)
 
 
@@ -1022,6 +1051,24 @@ def _page_unreadable(path: Path, exc: OSError) -> None:
     logger.error("kanban boomerang-wake: %s", fault)
     if not start_page(_PAGER, f"{path.stem}.unreadable-{version}{path.suffix}", f"⚠️ boomerang-wake: {fault}."):
         logger.error("kanban boomerang-wake: the unreadable state file %s was not paged", path)
+
+
+def append_records(path: Path, records: list) -> None:
+    """Append ``records`` as JSON lines, fsynced. A torn tail (crash mid-append) is closed with a
+    newline first, so a new record never joins the fragment (Prism e9d482d1e7d6 / 12cc7535efb9)."""
+    if not records:
+        return
+    payload = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                payload = b"\n" + payload
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def read_state(path: Path) -> tuple[dict, Optional[str]]:

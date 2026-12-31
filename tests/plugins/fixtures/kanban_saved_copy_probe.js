@@ -54,7 +54,10 @@ function open(search) {
     const u = new URL(url, "http://x"), path = u.pathname.replace("/api/plugins/kanban", "");
     const method = (init && init.method) || "GET";
     calls.push({ method, path, url, body: init && init.body });
-    if (method !== "GET") return Promise.resolve({ results: [] });
+    if (method === "DELETE" && server.refuseDelete) {
+      return Promise.reject(Object.assign(new Error("409"), { body: '{"detail":"archive it instead","code":"linear_no_hard_delete"}' }));
+    }
+    if (method !== "GET") return server.write ? server.write() : Promise.resolve({ results: [] });
     if (path === "/api/auth/me") {
       return server.user ? Promise.resolve({ provider: server.provider, org_id: "", user_id: server.user })
         : Promise.reject(Object.assign(new Error("401"), { status: 401 }));
@@ -62,6 +65,7 @@ function open(search) {
     if (path === "/config") return Promise.resolve(server.config);
     if (path === "/boards") return server.lists();
     if (path === "/board") return server.board(u.searchParams);
+    if (path.startsWith("/tasks/") && server.task) return Promise.resolve({ task: server.task });
     if (path.startsWith("/tasks/")) {
       return u.searchParams.get("board") === "ops" ? Promise.resolve({ task: { id: "t_9" } })
         : Promise.reject(Object.assign(new Error("404"), { status: 404 }));
@@ -109,6 +113,27 @@ function open(search) {
     first(n) { cells = []; return page.again(n); },
     again(n) { at = 0; return n.type(n.props); },
     named(name, from) { return page.node((x) => x.type && x.type.name === name, from); },
+    // The open card's panel, as a page of its own. ``press`` is one of its buttons.
+    async panel(id) {
+      page.columns().onOpen(id);
+      await page.render();
+      const { type, props } = page.named("TaskDrawer"), pageCells = cells, own = [];
+      const draw = async () => {
+        cells = own;
+        for (let i = 0; i < 4; i++) { at = 0; effects = []; panel.tree = type(props); effects.forEach((run) => run()); await tick(); }
+        cells = pageCells;
+      };
+      const panel = { async press(label) {
+        await draw();
+        const detail = page.named("TaskDetail", panel.tree), actions = page.named("StatusActions", detail.type(detail.props));
+        cells = [];
+        const row = page.again(actions);
+        cells = pageCells;
+        page.node((x) => x.type === "Button" && page.text(x) === label, row).props.onClick();
+        await page.render();
+      } };
+      return panel;
+    },
     writes: () => calls.filter((c) => c.method !== "GET"),
     // Answers the open question with yes.
     async yes() { page.named("KanbanDialogs").props.dialogProps.onConfirm(); await page.render(); },
@@ -301,15 +326,188 @@ const cases = {
     for (const start of [(p) => p.columns().onDelete("t_1"), (p) => p.columns().onDeleteSelected(1),
       (p) => p.columns().onMove("t_1", "archived"), (p) => p.named("BulkActionBar").props.onApply({ archive: true }, "Archive?")]) {
       let p = await ask(start);
-      server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));
-      p.named("BoardToolbar").props.onRefresh();
-      await p.render();
+      server.board = () => Promise.resolve(board([card("t_1", "done"), card("t_2", "ready")]));  // no event told the page
       await p.yes();
       assert.deepStrictEqual(p.writes(), [], "it was finished while the question was open");
       assert.match(p.notDone(), /t_1/);
       p = await ask(start);
       await p.yes();
       assert.strictEqual(p.writes().length, 1, "and unchanged it goes through");
+    }
+  },
+
+  // t_a7ce49f5: "Archive instead?" is a question of its own, asked after the delete was confirmed.
+  async card_is_checked_again_after_archive_instead() {
+    server.refuseDelete = true;
+    const posts = (p) => p.writes().filter((c) => c.method === "POST").map((c) => JSON.parse(c.body));
+    for (const [ids, start] of [[["t_1"], (p) => p.columns().onDelete("t_1")],
+      [["t_1", "t_2"], (p) => p.columns().onDeleteSelected(2)]]) {
+      for (const changes of [true, false]) {
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened();
+        ids.forEach((id) => p.columns().toggleSelected(id, true));
+        await p.render();
+        start(p);
+        await p.render();
+        await p.yes();
+        assert.strictEqual(p.named("KanbanDialogs").props.dialogProps.title, "Archive instead?");
+        if (changes) server.board = () => Promise.resolve(board([card("t_1", "running"), card("t_2", "ready")]));  // no event told the page
+        await p.yes();
+        assert.deepStrictEqual(posts(p), changes ? [] : [{ ids, archive: true }]);
+        if (changes) assert.match(p.notDone(), /t_1/);
+      }
+    }
+  },
+
+  // window.prompt stops the page, so what changed behind it is only known to the server.
+  async card_is_checked_again_after_the_prompt() {
+    const one = (to) => (p) => p.columns().onMove("t_1", to), many = (to) => (p) => p.columns().onMoveSelected(to);
+    for (const [start, asks, typed, field] of [[one("done"), true, "shipped", "summary"], [many("done"), true, "shipped", "summary"],
+      [one("scheduled"), false, "2030-01-01T00:00:00Z", "wake_at"], [many("scheduled"), false, "2030-01-01T00:00:00Z", "wake_at"]]) {
+      for (const changes of [true, false]) {
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened();
+        ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+        await p.render();
+        let prompts = 0;
+        window.prompt = () => {
+          prompts++;
+          if (changes) server.board = () => Promise.resolve(board([card("t_1", "running"), card("t_2", "ready")]));
+          return typed;
+        };
+        start(p);
+        await p.render();
+        if (asks) await p.yes();
+        assert.strictEqual(prompts, 1);
+        assert.strictEqual(p.writes().length, changes ? 0 : 1);
+        if (changes) assert.match(p.notDone(), /t_1/);
+        else assert.ok(JSON.parse(p.writes()[0].body)[field], "what was typed is sent");
+      }
+    }
+    // The bulk bar asks one question and prompts for nothing: its check is after that question.
+    server.board = () => Promise.resolve(board([card("t_1", "todo")]));
+    const p = await opened();
+    p.columns().toggleSelected("t_1", true);
+    await p.render();
+    p.named("BulkActionBar").props.onApply({ status: "done" }, "Mark 1 task(s) as done?");
+    await p.render();
+    server.board = () => Promise.resolve(board([card("t_1", "ready")]));
+    await p.yes();
+    assert.deepStrictEqual(p.writes(), []);
+  },
+
+  async open_card_is_checked_again_after_its_questions() {
+    for (const [label, status] of [["Archive", "archived"], ["Complete", "done"], ["Block", "blocked"]]) {
+      for (const behind of ["dialog", "prompt", null]) {
+        if (behind === "prompt" && status !== "done") continue;
+        server.task = card("t_2", "ready");
+        server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "ready")]));
+        const p = await opened(), panel = await p.panel("t_2");
+        const move = () => { server.board = () => Promise.resolve(board([card("t_1", "todo"), card("t_2", "running")])); };  // no event told the page
+        window.prompt = () => { if (behind === "prompt") move(); return "shipped"; };
+        await panel.press(label);
+        assert.ok(p.named("KanbanDialogs").props.dialogState, "it asks");
+        if (behind === "dialog") move();
+        const before = p.named("TaskDrawer").props.eventTick;
+        await p.yes();
+        assert.deepStrictEqual(p.writes().map((c) => [c.path, JSON.parse(c.body).status]), behind ? [] : [["/tasks/t_2", status]]);
+        const drawer = p.named("TaskDrawer").props;
+        if (behind) {
+          assert.match(p.notDone(), /t_2/);
+          assert.match(p.text(drawer.notDoneNote), /t_2/, "the panel says so too");
+          assert.ok(drawer.eventTick > before, "and loads the card again");
+        } else if (status === "done") assert.strictEqual(JSON.parse(p.writes()[0].body).summary, "shipped");
+      }
+    }
+    // A button that asks nothing sends at once.
+    server.board = () => Promise.resolve(board([card("t_2", "ready")]));
+    const p = await opened(), panel = await p.panel("t_2");
+    server.board = () => Promise.reject(new Error("502"));
+    await panel.press("→ triage");
+    assert.strictEqual(p.writes().length, 1);
+  },
+
+  // The panel can show a card the board does not: what counts is the status the panel showed.
+  async open_card_that_a_filter_hides_is_checked_too() {
+    for (const now of ["ready", "running"]) {
+      server.task = card("t_9", "ready");
+      server.board = (q) => Promise.resolve(board(q.get("assignee") ? [] : [card("t_9", now)]));
+      server.config = {};
+      const p = await open().render();
+      p.named("BoardToolbar").props.setAssigneeFilter("bob");
+      await p.render();
+      const panel = await p.panel("t_9");
+      await panel.press("Archive");
+      await p.yes();
+      assert.strictEqual(p.writes().length, now === "ready" ? 1 : 0);
+      if (now !== "ready") assert.match(p.notDone(), /t_9/);
+    }
+  },
+
+  async only_the_newest_request_answers() {
+    for (const slug of ["ops", "default"]) { disk.set("hermes.kanban.selectedBoard", slug); await opened(); }
+    const sent = [];
+    server.board = () => { const answer = later(); sent.push(answer); return answer; };
+    const p = await open().render();
+    for (const slug of ["ops", "default"]) { p.named("BoardSwitcher").props.onSwitch(slug); await p.render(); }
+    assert.strictEqual(sent.length, 3);
+    p.columns().onMove("t_1", "ready");
+    sent[0].res(board([card("t_1", "todo")]));  // the first answer for this board, from before the switches
+    await p.render();
+    assert.deepStrictEqual([p.writes(), p.mark()], [[], "updating"]);
+    sent[2].res(board([card("t_1", "done")]));
+    await p.render();
+    assert.deepStrictEqual(p.writes(), []);
+    assert.match(p.notDone(), /t_1/);
+    assert.strictEqual(p.mark(), null);
+  },
+
+  // A write that ends after a switch refreshes the board the page is on, not the one it was sent from.
+  async late_write_leaves_the_new_board_alone() {
+    const p = await opened(), write = later(), sent = [];
+    server.write = () => write;
+    ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+    await p.render();
+    p.columns().onMoveSelected("ready");
+    await p.render();
+    server.board = (q) => { const answer = later(); sent.push([q.get("board"), answer]); return answer; };
+    p.named("BoardSwitcher").props.onSwitch("ops");
+    await p.render();
+    write.res({ results: [] });
+    await p.render();
+    for (let i = 0; i < sent.length; i++) {
+      sent[i][1].res(board([card(sent[i][0] === "ops" ? "t_9" : "t_1", "todo")]));
+      await p.render();
+    }
+    assert.ok(sent.every(([slug]) => slug === "ops"), "the board left behind is not asked for");
+    assert.deepStrictEqual([p.ids(), p.mark()], [["t_9"], null]);
+  },
+
+  // Picked, then hidden by a filter: the filtered board says nothing about it, the whole board does.
+  async hidden_card_is_checked_too() {
+    const hides = (cards) => (q) => Promise.resolve(board(q.get("assignee") ? cards.filter((c) => c.id !== "t_1") : cards));
+    const shown = Object.assign(card("t_2", "ready"), { assignee: "bob" }), before = [card("t_1", "ready"), shown];
+    for (const [start, asks] of [[(p) => p.columns().onMoveSelected("done"), true],
+      [(p) => p.named("BulkActionBar").props.onApply({ archive: true }, "Archive?"), true], [(p) => p.columns().onMoveSelected("todo"), false]]) {
+      for (const now of ["done", "ready", null]) {  // moved on, unchanged, and no answer for the whole board
+        server.board = hides(before);
+        const p = await opened();
+        ["t_1", "t_2"].forEach((id) => p.columns().toggleSelected(id, true));
+        p.named("BoardToolbar").props.setAssigneeFilter("bob");
+        await p.render();
+        assert.deepStrictEqual(p.ids(), ["t_2"]);
+        const change = () => {
+          const after = hides([card("t_1", now), shown]);
+          server.board = now ? after : (q) => (q.get("assignee") ? after(q) : Promise.reject(new Error("502")));
+        };
+        window.prompt = () => { change(); return "shipped"; };
+        if (!asks) change();
+        start(p);
+        await p.render();
+        if (asks) { change(); await p.yes(); }
+        assert.strictEqual(p.writes().length, now === "ready" ? 1 : 0);
+        if (now !== "ready") assert.match(p.notDone(), now ? /t_1/ : /could not be loaded/);
+      }
     }
   },
 

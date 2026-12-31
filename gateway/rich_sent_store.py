@@ -183,5 +183,6 @@ def lookup_marker(chat_id, message_id, key: str) -> Optional[str]:
 
 def lookup_media(chat_id, message_id) -> list[tuple[str, str]]:
     """Return stored ``(path, mime)`` pairs whose file still exists (attachments may be temp files)."""
-    pairs = _entry(chat_id, message_id).get("m") or []
-    return [(p, mt) for p, mt in pairs if isinstance(p, str) and os.path.isfile(p)]
+    from gateway.inbound_record import renamed_file
+    pairs = [(renamed_file(p), mt) for p, mt in _entry(chat_id, message_id).get("m") or [] if isinstance(p, str)]
+    return [(p, mt) for p, mt in pairs if os.path.isfile(p)]
