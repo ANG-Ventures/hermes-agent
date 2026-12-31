@@ -22,7 +22,13 @@ A profile is sent as a loop is sent it (``kanban_loop_stub.home_tar``) with its 
 without their messaging-channel settings (``profile_channels``, as ``profile create --clone``): the home's gateway
 must never answer as the first home's bots. Its memory settings go whole, for the key a loop is sent from them.
 ``auth.json`` is never sent (a copied login forks its grant). A profile directory the home made itself is not
-written over. The ``default`` profile is the home's own root and is never sent.
+written over, nor is a file it made in a directory that was sent. The ``default`` profile is the home's own root and is never sent.
+
+What the home holds of a profile is the first home's only where the last send wrote it: ``.carried-files`` lists each
+file with its digest. A file is taken back (the first home dropped it, or the whole profile) only when it is still
+that file: one changed or made on the home, a link, and anything behind a link stay. In a move the files wait in
+the move's staging directory (:func:`stage`) and are written when the home takes the board; a refused move removes
+them, so it leaves no copy and no ``.env`` on the computer that did not become the home.
 """
 from __future__ import annotations
 
@@ -47,9 +53,10 @@ FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/l
 STAMP = "home-files.json"           # <root>/kanban/: what this home was sent, and when it was last confirmed
 SENT = "home-files-sent.json"       # <root>/kanban/: this computer's last send to the board's home
 STALE_S = 300.0                     # a home not confirmed for this long places nothing
+STAGED = "home-files.json"          # in a move's staging directory: what the first home sent, until the board is taken
 PROFILES_EVERY_S = 600.0            # a profile is read again this often; the files are read every tick
 MARK = ".carried-from"              # in a profile directory this module wrote: the computer it came from
-SENT_FILES = ".carried-files"       # there too: the files the last send wrote, one path a line
+SENT_FILES = ".carried-files"       # there too: ``{file: sha256}`` of what the last send wrote
 _PROFILE = "profile:"
 _PROFILE_TEXT = ("config.yaml", ".env")
 
@@ -137,58 +144,187 @@ def _write(path: Path, data: bytes, mode: int = 0o644) -> None:
     os.replace(tmp, path)
 
 
-def _take_profile(root: Path, name: str, sent: dict, sender: str) -> str:
-    """Write one sent profile under ``root``; returns why it was not written, or ""."""
+def _sent_files(sent: dict) -> dict:
+    """``{name: (bytes, mode)}`` of one sent profile: the files of its tar and its texts."""
     from hermes_cli.kanban_loop_stub import MEMORY
-    home = root / "profiles" / _profile_dir(name).name      # the name as a checked profile id, under this home
-    if home.exists() and not (home / MARK).is_file():
-        return f"{home} is a profile of this computer's own (no {MARK}); it is not written over"
-    home.mkdir(parents=True, exist_ok=True)
-    _write(home / MARK, (sender + "\n").encode())
-    before = _carried(home)
+    files: dict[str, tuple] = {}
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(sent["tar"])), mode="r:gz") as tar:
-        members = [m for m in tar if m.name not in (*_PROFILE_TEXT, MEMORY)]
-        now = {m.name for m in members if not m.isdir()}
-        _unlink_under(home, before - now)   # the first home no longer has them: a loop sent from here must not get them
-        tar.extractall(home, members=members, filter="data")
-    _write(home / SENT_FILES, json.dumps(sorted(now)).encode())
+        for member in tar:
+            fh = tar.extractfile(member) if member.isfile() else None
+            if fh is not None and member.name not in (*_PROFILE_TEXT, MEMORY):
+                files[member.name] = (fh.read(), member.mode & 0o755 | 0o600)   # never wider than the first home's
     for text in (*_PROFILE_TEXT, MEMORY):
         if text in sent["texts"]:
-            _write(home / text, base64.b64decode(sent["texts"][text]), 0o600)
-        else:
-            (home / text).unlink(missing_ok=True)
+            files[text] = (base64.b64decode(sent["texts"][text]), 0o600)
+    return files
+
+
+def _behind_a_link(home: Path, name: str) -> str:
+    """Why the file ``name`` of the profile directory ``home`` is neither written nor taken back, or "": it is not
+    a path below ``home``, or it or a directory on the way is a link (a link was made on this computer)."""
+    parts = Path(name).parts
+    if not parts or Path(name).is_absolute() or ".." in parts:
+        return f"{name!r} is not a path below {home}"
+    path = home
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            return f"{path} is a link on this computer; nothing is written or removed there or behind it"
     return ""
 
 
-def _carried(home: Path) -> set:
-    """The files the last send wrote into the profile directory ``home`` (a JSON list: a name may hold a newline)."""
+def _still_sent(home: Path, name: str, digest: str) -> bool:
+    """Whether ``name`` is still the file the first home sent: a regular file, not a link, with that content."""
+    path = home / name
+    try:
+        return (not _behind_a_link(home, name) and not path.is_symlink() and path.is_file()
+                and _sha(path.read_bytes()) == digest)
+    except OSError:
+        return False
+
+
+def _in_the_way(home: Path, name: str, gone: dict) -> str:
+    """Why ``name`` cannot be written, or "": a file of this computer where a directory is needed, or a directory
+    with files of this computer where the file goes. What the first home sent before and dropped (``gone``) is
+    taken back first and is in nobody's way."""
+    path = home
+    for part in Path(name).parts[:-1]:
+        path = path / part
+        if path.exists() and not path.is_dir() and not _still_sent(home, str(path.relative_to(home)), gone.get(
+                str(path.relative_to(home)), "")):
+            return f"{path} is a file of this computer where the first home has a directory"
+    target = home / name
+    if target.is_dir() and not target.is_symlink():
+        own = [f for f in target.rglob("*") if f.is_symlink() or not f.is_dir()
+               if not _still_sent(home, str(f.relative_to(home)), gone.get(str(f.relative_to(home)), ""))]
+        if own:
+            return f"{target} is a directory with files of this computer ({own[0].name}) where the first home has a file"
+    return ""
+
+
+def _own_file(home: Path, name: str, before: dict) -> str:
+    """Why ``name`` is not written, or "": a file is there that no send wrote (``before``), so this computer made it."""
+    if name in before or not (home / name).is_file():
+        return ""
+    return f"{home / name} is a file this computer made itself; it is not written over. Move it away"
+
+
+def _left(home: Path, names: dict) -> dict:
+    """Those of ``names`` still in ``home``: sent once and changed here since, so not taken back. They stay on the
+    list, and the first home may send that name again."""
+    return {n: d for n, d in names.items() if (home / n).is_file()}
+
+
+def _take_profile(root: Path, name: str, sent: dict, sender: str, *, dry: bool = False) -> str:
+    """Write one sent profile under ``root``; returns why it was not written, or "". ``dry``: only the answer."""
+    home = root / "profiles" / _profile_dir(name).name      # the name as a checked profile id, under this home
+    if home.is_symlink() or (home.exists() and not (home / MARK).is_file()):
+        return f"{home} is a profile of this computer's own (no {MARK}); it is not written over"
+    try:
+        files = _sent_files(sent)
+        before = _carried(home)
+        gone = {n: d for n, d in before.items() if n not in files}
+        why = next(filter(None, (_behind_a_link(home, n) or _in_the_way(home, n, gone) or _own_file(home, n, before)
+                                 for n in files)), "")
+        if why or dry:
+            return why
+        if not home.exists():       # with its mark, or not at all: a directory without one reads as this computer's own
+            made = home.with_name(f".{home.name}.carried")
+            _write(made / MARK, (sender + "\n").encode())
+            os.rename(made, home)
+        new = {n: _sha(data) for n, (data, _mode) in sorted(files.items())}
+        # the list first: a send that dies half way finds its own files again, and takes none of them for this computer's
+        _write(home / SENT_FILES, json.dumps({**before, **new}).encode())
+        _take_back(home, gone)      # the first home no longer has them: a loop sent from here must not get them
+        for n, (data, mode) in files.items():
+            _write(home / n, data, mode)
+        _write(home / SENT_FILES, json.dumps({**_left(home, gone), **new}).encode())
+    except (OSError, tarfile.TarError) as exc:
+        return f"{home}: {type(exc).__name__}: {exc}"
+    return ""
+
+
+def _carried(home: Path) -> dict:
+    """``{file: sha256}`` of what the last send wrote into the profile directory ``home``."""
     try:
         names = json.loads((home / SENT_FILES).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return set()
-    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+        return {}
+    return {n: d for n, d in names.items() if isinstance(n, str) and isinstance(d, str)} if isinstance(names, dict) else {}
 
 
-def _unlink_under(home: Path, names) -> None:
-    top = home.resolve()
-    for name in names:
-        path = (home / name).resolve()
-        if path != top and path.is_relative_to(top):
-            path.unlink(missing_ok=True)
+def _take_back(home: Path, names: dict) -> None:
+    """Remove from ``home`` the files of ``names`` (``{file: sha256}``) that are still what the first home sent,
+    and the directories that leaves empty. A file changed or made here, a link, and what a link leads to stay."""
+    for name, digest in names.items():
+        if not _still_sent(home, name, digest):
+            continue
+        (home / name).unlink()
+        for folder in (home / name).parents:
+            if folder == home or folder.is_symlink() or any(folder.iterdir()):
+                break
+            folder.rmdir()
 
 
 def _retire_profile(root: Path, name: str) -> None:
-    """The first home no longer sends this profile: take back what was carried, so this home's pool does not offer
-    it (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays."""
-    from hermes_cli.kanban_loop_stub import MEMORY
+    """The first home no longer sends this profile: take back what it sent, so this home's pool does not offer it
+    (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays, and so does
+    the mark: the directory is still one this module wrote, and the profile is taken again when it is sent again."""
     home = root / "profiles" / _profile_dir(name).name
-    if (home / MARK).is_file():
-        _unlink_under(home, [*_carried(home), *_PROFILE_TEXT, MEMORY, SENT_FILES, MARK])
+    if (home / MARK).is_file() and not home.is_symlink():
+        _take_back(home, _carried(home))
+        _write(home / SENT_FILES, json.dumps(_left(home, _carried(home))).encode())
 
 
-def take(root: Path, sent: dict) -> dict:
+def give_back(root: Path) -> list[str]:
+    """The board left this home: take back every profile the first home sent, so none of its ``.env`` stays on a
+    computer that is no longer the board's home. Returns each ``.env`` that is still there: changed on this
+    computer, so it was not removed."""
+    homes = [mark.parent for mark in sorted((root / "profiles").glob(f"*/{MARK}")) if not mark.parent.is_symlink()]
+    for home in homes:
+        _retire_profile(root, home.name)
+    stamp = read_stamp(root)
+    if any(unit.startswith(_PROFILE) for unit in stamp.get("units") or {}):
+        stamp["units"] = {unit: d for unit, d in stamp["units"].items() if not unit.startswith(_PROFILE)}
+        _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
+    return [str(home / ".env") for home in homes if (home / ".env").is_file()]
+
+
+def check(root: Path, sent: dict) -> dict:
+    """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
+    return {unit: why for unit, content in sent["content"].items() if unit.startswith(_PROFILE)
+            for why in [_take_profile(root, unit[len(_PROFILE):], content, "", dry=True)] if why}
+
+
+def staged_path(root: Path, token: str) -> Path:
+    if not token or Path(token).name != token:
+        raise ValueError(f"{token!r} is not a move's token")
+    return root / "kanban" / "coordinator-move" / f"in-{token}" / STAGED
+
+
+def stage(root: Path, token: str, sent: dict) -> dict:
+    """On the computer a move would make the board's home: keep ``sent`` in the move's staging directory, readable
+    by this user only (it holds each profile's ``.env``). Nothing of this computer is written over or removed: that
+    is :func:`take`, when the board is taken. ``want``: what :func:`take` would then refuse."""
+    path = staged_path(root, token)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    _write(path, json.dumps(sent).encode(), 0o600)
+    return {"units": {}, "want": check(root, sent)}
+
+
+def staged(root: Path, token: str) -> Optional[dict]:
+    """What the move ``token`` staged here, or None."""
+    try:
+        return json.loads(staged_path(root, token).read_text(encoding="utf-8-sig")) if token else None
+    except FileNotFoundError:
+        return None
+
+
+def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     """On the board's home (or the computer about to be it): write what was sent and stamp what is confirmed.
-    ``want``: the units this home lacks and was not sent, with why; the sender sends them with its next call."""
+    ``want``: the units this home lacks and was not sent, with why; the sender sends them with its next call.
+    ``at``: when ``sent`` was read on the first home, for what waited in a move's staging directory (default: now)."""
     stamp = read_stamp(root)
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
@@ -212,7 +348,7 @@ def take(root: Path, sent: dict) -> dict:
         if unit.startswith(_PROFILE) and unit not in sent["digests"]:
             _retire_profile(root, unit[len(_PROFILE):])
     held = {unit: digest for unit, digest in held.items() if sent["digests"].get(unit)}
-    stamp = {"from": sent.get("from") or "", "at": time.time(), "units": held, "want": want}
+    stamp = {"from": sent.get("from") or "", "at": time.time() if at is None else at, "units": held, "want": want}
     _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
     return {"units": held, "want": want}
 
@@ -246,6 +382,17 @@ def _books_in_allocd() -> str:
     return ""
 
 
+def _inventory_elsewhere(root: Path) -> str:
+    """Why the host inventory the first home sends is not the one placement reads on this home, or ""."""
+    from hermes_cli import kanban_headroom as kh
+    from hermes_cli.fleet_placement import placement
+    read, sent = placement.inventory_path(kh.table_path(kh.ledger_root())), root / FILES[1]
+    if read is None or Path(read).resolve() == sent.resolve():
+        return ""
+    return (f"placement reads the host inventory at {read}, and the first home's is written to {sent}; point "
+            "ALLOCATION_HOME and PLACEMENT_INVENTORY at this kanban home, or unset them")
+
+
 def fault(root: Path) -> str:
     """Why the dispatcher of the kanban home ``root`` places nothing, or "" when it may: always "" on the board's
     first home and on a computer that does not have the board."""
@@ -264,11 +411,11 @@ def fault(root: Path) -> str:
     if stamp.get("want"):
         return (f"{guest}, and it waits for {sender} to send " +
                 "; ".join(f"{unit} ({why})" for unit, why in sorted(stamp["want"].items())))
-    if age > STALE_S:
+    if abs(age) > STALE_S:       # a stamp from a clock since set back is no fresher than one that old
         at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(stamp.get("at") or 0)))    # no age: one log line
         return (f"{guest}, and {sender} last confirmed the files its dispatcher reads at {at}, over "
                 f"{STALE_S:.0f} s ago (kanban/{STAMP})")
-    book = _books_in_allocd()
+    book = _books_in_allocd() or _inventory_elsewhere(root)
     return f"{guest}, and {book}" if book else ""
 
 
@@ -285,8 +432,11 @@ def taken(sent: dict) -> dict:
     return take(root, sent)
 
 
-def report(root: Path) -> dict:
-    """For ``coordinator status``: the home's stamp with its age and fault, and this computer's last send."""
+def report(root: Path, pointer: Any = None, first: bool = False) -> dict:
+    """For ``coordinator status``: the home's stamp with its age and fault, this computer's last send, and why a
+    computer that is the one that sends, or was (``first``: the board's first home by its own record), is not
+    sending."""
+    from hermes_cli.kanban_coordinator import AWAY
     stamp, out = read_stamp(root), {}
     if stamp:
         out["received"] = {"from": stamp.get("from"), "age_s": round(time.time() - float(stamp.get("at") or 0), 1),
@@ -297,6 +447,17 @@ def report(root: Path) -> dict:
                        "age_s": round(time.time() - float(sent.get("at") or 0), 1)}
     except (OSError, ValueError):
         pass
+    if pointer is not None and pointer.state == AWAY and pointer.origin:
+        age = out.get("sent", {}).get("age_s")
+        if feeds(pointer, root) and (age is None or age > STALE_S):
+            out["sends_nothing"] = (f"this computer's gateway sends {pointer.home} the files its dispatcher reads, and "
+                                    f"its last send is {'none' if age is None else f'{age:.0f} s old'}: {pointer.home} "
+                                    "places no card until that gateway runs")
+        elif first and not feeds(pointer, root):
+            out["sends_nothing"] = (
+                f"this computer was the board's first home and sends {pointer.home} nothing: " + (
+                    f"its host name {socket.gethostname()} is not the board's first home {pointer.origin} by the "
+                    "fleet's host registry (config/fleet-hosts.json)" if pointer.ssh else "it has no route to it"))
     why = fault(root)
     return {**out, **({"fault": why} if why else {})}
 
