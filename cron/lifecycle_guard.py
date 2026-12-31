@@ -1799,6 +1799,9 @@ def contains_launchctl_submit_command(command: str) -> bool:
     return next(refused_launchctl_arguments(command), None) is not None
 
 
+LAUNCHCTL_CALL_HIT = " as an executed launchctl call"  # follows the quoted call in a scan's hit
+
+
 def refused_launchctl_arguments(command: str) -> Iterator[list[str]]:
     """The arguments (verb first) of each launchctl call ``contains_launchctl_submit_command`` refuses."""
     for segment in _iter_command_segments(command):
@@ -3183,9 +3186,11 @@ def _describe_direct_lifecycle_scan(command: str) -> Optional[str]:
     hit = _describe_lifecycle_command_with_data_exemption(command)
     if hit is not None:
         return hit
-    if contains_launchctl_submit_command(command):
-        return "`launchctl submit|bootstrap` at command position"
-    return None
+    arguments = next(refused_launchctl_arguments(command), None)
+    if arguments is None:
+        return None
+    call = shlex.join(["launchctl", *arguments])
+    return f"`{call if len(call) <= 1000 else 'launchctl submit|bootstrap'}`{LAUNCHCTL_CALL_HIT}"
 
 
 def _direct_lifecycle_scan(command: str) -> bool:
@@ -4569,7 +4574,7 @@ def _scan_gateway_lifecycle(
             # stays total.
             hit = describe_gateway_lifecycle_command(command)
             if hit is None and contains_launchctl_submit_command(command):
-                hit = "`launchctl submit|bootstrap` at command position"
+                hit = f"`launchctl submit|bootstrap`{LAUNCHCTL_CALL_HIT}"
             return hit is not None, None, hit
 
 

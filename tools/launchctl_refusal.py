@@ -4,6 +4,9 @@ Wording only: ``cron.lifecycle_guard`` has already decided. The text names the r
 passes, so the model fixes its line instead of asking the owner to run it.
 """
 
+import os
+import re
+import shlex
 from typing import Optional
 
 from approval.detection.bounded_scan import scan_clock
@@ -15,16 +18,14 @@ _BOOTSTRAP_FORM = (
     "(no $VAR, no $(...)), with the plist already on disk from an earlier call, and not a gateway job. "
     "Example: `launchctl bootstrap gui/501 /Users/me/Library/LaunchAgents/com.example.job.plist`"
 )
+# The call as ``cron.lifecycle_guard`` quotes it (``LAUNCHCTL_CALL_HIT``).
+_BOOTSTRAP_CALL_RE = re.compile(r"`(launchctl bootstrap .*)` as an executed launchctl call", re.DOTALL | re.IGNORECASE)
 _OUTSIDE_SHELL = "Perform authorized LaunchAgent maintenance from a separate shell outside the gateway"
 
 
 def launchctl_refusal(command: str) -> str:
     """The refusal of *command*, whose own text holds a refused launchctl call."""
-    try:
-        with scan_clock():
-            verb, reason, gateway_job = _first_refused(command)
-    except (ScanTimeExceeded, MemoryError, RecursionError):
-        verb, reason, gateway_job = "bootstrap", None, False  # the wording is optional, the refusal is not
+    verb, reason, gateway_job = _first_refused_within_limits(command)
     if verb == "submit":
         return (
             "Blocked: launchctl submit is restricted inside a supervised gateway regardless of the job label, to "
@@ -35,25 +36,40 @@ def launchctl_refusal(command: str) -> str:
     because = f": {reason}" if reason else ""
     outside = f" {_OUTSIDE_SHELL}." if gateway_job else ""
     return (
-        f"Blocked: this launchctl bootstrap is refused inside a supervised gateway{because}. "
+        f"Blocked: this launchctl {verb} is refused inside a supervised gateway{because}. "
         f"{_BOOTSTRAP_FORM}.{outside}{_detached_runner_route()}"
     )
 
 
-def launchctl_in_script_hint() -> str:
-    """Added when the refused launchctl call is inside a script the command runs."""
-    return f"{_BOOTSTRAP_FORM}. The same holds inside a script; launchctl submit never passes.{_detached_runner_route()}"
+def launchctl_in_script_hint(hit: str) -> str:
+    """Added when the refused launchctl call is inside a script the command runs; *hit* quotes that call."""
+    call = _BOOTSTRAP_CALL_RE.match(hit)
+    reason = _first_refused_within_limits(call[1])[1] if call else None
+    because = f"The bootstrap is refused: {reason}. " if reason else ""
+    return (
+        f"{because}{_BOOTSTRAP_FORM}. The same holds inside a script; launchctl submit never passes."
+        f"{_detached_runner_route()}"
+    )
 
 
 def _detached_runner_route() -> str:
     """The detached runner, only on an install that has it: it is an operator's script, not shipped with Hermes."""
     runner = get_default_hermes_root() / "scripts" / "detached-run.py"
-    if not runner.is_file():
+    if not os.path.isfile(runner):  # False, not an error, for a directory this user cannot read
         return ""
     return (
-        f" Sanctioned route: put the literal launchctl line in a script and queue it with {runner} <name> <script> "
+        f" Sanctioned route: put the literal launchctl line in a script and queue it with {shlex.quote(str(runner))} <name> <script> "
         "(runs outside the gateway, reports once). Do not ask the user to run it."
     )
+
+
+def _first_refused_within_limits(command: str) -> tuple[str, Optional[str], bool]:
+    """``_first_refused``; the wording is optional, the refusal is not, so a limit leaves the reason out."""
+    try:
+        with scan_clock():
+            return _first_refused(command)
+    except (ScanTimeExceeded, MemoryError, RecursionError):
+        return "submit/bootstrap", None, False
 
 
 def _first_refused(command: str) -> tuple[str, Optional[str], bool]:

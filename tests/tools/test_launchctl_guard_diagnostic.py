@@ -141,16 +141,29 @@ def test_submit_stays_refused_for_every_label(refusal):
     assert "bootstrap" not in error
 
 
-def test_a_refused_call_inside_a_script_is_told_the_form(refusal, tmp_path):
-    (tmp_path / "b.sh").write_text("#!/bin/sh\nlaunchctl bootstrap gui/501 /nonexistent/com.x.plist\n")
-    error = refusal(f"bash {tmp_path / 'b.sh'}")
-    assert FORM in error and "launchctl submit never passes" in error
+def test_a_refused_call_inside_a_script_is_told_its_reason_and_the_form(refusal, job, tmp_path):
+    script = tmp_path / "b.sh"
+    plist = job()
+    gateway = job("helper", label="ai.hermes.gateway")
+    for line, reason in (
+        ("launchctl bootstrap gui/501 /nonexistent/com.x.plist", "`/nonexistent/com.x.plist` is not on disk yet"),
+        (f'launchctl bootstrap "gui/$U" {plist}', "`gui/$U` is a variable"),
+        (f"launchctl bootstrap gui/501 {gateway}", "is a gateway job (Label ai.hermes.gateway)"),
+    ):
+        script.write_text(f"#!/bin/sh\n{line}\n")
+        error = refusal(f"bash {script}")
+        assert reason in error and FORM in error and "launchctl submit never passes" in error, line
+    script.write_text("#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/true\n")
+    error = refusal(f"bash {script}")
+    assert "launchctl submit -l com.x.y" in error and "The bootstrap is refused" not in error
+    script.write_text(f"#!/bin/sh\nlaunchctl bootstrap gui/501 {plist}\n")
+    assert refusal(f"bash {script}") is None
 
 
 def test_the_detached_runner_is_named_only_where_it_is_installed(refusal, tmp_path, monkeypatch):
     """Where it exists the refusal names it, so the model runs it instead of asking the owner to
     paste the line (t_a9dbb0cd). Where it does not, the refusal must not send the model to it."""
-    root = tmp_path / "root"
+    root = tmp_path / "root dir"
     monkeypatch.setattr("tools.launchctl_refusal.get_default_hermes_root", lambda: root)
     (tmp_path / "s.sh").write_text("#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/true\n")
     commands = (
@@ -164,6 +177,6 @@ def test_the_detached_runner_is_named_only_where_it_is_installed(refusal, tmp_pa
     runner.parent.mkdir(parents=True)
     runner.touch()
     for command in commands:
-        assert f"{runner} <name> <script>" in refusal(command), command
+        assert f"'{runner}' <name> <script>" in refusal(command), command
     # A gateway restart refusal is not a LaunchAgent job: no detached-run route there.
     assert "detached-run.py" not in refusal("launchctl kickstart -k gui/501/ai.hermes.gateway")

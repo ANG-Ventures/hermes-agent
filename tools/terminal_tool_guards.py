@@ -664,6 +664,7 @@ def gateway_lifecycle_block(
         _MAX_REFERENCED_SCRIPT_BYTES,
         GATEWAY_LIFECYCLE_BLOCK_MARKER as _GATEWAY_LIFECYCLE_BLOCK_MARKER,
         HOST_INTERPRETER_KILL_REJECTION,
+        LAUNCHCTL_CALL_HIT,
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
         lifecycle_scan_root_within_budget,
@@ -717,8 +718,8 @@ def gateway_lifecycle_block(
         # Name the tripping token and its position: the next false positive must be
         # diagnosable from the refusal alone (card t_4fded0bd).
         where = f" Tripped by {hit}." if hit else ""
-        if hit and "launchctl submit|bootstrap" in hit:
-            where += " " + launchctl_in_script_hint()
+        if hit and LAUNCHCTL_CALL_HIT in hit:
+            where += " " + launchctl_in_script_hint(hit)
         return _blocked_json(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "
