@@ -12846,13 +12846,6 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
-def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
-    legacy = card_declared_scope(task.body)[0]
-    if recorded is not None and recorded != legacy:
-        _attrs.differs("scope_path", task.id)
-    return legacy
-
-
 def _enforce_branch_base(
     conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
@@ -12876,12 +12869,12 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the guard's best-effort catch; a body the old parser cannot read must.
+    # A records failure must not enter the guard's best-effort catch. Nor may a body that cannot be read (no markdown-it
+    # in this Python): it would pass as unrestricted, so the guard refuses the checkouts it would have measured.
     mode = record_switch.mode("attrs")
     scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
+    scope, unread = (scope, None) if mode == "on" else _attrs.text_scope(task, scope)
     try:
-        if mode != "on":
-            scope = _legacy_handback_scope(task, scope)
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,
@@ -12889,10 +12882,12 @@ def _enforce_branch_base(
             scope=scope,
             created_at=task.created_at,
             metadata=metadata,
+            scope_unread=unread,
         )
     except _bb.StaleBaseError as err:
         failures = {r.repo: r.failures for r in err.reports}
-        merged = _merged_survivor_prs(metadata, survivor_pr)
+        # a merged PR shows what landed, not that it was in a scope nobody could read
+        merged = None if unread else _merged_survivor_prs(metadata, survivor_pr)
         untied: list = []
         if merged:
             prs = [(head, merge_sha) for _, head, merge_sha in merged]
@@ -23414,6 +23409,7 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
+_SCOPE_ENTRY_TEXT_RE = re.compile(r"^\s*(?:[-*+]\s+)*[^\s*+-]")   # its text begins with no sign glued to it
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -23427,14 +23423,14 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     """
     text = body or ""
     lines = _attrs.card_lines(text, _SCOPE_ANY_RE, _SCOPE_HEADING_RE)   # only a line at the top level declares
-    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top in lines):
+    if any(top and _SCOPE_ANY_RE.match(ln) for ln, top, _ in lines):
         return [], "any"
-    start = next((i for i, (ln, top) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
+    start = next((i for i, (ln, top, _) in enumerate(lines) if top and _SCOPE_HEADING_RE.match(ln)), None)
     if start is None:
         return sorted(_extract_explicit_dispatch_file_paths(text)), "inferred"
     level = len(lines[start][0].strip()) - len(lines[start][0].strip().lstrip("#"))
     entries: list[str] = []
-    for ln, top in lines[start + 1:]:
+    for ln, top, bullet in lines[start + 1:]:
         if _ANY_HEADING_RE.match(ln):
             if top and len(ln.strip()) - len(ln.strip().lstrip("#")) <= level:
                 break
@@ -23449,7 +23445,9 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
             entries.extend(t for t in tokens[1:] if _normalize_dispatch_file_path(t))
             continue
         if tokens[0].lower() == "any":
-            return [], "any"
+            if (top or bullet) and _SCOPE_ENTRY_TEXT_RE.match(ln):
+                return [], "any"
+            continue   # text inside a bullet, or a flag (`-any`): too little to lift the limit
         entries.append(tokens[0])
     if not entries:
         # A declaration that names nothing must not widen the scope to
