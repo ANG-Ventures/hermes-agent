@@ -29,7 +29,7 @@ from gateway.platforms.base_attachment_ledger import save_owed_attachments, send
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource, SessionStore
-from gateway.run_busy import WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES, chat_queue_in_process
+from gateway.run_busy import WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES
 from gateway.session_detached import batch_admission_route, detached_session_id, follow_detached_pin
 from gateway.session_identity import warn_missing_scope
 from gateway.session_local_recovery import restore_completion_route
@@ -1075,7 +1075,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if callable(_prime):
                 _prime(synth_event)
             from gateway.session_authorities import active_authority
-            authority = None if chat_queue_in_process(self, source) else active_authority(self)
+            authority = active_authority(self)
             if authority is not None:
                 from gateway.session_automation import admit_process_notice
                 from persistence.core.errors import AuthorityRefusal

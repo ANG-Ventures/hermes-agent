@@ -21,7 +21,6 @@ from gateway.delivery import prime_revived_egress
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.profile_scope_prefetch import prefetched_profile_scopes
-from gateway.run_busy import chat_queue_in_process
 from gateway.session_identity import replace_source, warn_missing_scope
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
@@ -259,7 +258,7 @@ class GatewayGoalsMixin:
         # authority refuses a non-internal synthetic event too: the tick runs as an internal turn
         # there, as a /loop tick does when ``admit_route_wake`` declines.
         internal = False
-        if getattr(self, 'session_authority', None) is not None and not chat_queue_in_process(self, source):
+        if getattr(self, 'session_authority', None) is not None:
             from gateway.run_heartbeat_acceptance import admit_heartbeat
             if await admit_heartbeat(self, adapter, source, session_id, quick_key):
                 return
@@ -636,10 +635,8 @@ class GatewayGoalsMixin:
         if stop_epoch is not None and runner._route_stop_epoch(_quick_key) != stop_epoch:
             return
         # A recovered turn or delegation report has no adapter task to drain a follow-up.
-        # A chat on the fork's in-process queue always drains one: its continuation stays off the durable FIFO.
         if source.platform == Platform.LOCAL or (
-                executing_admission.get() and source.platform != Platform.API_SERVER
-                and not chat_queue_in_process(self, source)):
+                executing_admission.get() and source.platform != Platform.API_SERVER):
             from gateway.session_automation import admit_route_wake, goal_wake_round
 
             def waiting(row) -> bool:  # runs inside the ordered admission write
@@ -1132,10 +1129,10 @@ class GatewayGoalsMixin:
             return
         # An interval loop that comes due during a reply waits its turn behind it, as a heartbeat did:
         # under a session authority its tick is admitted into the durable FIFO now. A self-paced or
-        # slash-command loop (and any loop without an authority, or on the in-process chat queue) waits for
+        # slash-command loop (and any loop without an authority) waits for
         # the chat to go idle: it stays due and the next scan retries.
         busy = bool(session_key and session_key in self._running_agents)
-        if busy and (chat_queue_in_process(self, source) or not self._loop_queues_behind_busy(mgr.state)):
+        if busy and not self._loop_queues_behind_busy(mgr.state):
             return
         from agent.estop import check_paused
 
@@ -1174,8 +1171,7 @@ class GatewayGoalsMixin:
                 return
             # Under a session authority the tick commits to the FIFO (never a classic turn beside an
             # admitted one); a slash-command loop is a command and keeps the command path.
-            in_process = chat_queue_in_process(self, source)
-            if slash or in_process or not await admit_route_wake(
+            if slash or not await admit_route_wake(
                     self, adapter, source, wakeup, "loop-tick", request_id=claim,
                     heartbeat_session_id=sid if quiet else None):
                 if busy:  # no committed input to queue behind yet: wait for idle (heartbeat's rule)

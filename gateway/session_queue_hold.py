@@ -181,10 +181,8 @@ async def drain_holds_head(authority, ref, live, first):
 
 def fresh_chat_input(authority, live, pending):
     """Only a fresh human chat turn may pass a stopped chat. Never a desktop/API input or wake."""
-    from gateway.run_busy import chat_queue_in_process
     from gateway.config import Platform
-    if (live.source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK)
-            or chat_queue_in_process(authority.runner, live.source)):
+    if live.source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK):
         return None
     for row in sorted(pending, key=queue_order):
         if row['status'] != 'queued' or is_held(live, row['request_id']):

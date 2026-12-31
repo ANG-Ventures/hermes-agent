@@ -896,8 +896,7 @@ class SessionAuthority:
         from gateway import session_retry_admission
         rewrite = session_retry_admission.take(event, authority_persistence(self))
         from gateway.config import Platform
-        from gateway.run_busy import chat_queue_in_process
-        resume = (not chat_queue_in_process(self.runner, source) and not source.is_bot
+        resume = (not source.is_bot
                   and source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK))
         stops = self.sessions[ref.session_id].hold_stops
 

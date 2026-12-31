@@ -30,7 +30,6 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
-from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
@@ -485,12 +484,10 @@ class GatewayInboundMixin(
             # execute, and that steer cannot drain until the clarify tool returns.
             # Read before the release awaits the card update: the turn may end meanwhile.
             _generation = self._current_session_run_generation(_quick_key)
-            if (await self._release_pending_clarify(_pending_clarify, source)
-                    and not chat_queue_in_process(self, source)):
+            if await self._release_pending_clarify(_pending_clarify, source):
                 # The user moved on: their message takes over the turn whatever busy_input_mode
                 # says (queue or steer would leave the agent carrying on without the answer).
                 # Bound to this turn's run generation: once it ends, the normal policy applies.
-                # Fork: a chat on the in-process queue keeps its busy mode (steer lands, queue waits).
                 event._clarify_superseded = _generation
         return None
 
@@ -772,10 +769,9 @@ class GatewayInboundMixin(
             async with ordered:
                 rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         from gateway.session_automation import goal_wake_round
-        from gateway.run_busy import chat_queue_in_process
         from gateway.session_queue_hold import store_hold
         live = authority.sessions[sid]
-        if not paused and cause == 'user_stop' and not chat_queue_in_process(self, live.source):
+        if not paused and cause == 'user_stop':
             # Fence the drain before interrupt can release the current generation. Saved
             # notifications have their own hold in hold_saved_wakes; never hold API input.
             held = {row.admission_id: row.request_id for row in rows
@@ -1036,12 +1032,8 @@ class GatewayInboundMixin(
         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        if (getattr(event, "internal", False) and not event.get_command()
-                and not chat_queue_in_process(self, source)):
-            # Main's rule (run_busy's busy handler, which the shared runtime's busy dispatch skips):
-            # an internal synthetic event never interrupts or steers the running turn. Fork: a chat on the
-            # in-process queue keeps the profile's busy mode for wakes too (steer mode steers a completion
-            # into the running turn, t_506536db).
+        if getattr(event, "internal", False) and not event.get_command():
+            # Internal synthetic events never interrupt or steer a running turn.
             self._queue_or_replace_pending_event(_quick_key, event)
             return None
         _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)
@@ -1575,8 +1567,6 @@ class GatewayInboundMixin(
         process does not serve."""
         # The message handler entered the routed profile's scope; its authority owns this turn.
         from gateway.session_authorities import active_authority
-        if chat_queue_in_process(self, source):
-            return False, None
         authority = active_authority(self)
         if authority is not None and not event.get_command() and not is_internal:
             from gateway.session_ingress import executing_admission

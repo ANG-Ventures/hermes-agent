@@ -737,20 +737,21 @@ def _read_config_model(profile_dir: Path) -> tuple:
     return _cached_profile_read(config_path, "config-model", _read, config_cache_version_or_none)
 
 
-def _seed_model_config(profile_dir: Path) -> None:
-    """Copy (not link) the active profile's model block into a fresh profile so it is usable;
-    profiles stay independent islands afterwards."""
-    config_path = profile_dir / "config.yaml"
-    if config_exists(config_path):
-        return
-    with contextlib.suppress(Exception):  # creation must not fail over this; `hermes model` sets it later
-        from hermes_constants import get_hermes_home
-        from hermes_cli.config import atomic_config_write, read_user_config_raw
-        from hermes_cli.profile_model_seed import launch_model_seed
-        source = get_hermes_home() / "config.yaml"
-        seed = launch_model_seed(read_user_config_raw(source)) if config_exists(source) else {}
-        if seed:
-            atomic_config_write(config_path, seed)
+def _seed_profile_config(profile_dir: Path, *, seed_model: bool) -> None:
+    """Seed the registry's explicit recovery mode even when no model is inherited."""
+    from hermes_cli.config import atomic_config_write, read_user_config_raw
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from hermes_cli.profile_model_seed import launch_model_seed
+    from hermes_constants import get_hermes_home
+
+    seed = {}
+    if seed_model:
+        with contextlib.suppress(Exception):  # `hermes model` can set it later
+            source = get_hermes_home() / "config.yaml"
+            if config_exists(source):
+                seed = launch_model_seed(read_user_config_raw(source))
+    seed["records"] = {"turn_facts": DEFAULT_CONFIG["records"]["turn_facts"]}
+    atomic_config_write(profile_dir / "config.yaml", seed, create_only=True)
 
 
 def _check_gateway_running(profile_dir: Path) -> bool:
@@ -1316,7 +1317,7 @@ def _bootstrap_profile_dir(profile_dir: Path, source_dir: Optional[Path],
     for subdir in _PROFILE_DIRS:
         (profile_dir / subdir).mkdir(parents=True, exist_ok=True)
     if source_dir is None:
-        return _seed_model_config(profile_dir) if seed_model else None  # seed may hold inline api_keys
+        return _seed_profile_config(profile_dir, seed_model=seed_model)
     for relpath in _CLONE_CONFIG_FILES:
         _clone_file(source_dir, profile_dir, relpath)
     _strip_multiplex_flag(profile_dir / "config.yaml")

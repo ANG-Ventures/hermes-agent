@@ -64,15 +64,8 @@ def _wake_queue_past_boot(monkeypatch):
 
 
 @pytest.fixture
-def durable_chat_queue(monkeypatch):
-    """Chats on the session authority's durable FIFO (``gateway.chat_queue_in_process: false``).
-
-    The fork keeps chats on the in-process queue by default (operator ruling, parity slice 2, lane 11);
-    a test of upstream's durable queue names this fixture. A test that boots a real daemon sets the key
-    in that daemon's config.yaml instead."""
-    from gateway.run import GatewayRunner
-
-    monkeypatch.setattr(GatewayRunner, "_load_chat_queue_in_process", staticmethod(lambda: False))
+def durable_chat_queue():
+    """Existing authority tests need no configuration override after cutover."""
 
 
 @pytest.fixture

@@ -700,14 +700,11 @@ class GatewaySessionCommandsMixin:
     def _retry_owned_store(self, session_id: str, source: Optional[SessionSource] = None):
         """The routed authority when its store holds both *session_id*'s transcript and its admission
         ledger, or None (no authority: the rewrite-then-send path). One store means one write
-        transaction can carry the rewrite and the admission (#139257 step 2). None too for a chat on
-        the fork's in-process queue: its re-send is never admitted, so the bound rewrite would never
-        run and the retried turn would follow the exchange it replaces."""
-        from gateway.run_busy import chat_queue_in_process
+        transaction can carry the rewrite and the admission (#139257 step 2)."""
         from gateway.session_authorities import active_authority
         from gateway.session_persistence import authority_persistence
         authority = active_authority(self)
-        if authority is None or chat_queue_in_process(self, source):
+        if authority is None:
             return None
         owner = authority_persistence(authority)
         store = self.session_store._persistence_for_session_id(session_id)

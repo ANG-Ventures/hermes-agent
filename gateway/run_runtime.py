@@ -45,6 +45,9 @@ async def _build_profile_authority(runner, name, home, *, register):
     """One profile's authority against its own ``state.db``; raises when that store is unusable."""
     from gateway.run import _profile_runtime_scope
     from gateway.session_authority import initialize_session_authority
+    from hermes_cli.record_switch import profile_mode
+    if await asyncio.to_thread(profile_mode, 'turn_facts', home) != 'on':
+        raise RuntimeError(f'Cannot start the durable queue for {name}: set records.turn_facts to "on" in config.yaml')
     registry = runner.session_authorities
     instance_id = runner.session_runtime_descriptor['instance_id']
     # Each home's store resolves through the runner's scope-following handle cache, exactly
@@ -1006,14 +1009,10 @@ async def drain_gateway_runtime(runner):
     await _stop_adapters_inbound(runner)
     # Withdraw the public ingress callback without disconnecting egress needed
     # by already admitted work. Base adapters refuse before stamping acceptance.
-    # Fork: a chat on the in-process queue keeps its handler. A message that arrives now is queued,
-    # spooled by the shutdown sweep and answered after the restart; without the handler it is lost.
-    from gateway.config import Platform
-    keeps_chat_queue = getattr(runner, 'chat_queue_in_process', False) is True
-    platforms = [*runner.adapters.items(),
-                 *(item for adapters in getattr(runner, '_profile_adapters', {}).values() for item in adapters.items())]
-    for platform, adapter in platforms:
-        if not (keeps_chat_queue and platform not in (Platform.LOCAL, Platform.API_SERVER)):
+    for adapter in runner.adapters.values():
+        adapter.set_message_handler(None)
+    for adapters in getattr(runner, '_profile_adapters', {}).values():
+        for adapter in adapters.values():
             adapter.set_message_handler(None)
 
 
