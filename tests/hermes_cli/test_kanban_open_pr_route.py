@@ -212,7 +212,8 @@ class _Proc:
 
 @pytest.mark.parametrize("proc, want", [
     (_Proc(0, json.dumps({"state": "open", "merged_at": None})), {"state": "OPEN"}),
-    (_Proc(0, json.dumps({"state": "closed", "merged_at": "2026-09-27T00:00:00Z"})), {"state": "MERGED"}),
+    (_Proc(0, json.dumps({"state": "closed", "merged_at": "2026-09-27T00:00:00Z"})),
+     {"state": "MERGED", "merged_at": "2026-09-27T00:00:00Z"}),
     (_Proc(1, '{"message":"Not Found","status":"404"}', "gh: Not Found (HTTP 404)"), {"state": op.NOT_FOUND}),
     (_Proc(75, "", "cap exceeded"), None),
     (_Proc(0, "not json"), None),

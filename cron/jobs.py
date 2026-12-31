@@ -51,7 +51,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, skew_cuts, store_health
+from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -3888,6 +3888,11 @@ def _commit_occurrences(conn, records):
             _follow_slots(conn, jid, _slots_of(job), _jobs_lock_state.occ_notes.pop(jid, {}), job or {})
             if job is not None:
                 conn.execute("INSERT OR IGNORE INTO mirror_state(k,v) VALUES (?,1)", ('occ:' + jid,))
+                # Only after the matching occurrence is durable in this transaction.
+                # A generation interrupted before apply still needs the field stamps.
+                if NEXT_RUN_EXPR_KEY in job or "quota_hold_cron_expr" in job:
+                    conn.execute("UPDATE job_runtime SET fields=json_remove(fields, '$.next_run_expr',"
+                                 " '$.quota_hold_cron_expr') WHERE job_id=?", (jid,))
         if job is None or jid not in local:
             conn.execute("DELETE FROM mirror_state WHERE k=?", ('occ:' + jid,))
     return True
@@ -3940,6 +3945,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         until = now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)
         if not occurrence_store.claim(conn, taken, owner=slots.owner, lease_until=until.isoformat()):
             raise occurrence_store.ClaimLost(jid)
+        if said.get("execution_id"):
+            conn.execute("UPDATE occurrences SET execution_id=? WHERE id=?", (said["execution_id"], taken))
     ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
     slot, cause = said.get("unclaimed") or (None, "manual")
     alone = (_occ_instant(slot) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
@@ -4824,9 +4831,15 @@ def _save_split_two_phase(gen, defs, merged_changes, *, jobs, removed_ids, repla
     def to_mirror(payload: list[Any]) -> list[Any]:
         # After the shrink-merge (which may have pulled a sibling's mirror runtime back in):
         # every job with a row shows exactly the row it will have once this save commits.
-        return [_rs.overlay_row(j, final_rows[str(j.get("id"))])
-                if isinstance(j, dict) and str(j.get("id")) in final_rows else j
-                for j in payload]
+        merged = [_rs.overlay_row(j, final_rows[str(j.get("id"))])
+                  if isinstance(j, dict) and str(j.get("id")) in final_rows else j
+                  for j in payload]
+        if _occurrence_mode() == "on" and not _jobs_lock_state.occ_unavailable:
+            from cron.runs_on import rows_for_this_host
+            for job in rows_for_this_host([j for j in merged if isinstance(j, dict) and str(j.get("id")) in rows]):
+                job.pop(NEXT_RUN_EXPR_KEY, None)
+                job.pop("quota_hold_cron_expr", None)
+        return merged
 
     if base_defs is not None:
         # The shrink-merge reconciles DEFINITIONS against disk; give it a definitions view.
@@ -6687,7 +6700,7 @@ def _record_run_outcome(
         # failure wins); the recency window is the consumer's call.
         older = job.get("last_failure")
         stamp: dict[str, Any] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
-        if status == "unknown" and isinstance(older, dict):
+        if script_outcome_records.is_recovery_stamp(job) and isinstance(older, dict):
             # Provisional: correct_counted_run_outcome gives the older stamp back if the run did not fail.
             stamp["older"] = {k: v for k, v in older.items() if k != "older"}
         job["last_failure"] = stamp
@@ -6869,9 +6882,10 @@ def correct_counted_run_outcome(
     ``unknown``/interrupted) with the run's real outcome (t_854cd586). Only status, error and
     streak fields change: ``repeat.completed``, ``next_run_at`` and the claims were advanced by
     that first call and must not advance twice. The failure the first call counted is undone; a declared
-    findings exit is not one (``_record_run_outcome``), so it counts none in its place."""
+    findings exit and a deferred run (rc 76) are none (``_record_run_outcome``), so they count none in its place."""
     def apply(jobs, _i, job):
-        failed = not success and not is_declared_findings_exit(job, error)
+        deferred = not success and is_deferred_exit(error, running_outcome(job, error))
+        failed = not success and not deferred and not is_declared_findings_exit(job, error)
         prior_failure = job.get("last_status") not in ("ok", "delivery_failed")
         streak = int(job.get("failure_streak") or 0)
         if prior_failure and streak > 0:
@@ -6882,10 +6896,10 @@ def correct_counted_run_outcome(
             real = {"at": last_run_at, "detail": persisted_error(error) or "run failed"}
             job["last_failure"] = real if failed else stamp.get("older")
         job["last_run_at"] = last_run_at
-        job["last_status"] = "ok" if success else "error"
+        job["last_status"] = "ok" if success else ("deferred" if deferred else "error")
         job["last_error"] = None if success else persisted_error(error)
-        job["error_repeat_streak"] = 0 if success else 1
-        job["failure_streak"] = streak + 1 if failed else 0
+        job["error_repeat_streak"] = 0 if success or deferred else 1
+        job["failure_streak"] = streak + 1 if failed else (streak if deferred else 0)
         run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)
@@ -7130,6 +7144,7 @@ def _machine_id() -> str:
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
     manual: bool = False, return_job: bool = False, occurrence: Optional[str] = None,
+    execution_id: Optional[str] = None,
 ) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
@@ -7226,12 +7241,18 @@ def claim_job_for_fire(
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
         job["fire_claim"] = {"at": now.isoformat(), "by": f"{_machine_id()}:{uuid.uuid4().hex}"}
         undo = extra_fire.claim_slot(job, now, manual_fire, save_manual_undo=manual and return_job)
+        if execution_id and _occurrence_mode() == "on":
+            _note_occurrence(job_id, execution_id=execution_id)
         save_jobs(jobs)
         if force:
             _journal_toggled(was_enabled, job, reason="forced run")
         if not return_job:
             return True
         claimed = dict(copy.deepcopy(job), _scheduled_instant=instant)
+        if _occurrence_mode() == "on" and _split_store() and not _jobs_lock_state.occ_unavailable:
+            # Admission rollback compares this snapshot to the persisted schedule.
+            claimed.pop(NEXT_RUN_EXPR_KEY, None)
+            claimed.pop("quota_hold_cron_expr", None)
         if undo is not None:
             claimed["_unstarted_undo"] = undo
         return claimed
@@ -7681,8 +7702,11 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     is left to the normal due handling (it fires); so is a parked instant. Only a slot off the
     current lattice, or a future slot that is not the current expr's next one (monthly -> daily),
     is re-anchored from now. A record with no stamp keeps a future on-lattice slot (first deploy)."""
+    return _check_cron_schedule(d, d.job.get(NEXT_RUN_EXPR_KEY))
+
+
+def _check_cron_schedule(d: _DueJob, stamped: Optional[str]) -> bool:
     expr = d.schedule.get("expr")
-    stamped = d.job.get(NEXT_RUN_EXPR_KEY)
     if not expr or stamped == expr:
         return False
     from cron.quota_hold import is_recovery_fire
@@ -7690,12 +7714,16 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
 
     def adopt() -> bool:
         d.job[NEXT_RUN_EXPR_KEY] = expr
-        d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
+        if not getattr(_jobs_lock_state, "occ_unavailable", False):
+            d.scan.persist(d.job["id"], **{NEXT_RUN_EXPR_KEY: expr})
         return False
 
     # A quota-hold / unreachable-retry instant parked under the CURRENT expr is not a schedule
     # slot, stamped or not (both checks fingerprint the current expr, so one parked under an
     # edited-away expr still re-anchors).
+    # Without the row fingerprint, defer an ambiguous quota edit until the next readable scan.
+    if getattr(_jobs_lock_state, "occ_unavailable", False) and d.job.get("quota_hold_until") == d.next_run:
+        return True
     if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
         return adopt()
     on_lattice = _classify_stale_cron_next_run(
@@ -7836,7 +7864,10 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
     policy like any other overdue instant — never a replay of every missed slot."""
     from cron.occurrences import unclaimed_pending_slot
 
-    slot = unclaimed_pending_slot(job, scan.now)
+    return _restore_dispatch(job, scan, unclaimed_pending_slot(job, scan.now))
+
+
+def _restore_dispatch(job, scan, slot):
     if slot is None:
         return None
     logger.warning(
@@ -7904,7 +7935,12 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
     ):
         return False
 
-    next_run = _restore_unclaimed_slot(job, scan) or job.get("next_run_at") or _recover_missing_next_run(job, scan)
+    rows = _jobs_lock_state.occ_rows.get(str(job["id"]))
+    if rows is None:
+        restored = _restore_unclaimed_slot(job, scan)
+    else:
+        restored = _restore_dispatch(job, scan, occurrence_store.unclaimed_dispatch(job, rows, now))
+    next_run = restored or job.get("next_run_at") or _recover_missing_next_run(job, scan)
     if not next_run:
         return False
     # A pinned job's stored instant must be normalized into ITS zone: the cron repair and
@@ -7960,8 +7996,15 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
         d.raw_next_run_dt = datetime.fromisoformat(resumed)
         d.next_run_dt = _ensure_aware(d.raw_next_run_dt, zone)
     # After the watermark resume: a re-anchor from now would skip the make-up slots it restores.
-    if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
-        return False
+    if kind == "cron" and not manual_run:
+        if rows is None:
+            if _reanchor_changed_cron_expr(d):
+                return False
+        else:
+            slot = scheduled_instant(next_run)
+            key = next((r.schedule_key for r in rows if r.due_at == slot and r.state in _OCC_WAITING), None)
+            if _check_cron_schedule(d, key):
+                return False
     # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
     # change. A pinned job's instant legitimately carries its own offset, so repair can only
     # misfire on it — skip it entirely.

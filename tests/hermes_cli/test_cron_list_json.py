@@ -128,3 +128,11 @@ def test_parser_accepts_the_json_flag():
     assert ns.json is True
     ns_plain = parser.parse_args(["cron", "list"])
     assert ns_plain.json is False
+
+
+def test_a_deferred_run_is_not_shown_as_failures_in_a_row():
+    """The scheduler leaves failure_streak alone on a deferred run, so the count is of older runs, not of this one."""
+    job = {"last_status": "deferred", "last_error": "Script exited with code 76", "failure_streak": 104}
+    assert "deferred: Script exited with code 76" in cron_cli._last_run_display(job)
+    assert "in a row" not in cron_cli._last_run_display(job)
+    assert "(104 failures in a row)" in cron_cli._last_run_display({**job, "last_status": "error"})

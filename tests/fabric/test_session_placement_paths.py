@@ -338,6 +338,7 @@ def test_host_says_that_the_next_message_waits_after_a_placed_file_was_lost(tmp_
     """Model `status-hides-the-wait`: `/host` said "Running on (the gateway)" and the message was refused for 45 s."""
     async def run():
         rig = Rig(tmp_path, monkeypatch)
+        rig.restarted(rig.hosts)                                    # the gateway started just now
         (tmp_path / stub.PLACED_FILE).write_text("{not json", encoding="utf-8")
         said = rig.command("")
         assert "refused for another 45 s" in said and "after that it runs on the-gateway" in said

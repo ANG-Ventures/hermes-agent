@@ -216,8 +216,10 @@ class ChatOwnership:
         session_id = self._owners.get(chat)
         return session_id is not None and self._sessions[session_id].unproven
 
-    def quiet_s(self, session_id: str, host: str) -> float:
-        return self._clock() - self._heard.get((session_id, host), self._started)
+    def quiet_s(self, session_id: str, host: Optional[str] = None) -> float:
+        """How long since *host* was heard for the session; with no *host*, since any computer was."""
+        heard = [at for (session, far), at in self._heard.items() if session == session_id and host in (None, far)]
+        return self._clock() - max(heard, default=self._started)
 
     def _claim(self, host: str, platform: str, hold: Any) -> str:
         """Take one hold of *host*. "" when it holds the session (and the chat), else why not."""

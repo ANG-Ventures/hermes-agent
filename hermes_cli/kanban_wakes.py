@@ -207,7 +207,7 @@ def gateway_op(action, board=None, **args):
         if action == "defer":
             return _save_pending(conn, **args)
         if action == "owner":
-            if checkpoint := args.pop("checkpoint", None):
+            if (checkpoint := args.pop("checkpoint", None)) and kb.board_for_conn(conn) == kb.DEFAULT_BOARD:
                 try:
                     _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
                 except sqlite3.Error:

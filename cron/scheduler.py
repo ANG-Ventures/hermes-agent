@@ -65,6 +65,7 @@ from cron.fork_ext import fallback_alert_target, fallback_notice_gate, fallback_
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
+from agent.route_reasons import failover_phrase
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
@@ -626,18 +627,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         # ``RuntimeError: HTTP 503: {"error":"no eligible sub"}`` blob. Only a recurring job
         # self-heals on the next tick; a one-shot must not be told it will retry.
         if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
-            cap = (
-                "sub pool momentarily at capacity"
-                if "pool at capacity" in lower
-                else "Claude sub pool capped (no un-capped subscription available)"
-            )
+            cap = failover_phrase("pool_pressure" if "pool at capacity" in lower else "pool_exhausted")
             retry_note = (
                 "Transient; retrying on the next scheduled tick. "
                 if _job_is_recurring(job)
                 else "Transient; this job will not retry automatically. "
             )
             return (
-                f"⚠️ Cron '{job_name}' failed: provider capacity — {cap}. "
+                f"⚠️ Cron '{job_name}' failed: {cap}. "
                 f"{retry_note}"
                 "Full details saved in cron output."
             )
@@ -977,7 +974,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 
 from cron.jobs import (
-    LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
+    _occurrence_mode, LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
@@ -5787,7 +5784,8 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
-        claimed = claim_job_for_fire(job["id"], return_job=True)
+        attempt = {"execution_id": job["execution_id"]} if job.get("execution_id") and _occurrence_mode() == "on" else {}
+        claimed = claim_job_for_fire(job["id"], return_job=True, **attempt)
     except OSError as exc:
         store_health.note_unwritable(exc, f"skipped job '{job.get('name') or job['id']}'", "claim", [job])
         settle_unstarted_execution(

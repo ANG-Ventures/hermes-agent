@@ -254,7 +254,8 @@ class PooledCredential:
             # OpenRouter model.base_url) wins for every reader: first pick AND a 401/429 rotation (_swap_credential).
             from hermes_cli.runtime_provider import pool_row_route_override
             return pool_row_route_override(self.provider, self.base_url) or self.base_url
-        return self.base_url
+        from hermes_cli.auth_declared_providers import pooled_key_base_url
+        return pooled_key_base_url(self.provider, self.base_url, self.runtime_api_key) or self.base_url
 
 
 def label_from_token(token: str, fallback: str) -> str:

@@ -178,6 +178,44 @@ def test_checkpoint_import(request, caplog):
     assert caplog.text.count("budget import: cards=1") == 1
 
 
+def test_first_owner_scan_uses_checkpoint(request, monkeypatch):
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    saved = owner.runner_state(board.runner())
+    saved.cursors = {"default": 42, "named": 21}
+    kanban_wakes.local_owner_checkpoint("default", saved._serialize())
+    runner = board.runner()
+    seen = []
+    monkeypatch.setattr(owner, "_scan_boards", lambda state, *args: seen.append(state.cursors.copy()))
+    owner._scan_inputs(owner.runner_state(runner), 10, None, None, runner)
+    assert seen == [saved.cursors]
+
+
+def test_owner_checkpoint_only_on_default_claim(request, monkeypatch):
+    import pytest
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db, kanban_wakes as wakes
+
+    board = request.getfixturevalue("rig")
+    kb.create_board("named")
+    with db.connect_closing(board="named") as conn:
+        tid = kb.create_task(conn, title="named", assignee="worker")
+    args = dict(events=[(1, "completed")], recipient=board.cid, boot_id="boot",
+                checkpoint=("default", "snapshot"))
+    assert wakes.gateway_op("owner", "named", task_id=tid, **args)
+    with db.connect_closing(board="named") as conn:
+        assert wakes._checkpoint(conn, "default", "owner") is None
+
+    with monkeypatch.context() as m:
+        m.setattr(wakes, "claim", lambda *a, **kw: False)
+        with pytest.raises(RuntimeError, match="wake claim changed"):
+            wakes.gateway_op("owner", "default", task_id=board.tid, **args)
+    assert wakes.local_owner_checkpoint("default", None) == (True, None)
+    assert wakes.gateway_op("owner", "default", task_id=board.tid, **args)
+    assert wakes.local_owner_checkpoint("default", None) == (True, "snapshot")
+
+
 def test_named_board_retry_is_atomic(request):
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
 

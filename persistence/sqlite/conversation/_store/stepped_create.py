@@ -7,7 +7,9 @@ there whole or not at all.
 
 A claim beside the mark (``COPY_CLAIM_PREFIX``) says until when the rows are being written; each step renews it. Once it
 has run out (the process was killed) the rows are a deleted chat's, and any process's next tick takes them out. The claim
-also names the parent: when that is deleted or loses messages meanwhile, those rows go after the copy has ended.
+also names the parent: when that is deleted or loses messages meanwhile, those rows go after the copy has ended. A caller
+read the parent's messages before the claim, some from memory: when the parent was deleted by then, the copy names none of
+its files that are gone (``media.drop_gone_files``).
 
 ``SteppedCopy`` is that protocol. ``create_session_with_messages`` writes messages a caller holds; ``RowCopy`` clones
 stored rows for a write that publishes more than the session (the runtime's ``branch``, ``authority._mutation_publish``).
@@ -29,7 +31,8 @@ from persistence.sqlite._state.common import _json_or
 from session_rules.checkpoints import has_compaction_checkpoint, newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import stamp_message_uid
 
-from .deleted_rows import STEP_S, drop_rows_set_aside, trigram_needs_session
+from .deleted_rows import STEP_S, drop_rows_set_aside, set_rows_aside, trigram_needs_session
+from .media import drop_gone_files
 from .messages import _execute_transcript_write, _insert_message_rows, _message_column_names, _stamp_tool_call_uids
 from .messages_sql import (
     _SET_CODEX_REASONING_SQL, _SET_COUNTERS_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _coerce_timestamp, _parse_tool_calls,
@@ -39,7 +42,7 @@ from .sql_common import _placeholders
 from .uid_carry import _new_occurrence_slot
 from .worker_lifecycle import insert_session_row_in_transaction
 
-__all__ = ["RowCopy", "SteppedCopy", "create_session_with_messages", "parent_rows_kept"]
+__all__ = ["RowCopy", "SteppedCopy", "create_session_with_messages", "parent_files_kept"]
 
 T = TypeVar("T")
 
@@ -160,30 +163,49 @@ class SteppedCopy:
             raise StoreContention(f"the messages of the new session {self.session_id} were taken out while they were written")
 
     def give_up(self) -> None:
-        """Leave the rows as a deleted chat's now, not when the claim runs out. Fails nothing: the claim does run out."""
+        """Take the rows off the id, which a second try needs, and leave them as rows of a deleted chat. Fails nothing: when
+        the claim runs out, they are that under this id."""
         try:
-            self.holder._execute_write(lambda conn: conn.execute(
-                "DELETE FROM state_meta WHERE key=? AND value=?", (COPY_CLAIM_PREFIX + self.session_id, self.claim)))
+            while not self.holder._execute_write(self._free_id, foreign_keys=False):
+                time.sleep(STEP_S)
         except Exception as exc:  # health: allow BLE001 -- the error that stopped the copy is the one to raise
             logger.debug("the claim on the rows of %s stays until it runs out: %s", self.session_id, exc)
             return
         drop_rows_set_aside(self.holder)
 
 
+    def _free_id(self, conn) -> bool:
+        """Set the last ``_STEP_ROWS`` of the rows aside, and with the first of them the mark and the claim -> whether it did."""
+        claim, mark = COPY_CLAIM_PREFIX + self.session_id, DELETED_ROWS_PREFIX + self.session_id
+        if conn.execute("SELECT COUNT(*) FROM state_meta WHERE (key=? AND value=?) OR key=?", (claim, self.claim, mark)).fetchone()[0] != 2:
+            conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (claim, self.claim))
+            return True  # taken out meanwhile (``_hold_id``): what is under the id now may be another session's
+        ids = conn.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?", (self.session_id, _STEP_ROWS)).fetchall()
+        if ids:
+            set_rows_aside(conn, self.session_id, from_id=ids[-1][0])
+        if len(ids) == _STEP_ROWS:
+            return False
+        conn.execute("DELETE FROM state_meta WHERE key IN (?,?)", (claim, mark))
+        return True
+
+
 class _MessageCopy(SteppedCopy):
     """Messages the caller holds, and the session row that takes them."""
 
-    def __init__(self, holder, messages: list[dict[str, Any]], row: dict[str, Any],
+    def __init__(self, holder, home, messages: list[dict[str, Any]], row: dict[str, Any],
                  parent_place: Optional[tuple[Optional[str], Optional[str]]]) -> None:
         super().__init__(holder, row["session_id"])
         self.source_id = row.get("parent_session_id") or ""
         self.parent_place = parent_place or (None, None)  # the caller's, until a step finds the parent and reads its own
+        self.home, self.source_gone = home, False  # deleted before the claim
         self.messages, self.row, self.total = messages, row, len(messages)
         self.tool_calls = _prepare(messages)
         self.index_by_source(row["source"], row.get("model_config"))
 
     def write_rows(self, conn, at: int, end: int) -> tuple[int, int]:
         msg = self.messages[at]
+        if self.source_gone:
+            drop_gone_files(msg, self.home)
         _insert_message_rows(self.holder, conn, self.session_id, [msg], prune_checkpoints=False, seed_tail=False)
         _new_occurrence_slot(conn, msg["_row_id"])
         return msg["_row_id"], msg["_row_id"]
@@ -194,6 +216,8 @@ class _MessageCopy(SteppedCopy):
     def write_step(self, conn) -> None:
         if (place := conn.execute("SELECT cwd, git_repo_root FROM sessions WHERE id=?", (self.source_id,)).fetchone()) is not None:
             self.parent_place = place[0], place[1]
+        elif self.claim is None:
+            self.source_gone = bool(self.source_id)
         self.step(conn, self.publish)
 
     def publish(self, conn) -> None:
@@ -247,25 +271,50 @@ class RowCopy(SteppedCopy):
 
 
 @contextmanager
-def parent_rows_kept(holder, session_id: str) -> Iterator[None]:
-    """While a branch that has its ``sessions`` row already is given its parent's messages in several writes: a claim that
-    names the parent, so that its files stay when it is deleted before the messages that name them are copied."""
-    key, until = COPY_CLAIM_PREFIX + session_id, f"{time.time() + CLAIM_S} "
-    holder._execute_write(lambda conn: conn.execute(
-        "INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, ? || parent_session_id FROM sessions WHERE id=? AND parent_session_id IS NOT NULL",
-        (key, until, session_id)))
+def parent_files_kept(holder, session_id: str, home) -> Iterator[Callable[[list[dict[str, Any]]], None]]:
+    """While a branch that has its ``sessions`` row already is given its parent's messages: a claim that names the parent, so
+    that its files stay when it is deleted before the messages that name them are copied. Yields what to call with the
+    messages of each write before it: it renews the claim, and when the parent was deleted before the claim, takes the
+    files that are gone out of them."""
+    key, claim, gone = COPY_CLAIM_PREFIX + session_id, "", False
+
+    def begin(conn) -> tuple[str, bool]:
+        row = conn.execute("SELECT parent_session_id, model_config FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if row is None:  # the append is refused, and the claim there is of the copy that is writing the chat
+            return "", False
+        # A delete clears the link of its children, not the marker.
+        parent = row[0] or (_json_or(row[1] or "{}", {}, "Ignoring malformed model_config on session row")).get("_branched_from")
+        if parent is None or conn.execute("SELECT 1 FROM sessions WHERE id=?", (parent,)).fetchone() is None:
+            return "", parent is not None
+        value = f"{time.time() + CLAIM_S} {parent}"
+        conn.execute("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)", (key, value))
+        return value, False
+
+    def before(chunk: list[dict[str, Any]]) -> None:
+        nonlocal claim
+        if gone:
+            for message in chunk:
+                drop_gone_files(message, home)
+        until, _, parent = claim.partition(" ")
+        if claim and float(until) - time.time() < CLAIM_S / 2:
+            renewed = f"{time.time() + CLAIM_S} {parent}"
+            holder._execute_write(lambda conn: conn.execute("UPDATE state_meta SET value=? WHERE key=? AND value=?", (renewed, key, claim)))
+            claim = renewed
+
+    claim, gone = holder._execute_write(begin)
     try:
-        yield
+        yield before
     finally:
-        try:  # its own only: without a row the append is refused, and the claim there is of the copy that is writing the chat
-            holder._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key=? AND instr(value, ?)=1", (key, until)))
+        try:
+            if claim:
+                holder._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (key, claim)))
         except Exception as exc:  # health: allow BLE001 -- the messages are written, or their own error is the one to raise
             logger.debug("the claim of %s on its parent's rows stays until it runs out: %s", session_id, exc)
 
 
-def create_session_with_messages(holder, messages: list[dict[str, Any]], *,
+def create_session_with_messages(holder, home, messages: list[dict[str, Any]], *,
                                  parent_place: Optional[tuple[Optional[str], Optional[str]]] = None, **row: Any) -> None:
     """Create the session *row* (``insert_session_row_in_transaction``'s arguments) holding *messages*, which get the
-    state of their rows as from an append. *parent_place*: ``SessionRepository.create_with_transcript``."""
-    copy = _MessageCopy(holder, messages, row, parent_place)
+    state of their rows as from an append. *home*: the profile's, where the files are that they name. *parent_place*: ``SessionRepository.create_with_transcript``."""
+    copy = _MessageCopy(holder, home, messages, row, parent_place)
     copy.run(copy.write_step, copy.execute)

@@ -164,7 +164,7 @@ def test_away_owner_round_trip(rig, monkeypatch):
     monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     assert scan(rig, home_said_on(rig.runner())) == 1
-    assert calls == ["pending", "notify-owner-scan", "card", "owner", "finish"]
+    assert calls == ["notify-owner-scan", "pending", "card", "owner", "finish"]
 
 
 def test_control_metadata(rig):
