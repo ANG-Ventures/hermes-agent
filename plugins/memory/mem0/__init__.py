@@ -2207,11 +2207,12 @@ class Mem0MemoryProvider(MemoryProvider):
             if handle.consumed:
                 return ""
             handle.consumed = True
+        handle.asked = handle.query == query
         if handle.status == "busy":
             return ""
         mem0_text = ""
         if handle.status == "started":
-            if handle.query != query:
+            if not handle.asked:
                 self._log_turn_wait(handle, "mismatch")
             else:
                 t0 = time.monotonic()
