@@ -1,0 +1,152 @@
+"""A creation hold ends when the operator releases it, not when the card is parked again (t_b4c6350f)."""
+import sqlite3
+import time
+
+import pytest
+
+from tests.hermes_cli import kanban_records_board as rec
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits
+
+PR = 'unblock_when: pr_merged:o/r#1'
+MODES = ['off', 'on']
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, waits='on')
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def c(home):
+    with kb.connect_closing() as conn:
+        yield conn
+
+
+def held(c, **kw):
+    return kb.create_task(c, title='held', assignee='worker', initial_status='blocked', **kw)
+
+
+def tick(c, now=None):
+    """What the dispatcher does to parked cards each tick."""
+    kb.wake_due_scheduled(c, now=now)
+    kb.recompute_ready(c, repair_waits=True)
+
+
+def kinds(c, tid):
+    return sorted(w.kind for w in waits.open_waits(c, tid, scope='park'))
+
+
+def status(c, tid):
+    return kb.get_task(c, tid).status
+
+
+@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('written', ['on', 'off'])   # the switch while the card was made and parked again
+def test_a_date_does_not_release_the_hold(c, home, mode, written):
+    """Live cards t_38910f5c and t_e0d6b443. Off starts the card on its date; on returns it to its hold."""
+    due = int(time.time()) + 600
+    rec.switch(home, waits=written)
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=due)
+    assert kb.set_schedule_wake(c, tid, wake_at=due + 60, actor='op') == (True, None)
+    rec.switch(home, waits=mode)
+    tick(c)
+    assert status(c, tid) == 'scheduled'
+    if mode == 'on':
+        assert kinds(c, tid) == ['start_hold', 'time']
+    tick(c, due + 60)
+    said = [r[0] for r in c.execute("SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
+    assert said.count('schedule_elapsed') == 1, 'the date is announced either way'
+    if mode == 'off':
+        assert status(c, tid) == 'ready'
+        return
+    for _ in range(2):
+        tick(c, due + 120)
+        assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert kb.get_task(c, tid).next_eligible_at is None
+    assert waits.reconcile(c, apply=False) == []
+    assert kb.unblock_task(c, tid)
+    tick(c)
+    assert (status(c, tid), kinds(c, tid)) == ('ready', [])
+
+
+def test_the_hold_survives_a_new_reason_and_the_merge_it_names(c, monkeypatch):
+    from hermes_cli import kanban_pr_gate as gate
+    tid = held(c)
+    assert kb.block_task(c, tid, kind='capability', reason=PR)
+    tick(c)
+    assert kinds(c, tid) == ['pr_merged', 'start_hold']
+    rows, refs = waits.pr_cards(c)[tid]
+
+    class Merged:
+        budget_exhausted = False
+
+        def resolve(self, ref):
+            return gate._CacheEntry('MERGED', 'a' * 40, None, time.time(), True)
+
+    assert waits.pr_outcome(c, tid, rows, refs, Merged(), {}, None, True, set()).action != 'unblocked'
+    tick(c)
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+
+
+@pytest.mark.parametrize('way', ['api', 'raw'])
+@pytest.mark.parametrize('switch', ['off', 'shadow'])
+def test_a_released_hold_does_not_come_back(c, home, way, switch):
+    """Live cards t_9558630e, t_75aa14a0, t_91e6fea2 and t_de0f6886: released and parked again before a tick saw it."""
+    tid = held(c)
+    rec.switch(home, waits=switch)
+    if way == 'api':
+        assert kb.unblock_task(c, tid)
+    else:
+        with sqlite3.connect(kb.kanban_db_path()) as raw:
+            raw.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+    assert kb.block_task(c, tid, kind='capability', reason=PR)
+    rec.switch(home, waits='on')
+    tick(c)
+    assert kinds(c, tid) == ['pr_merged']
+    assert waits.reconcile(c, apply=False) == []
+
+
+def test_a_hold_the_operator_closed_stays_closed(c):
+    due = int(time.time()) + 600
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=due)
+    hold, = [w.id for w in waits.open_waits(c, tid) if w.kind == 'start_hold']
+    kb.card_records('waits', ['close', str(hold)], conn=c, reason='go on the date', author='op')
+    tick(c)
+    assert kinds(c, tid) == ['time']
+    tick(c, due)
+    assert status(c, tid) == 'ready'
+
+
+def test_a_reconcile_that_withdrew_the_hold_is_repaired(c):
+    """The two rows the shadow window closed on the live board."""
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=int(time.time()) + 600)
+    c.execute("UPDATE task_waits SET state='withdrawn',closed_by='wait_reconcile' WHERE kind='start_hold'")
+    tick(c)
+    assert kinds(c, tid) == ['start_hold', 'time']
+
+
+def test_the_hold_outlives_its_event(c):
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=int(time.time()) + 600)
+    c.execute("DELETE FROM task_events WHERE task_id=? AND kind='blocked'", (tid,))
+    tick(c)
+    assert kinds(c, tid) == ['start_hold', 'time']
+
+
+def test_parents_still_release_a_hold_that_had_a_date(c):
+    """As for a hold that was never dated: a hold with parents goes when they are done."""
+    due = int(time.time()) + 600
+    parent = kb.create_task(c, title='parent')
+    tid = held(c, parents=[parent])
+    assert kb.schedule_task(c, tid, wake_at=due)
+    tick(c, due)
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert kb.complete_task(c, parent, summary='done')
+    tick(c, due)
+    assert status(c, tid) == 'ready'

@@ -18121,9 +18121,19 @@ def unblock_task(
             if _kwaits.mode() == 'on':
                 # next_eligible_at is the timer. What the board read from text is an early exit, never an extra gate.
                 # Its rows can be gone (undone while the switch was off): repair them before they answer.
-                if not _kwaits.recheck(conn, [task_id]) or any(
-                        w.source == 'declared' and w.kind != 'time' for w in _kwaits.open_waits(conn, task_id, scope='park')):
+                if not _kwaits.recheck(conn, [task_id]):
                     return False
+                parked = _kwaits.open_waits(conn, task_id, scope='park')
+                if any(w.source == 'declared' and w.kind not in ('time', 'start_hold') for w in parked):
+                    return False
+                if any(w.kind == 'start_hold' for w in parked):
+                    # The date is up, the operator's hold is not: back to it, with a line that wakes the owner.
+                    conn.execute("UPDATE tasks SET status='blocked', block_kind=NULL, next_eligible_at=NULL WHERE id=?",
+                                 (task_id,))
+                    _append_event(conn, task_id, "blocked", {
+                        "reason": "its date has passed; waiting for the operator to release the start hold",
+                        "source": "initial_status"})
+                    return True
         if expect_host_wait is not None:
             if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
                 return False

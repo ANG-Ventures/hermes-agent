@@ -107,6 +107,18 @@ def test_operator_released_human_ask(board, kind):
     assert scan('on') == [(wait.opened_event_id, wake.TRIGGER_NEEDS_INPUT)]
 
 
+@pytest.mark.parametrize('kind, trigger', [('needs_input', wake.TRIGGER_NEEDS_INPUT),
+                                           ('transient', wake.TRIGGER_PRECONDITION)])
+def test_only_a_question_that_names_a_pr_is_a_question(board, kind, trigger):
+    """The PR may release the card first; a needs_input block still asks the operator."""
+    conn, task, _, scan = board
+    assert scan('on') == []
+    assert kb.block_task(conn, task, kind=kind, reason='Need: approve it\nunblock_when: pr_merged:org/repo#1')
+    wait, = waits.open_waits(conn, task, scope='park')
+    assert wait.kind == 'pr_merged'
+    assert scan('on') == [(wait.opened_event_id, trigger)]
+
+
 def test_initial_hold_does_not_name_a_precondition(board):
     conn, task, event, scan = board
     eid = event('blocked', source='initial_status', reason='created with initial_status=blocked')

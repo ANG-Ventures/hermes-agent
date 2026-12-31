@@ -13,8 +13,10 @@ from gateway import kanban_owner_wake as ow
 from gateway.config import Platform
 from gateway.session import SessionSource
 from tests.gateway.test_kanban_owner_wake import CHAT, HUMAN, OTHER_CHAT, _blocked, _event, _tick, env
+from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
+from hermes_constants import get_hermes_home
 
 PR = "ANG-Ventures/hermes-home#21505"
 REASON = (
@@ -24,6 +26,12 @@ REASON = (
     "Why: it is the only landing blocker I know of besides CI.\n"
     "unblock_when: pr_merged:ANG-Ventures/hermes-home#21505")
 BUSY = "host cpu 93% busy (load1 56)"
+
+
+@pytest.fixture(autouse=True, params=["off", "on"])
+def waits_mode(request, env):  # health: allow F811 -- a pytest fixture
+    rec.switch(get_hermes_home(), waits=request.param)
+    return request.param
 
 
 @pytest.fixture
