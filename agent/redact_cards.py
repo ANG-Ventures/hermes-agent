@@ -146,9 +146,7 @@ def _said_ends(run: str, groups: list) -> Iterator[Tuple[int, int, int]]:
                     break
             else:
                 down = max((column[i] for i in range(first, at - 1)), default=0)
-                yield first, at, down
-                if not down:
-                    break
+                yield first, at, down   # every shape: a line of one digit may follow a number of 15
 
 
 def _in_hash(text: str, start: int, end: int) -> bool:
@@ -436,7 +434,7 @@ def _mask_beside(text: str, turn: str, all_values: bool) -> str:
                           for i in range(start, end) if said[i].isalnum()}, {})
 
 
-_MASKED_CARD = re.compile(rf"(?<![^\W_])X(?:(?:{_SEP})?X){{10,11}}(?:{_SEP})?\d{{4}}(?![^\W_])")
+_MASKED_CARD = re.compile(rf"(?<!X)X(?:(?:{_SAID_SEP})?X){{10,11}}(?:{_SAID_SEP})?\d{{4}}(?!\d)")
 
 
 def holds_masked_card(text: str) -> bool:
