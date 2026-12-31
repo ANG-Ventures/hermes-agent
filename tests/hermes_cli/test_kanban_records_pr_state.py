@@ -878,6 +878,17 @@ def test_rebuild_reads_a_short_line_of_a_card_that_has_the_parent_too(home, monk
         assert _live(c) == [(11, 12)]
 
 
+@pytest.mark.parametrize('line, first', [('lands-after: #12', []), (f'stacked-on: #7@{SHA}', [(REPO.lower(), 12, 7)])])
+def test_a_bare_number_names_no_pr_of_another_repo(home, monkeypatch, line, first):
+    """6a50891da8b2: the line is about the first PR's repo; a PR in a second repo must not wait for its #N."""
+    with kb.connect_closing() as c:
+        tid, run = _builder(home, monkeypatch, c, 12)
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        assert cli('pr-opened', 'x/other', '11', '--head-ref', f'builder/{tid}-x') == 0
+        assert c.execute('SELECT count(*) FROM card_prs').fetchone()[0] == 2
+        assert [tuple(r) for r in c.execute('SELECT repo, number, to_number FROM pr_links')] == first
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
     """43eebeca19dc"""

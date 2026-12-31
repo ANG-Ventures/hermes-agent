@@ -330,15 +330,21 @@ def _stack(c, parent, sources, by, proof, *, local, replay, changed):
     """The links of a ``#N@sha`` line, for the card's PRs in the parent's repo: a branch is cut from its own repo. When
     the parent is the card's PR too, only the later ones wait for it, or a chain of PRs could wait for each other. Its
     row can come after the line was read: the link the line gave an older PR then ends. ``to_head`` marks such a link."""
+    unclear = _unclear(parent[0], sources)
     for child in sources:
         target = _key(parent[1] or child[0], parent[2])
         if child[0] != target[0] or child == target:
             continue
-        if target not in sources or child[1] > target[1]:
-            yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
-        else:
+        if target in sources and child[1] < target[1]:
             _alter(c, 'main' if local else links_db(c), child, target, changed, 'to_head IS NOT NULL',
                    ended_at=int(time.time()))
+        elif not unclear:
+            yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
+
+
+def _unclear(value, sources):
+    """A number without a repo, on a card with PRs in more than one: nothing says which repo's PR it names."""
+    return value.startswith('#') and len({repo for repo, _ in sources}) > 1
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -360,7 +366,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                 source, target = map(_pr_key, parts)
                 if proof != 'operator' and source not in sources:
                     continue
-            elif len(parts) == 1:
+            elif len(parts) == 1 and not _unclear(value, sources):
                 # The card may have been given the parent, too, since the line was written.
                 pairs = [(s, _pr_key(s[0] + value if value.startswith('#') else value)) for s in sources]
                 pairs = [(child, parent) for child, parent in pairs if child != parent]
