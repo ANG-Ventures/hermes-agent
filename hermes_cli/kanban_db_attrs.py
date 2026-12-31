@@ -103,32 +103,45 @@ def is_repo(value: str) -> bool:
 
 _LIST_MARKER = re.compile(r"(?! {0,3}([-*])(?: *\1){2,}$) {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")   # "* * *" is a rule
 _FENCE_OPEN = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")   # with a backtick after it, it is inline code
+_BLOCK = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|([-*_])(?: *\1){2,}$)")   # a heading, quote or rule ends a paragraph
+_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)$")   # right under a paragraph it makes a heading
 
 
 def outside_fences(body: Optional[str]) -> list[str]:
     """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
     closes on its own marker, at least as long and with no info string, or where the list item it stands in ends.
-    Both markers may be indented at most 3 columns from the text of that item (CommonMark)."""
+    Both markers may be indented at most 3 columns from the text of that item (CommonMark). A bare list marker right
+    under a paragraph is no item (``-`` underlines a heading), and a bare one with a blank line under it holds nothing."""
     out: list[str] = []
     fence, items = "", [0]   # the columns where the text of the open list items starts
+    paragraph = bare = False   # what the line above was: text that goes on, a list marker alone
     for line in (body or "").splitlines():
         text = line.expandtabs(4).rstrip()
         indent = len(text) - len(text.lstrip())
-        while text and indent < items[-1]:
+        if bare and not text:
             items.pop()
-            fence = ""
+        bare = False
+        if text and indent < items[-1]:
+            outer = [column for column in items if column <= indent]
+            if paragraph and not any(rule.match(text, outer[-1]) for rule in (_BLOCK, _LIST_MARKER, _FENCE_OPEN)):
+                out.append(line)   # the item's paragraph goes on: the item is still open
+                continue
+            items, fence, paragraph = outer, "", False
         if fence:
             mark = text.strip()
             if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
                 fence = ""
             continue
-        while m := _LIST_MARKER.match(text, items[-1]):
+        while (m := _LIST_MARKER.match(text, items[-1])) and not (paragraph and m.end() == len(text)):
+            paragraph, bare = False, m.end() == len(text)
             spaces = len(text[m.end():]) - len(text[m.end():].lstrip())
             items.append(m.end() + (spaces if 1 <= spaces <= 4 else 1))   # from 5 spaces on, the item starts with code
         if m := _FENCE_OPEN.match(text, items[-1]):
-            fence = m[1]
+            fence, paragraph = m[1], False
         else:
             out.append(line)
+            ends = _UNDERLINE.match(text, items[-1]) if paragraph else text.startswith("    ", items[-1])   # or is code
+            paragraph = len(text) > items[-1] and not ends and not _BLOCK.match(text, items[-1])
     return out
 
 
