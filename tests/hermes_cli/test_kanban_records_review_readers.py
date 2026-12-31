@@ -433,6 +433,60 @@ def test_waking_a_scheduled_review_keeps_the_operator_s_choice(conn, tmp_path, c
     assert "record_mismatch" not in caplog.text
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("kind", ["deferred", "needs_input"])
+@pytest.mark.parametrize("when,named,gets_it", [
+    ("parked", "builder-b", "builder-b"),
+    ("parked", None, "worker"),          # nobody was named: the reviewer never gets its own send-back
+    ("parked", "human:two", "worker"),   # a human named there reviews, and builds nothing
+    ("parked", "review-hold", "worker"),   # nor does the machine lane, which no dispatcher spawns
+    ("woken", "reviewer-b", "worker"),   # named in review: another reviewer
+])
+def test_a_sendback_right_after_the_wake_goes_to_the_builder_named_while_parked(
+        conn, tmp_path, monkeypatch, caplog, mode, kind, when, named, gets_it):
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "review-hold")
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    until = {"until": int(kb.time.time()) + 3600} if kind == "deferred" else {}
+    assert kb.block_task(conn, tid, kind=kind, reason="wait", **until)
+    if named and when == "parked":
+        assert kb.assign_task(conn, tid, named)
+    assert kb.unblock_task(conn, tid)
+    if named and when == "woken":
+        assert kb.assign_task(conn, tid, named)
+    assert kb.get_task(conn, tid).status == "review"
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == ("ready", gets_it)
+    assert json.loads(kb._latest_event(conn, tid, "sendback")["payload"])["implementer"] == gets_it
+    if mode != "off":
+        assert board._cycles(conn, tid) == [("worker", named or "reviewer-a", "changes_requested")]
+    assert "record_mismatch" not in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_builder_named_while_parked_needs_no_known_implementer(conn, tmp_path, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    conn.execute("UPDATE review_cycles SET implementer=NULL")
+    conn.execute("UPDATE task_events SET payload=json_remove(payload,'$.implementer') WHERE kind='review_requested'")
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.assign_task(conn, tid, "builder-b")
+    assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "review"
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "builder-b"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_review_with_no_assignment_stamp_goes_back_to_its_implementer(conn, tmp_path, caplog, mode):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn, reviewer="reviewer-a")
+    conn.execute("DELETE FROM review_assignments")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+    assert "record_mismatch" not in caplog.text
+
+
 @pytest.mark.parametrize("comment", ["go on", board._coverage(verdict="reject")])
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_an_unblock_with_a_comment_goes_on_with_the_same_cycle(conn, tmp_path, mode, comment):
