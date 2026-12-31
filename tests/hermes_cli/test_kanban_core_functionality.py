@@ -441,6 +441,49 @@ def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatc
 
 
 
+def test_migration_backfills_inflight_run_for_legacy_db(kanban_home):
+    """An existing 'running' task from before task_runs existed should
+    get a synthesized run row so subsequent operations (complete,
+    heartbeat) have something to write to."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="pre-migration", assignee="worker")
+        # Simulate legacy: set running + claim_lock directly, leave
+        # current_run_id NULL and delete the run row the claim created.
+        kb.claim_task(conn, tid)
+        with kb.write_txn(conn):
+            conn.execute("DELETE FROM task_runs WHERE task_id = ?", (tid,))
+            conn.execute(
+                "UPDATE tasks SET current_run_id = NULL WHERE id = ?",
+                (tid,),
+            )
+
+        # Sanity: no runs, no pointer.
+        assert kb.list_runs(conn, tid) == []
+        assert kb.get_task(conn, tid).current_run_id is None
+
+        # Re-run init_db — migration backfill should kick in.
+        kb.init_db()
+        conn2 = kbc.connect()
+        try:
+            runs = kb.list_runs(conn2, tid)
+            assert len(runs) == 1
+            assert runs[0].status == "running"
+            assert runs[0].profile == "worker"
+            task = kb.get_task(conn2, tid)
+            assert task.current_run_id == runs[0].id
+
+            # Subsequent complete closes the backfilled run cleanly.
+            kb.complete_task(conn2, tid, result="done", summary="ok")
+            r = kb.latest_run(conn2, tid)
+            assert r.outcome == "completed"
+            assert r.summary == "ok"
+        finally:
+            conn2.close()
+    finally:
+        conn.close()
+
+
 
 
 
@@ -540,6 +583,44 @@ def test_unblock_invariant_recovery(kanban_home):
         leaked = kb.get_run(conn, leaked_run_id)
         assert leaked.outcome == "reclaimed"
         assert leaked.ended_at is not None
+    finally:
+        conn.close()
+
+
+def test_migration_backfill_idempotent_under_re_run(tmp_path, monkeypatch):
+    """init_db must be safe to re-run repeatedly. Each call should leave
+    at most one run row per in-flight task, even if called while a
+    dispatcher is simultaneously claiming."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # Fresh DB, one task left in 'running' with a claim but no run row.
+    # Simulates a pre-runs-era DB.
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="legacy inflight", assignee="worker")
+        now = int(time.time())
+        conn.execute(
+            "UPDATE tasks SET status='running', claim_lock='old', "
+            "claim_expires=?, started_at=?, current_run_id=NULL WHERE id=?",
+            (now + 900, now, tid),
+        )
+        # Drop any synthetic run the normal claim path would have made.
+        conn.execute("DELETE FROM task_runs WHERE task_id=?", (tid,))
+        conn.commit()
+
+        # Re-run init_db 3x — each should detect the orphan-inflight and
+        # install exactly ONE run row, not three.
+        for _ in range(3):
+            kb.init_db()
+
+        runs = kb.list_runs(conn, tid)
+        assert len(runs) == 1, f"expected exactly 1 backfilled run, got {len(runs)}"
+        # Pointer should be installed.
+        assert kb.get_task(conn, tid).current_run_id == runs[0].id
     finally:
         conn.close()
 
