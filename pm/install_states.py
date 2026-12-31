@@ -176,10 +176,10 @@ def _remove_contents(state: Path) -> bool:
 
 
 def collect_orphan_install_states(installs: Path, *, unused_for: float | None = None,
-                                  dry_run: bool = False, only=None) -> list[Path]:
+                                  dry_run: bool = False, only=None, left: list[Path] | None = None) -> list[Path]:
     """Remove every unheld orphan state dir under *installs*; returns what was removed, or with
     *dry_run* what would be. *unused_for* is :func:`orphan_install_states`'s; *only* limits the
-    removal to those state dirs.
+    removal to those state dirs. *left* gets those it began to remove and could not finish.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     orphan takes long enough for another state to be synced or launched (lease taken and
@@ -210,6 +210,8 @@ def collect_orphan_install_states(installs: Path, *, unused_for: float | None = 
                     _unlink_locks(state)
         if not emptied:
             logger.debug("orphan install state %s only partly removed; retried next pass", state.name)
+            if left is not None:
+                left.append(state)
             continue
         # Non-recursive: a launch from a checkout recreated at the same path may have taken the
         # lock the moment it was released and written here; its files make rmdir fail, not vanish.
@@ -219,4 +221,6 @@ def collect_orphan_install_states(installs: Path, *, unused_for: float | None = 
             state.rmdir()
         if not state.exists():
             removed.append(state)
+        elif left is not None:
+            left.append(state)
     return removed

@@ -377,29 +377,37 @@ def merge_tree(src: Path, dst: Path) -> None:
         retry_held(lambda: item.replace(target))
 
 
+# Starts a digest whose records carry a type and a length. One without it was recorded by an earlier
+# release and is read the way that release computed it.
+_TYPED = "v2:"
+
+
 def tree_digest(root: Path) -> str:
-    return _tree_digest(root, skip_metadata=True)
+    return _TYPED + _tree_digest(root, skip_metadata=True, typed=True)
 
 
 def matching_tree_digest(root: Path, recorded: str | None) -> str | None:
-    """Return the canonical digest if ``root`` matches ``recorded`` (including legacy metadata hashes)."""
-    if recorded is None:
+    """Return ``root``'s digest in today's form if it matches ``recorded``, in whichever form that is."""
+    if not isinstance(recorded, str):
         return None
-    canonical = tree_digest(root)
-    if canonical == recorded or _tree_digest(root, skip_metadata=False) == recorded:
-        return canonical
+    if recorded.startswith(_TYPED):
+        return recorded if tree_digest(root) == recorded else None
+    if any(_tree_digest(root, skip_metadata=skip) == recorded for skip in (True, False)):
+        return tree_digest(root)
     return None
 
 
 def digest_matches(root: Path, recorded: str | None) -> bool:
-    """Facts recorded before desktop metadata was skipped hashed it as payload."""
+    """Whether ``root`` holds the bytes ``recorded`` was taken from. Earlier releases recorded untyped
+    digests, and the first of them hashed desktop metadata as payload."""
     return matching_tree_digest(root, recorded) is not None
 
 
-def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
+def _tree_digest(root: Path, *, skip_metadata: bool, typed: bool = False) -> str:
     """Deterministic sha256 over a directory tree: walk every file, sort
-    by posix relpath, hash `relpath\\0<content>` per entry. No mtimes, no
-    mode bits. Symlinks contribute their LINK TARGET TEXT (os.readlink),
+    by posix relpath, hash `relpath\\0<content>` per entry; ``typed`` puts
+    the kind (file or link) and both byte counts before them, so no two
+    trees make the same input. No mtimes, no mode bits. Symlinks contribute their LINK TARGET TEXT (os.readlink),
     not the target's bytes — the link is the data. Directory symlinks and
     junctions are not followed.
 
@@ -428,10 +436,15 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
 
     digest = hashlib.sha256()
     for rel, path in files:
-        digest.update(rel.encode("utf-8"))
+        name = rel.encode("utf-8")
+        target = os.readlink(path).encode("utf-8") if path.is_symlink() or is_junction(path) else None
+        if typed:
+            kind, size = ("file", path.lstat().st_size) if target is None else ("link", len(target))
+            digest.update(f"{kind} {len(name)} {size}\0".encode())
+        digest.update(name)
         digest.update(b"\0")
-        if path.is_symlink() or is_junction(path):
-            digest.update(os.readlink(path).encode("utf-8"))
+        if target is not None:
+            digest.update(target)
         else:
             with open(path, "rb") as f:
                 for block in iter(lambda: f.read(1024 * 1024), b""):

@@ -23,7 +23,7 @@ from pm.package import InstallError
 from pm.paths import repo_root
 from pm.registry import get_package, source_install_packages, tool_roots
 from pm.store import ALL_TARGETS, current_target, hash_url
-from pm.store_door import SET_ASIDE_PREFIX, OnDisk, change, owned
+from pm.store_door import CHECKING_PREFIX, SET_ASIDE_PREFIX, OnDisk, change, owned
 from pm.update import Resolved, resolve_package, reuse_index_responses
 
 
@@ -607,8 +607,20 @@ def _live_pin(store, lockfile, gone=()):
 def _unreferenced(store, keep: set[str]) -> list[Path]:
     """The directories in ``tools/`` nothing references, PM's or not. Other dot-dirs are no garbage:
     .previous-* is the restore point the next install of that entry consumes, and it is only safe to
-    drop after that verification."""
-    return [item for item in sorted(store.root.iterdir()) if item.is_dir() and item.name not in keep
+    drop after that verification. Facts select a directory, not a spelling: on a disk that ignores case
+    a tool renamed to other letters is still the one in use."""
+    in_use = set()
+    for name in keep:
+        for look in (os.stat, os.lstat):
+            with contextlib.suppress(OSError):
+                found = look(store.entry(name))
+                in_use.add((found.st_dev, found.st_ino))
+
+    def referenced(item: Path) -> bool:
+        found = item.lstat()
+        return item.name in keep or (found.st_dev, found.st_ino) in in_use
+
+    return [item for item in sorted(store.root.iterdir()) if item.is_dir() and not referenced(item)
             and (not item.name.startswith(".") or item.name.startswith(tuple(_LEFTOVERS)))]
 
 
@@ -616,6 +628,7 @@ def _unreferenced(store, keep: set[str]) -> list[Path]:
 _LEFTOVERS = {
     ".staging-": "scratch of an interrupted install; remove it by hand",
     SET_ASIDE_PREFIX: "set aside by pm; the next install or upgrade of a tool clears it",
+    CHECKING_PREFIX: "moved here by a gc that was interrupted; rename it back, or remove it by hand",
 }
 
 
@@ -632,7 +645,8 @@ def _report_left_alone(foreign: list[Path]) -> None:
               "looks the same; remove an unused one by hand")
 
 
-def _gc_store(store, facts, *, gone=(), only=None, on_disk: dict[Path, OnDisk] | None = None) -> tuple[int, int]:
+def _gc_store(store, facts, *, gone=(), only=None, on_disk: dict[Path, OnDisk] | None = None,
+              left: list[Path] | None = None) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
     Removes every store entry PM made that nothing references: fetch-<sha> download-cache
@@ -644,7 +658,7 @@ def _gc_store(store, facts, *, gone=(), only=None, on_disk: dict[Path, OnDisk] |
     recorded in facts, unless another root still holds that key. ``only`` limits the sweep to
     those paths and the facts rows naming them; ``gone`` is then the state dirs a full run
     would remove, judged as already removed. ``on_disk`` gets what the store door reports for
-    each tool. Returns (removed, kept).
+    each tool, ``left`` the partials that could not be removed. Returns (removed, kept).
     """
     from pm.download_state import collect_partials
     from pm import paths
@@ -668,7 +682,7 @@ def _gc_store(store, facts, *, gone=(), only=None, on_disk: dict[Path, OnDisk] |
             facts.drop_dead_pins(lambda name, row: store.entry(row["entry"]) not in only
                                  or (name not in RETIRED_DEFAULTS and live(name, row)))
         keep = facts.entries_in_use()
-        partials = collect_partials(partials_dir, only=only)
+        partials = collect_partials(partials_dir, only=only, left=left)
         unreferenced = [item for item in _unreferenced(store, keep) if only is None or item in only]
         results = change(store.root, delete={item.name: recorded.get(item.name) for item in unreferenced})
     foreign = []
@@ -832,14 +846,24 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
     for path, now in after.items():
         if now.path is None:
             print(f"removed {native(path)}")
-        elif now.path == path:
-            print(f"✗ left {native(path)}: {now.error or 'it came into use or could not be removed whole'}")
+        elif not now.path.name.startswith(SET_ASIDE_PREFIX):
+            print(f"✗ left {native(now.path)}: {now.error or _NOT_REMOVED}")
         else:
             print(f"✗ left {native(now.path)}: what could not be removed of {native(path)}; "
                   "the next install or upgrade of a tool clears it")
     left = sum(now.path is not None for now in after.values())
     print(f"gc: removed {len(after) - left} of {len(after)} item(s)")
     return 1 if left else 0
+
+
+_NOT_REMOVED = "it came into use or could not be removed whole"
+
+
+def _gc_exit(left: list[Path], tools: dict[Path, OnDisk]) -> int:
+    """Name what a gc tried to remove and left, and fail for it; ``_gc_store`` has named the *tools*."""
+    for path in left:
+        print(f"✗ left {native(path)}: {_NOT_REMOVED}")
+    return 1 if left or any(now.path is not None and now.owned for now in tools.values()) else 0
 
 
 def _store_facts(store):
@@ -854,8 +878,10 @@ def _gc_installs(*, dry_run: bool) -> int:
     if dry_run:
         return _print_dry_run([(state, f"checkout {recorded_checkout(state)} is gone")
                                for state in _orphan_installs(dry_run=True)])
-    print(f"gc: removed {len(_orphan_installs())} install state dir(s) of deleted checkouts; tools not touched")
-    return 0
+    left: list[Path] = []
+    removed = _orphan_installs(left=left)
+    print(f"gc: removed {len(removed)} install state dir(s) of deleted checkouts; tools not touched")
+    return _gc_exit(left, {})
 
 
 def _gc_without_runtime(args) -> int:
@@ -882,14 +908,16 @@ def cmd_gc(args) -> int:
         _report_left_alone(plan.foreign)
         return _print_dry_run(plan.items())
     # Orphans first: a deleted checkout's tool pins are released in this same pass.
-    orphans = _orphan_installs()
-    removed, kept = _gc_store(store, _store_facts(store), gone=orphans)
+    left: list[Path] = []
+    tools: dict[Path, OnDisk] = {}
+    orphans = _orphan_installs(left=left)
+    removed, kept = _gc_store(store, _store_facts(store), gone=orphans, on_disk=tools, left=left)
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.paths import repo_root
     from pm.runtime import collect_runtime_generations
     leased: list[Path] = []
-    generations = collect_generations(repo_root(), leased_generations=leased)
+    generations = collect_generations(repo_root(), leased_generations=leased, left=left)
     runtimes = collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime")
     print(f"gc: removed {removed}, kept {kept}; removed {len(generations)} dependency generations, "
           f"{len(runtimes)} PM runtime generations, {len(orphans)} install state dir(s) of deleted checkouts")
@@ -899,7 +927,7 @@ def cmd_gc(args) -> int:
         # "removed 0" alone reads as "nothing to reclaim" while the volume fills (#137116).
         pinned = ", ".join(sorted(f"{g.name[:8]}..." for g in leased))
         print(f"gc: kept {len(leased)} leased generation(s) a running process still pins: {pinned}")
-    return 0
+    return _gc_exit(left, tools)
 
 
 def _run_live(cmd: list[str], *, cwd, env, timeout: int = 3600) -> tuple[int, str]:

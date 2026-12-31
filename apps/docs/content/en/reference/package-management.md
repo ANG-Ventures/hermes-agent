@@ -687,7 +687,7 @@ hermes pm install chromium
 | `pm repair` | Rebuild the recorded Python dependency set in a new generation, validate it, then select it. Does not update pins, features, or plugin configuration. |
 | `pm environment NAME --extra EXTRA` / `--requirement REQ` | Make the isolated side environment `HERMES_HOME/environments/NAME` current and print only its Python path on stdout (progress goes to stderr), for shell callers such as skills: `PY="$(hermes pm environment documents --extra documents --extra documents-pdf)"`. `--extra` installs the pinned requirements of extras declared in `pyproject.toml`; `--requirement` takes bounded ad hoc requirements. The environment records its own lock, and only a changed requirement set or Python pin builds a new generation. Concurrent calls serialize on the environment's lock, and a rebuild lands in a new generation, so a caller already using the previous one keeps its files. An explicit install: it runs even where lazy installs are off. Never `pip install` into the result. |
 | `pm status` | Print the latest sync/update receipt as JSON, or report that no receipt exists. |
-| `pm gc` | Remove tool-store entries PM installed that nothing references (see [What gc collects in `tools/`](#what-gc-collects-in-tools)), eligible download partials, unused lease-managed Python generations, and the `installs/INSTALL_KEY/` state of deleted checkouts (a worktree removed from a `.worktrees/` dir that still exists, or a clone under the data root; a missing checkout anywhere else counts as deleted once its state has gone unused, with no sync and no launch, for 24 hours, so do not run it where this process cannot see live checkouts, such as in a container sharing the host's data root or with their volume unmounted: such a checkout would also lose its recorded extras and `--without` choices, which `pm repair` cannot restore; state whose install lock or generation lease is still held is always kept). The removed installs also leave the `owners` lists in the tool store's `facts.json`. `--dry-run` lists what would be removed, with sizes and each missing checkout's path, and removes nothing. `--installs` collects only the state of deleted checkouts and touches no tool. `--only PATH...` collects exactly the listed items, following every link and `..` in a path first; if a full run would keep any of them, it says why, removes nothing and exits 1. An item that then cannot be removed (a file held open, a new use) does not stop the others: each is reported as removed or left, and any left one makes the exit code 1. A tool that could only be moved aside counts as left, and the line names the `.reclaim-*` tree that remains. Both combine with `--dry-run`. `--dry-run` and `--installs` install nothing, not even PM's own runtime, and do not write to `tools/`. The worktree pruner that runs at startup reclaims orphaned state dirs too, but waits `worktrees.install_state_retention_days` (0 = forever) for a missing checkout it cannot prove deleted. |
+| `pm gc` | Remove tool-store entries PM installed that nothing references (see [What gc collects in `tools/`](#what-gc-collects-in-tools)), eligible download partials, unused lease-managed Python generations, and the `installs/INSTALL_KEY/` state of deleted checkouts (a worktree removed from a `.worktrees/` dir that still exists, or a clone under the data root; a missing checkout anywhere else counts as deleted once its state has gone unused, with no sync and no launch, for 24 hours, so do not run it where this process cannot see live checkouts, such as in a container sharing the host's data root or with their volume unmounted: such a checkout would also lose its recorded extras and `--without` choices, which `pm repair` cannot restore; state whose install lock or generation lease is still held is always kept). The removed installs also leave the `owners` lists in the tool store's `facts.json`. `--dry-run` lists what would be removed, with sizes and each missing checkout's path, and removes nothing. `--installs` collects only the state of deleted checkouts and touches no tool. `--only PATH...` collects exactly the listed items, following every link and `..` in a path first; if a full run would keep any of them, it says why, removes nothing and exits 1. An item that then cannot be removed (a file held open, a new use) does not stop the others: each is reported as removed or left. In every mode, an item gc tried to remove and left is named and makes the exit code 1. A tool that could only be moved aside counts as left, and the line names the `.reclaim-*` tree that remains. Both combine with `--dry-run`. `--dry-run` and `--installs` install nothing, not even PM's own runtime, and do not write to `tools/`. The worktree pruner that runs at startup reclaims orphaned state dirs too, but waits `worktrees.install_state_retention_days` (0 = forever) for a missing checkout it cannot prove deleted. |
 
 #### What gc collects in `tools/`
 
@@ -698,7 +698,19 @@ you put under the name of one PM installed, or one whose files you changed, is l
 
 The digest is the one in `facts.json` as the run began, or the one in `tools/.installed-by-pm/`, where PM
 keeps a file for each tool it installs. A cached download (`fetch-SHA256`) goes when its file still has
-that SHA-256. PM records no digest for these, so gc lists them and never deletes them:
+that SHA-256. A directory that holds a pipe, a socket, a device, or a link or file name that is not
+UTF-8 is never PM's.
+
+gc renames a directory to `.checking-*`, checks its files again there, and only then deletes it; if they
+changed in the meantime it goes back under its name. `__pycache__`, inert desktop files such as
+`.DS_Store` and `._*`, file modes and empty directories are not part of the digest, so a tool that
+differs only there is still the one PM installed, and is deleted with them.
+
+A digest starting with `v2:` covers each file's kind and size too. PM still reads the digests earlier
+releases recorded, in their own form, and writes `v2:` for every tool it installs from now on. An older
+release that shares `tools/` cannot read `v2:`: its next `pm install` fetches that tool again once.
+
+PM records no digest for these, so gc lists them and never deletes them:
 
 - A tool version PM installed and replaced before it kept these files. Remove such a directory by hand
   once you know nothing uses it. Versions still recorded when you update are collected as usual later.
@@ -706,6 +718,7 @@ that SHA-256. PM records no digest for these, so gc lists them and never deletes
 - `.staging-*`, the scratch of an interrupted install. Remove it by hand while no install runs.
 - `.reclaim-*`, what is left of a tool that was in use when it was replaced or collected. The next
   install or upgrade of a tool clears it.
+- `.checking-*`, a tool whose check an interrupted gc did not finish. Rename it back, or remove it by hand.
 
 No automatic sweep removes an unreferenced directory from `tools/`. An install deletes only its own
 `.reclaim-*` leftovers there, and the startup sweeps work on `installs/`.

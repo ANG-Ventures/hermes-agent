@@ -28,6 +28,8 @@ from pm.store import digest_matches, entry_component, is_os_metadata
 # the entries, because a file inside one would change the digest other checkouts' releases verify.
 MARKS = ".installed-by-pm"
 SET_ASIDE_PREFIX = ".reclaim-"
+# A tree gc is judging. Not a set-aside name: an install deletes those unread, and this may be the user's.
+CHECKING_PREFIX = ".checking-"
 
 _RELATIVE = {os.open, os.stat, os.rename, os.unlink} <= os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
 
@@ -150,22 +152,44 @@ def _is_cached_archive(entry: Path, sha256: str) -> bool:
         return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
 
 
-def _owned(store: _Folder, name: str, recorded: str | None) -> bool:
-    """Whether the bytes under *name* now are the ones PM installed there."""
-    entry = store.path / name
+def _refuse_odd_files(tree: Path) -> None:
+    """Raise unless *tree* holds only directories, regular files and links whose names and targets are
+    text. Opens no file: opening a pipe waits for its writer."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for folder, dirs, files in os.walk(tree, onerror=unreadable):
+        links = set()
+        for name in (*dirs, *files):
+            path = Path(folder) / name
+            name.encode("utf-8")
+            mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode) or is_junction(path):
+                os.readlink(path).encode("utf-8")
+                links.add(name)
+            elif not stat.S_ISDIR(mode) and not stat.S_ISREG(mode):
+                raise ValueError(f"{path} is not a file, a directory or a link")
+        dirs[:] = [name for name in dirs if name not in links]
+
+
+def _owned(store: _Folder, name: str, recorded: str | None, *, at: str | None = None) -> bool:
+    """Whether the bytes under *name* now, or under *at* where it was moved, are the ones PM installed."""
+    at = at or name
+    entry = store.path / at
     try:
-        judged = store.directory(name)
+        judged = store.directory(at)
         if judged is None:
             return False
+        _refuse_odd_files(entry)
         if archive := re.fullmatch(r"fetch-([a-f0-9]{64})", name):
             matches = _is_cached_archive(entry, archive[1])
         else:
             matches = any(digest_matches(entry, digest) for digest in {recorded, _mark(store, name)} if digest)
         # The bytes were read by path: they count only if that path is still the entry in the open store.
         return matches and all(now is not None and os.path.samestat(judged, now)
-                               for now in (store.directory(name), entry.lstat()))
-    except OSError:
-        return False  # unreadable bytes prove nothing
+                               for now in (store.directory(at), entry.lstat()))
+    except (OSError, ValueError):
+        return False  # what cannot be read proves nothing
 
 
 def owned(root: Path, recorded: Mapping[str, str | None]) -> dict[str, bool]:
@@ -174,20 +198,49 @@ def owned(root: Path, recorded: Mapping[str, str | None]) -> dict[str, bool]:
         return {name: _owned(store, name, digest) for name, digest in recorded.items()}
 
 
+_NOT_OURS = "its files are not the ones pm installed"
+
+
+def _put_back(store: _Folder, checking: str, name: str) -> OnDisk:
+    try:
+        if store.lstat(name) is None:
+            store.rename(checking, name)
+            return OnDisk(store.path / name, _NOT_OURS, owned=False)
+        error = "something else has its name now"
+    except OSError as exc:
+        error = str(exc)
+    return OnDisk(store.path / checking, f"{_NOT_OURS}, and it could not be put back: {error}")
+
+
 def _delete(store: _Folder, name: str, recorded: str | None) -> OnDisk:
-    """The tree leaves its name first, so no reader finds half a tool. What a hold keeps stays set
-    aside, and the next tool install clears it: half a tree matches no digest."""
+    """The tree is judged again once it has left its name, where nothing reaches it by path any more:
+    what was added or swapped in until then goes back. The first judgement only spares a tree that is
+    not PM's the move. What a hold keeps stays set aside, and the next tool install clears it: half a
+    tree matches no digest."""
+    try:
+        entry_component(name)
+    except ValueError as exc:
+        return OnDisk(store.path / name, str(exc), owned=False)
     if not _owned(store, name, recorded):
         there = store.lstat(name) is not None
-        return OnDisk(store.path / name if there else None, "its files are not the ones pm installed", owned=False)
+        return OnDisk(store.path / name if there else None, _NOT_OURS, owned=False)
+    checking = f"{CHECKING_PREFIX}{uuid.uuid4().hex}-{name}"
     aside = f"{SET_ASIDE_PREFIX}{uuid.uuid4().hex}"
     error = ""
     try:
-        store.rename(name, aside)
+        store.rename(name, checking)
+        try:
+            ours = _owned(store, name, recorded, at=checking)
+        except BaseException:  # interrupted while hashing
+            _put_back(store, checking, name)
+            raise
+        if not ours:
+            return _put_back(store, checking, name)
+        store.rename(checking, aside)
         store.remove_tree(aside)
     except OSError as exc:
         error = str(exc)
-    for left in (name, aside):
+    for left in (name, checking, aside):
         if store.lstat(left) is not None:
             return OnDisk(store.path / left, error or "it is still there")
     try:

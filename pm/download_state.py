@@ -34,9 +34,10 @@ GC_GRACE_SECONDS = 6 * 60 * 60
 
 
 def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry_run: bool = False,
-                     only=None) -> list[Path]:
+                     only=None, left: list[Path] | None = None) -> list[Path]:
     """Do not let a GC snapshot race a downloader acquiring ownership. Returns the files removed,
-    or with ``dry_run`` the files that would be. ``only`` limits it to those paths."""
+    or with ``dry_run`` the files that would be. ``only`` limits it to those paths. ``left`` gets those it
+    could not remove."""
     removed: list[Path] = []
     if not root.is_dir():
         return removed
@@ -53,7 +54,12 @@ def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry
                 for path in pair:
                     if path.exists() and (only is None or path in only):
                         if not dry_run:
-                            path.unlink(missing_ok=True)
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                if left is not None:
+                                    left.append(path)
+                                raise
                         removed.append(path)
             except OSError:
                 continue  # An inaccessible partial is not evidence it is unused.

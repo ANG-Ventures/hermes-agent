@@ -555,7 +555,7 @@ def test_a_full_gc_does_not_count_a_tree_it_could_not_remove(tools_home, monkeyp
 
     _states, store = tools_home
     _hold(monkeypatch, "faketool-1", "solo-1")
-    assert _gc(main) == 0
+    assert _gc(main) == 1
     out = capsys.readouterr().out
     trees = list(store.glob(".reclaim-*"))
     assert len(trees) == 2 and all(f"what is left is {tree}: " in out for tree in trees)
@@ -656,6 +656,229 @@ def test_the_tree_deleted_is_the_tree_judged(tools_home, tmp_path, monkeypatch):
     assert (store / "faketool-1" / "mine" / "bin").is_file()
 
 
+@pytest.mark.parametrize("only", [False, True])
+@pytest.mark.parametrize("change", ["file added", "tree swapped", "link swapped in"])
+def test_what_changed_until_the_tree_left_its_name_goes_back(tools_home, tmp_path, monkeypatch, capsys, change, only):
+    """The change comes after gc judged the tree and before gc moves it."""
+    from pm import store_door
+    from pm.cli import main
+
+    _states, store = tools_home
+    tree, outside, rename = store / "faketool-1", tmp_path / "outside", store_door._Folder.rename
+    _tool(outside)
+
+    def late(folder, name, to):
+        if name == "faketool-1":
+            if change == "file added":
+                (tree / "notes").write_text("mine", encoding="utf-8")
+            else:
+                tree.rename(tmp_path / "judged")
+                if change == "tree swapped":
+                    _tool(tree / "mine")
+                else:
+                    tree.symlink_to(outside, target_is_directory=True)
+        rename(folder, name, to)
+
+    monkeypatch.setattr(store_door._Folder, "rename", late)
+    assert _gc(main, *(["--only", str(tree)] if only else [])) == (1 if only else 0)
+    out = capsys.readouterr().out
+    kept = {"file added": tree / "notes", "tree swapped": tree / "mine" / "bin", "link swapped in": tree / "bin"}[change]
+    assert kept.is_file() and (outside / "bin").is_file() and tree.is_symlink() == (change == "link swapped in")
+    assert (f"✗ left {tree}: " if only else f"left alone, not installed by pm: {tree}\n") in out
+    assert f"removed {tree}\n" not in out and "removed faketool-1\n" not in out
+    assert not [*store.glob(".reclaim-*"), *store.glob(".checking-*")]
+
+
+@pytest.mark.parametrize("edit", ["while it is hashed", "interrupted"])
+def test_an_edit_or_an_interrupt_while_gc_hashes_keeps_the_tree(tools_home, monkeypatch, edit):
+    """``bin`` is edited once it was hashed, while a later file is still being read."""
+    import builtins
+
+    from pm import store as pm_store
+    from pm.cli import main
+    from pm.store_door import change
+
+    _states, store = tools_home
+    tree, once = store / "probe-1", []
+    _tool(tree)
+    (tree / "later").write_text("read last", encoding="utf-8")
+    change(store, mark={"probe-1": tree_digest(tree)})
+
+    def reading(path, *args, **kwargs):
+        if Path(path).name == "later":
+            if edit == "interrupted" and Path(path).parent != tree:  # the second time, set aside
+                raise KeyboardInterrupt
+            if edit != "interrupted" and not once:
+                once.append((tree / "bin").write_text("my edit", encoding="utf-8"))
+        return builtins.open(path, *args, **kwargs)
+
+    monkeypatch.setattr(pm_store, "open", reading, raising=False)
+    if edit == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            _gc(main)
+    else:
+        assert _gc(main) == 0 and once
+    assert (tree / "bin").read_text(encoding="utf-8") == ("probe-1" if edit == "interrupted" else "my edit")
+
+
+def test_a_tree_that_cannot_go_back_is_named_and_no_install_deletes_it(tools_home, monkeypatch, capsys):
+    from pm import store_door
+    from pm.cli import main
+    from pm.install import _reclaim_set_aside
+    from pm.store import Store
+
+    _states, store = tools_home
+    tree, rename = store / "faketool-1", store_door._Folder.rename
+
+    def late(folder, name, to):
+        if name == "faketool-1":
+            (tree / "notes").write_text("mine", encoding="utf-8")
+        rename(folder, name, to)
+        if name == "faketool-1":
+            _tool(tree / "new")  # its name is taken again at once
+
+    monkeypatch.setattr(store_door._Folder, "rename", late)
+    assert _gc(main) == 1
+    [moved] = store.glob(".checking-*-faketool-1")
+    assert f"what is left is {moved}: " in capsys.readouterr().out
+    _reclaim_set_aside(Store(store))
+    assert (moved / "notes").is_file() and (tree / "new" / "bin").is_file()
+    assert _gc(main, "--dry-run") == 0
+    assert f"moved here by a gc that was interrupted; rename it back, or remove it by hand: {moved}\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("evidence", [_superseded, _dropped_row])
+@pytest.mark.parametrize("change", ["merged", "text to link"])
+def test_a_tree_whose_bytes_only_moved_is_not_the_one_pm_installed(tools_home, evidence, change):
+    """Both changes keep the names and contents, run together, exactly as they were."""
+    from pm.cli import main
+    from pm.lock import Facts
+
+    _states, store = tools_home
+    tree = store / evidence(store, None)
+    (tree / "lib").write_text("more", encoding="utf-8")
+    facts = json.loads((store / "facts.json").read_text(encoding="utf-8"))
+    facts["packages"]["solo"]["digest"] = tree_digest(store / "solo-1")
+    (store / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    Facts(store / "facts.json")._mark_installed([{"entry": tree.name, "digest": tree_digest(tree)}])
+    if change == "merged":
+        (tree / "bin").write_bytes((tree / "bin").read_bytes() + b"lib\0more")
+        (tree / "lib").unlink()
+    else:
+        (tree / "lib").unlink()
+        (tree / "lib").symlink_to("more")
+    before = _tree(tree)
+    assert _gc(main) == 0 and _tree(tree) == before
+    assert _gc(main, "--only", str(tree)) == 1 and _tree(tree) == before
+
+
+def _untyped(tree):
+    """What releases before the typed digest recorded for *tree*."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in tree.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(tree).as_posix().encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def test_a_digest_an_earlier_release_recorded_still_proves_its_tool(tools_home):
+    from pm.cli import main
+    from pm.lock import Facts
+    from pm.store import digest_matches
+
+    _states, store = tools_home
+    assert _untyped(store / "faketool-2") != tree_digest(store / "faketool-2")
+    for version in ("7", "8", "9"):
+        entry = store / f"faketool-{version}"
+        _tool(entry)
+        old = _untyped(entry)
+        assert digest_matches(entry, old)
+        Facts(store / "facts.json").record("faketool", version, entry.name, {}, store, digest=old)
+    (store / "faketool-8" / "bin").write_text("mine", encoding="utf-8")
+    assert _gc(main) == 0
+    assert not (store / "faketool-7").exists()
+    assert (store / "faketool-8").is_dir() and (store / "faketool-9").is_dir()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores directory modes")
+@pytest.mark.parametrize("flags", [["--installs"], [], ["--only"]])
+def test_every_gc_fails_and_names_an_install_state_it_half_removed(gc_home, capsys, flags):
+    from pm.cli import main
+
+    states, _store = gc_home
+    gone = states["gone"]
+    stuck = gone / "environments" / "gen" / "venv"
+    (gone / "other").mkdir()
+    _age(gone, 2)
+    stuck.chmod(0o500)
+    try:
+        assert _gc(main, *flags, *([str(gone)] if flags == ["--only"] else [])) == 1
+        assert f"✗ left {gone}: " in capsys.readouterr().out and gone.is_dir()
+    finally:
+        stuck.chmod(0o700)
+    _age(gone, 2)
+    assert _gc(main, "--installs") == 0 and not gone.exists()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("evidence", [_superseded, _dropped_row, _cached_archive])
+@pytest.mark.parametrize("odd", ["pipe", "socket", "link target", "pipe in __pycache__"])
+def test_a_tree_holding_an_odd_file_is_left_alone_unopened(tools_home, tmp_path, monkeypatch, capsys, evidence, odd):
+    import socket
+
+    from pm.cli import main
+
+    _states, store = tools_home
+    tree = store / evidence(store, tmp_path)
+    if odd == "link target":
+        os.symlink(b"/nowhere/\xff\xfe", os.fsencode(tree / "odd"))
+    elif odd == "socket":
+        monkeypatch.chdir(tree)  # a socket's path must be short
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind("odd")
+    else:
+        folder = tree / "__pycache__" if "__pycache__" in odd else tree
+        folder.mkdir(exist_ok=True)
+        os.mkfifo(folder / "odd")  # opening it would hang this test
+    before = sorted(os.listdir(tree))
+    for flags in (("--dry-run",), ()):
+        assert _gc(main, *flags) == 0
+        assert f"left alone, not installed by pm: {tree}\n" in capsys.readouterr().out
+    assert _gc(main, "--only", str(tree)) == 1 and sorted(os.listdir(tree)) == before
+    others = {"faketool-1", "solo-1"} - {tree.name}
+    assert not any((store / name).exists() for name in others)
+
+
+def _assert_kept_as_in_use(store, name, capsys):
+    from pm.cli import main
+
+    assert _gc(main, "--dry-run") == 0
+    assert name not in capsys.readouterr().out
+    assert _gc(main) == 0 and (store / name / "bin").is_file()
+    assert _gc(main, "--only", str(store / name)) == 1 and (store / name / "bin").is_file()
+    assert "a full gc would keep it" in capsys.readouterr().out
+
+
+@pytest.mark.platforms("macos", "windows")  # their disks ignore case
+def test_the_tool_in_use_is_kept_when_only_the_case_of_its_name_changed(tools_home, capsys):
+    _states, store = tools_home
+    (store / "faketool-2").rename(store / "Faketool-2")
+    if not (store / "faketool-2").exists():
+        pytest.skip("this disk tells case apart")
+    _assert_kept_as_in_use(store, "Faketool-2", capsys)
+
+
+@pytest.mark.platforms("posix")
+def test_the_tool_in_use_is_kept_when_its_recorded_name_is_a_link_to_it(tools_home, capsys):
+    from pm.store_door import change
+
+    _states, store = tools_home
+    (store / "faketool-2").rename(store / "renamed-2")
+    (store / "faketool-2").symlink_to(store / "renamed-2", target_is_directory=True)
+    change(store, mark={"renamed-2": tree_digest(store / "renamed-2")})
+    _assert_kept_as_in_use(store, "renamed-2", capsys)
+
+
 # Tree removals in pm/ that are not gc's of a tool: (module, function).
 _OTHER_REMOVALS = {
     # An install's own slot, scratch, archives and set-aside trees, under the lock it holds.
@@ -742,6 +965,13 @@ def test_a_name_that_leaves_the_store_is_refused_and_does_not_stop_the_others(to
     assert results["../outside"].path is None and results["../outside"].error
     assert results["faketool-2"].path == store / MARKS / "faketool-2"
     assert not (store / "outside").exists() and (store.parent / "outside" / "bin").is_file()
+
+    elsewhere = tmp_path / "elsewhere"
+    victims = {"../outside": tree_digest(store.parent / "outside"), str(elsewhere): _tool(elsewhere)}
+    results = change(store, delete={**victims, "faketool-1": None})
+    assert all(results[name].path is not None and not results[name].owned for name in victims)
+    assert (store.parent / "outside" / "bin").is_file() and (elsewhere / "bin").is_file()
+    assert results["faketool-1"].path is None and not (store / "faketool-1").exists()
 
 
 def test_a_mark_is_replaced_not_written_in_place(tools_home, tmp_path):
