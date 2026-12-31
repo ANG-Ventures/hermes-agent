@@ -1385,7 +1385,7 @@ for seven days. Times are Unix seconds. A field is null when that stage did not 
 | `child_ran` | `true` when a child ran, else `false` |
 | `child_mode` | `fork` or `fresh`, for the last child that ran |
 | `child_route` | the `provider/model` that child ended on |
-| `fallback` | every route tried, in order, when there was more than one |
+| `fallback` | every route tried, in order, when there was more than one; also one whose child never started |
 
 To count tokens, join `delegation_id` to the turn ledger. Rows written before these
 fields existed do not have them.

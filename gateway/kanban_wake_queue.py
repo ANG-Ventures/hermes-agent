@@ -184,29 +184,36 @@ class ChildRun:
     """The helpers of one wake, as its ledger row names them. Filled from the child's thread and its watcher."""
 
     def __init__(self) -> None:
-        self.fields: dict = {}   # of the claim; empty while no helper has run
+        self.fields: dict = {}   # of the claim; no ``child_*`` while no helper has run
         self._routes: list[str] = []
-        self._planned, self._mode, self._at = "", "", 0.0
+        self._ids: dict[str, str] = {}   # a planned route that names a slot -> the same route with its model id
+        self._mode, self._at = "", 0.0
 
     def trying(self, route: str, mode: str) -> None:
-        if route != self._planned:
-            self._routes.append(route)
-        self._planned, self._mode, self._at = route, mode, time.time()
+        self._routes.append(route)
+        self._mode, self._at = mode, time.time()
+        self._note_tried()
+
+    def _note_tried(self) -> None:
+        tried = list(dict.fromkeys(self._ids.get(r, r) for r in self._routes))
+        if len(tried) > 1:   # also when the last one never started
+            self.fields = {**self.fields, "fallback": tried}   # a new dict: the watcher may be reading the old one
 
     def ran(self, started_at: float) -> None:
-        tried = list(dict.fromkeys(self._routes))
+        last = self._routes[-1]
         self.fields = {"child_started_at": started_at, **self.fields, "child_mode": self._mode,
-                       "child_route": self._routes[-1], "fallback": tried if len(tried) > 1 else None}
+                       "child_route": self._ids.get(last, last)}
 
     def ended(self, result: dict) -> dict:
         """``result``, the child's entry of ``delegate_task``. One that made no call and did not complete never ran."""
         if not (result.get("api_calls") or result.get("status") == "completed"):
             return result
-        on = result.get("route") or {}
+        on, planned = result.get("route") or {}, self._routes[-1]
         if on.get("fallback_activated"):   # its own chain took over: the route it ended on
             self._routes.append(f"{on.get('provider') or '?'}/{on.get('model') or '?'}")
-        elif result.get("model"):          # a slot name in the plan, the model id here
-            self._routes[-1] = f"{self._planned.partition('/')[0]}/{result['model']}"
+        elif result.get("model"):
+            self._ids[planned] = f"{planned.partition('/')[0]}/{result['model']}"
+        self._note_tried()
         self.ran(self._at)
         return result
 

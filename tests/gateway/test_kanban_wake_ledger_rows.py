@@ -152,6 +152,29 @@ def test_a_helper_that_switched_its_own_model_is_named_by_the_one_it_ended_on(wa
     assert (row["child_route"], row["fallback"]) == ("cpa/gpt-6", [PARENT, "cpa/gpt-6"])
 
 
+@pytest.mark.parametrize("first, route, ran", [
+    ({"results": [{"status": "failed", "error": "quota", "api_calls": 2, "model": "claude-opus-5-5"}]}, wcr.route_name(FIRST), True),
+    ({"error": "lane down"}, None, False)])
+@pytest.mark.parametrize("second", [{"error": "lane down"}, {"results": [{"status": "failed", "error": "no key", "api_calls": 0}]}])
+def test_a_route_that_never_started_is_among_the_ones_tried(wakes, first, second, route, ran):
+    wakes["monkeypatch"].setattr(ah, "_wake_route", lambda *_a: {**FIRST, "chain": [dict(SECOND)]})
+    wakes["delegate"] = lambda **kw: json.dumps(
+        {FIRST["provider"]: first, SECOND["provider"]: second}.get(kw.get("provider"), {"error": "parent down"}))
+    row = _run(wakes, *_review(wakes))
+    assert row["fallback"][:2] == [wcr.route_name(FIRST), wcr.route_name(SECOND)]
+    assert (row["child_ran"], row["child_route"]) == (ran, route)
+
+
+def test_a_rerun_on_the_planned_route_keeps_the_one_the_first_helper_ended_on():
+    run = wq.ChildRun()
+    run.trying("claude-alr/opus", "fork")
+    run.ended({"status": "failed", "api_calls": 1, "route": {"provider": "cpa", "model": "gpt-6", "fallback_activated": True}})
+    run.trying("claude-alr/opus", "fork")
+    run.ended({"status": "completed", "api_calls": 1, "model": "claude-opus-5-5"})
+    assert run.fields["fallback"] == ["claude-alr/claude-opus-5-5", "cpa/gpt-6"]
+    assert run.fields["child_route"] == "claude-alr/claude-opus-5-5"
+
+
 def test_a_refused_fork_ran_no_helper(wakes):
     from tools import delegate_tool_fork as fork
 
@@ -174,10 +197,14 @@ def test_a_helper_a_restart_cut_is_on_the_row_of_its_claim(wakes):
 
     def delegate(**kw):
         child = type("Child", (), {"session_id": "child-1"})()
-        registry._register_subagent({"subagent_id": "sa-1", "goal": kw["goal"], "agent": child, "status": "running",
+        registry._register_subagent({"subagent_id": "sa-1", "goal": kw["goal"], "agent": child, "status": "queued",
                                      "started_at": 1234.5})
         try:
             wait_until(lambda: _claims()[key].get("child_session"))
+            assert "child_started_at" not in _claims()[key]   # it waits: it has not run
+            with registry._active_subagents_lock:
+                registry._active_subagents["sa-1"]["status"] = "running"
+            wait_until(lambda: _claims()[key].get("child_started_at"))
             seen.update(_claims()[key])
         finally:
             registry._unregister_subagent("sa-1")

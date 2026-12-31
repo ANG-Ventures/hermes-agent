@@ -3763,7 +3763,7 @@ async def _note_child_session(entry: dict, state: BoomerangWakeState, runner: An
             if rec and rec.get("session_id"):
                 await asyncio.to_thread(state.update_claim, entry["key"], child_session=rec["session_id"],
                                         subagent_id=rec.get("subagent_id"), **wake_queue.child_seen(rec))
-                noted = True
+                noted = rec.get("status") != "queued"   # its start is still to come
         await asyncio.sleep(0.5)
 
 
