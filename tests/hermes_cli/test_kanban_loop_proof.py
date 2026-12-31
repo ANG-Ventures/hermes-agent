@@ -17,7 +17,7 @@ import pytest
 from hermes_cli import kanban_loop_attach as loop_attach
 
 from tests.hermes_cli.test_kanban_loop_reattach import (
-    FENCE, _Conn, _alive, _attached, _bare_loop, _request, _send, _stop, _to_the_end, _working, _works)
+    FENCE, _Conn, _alive, _attached, _bare_loop, _loop, _request, _send, _stop, _to_the_end, _working, _works)
 from tests.waiting import wait_until
 
 pytestmark = [pytest.mark.platforms("linux"), pytest.mark.usefixtures("execution_from_env")]    # /proc, a subreaper
@@ -70,6 +70,39 @@ def test_without_a_cgroup_a_run_is_dead_only_once_its_supervisor_has_no_child_le
         assert not _alive(int(left.read_text(encoding="utf-8"))) and not _runs_on(chain)
     finally:
         first.kill()
+        _stop(tmp_path)
+
+
+@pytest.mark.parametrize(("name", "job", "kept"), [
+    ("0a1b2c3d-7", "", False),
+    ("0a1b2c3d-7", "env", True),        # what a command had systemd start is no process of the run
+    ("0a1b2c3d-7", "cwd", True),
+    ("0a1b2c3d-8", "", True),           # another run's
+    ("0a1b", "", True),                 # a worker shell from before the folder was a run's own
+])
+def test_a_run_that_ended_removes_its_own_temp_folder_and_no_other(tmp_path, monkeypatch, name, job, kept):
+    temp = tmp_path / name
+    (temp / "pytest-of-ace").mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(temp))
+    script = _loop(tmp_path, """
+        link.request("hello", home="/h", transcript="/h/state.db")
+    """)
+    # The job's cgroup is its own, as systemd would give it; every other process here is in the connection's.
+    env = {"PATH": os.environ["PATH"], **({"X": f"/a:{temp}/deep"} if job == "env" else {})}
+    other = subprocess.Popen(["sleep", "600"], env=env, cwd=temp if job == "cwd" else "/")
+    apart = f"a._cgroup = lambda pid: 'job' if pid == '{other.pid}' else 'connection'"
+    try:
+        first, reader = _attached(tmp_path, script, patch=apart, start={"env": {}})
+        assert _request(reader)["op"] == "hello"
+        _send(first, {"seq": 1, "answer": None})
+        _to_the_end(first, reader)
+        assert first.wait(60) == loop_attach.GONE
+        if not kept:
+            wait_until(lambda: not temp.exists(), timeout=30)
+        assert (temp / "pytest-of-ace").exists() is kept
+    finally:
+        other.kill()
+        other.wait()
         _stop(tmp_path)
 
 
