@@ -1560,3 +1560,42 @@ def test_rebuild_reads_a_line_without_its_child_by_the_pr_the_card_had_then(boar
     post(c, tid, f'lands-after: {PR[:-3]}#7')
     assert rebuild('--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT repo,number,to_number FROM pr_links')] == [('ang-ventures/hermes-agent', 11, 7)]
+
+
+@pytest.mark.parametrize('reason, waits', [('merged', []), ('superseded', [(12, 7)])])
+def test_only_a_replacement_takes_up_the_wait_of_an_ended_pr(board, monkeypatch, reason, waits):
+    """0f58c67968cb: a line without its child was given to the one PR still open, although #11 was its child."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    c.execute('UPDATE card_prs SET ended_at=20,end_reason=?', (reason,))
+    linked(c, tid, 12, at=30)
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'acme/other',20,'implements','opened',30)", (tid,))
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits
+
+
+def test_a_pr_that_merged_before_the_line_is_not_its_child(board, monkeypatch):
+    """A rebuild ends a merged PR's row at the time of the rebuild, so the row looks open when the line was written."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'MERGED' if number == 11 else 'OPEN'})
+    ran(c, tid, 1, own_prs=[PR])
+    ran(c, tid, 5, own_prs=[PR[:-2] + '12'])
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == [(12, 7)]
+
+
+@pytest.mark.parametrize('source, waits', [('verb', [(11, 7)]), ('handback', [])])
+def test_pr_link_gives_the_card_the_pr_when_it_runs(board, monkeypatch, source, waits):
+    """52a91df101da: only a hand-back's PR can have been the card's from the start of the run."""
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, at=5)
+    ran(c, tid, 6)
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at) SELECT ?,'acme/other',20,'implements',?,max(id),30 "
+              'FROM task_runs', (tid, source))
+    post(c, tid, 'lands-after: #7')   # at 10
+    assert rebuild('--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT number,to_number FROM pr_links')] == waits

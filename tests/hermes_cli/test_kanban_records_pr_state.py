@@ -985,3 +985,52 @@ def test_who_may_end_a_wait(home, monkeypatch, declared, ender, ends):
         monkeypatch.setattr(rec, 'caller_proof', lambda: ('builder', 'worker_run' if ender == 'other_run' else ender))
         assert (cli('link-end', PR, f'{REPO}#7') == 0) is ends
         assert _live(c) == ([] if ends else [(11, 7)])
+
+
+@pytest.mark.parametrize('order', ['operator first', 'worker first', 'rebuilt'])
+def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatch, order):
+    """dde9bbe49373: saying the operator's wait again made it the worker's."""
+    boards.switch(home, links='off' if order == 'rebuilt' else 'on', prs='on')
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid, _ = _builder(home, monkeypatch, c, 11)
+
+        def operator():
+            with monkeypatch.context() as m:
+                m.setattr(ident, 'worker_ancestor_profile', lambda: None)
+                kb.add_comment(c, tid, 'apollo', f'stacked-on: {REPO}#7@{SHA}')
+        if order == 'rebuilt':
+            c.execute("INSERT INTO task_comments(task_id,author,body,created_at,actor_proof) VALUES(?,'apollo',?,100,'gateway')",
+                      (tid, f'stacked-on: {REPO}#7@{SHA}'))
+            c.commit()
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
+            assert _links(c)[0][3] == 'rebuilt'
+            boards.switch(home, links='on', prs='on')
+        elif order == 'operator first':
+            operator()
+        assert cli('lands-after', PR, f'{REPO}#7') == 0
+        if order == 'worker first':
+            operator()
+        assert [tuple(r) for r in c.execute('SELECT to_head,set_by,proof FROM pr_links')] == [(None, 'apollo', 'operator')]
+        assert cli('link-end', PR, f'{REPO}#7') != 0
+        assert _live(c) == [(11, 7)]
+        if order == 'rebuilt':   # the worker's line is live work, so the undo leaves it
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            assert _live(c) == [(11, 7)]
+
+
+def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
+    """8f3eb4fe8802: the worker has its own board pinned, and the links are on the default board."""
+    kb.create_board('project')
+    monkeypatch.delenv('HERMES_KANBAN_SANDBOX')   # kanban-sandbox: off — the pin is what is tested; the home is tmp
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(kb._board_db_path_ignoring_pin('project')))
+    assert home in kb.kanban_db_path().parents and home in kb._board_db_path_ignoring_pin('default').parents
+    with kb.connect_closing() as c, kb.connect_closing(kb._board_db_path_ignoring_pin('default')) as default:
+        _builder(home, monkeypatch, c, 11)
+        for board in (), ('--board', 'default'), ('--board', 'project'):
+            assert prs._cli(*board, 'records', 'lands-after', PR, f'{REPO}#7') == 0
+            assert _live(default) == [(11, 7)]
+            assert prs._cli(*board, 'records', 'link-end', PR, f'{REPO}#7') == 0
+            assert not _live(default) and not _links(c)
+        assert prs._cli('--board', 'other', 'records', 'lands-after', PR, f'{REPO}#7') != 0
+        assert not _live(default)

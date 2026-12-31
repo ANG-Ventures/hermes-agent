@@ -288,7 +288,10 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
 
     ``replay``: ``(card, when it was said)`` of a line read again. A link that was ended after that stays ended, and no
     other PR of the card takes up the wait; card None: the line names its own PR, so only that one counts. An inferred
-    link says nothing about an explicit line, nor, when the parent is the card's own PR, about the card's other PRs."""
+    link says nothing about an explicit line, nor, when the parent is the card's own PR, about the card's other PRs.
+
+    A link that an operator declared stays the operator's, whoever says it again, and becomes the operator's when a
+    worker said it first: :func:`_link_end` lets a worker end only a worker's."""
     if source == target:
         raise ValueError('a PR cannot land after itself')
     db = 'main' if local else links_db(c)
@@ -299,14 +302,31 @@ def _link(c, source, target, by, proof, *, local=False, replay=None, head=None, 
                 (SELECT 1 FROM main.card_prs WHERE task_id=? AND role='implements' AND repo=? AND number=?)))""",
             (*target, replay[1], head is not None, *source, replay[0], replay[0], *target)).fetchone():
         return None
-    if head is None and _alter(c, db, source, target, changed, 'to_head IS NOT NULL', to_head=None, set_by=by, proof=proof):
-        return None
-    if not replay and proof != 'rebuilt' and _alter(c, db, source, target, changed, "proof='rebuilt'", set_by=by, proof=proof):
+    live = c.execute(f"""SELECT to_head,set_by,proof FROM {db}.pr_links WHERE repo=? AND number=? AND kind='lands_after'
+                         AND to_repo=? AND to_number=? AND ended_at IS NULL""", (*source, *target)).fetchone()
+    if live:
+        theirs, ours = _by_operator(*live[1:]), _by_operator(by, proof)
+        explicit = head is None and live[0] is not None
+        taken = live[2] == 'rebuilt' and proof != 'rebuilt' and not replay
+        new = {'to_head': None} if explicit else {}
+        if (ours or not theirs) and (explicit or taken or ours > theirs):
+            new.update(set_by=by, proof=proof)
+        elif taken:
+            new['proof'] = 'operator'
+        if new:
+            _alter(c, db, source, target, changed, '1', **new)
         return None
     done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,to_head,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?,?) ON CONFLICT DO NOTHING''',
                      (*source, *target, head, by, proof, int(time.time())))
     return done.lastrowid if done.rowcount else None
+
+
+def _by_operator(by, proof):
+    """An operator declared the link. A rebuilt one has only the comment's author, whom :func:`declarer` has proven."""
+    from hermes_cli.kanban_identity import is_operator_label
+
+    return proof == 'operator' or proof == 'rebuilt' and is_operator_label(by.split('/')[0])
 
 
 def _alter(c, db, source, target, changed, where, **new):
@@ -341,15 +361,22 @@ def _stack(c, parent, sources, by, proof, *, repo, local, replay, changed):
             yield _link(c, child, target, by, proof, local=local, replay=replay, head=parent[3].lower())
 
 
-def _had(c, tid, at):
-    """The PRs the card can have had at ``at``, or when it got its first one if that was later. A hand-back is recorded
-    at its end, so its PR counts from the start of its run: too many here only leaves a line unread."""
-    rows = c.execute("""SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at))
-                        FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id
-                        WHERE p.task_id=? AND p.role='implements' AND (p.ended_at IS NULL OR p.ended_at>=?)""",
-                     (tid, at)).fetchall()
-    at = max(at, min((row[2] for row in rows), default=at))
-    return {(row[0], row[1]) for row in rows if row[3] <= at}
+def _history(c, tid):
+    """``(PR, given, since, ended, replaced)`` of every PR the card implements or did. ``since`` is the earliest it can have had
+    the PR: a hand-back is recorded at its end, so its PR counts from the start of its run. Too early only leaves a line
+    unread. ``pr-link`` gives the card the PR when it runs."""
+    return [((row[0], row[1]), *row[2:]) for row in c.execute(
+        """SELECT p.repo,p.number,p.created_at,min(p.created_at,coalesce(r.started_at,p.created_at)),p.ended_at,
+                  p.end_reason IS 'superseded'
+           FROM card_prs p LEFT JOIN task_runs r ON r.id=p.run_id AND r.task_id=p.task_id AND p.source!='verb'
+           WHERE p.task_id=? AND p.role='implements'""", (tid,))]
+
+
+def _had(rows, at):
+    """The PRs of :func:`_history` that the card can have had at ``at``, or when it got its first one if that was later."""
+    rows = [row for row in rows if row[3] is None or row[3] >= at]
+    at = max(at, min((row[1] for row in rows), default=at))
+    return {row[0] for row in rows if row[2] <= at}
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, changed=None):
@@ -358,8 +385,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
-    had = set(sources) if said_at is None else _had(c, tid, said_at)
-    repos = {repo for repo, _ in had}
+    history = [] if said_at is None else _history(c, tid)
+    repos = {repo for repo, _ in (sources if said_at is None else _had(history, said_at))}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)
         if not sources and (parent or len(parts) == 1 or proof != 'operator'):
@@ -381,8 +408,10 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
                 target = _pr_key((repo or '') + value)
                 # The card may have been given the parent, too, since the line was written.
                 children = [s for s in sources if s != target and repo in (None, s[0])]
-                if len(children) > 1:
-                    children = [s for s in children if s in had]
+                if said_at is not None:
+                    # The child of then. If it has merged, no later PR takes up its wait; one that replaced it does.
+                    then = _had([h for h in history if h[0] != target and repo in (None, h[0][0]) and not h[4]], said_at)
+                    children = [s for s in children if s in then]
                 if len(children) != 1:
                     continue
                 source = children[0]
@@ -703,11 +732,24 @@ def _default_board(args):
     return None
 
 
+def _any_board(args):
+    """A link verb runs on the board that a worker is pinned to: :func:`links_db` finds the links from there."""
+    from hermes_cli import kanban_db as kb
+
+    pinned = kb.pinned_board()
+    if getattr(args, 'board', None) == pinned:
+        args.board = None
+    refused = _default_board(args)
+    if pinned and not refused:
+        args.board = None   # the pin decides
+    return refused
+
+
 def _run(args):
     from hermes_cli import kanban_db as kb
 
     who, proof = rec.caller_proof()
-    with kb.connect_closing(board=kb.DEFAULT_BOARD) as c, kb.write_txn(c):
+    with kb.connect_closing(board=args.board) as c, kb.write_txn(c):
         count = args.write_rows(c, args, who, proof)
     print(f'records.{args.records_switch}: {count} row(s) written')
     return 0
@@ -716,7 +758,8 @@ def _run(args):
 def setup_parser(sub):
     def verb(parent, name, switch, fn):
         p = parent.add_parser(name)
-        p.set_defaults(records_switch=switch, records_off_rc=1, records_prepare=_default_board,
+        p.set_defaults(records_switch=switch, records_off_rc=1,
+                       records_prepare=_any_board if switch == 'links' else _default_board,
                        records_run=_run, write_rows=fn)
         return p
 
