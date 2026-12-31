@@ -224,6 +224,15 @@ def _execution_live(job_id: str) -> bool:
         return True
 
 
+def _unstarted_attempts(job_id, instant):
+    from cron.executions import _transaction
+
+    with _transaction() as ledger:
+        return ledger.execute(
+            "SELECT count(*) FROM executions WHERE job_id=? AND scheduled_instant=? AND source='builtin' "
+            "AND started_at IS NULL", (job_id, instant)).fetchone()[0]
+
+
 def _unstarted_slot(job, owner):
     """A builtin attempt still before mark_execution_running, never an unknown run.
     Called only after both owner checks, before boot settles abandoned executions."""
@@ -241,6 +250,8 @@ def _unstarted_slot(job, owner):
                 and attempt['scheduled_instant'] == row.due_at and attempt['status'] == 'claimed'
                 and not attempt.get('handoff_pending') and not attempt.get('started_at')
                 and not executions._owner_is_live(attempt['pid'], attempt['process_started_at'])):
+            if _unstarted_attempts(row.job_id, row.due_at) > 1:
+                return None  # it died before its start on two boots: page, do not loop
             # The scan treats a changed wall offset as a profile timezone migration.
             return jobs._ensure_aware(datetime.fromisoformat(row.due_at)).isoformat()
     return None

@@ -79,6 +79,7 @@ def recover(home, backup, rescue):
                 settled = False
                 changed = False
                 finished_extra = False
+                outcome = None
                 for row in (r for r in rows if r.job_id == jid):
                     at = row.due_at
                     result = finals.get((jid, at, row.execution_id)) if row.execution_id else results.get((jid, at))
@@ -100,14 +101,17 @@ def recover(home, backup, rescue):
                         finished_extra = True
                     elif not obsolete:
                         settled = True
-                        results[jid, at] = status, eid
+                        if at >= latest.get(jid, ''):
+                            outcome = status
                         latest[jid] = max(at, latest.get(jid, ''))
-                if saved.get('manual_run_at') and any(saved.get(k) != job.get(k) for k in intent):
+                owed = saved.get('manual_run_at') or saved.get('restart_requeue') or saved.get('replay_pending')
+                if owed and any(saved.get(k) != job.get(k) for k in intent):
                     for field in intent:
                         job.pop(field, None)
                     job.update({k: saved[k] for k in intent if k in saved})
-                    job['next_run_at'] = saved['manual_run_at']
-                    hold(job, saved['manual_run_at'])
+                    if saved.get('manual_run_at'):
+                        job['next_run_at'] = saved['manual_run_at']
+                    hold(job, saved.get('manual_run_at') or 'restart intent')
                     pending = True
                 if finished_extra and not pending:
                     if job.get('manual_run_at'):
@@ -119,20 +123,18 @@ def recover(home, backup, rescue):
                     if once:
                         next_at = job['schedule']['run_at']
                         replacement = scheduled_instant(next_at)
-                        if (jid, replacement) in results:
-                            settled = True
-                        elif not replacement or replacement <= scheduled_instant(jobs._hermes_now().isoformat()):
+                        # A receipt names no cause: it cannot prove an elapsed replacement ran.
+                        if not replacement or replacement <= scheduled_instant(jobs._hermes_now().isoformat()):
                             hold(job, next_at)
                     elif not next_at:
                         hold(job, 'missing live cursor')
-                    if not settled:
-                        job['manual_run_restore_at' if pending else 'next_run_at'] = next_at
-                        continue
+                    job['manual_run_restore_at' if pending else 'next_run_at'] = next_at
+                    continue
                 if not settled:
                     continue
                 for field in ('pending_slot', 'fire_claim', 'run_claim'):
                     job.pop(field, None)
-                job.update(last_status=results[jid, latest[jid]][0], last_run_at=latest[jid])
+                job.update(last_status=outcome or results[jid, latest[jid]][0], last_run_at=latest[jid])
                 next_at = None if once else jobs.compute_next_run(job['schedule'], latest[jid], timezone=job.get('timezone'))
                 if pending:
                     job['manual_run_restore_at'] = next_at
@@ -360,3 +362,52 @@ def test_old_final_cannot_prove_replay(home, clock, tmp_path):
     assert recover(home, backup, tmp_path / 'rescue') == [(jid, replay.id)]
     assert jobs.get_job(jid)['state'] == 'paused'
     assert not jobs.get_due_jobs()
+
+
+def test_a_receipt_of_the_scheduled_run_does_not_finish_a_manual_sibling(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'].isoformat()
+    jid = _job(schedule=at)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=at)['id']
+    with runtime_state.transaction(home / 'cron') as conn:
+        original, = occurrence_store.open_for(conn, jid)
+        assert occurrence_store.move(conn, original.id, expect='due', to='running', execution_id=eid)
+        manual = occurrence_store.plan(conn, jid, at, 'manual', schedule_key=original.schedule_key)
+    backup = snapshot(home, tmp_path)
+    executions.finish_execution(eid, success=True)
+    damage(home)
+    assert recover(home, backup, tmp_path / 'rescue') == [(jid, manual.id)]
+
+
+def test_a_manual_run_does_not_finish_a_moved_once(home, clock, tmp_path):
+    _switch(home, 'on')
+    at = clock['now'] + timedelta(hours=1)
+    jid = _job(schedule=at.isoformat())
+    backup = snapshot(home, tmp_path)
+    later = at + timedelta(hours=1)
+    jobs.update_job(jid, {'schedule': later.isoformat()})
+    jobs.maybe_flush_runtime_mirror(force=True)
+    clock['now'] = later
+    eid = executions.create_execution(jid, source='manual', scheduled_instant=later.isoformat())['id']
+    executions.finish_execution(eid, success=True)
+    damage(home)
+    assert [job for job, _ in recover(home, backup, tmp_path / 'rescue')] == [jid]
+    assert jobs.get_job(jid)['state'] == 'paused'
+
+
+def test_an_owed_restart_requeue_is_held(home, clock, tmp_path):
+    _switch(home, 'on')
+    jid = _job(schedule='every 1h')
+    backup = snapshot(home, tmp_path)
+    clock['now'] += timedelta(hours=1)
+    eid = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())['id']
+    executions.finish_execution(eid, success=False, error='drain')
+    assert jobs.request_restart_requeue(jid, 'drain')
+    jobs.maybe_flush_runtime_mirror(force=True)
+    damage(home)
+    assert [job for job, _ in recover(home, backup, tmp_path / 'rescue')] == [jid]
+    job = jobs.get_job(jid)
+    assert job['state'] == 'paused' and job['restart_requeue']
+    jobs.resume_job(jid)
+    clock['now'] += timedelta(hours=1)
+    assert [j['id'] for j in jobs.get_due_jobs()] == [jid]
