@@ -41,7 +41,7 @@ class _Batch(_Rig):
         return batch
 
     async def revert(self, *tokens):
-        batch = await self.engine.revert(parse_tokens(["--revert", *tokens]), "ace")
+        batch = await self.engine.revert(parse_tokens(["--revert", *tokens]), ACTOR)
         await self.settled(batch)
         return batch
 
@@ -64,7 +64,7 @@ async def test_a_batch_moves_each_chat_tells_it_why_and_revert_restores_what_eac
     a, b = await rig.two_chats()
     await rig.runner._handle_model_command(_event("/model own-pick", _src(B)))
     batch = await rig.run("--all-active", *TO, "--effort", "high")
-    assert _states(batch) == {a: "switched", b: "switched"}, table(view(batch))
+    assert _states(batch) == {a: "switched", b: "switched"}, table(view(batch, batch.rows))
     assert rig.pinned(a) == rig.pinned(b) == "gpt-5.5"
     assert len(rig.sent_with("by ace: Duet credit lapses")) == 2
     await rig.adapter.handle_message(_event("tick", _src(A), internal=True))
@@ -73,7 +73,7 @@ async def test_a_batch_moves_each_chat_tells_it_why_and_revert_restores_what_eac
     await _drained(rig, 60.0)
 
     await rig.revert()
-    assert _states(batch) == {a: "reverted", b: "reverted"}, table(view(batch))
+    assert _states(batch) == {a: "reverted", b: "reverted"}, table(view(batch, batch.rows))
     assert rig.pinned(a) is None and rig.pinned(b) == "own-pick"
     await rig.adapter.handle_message(_event("tock", _src(A), internal=True))
     await _wait_for(lambda: len(rig.turns) == 2, "the turn after the revert")
@@ -89,7 +89,7 @@ async def test_a_dry_run_lists_the_chats_and_changes_nothing(rig):
     rig.assert_nothing_written(a, b)
     assert not rig.adapter.sent
     with pytest.raises(BatchRefused, match="no batch"):
-        await rig.engine.find()
+        await rig.engine.find(ACTOR)
 
 
 @pytest.mark.asyncio
@@ -110,6 +110,13 @@ async def test_filters_choose_by_title_platform_profile_model_and_activity(rig, 
     store.entry_for(a).updated_at = store.entry_for(b).updated_at.fromtimestamp(time.time() - 7200)
     assert await chosen("active=1") == {b}
     assert await chosen("active=3h") == {a, b}
+    assert await chosen("active=3h,1h") == await chosen("active=1h,3h") == {a, b}
+
+    # On its fallback, or with a lane chosen at agent start, a chat is found by the lane that serves it.
+    live = SimpleNamespace(model="spare", provider="claude-apr")
+    monkeypatch.setattr(rig.runner, "_resident_agent_for", lambda key: live if key == a else None)
+    assert await chosen("provider=claude-apr", "model=spare", "active=3h") == {a}
+    assert await chosen("provider=claude-apr", "model=old-model", "active=3h") == set()
 
 
 @pytest.mark.asyncio
@@ -159,7 +166,7 @@ async def test_until_reverts_by_itself_also_after_a_restart(rig):
     restarted = ModelBatches(rig.runner, files)
     await restarted.tick()
     await _wait_for(lambda: rig.pinned(a) is None, "the automatic revert")
-    await restarted.settled(await restarted.find(batch.id))
+    await restarted.settled(await restarted.find(ACTOR, batch.id))
     assert _states(BatchFiles(files._dir.parent.parent).load()[batch.id]) == {a: "reverted"}
 
 
@@ -209,7 +216,7 @@ async def test_compress_runs_before_the_switch_and_reports_both_sizes(rig, monke
     monkeypatch.setattr(rig.runner.async_session_store, "load_transcript", transcript, raising=False)
     batch = await rig.run(a, *TO, "--compress")
     assert seen == [(a, None)] and rig.pinned(a) == "gpt-5.5"
-    assert "compressed yes 90,000 -> 12,000 tokens" in table(view(batch))
+    assert "compressed yes 90,000 -> 12,000 tokens" in table(view(batch, batch.rows))
 
     async def refuse(*_a):
         return SimpleNamespace(status="noop", text="🗜️ No changes (manual — you ran /compress)", before_tokens=None, after_tokens=None)
@@ -244,6 +251,175 @@ async def test_the_slash_command_lists_first_and_moves_only_after_the_answer(rig
     rig.runner.config.platforms[Platform.TELEGRAM].extra.clear()
     refused = await rig.runner._handle_model_batch_command(_event(line, _src(user_id="u2")))
     assert "only this gateway's owner" in refused
+
+
+def _slash(rig, monkeypatch, line, user_id=OWNER):
+    """The command's answer and what it asked, for a sender who is the owner or a listed admin."""
+    asked = {}
+
+    async def confirm(**kw):
+        asked.update(kw)
+
+    monkeypatch.setattr(rig.runner, "_request_slash_confirm", confirm)
+    monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
+    return rig.runner._handle_model_batch_command(_event(line, _src(user_id=user_id))), asked
+
+
+@pytest.mark.asyncio
+async def test_a_yes_moves_only_the_chats_and_the_batch_that_were_listed(rig, monkeypatch):
+    a, b = await rig.two_chats()
+    call, asked = _slash(rig, monkeypatch, "/model-batch --all-active --model gpt-5.5 --provider openrouter --reason x")
+    await call
+    later = await rig.chat(_src("-100999"))
+    await rig.runner._handle_model_command(_event("/model own-pick", _src(B)))
+    await asked["handler"]("once")
+    await _wait_for(lambda: rig.sent_with("1 switched"), "the result")
+    assert (rig.pinned(a), rig.pinned(b), rig.pinned(later)) == ("gpt-5.5", "own-pick", None)
+
+    call, asked = _slash(rig, monkeypatch, "/model-batch --revert")
+    await call
+    await rig.run(later, *TO)  # a newer batch
+    await asked["handler"]("once")
+    await _wait_for(lambda: rig.pinned(a) is None, "the revert of the listed batch")
+    assert rig.pinned(later) == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+async def test_an_admin_neither_sees_nor_reverts_chats_they_cannot_move(rig, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{OWNER},u2")
+    rig.admins([OWNER, "u2"], dm=[OWNER, "u2"])
+    private = await rig.chat(_src("555", chat_type="dm"))
+    theirs = await rig.chat(_src("999", chat_type="dm", user_id="u2"))
+    sid = rig.runner.session_store.entry_for(private).session_id
+    batch = await rig.run("--all-active", *TO)
+    assert _states(batch) == {private: "switched", theirs: "skipped"}
+    call, _ = _slash(rig, monkeypatch, f"/model-batch --status --batch {batch.id}", "u2")
+    answer = await call
+    assert "1 chats: 1 skipped" in answer and sid not in answer
+    call, asked = _slash(rig, monkeypatch, f"/model-batch --revert --batch {batch.id}", "u2")
+    assert "nothing to revert" in await call and not asked
+    batch.rows = [row for row in batch.rows if row.session_key == private]  # none of theirs: it does not exist
+    for args in ("--status", f"--status --batch {batch.id}", "--revert", f"--revert --batch {batch.id}",
+                 f"{sid} --model gpt-5.5 --provider openrouter --reason x"):
+        call, asked = _slash(rig, monkeypatch, f"/model-batch {args}", "u2")
+        answer = await call
+        assert answer.startswith("❌") and not asked and private not in answer, args
+    call, _ = _slash(rig, monkeypatch, "/model-batch --all-active --model gpt-5.5 --provider openrouter --dry-run", "u2")
+    answer = await call
+    assert rig.runner.session_store.entry_for(theirs).session_id in answer and sid not in answer and "1 chats" in answer
+    assert rig.pinned(private) == "gpt-5.5"
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_model_spells_in_another_way_is_switched_and_reverted(rig, monkeypatch):
+    from hermes_cli import model_switch
+
+    a, _ = await rig.two_chats()
+    real = model_switch.switch_model
+
+    def spelled(**kw):
+        result = real(**kw)
+        if kw["explicit_provider"] == "openai":
+            result.new_model = "openai/" + kw["raw_input"]
+        return result
+
+    monkeypatch.setattr(model_switch, "switch_model", spelled)
+    openai = ("--model", "gpt-5.5", "--provider", "openai", "--reason", "x")
+    batch = await rig.run(a, *openai)
+    row = batch.rows[0]
+    assert (row.state, row.to_provider, row.to_model) == ("switched", "openrouter", "openai/gpt-5.5")
+    assert (await rig.run(a, *openai, "--dry-run")).rows[0].note == "it already runs there"
+    await rig.revert()
+    assert _states(batch) == {a: "reverted"} and rig.pinned(a) is None
+
+    # The lane renamed the model after the list was made: what landed is recorded, so it can go back.
+    names = iter(["gpt-5.5-old"])
+    monkeypatch.setattr(model_switch, "switch_model", lambda **kw: _named(real(**kw), next(names, "gpt-5.5-new")))
+    batch = await rig.run(a, *openai)
+    assert (batch.rows[0].state, batch.rows[0].to_model) == ("switched", "gpt-5.5-new")
+    await rig.revert()
+    assert _states(batch) == {a: "reverted"} and rig.pinned(a) is None
+
+    rig.cfg_path.write_text(rig.cfg_path.read_text() + "\nmodel_catalog:\n  excluded_providers: [openrouter]\n")
+    assert _states(await rig.run(a, *openai)) == {a: "skipped"}
+
+
+@pytest.mark.asyncio
+async def test_a_lane_move_asks_about_the_model_each_chat_keeps(rig, monkeypatch):
+    from hermes_cli.model_switch import switch_model
+
+    a, _ = await rig.two_chats()
+    monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **kw: _on(switch_model(**kw), "trains"))
+    monkeypatch.setattr("hermes_cli.model_selection_guards.selection_warnings", lambda model, *, provider, **_kw: (
+        [SimpleNamespace(message=f"{provider} trains on {model}")] if provider == "trains" else []))
+    with pytest.raises(BatchRefused, match="trains on old-model(.|\n)*--yes"):
+        await rig.run(a, "--provider", "trains", "--reason", "x")
+    rig.assert_nothing_written(a)
+
+
+def _named(result, model):
+    result.new_model = model
+    return result
+
+
+def _on(result, provider):
+    result.target_provider = provider
+    return result
+
+
+@pytest.mark.asyncio
+async def test_an_automatic_revert_that_fails_is_tried_again_and_at_last_told(rig, monkeypatch):
+    a, _ = await rig.two_chats()
+    batch = await rig.run(a, *TO, "--until", "+1h")
+    real = rig.runner._handle_model_command
+
+    async def down(_event):
+        return "❌ the lane is down"
+
+    monkeypatch.setattr(rig.runner, "_handle_model_command", down)
+    for left in (4, 3, 2, 1, 0):
+        batch.until = time.time() - 1
+        await rig.engine.tick()
+        await rig.settled(batch)
+        assert _states(batch) == {a: "switched"} and bool(batch.until) == bool(left)
+        assert bool(rig.sent_with("the lane is down")) == (not left)
+    monkeypatch.setattr(rig.runner, "_handle_model_command", real)
+    batch.until, batch.until_tries = time.time() - 1, 1
+    await rig.engine.tick()
+    await rig.settled(batch)
+    assert _states(batch) == {a: "reverted"} and view(batch, batch.rows)["until"] is None
+
+
+@pytest.mark.asyncio
+async def test_effort_goes_back_after_a_stop_between_the_switch_and_its_record(rig):
+    a, _ = await rig.two_chats()
+    await rig.run(a, *TO, "--effort", "high")
+    saved = []
+    save = rig.engine._files.save
+    rig.engine._files.save = lambda b: (saved.append((b.rows[0].state, b.rows[0].landed_effort)), save(b))
+    await rig.revert()
+    assert rig.engine._effort(a) == "reset"
+    saved.clear()
+    await rig.run(a, *TO, "--effort", "high")
+    assert ("waiting", "high") in saved  # on disk before /model and /reasoning ran
+
+
+@pytest.mark.asyncio
+async def test_turn_ends_do_not_compact_more_chats_at_once_than_allowed(rig, monkeypatch):
+    a, _ = await rig.two_chats()
+    await rig.adapter.handle_message(_event("long turn", _src(A), internal=True))
+    await _wait_for(lambda: rig.hold is not None, "the running turn")
+    batch = await rig.run(a, *TO, "--compress")
+    await _wait_for(lambda: batch.rows[0].mid_turn, "the deferred row")
+    for _ in range(3):
+        await rig.engine._slots.acquire()
+    rig.hold.set()
+    await _drained(rig, 60.0)
+    assert _states(batch) == {a: "waiting"} and rig.pinned(a) is None
+    for _ in range(3):
+        rig.engine._slots.release()
+    await rig.engine.tick()
+    await _wait_for(lambda: _states(batch)[a] == "switched", "the switch at the next tick")
 
 
 @pytest.mark.parametrize("tokens,why", [

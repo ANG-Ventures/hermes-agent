@@ -23,7 +23,7 @@ class Actor:
 
     name: str
     ids: Mapping[str, frozenset[str]]
-    admin_only: bool = False  # not the owner: must be a listed slash-command admin of every chat
+    admin_only: bool = False  # not the owner: must be a listed slash-command admin of every chat, and sees no other
 
 
 def same_route(a: Optional[Mapping[str, Any]], b: Optional[Mapping[str, Any]]) -> bool:
@@ -72,8 +72,23 @@ def acting_source(runner: Any, entry: Any, actor: Actor) -> tuple[Any, str]:
     return None, "it is another person's chat"
 
 
+def in_view(runner: Any, entry: Any, actor: Actor) -> bool:
+    """Whether *actor* may learn that the chat exists: the owner sees all, an admin only what they can move."""
+    return not actor.admin_only or (entry is not None and acting_source(runner, entry, actor)[0] is not None)
+
+
 def route_line(model: str, provider: str) -> str:
     return "/".join(part for part in (provider, model) if part) or "the configured default"
+
+
+@dataclass(frozen=True)
+class _Verdict:
+    """What a chat's PROFILE makes of a target: the route its ``/model`` lands on, or why it refuses."""
+
+    model: str = ""
+    provider: str = ""
+    refusal: str = ""
+    warnings: tuple[str, ...] = ()
 
 
 class Selection:
@@ -82,7 +97,7 @@ class Selection:
     def __init__(self, runner: Any, request: BatchRequest, actor: Actor):
         self._runner, self._request, self._actor = runner, request, actor
         self._target: tuple[str, str] = ("", "")
-        self._verdicts: dict[tuple[str, str, str], asyncio.Future[str]] = {}  # (profile, model, provider) -> refusal
+        self._verdicts: dict[tuple[str, str, str], asyncio.Future[_Verdict]] = {}  # (profile, model, provider) -> ...
         self.warnings: list[str] = []
 
     async def rows(self) -> list[Row]:
@@ -104,7 +119,6 @@ class Selection:
         """``(model, provider)`` with aliases resolved, past the same checks a card's set-model passes. Blocking."""
         from hermes_cli.model_policy import canonical_model_pair, firepower_guard_error, pinned_sub_provider_error
         from hermes_cli.model_registry import UnknownModel, require
-        from hermes_cli.model_selection_guards import selection_warnings
 
         request = self._request
         model, provider = canonical_model_pair(request.model, request.provider or None)
@@ -120,15 +134,13 @@ class Selection:
                 require(provider, model)
             except UnknownModel as exc:
                 raise BatchRefused(f"unknown model {exc.model!r} on {provider}; it serves: {', '.join(exc.valid_ids)}") from None
-            # The third guard, a large context read again without cache, is what a batch move is.
-            self.warnings = [w.message for w in selection_warnings(
-                model, provider=provider, include_kinds=("cost", "data_policy"))]
         return model, provider
 
     # -- the chats --------------------------------------------------------------------------------
 
     def _entries(self) -> list[Any]:
-        entries = self._runner.session_store.snapshot_entries()
+        entries = [entry for entry in self._runner.session_store.snapshot_entries()
+                   if in_view(self._runner, entry, self._actor)]
         wanted = self._request.session_ids
         if wanted:
             named = {name: entry for entry in entries for name in (entry.session_id, entry.session_key)}
@@ -158,49 +170,70 @@ class Selection:
                 row.title = await runner.persistence.aio.sessions.get_title(entry.session_id) or row.title
             now = (await asyncio.to_thread(runner._agent_route_status, key))["model"]
             row.from_model, row.from_provider = now["model"] or "", now["provider"] or ""
-            if not self._matches(row):
+            serving = now.get("serving_now") or {}
+            if row.from_provider.lower() in ("", "auto"):  # the lane is chosen when the agent starts
+                row.from_provider = serving.get("provider") or row.from_provider
+            # A chat on its fallback runs on that lane now, and goes back to its own: either name selects it.
+            if not self._matches(row.title, {(row.from_model, row.from_provider),
+                                             (serving.get("model") or "", serving.get("provider") or "")}):
                 return None
             row.to_model, row.to_provider = self._target[0] or row.from_model, self._target[1]
+            row.command = f"/model {row.to_model} --provider {row.to_provider} --session"
             source, why = acting_source(runner, entry, self._actor)
             if source is not None:
                 row.acting_user = str(source.user_id or "")
                 why = await self._refusal(row, source)
         return self._skipped(row, why) if why else row
 
-    def _matches(self, row: Row) -> bool:
+    def _matches(self, title: str, routes: set[tuple[str, str]]) -> bool:
         from hermes_cli.model_registry import slot_resolve
 
-        providers, models = self._request.filter("provider"), self._request.filter("model")
+        providers = {p.lower() for p in self._request.filter("provider")}
+        models = {slot_resolve(m)[0] for m in self._request.filter("model")}
         titles = self._request.filter("title")
-        return ((not providers or row.from_provider.lower() in {p.lower() for p in providers})
-                and (not models or slot_resolve(row.from_model)[0] in {slot_resolve(m)[0] for m in models})
-                and (not titles or any(text.casefold() in row.title.casefold() for text in titles)))
+        return (any((not providers or provider.lower() in providers) and (not models or slot_resolve(model)[0] in models)
+                    for model, provider in routes)
+                and (not titles or any(text.casefold() in title.casefold() for text in titles)))
 
     async def _refusal(self, row: Row, source: Any) -> str:
-        """Why this chat cannot go to its target, else ``""``. Runs in the chat's profile scope."""
+        """Why this chat cannot go to its target, else ``""`` with the row's target as ``/model`` will save it.
+        Runs in the chat's profile scope."""
         runner = self._runner
         if pinned := pick_refusal(runner, source):
             return pinned.removeprefix("❌ ")
-        if same_route({"model": row.from_model, "provider": row.from_provider},
-                      {"model": row.to_model, "provider": row.to_provider}):
-            return "it already runs there"
         if refused := await runner._agent_route_target_refusal(source):
             return refused
         asked = (row.profile, row.to_model, row.to_provider)
         if asked not in self._verdicts:
-            self._verdicts[asked] = asyncio.ensure_future(asyncio.to_thread(self._profile_refusal, row))
-        return await self._verdicts[asked]
+            self._verdicts[asked] = asyncio.ensure_future(asyncio.to_thread(self._profile_verdict, row))
+        verdict = await self._verdicts[asked]
+        if verdict.refusal:
+            return verdict.refusal
+        row.to_model, row.to_provider = verdict.model, verdict.provider
+        if same_route({"model": row.from_model, "provider": row.from_provider},
+                      {"model": row.to_model, "provider": row.to_provider}):
+            return "it already runs there"
+        self.warnings += [text for text in verdict.warnings if text not in self.warnings]
+        return ""
 
-    def _profile_refusal(self, row: Row) -> str:
-        """Why the chat's PROFILE cannot run the target: its config excludes the lane, or ``/model`` refuses it."""
+    def _profile_verdict(self, row: Row) -> _Verdict:
+        """Blocking. Its config can exclude the lane, by any of its names, and ``/model`` can refuse the model."""
         from gateway.run import _load_gateway_config
+        from hermes_cli.model_selection_guards import selection_warnings
 
+        result, error = self._runner._preview_agent_model_switch(row.session_key, row.command.removeprefix("/model "))
         excluded = ((_load_gateway_config() or {}).get("model_catalog") or {}).get("excluded_providers") or []
-        if row.to_provider.lower() in {str(p).strip().lower() for p in excluded}:
-            return f"profile {row.profile} excludes provider {row.to_provider} (model_catalog.excluded_providers)"
-        _, error = self._runner._preview_agent_model_switch(
-            row.session_key, f"{row.to_model} --provider {row.to_provider}")
-        return (error or "").removeprefix("❌ ")
+        lanes = {row.to_provider.lower(), result.target_provider.lower() if result else ""}
+        if lanes & {str(p).strip().lower() for p in excluded}:
+            return _Verdict(refusal=f"profile {row.profile} excludes provider {row.to_provider} "
+                                    "(model_catalog.excluded_providers)")
+        if result is None:
+            return _Verdict(refusal=(error or "").removeprefix("❌ "))
+        # The third guard, a large context read again without cache, is what a batch move is.
+        warnings = selection_warnings(result.new_model, provider=result.target_provider, base_url=result.base_url,
+                                      api_key=result.api_key, model_info=result.model_info,
+                                      include_kinds=("cost", "data_policy"))
+        return _Verdict(result.new_model, result.target_provider, warnings=tuple(w.message for w in warnings))
 
     @staticmethod
     def _skipped(row: Row, why: str) -> Row:

@@ -40,6 +40,7 @@ class Row:
     from_provider: str = ""
     to_model: str = ""
     to_provider: str = ""
+    command: str = ""  # the /model line that moves the chat; ``to_*`` is what that line resolves to
     state: State = "planned"
     note: str = ""
     mid_turn: bool = False
@@ -51,6 +52,10 @@ class Row:
     compressed: str = ""  # "" = not asked, else what the compaction did
     tokens_before: Optional[int] = None
     tokens_after: Optional[int] = None
+
+    @property
+    def move(self) -> tuple[str, ...]:
+        return self.session_key, self.from_model, self.from_provider, self.to_model, self.to_provider
 
     @property
     def in_hand(self) -> bool:
@@ -66,7 +71,8 @@ class Batch:
     reason: str
     effort: str = ""
     compress: bool = False
-    until: Optional[float] = None
+    until: Optional[float] = None  # the next automatic revert
+    until_tries: int = 0
     reverted_by: str = ""
     revert_reason: str = ""
     rows: list[Row] = field(default_factory=list)
@@ -75,9 +81,13 @@ class Batch:
     def open_rows(self) -> list[Row]:
         return [row for row in self.rows if row.state in OPEN_STATES]
 
+    @property
+    def revertable(self) -> list[Row]:
+        return [row for row in self.rows if row.state in ("switched", "waiting")]
+
 
 def new_id() -> str:
-    return time.strftime("mb-%m%d-%H%M-", time.localtime()) + uuid.uuid4().hex[:4]
+    return time.strftime("mb-%m%d-%H%M-", time.localtime()) + uuid.uuid4().hex[:8]
 
 
 class BatchFiles:

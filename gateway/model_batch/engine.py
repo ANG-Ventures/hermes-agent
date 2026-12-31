@@ -7,14 +7,16 @@ still waiting are switched, and a batch whose ``until`` has come is reverted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from typing import Any, Optional
 
 from gateway.model_batch.records import OPEN_STATES, Batch, BatchFiles, Row, new_id
 from gateway.model_batch.request import BatchRefused, BatchRequest
-from gateway.model_batch.selection import Actor, Selection, acting_source, route_line, same_route, saved_choice
+from gateway.model_batch.selection import Actor, Selection, in_view, route_line, same_route, saved_choice
 from gateway.model_batch.turns import BUSY, run_after_turn, run_when_idle, turn_mark
+from hermes_constants import canonical_reasoning_word
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,7 @@ TICK_SECONDS = 5.0
 _CHATS_AT_ONCE = 3  # a compaction is a full-context model call
 _SWITCH_TIMEOUT = 120.0  # a cold model list fetch can take 15 s
 _COMPRESS_TIMEOUT = 900.0
+_UNTIL_TRIES, _UNTIL_RETRY_SECONDS = 5, 300.0  # an automatic revert that fails: nobody is there to repeat it
 
 
 def engine_of(runner: Any) -> "ModelBatches":
@@ -44,10 +47,15 @@ class ModelBatches:
 
     # -- what the surfaces call -------------------------------------------------------------------
 
-    async def switch(self, request: BatchRequest, actor: Actor) -> tuple[Batch, list[str]]:
-        """``(batch, warnings)``; the batch runs in the background unless this is a dry run."""
+    async def switch(self, request: BatchRequest, actor: Actor,
+                     approved: Optional[frozenset[tuple[str, ...]]] = None) -> tuple[Batch, list[str]]:
+        """``(batch, warnings)``; the batch runs in the background unless this is a dry run. ``approved``: the
+        ``Row.move`` of each listed chat a person said yes to; no other move is made."""
         selection = Selection(self._runner, request, actor)
         rows = await selection.rows()
+        for row in rows:
+            if row.state == "planned" and approved is not None and row.move not in approved:
+                row.state, row.note = "skipped", "its model or target changed after you were asked"
         batch = Batch(id=new_id(), created_at=time.time(), actor=actor.name, reason=request.reason.strip(),
                       effort=request.effort.strip().lower(), compress=request.compress, until=request.until, rows=rows)
         if request.dry_run:
@@ -64,9 +72,9 @@ class ModelBatches:
         self._start(batch)
         return batch, selection.warnings
 
-    async def revert(self, request: BatchRequest, actor: str) -> Batch:
-        batch = await self.find(request.batch, revertable=True)
-        chosen = [row for row in batch.rows if row.state in ("switched", "waiting")]
+    async def revert(self, request: BatchRequest, actor: Actor) -> Batch:
+        batch = await self.find(actor, request.batch, revertable=True)
+        chosen = self.rows_for(actor, batch.revertable)
         if wanted := set(request.session_ids):
             chosen = [row for row in chosen if {row.session_id, row.session_key} & wanted]
             if missing := wanted - {name for row in chosen for name in (row.session_id, row.session_key)}:
@@ -74,18 +82,25 @@ class ModelBatches:
         if not chosen:
             raise BatchRefused(f"batch {batch.id} has nothing to revert")
         if not request.dry_run:
-            await self._revert_rows(batch, chosen, actor, request.reason.strip() or f"revert of {batch.id}")
+            await self._revert_rows(batch, chosen, actor.name, request.reason.strip() or f"revert of {batch.id}")
         return batch
 
-    async def find(self, batch_id: str = "", *, revertable: bool = False) -> Batch:
-        """The named batch, else the newest one (``revertable``: the newest with something to put back)."""
+    def rows_for(self, actor: Actor, rows: list[Row]) -> list[Row]:
+        """Those of *rows* whose chat *actor* may see."""
+        entry_for = self._runner.session_store.entry_for
+        return [row for row in rows if in_view(self._runner, entry_for(row.session_key), actor)]
+
+    async def find(self, actor: Actor, batch_id: str = "", *, revertable: bool = False) -> Batch:
+        """The named batch, else the newest one (``revertable``: the newest with something to put back). A batch
+        without a chat *actor* may see does not exist for them."""
         batches = await self._loaded()
         if batch_id:
-            if batch_id not in batches:
+            batch = batches.get(batch_id)
+            if batch is None or (actor.admin_only and not self.rows_for(actor, batch.rows)):
                 raise BatchRefused(f"there is no batch {batch_id}")
-            return batches[batch_id]
+            return batch
         for batch in sorted(batches.values(), key=lambda b: b.created_at, reverse=True):
-            if not revertable or any(row.state in ("switched", "waiting") for row in batch.rows):
+            if self.rows_for(actor, batch.revertable if revertable else batch.rows) or not (revertable or actor.admin_only):
                 return batch
         raise BatchRefused("there is no batch to revert" if revertable else "no batch was run here yet")
 
@@ -99,11 +114,21 @@ class ModelBatches:
             return
         for batch in list((await self._loaded()).values()):
             if batch.until is not None and batch.until <= time.time():
-                batch.until = None
-                due = [row for row in batch.rows if row.state in ("switched", "waiting")]
-                await self._revert_rows(batch, due, batch.actor, f"the time set for {batch.id} has come")
+                await self._expire(batch)
             elif batch.open_rows:
                 self._start(batch)
+
+    async def _expire(self, batch: Batch) -> None:
+        """Revert a batch whose time has come. A chat that could not be put back is ``switched`` again: it stays
+        due for a few tries, after which ``_put_back`` tells the chat."""
+        due = batch.revertable
+        batch.until_tries += bool(due)
+        again = (due or batch.open_rows) and batch.until_tries < _UNTIL_TRIES
+        batch.until = time.time() + _UNTIL_RETRY_SECONDS if again else None
+        if due:
+            await self._revert_rows(batch, due, batch.actor, f"the time set for {batch.id} has come")
+        else:
+            await self._save(batch)
 
     async def watch(self) -> None:
         while self._runner._running:
@@ -194,9 +219,13 @@ class ModelBatches:
             self._armed.pop(mark, None)
             if row.state not in OPEN_STATES or mark in self._busy_rows:
                 return
+            compacts = batch.compress and row.state == "waiting"
+            if compacts and self._slots.locked():
+                return  # the next tick queues it for a slot; waiting here would hold up the chat
             self._busy_rows.add(mark)
             try:
-                await self._work(batch, row, source)
+                async with self._slots if compacts else contextlib.nullcontext():
+                    await self._work(batch, row, source)
             except Exception as exc:  # health: allow BLE001 -- as in _advance
                 await self._fail(batch, row, exc)
             finally:
@@ -229,25 +258,29 @@ class ModelBatches:
             if row.state != "waiting":  # reverted or replaced meanwhile
                 return
             row.prior, row.prior_saved = prior, True
-            row.prior_effort = self._effort(key) if batch.effort else ""
+            if batch.effort:  # the landed one before it lands: a stop in between must not hide it from a revert
+                row.prior_effort, row.landed_effort = self._effort(key), canonical_reasoning_word(batch.effort)
             if prior:  # changed since the batch was made, when it waited for a turn to end
                 row.from_model, row.from_provider = prior["model"], prior["provider"]
             await self._save(batch)
         if batch.compress and not row.compressed:
             await self._compress(row, source)
             await self._save(batch)
-        target = {"model": row.to_model, "provider": row.to_provider}
-        commands = [f"/model {row.to_model} --provider {row.to_provider} --session"]
+        commands = [row.command]
         if batch.effort:
             commands.append(f"/reasoning {batch.effort}")
-        replies = await self._run(key, source, commands)
-        if not same_route(await asyncio.to_thread(saved_choice, self._runner, key), target):
-            await self._settle(batch, row, "failed", _first_line(replies))
+        done = await self._run(key, source, commands)
+        now = await asyncio.to_thread(saved_choice, self._runner, key)
+        # What /model saved is the truth, also when it spells the route in another way than was foreseen.
+        if now is None or not ("/model" in done["landed"]
+                               or same_route(now, {"model": row.to_model, "provider": row.to_provider})):
+            await self._settle(batch, row, "failed", _first_line(done["replies"]))
             return
+        row.to_model, row.to_provider = now["model"], now["provider"]
         row.landed_effort = self._effort(key) if batch.effort else ""
         await self._settle(batch, row, "reverting" if row.state == "reverting" else "switched")
         await self._runner._send_model_switch_followup(
-            source, f"🔀 Moved to `{route_line(**target)}` (was `{route_line(row.from_model, row.from_provider)}`) "
+            source, f"🔀 Moved to `{route_line(row.to_model, row.to_provider)}` (was `{route_line(row.from_model, row.from_provider)}`) "
                     f"by {batch.actor}: {batch.reason}")
 
     async def _put_back(self, batch: Batch, row: Row, source: Any) -> None:
@@ -262,9 +295,15 @@ class ModelBatches:
         restore_effort = bool(row.landed_effort) and self._effort(key) == row.landed_effort
         if restore_effort:
             commands.append(f"/reasoning {row.prior_effort}")
-        replies = await self._run(key, source, commands)
+        done = await self._run(key, source, commands)
         if not same_route(await asyncio.to_thread(saved_choice, self._runner, key), row.prior):
-            await self._settle(batch, row, "switched", f"not reverted: {_first_line(replies)}")
+            why = _first_line(done["replies"])
+            await self._settle(batch, row, "switched", f"not reverted: {why}")
+            if batch.until_tries and batch.until is None:  # the last automatic try
+                await self._runner._send_model_switch_followup(
+                    source, f"⚠️ This chat should be back on `{route_line(row.from_model, row.from_provider)}` by now, but "
+                            f"stays on `{route_line(row.to_model, row.to_provider)}`: {why}. Try "
+                            f"`/model-batch --revert --batch {batch.id}`.")
             return
         effort_back = not restore_effort or self._effort(key) == row.prior_effort
         await self._settle(batch, row, "reverted", "" if effort_back else f"its effort was not put back to {row.prior_effort}")
@@ -272,11 +311,10 @@ class ModelBatches:
             source, f"🔀 Moved back to `{route_line(row.from_model, row.from_provider)}` (was "
                     f"`{route_line(row.to_model, row.to_provider)}`) by {batch.reverted_by}: {batch.revert_reason}")
 
-    async def _run(self, session_key: str, source: Any, commands: list[str]) -> list[str]:
-        """Each command through its typed handler, its reply kept for the row instead of posted. The /model
+    async def _run(self, session_key: str, source: Any, commands: list[str]) -> dict[str, list[str]]:
+        """Each command through its typed handler (``landed``, ``replies``), its reply kept for the row instead of posted. The /model
         confirmation prompt is skipped: whoever ran the batch saw its warnings."""
-        done = await self._runner._run_agent_route_commands(session_key, source, commands, quiet=True)
-        return done["replies"]
+        return await self._runner._run_agent_route_commands(session_key, source, commands, quiet=True)
 
     def _effort(self, session_key: str) -> str:
         """The ``/reasoning`` argument that gives the chat its present effort."""

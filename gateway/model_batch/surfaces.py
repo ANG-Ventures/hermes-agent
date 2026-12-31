@@ -30,11 +30,12 @@ _SHOWN = ("session_key", "session_id", "title", "platform", "profile", "from_mod
           "to_provider", "state", "note", "mid_turn", "compressed", "tokens_before", "tokens_after")
 
 
-def view(batch: Batch, *, dry_run: bool = False, warnings: Optional[list[str]] = None) -> dict[str, Any]:
-    """What a client needs to print the batch; plain JSON."""
-    return {"batch": "" if dry_run else batch.id, "until": batch.until, "warnings": warnings or [],
-            "in_hand": any(row.in_hand for row in batch.rows),
-            "rows": [{name: getattr(row, name) for name in _SHOWN} for row in batch.rows]}
+def view(batch: Batch, rows: list[Row], *, dry_run: bool = False, warnings: Optional[list[str]] = None) -> dict[str, Any]:
+    """What a client needs to print *rows* of the batch, those its reader may see; plain JSON."""
+    reverts = dry_run or batch.revertable or batch.open_rows
+    return {"batch": "" if dry_run else batch.id, "until": batch.until if reverts else None, "warnings": warnings or [],
+            "in_hand": any(row.in_hand for row in rows),
+            "rows": [{name: getattr(row, name) for name in _SHOWN} for row in rows]}
 
 
 def table(answer: dict[str, Any], *, limit: Optional[int] = None) -> str:
@@ -93,14 +94,14 @@ async def _answer(runner: Any, params: dict[str, Any]) -> dict[str, Any]:
     return await perform(runner, request, actor)
 
 
-async def perform(runner: Any, request: BatchRequest, actor: Actor) -> dict[str, Any]:
+async def perform(runner: Any, request: BatchRequest, actor: Actor,
+                  approved: Optional[frozenset[tuple[str, ...]]] = None) -> dict[str, Any]:
     engine = engine_of(runner)
-    if request.status:
-        return view(await engine.find(request.batch))
-    if request.revert:
-        return view(await engine.revert(request, actor.name))
-    batch, warnings = await engine.switch(request, actor)
-    return view(batch, dry_run=request.dry_run, warnings=warnings)
+    if request.status or request.revert:
+        batch = await (engine.revert(request, actor) if request.revert else engine.find(actor, request.batch))
+        return view(batch, engine.rows_for(actor, batch.rows))
+    batch, warnings = await engine.switch(request, actor, approved)
+    return view(batch, batch.rows, dry_run=request.dry_run, warnings=warnings)
 
 
 # -- the slash command ----------------------------------------------------------------------------
@@ -117,17 +118,22 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
     except ValueError as exc:  # BatchRefused, or shlex on an open quote
         return f"❌ {exc}"
     listing = table(preview, limit=_CHAT_ROWS)
-    if request.status or request.dry_run or not _would_change(preview, request):
+    asked = _changing(preview, request)
+    if request.status or request.dry_run or not asked:
         return listing
+    # The yes is for the chats and the batch in this list, whatever matches the flags when it comes.
+    bound = dataclasses.replace(request, session_ids=tuple(row.session_key for row in asked), where=(),
+                                all_active=False, batch=preview["batch"], yes=True)
+    approved = frozenset(row.move for row in asked)
 
     async def on_choice(choice: str) -> str:
         if choice == "cancel":
             return "🟡 Cancelled; no chat was changed."
         try:
-            started = await perform(runner, dataclasses.replace(request, yes=True), actor)
+            started = await perform(runner, bound, actor, approved)
         except BatchRefused as exc:
             return f"❌ {exc}"
-        runner._track_background_task(_report(runner, event.source, started["batch"]))
+        runner._track_background_task(_report(runner, event.source, actor, started["batch"]))
         return f"🔀 Batch {started['batch']} started; the result follows here."
 
     prefix = runner._typed_command_prefix_for(event.source.platform)
@@ -137,16 +143,20 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
         message=f"{listing}\n\n**{verb}** Text fallback: `{prefix}approve` or `{prefix}cancel`.")
 
 
-async def _report(runner: Any, source: Any, batch_id: str) -> None:
+async def _report(runner: Any, source: Any, actor: Actor, batch_id: str) -> None:
     engine = engine_of(runner)
-    batch = await engine.find(batch_id)
+    batch = await engine.find(actor, batch_id)
     await engine.settled(batch)
-    await runner._send_model_switch_followup(source, table(view(batch), limit=_CHAT_ROWS))
+    await runner._send_model_switch_followup(
+        source, table(view(batch, engine.rows_for(actor, batch.rows)), limit=_CHAT_ROWS))
 
 
-def _would_change(answer: dict[str, Any], request: BatchRequest) -> bool:
+def _changing(answer: dict[str, Any], request: BatchRequest) -> list[Row]:
+    """The rows of a preview that a yes would change."""
     states = {"switched", "waiting"} if request.revert else {"planned"}
-    return any(row["state"] in states for row in answer["rows"])
+    wanted = set(request.session_ids) if request.revert else set()
+    return [Row(**row) for row in answer["rows"] if row["state"] in states
+            and (not wanted or wanted & {row["session_id"], row["session_key"]})]
 
 
 async def _chat_actor(runner: Any, event: Any) -> Actor:

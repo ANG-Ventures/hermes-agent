@@ -110,9 +110,13 @@ def active_seconds(request: BatchRequest) -> float:
     values = request.filter("active")
     if not values:
         return DEFAULT_ACTIVE_HOURS * 3600
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", values[-1].lower())
+    return max(map(_window, values))  # any of them: the widest holds the others
+
+
+def _window(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", value.lower())
     if not match or not float(match[1]):
-        raise BatchRefused(f"--where active={values[-1]} is not a time; give hours, or 30m, 6h, 2d")
+        raise BatchRefused(f"--where active={value} is not a time; give hours, or 30m, 6h, 2d")
     return float(match[1]) * _SECONDS[match[2] or "h"]
 
 
