@@ -11,6 +11,7 @@ operator (taking a PR from another card, declaring its base) are checked when th
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -224,6 +225,49 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
         _link_declared(conn, card)
     record_handback(conn, task_id, metadata, run_id=run_id)
     record_authors(conn, run_id)
+
+
+def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source: str, task_id: str):
+    """Record whose PR the branch says it is, then answer from the record. A branch nobody could read leaves none, and
+    an older one does not answer for it."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import HeadOwner, head_owner, read_prs
+
+    if not head_ref:
+        return HeadOwner()
+    key, owner = _key(ref.repo, ref.number), head_owner(head_ref)
+    row = (head_ref, json.dumps(owner.cards), int(owner.operator))
+
+    def stored():
+        with rec._reading(f"{key[0]}#{key[1]}"):
+            return conn.execute("SELECT head_ref, cards, operator FROM pr_branches WHERE repo = ? AND number = ?", key).fetchone()
+
+    def rows() -> None:
+        have = stored()
+        if have is None or tuple(have) != row:
+            conn.execute("INSERT OR REPLACE INTO pr_branches (repo, number, head_ref, cards, operator, source, found_for, "
+                         "seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*key, *row, source, task_id, int(time.time())))
+    # Not the card's own write: the check of its home session waits for that one, which can be many seconds away.
+    check = kb._PENDING_HOME_CHECK.set(None)
+    try:
+        rec.write(conn, "prs", rows)
+    finally:
+        kb._PENDING_HOME_CHECK.reset(check)
+
+    def read() -> HeadOwner:
+        _, cards, operator = stored()
+        return HeadOwner(tuple(json.loads(cards)), bool(operator))
+    return read_prs("{}#{}".format(*key), "head", lambda: owner, read)
+
+
+def record_timeout(conn: sqlite3.Connection, task_id: str, pr: str, run_id: Optional[int]) -> None:
+    """A run was killed after it had pushed its PR: the card has it, also when nobody hands it back."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+
+    def rows() -> None:
+        for ref in extract_pr_refs(pr):
+            _link(conn, task_id, ref, role=IMPLEMENTS, source="branch", run_id=run_id)
+    rec.write(conn, "prs", rows)
 
 
 def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
