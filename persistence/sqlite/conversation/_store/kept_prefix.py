@@ -23,7 +23,9 @@ _NOT_COMPARED = frozenset({"session_id", "role", "content", "tool_call_id", "too
 
 def unchanged_live_prefix(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]]) -> int:
     """How many leading *messages* would write what the leading live rows hold beside their identity: a replacement can
-    change only the reasoning or the text sent to the model, and then its row has to be written."""
+    change only the reasoning or the text sent to the model, and then its row has to be written. The identity ignores
+    spaces around a text, so a replacement that only strips them leaves the row as it is: ``/retry``, the one caller of
+    this mode, passes text that was stripped on load."""
     columns = [(at, name) for at, name in enumerate(_MESSAGE_WRITE_COLUMNS) if name not in _NOT_COMPARED]
     rows = conn.execute(f"SELECT {', '.join(_MESSAGE_WRITE_COLUMNS)} FROM messages WHERE session_id = ? AND active = 1 "
                         "ORDER BY id LIMIT ?", (session_id, len(messages)))

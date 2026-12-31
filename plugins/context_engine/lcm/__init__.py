@@ -324,8 +324,8 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
     delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
     process's per-turn ingest hook. False when *budget_s* ran out before both files were done; it raises, with
     the name of the file, when another writer holds either for longer than ``moved_rows.LOCK_WAIT_S``, when one is
-    damaged, or when another home uses ``lcm.db`` too: *still_deleted* knows only this home's chats, and one of the
-    other's can have the same id. A damaged ``lcm-archive.db`` does not keep the chat in ``lcm.db``. The host then
+    damaged, or when another home that uses the file has a chat of the same id: a row does not say whose it is, so
+    that id stays and the others go. A damaged ``lcm-archive.db`` does not keep the chat in ``lcm.db``. The host then
     calls it again. A chat that *still_deleted* no longer names has come back, and what it stored since stays.
     """
     from .config import LCMConfig
@@ -339,19 +339,11 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
         with moved_rows(store_path) as moved:
             if store_path.exists():
                 return _forget_in_store(store_path, config, hermes_home, moved, session_ids, budget_s, still_deleted)
-            if moved.may_hold_any() and not _is_own(store_path, hermes_home):
-                raise RuntimeError(f"{store_path} is gone and with it the list of the homes that used it, so nothing is "
-                                   "removed from the lcm-archive.db beside it")
             return _forget_moved(moved, session_ids, budget_s, still_deleted)
     finally:  # the folder is this home's own, whatever became of the store
         files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home,
                                              still_deleted=still_deleted)
         logger.info("LCM removed %d payload file(s) of %d deleted session(s)", files, len(session_ids))
-
-
-def _is_own(store_path: Path, hermes_home: str) -> bool:
-    own = Path(hermes_home) / "lcm.db"
-    return store_path.resolve() == own.resolve() and not own.is_symlink()
 
 
 def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_ids, budget_s: float, still_deleted) -> bool:
@@ -370,22 +362,20 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
         conn = engine._store.connection
         assert conn is not None
 
+        held: dict[str, str] = {}
+
         def deleted_here(asked):
-            """Asked under the write lock, which another home's first engine needs before it can store a message."""
-            others = engine._dag.other_homes(conn, store_path, hermes_home)
-            if others == [""]:
-                if not _is_own(store_path, hermes_home):
-                    raise RuntimeError(f"another home may have used {store_path} before Hermes noted who does, and its chats can "
-                                       "have the same ids, so nothing is removed from it. If no other home did, delete the "
-                                       "row with the empty home from its table lcm_homes")
-            elif others := [home for home in others if home]:
-                raise RuntimeError(f"{store_path} is also used by {', '.join(others)}, whose chats can have the same ids, "
-                                   "so nothing is removed from it")
-            return still_deleted(asked)
+            """Without the ids another home has a chat of. Asked under the write lock, which that home's first engine
+            needs before it can store a message."""
+            gone = set(still_deleted(asked))
+            for home in engine._dag.other_homes(conn, store_path, hermes_home):
+                kept = gone - still_deleted(gone, home) if gone else set()
+                held.update(dict.fromkeys(kept, home))
+                gone -= kept
+            return gone
 
         with _temporary_sqlite_busy_timeout([conn], int(LOCK_WAIT_S * 1000)):
             with naming(store_path.name):
-                deleted_here(())
                 if not delete_messages_in_steps(engine, session_ids, budget_s, deleted_here):
                     return False
                 counts = _delete_clean_candidates_atomically(engine, session_ids, moved=moved, still_deleted=deleted_here)
@@ -397,6 +387,9 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
                     engine._dag.trim_deleted_messages(conn)
                 except sqlite3.Error as exc:  # the chats are gone; the next delete trims
                     logger.info("LCM did not trim its list of deleted messages: %s", exc)
+                if theirs := sorted(held.keys() & session_ids):
+                    raise RuntimeError(f"{store_path} is also used by {held[theirs[0]]}, which has a session of the same id "
+                                       f"({', '.join(theirs)}), and a message does not say which home it is of")
             return done
     finally:
         engine.shutdown()

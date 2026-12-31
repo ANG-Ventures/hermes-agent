@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .moved_rows import MovedRows, delete_in_steps, moved_rows
+from .moved_rows import MovedRows, delete_in_steps
 from .sqlite_util import guard_connection
 from .db_bootstrap import (
     ExternalContentFtsSpec,
@@ -207,7 +207,6 @@ class SummaryDAG:
         configure_connection(conn)
         if opening.known and not index_wants_a_look(conn, index):
             return
-        self._create_homes(conn)
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS summary_nodes (
                 node_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,6 +237,9 @@ class SummaryDAG:
             CREATE TABLE IF NOT EXISTS lcm_deleted_messages (store_id INTEGER PRIMARY KEY);
             -- The deleted chats that still have a node here, because it also covers a living chat.
             CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
+            -- The homes whose engines opened this file, and under which path.
+            CREATE TABLE IF NOT EXISTS lcm_homes (
+                home TEXT NOT NULL, store_path TEXT NOT NULL, PRIMARY KEY (home, store_path)) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
@@ -250,23 +252,6 @@ class SummaryDAG:
         conn.commit()
         opening.finish(index, repair)
         ensure_lcm_file_permissions(self.db_path)
-
-    def _create_homes(self, conn: sqlite3.Connection) -> None:
-        """``lcm_homes``: the homes whose engines opened this file, and under which path. An empty home: the file, or the
-        archive beside it, held messages before homes were noted, so whose they are is not known. One write does both,
-        because an existing table is taken to say it all."""
-        there = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
-        if conn.execute(there, ("lcm_homes",)).fetchone():
-            return
-        with conn, moved_rows(self.db_path) as moved:
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute(there, ("lcm_homes",)).fetchone():  # another process was first
-                return
-            conn.execute("CREATE TABLE lcm_homes (home TEXT NOT NULL, store_path TEXT NOT NULL, "
-                         "PRIMARY KEY (home, store_path)) WITHOUT ROWID")
-            holds = conn.execute(there, ("messages",)).fetchone() and conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
-            if holds or moved.may_hold_any():
-                conn.execute("INSERT INTO lcm_homes(home, store_path) VALUES('', ?)", (os.path.realpath(self.db_path),))
 
     def _ensure_source_window_columns(self) -> None:
         columns = {
@@ -309,17 +294,14 @@ class SummaryDAG:
 
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
-        """The other homes that use the file, "" for one that may have before homes were noted. A file that two homes used
-        is still theirs where it was moved or copied to; one that a single home used is not, else no copied home could
-        delete anything."""
-        path, home = os.path.realpath(db_path), os.path.realpath(hermes_home)
+        """The other homes that use the file. One that two homes used is still theirs where it was moved or copied to; one
+        that a single home used is not. A home that was renamed is itself, also while a link has its old name."""
+        path = os.path.realpath(db_path)
         homes_at: dict[str, set[str]] = {}
         for noted, at in conn.execute("SELECT home, store_path FROM lcm_homes"):
             homes_at.setdefault(at, set()).add(noted)
-        others: set[str] = set()
-        for at, homes in homes_at.items():
-            others |= homes if at == path or len(homes - {""}) > 1 else homes & {""}
-        return sorted(others - {home})
+        others = {os.path.realpath(home) for at, homes in homes_at.items() if at == path or len(homes) > 1 for home in homes}
+        return sorted(others - {os.path.realpath(hermes_home)})
 
     # -- Write --------------------------------------------------------------
 

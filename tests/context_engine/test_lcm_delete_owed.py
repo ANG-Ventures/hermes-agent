@@ -596,14 +596,21 @@ def test_an_export_deletes_no_other_chat_when_its_own_goes_meanwhile(chats, caps
     assert chats.store.sessions.get("proj-2") is not None and chats.rows("proj-2") == 1
 
 
+def _with_chat(home, *session_ids):
+    home.mkdir(exist_ok=True)
+    with open_persistence(profile_scope(home=home)) as store:
+        for session_id in session_ids:
+            store.sessions.create(NewSession(session_id=session_id, source="cli"))
+
+
 @pytest.fixture
 def other_home(chats, monkeypatch, tmp_path):
-    """Opens an engine of a second home on the ``lcm.db`` the first one uses."""
+    """Opens an engine of a second home, which has a chat ``a`` too, on the ``lcm.db`` the first one uses."""
     engines = []
 
     def start(path=None):
         home = tmp_path / "other"
-        home.mkdir(exist_ok=True)
+        _with_chat(home, "a")
         engines.append(LCMEngine(config=LCMConfig(database_path=str(path or chats.home / "lcm.db")), hermes_home=str(home)))
         return lambda *texts: [engines[-1]._store.append("a", {"role": "user", "content": text}, source="cli") for text in texts]
     yield start
@@ -613,7 +620,7 @@ def other_home(chats, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("settled", [True, False])
 @pytest.mark.parametrize("elsewhere", [True, False])  # LCM_DATABASE_PATH in both homes, or the first one's own lcm.db
-def test_a_delete_leaves_a_store_alone_that_another_home_uses_too(
+def test_a_delete_leaves_the_chat_another_home_has_and_takes_its_own(
         chats, capsys, monkeypatch, tmp_path, other_home, settled, elsewhere):
     path = tmp_path / "shared.db" if elsewhere else chats.home / "lcm.db"
     if elsewhere:
@@ -630,9 +637,8 @@ def test_a_delete_leaves_a_store_alone_that_another_home_uses_too(
 
     assert not _type_delete(chats, "q")
 
-    assert chats.rows("a") == 3 and chats.rows("q") == 1
-    assert f"{path} is also used by {tmp_path / 'other'}" in capsys.readouterr().out
-    assert "q" in chats.store.maintenance.context_forget_due()
+    assert chats.rows("a") == 3 and chats.rows("q") == 0
+    assert (f"{path} is also used by {tmp_path / 'other'}" in capsys.readouterr().out) != settled  # "a" is still owed then
     if elsewhere:
         chats.engine.shutdown()
 
@@ -647,6 +653,66 @@ def test_a_home_that_starts_to_use_the_store_during_a_delete_keeps_its_messages(
     monkeypatch.setattr(dag, "delete_messages_in_steps", after_the_other_started)
     chats.delete("a")
     assert chats.rows("a") == 2 and "is also used by" in chats.text_left()
+
+
+def test_all_of_a_chat_that_two_homes_have_stays_until_the_other_deletes_it_too(chats, tmp_path, other_home):
+    """In no write of the delete: not in the steps, not in the last one, not in lcm-archive.db."""
+    chats.say("a", "moved")
+    chats.move("a")
+    chats.summarize("a", "of a", chats.say("a", "the walrus"))
+    other_home()("the heron")
+    chats.say("own", "x")
+    chats.delete("a", "own")
+    assert chats.rows("a") == 2 and chats.summaries() == {"of a"} and chats.moved() == {"a": ["moved"]}
+    assert chats.rows("own") == 0 and "(a)" in chats.text_left()
+    with open_persistence(profile_scope(home=tmp_path / "other")) as store:
+        store.sessions.delete("a", media_root=str(tmp_path / "media"))
+    housekeeping_settled_results()
+    assert chats.rows("a") == 0 and chats.summaries() == set() and chats.moved() == {} and chats.text_left() is None
+
+
+@pytest.mark.parametrize("asked", [3, 4])  # by the last write of lcm.db, before the lock and under it; the messages are out
+def test_a_home_that_gets_the_chat_late_keeps_what_is_left_of_it(chats, monkeypatch, tmp_path, other_home, asked):
+    chats.say("a", "moved")
+    chats.move("a")
+    chats.summarize("a", "of a", chats.say("a", "the walrus"))
+    other_home()
+    calls, chats_of = [], session_retention._chats_of
+
+    def late(home, session_ids):
+        calls.append(home)
+        return chats_of(home, session_ids) if len(calls) >= asked else set()
+    monkeypatch.setattr(session_retention, "_chats_of", late)
+    chats.delete("a")
+    assert len(calls) > asked - 1 and chats.moved() == {"a": ["moved"]}
+
+
+def test_a_chat_stays_while_the_other_homes_chats_cannot_be_read(chats, tmp_path, other_home):
+    chats.say("a", "the walrus")
+    other_home()
+    for file in (tmp_path / "other").glob("state.db*"):
+        file.unlink()
+    (tmp_path / "other/state.db").write_bytes(b"no database" * 1000)
+    chats.delete("a")
+    assert chats.rows("a") == 1 and f"the chats of {tmp_path / 'other'}" in chats.text_left()
+
+
+def _embedded(engine, store_ids):
+    from plugins.context_engine.lcm.vector_store import VectorStore
+    conn = engine._store.connection
+    VectorStore(engine._store.db_path).ensure_chunk_schema()
+    conn.executemany("INSERT INTO lcm_chunk_meta(chunk_id, identity_hash, store_id, chunk_index, char_start, char_end, token_estimate, "
+                     "embedded_at, archived) VALUES(?, 'x', ?, 0, 0, 1, 1, 1.0, 0)", [(f"c{i}", i) for i in store_ids])
+    conn.commit()
+
+
+def test_the_search_chunks_of_a_deleted_chat_are_retired(chats, monkeypatch):
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "true")
+    gone, kept = chats.say("gone", "the walrus", "again"), chats.say("kept", "the heron")
+    _embedded(chats.engine, gone + kept)
+    chats.delete("gone")
+    assert dict(chats.engine._store.connection.execute("SELECT store_id, archived FROM lcm_chunk_meta")) == {
+        **dict.fromkeys(gone, 1), **dict.fromkeys(kept, 0)}
 
 
 def test_the_store_of_a_copied_home_is_the_copys_own(chats, tmp_path):
@@ -807,24 +873,6 @@ def _as_before_homes_were_noted(home):
         conn.commit()
 
 
-def test_a_file_an_older_release_may_have_shared_is_left_alone(chats, tmp_path, monkeypatch):
-    shared = tmp_path / "shared.db"
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(shared))
-    other = LCMEngine(config=LCMConfig(database_path=str(shared)), hermes_home=str(tmp_path / "other"))
-    other._store.append("a", {"role": "user", "content": "of the other home"}, source="cli")
-    other.shutdown()
-    _as_before_homes_were_noted(shared)
-    forget = lambda: lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
-    for _again in range(2):
-        with pytest.raises(RuntimeError, match="another home may have used"):
-            forget()
-    with closing(sqlite3.connect(shared)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone() == (1,)
-        conn.execute("DELETE FROM lcm_homes WHERE home = ''")
-        conn.commit()
-    assert forget()
-
-
 def _external(path, *homes):
     """A file outside every home, which *homes* used one after the other for their own chat ``a``."""
     for home in homes:
@@ -839,92 +887,52 @@ def _messages(path, table="messages"):
         return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
-def test_an_opening_that_dies_between_the_list_of_homes_and_its_mark_leaves_neither(chats, tmp_path, monkeypatch):
-    shared = tmp_path / "shared.db"
-    _external(shared, tmp_path / "other")
-    _as_before_homes_were_noted(shared)
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(shared))
-    connect = sqlite3.connect
+@pytest.mark.parametrize("setup", ["an external file of an older release", "a link to another disk", "a renamed home",
+                                   "a renamed home with a link at the old name", "a second home without the chat"])
+def test_a_home_that_alone_has_the_chat_clears_it_wherever_its_file_is(chats, tmp_path, monkeypatch, setup):
+    chats.engine.shutdown()
+    path, other = tmp_path / "disk" / "lcm.db", tmp_path / "other"
+    path.parent.mkdir()
+    if setup == "a link to another disk":
+        for file in chats.home.glob("lcm.db*"):
+            file.unlink()
+        (chats.home / "lcm.db").symlink_to(path)
+    else:
+        monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
+    if setup.startswith("a renamed home"):
+        _external(path, other)
+        if "link" in setup:
+            other.symlink_to(chats.home)
+    elif "second home" in setup:
+        _with_chat(other, "b")
+        _external(path, other, chats.home)
+    else:
+        _external(path, chats.home)
+        _as_before_homes_were_noted(path)
+    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
+    chats.delete("a")
+    assert _messages(path) == 0 and chats.text_left() is None
 
-    class Dies(sqlite3.Connection):
-        def execute(self, sql, *args):
-            if "INTO lcm_homes" in sql:
-                raise KeyboardInterrupt
-            return super().execute(sql, *args)
-    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
-        patched.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "factory": Dies}))
-        SummaryDAG(shared)
-    with pytest.raises(RuntimeError, match="another home may have used"):
-        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
-    assert _messages(shared) == 1
 
-
-@pytest.mark.parametrize("known", [True, False])
-def test_a_shared_file_is_still_shared_where_it_was_moved_to(chats, tmp_path, monkeypatch, known):
-    shared, moved = tmp_path / "shared.db", tmp_path / "moved.db"
-    _external(shared, chats.home, tmp_path / "other")
-    if not known:
-        _as_before_homes_were_noted(shared)
-        SummaryDAG(shared).close()
+@pytest.mark.parametrize("both", [True, False])
+def test_a_shared_file_is_still_shared_where_it_was_moved_to(chats, tmp_path, monkeypatch, both):
+    shared, moved, other = tmp_path / "shared.db", tmp_path / "moved.db", tmp_path / "other"
+    _external(shared, chats.home, other)
+    _with_chat(other, "a" if both else "b")
     shared.rename(moved)
     monkeypatch.setenv("LCM_DATABASE_PATH", str(moved))
-    with pytest.raises(RuntimeError, match=f"also used by {tmp_path / 'other'}" if known else "another home may have used"):
-        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
-    assert _messages(moved) == 2
-
-
-def test_the_copy_of_a_home_with_a_file_of_an_older_release_is_the_copys_own(chats, tmp_path):
-    chats.say("a", "the walrus")
-    _as_before_homes_were_noted(chats.home / "lcm.db")
-    LCMEngine(config=LCMConfig(), hermes_home=str(chats.home)).shutdown()  # notes the empty home and its own
-    chats.engine._store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    (copy := tmp_path / "copy").mkdir()
-    (copy / "lcm.db").write_bytes((chats.home / "lcm.db").read_bytes())
-    assert lcm.forget_sessions(["a"], str(copy), 10, set) and _messages(copy / "lcm.db") == 0
-
-
-@pytest.mark.parametrize("store_left", [True, False])
-def test_an_older_file_whose_messages_were_all_moved_is_left_alone(chats, tmp_path, monkeypatch, store_left):
-    (folder := tmp_path / "elsewhere").mkdir()
-    _external(folder / "lcm.db", tmp_path / "other")
-    with closing(sqlite3.connect(folder / "lcm-archive.db")) as archive:
-        archive.execute("ATTACH ? AS live", (str(folder / "lcm.db"),))
-        archive.execute("CREATE TABLE archived_messages AS SELECT * FROM live.messages")
-        archive.execute("DELETE FROM live.messages")
-        archive.commit()
-    _as_before_homes_were_noted(folder / "lcm.db")
-    if not store_left:
-        for file in folder.glob("lcm.db*"):
-            file.unlink()
-    monkeypatch.setenv("LCM_DATABASE_PATH", str(folder / "lcm.db"))
-    with pytest.raises(RuntimeError, match="another home may have used" if store_left else "is gone"):
-        lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
-    assert _messages(folder / "lcm-archive.db", "archived_messages") == 1
-
-
-def test_a_homes_own_file_of_an_older_release_is_cleared_as_before(chats):
-    chats.say("a", "the walrus")
-    _as_before_homes_were_noted(chats.home / "lcm.db")
-    assert lcm.forget_sessions(["a"], str(chats.home), 2.0, set) and chats.rows("a") == 0
-
-
-def test_a_link_to_a_file_of_an_older_release_is_left_alone(chats, tmp_path):
-    chats.say("a", "the walrus")
-    _as_before_homes_were_noted(chats.home / "lcm.db")
-    (tmp_path / "other").mkdir()
-    (tmp_path / "other/lcm.db").symlink_to(chats.home / "lcm.db")
-    with pytest.raises(RuntimeError, match="another home may have used"):
-        lcm.forget_sessions(["a"], str(tmp_path / "other"), 2.0, set)
-    assert chats.rows("a") == 1
+    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
+    chats.delete("a")
+    assert _messages(moved) == (2 if both else 0) and (chats.text_left() is not None) == both
 
 
 def test_a_home_that_only_deletes_does_not_count_as_a_user_of_the_file(chats, tmp_path):
     chats.say("a", "the walrus")
-    (tmp_path / "other").mkdir()
+    _with_chat(tmp_path / "other", "a")
     (tmp_path / "other/lcm.db").symlink_to(chats.home / "lcm.db")
-    with pytest.raises(RuntimeError, match="is also used by"):
-        lcm.forget_sessions(["a"], str(tmp_path / "other"), 2.0, set)
-    assert lcm.forget_sessions(["a"], str(chats.home), 2.0, set) and chats.rows("a") == 0
+    lcm.forget_sessions(["q"], str(tmp_path / "other"), 2.0, lambda ids, home=None: set(ids))
+    chats.delete("a")
+    assert chats.rows("a") == 0
 
 
 def test_a_home_whose_note_failed_is_noted_at_the_next_start(chats, tmp_path, monkeypatch):

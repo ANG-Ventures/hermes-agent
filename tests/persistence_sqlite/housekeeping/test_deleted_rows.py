@@ -9,6 +9,7 @@ import textwrap
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -581,6 +582,45 @@ def test_no_chat_can_take_the_id_while_its_files_go(store, tmp_path, monkeypatch
     assert refused == [True]
 
 
+def test_other_writers_get_in_while_the_snapshots_of_a_chat_are_read_and_removed(lcm_home, monkeypatch):
+    import session_retention
+    folder, writes = lcm_home / "spawn-trees/gone", []
+    for n in range(250):
+        (folder / f"{n}.json").write_text(json.dumps({"session_id": "gone"}))
+    (folder / "z.json").write_text(json.dumps({"session_id": "kept"}))
+    with open_persistence(profile_scope(home=lcm_home)) as store, \
+            closing(sqlite3.connect(lcm_home / "state.db", timeout=0, isolation_level=None)) as other:
+        def read(text):
+            other.execute("BEGIN IMMEDIATE")  # raises when the delete holds the lock
+            other.execute("ROLLBACK")
+            return json.loads(text)
+        removing = session_retention._unlink_snapshots
+        with monkeypatch.context() as patched:
+            patched.setattr(session_retention, "json", SimpleNamespace(loads=read, dumps=json.dumps))
+            patched.setattr(session_retention, "_unlink_snapshots",
+                            lambda folder, files, gone: writes.append(len(files)) or removing(folder, files, gone))
+            _by_id(store, lcm_home)
+        assert store.maintenance.owed_deletes() == ()
+    assert sum(writes) == 252 and max(writes) <= 100 and [file.name for file in folder.iterdir()] == ["z.json"]
+
+
+def test_a_snapshot_stays_when_the_id_is_used_again_after_it_was_read(lcm_home, monkeypatch):
+    import session_retention
+    unread = [True]
+    with open_persistence(profile_scope(home=lcm_home)) as store:
+        ids = store.sessions.delete("gone", media_root=str(lcm_home / "media"))
+        store.maintenance.drop_deleted_rows(budget_s=10)
+
+        def read(text):
+            if unread:
+                unread.clear()
+                _use_again(store, lcm_home)
+            return json.loads(text)
+        monkeypatch.setattr(session_retention, "json", SimpleNamespace(loads=read, dumps=json.dumps))
+        session_retention._remove_spawn_trees(store, lcm_home, ids)
+    assert (lcm_home / "spawn-trees/gone/new.json").exists() and (lcm_home / "spawn-trees/gone/a.json").exists()
+
+
 def test_files_that_could_not_go_keep_the_delete_owed(lcm_home, monkeypatch):
     import session_retention
     with open_persistence(profile_scope(home=lcm_home)) as store:
@@ -681,50 +721,57 @@ def _recovered(home):
         return verified, dict(conn.execute("SELECT id, (SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id) FROM sessions s"))
 
 
-def test_a_deleted_chat_stays_gone_when_its_mark_cannot_be_read(store, tmp_path):
+def _warned(verified):
+    return any("may be one you deleted" in warning for warning in verified["warnings"])
+
+
+ASIDE = "delete.aside.v1:"
+
+
+@pytest.mark.parametrize("damaged", [("sessions",), ("sessions", "state_meta"), ("state_meta",), ()])
+def test_a_session_named_like_rows_set_aside_is_recovered_whole(store, tmp_path, damaged):
+    names = (ASIDE + "project", ASIDE + "0" * 32)  # the second has the very form of a generated id
+    for name in names:
+        _chat(store, name, "heron")
+    store.close()
+    _damage(tmp_path / "state.db", *damaged)
+    verified, sessions = _recovered(tmp_path)
+    assert sessions == {"kept": 12, **dict.fromkeys(names, 12)}
+    assert _warned(verified) == (len(damaged) == 2)
+
+
+def test_rows_set_aside_and_deleted_chats_stay_gone_when_only_the_sessions_are_damaged(store, tmp_path):
     _chat(store, "gone", "heron")
     _delete(store, tmp_path)
+    tenth = store.messages.active_message_ids("kept")[9]
+    raw_holder(store)._execute_write(lambda conn: deleted_rows.set_rows_aside(conn, "kept", from_id=tenth), foreign_keys=False)
     store.close()
-    _damage(tmp_path / "state.db", "state_meta")
-    verified, sessions = _recovered(tmp_path)
-    assert sessions == {"kept": 12} and verified["loss_detected"]  # of state_meta itself
-    _assert_whole(tmp_path / "out")
+    _damage(tmp_path / "state.db", "sessions")
+    assert _recovered(tmp_path)[1] == {"kept": 9}
 
 
-def test_a_chat_rebuilt_without_the_marks_and_the_sessions_is_named_as_maybe_deleted(store, tmp_path):
-    store.messages.clear_transcript("kept")
-    _chat(store, "lost", "heron")
-    tenth = store.messages.active_message_ids("lost")[9]
-    raw_holder(store)._execute_write(lambda conn: deleted_rows.set_rows_aside(conn, "lost", from_id=tenth), foreign_keys=False)
-    store.close()
-    _damage(tmp_path / "state.db", "state_meta", "sessions")
-    verified, sessions = _recovered(tmp_path)
-    assert sessions == {"lost": 9}  # the rows set aside are no chat, whatever else is lost
-    assert any("may be one you deleted" in warning for warning in verified["warnings"])
-
-
-def test_a_deleted_chat_stays_gone_when_the_definition_of_the_marks_table_is_lost(store, tmp_path):
-    _chat(store, "gone", "heron")
-    _delete(store, tmp_path)
-    store.close()
-    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+def _unreadable_definition(path):
+    with closing(sqlite3.connect(path)) as conn:
         conn.execute("PRAGMA writable_schema=ON")
         conn.execute("UPDATE sqlite_master SET sql='CREATE TABLE state_meta (' WHERE type='table' AND name='state_meta'")
         conn.commit()
-    verified, sessions = _recovered(tmp_path)
-    assert sessions == {"kept": 12} and verified["loss_detected"]
 
 
-@pytest.mark.parametrize("partial", [True, False])
-def test_a_session_named_like_rows_set_aside_is_recovered_whole(store, tmp_path, partial):
-    from persistence.sqlite.admin._recovery import recover_session_database
-    _chat(store, "delete.aside.v1:project", "heron")
+@pytest.mark.parametrize("damage", [lambda path: _damage(path, "state_meta"), _unreadable_definition])
+@pytest.mark.parametrize("deleted", [True, False])
+def test_messages_without_a_session_are_kept_and_named_when_the_marks_cannot_be_read(store, tmp_path, damage, deleted):
+    """A chat whose own row was lost looks the same as a deleted one then, and its messages are the only copy."""
+    _chat(store, "gone", "heron")
+    if deleted:
+        _delete(store, tmp_path)
     store.close()
-    (out := tmp_path / "out").mkdir()
-    recover_session_database(tmp_path / "state.db", out / "state.db", allow_partial=partial)
-    with closing(sqlite3.connect(out / "state.db")) as conn:
-        assert dict(conn.execute("SELECT session_id, COUNT(*) FROM messages GROUP BY 1")) == {
-            "kept": 12, "delete.aside.v1:project": 12}
+    if not deleted:
+        with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
+            conn.execute("DELETE FROM sessions WHERE id='gone'")
+            conn.commit()
+    damage(tmp_path / "state.db")
+    verified, sessions = _recovered(tmp_path)
+    assert sessions == {"kept": 12, "gone": 12} and verified["loss_detected"] and _warned(verified)
 
 
 READER = """
