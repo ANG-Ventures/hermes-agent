@@ -10,6 +10,7 @@ One that is incomplete says that too (``archive_comment``), and ``hermes import 
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,9 @@ from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES
 
 _KEY = "left_out_on_request"
+# In an undo point: the profiles the agent had and those introduced by this transfer. It tells an undo point from any
+# other archive, so a plain restore does not write it into a home and a backup of a home that has one leaves it out.
+UNDO_MANIFEST = ".keep-host-profiles.json"
 # One store in two files: a snapshot with jobs.json alone would clear the live rows of the other at restore.
 _CRON_PAIR = frozenset({"cron/jobs.json", "cron/runtime_state.db"})
 
@@ -79,6 +83,14 @@ def incomplete_mark(comment: bytes) -> str:
     """The line :func:`archive_comment` marked an incomplete archive with; ``""`` for any other."""
     line = comment.partition(b"\n")[0].decode("utf-8", "replace")
     return line if line.startswith(_INCOMPLETE) else ""
+
+
+def refuse_incomplete(args: Any, comment: bytes) -> None:
+    """End ``hermes import --keep-host`` of an archive marked incomplete, before anything is read or written."""
+    if getattr(args, "keep_host", False) and (mark := incomplete_mark(comment)):
+        print(f"\nImport refused; no files restored: {mark} when it was made, and --keep-host removes what a backup does "
+              "not have. Make the backup again (it names each file it could not add), or import without --keep-host")
+        sys.exit(1)
 
 
 def print_left_out(record: bytes, limit: int | None = 10) -> None:

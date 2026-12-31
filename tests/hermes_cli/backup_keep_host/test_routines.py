@@ -401,8 +401,9 @@ def test_a_paused_backup_refuses_to_drop_a_clear_its_retired_json_needs(homes, m
 
 def _refused(monkeypatch, capsys, home: Path, archive: Path, **flags) -> str:
     """The import stopped before its first write; what it printed."""
-    def files() -> dict[str, str]:  # a reader maps SQLite's shared-memory file
-        return {rel: digest for rel, digest in _tree(home).items() if not rel.endswith("-shm")}
+    def files() -> dict[str, str]:  # a reader maps SQLite's shared-memory file and may leave an empty log
+        return {rel: digest for rel, digest in _tree(home).items() if not rel.endswith("-shm")
+                and not (rel.endswith("-wal") and not (home / rel).stat().st_size)}
 
     before = files()
     capsys.readouterr()
@@ -438,6 +439,7 @@ def test_an_incomplete_paused_backup_does_not_empty_the_job_list_here(homes, mon
     out = _refused(monkeypatch, capsys, dst, archive, routines_paused=True)
 
     assert ("Incomplete backup: 1 file(s)" if marked else "has no cron/jobs.json") in out
+    assert ("Checking archive integrity" in out) is not marked  # the mark is enough: no member is read
     assert {name: job["state"] for name, job in _jobs(dst).items()} == {"Mine": "scheduled"}
     # Without --keep-host nothing is removed: the rest of such an archive can still be restored, and says so.
     _import(monkeypatch, dst, archive)
@@ -535,3 +537,75 @@ def test_an_import_job_whose_definition_is_only_in_git_says_how_to_get_it_back(h
     (dst / "cron/jobs.json").write_text(json.dumps(doc))
     assert cron_jobs.clear_retired_job(gone, by="ace", why="needed")
     assert {job["name"] for job in cron_jobs.load_jobs()} == {"Kept", "Gone"}
+
+
+def test_a_backup_of_a_home_an_undo_point_was_restored_into_is_no_undo_point(homes, monkeypatch, capsys):
+    """Its list of profiles exempts an undo point from the refusal, so it must not reach another backup."""
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+    (dst / "cron/jobs.json").unlink(missing_ok=True)
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True)
+    third = tmp / "third"
+    third.mkdir()
+    _import(monkeypatch, third, _undo_point(dst))
+    assert not (third / ".keep-host-profiles.json").exists()
+    _write(third, ".keep-host-profiles.json", "[]")  # where an older release restored it
+    _write(third, "skills/x/.keep-host-profiles.json", "mine")
+    archive = _backup(monkeypatch, third, tmp / "third.zip")
+    with zipfile.ZipFile(archive) as zf:
+        assert [n for n in zf.namelist() if "keep-host" in n] == ["skills/x/.keep-host-profiles.json"]
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.create_job("Check.", "every 1h", name="Mine")
+
+    assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)
+
+
+@pytest.mark.parametrize("keep_host", [False, True])
+def test_a_restore_keeps_the_run_history_only_the_runtime_mirror_has(homes, monkeypatch, keep_host):
+    """The mirror itself stays out: it names jobs that are not in the job list, which a load here would refuse."""
+    from cron import jobs as cron_jobs
+    from cron import runtime_state
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    _records_on(monkeypatch, src, dst)
+    monkeypatch.setenv("HERMES_HOME", str(src))
+    jid = cron_jobs.create_job("Check.", "every 1h", name="Ran")["id"]
+    cron_jobs.mark_job_run(jid, True)
+    cron_jobs.maybe_flush_runtime_mirror(force=True)
+    ran = cron_jobs.get_job(jid)
+    runtime_state.drop_database(src / "cron")
+    mirror = src / "cron/jobs.runtime.json"
+    listed = json.loads(mirror.read_text())
+    listed["jobs"].append({**listed["jobs"][0], "id": "elsewhere"})
+    mirror.write_text(json.dumps(listed))
+    _write(src, "skills/x/jobs.runtime.json", "mine")
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    with zipfile.ZipFile(archive) as zf:
+        assert "cron/jobs.runtime.json" in zf.namelist() and "cron/runtime_state.db" not in zf.namelist()
+
+    _import(monkeypatch, dst, archive, keep_host=keep_host, routines_paused=keep_host)
+
+    here = dst / "cron/jobs.runtime.json"  # written by the store here, if at all
+    assert not here.exists() or "elsewhere" not in here.read_text()
+    assert (dst / "skills/x/jobs.runtime.json").read_text() == "mine"
+    [job] = _jobs(dst).values()
+    assert ran["last_run_at"] and ran["repeat"]["completed"] == 1
+    assert (job["last_run_at"], job["last_status"], job["repeat"]) == (ran["last_run_at"], "ok", ran["repeat"])
+    assert job["state"] == ("paused" if keep_host else "scheduled")
+
+
+def test_the_refusal_leaves_an_older_cron_database_as_it_is(homes, monkeypatch, capsys):
+    from cron import jobs as cron_jobs
+    from cron import runtime_state
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.mark_job_run(cron_jobs.create_job("Check.", "every 1h", name="Mine")["id"], True)
+    runtime_state.release_anchor(dst / "cron")
+    with contextlib.closing(sqlite3.connect(dst / "cron/runtime_state.db")) as conn:
+        conn.execute("DROP TABLE job_retired")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    assert "has no cron/jobs.json" in _refused(monkeypatch, capsys, dst, archive)

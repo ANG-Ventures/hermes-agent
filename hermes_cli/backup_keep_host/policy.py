@@ -37,8 +37,8 @@ included), under the same ``exclusive_maintenance`` reservation, so nothing here
   part. Kept: databases (restored page by page, never unlinked under a live reader), logs and the
   host's runtime records. A profile only the destination has is left exactly as it is, except on
   an undo: the undo point lists the profiles the agent had, and one the transfer brought is removed.
-* So nothing is written when the archive is marked incomplete, or lacks the ``cron/jobs.json`` of a home
-  that has jobs here (an incomplete one of an older release has no mark). An undo point is exempt from the
+* So nothing is written when the archive is marked incomplete (``refuse_incomplete``), or lacks the
+  ``cron/jobs.json`` of a home that has jobs here (an incomplete one of an older release has no mark). An undo point is exempt from the
   second: the agent it holds had no jobs.
 
 The undo point is a full ``hermes backup`` of the destination (memory-provider files outside the
@@ -92,7 +92,7 @@ from hermes_cli.backup_keep_host.undo import (
 
 import hermes_yaml as yaml
 from cron import jobs as cron_jobs
-from cron import store_pair
+from cron import runtime_state, store_pair
 from gateway import control_socket
 from gateway.runtime_ownership import OwnershipConflict
 from hermes_cli import profiles, profiles_remove, service_manager
@@ -104,7 +104,6 @@ from hermes_cli.backup import (
     _iter_backup_files,
     _prune_prefixed_zips,
 )
-from hermes_cli.backup_leave_out import incomplete_mark
 from hermes_cli.backup_restore import (
     _auth_restore_target,
     _before_member_publish,
@@ -777,7 +776,10 @@ def _has_jobs(home: Path) -> bool:
     """Whether the cron store of *home* has a job, by a read that changes nothing. One that cannot be read may have."""
     with cron_jobs.use_cron_store(home):
         try:
-            jobs = cron_jobs._effective_disk_jobs(cron_jobs._peek_jobs_unlocked())
+            jobs = cron_jobs._peek_jobs_unlocked()
+            with runtime_state.reading(home / store_pair.CRON_DIR) as conn:  # never brings an older schema up in place
+                if conn and jobs is not None:
+                    jobs = runtime_state.effective_jobs(jobs, runtime_state.read_records(conn, isolate=True))[0]
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             return True
     return jobs is None or bool(jobs)
@@ -899,9 +901,6 @@ def keep_host_import(args, zf: zipfile.ZipFile, members: list[str], prefix: str,
             raise KeepHostRefused("--routines-paused needs --keep-host")
         yield None
         return
-    if mark := incomplete_mark(zf.comment):
-        raise KeepHostRefused(f"{mark} when it was made, and --keep-host removes what a backup does not have. Make the "
-                              "backup again (it names each file it could not add), or import without --keep-host")
     policy = KeepHostImport(root, members, prefix, Path(args.zipfile).expanduser(), external, zf,
                             messaging_off=getattr(args, "messaging_off", False),
                             routines_paused=getattr(args, "routines_paused", False))
