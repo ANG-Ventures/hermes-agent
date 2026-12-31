@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fabric.contracts import wire
+from persistence import Conflict
 from persistence.core.admin import AdminUnsupported, SessionCopyUnprepared
 from persistence_assembly import open_profile_repair, profile_scope
 
@@ -240,10 +241,11 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
     if isinstance(admin, AdminUnsupported):
         raise ValueError(f"{home}: the {admin.backend_kind} store takes no moved session")
     with home_lock(home, pulls=True):
-        if session_id not in _read(home, PULLING_FILE) and (
+        resumed = session_id in _read(home, PULLING_FILE)
+        if not resumed and (
                 _unpushed(home, admin, session_id) or acked_at_read not in (None, _acked(home, session_id))):
             raise UnpushedRows(f"{home} holds rows of {session_id} that its sync loop had not sent when the copy was read")
-        if replaces is not None and session_id not in _read(home, PULLING_FILE):
+        if replaces is not None and not resumed:
             beside = _beside(home, admin, copy)
             if beside:
                 replaces(beside)
@@ -252,6 +254,14 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
         payload = {name: value for name, value in copy.items() if name not in ("position", "lcm", "filed")}
         payload.update(session=wire.row_from_wire(copy["session"]), messages=messages,
                        usage=[wire.row_from_wire(row) for row in copy.get("usage") or ()])
+
+        def put() -> None:
+            try:
+                admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+            except Conflict as exc:  # the session was written to here while the copy went in, and nothing was replaced
+                if not resumed:  # the loop may send what was written: the next pull asks for it again
+                    _note(home, session_id, None, PULLING_FILE)
+                raise UnpushedRows(f"{home}: {session_id} was written to while its copy was imported") from exc
         if tree is not None or (home / "lcm.db").exists():
             from plugins.context_engine.lcm.session_move import (
                 import_session_tree, make_store, renumber_live_summaries)
@@ -260,14 +270,14 @@ def pull_session(home: Path, copy: Mapping[str, Any], *, profile_name: str, epoc
 
             def rows(numbers: dict[int, int]) -> None:
                 payload["messages"] = renumber_live_summaries(messages, numbers)
-                admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+                put()
             # A copy with no tree still takes the place of one an earlier stay left here. The tree is committed after
             # the rows are: rows the store refuses leave the old rows with the tree their headings name.
             tree = tree or {"messages": [], "nodes": [], "lifecycle": None, "files": {}}
             import_session_tree(home / "lcm.db", home / "lcm-large-outputs", {"session_id": session_id, **tree},
                                 then=rows)
         else:
-            admin.import_moved_session(payload, profile_name=profile_name, replace=True)
+            put()
         # After the rows: until it is there the loop holds the session back.
         _note(home, session_id, position, keep=KEEP_PULLED)
         if epoch is not None:

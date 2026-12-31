@@ -777,6 +777,24 @@ def test_a_pull_that_dies_pushes_nothing_over_the_copy_and_the_next_start_pulls_
         there.backend.close()
 
 
+def test_a_row_written_here_while_the_copy_goes_in_is_sent_before_the_pull_replaces_anything(rig, monkeypatch):
+    """The store refuses the import, and the pull is not one that died: its rows here are this computer's, unsent."""
+    from persistence.sqlite.admin import moved_import
+    _begin(rig)
+    rig.source.pulling = lambda sid: pull_module.pulling(rig.host.home, sid)
+    rig.run(5)
+    monkeypatch.setattr(moved_import, "STEP_S", 0)
+    with monkeypatch.context() as patched:
+        late = iter([said("user", "written meanwhile")])
+        patched.setattr(moved_import.time, "sleep", lambda _s: seed_messages(rig.host.store, SID, *late))
+        with pytest.raises(UnpushedRows):
+            arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0)
+    assert rig.host.rows()[-1]["content"] == "written meanwhile" and not pull_module.pulling(rig.host.home, SID)
+    rig.run(20)
+    assert arrive(rig.host.home, SID, 3, lambda _sid: _pulled_copy(rig), profile_name="default", wait_s=0) is True
+    assert rig.host.rows()[-1]["content"] == "written meanwhile"
+
+
 def test_a_pull_that_dies_while_this_computers_older_grant_is_in_force_pushes_nothing(rig, monkeypatch):
     """07194fd6bbdd: a returning computer keeps the grant it held last published until ``arrive`` returns. The copy
     is still of that epoch here, so the receiver would apply the half-pulled rows under it."""
