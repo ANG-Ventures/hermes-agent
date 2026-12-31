@@ -2101,10 +2101,8 @@ def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
 def _api_key_credentials(normalized: str) -> tuple[str, str]:
     """``(api_key, base_url)`` a catalog probe uses together; empty strings on any miss."""
     try:
-        from hermes_cli.auth import resolve_api_key_provider_credentials
         from hermes_cli.runtime_provider import listing_credentials
-
-        return listing_credentials(normalized, resolve_api_key_provider_credentials(normalized), _get_model_config_dict())
+        return listing_credentials(normalized, _get_model_config_dict())
     except Exception:
         return "", ""
 
@@ -2243,7 +2241,8 @@ _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
     # DeepInfra's generic /models mixes chat, image, video, speech and embedding models; the tagged
     # catalog helper is the only safe source for the chat picker, including its empty/failure result.
     "deepinfra": lambda normalized, force_refresh: _fetch_deepinfra_models(force_refresh=force_refresh) or [],
-    "ollama-cloud": lambda normalized, force_refresh: fetch_ollama_cloud_models(force_refresh=force_refresh) or None,
+    "ollama-cloud": lambda normalized, force_refresh: fetch_ollama_cloud_models(
+        *_api_key_credentials(normalized), force_refresh=force_refresh) or None,
     "openai": _openai_catalog,
     "openai-api": _openai_catalog,
     "custom": _custom_catalog,

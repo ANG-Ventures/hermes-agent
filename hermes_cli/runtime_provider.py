@@ -36,7 +36,7 @@ from hermes_cli.auth import (  # resolve_external_process_provider_credentials i
     resolve_external_process_provider_credentials,
     has_usable_secret, is_actual_local_base_url, looks_like_openrouter_key, normalize_actual_base_url,
 )
-from hermes_cli.auth_declared_providers import provider_env_base_url, resolve_provider_base_url
+from hermes_cli.auth_declared_providers import POOLED_KEY_STAYS_ON_ROW, provider_env_base_url, resolve_provider_base_url
 from hermes_cli import config as _config_mod
 from hermes_cli import models as _models  # attribute access keeps ``hermes_cli.models.<name>`` patches effective
 from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
@@ -753,6 +753,12 @@ _POOL_ENTRY_SIMPLE_MODES: dict[str, tuple] = {
 
 def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url) -> tuple:
     """(api_mode, base_url) for a pool entry of ``provider``."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if (isinstance(entry, PooledCredential) and pconfig and provider not in POOLED_KEY_STAYS_ON_ROW
+            and (entry.base_url or "").rstrip("/") in ("", default := (pconfig.inference_base_url or "").rstrip("/"))):
+        # Also a relay with its own key, which the row's effective URL leaves out: the caller swaps that key in.
+        configured = _config_base_url_for_provider(model_cfg, provider)
+        base_url = configured if configured != default and configured else base_url
     if provider == "actual" and str(getattr(entry, "source", "")).startswith("env:"):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url
     if provider in _POOL_ENTRY_SIMPLE_MODES:
@@ -793,7 +799,6 @@ def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_u
         return api_mode, (re.sub(r"/v1/?$", "", base_url) if api_mode == "anthropic_messages" else base_url)
     # Missing and registry-default endpoints may use this provider's configured URL.
     # An explicit per-credential endpoint remains authoritative.
-    pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and (not base_url or base_url.rstrip("/") == pconfig.inference_base_url.rstrip("/")):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url or pconfig.inference_base_url
     return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True), base_url
@@ -1246,12 +1251,12 @@ def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], t
 
 def _unpooled_key_base_url(provider: str, model_cfg: dict[str, Any], creds: dict[str, Any]) -> str:
     """Endpoint of an API-key provider's key that no pool row holds: ``model.base_url`` when the configured provider
-    matches (e.g. api.minimaxi.com China endpoint), else the credentials' own. The registry default that ``/model``
-    saves does not outrank the host a Kimi key's prefix selects."""
+    matches (e.g. api.minimaxi.com China endpoint), else the credentials' own. For Kimi the registry default that
+    ``/model`` saves is no choice: ``KIMI_BASE_URL`` or the key's prefix decides."""
     configured = _config_base_url_for_provider(model_cfg, provider)
     default = (PROVIDER_REGISTRY[provider].inference_base_url or "").rstrip("/")
     if configured == default and provider in ("kimi-coding", "kimi-coding-cn"):
-        configured = resolve_provider_base_url(provider, creds.get("api_key", ""), default, "", bundled_only=True)
+        configured = ""
     return _actual_url(provider, configured or creds.get("base_url", "").rstrip("/"))
 
 
@@ -1259,7 +1264,7 @@ def _turn_pool_row(provider: str, key: str = "") -> tuple[Any, str]:
     """``(row, key)`` a turn on ``provider`` picks from the pool, read-only; when every row is resting, the row that
     holds ``key``, so a key bound to a URL is never listed elsewhere. ``(None, key)`` without either."""
     pool = _optional_runtime_pool(provider)
-    if picked := choose_pool_key(pool, provider, mode="peek"):
+    if picked := choose_pool_key(pool, provider, mode="choose"):
         return picked.entry, picked.api_key
     rows = pool.entries() if pool is not None and key else ()
     return next((r for r in rows if key in (r.access_token, r.runtime_api_key)), None), key
@@ -1270,14 +1275,18 @@ def _pool_row_url(provider: str, row: Any, model_cfg: dict[str, Any]) -> str:
                                     _pool_entry_base_url(row).rstrip("/"))[1]
 
 
-def listing_credentials(provider: str, creds: dict[str, Any], model_cfg: dict[str, Any]) -> tuple[str, str]:
-    """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends. ``creds`` serve when
-    the pool holds no key."""
-    key = str(creds.get("api_key") or "").strip()
-    if provider not in PROVIDER_REGISTRY:  # a ``providers.<id>`` entry: its own key and URL
-        return key, str(creds.get("base_url") or "").strip()
-    row, key = _turn_pool_row(provider, key)
-    url = _unpooled_key_base_url(provider, model_cfg, creds) if row is None else _pool_row_url(provider, row, model_cfg)
+def listing_credentials(provider: str, model_cfg: dict[str, Any]) -> tuple[str, str]:
+    """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends. The provider's URL is
+    resolved only for a key outside the pool, because Z.AI's is found by probing its hosts with the key."""
+    if (pconfig := PROVIDER_REGISTRY.get(provider)) is None:  # a ``providers.<id>`` entry: its own key and URL
+        creds = resolve_api_key_provider_credentials(provider)
+        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+    row, key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
+    if row is None:
+        creds = resolve_api_key_provider_credentials(provider)
+        key, url = str(creds.get("api_key") or "").strip(), _unpooled_key_base_url(provider, model_cfg, creds)
+    else:
+        url = _pool_row_url(provider, row, model_cfg)
     declared, entry_key = _owned_url_credential(url, model_cfg, provider)
     return (materialize_probe_api_key(entry_key) if declared else key), url
 

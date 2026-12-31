@@ -61,8 +61,13 @@ def test_a_pooled_key_follows_the_providers_base_url_variable(hosts, provider):
 
 
 def test_a_pooled_zai_key_is_used_at_its_detected_plan_endpoint(hosts):
-    plan = "https://api.z.ai/api/coding/paas/v4"
-    assert hosts("zai", "zai", PLATFORM_KEY) == ({plan}, plan)
+    from hermes_cli.auth_zai_kimi import detect_cached_zai_base_url
+    plan, general = "https://api.z.ai/api/coding/paas/v4", "https://api.z.ai/api/paas/v4"
+    assert hosts("zai", "zai", PLATFORM_KEY) == ({general}, general)  # no probe for a pooled key
+    assert detect_cached_zai_base_url(PLATFORM_KEY, general) == plan
+    from hermes_cli import models
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    assert models._api_key_credentials("zai")[1] == resolve_runtime_provider(requested="zai")["base_url"] == plan
 
 
 @pytest.mark.parametrize("pooled", [True, False])
@@ -96,15 +101,16 @@ def test_a_rotated_key_goes_where_the_first_pick_went(monkeypatch):
     assert {e.runtime_base_url for e in load_pool("kimi-coding").entries()} == {RELAY}
 
 
-def test_a_rotated_key_stays_on_the_configured_relay():
+@pytest.mark.parametrize("provider", ["deepseek", "ollama-cloud"])
+def test_a_rotated_key_stays_on_the_configured_relay(provider):
     from agent.credential_pool import load_pool
     from hermes_cli.auth_commands import auth_add_command
     from hermes_cli.config import atomic_config_write
     from hermes_constants import get_hermes_home
-    atomic_config_write(get_hermes_home() / "config.yaml", {"model": {"provider": "deepseek", "base_url": RELAY}})
+    atomic_config_write(get_hermes_home() / "config.yaml", {"model": {"provider": provider, "base_url": RELAY}})
     for key in ("test-key-one", "test-key-two"):
-        auth_add_command(SimpleNamespace(provider="deepseek", auth_type="api-key", api_key=key, label=key))
-    assert [e.runtime_base_url for e in load_pool("deepseek").entries()] == [RELAY, RELAY]
+        auth_add_command(SimpleNamespace(provider=provider, auth_type="api-key", api_key=key, label=key))
+    assert [e.runtime_base_url for e in load_pool(provider).entries()] == [RELAY, RELAY]
 
 
 @pytest.mark.parametrize("provider, key_var, url_var, own", [
@@ -135,6 +141,51 @@ def test_a_rotated_key_does_not_go_to_a_relay_with_its_own_key():
     assert RELAY not in {e.runtime_base_url for e in load_pool("deepseek").entries()}
 
 
+def test_a_kimi_code_key_beside_a_relay_with_its_own_key(monkeypatch):
+    """The turn calls the relay with the relay's key; the pooled key itself never belongs at Moonshot."""
+    from agent.credential_pool import load_pool
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    monkeypatch.delenv("KIMI_BASE_URL", raising=False)
+    _setup({"model": {"provider": "kimi-coding", "default": "m", "base_url": RELAY},
+            "providers": {"my-relay": {"base_url": RELAY, "api_key": "test-relay-key"}}}, "kimi-coding", CODE_KEY)
+    turn = resolve_runtime_provider(requested="kimi-coding")
+    assert (turn["api_key"], turn["base_url"]) == ("test-relay-key", RELAY)
+    assert [e.runtime_base_url for e in load_pool("kimi-coding").entries()] == [KIMI]
+
+
+def test_an_unpooled_kimi_key_follows_kimi_base_url(monkeypatch):
+    from hermes_cli import models
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    for var in ("KIMI_API_KEY", "KIMI_CODING_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DIRECT_KIMI_KEY", CODE_KEY)
+    monkeypatch.setenv("KIMI_BASE_URL", RELAY)
+    _setup({"model": {"provider": "kimi-coding", "default": "m", "base_url": MOONSHOT, "key_env": "DIRECT_KIMI_KEY"}}, "kimi-coding")
+    turn = resolve_runtime_provider(requested="kimi-coding")
+    assert models._api_key_credentials("kimi-coding") == (turn["api_key"], turn["base_url"]) == (CODE_KEY, RELAY)
+
+
+def test_the_list_follows_the_least_used_strategy(monkeypatch):
+    from hermes_cli import models
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    _setup({"model": {"provider": "deepseek", "default": "m"}, "credential_pool_strategies": {"deepseek": "least_used"}},
+           "deepseek", "test-key-one", "test-key-two")
+    resolve_runtime_provider(requested="deepseek")
+    listed = models._api_key_credentials("deepseek")[0]
+    assert listed == models._api_key_credentials("deepseek")[0] == resolve_runtime_provider(requested="deepseek")["api_key"]
+
+
+def test_the_ollama_cloud_list_uses_the_pooled_key_at_its_host(monkeypatch):
+    from hermes_cli import models
+    _setup({"model": {"provider": "ollama-cloud", "default": "m"}}, "ollama-cloud", PLATFORM_KEY)
+    monkeypatch.setenv("OLLAMA_API_KEY", PLATFORM_KEY)
+    monkeypatch.setenv("OLLAMA_BASE_URL", RELAY)
+    sent = []
+    monkeypatch.setattr(models, "fetch_api_models", lambda k, url, *_a, **_k: sent.append((k, url)) or ["m"])
+    models.provider_model_ids("ollama-cloud", force_refresh=True)
+    assert sent == [(PLATFORM_KEY, "https://ollama.com/v1")]
+
+
 def test_the_list_uses_the_key_a_turn_picks(monkeypatch):
     """The pool's first row, not the key in ``.env``, when each has its own endpoint."""
     from hermes_cli import models
@@ -158,7 +209,7 @@ def test_a_key_named_by_the_model_block_stays_on_the_url_beside_it(monkeypatch):
     assert models._api_key_credentials("deepseek") == (turn["api_key"], turn["base_url"]) == ("test-direct-key", vendor)
 
 
-def test_a_cache_check_does_not_probe_for_a_key_on_a_relay(monkeypatch):
+def test_neither_a_cache_check_nor_a_list_probes_for_a_key_on_a_relay(monkeypatch):
     from hermes_cli import models
     for var in ("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY", "GLM_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
@@ -166,6 +217,7 @@ def test_a_cache_check_does_not_probe_for_a_key_on_a_relay(monkeypatch):
     probes = []
     monkeypatch.setattr("hermes_cli.auth.detect_zai_endpoint", lambda key, timeout=8.0: probes.append(key))
     models._credential_fingerprint("zai")
+    assert models._api_key_credentials("zai") == (PLATFORM_KEY, RELAY)
     assert probes == []
 
 
