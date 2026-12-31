@@ -936,9 +936,9 @@ async def _edit(one, _folder):
     assert (await one.edit_message(CHAT, sent.message_id, "first words and **bold**.", finalize=True)).success
 
 
-async def _file(one, folder, name, send):
+async def _file(one, folder, name, send, **kwargs):
     (folder / name).write_bytes(JPEG)
-    result = await getattr(one, send)(CHAT, str(folder / name), caption="look")
+    result = await getattr(one, send)(CHAT, str(folder / name), caption="look", **kwargs)
     assert result.success, result.error
 
 
@@ -959,6 +959,10 @@ ACTIONS = {
     "thread_create": lambda one, _: one.create_handoff_thread("-1005", "a new topic"),
     "image": lambda one, folder: _file(one, folder, "chart.jpg", "send_image_file"),
     "document": lambda one, folder: _file(one, folder, "x.bin", "send_document"),
+    "document-accented": lambda one, folder: _file(one, folder, "Résumé.pdf", "send_document"),
+    "document-non-latin": lambda one, folder: _file(one, folder, "履歴書.pdf", "send_document"),
+    "document-long-name": lambda one, folder: _file(
+        one, folder, "x.pdf", "send_document", file_name="é" * 130 + ".pdf"),
 }
 
 

@@ -30,9 +30,9 @@ from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
-from gateway.platforms.event import MessageType, clean_attachment_filename
+from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
-from gateway.relay.media import MEDIA_MAX_BYTES
+from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 from gateway.slash_access import _coerce_id_list
 
 logger = logging.getLogger(__name__)
@@ -282,7 +282,7 @@ class DiscordOutbound:
             if len(data) > MEDIA_MAX_BYTES:
                 return web.json_response({"error": "file too large"}, status=413)
         path = await asyncio.to_thread(
-            self._store, clean_attachment_filename(request.headers.get("X-Media-Filename")) or "file", bytes(data))
+            self._store, filename_from_header(request.headers.get("X-Media-Filename")) or "file", bytes(data))
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:

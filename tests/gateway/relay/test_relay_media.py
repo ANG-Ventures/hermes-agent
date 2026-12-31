@@ -290,6 +290,16 @@ async def test_lost_ack_on_send_media_is_not_reported_as_an_undelivered_attachme
     assert [a["op"] for a in stub.sent] == ["send_media"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, shown", [("履" * 100 + ".pdf", "履" * 100 + ".pdf"), ("caf\udce9.pdf", "caf?.pdf")],
+                         ids=["too-long-for-a-linux-disk", "not-utf-8-on-disk"])
+async def test_a_document_sent_without_a_name_is_shown_under_its_own(name, shown):
+    """The connector's stored copy may carry a cut name. The upload is faked: Linux cannot hold the long one."""
+    adapter, stub, _fake = _adapter()
+    assert (await adapter.send_document("chat1", f"/reports/{name}")).success
+    assert stub.sent[-1]["filename"] == shown
+
+
 # ── inbound localization ─────────────────────────────────────────────────
 
 
