@@ -1,4 +1,4 @@
-"""Credential-named query parameters of any URL are masked in terminal, code and file output (t_47734a2a).
+"""Credential-named query parameters of non-public URLs are masked in terminal, code and file output (t_47734a2a).
 
 ``CLANKER_WARM_WS_URL=ws://host/path?token=…`` has no secret word in the variable name, so every
 filter that looks at names let the line through, and the redactor left web-URL queries alone.
@@ -36,18 +36,18 @@ SURFACES = [
 @pytest.mark.parametrize("text", [
     "CLANKER_WARM_WS_URL=ws://10.0.0.5:9121/warm?token={}",
     "PATH=/usr/bin\0CLANKER_WARM_WS_URL=ws://10.0.0.5:9121/warm?token={}\0LANG=C.UTF-8\0",
-    "https://a.example/x?view=1&token={}&page=2;key={}#top",
-    "https://a.example/x?view=1&amp;token={}&amp;page=2",
-    "see [the link](https://a.example/x?token={}).",
+    "https://hub.ace/x?view=1&token={}&page=2;key={}#top",
+    "https://hub.ace/x?view=1&amp;token={}&amp;page=2",
+    "see [the link](https://hub.ace/x?token={}).",
     "curl 'wss://a.example/x?token={}' -v",
     "s3+custom://bucket/o?signature={}",
-    "curl https://a.example/x?token={}; echo done",
+    "curl https://hub.ace/x?token={}; echo done",
 ])
 def test_the_value_is_masked_and_the_rest_stays(surface, mask, text):
     assert surface(text.replace("{}", FAKE)) == text.replace("{}", mask)
 
 
-@pytest.mark.parametrize("scheme", ["ws", "wss", "http", "https", "rtsp"])
+@pytest.mark.parametrize("scheme", ["ws", "wss", "rtsp", "git+https", "redis"])
 @pytest.mark.parametrize("name", [*NAMES, "TOKEN", "Api-Key"])
 def test_every_listed_name_in_any_scheme(name, scheme):
     assert _terminal(f"{scheme}://h.example/p?a=1&{name}={FAKE}&b=2") == f"{scheme}://h.example/p?a=1&{name}=***&b=2"
@@ -75,17 +75,17 @@ def test_a_userinfo_password_is_masked(surface, _mask):
 
 @pytest.mark.parametrize("surface, _mask", SURFACES)
 @pytest.mark.parametrize("text", [
-    "https://a.example/x?token=true&key=1234567",                  # under 8 characters
-    f"https://a.example/x?tokenizer={FAKE}&keyboard={FAKE}&monkey={FAKE}",
-    f"https://a.example/cb?code={FAKE}&state={FAKE}",              # OAuth callback: not in the list
-    f"https://a.example/token={FAKE}/x",                           # a path, not a query
+    "ws://a.example/x?token=true&key=1234567",                     # under 8 characters
+    f"ws://a.example/x?tokenizer={FAKE}&keyboard={FAKE}&monkey={FAKE}",
+    f"http://localhost:8080/cb?code={FAKE}&state={FAKE}",              # OAuth callback: not in the list
+    f"ws://a.example/token={FAKE}/x",                              # a path, not a query
     f"run --mode x?token={FAKE}",                                  # not a URL
     'f"ws://{host}/warm?token={hub_token}&v=1"',
-    '"https://a.example/x?token=${HUB_TOKEN}"',
-    '"https://a.example/x?token=$hub_token"',
-    '"https://a.example/x?token=%(hub_token)s"',
-    '"https://a.example/x?token=$(cat_the_token)"',
-    "https://a.example/x?token=<your-token-here>",
+    '"wss://a.example/x?token=${HUB_TOKEN}"',
+    '"wss://a.example/x?token=$hub_token"',
+    '"wss://a.example/x?token=%(hub_token)s"',
+    '"wss://a.example/x?token=$(cat_the_token)"',
+    "wss://a.example/x?token=<your-token-here>",
 ])
 def test_what_is_no_credential_stays(surface, _mask, text):
     assert surface(text) == text
@@ -113,7 +113,7 @@ def test_many_json_keys_under_one_mask_are_renamed_in_linear_time():
 
 
 @pytest.mark.parametrize("url", [
-    f"ws://h.example/p?v=1&token={FAKE}&room=den", f"ws://admin:pw12345678@h.example/p?token={FAKE}",
+    f"http://10.0.0.5/p?token={FAKE}", f"ws://h.example/p?v=1&token={FAKE}&room=den", f"ws://admin:pw12345678@h.example/p?token={FAKE}",
     f'{{"a":1,"u":"wss://h.example/p?token={FAKE}","b":2}}'])
 @pytest.mark.parametrize("before, after", [("", ""), ("one two\n", " end\nlast line"), ('"', '"')])
 def test_a_tail_cut_anywhere_in_a_url_shows_no_part_of_the_credential(url, before, after):
@@ -166,12 +166,64 @@ def test_the_opt_out_still_shows_the_raw_value(monkeypatch):
     assert redact_sensitive_text(text, file_read=True) == text
 
 
-def test_replies_keep_a_link_the_user_must_open():
-    text = f"Open https://a.example/download?signature={FAKE}"
+NON_PUBLIC_HOSTS = [
+    "10.0.0.5:9121", "172.16.3.4", "192.168.1.9", "127.0.0.1:8080", "169.254.7.7", "100.76.199.16", "[::1]:9121",
+    "[fd7a:115c:a1e0::1]", "[fe80::1]", "localhost:3000", "homeassistant:8123", "hub.ace", "HUB.ACE.", "nas.local",
+    "nas.lan", "host.docker.internal:9000", "studio.tail1234.ts.net", "app.localhost", "admin:***@10.0.0.5"]
+
+
+@pytest.mark.parametrize("surface, mask", SURFACES)
+@pytest.mark.parametrize("host", NON_PUBLIC_HOSTS)
+def test_http_to_a_host_that_is_no_public_name_is_masked(surface, mask, host):
+    for scheme in ("http", "HTTPS"):
+        assert surface(f"{scheme}://{host}/x?v=1&token={FAKE}") == f"{scheme}://{host}/x?v=1&token={mask}"
+
+
+PUBLIC_LINKS = [
+    f"Subject: Sign in\n\nClick to sign in:\nhttps://app.example.com/auth/magic?token={FAKE}&email=a%40b.co\n\nThanks",
+    f"https://bucket.s3.us-west-2.amazonaws.com/build/app.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600"
+    f"&X-Amz-SignedHeaders=host&X-Amz-Signature={'0a1b2c3d' * 8}",
+    f"https://bucket.s3.amazonaws.com/app.zip?Signature={FAKE}%3D&Expires=1798760185",
+    f"http://8.8.8.8/x?key={FAKE}", f"https://[2606:4700::1111]/x?auth={FAKE}",
+    f"https://a.example:8443/x?password={FAKE}&secret={FAKE}&api_key={FAKE}",
+    f"https://notlocalhost.example/x?token={FAKE}", f"https://hub.ace.example.com/x?token={FAKE}",
+    f'<a href="https://a.example/verify?token={FAKE}&amp;v=1">Verify</a>',
+    json.dumps({"body": f"Sign in:\nhttps://a.example/verify?token={FAKE}&v=1\n"}),
+    json.dumps({"url": f"https://a.example/verify?token={FAKE}"}).replace("/", "\\/"),
+]
+
+
+@pytest.mark.parametrize("surface, _mask", SURFACES)
+@pytest.mark.parametrize("text", PUBLIC_LINKS)
+def test_a_web_link_to_a_public_host_stays(surface, _mask, text):
+    assert surface(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "https://a.example/go?next=ws://10.0.0.5/warm?token={}",
+    "https://a.example/go?next=http://10.0.0.5/warm?v=1&token={}",
+    "https://a.example/x,ws://h.example/warm?token={}",
+])
+def test_a_non_public_url_behind_a_public_one_is_masked(text):
+    assert _terminal(text.replace("{}", FAKE)) == text.replace("{}", "***")
+
+
+def test_a_public_link_beside_a_non_public_one_stays():
+    text = "https://a.example/x?token={} ws://h.example/warm?token={}"
+    assert _terminal(text.replace("{}", FAKE)) == f"https://a.example/x?token={FAKE} ws://h.example/warm?token=***"
+
+
+@pytest.mark.parametrize("text", [*PUBLIC_LINKS, f"Open http://10.0.0.5/x?token={FAKE} or ws://h.example/p?token={FAKE}"])
+def test_replies_and_browser_results_keep_every_link(text):
+    from gateway.run import _redact_gateway_user_facing_secrets
+    from tools.browser_tool_snapshot import _redact_browser_output
     assert redact_sensitive_text(text, force=True) == text
+    assert _redact_gateway_user_facing_secrets(text) == text
+    assert _redact_browser_output({"result": text}) == {"result": text}
 
 
-@pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)"])
+@pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
+                                  "https://a.example?token=1&", "https://a.example/"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 

@@ -1,11 +1,14 @@
-"""Masks credential-named query parameters of any URL in tool output (t_47734a2a).
+"""Masks credential-named query parameters of non-public URLs in tool output (t_47734a2a).
 
 ``CLANKER_WARM_WS_URL=ws://host/warm?token=…`` carries a live token under a variable name with no
 secret word in it, so no name-based filter sees it. Terminal output, execute_code output and file
-content run this pass whatever the scheme. The shared ``redact_sensitive_text`` does not: replies and
-browser results must keep the sign-in and pre-signed links a user or a page still has to open.
+content run this pass (the last through ``redact_sensitive_text(file_read=True)``). It masks every scheme but
+http(s), and http(s) when the host is not a public name. Sign-in links and pre-signed downloads on public hosts
+stay: agents read them in tool output and then open them (#34029). ``redact_sensitive_text`` without
+``file_read`` does not run this pass at all, so replies and browser results keep every link.
 """
 
+import ipaddress
 import re
 
 from agent.redact_db_url import _is_template_value
@@ -22,10 +25,35 @@ _TRAILING_PUNCTUATION = ")]}`,.:;"  # Markdown and prose around the URL
 _MIN_VALUE_CHARS = 8  # ``token=true`` is a flag
 # ``$hub_token``, ``%(token)s``, ``$(cmd)`` in source; the last alternative is an earlier pass's mask.
 _REFERENCE_RE = re.compile(r"\$[a-z]+(?:_[a-z]+)*|%\(.*|\$\(.*|«redacted.*")
+_AUTHORITY_RE = re.compile(r":(?:\\?/){2}([^\s\"<>\x00/?#\\]*+)")
+_NON_PUBLIC_SUFFIXES = (".ace", ".local", ".lan", ".internal", ".ts.net", ".localhost")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale; ``is_private`` leaves it out
+
+
+def _is_non_public_host(authority: str) -> bool:
+    host = authority.rpartition("@")[2]
+    host = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
+    host = host.rstrip(".").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith(_NON_PUBLIC_SUFFIXES)
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip in _CGNAT
+
+
+def _masked_from(text: str, start: int, end: int) -> int:
+    """Where the first URL whose credentials are masked begins in ``text[start:end]``, or -1. One run can hold
+    several (a redirect target, a comma list); a parameter after a non-public URL may belong to it."""
+    for m in _AUTHORITY_RE.finditer(text, start, end):
+        before = text[max(0, m.start() - 10):m.start()].lower()
+        public_scheme = before.endswith(("http", "https")) and not before.endswith(("+http", "+https"))
+        if not public_scheme or _is_non_public_host(m.group(1)):
+            return m.start()
+    return -1
 
 
 def mask_url_param_secrets(text: str, mask: str) -> str:
-    """Replace the value of each credential-named query parameter with ``mask``; the rest stays."""
+    """Replace each credential-named query value of a non-public URL with ``mask``; the rest stays."""
     if "://" not in text and ":\\/" not in text:
         return text
 
@@ -36,9 +64,10 @@ def mask_url_param_secrets(text: str, mask: str) -> str:
         return m.group(1) + mask + m.group(2)[len(value):]
 
     def url(m: re.Match) -> str:
-        rest = m.group(0)
-        query = rest.find("?")
-        return rest if query < 0 else rest[:query] + _SECRET_PARAM_RE.sub(param, rest[query:])
+        if text.find("?", m.start(), m.end()) < 0 or (first := _masked_from(text, m.start(), m.end())) < 0:
+            return m.group(0)
+        query = text.find("?", first, m.end())
+        return m.group(0) if query < 0 else text[m.start():query] + _SECRET_PARAM_RE.sub(param, text[query:m.end()])
 
     return _URL_REST_RE.sub(url, text)
 

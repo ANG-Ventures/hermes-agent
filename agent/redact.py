@@ -2311,7 +2311,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     ``redact_url_credentials=True``: also redact credential-named query params and the entire URL
     userinfo — off by default: OAuth-callback / magic-link / pre-signed URLs must survive replies and
-    browser flows. Terminal, code and file output mask a short list (agent/redaction/url_params.py).
+    browser flows. Terminal, code and file output mask some on non-public URLs (agent/redaction/url_params.py).
     ``code_file=True``: skip the ENV/JSON assignment passes for known source
     code (``MAX_TOKENS=***``, ``"apiKey": "test"`` fixtures). ``file_read=True``
     (implies code_file unless ``secret_file``): prefix-matched credentials become a
