@@ -13,8 +13,8 @@ and the chat's files. The caller does that right after the commit, before any ro
 does its part.
 
 A chat that lives on and loses rows (``/retry``, a cleared or replaced transcript) goes the same way: ``set_rows_aside``
-gives those rows to an id that no session has, marked like a deleted chat's. So does a discarded copy, whose id has to be
-free at once.
+gives those rows to an id that no session has, marked like a deleted chat's. After the count the mark names the chat. A discarded
+copy, whose id has to be free at once, goes that way too.
 
 The files that a deleted chat's messages point at do not wait for the last row either: ``retire_archives`` notes them all
 before the first one goes, and says so in the mark.
@@ -101,7 +101,7 @@ def set_rows_aside(conn, session_id: str, *, from_id: int = 0, active_only: bool
                          (aside, session_id, from_id)).rowcount
     if not moved:
         return False
-    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{_FILES_SETTLED if copied else ''}"))
+    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{_FILES_SETTLED if copied else f' {session_id}'}"))
     if active_only:  # what the trigger messages_display_identity_delete does for the copies that stay
         conn.execute(
             "UPDATE messages SET display_order = (SELECT MIN(peer.id) FROM messages AS peer WHERE peer.session_id = ?1 "
@@ -199,7 +199,7 @@ def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
         def _do(conn) -> None:
             for key, value, names in found:
                 if conn.execute("UPDATE state_meta SET value = value || ? WHERE key=? AND value=? AND NOT EXISTS "
-                                f"({copy_claims_sql('state_meta.key')})", (_FILES_SETTLED, key, value)).rowcount:
+                                f"({copy_claims_sql('state_meta')})", (_FILES_SETTLED, key, value)).rowcount:
                     note_archives(conn, names)
         if found:
             holder._execute_write(_do)
@@ -208,10 +208,10 @@ def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
 
 def _next_due(conn, but: Collection[str] = (), *, claimed_too: bool = False) -> Optional[str]:
     """The deleted chat with the fewest messages (its mark says how many it had), so that none waits behind a large one.
-    A session that is being written is none, unless *claimed_too*; nor is the one it is a copy of, whose rows keep the
-    files (archives, images) that the messages still to be written name."""
+    A session that is being written is none, unless *claimed_too*; nor is the one it is a copy of, nor what was
+    set aside from that one: those rows keep the files (archives, images) that the messages still to be written name."""
     row = conn.execute("SELECT key FROM state_meta WHERE key >= ? AND key < ? AND key NOT IN (SELECT ? || value FROM json_each(?)) "
-                       f"AND NOT EXISTS ({copy_claims_sql('state_meta.key')} AND CAST(c.value AS REAL) > ?) "
+                       f"AND NOT EXISTS ({copy_claims_sql('state_meta')} AND CAST(c.value AS REAL) > ?) "
                        "ORDER BY CAST(value AS INTEGER), key LIMIT 1",
                        (*prefix_range(DELETED_ROWS_PREFIX), DELETED_ROWS_PREFIX, json.dumps(list(but)),
                         float("inf") if claimed_too else time.time())).fetchone()

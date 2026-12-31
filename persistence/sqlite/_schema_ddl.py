@@ -835,18 +835,20 @@ COPY_CLAIM_PREFIX = "create.rows.v1:"
 
 
 def copy_claims_sql(mark: str) -> str:
-    """The claims *c* on the rows under the ``state_meta`` key *mark*, a deleted session's: of a session that is being
-    written under that id, or that is a copy of it. The second one's messages still to be written may name the same files."""
+    """The claims *c* on the rows of the mark *mark*, a row of ``state_meta``: of a session that is being written under
+    that id, or of a copy of it or of the chat they were set aside from. A copy's messages still to be written may name
+    the same files."""
     return (f"SELECT 1 FROM state_meta c WHERE c.key >= '{COPY_CLAIM_PREFIX}' AND c.key < '{COPY_CLAIM_PREFIX[:-1]};' "
-            f"AND substr({mark}, {len(DELETED_ROWS_PREFIX) + 1}) IN "
-            f"(substr(c.key, {len(COPY_CLAIM_PREFIX) + 1}), substr(c.value, instr(c.value, ' ') + 1))")
+            f"AND (substr({mark}.key, {len(DELETED_ROWS_PREFIX) + 1}) IN "
+            f"(substr(c.key, {len(COPY_CLAIM_PREFIX) + 1}), substr(c.value, instr(c.value, ' ') + 1)) "
+            f"OR {mark}.value = CAST({mark}.value AS INTEGER) || substr(c.value, instr(c.value, ' ')))")
 
 
 #: A condition on ``messages``: the row is not of a deleted session. One that a claim is on counts as living, also when the
 #: claim has run out: until a step takes it away, its writer can still finish.
 NOT_DELETED_ROW_SQL = (f"session_id NOT IN (SELECT substr(d.key, {len(DELETED_ROWS_PREFIX) + 1}) FROM state_meta d "
                        f"WHERE d.key >= '{DELETED_ROWS_PREFIX}' AND d.key < '{DELETED_ROWS_PREFIX[:-1]};' "
-                       f"AND NOT EXISTS ({copy_claims_sql('d.key')}))")
+                       f"AND NOT EXISTS ({copy_claims_sql('d')}))")
 #: The messages of deleted sessions that are still there, which no count of the store's messages is to include.
 DELETED_ROWS_COUNT_SQL = (f"SELECT COUNT(*) FROM messages WHERE session_id IN (SELECT substr(key, {len(DELETED_ROWS_PREFIX) + 1}) "
                           f"FROM state_meta WHERE key >= '{DELETED_ROWS_PREFIX}' AND key < '{DELETED_ROWS_PREFIX[:-1]};')")

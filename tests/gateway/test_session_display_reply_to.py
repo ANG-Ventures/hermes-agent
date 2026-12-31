@@ -94,7 +94,7 @@ def test_managed_worker_frames_quote_for_the_model_and_persists_frame_text(monke
 
     reply = {"author": "assistant", "excerpt": "the earlier answer", "message_id": "a1"}
     monkeypatch.setattr(session_display, "worker_display_kwargs",
-                        lambda: {"persist_user_display_metadata": {"reply_to": reply}})
+                        lambda text: {"persist_user_display_metadata": {"reply_to": reply}})
     seen = {}
 
     class Agent:
