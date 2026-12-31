@@ -169,8 +169,7 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     retire_local_receipts(conn, session_ids)
     if not swept and (deleted := set(session_ids).difference(expiring)):
         mark_wal_scrub_due(conn)
-        for sid in deleted:
-            _mark_due(conn, CONTEXT_FORGET_PREFIX + sid)
+        mark_context_forget_due(conn, deleted)
         # Not for an empty chat: a pass over the indexes rewrites them whole.
         if conn.execute('SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) LIMIT 1',
                         (json.dumps(list(session_ids)),)).fetchone():
@@ -183,6 +182,11 @@ def mark_wal_scrub_due(conn):
 
 def mark_index_scrub_due(conn):
     _mark_due(conn, INDEX_SCRUB_DUE)
+
+
+def mark_context_forget_due(conn, session_ids):
+    for sid in session_ids:
+        _mark_due(conn, CONTEXT_FORGET_PREFIX + sid)
 
 
 def _mark_due(conn, key):

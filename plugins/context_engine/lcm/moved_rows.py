@@ -53,6 +53,11 @@ class MovedRows:
             self._of[session_id] = {store_id for (store_id,) in self._look(
                 "SELECT store_id FROM archived_messages WHERE session_id = ?", (session_id,))}
 
+    def sessions_among(self, asked: str) -> set[str]:
+        """Which of the chats in *asked*, a JSON list of ids, have a moved message."""
+        return {session_id for (session_id,) in self._look(
+            "SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM archived_messages WHERE session_id = value)", (asked,))}
+
     def noted(self) -> list[int]:
         return sorted(set().union(*self._of.values()))
 

@@ -479,6 +479,14 @@ class SessionMaintenance(Protocol):
         """The chats a user deleted, in any process, that the context engine's own store may still hold, each with the token of its delete. Each delete names its chats in its own transaction. A chat whose session exists again is not deleted any more, and leaves the list."""
         ...
 
+    def deleted_chats(self) -> tuple[SessionId, ...]:
+        """Every chat a user deleted whose id no session has again, in a fixed order; not what a sweep or a prune removed."""
+        ...
+
+    def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
+        """Put chats of ``deleted_chats`` on the list of ``context_forget_due`` again: the context engine's store turned out to hold some of them."""
+        ...
+
     def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
         """Take the chats of an earlier ``context_forget_due`` off that list: the context engine's store has dropped them. One deleted again since then stays on it."""
         ...

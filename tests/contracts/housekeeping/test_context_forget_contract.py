@@ -38,3 +38,16 @@ def test_a_sweep_owes_nothing(backend, scope_a, tmp_path):
     store.sessions.end("empty", "done")
     assert store.sessions.delete_empty(media_root=str(tmp_path)) == ("empty",)
     assert store.maintenance.context_forget_due() == {}
+
+
+def test_a_deleted_chat_can_be_owed_again_and_one_that_came_back_is_no_deleted_chat(backend, scope_a, tmp_path):
+    store = backend.open(scope_a)
+    _chats(store, "b", "a", "empty", "kept")
+    store.sessions.end("empty", "done")
+    store.sessions.delete_empty(media_root=str(tmp_path))
+    store.sessions.delete_many(["b", "a"], media_root=str(tmp_path))
+    store.maintenance.settle_context_forget(store.maintenance.context_forget_due())
+    # CONTRACT: the user's deletes only, in a fixed order, whatever is still owed for them.
+    assert store.maintenance.deleted_chats() == ("a", "b") and store.maintenance.context_forget_due() == {}
+    store.maintenance.owe_context_forget(["a"])
+    assert set(store.maintenance.context_forget_due()) == {"a"}

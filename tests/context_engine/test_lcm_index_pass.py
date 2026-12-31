@@ -1,0 +1,190 @@
+"""The words of deleted chats leave the search indexes of ``lcm.db`` in one pass a week, and chats that were deleted
+without anybody clearing them there go with it (t_96bc3f1e)."""
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+import session_retention
+from gateway.run_housekeeping_disk import housekeeping_settled_results
+from plugins.context_engine.lcm import index_pass
+from plugins.context_engine.lcm.dag import build_nodes_fts_spec
+from plugins.context_engine.lcm.store import build_message_fts_spec
+from tests.context_engine.test_lcm_delete_owed import chats  # noqa: F401 -- the fixture
+from tests.fixtures.storage_holder import raw_holder
+from hermes_cli import sessions_cmd
+
+WEEK = index_pass.PASS_EVERY_S
+
+
+def _in_index(chats, word):
+    """The indexes whose stored blocks still spell *word*. No other term here shares its first letters, so FTS5 writes
+    it out whole."""
+    with closing(sqlite3.connect(f"file:{chats.home / 'lcm.db'}?mode=ro", uri=True)) as conn:
+        return {table for table in ("messages_fts", "nodes_fts") if conn.execute(
+            f"SELECT 1 FROM {table}_data WHERE instr(block, CAST(? AS BLOB)) LIMIT 1", (word,)).fetchone()}
+
+
+def _meta(chats, key):
+    return chats.engine._store.connection.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+
+
+def _a_week_later(chats):
+    conn = chats.engine._store.connection
+    conn.execute("UPDATE metadata SET value = value - ? WHERE key = ?", (WEEK + 1, index_pass._BEGAN_AT))
+    conn.commit()
+    sweep = json.loads(chats.store.state_meta.get(session_retention.CONTEXT_SWEEP))
+    chats.store.state_meta.set(session_retention.CONTEXT_SWEEP, json.dumps({**sweep, "began": sweep["began"] - WEEK - 1}))
+
+
+def _with_summary(chats, session_id, word, messages=12):
+    ids = chats.say(session_id, *(f"the {word} number {n} walked past" for n in range(messages)))
+    chats.summarize(session_id, f"all about one {word}", ids)
+
+
+def _delete_unseen(chats, monkeypatch, *session_ids):
+    """What a release that did not clear the context engine's store, or lost its note, leaves behind."""
+    with monkeypatch.context() as patch:
+        patch.setattr(session_retention, "_forget_in_context_engine", lambda *_a, **_k: True)
+        patch.setattr(sessions_cmd, "_clear_search_index", lambda _store: None)
+        chats.delete(*session_ids)
+    chats.store.maintenance.settle_context_forget(chats.store.maintenance.context_forget_due())
+
+
+def _sound(chats):
+    with closing(sqlite3.connect(chats.home / "lcm.db")) as conn:
+        for table in ("messages_fts", "nodes_fts"):
+            conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)")
+
+
+def test_a_tick_takes_a_deleted_chats_words_out_of_both_indexes(chats):
+    _with_summary(chats, "kept", "bittern")
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    assert chats.rows("gone") == 0 and _in_index(chats, "heron") == {"messages_fts", "nodes_fts"}
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron") and _in_index(chats, "bittern") == {"messages_fts", "nodes_fts"}
+    assert len(chats.engine._store.search("bittern", session_id="kept", limit=50)) == 12
+    _sound(chats)
+
+
+def test_there_is_one_pass_a_week(chats):
+    _with_summary(chats, "first", "heron")
+    _with_summary(chats, "second", "quokka")
+    chats.delete("first")
+    housekeeping_settled_results()
+    chats.delete("second")
+    for _ in range(3):
+        housekeeping_settled_results()
+    assert chats.rows("second") == 0 and _in_index(chats, "quokka") == {"messages_fts", "nodes_fts"}
+    _a_week_later(chats)
+    housekeeping_settled_results()
+    assert not _in_index(chats, "quokka")
+
+
+def test_nothing_is_written_in_a_week_without_a_delete(chats):
+    _with_summary(chats, "kept", "bittern")
+    housekeeping_settled_results()
+    chats.store.state_meta.set(session_retention.CONTEXT_SWEEP, json.dumps({"began": 0.0}))
+    before = chats.engine._store.connection.execute("PRAGMA data_version").fetchone()
+    housekeeping_settled_results()
+    assert chats.engine._store.connection.execute("PRAGMA data_version").fetchone() == before
+    assert _meta(chats, index_pass._BEGAN_AT) is None
+
+
+def test_a_pass_that_ran_out_of_time_goes_on_and_a_delete_meanwhile_waits_for_the_next(chats, monkeypatch):
+    from persistence.sqlite.housekeeping import _index_scrub
+    _with_summary(chats, "gone", "heron", 400)
+    _with_summary(chats, "later", "quokka")
+    chats.delete("gone")
+    assert not session_retention._owe_missed_chats(chats.store)
+    with monkeypatch.context() as patch:
+        patch.setattr(_index_scrub, "STEP_PAGES", 1)
+        index_pass.clear_index(chats.home / "lcm.db", 0)
+    assert _meta(chats, index_pass.INDEX_SCRUB_PASS) and _in_index(chats, "heron")
+    began = _meta(chats, index_pass._BEGAN_AT)
+    chats.delete("later")
+    housekeeping_settled_results()
+    assert _meta(chats, index_pass.INDEX_SCRUB_PASS) is None and _meta(chats, index_pass._BEGAN_AT) == began
+    assert not _in_index(chats, "heron") and _meta(chats, index_pass.INDEX_SCRUB_DUE)
+    _a_week_later(chats)
+    housekeeping_settled_results()
+    assert not _in_index(chats, "quokka") and _meta(chats, index_pass.INDEX_SCRUB_DUE) is None
+
+
+@pytest.mark.parametrize("spec", [build_message_fts_spec(), build_nodes_fts_spec()], ids=lambda spec: spec.table_name)
+def test_no_merge_touches_the_indexes_while_one_is_damaged(chats, spec):
+    from plugins.context_engine.lcm.db_bootstrap import _clear_integrity_failed, _record_integrity_failed
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    conn = chats.engine._store.connection
+    _record_integrity_failed(conn, spec, detail="a test")
+    conn.commit()
+    housekeeping_settled_results()
+    assert _in_index(chats, "heron") and _meta(chats, index_pass._BEGAN_AT) is None
+    _clear_integrity_failed(conn, spec)
+    conn.commit()
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron")
+
+
+def test_a_busy_store_loses_no_week(chats):
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    with closing(sqlite3.connect(chats.home / "lcm.db", isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        housekeeping_settled_results()
+        other.execute("ROLLBACK")
+    assert _meta(chats, index_pass._BEGAN_AT) is None and _in_index(chats, "heron")
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron")
+
+
+def test_chats_deleted_without_a_note_go_and_no_others(chats, monkeypatch):
+    for session_id in ("in lcm.db", "moved", "back", "kept", "pruned"):
+        _with_summary(chats, session_id, "heron" if session_id in ("in lcm.db", "moved") else "bittern")
+    chats.move("moved")
+    chats.store.sessions.end("pruned", "done")
+    assert chats.store.maintenance.prune_sessions(older_than_days=0, media_root=str(chats.home / "media")).deleted_ids
+    _delete_unseen(chats, monkeypatch, "in lcm.db", "moved", "back")
+    raw_holder(chats.store)._execute_write(
+        lambda conn: conn.execute("INSERT INTO sessions(id, source, started_at) VALUES('back', 'cli', 1)"))
+    assert not chats.store.maintenance.context_forget_due()
+
+    for _ in range(4):
+        housekeeping_settled_results()
+
+    assert chats.moved() == {} and {sid: chats.rows(sid) for sid in ("in lcm.db", "back", "kept", "pruned")} == {
+        "in lcm.db": 0, "back": 12, "kept": 12, "pruned": 12}
+    assert chats.summaries() == {"all about one bittern"} and not _in_index(chats, "heron")
+    noted = chats.engine._store.connection.execute("SELECT COUNT(*) FROM lcm_deleted_messages").fetchone()[0]
+    assert noted == 24, "whose each removed message was is on record, as after any delete"
+
+
+def test_the_look_for_missed_chats_takes_a_few_at_a_time_and_ends(chats, monkeypatch):
+    """A summary whose sources are nowhere stays, so its chat is found by every look: once in each."""
+    monkeypatch.setattr(session_retention, "_SWEEP_CHATS", 2)
+    names = [f"chat{n}" for n in range(5)]
+    for name in names:
+        chats.say(name, "the heron")
+        chats.summarize(name, f"of {name}", [987654])
+    _delete_unseen(chats, monkeypatch, *names)
+    left = []
+    for _ in range(5):
+        housekeeping_settled_results()
+        left.append(sum(chats.rows(name) for name in names))
+    assert left == [5, 3, 1, 0, 0] and "after" not in json.loads(chats.store.state_meta.get(session_retention.CONTEXT_SWEEP))
+    assert chats.summaries() == {f"of {name}" for name in names} and not _in_index(chats, "heron") - {"nodes_fts"}
+
+
+def test_words_of_a_chat_that_an_older_release_deleted_go_in_the_first_pass(chats, monkeypatch):
+    _with_summary(chats, "gone", "heron")
+    chats.delete("gone")
+    conn = chats.engine._store.connection
+    conn.execute("DELETE FROM metadata WHERE key = ?", (index_pass.INDEX_SCRUB_DUE,))
+    conn.commit()
+    chats.store.maintenance.settle_context_forget(chats.store.maintenance.context_forget_due())
+    assert _in_index(chats, "heron")
+    housekeeping_settled_results()
+    assert not _in_index(chats, "heron")

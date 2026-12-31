@@ -50,6 +50,16 @@ _SNAPSHOTS_A_WRITE = 50
 #: ``state_meta`` key: for each token of ``context_forget_due``, when the engine first held nothing of the chat, or why it still does.
 CONTEXT_FORGET_PROGRESS = "context.forget.progress.v1"
 
+#: What the engine's store still has of a chat when a look at it ran out of time.
+_A_LOT = "there is a lot of it"
+
+#: ``state_meta`` key: the weekly look for deleted chats that the context engine's store still holds and nobody is to
+#: clear. ``{"began": when, "after": the id it is at, until it is done}``.
+CONTEXT_SWEEP = "context.sweep.v1"
+CONTEXT_SWEEP_EVERY_S = 7 * 86400.0
+#: Chats of that look put on the list in one tick: the summaries of all that are on it go in one write.
+_SWEEP_CHATS = 20
+
 
 @contextmanager
 def _bound_to_profile_of(store_home) -> Iterator[tuple[str, Optional[str]]]:
@@ -115,7 +125,7 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
             left = None
             try:
                 if not forget_sessions(owed, budget_s, still_deleted):
-                    left = "there is a lot of it"
+                    left = _A_LOT
                     logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
             except Exception as exc:
                 left = str(exc) or repr(exc)
@@ -172,6 +182,41 @@ def context_text_left(store) -> Optional[str]:
         return None
     progress = _progress(store)
     return next((why for token in due.values() if isinstance(why := progress.get(token, "it was not looked at yet"), str)), None)
+
+
+def weekly_context_cleanup(store, *, budget_s: float = INDEX_SCRUB_BUDGET_S) -> None:
+    """What the context engine's store gets once a week, a step at a time, apart from the deletes: the chats go that a user
+    deleted and that no list names, because an older release deleted them or their note was lost, and then the words of
+    all deleted chats leave its search index. The first goes the way of a delete, so ``finish_deletes`` runs before this.
+    A few reads when nothing is due."""
+    from plugins.context_engine import clear_index
+    with _bound_to_profile_of(store.scope.profile_dir):
+        progress = _progress(store)
+        if any(progress.get(token, _A_LOT) == _A_LOT for token in store.maintenance.context_forget_due().values()):
+            return  # rows are still going, and their words would be left for next week's pass
+        if not _owe_missed_chats(store):
+            clear_index(budget_s)
+
+
+def _owe_missed_chats(store) -> bool:
+    """The next few chats of the weekly look go on the list of what the engine is to forget -> whether there were any."""
+    sweep, now = json.loads(store.state_meta.get(CONTEXT_SWEEP) or "{}"), time.time()
+    if "after" not in sweep:
+        if 0 <= now - sweep.get("began", 0.0) < CONTEXT_SWEEP_EVERY_S:
+            return False
+        sweep = {"began": now, "after": ""}
+    from plugins.context_engine import held_sessions
+    listed = store.maintenance.context_forget_due()
+    if deleted := [sid for sid in store.maintenance.deleted_chats() if sid > sweep["after"] and sid not in listed]:
+        deleted = sorted(held_sessions(deleted))[:_SWEEP_CHATS]
+    if deleted:
+        logger.info("the context engine still had text of %d session(s) deleted earlier; it goes now", len(deleted))
+        store.maintenance.owe_context_forget(deleted)
+        sweep["after"] = deleted[-1]
+    else:
+        del sweep["after"]
+    store.state_meta.set(CONTEXT_SWEEP, json.dumps(sweep))
+    return bool(deleted)
 
 
 def _forget_in_api_stores(store_home: str | Path) -> bool:

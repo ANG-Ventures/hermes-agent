@@ -40,7 +40,8 @@ from .._state.keys import prefix_range
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.deleted_rows import drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, settle_deletes, while_gone
 from ..conversation._store.retirement import (
-    CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable,
+    CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, RETIRED_PREFIX, WAL_SCRUB_DUE, _local_conversations,
+    mark_context_forget_due, retire_prunable,
 )
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
@@ -75,7 +76,7 @@ _INDEX_SCRUB_PATIENCE_S = 5.0
 INDEX_SCRUB_STALLED_CALLS = 5
 
 
-def _scrub_steps(holder, budget_s: float) -> tuple[int, bool]:
+def _scrub_steps(holder, budget_s: float, step: Optional[Callable[[sqlite3.Connection], bool]] = None) -> tuple[int, bool]:
     """Steps of the index scrub until it is done, the time is up or something stops it -> how many, and whether done."""
     deadline = time.monotonic() + budget_s
     steps = 0
@@ -84,7 +85,7 @@ def _scrub_steps(holder, budget_s: float) -> tuple[int, bool]:
             return steps, False
         began = time.monotonic()
         try:
-            done = holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S)
+            done = holder._execute_write(step or scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S)
         except sqlite3.OperationalError as exc:
             if is_sqlite_lock_error(exc):
                 return steps, False
@@ -698,6 +699,18 @@ class SQLiteSessionMaintenance(SessionPortability):
         if back := {SessionId(row["sid"]): row["value"] for row in rows if row["back"]}:
             self.settle_context_forget(back)
         return {SessionId(row["sid"]): row["value"] for row in rows if not row["back"]}
+
+    def deleted_chats(self) -> tuple[SessionId, ...]:
+        with translated():
+            return tuple(SessionId(row["sid"]) for row in self._store.holder()._read_all(
+                "SELECT substr(m.key, ?1) AS sid FROM state_meta m WHERE m.key >= ?2 AND m.key < ?3"
+                " AND CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.deleted') END"
+                " AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=substr(m.key, ?1)) ORDER BY m.key",
+                (len(RETIRED_PREFIX) + 1, *prefix_range(RETIRED_PREFIX))))
+
+    def owe_context_forget(self, session_ids: Collection[SessionId]) -> None:
+        with translated():
+            self._store.holder()._execute_write(lambda conn: mark_context_forget_due(conn, session_ids))
 
     def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
         with translated():

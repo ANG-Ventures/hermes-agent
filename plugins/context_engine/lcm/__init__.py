@@ -334,7 +334,7 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
 
     config, session_ids = LCMConfig.from_env(), set(session_ids)
     # A profile can have payload files and no lcm.db: its rows went to the launch profile's LCM_DATABASE_PATH before.
-    store_path = Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db")
+    store_path = _store_path(hermes_home, config)
     try:
         with moved_rows(store_path) as moved:
             if store_path.exists():
@@ -344,6 +344,24 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
         files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home,
                                              still_deleted=still_deleted)
         logger.info("LCM removed %d payload file(s) of %d deleted session(s)", files, len(session_ids))
+
+
+def _store_path(hermes_home: str, config=None) -> Path:
+    from .config import LCMConfig
+    return Path((config or LCMConfig.from_env()).database_path_for(hermes_home) or Path(hermes_home) / "lcm.db")
+
+
+def held_sessions(session_ids, hermes_home: str) -> set[str]:
+    """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of."""
+    from .index_pass import held_sessions as held
+    return held(_store_path(hermes_home), session_ids)
+
+
+def clear_index(hermes_home: str, budget_s: float) -> None:
+    """Take the words of deleted chats out of the search indexes of ``lcm.db``, for about *budget_s* seconds of a pass
+    that begins once a week at most. The host calls it every minute."""
+    from .index_pass import clear_index as clear
+    clear(_store_path(hermes_home), budget_s)
 
 
 def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_ids, budget_s: float, still_deleted) -> bool:
