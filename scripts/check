@@ -166,6 +166,7 @@ class _CiStep:
     # --changed: judge a copy of the changed files (``_slice``), unless one of these changed; None: never. Only for a guard
     # that takes --root and whose verdict on a file reads that file and the fleet/ ledgers alone.
     sliced_unless: tuple[str, ...] | None = None
+    ci_callers: bool = False  # it also looks for the caller of a ``ci-job`` row, so its copy holds where that may be
 
 
 # Every reader of the Python tree: also its own script and its ledger or allow file, all under scripts/.
@@ -205,7 +206,8 @@ _CI_ELSEWHERE = {
     "router-core-pin": _CiStep((f"{_ROUTER_CORE}check_pin.py",), scope=(_ROUTER_CORE,)),
     "queue-loops": _CiStep((f"{_ROUTER_CORE}lint-queue-loops.py", "--root", ".", "--check", "dispatcher"), selftest=True,
                            scope=("hermes_cli/kanban_db_dispatch.py", _ROUTER_CORE)),
-    "spawn-site": _CiStep((f"{_ROUTER_CORE}lint-spawn-site.py", "--root", "."), selftest=True, yaml=True, sliced_unless=()),
+    "spawn-site": _CiStep((f"{_ROUTER_CORE}lint-spawn-site.py", "--root", "."), selftest=True, yaml=True, sliced_unless=(),
+                           ci_callers=True),
     # Only the whole run compares the baseline with the base's.
     "admission-decider": _CiStep((f"{_ROUTER_CORE}admission-decider-lint.py",), base_flag="--base-ref",
                                  sliced_unless=("fleet/admission-decider-baseline.json",)),
@@ -367,48 +369,54 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
     return {name: combined[name] for name in jobs}
 
 
+def _git_z(root: Path, env: dict[str, str] | None, *args: str) -> list[str]:
+    """The NUL-separated paths a git command prints about ``root``."""
+    proc = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=300, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {os.fsdecode(proc.stderr).strip()}")
+    return [os.fsdecode(raw) for raw in proc.stdout.split(b"\0") if raw]
+
+
 def _changed_paths(base: str, head: str | None, root: Path, env: dict[str, str] | None) -> list[str]:
     """Every path that differs between ``base`` and ``head`` (the working tree when None, untracked
     files included), both sides of a rename."""
-    def git_z(*args: str) -> list[str]:
-        proc = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                              timeout=300, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed: {os.fsdecode(proc.stderr).strip()}")
-        return [os.fsdecode(raw) for raw in proc.stdout.split(b"\0") if raw]
-
-    paths = set(git_z("diff", "--name-only", "--no-renames", "-z", base, *([head] if head else [])))
+    paths = set(_git_z(root, env, "diff", "--name-only", "--no-renames", "-z", base, *([head] if head else [])))
     if head is None:
-        paths.update(git_z("ls-files", "-z", "--others", "--exclude-standard"))
+        paths.update(_git_z(root, env, "ls-files", "-z", "--others", "--exclude-standard"))
     return sorted(paths)
 
 
 _JSON_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"')
 
 
-def _ci_job_callers(root: Path) -> list[str]:
+def _ci_job_callers(base: str, root: Path, env: dict[str, str] | None) -> list[str]:
     """What the spawn lint looks for the caller of a ``ci-job`` row in: the workflows, the actions and the scripts beside
-    the row's own. None when the allowlist has no such row, or cannot be read (the lint says so itself)."""
-    try:
-        sites = json.loads((root / "fleet/spawn-allowlist.json").read_text(encoding="utf-8"))["sites"]
-        dirs = {Path(row["path"]).parent for row in sites if row.get("class") == "ci-job"}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    the row's own. Tracked files only, as in the whole run: an ignored file is not source (a new one is in the diff). The
+    rows of both sides: the push hook judges the merge-base on the same files, or main's finding in one looks new."""
+    allowlist, dirs = "fleet/spawn-allowlist.json", set()
+    head = (root / allowlist).read_text(encoding="utf-8", errors="replace") if (root / allowlist).is_file() else ""
+    for text in (head, gitio.git(REPO, "show", f"{base}:{allowlist}", check=False)):
+        try:
+            dirs |= {Path(row["path"]).parent for row in json.loads(text)["sites"] if row.get("class") == "ci-job"}
+        except (ValueError, KeyError, TypeError, AttributeError):  # no such file there, or unreadable: the lint says so
+            continue
+    if not dirs:
         return []
-    beside = [(rel / path.name).as_posix() for rel in dirs for path in (root / rel).glob("*") if path.suffix in (".py", ".sh")]
-    return beside + [path.relative_to(root).as_posix() for part in ("workflows", "actions") if dirs
-                     for path in (root / ".github" / part).rglob("*.y*ml")]
+    return [rel for rel in _git_z(root, env, "ls-files", "-z")
+            if (Path(rel).suffix in (".py", ".sh") and Path(rel).parent in dirs)
+            or (rel.startswith((".github/workflows/", ".github/actions/")) and Path(rel).match("*.y*ml"))]
 
 
 def _slice(changed: list[str], base: str, root: Path) -> list[str]:
     """What a ``sliced_unless`` guard reads for this diff: the changed files, the ledgers (fleet/*.json) and every file a
-    ledger names, at the base too when the diff changes it: a deleted row un-lists a file the diff may not touch. Also
-    where the lint looks for the caller of a ``ci-job`` row."""
+    ledger names, at the base too when the diff changes it: a deleted row un-lists a file the diff may not touch."""
     ledgers = [path.relative_to(root).as_posix() for path in (root / "fleet").glob("*.json")]
     texts = [(root / rel).read_text(encoding="utf-8", errors="replace") for rel in ledgers]
     texts += [gitio.git(REPO, "show", f"{base}:{rel}", check=False) for rel in changed if re.fullmatch(r"fleet/[^/]+\.json", rel)]
     named = {json.loads(text) for ledger in texts for text in _JSON_STRING.findall(ledger)}
     # Inside the tree only: _run copies each to the same path under a temp dir.
-    return sorted(rel for rel in {*changed, *ledgers, *named, *_ci_job_callers(root)}
+    return sorted(rel for rel in {*changed, *ledgers, *named}
                   if not Path(rel).anchor and ".." not in Path(rel).parts and os.path.isfile(root / rel))
 
 
@@ -437,7 +445,8 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
     for name, step in _CI_ELSEWHERE.items():
         if name in jobs and step.sliced_unless is not None and not set(step.sliced_unless) & set(changed):
             argv = jobs[name].argv[:-2] if step.base_flag else jobs[name].argv  # the copy has no base to read
-            jobs[name] = replace(jobs[name], argv=argv, only=_slice(changed, scope_base, root))
+            callers = _ci_job_callers(scope_base, root, env) if step.ci_callers else []
+            jobs[name] = replace(jobs[name], argv=argv, only=_slice([*changed, *callers], scope_base, root))
     files_for = {
         "footguns": scope.footgun_py_files(existing),
         "detached-spawns": scope.detached_spawn_py_files(py),
