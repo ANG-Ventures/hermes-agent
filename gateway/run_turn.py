@@ -299,7 +299,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
-                    "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),
+                    "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event, self),
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
                     **wake_display_metadata(event), **inbound_record.display_metadata(event, self)},
                 message_type=event.message_type,

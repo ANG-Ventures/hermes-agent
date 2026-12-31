@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway import host_pin
+from gateway import host_pin, inbound_record
 
 logger = logging.getLogger(__name__)
 
@@ -158,13 +158,16 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
     message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one."""
+    and that is the same message, not a second one. Both are masked as the agent of a turn that runs here masks them
+    (the setting of the profile in scope: the chat's)."""
     if not message:
         return None
     persist = persist or {}
+    shown = message if persist.get("message") is None else persist["message"]
+    content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     owner = "placed-" + (hashlib.sha256(f"{session_id}\n{inbound_message_id}".encode()).hexdigest()[:32]
                          if inbound_message_id else uuid.uuid4().hex)
-    row = {"role": "user", "content": message if persist.get("message") is None else persist["message"],
+    row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
     if persist.get("display_kind"):
@@ -538,6 +541,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # message nowhere else. With it go the ones an earlier kill left unsent, in one turn, as waiting
             # messages are joined for a turn that runs here.
             own = _entry(session_id, message, inbound_message_id, persist)
+            message = own["message"] if own is not None else message
             try:
                 held[:] = await asyncio.to_thread(hold, home, session_id, own)
             except (OSError, TypeError, ValueError):
