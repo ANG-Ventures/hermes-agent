@@ -316,9 +316,10 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     return {"context": f"{recall_policy}\n\n" + "\n\n".join(augmentations)}
 
 
-def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_deleted) -> bool:
+def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_deleted) -> bool | None:
     """Remove deleted chats from this home's ``lcm.db``: their messages, and the summary nodes that hold only them.
-    Their files under ``lcm-large-outputs/`` go too, and their messages in ``lcm-archive.db``.
+    Their files under ``lcm-large-outputs/`` go too, and their messages in ``lcm-archive.db``. None when the store is not
+    this home's own: it keeps all it has, and no later call will change that.
 
     The host calls it after a chat delete commits, also in a process that never built an engine (``hermes sessions
     delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
@@ -331,15 +332,18 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
     from .config import LCMConfig
     from .externalize import remove_externalized_payloads
     from .moved_rows import moved_rows
+    from .own_store import ARCHIVE_NAME, is_own_store
 
     config, session_ids = LCMConfig.from_env(), set(session_ids)
     # A profile can have payload files and no lcm.db: its rows went to the launch profile's LCM_DATABASE_PATH before.
     store_path = _store_path(hermes_home, config)
     try:
+        if not store_path.exists() and not store_path.with_name(ARCHIVE_NAME).exists():
+            return True
+        if not is_own_store(store_path, hermes_home):
+            return None
         with moved_rows(store_path) as moved:
-            if store_path.exists():
-                return _forget_in_store(store_path, config, hermes_home, moved, session_ids, budget_s, still_deleted)
-            return _forget_moved(moved, session_ids, budget_s, still_deleted)
+            return _forget_in_store(store_path, config, hermes_home, moved, session_ids, budget_s, still_deleted)
     finally:  # the folder is this home's own, whatever became of the store
         files = remove_externalized_payloads(session_ids, config=config, hermes_home=hermes_home,
                                              still_deleted=still_deleted)
@@ -352,20 +356,16 @@ def _store_path(hermes_home: str, config=None) -> Path:
 
 
 def held_sessions(session_ids, hermes_home: str) -> set[str]:
-    """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of. None while the archive may be another profile's: dropping a chat there is for the
-    user to ask, not for a weekly look."""
+    """Which of these chats, all deleted by the user, this home's ``lcm.db`` or ``lcm-archive.db`` still has rows of. None
+    when the store is not this home's own."""
     from .config import weekly_cleanup_enabled
     from .index_pass import held_sessions as held
-    from .moved_rows import ARCHIVE_NAME, is_linked_elsewhere
+    from .own_store import is_own_store
     if not weekly_cleanup_enabled():
         return set()
     store_path = _store_path(hermes_home)
     found = held(store_path, session_ids)
-    if found and is_linked_elsewhere(store_path):
-        logger.info("LCM leaves the text of %d session(s) deleted earlier: %s is a link, maybe to another profile's file",
-                    len(found), store_path.with_name(ARCHIVE_NAME))
-        return set()
-    return found
+    return found if found and is_own_store(store_path, hermes_home) else set()
 
 
 def clear_index(hermes_home: str, budget_s: float) -> None:

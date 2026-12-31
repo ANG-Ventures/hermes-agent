@@ -69,7 +69,7 @@ def test_worker_client_adopts_unrecorded_pid_before_owner_submit(board, monkeypa
             observed["task_started_at"] = task_row["worker_started_at"]
             observed["run_pid"] = run_row["worker_pid"]
             observed["run_started_at"] = run_row["worker_started_at"]
-            check_conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+            check_conn.execute("UPDATE task_runs SET claim_expires = 1 WHERE id = ?", (claimed.current_run_id,))
             check_conn.commit()
             observed["reclaimed_mid_run"] = kb.release_stale_claims(check_conn)
             observed["status_after_sweep"] = kb.get_task(check_conn, tid).status

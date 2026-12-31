@@ -1,9 +1,7 @@
 """A chat turn on the session's pinned pool host (card t_8ce58cd5): the lease fence in the session process, and the
 gateway as the chat's holder. The real lease client, the real holder check, an injected clock; no ssh."""
 import asyncio
-import io
 import json
-import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +16,7 @@ from gateway import fabric_turn, host_pin
 from gateway.config import GatewayConfig, Platform
 from gateway.relay.holder_link import HolderLink, framed
 from gateway.session import SessionSource, SessionStore
+from tests.fabric.coordinator_fake import Coordinator
 from tests.waiting import async_wait_until
 
 KEY = b"k" * 32
@@ -1569,28 +1568,6 @@ def test_a_refused_turn_whose_row_was_never_written_takes_no_earlier_turn_out(tm
 # ---- the operator's send-back of hermes-agent#1772 at b8a9ceca7031, and the reader's probes (card t_f608c341)
 
 
-class Coordinator:
-    """The grant rule of hermes-home ``scripts/allocd.py`` ``SessionLeases.grant`` and ``release``, on the test's
-    clock: another computer gets the session when its holder released it, or 75 s after the holder's last renewal
-    with ``holder_quiet_s`` >= 45 in the ask. A refusal names the holder, as the coordinator's 409 does."""
-
-    def __init__(self, now):
-        self.now, self.row, self.asked = now, None, []
-
-    def post(self, _path, body):
-        self.asked.append(dict(body))
-        row, at, host, quiet = self.row, self.now[0], body["host"], body.get("holder_quiet_s")
-        if row is None:
-            row = {"host": host, "epoch": 1}
-        elif row["host"] != host:
-            if not row.get("released") and (at - row["at"] < 75 or quiet is None or quiet < 45):
-                said = json.dumps({"refused": True, "holder": row["host"], "epoch": row["epoch"]}).encode()
-                raise urllib.error.HTTPError("u", 409, "refused", {}, io.BytesIO(said))
-            row = {"host": host, "epoch": row["epoch"] + 1}
-        self.row = {"host": row["host"], "epoch": row["epoch"], "at": at}
-        return {"grant": grant(host, row["epoch"])}
-
-
 class Rig:
     """A gateway's ``SessionHosts`` with a coordinator, a clock the test moves, and a connection per computer that
     was given one. A computer without one does not start."""
@@ -1600,7 +1577,8 @@ class Rig:
         self.tmp, self.now, self.conns, self.answers = tmp_path, [1000.0], {}, False
         self.hosts = hosts or holder(tmp_path)
         self.restarted(self.hosts)
-        self.coord = Coordinator(self.now)
+        self.now[0] += 60       # the gateway has run for a minute: its word on a chat it never placed counts
+        self.coord = Coordinator(self.now, grant)
         monkeypatch.setattr(stub, "http_post", lambda *_a: self.coord.post)
         self.store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
         self.store._db = None
@@ -1948,6 +1926,7 @@ def test_a_placed_file_that_cannot_be_read_is_moved_aside_and_breaks_no_turn(tmp
         assert host_pin.placed_once(tmp_path) and "cannot be read" not in rig.command("")
         assert (await rig.turn("host-a"))["final_response"] == "ok"     # it goes on where it is
         rig.config["placement"]["sessions"] = "local"               # also off
+        rig.restarted(rig.hosts)                                    # the gateway started just now
         unknown = lambda: rig.hosts.run(rig.config, rig.store, rig.key, home=tmp_path, profile="default",
                                         session_id="a-chat-it-does-not-remember", message="hello", chat=CHAT)
         with pytest.raises(stub.HostUnavailable, match="again in 45 s"):

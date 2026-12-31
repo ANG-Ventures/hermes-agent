@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from functools import partial
 from pathlib import Path
@@ -146,9 +147,7 @@ def _said_ends(run: str, groups: list) -> Iterator[Tuple[int, int, int]]:
                     break
             else:
                 down = max((column[i] for i in range(first, at - 1)), default=0)
-                yield first, at, down
-                if not down:
-                    break
+                yield first, at, down   # every shape: a line of one digit may follow a number of 15
 
 
 def _in_hash(text: str, start: int, end: int) -> bool:
@@ -161,6 +160,13 @@ def _in_hash(text: str, start: int, end: int) -> bool:
     return hi - lo > end - start and _HASH.fullmatch(text, lo, hi) is not None
 
 
+def _beside_words(text: str, start: int, end: int) -> bool:
+    """Whether a word, or a picture (a card emoji), stands in the first or the last line of [start, end): those are no
+    lines of bare figures."""
+    before, after = _BREAK.split(text[max(0, start - 200):start])[-1], _BREAK.split(text[end:end + 200], maxsplit=1)[0]
+    return any(ch.isalpha() or unicodedata.category(ch) == "So" for ch in before + after)
+
+
 def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
     """``_card_spans`` of what a person typed."""
     for run in _SAID_RUN.finditer(text):
@@ -168,15 +174,12 @@ def _said_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
             continue
         groups = [g for g in _GROUP.finditer(run[0]) if g[0][0] != "\\"]
         found: List[Tuple[str, int, List[Tuple[int, int]]]] = []
-        before = text[text.rfind("\n", 0, run.start()) + 1:run.start()].strip()
-        after = text[run.end():].split("\n", 1)[0].strip()
         for first, past, down in _said_ends(run[0], groups):
             part = [(run.start() + g.start(), run.start() + g.end()) for g in groups[first:past]]
             digits = _ascii_digits("".join(text[s:e] for s, e in part))
             if (luhn(digits) and digits not in PLACEHOLDERS and (has_network_prefix(digits) or not strict)
                     and not _in_hash(text, part[0][0], part[-1][1])):
-                bare = not (first == 0 and before or past == len(groups) and after)
-                found.append((digits, down if bare else 0, part))
+                found.append((digits, 0 if down and _beside_words(text, part[0][0], part[-1][1]) else down, part))
         # Twice in ONE column: the copies of a message are looked at together, each a block of its own.
         times = Counter((digits, down) for digits, down, _start in {(digits, down, part[0][0]) for digits, down, part in found})
         yield from (part for digits, down, part in found if not down or times[digits, down] > 1)
@@ -436,12 +439,22 @@ def _mask_beside(text: str, turn: str, all_values: bool) -> str:
                           for i in range(start, end) if said[i].isalnum()}, {})
 
 
-_MASKED_CARD = re.compile(rf"(?<![^\W_])X(?:(?:{_SEP})?X){{10,11}}(?:{_SEP})?\d{{4}}(?![^\W_])")
+_MASKED_CARD = re.compile(rf"(?<!X)X(?:(?:{_SAID_SEP})?X){{10,11}}(?:{_SAID_SEP})?\d(?:(?:{_SAID_SEP})?\d){{3}}(?!\d)")
 
 
 def holds_masked_card(text: str) -> bool:
     """Whether *text* shows a card number the mask already hid."""
     return bool(_MASKED_CARD.search(text))
+
+
+def marks_every_value(text: str, numbers: Iterable[str]) -> bool:
+    """Whether *text* holds a card number the matcher does not see there, so no CVC is known by standing near it: one
+    masked before, or one of *numbers* in a shape the mask leaves (split by a mention), also when *text* shows it whole
+    further on."""
+    if holds_masked_card(text):
+        return True
+    numbers = set(numbers)
+    return bool(numbers) and not holds_only_masked(mask_card_numbers(text, json_quoting=False, said=True), numbers)
 
 
 _QUOTING = re.compile(r'[\\"]')
@@ -854,8 +867,9 @@ def mask_said_content(content: Any, beside: str = "", numbers: Iterable[str] = (
     expiry; so does one that was masked before. *numbers*: those known from elsewhere."""
     words = said_words(beside, content)
     numbers = card_numbers(words, said=True).union(numbers)
+    every = marks_every_value(words, numbers)
     masked = mask_card_numbers_in_content(content, partial(
-        mask_alike, turn=words, numbers=numbers, all_values=holds_masked_card(words), json_quoting=True))
+        mask_alike, turn=words, numbers=numbers, all_values=every, json_quoting=True))
     if isinstance(masked, list):
         texts: List[str] = []
         mask_card_numbers_in_content(masked, lambda text: texts.append(text) or text)
@@ -874,15 +888,11 @@ def mask_user_message_content(content: Any, beside: str = "") -> Any:
 
 def mask_title(title: Any) -> Any:
     """A session title a person typed, as the store may keep it: masked before and after the store joins what stood on
-    several lines. One the store refuses is left to it."""
+    several lines. One too long for the store stays so, for the store to refuse: a chat still shows it."""
     if not isinstance(title, str) or not card_knob("mask_card_numbers_user_messages"):
         return title
-    from persistence.conversation.sessions import sanitize_title
-    title = mask_said_content(title)
-    try:
-        return mask_said_content(sanitize_title(title) or "")
-    except ValueError:
-        return title
+    from persistence.conversation.sessions import clean_title
+    return mask_said_content(clean_title(mask_said_content(title)) or "")
 
 
 def _ocr(path: str) -> Tuple[Optional[str], Optional[str]]:

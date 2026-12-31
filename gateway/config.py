@@ -815,6 +815,8 @@ class GatewayConfig:
     liveness_starvation_max_hold_s: float = DEFAULT_LIVENESS_STARVATION_MAX_HOLD_S
     # Third ``gc.set_threshold`` value of the gateway process (hermes_cli/mem_trim.py); 10 is CPython's own.
     gc_full_collection_threshold: int = DEFAULT_FULL_COLLECTION_THRESHOLD
+    # Hours between two ``PHASE=object_count`` log lines (gateway/object_count.py); 0 = never.
+    object_count_interval_hours: int = 0
     # What happens when the LAST messaging adapter goes down. ``exit`` (default) shuts the gateway
     # down with the failure verdict so a supervising service manager (systemd/launchd) restarts it;
     # ``stay_alive`` keeps the process running and leaves recovery to the reconnect watcher — for
@@ -845,7 +847,7 @@ class GatewayConfig:
         "max_concurrent_sessions", "max_concurrent_turns", "user_turn_reserve",
         "startup_resume_concurrency", "multiplex_profiles",
         "liveness_starvation_load_factor", "liveness_starvation_max_hold_s",
-        "on_all_adapters_down", "gc_full_collection_threshold",
+        "on_all_adapters_down", "gc_full_collection_threshold", "object_count_interval_hours",
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -1007,6 +1009,8 @@ class GatewayConfig:
             gc_full_collection_threshold=min(MAX_FULL_COLLECTION_THRESHOLD, _coerce_optional_positive_int(
                 pick("gc_full_collection_threshold"), key_label("gc_full_collection_threshold")
             ) or DEFAULT_FULL_COLLECTION_THRESHOLD),
+            object_count_interval_hours=_coerce_optional_positive_int(
+                pick("object_count_interval_hours"), key_label("object_count_interval_hours")) or 0,
             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             max_concurrent_turns=turn_limits["max_concurrent_turns"],

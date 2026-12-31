@@ -1940,8 +1940,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "telegram": {
         "reactions": False,  # add 👀/✅/❌ reactions to messages during processing
-        # per-chat/topic ephemeral system prompts (topics inherit from parent group)
-        "channel_prompts": {},
+        "ask_buttons": True, "ask_owner_id": "",  # as the discord keys of these names
+        "channel_prompts": {},  # per-chat/topic ephemeral system prompts (topics inherit from parent group)
         "allowed_chats": "",  # if set, ONLY respond in these group/supergroup chat IDs
         "extra": {
             # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,
@@ -2834,11 +2834,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "lane_headroom": True,
             "sample_seconds": 15,
         },
-        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned
-        # card (human:* assignee/reviewer; review_requested / blocked /
-        # block_loop_detected) is deferred, never dropped. It fires when the
-        # gate clears or after this many seconds, whichever comes first.
+        # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned card (human:* assignee/reviewer;
+        # review_requested / blocked / block_loop_detected) is deferred, never dropped. It fires when the gate
+        # clears or after this many seconds. wake_window: how long a chat's card wakes wait to leave as one message.
         "wake_defer_ceiling_s": 1200,
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12},
         "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
@@ -3074,12 +3074,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # twice and launchd relaunched into a 12-minute boot. When
         # load1 > max(liveness_starvation_load_factor * ncpu, an absolute
         # floor), the watchdog logs PHASE=liveness_starved and HOLDS instead of
-        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of
-        # continuous starvation with no successful probe it exits 75 anyway with
-        # PHASE=liveness_starved_giveup.
+        # exiting. The hold is bounded: after liveness_starvation_max_hold_s of continuous
+        # starvation with no successful probe it exits 75 anyway with PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
         "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
+        "object_count_interval_hours": 0,  # hours between two PHASE=object_count log lines (live objects by type), read at start; 0 = never
         "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and

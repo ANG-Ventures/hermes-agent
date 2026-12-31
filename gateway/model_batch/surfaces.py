@@ -165,7 +165,7 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
     prefix = runner._typed_command_prefix_for(event.source.platform)
     count = "this chat" if len(asked) == 1 else f"these {len(asked)} chats"
     verb = f"Put {count} back?" if request.revert else f"Move {count}?"
-    return await runner._request_slash_confirm(
+    return await runner._request_slash_confirm(  # approval-gate-ok: gate_on above; with approvals off nothing is asked
         event=event, command="model-batch", title=verb, handler=on_choice, requester_only=True,
         message=f"**{verb}** See the list above. Text fallback: `{prefix}approve` or `{prefix}cancel`.")
 
