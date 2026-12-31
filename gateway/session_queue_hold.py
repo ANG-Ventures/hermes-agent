@@ -59,6 +59,12 @@ def queue_order(row):
     return True, *claim_order(intent=row.get('intent'), author_kind=row.get('author_kind'), rank=row.get('rank'), seq=seq)
 
 
+def in_claim_order(records):
+    """A session's queued ledger records (``AdmissionRecord``) in the order the store claims them."""
+    return sorted(records, key=lambda row: claim_order(
+        intent=row.intent, author_kind=row.author_kind, rank=row.rank, seq=row.seq))
+
+
 def is_held(live, request_id):
     """Whether the view holds *request_id*: a held row, or a reserved replacement (``reserve``) of a
     held row, still tentative until its write commits (``retire``)."""

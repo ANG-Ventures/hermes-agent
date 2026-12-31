@@ -1,7 +1,8 @@
 """What a draining gateway answers to a message it does not run, and the care of what it stores instead
 (``gateway.fork_ext.restart_followups``): a stored message's file is deleted when the message is answered.
 
-All of it applies only where ``gateway_restart_notification`` is false (``restart_notices_off``)."""
+All of that applies only where ``gateway_restart_notification`` is false (``restart_notices_off``). What it says
+about ``_update_files`` is for ``gateway.update_files``, a switch of its own."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import asyncio
 import logging
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -26,7 +28,18 @@ def drain_notice(runner: Any, event: Any, key: str) -> Optional[EphemeralReply]:
     as one, and the next boot would clear ``resume_pending`` of the turn the drain cut."""
     if getattr(event, "internal", False):
         return None
+    for path in getattr(event, "_update_files", ()) if key != "drain_queued" else ():
+        if (work := kept(runner).updates.get(path)) is not None:
+            work.refused = True  # its file goes once the chat has the notice (``replied``)
     return EphemeralReply(t(f"gateway.busy.{key}", action=runner._status_action_gerund()), ttl_seconds=0)
+
+
+def _drop_update_files(runner: Any, event: Any) -> None:
+    """The message is refused or stored elsewhere: the next process must not answer it from its update's file."""
+    from gateway.fork_ext.restart_followups import acknowledge_followup
+    for path in getattr(event, "_update_files", ()):
+        if kept(runner).updates.pop(path, None) is not None:
+            acknowledge_followup(path)
 
 
 SETTLE_POLL_S = 0.25
@@ -44,6 +57,7 @@ class _InWork:
     routes: set[str]
     taken: bool = False  # the adapter's intake has returned: until then an idle chat says nothing
     idle: bool = False  # its chat was idle at the last look
+    refused: bool = False  # an update a drain refused; the notice may still be on its way
     replied: bool = False  # its sender got a reply that is no turn's answer, or the gateway refused it
 
 
@@ -63,6 +77,11 @@ class _Kept:
     boot: str = field(default_factory=lambda: uuid.uuid4().hex[:8])  # names this process on the files it has in work
     in_work: dict[str, _InWork] = field(default_factory=dict)  # by spool file
     settling: Optional[asyncio.Task] = None  # deletes them
+    updates: dict[str, Any] = field(default_factory=dict)  # by file: the open ``update_files.OpenUpdate``
+    parked: dict[str, Any] = field(default_factory=dict)  # those left for the next process
+    spooled_updates: set[str] = field(default_factory=set)  # ids of update files whose message is in the spool
+    update_owners: weakref.WeakSet = field(default_factory=weakref.WeakSet)  # the ``update_files.UpdateFiles``
+    sweeping: Optional[asyncio.Task] = None  # deletes the update files
 
 
 MISSED = "I missed your message while restarting, please send it again"
@@ -85,6 +104,18 @@ def restart_notices_off(runner: Any, source: Any) -> bool:
     if platform_cfg is None:
         return not runner._restart_notification_allowed(platform)
     return not platform_cfg.gateway_restart_notification
+
+
+def stays_until_answered(runner: Any, event: Any) -> bool:
+    """The stored message keeps its file until it is answered. Otherwise the file goes when the adapter has the
+    message, and it is in memory only: not one that ``gateway.update_files`` had on disk before it was stored."""
+    return bool(getattr(event, "_spooled_updates", ())) or restart_notices_off(runner, event.source)
+
+
+def update_ids(event: Any) -> tuple[str, ...]:
+    """Ids of the update files whose messages *event* holds, also of those gone since it was stored."""
+    return tuple(dict.fromkeys((*getattr(event, "_spooled_updates", ()),
+                                *(followup_id(p) for p in getattr(event, "_update_files", ())))))
 
 
 def _may_answer_a_prompt(route: str) -> bool:
@@ -246,7 +277,7 @@ def followup_id(path: Any) -> str:
 def followup_metadata(event: Any) -> dict[str, list[str]]:
     """For the transcript row of the turn *event* opens: which stored messages it holds. A wake has no platform
     id and a joined message only its head's, so the row says it itself (``_own_rows``)."""
-    files = getattr(event, "_followup_files", ())
+    files = (*getattr(event, "_followup_files", ()), *getattr(event, "_update_files", ()))
     return {FOLLOWUPS_KEY: [followup_id(p) for p in files]} if files else {}
 
 
@@ -261,6 +292,8 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
     def missed(record: dict) -> bool:
         if (record.get("event") or {}).get("internal") or restored_admission(record).get("is_bot"):
             return False
+        if record.get("updates"):
+            return True
         source = SessionSource.from_dict(record["source"])
         served_later = (getattr(runner.config, "multiplex_profiles", False) and source.profile
                         and source.profile not in (getattr(runner, "_profile_configs", None) or {}))
@@ -269,6 +302,13 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
     def _load() -> tuple[list[dict], int]:
         records, stale = take_followups(missed=missed, skip=frozenset(state.queued), only=(
             lambda r: restart_notices_off(runner, SessionSource.from_dict(r["source"]))) if called_off else None)
+        state.spooled_updates.update(i for r in records for i in r.get("updates") or ())
+        # Stored a second time by a process killed before it deleted the first file (``stored_again``).
+        twice = {i for r in records for i in r.get("replaces") or ()}
+        done = [r for r in records if followup_id(r["_spool_path"]) in twice]
+        records = [r for r in records if not any(r is d for d in done)]
+        for record in done:
+            acknowledge_followup(record["_spool_path"])
         again = [r for r in records if r.get("_offered")]
         done = [r for r in again if _taken_up(runner, r["session_key"], followup_id(r["_spool_path"]),
                                                (r.get("event") or {}).get("message_id"))]
@@ -292,6 +332,7 @@ def mark_loaded(event: Any, record: dict) -> None:
     event._hermes_restart_followup_path = record["_spool_path"]
     if record.get("reason") != "queue_held":  # that one's file goes as soon as it is back in the held store
         event._followup_files = (record["_spool_path"],)
+    event._spooled_updates = tuple(record.get("updates") or ())
     event._hermes_kept_ts = record.get("ts")
     if record.get("_offered"):
         event._maybe_answered = True
@@ -302,9 +343,10 @@ def mark_loaded(event: Any, record: dict) -> None:
 
 async def drop_unwanted_notices(runner: Any, queue: list) -> None:
     """The start is over and every served profile has its settings: a missed message whose profile has restart
-    notices on is set aside without a word, as in a gateway of its own."""
+    notices on is set aside without a word, as in a gateway of its own. Not one of ``gateway.update_files``: its
+    sender was told nothing, or that it is queued."""
     from gateway.fork_ext.restart_followups import set_aside
-    for event in [e for e in queue if getattr(e, "_hermes_missed", False) and not restart_notices_off(runner, e.source)]:
+    for event in [e for e in queue if getattr(e, "_hermes_missed", False) and not stays_until_answered(runner, e)]:
         queue[:] = [e for e in queue if e is not event]
         await asyncio.to_thread(set_aside, event._followup_files[0], ".stale")
 
@@ -315,7 +357,7 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     runs: a second /undo or /yolo does harm, so a command is run at most once."""
     if (storing := getattr(event, "_hermes_storing", None)) is not None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
-    if not restart_notices_off(runner, event.source):
+    if not stays_until_answered(runner, event):
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
         return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
@@ -343,7 +385,8 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
 def replay_busy_mode(event: Any, mode: str) -> str:
     """A replayed message queues behind the one before it, in every busy mode: nobody means it to interrupt or
     steer that one now, and in a turn of its own the transcript shows that the model got it."""
-    return "queue" if getattr(event, "_followup_files", ()) else mode
+    from_the_start = getattr(event, "_hermes_startup_restore_replay", False) and getattr(event, "_update_files", ())
+    return "queue" if getattr(event, "_followup_files", ()) or from_the_start else mode
 
 
 async def _put_in_work(runner: Any, adapter: Any, event: Any) -> None:
@@ -379,18 +422,24 @@ def nobody_was_told(runner: Any, event: Any) -> None:
         if kept(runner).in_work.pop(path, None) is not None:
             logger.warning("PHASE=restart_followup_unanswered: the turn failed and its sender could not be told; "
                            "the message is offered again after the next start")
+    from gateway.update_files import _park
+    for path in getattr(event, "_update_files", ()) if runner is not None else ():
+        _park(kept(runner), path)
 
 
 def replied(runner: Any, event: Any) -> None:
     """The sender of *event* got a reply, or the gateway refused the message: no transcript row is owed."""
-    for path in getattr(event, "_followup_files", ()) if runner is not None else ():
-        if (work := kept(runner).in_work.get(path)) is not None:
+    files = (*getattr(event, "_followup_files", ()), *getattr(event, "_update_files", ())) if runner is not None else ()
+    for path in files:
+        if (work := kept(runner).in_work.get(path) or kept(runner).updates.get(path)) is not None:
             work.replied = True
+            if work.refused:  # not before: a process killed while the notice is sent would leave no trace of it
+                _drop_update_files(runner, event)
 
 
 def chat_cleared(runner: Any, route: str) -> None:
     """A /stop or /new in the chat: what it was working on or had waiting must not start by itself again."""
-    for work in kept(runner).in_work.values():
+    for work in (*kept(runner).in_work.values(), *kept(runner).updates.values()):
         work.replied = work.replied or route in work.routes
 
 
@@ -489,12 +538,13 @@ def stored_again(runner: Any, event: Any, path: Any) -> None:
     from gateway.fork_ext.restart_followups import acknowledge_followup
     if event is None:
         return
-    state = kept(runner)
+    state, event._spooled_updates = kept(runner), update_ids(event)
     for old in getattr(event, "_followup_files", ()):
         state.in_work.pop(old, None)
         state.queued.discard(old)
         acknowledge_followup(old)
-    event._followup_files = (str(path),)
+    _drop_update_files(runner, event)
+    event._followup_files, event._update_files = (str(path),), ()
 
 
 async def tell_missed(runner: Any, adapter: Any, event: Any) -> None:

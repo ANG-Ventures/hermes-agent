@@ -377,3 +377,49 @@ def test_recovery_host_state_dir_matches_the_gateway_resolver(monkeypatch, env):
         monkeypatch.setenv(name, value)
 
     assert recovery._host_state_dir() == str(_get_lock_dir())
+
+
+def _owed_rows() -> list[dict]:
+    return ((host_obligation.read_host_obligation() or {}).get("inventory") or {}).get("runtimes") or []
+
+
+def test_a_newer_commit_keeps_only_the_launchd_gateways_an_older_record_can_still_settle(tmp_path, monkeypatch):
+    """A deleted profile, another supervisor's gateway and one with no profile keep the old rule: the new pull drops them."""
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for name in ("work", "deleted"):
+        (tmp_path / "profiles" / name).mkdir(parents=True)
+    (tmp_path / "profiles" / "work" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    old = [{"kind": "gateway", "profile": name, "pid": pid, "supervisor": supervisor} for name, pid, supervisor in (
+        ("work", 1, "launchd"), ("work", 2, "launchd"), ("deleted", 3, "launchd"), ("default", 4, "systemd"))]
+    old.append({"kind": "gateway", "profile": None, "pid": 5, "stopped_unmapped": True})
+    assert host_obligation.write_host_obligation(expected_sha="a" * 40, runtimes=old)
+
+    for sha in ("b", "c"):  # one run retargets: the second rewrite keeps it too
+        assert host_obligation.write_host_obligation(expected_sha=sha * 40, owner="run")
+        assert _owed_rows() == [old[1]]
+    host_obligation.release_host_obligation("run")
+    assert _owed_rows() == old, "a run that failed before its move puts the older record back"
+
+
+@pytest.mark.parametrize("verb", ["launchd_stop", "launchd_uninstall"])
+def test_a_launchd_gateway_stopped_on_purpose_is_no_longer_owed(tmp_path, monkeypatch, verb):
+    """Else every later update would exit 1 for a gateway the user does not want."""
+    from hermes_cli import gateway as gw, gateway_launchd, gateway_service_owner
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "work")
+    monkeypatch.setattr(gateway_service_owner, "refuse_foreign_launchd_plist", lambda verb: None)
+    monkeypatch.setattr(gateway_launchd.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(gateway_launchd, "_launchd_domain", lambda: "gui/501")
+    monkeypatch.setattr(gateway_launchd.update_launchd_guard, "disarm", lambda label: None)
+    monkeypatch.setattr(gw, "get_launchd_plist_path", lambda: tmp_path / "none.plist")
+    monkeypatch.setattr(gw, "_mark_planned_stop", lambda: None)
+    monkeypatch.setattr(gw, "_wait_for_gateway_exit", lambda **k: None)
+    rows = [{"kind": "gateway", "profile": name, "supervisor": "launchd"} for name in ("default", "work")]
+    assert host_obligation.write_host_obligation(expected_sha=SHA, runtimes=rows)
+
+    getattr(gateway_launchd, verb)()
+    assert _owed_rows() == rows[:1]
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "default")
+    getattr(gateway_launchd, verb)()
+    assert host_obligation.host_obligation_present() and "inventory" not in host_obligation.read_host_obligation()
