@@ -281,6 +281,10 @@ async def worker(home, phase):
         trace['hold'] = sorted(db.admissions.queue_hold(session_id=sid))
         trace['pending'] = [r.request_id for r in db.admissions.list(session_id=sid)]
         trace['cause'] = db.turn_facts.get(original).stop_cause
+        if phase == 'release':
+            await say('42', 'hello', 'hello')
+            await async_wait_until(lambda: len(adapter.replies) >= 6, timeout=20, what='hello and five held replies')
+            assert not db.admissions.list(session_id=sid) and not db.admissions.queue_hold(session_id=sid)
     trace['sent'] = adapter.replies
     (home / 'result').write_text(json.dumps(trace))
     runner.session_store.close_all_db_handles()
@@ -307,10 +311,14 @@ def drill(root):
         else:
             assert not result['runs'] and not result['sent'] and result['cause'] == 'user_stop', result
             assert result['pending'] == result['hold'] == list('01234'), result
+            released = child(home, 'release')
+            assert released['sent'] == ['hello'] + [f'item{i}x' for i in range(5)], released
     return recovered
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('queue drills require assertions; run without -O')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     parser.add_argument('--drill', action='store_true')
