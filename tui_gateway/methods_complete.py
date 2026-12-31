@@ -59,7 +59,8 @@ def _(rid, params: dict) -> dict:
     paste_dir.mkdir(parents=True, exist_ok=True)
     from datetime import datetime
     paste_file = paste_dir / f"paste_{_paste_counter}_{datetime.now().strftime('%H%M%S')}.txt"
-    paste_file.write_text(text, encoding="utf-8")
+    from agent.redact_cards import mask_user_message_content
+    paste_file.write_text(mask_user_message_content(text), encoding="utf-8")
     placeholder = f"[Pasted text #{_paste_counter}: {line_count} lines \u2192 {paste_file}]"
     return _ok(rid, {"placeholder": placeholder, "path": str(paste_file), "lines": line_count})
 

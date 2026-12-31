@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+from agent.memory_provider import spawn_context_thread
 
 logger = logging.getLogger(__name__)
 
@@ -64,65 +66,62 @@ class WakeRefused(WakeNotAccepted):
     ``WakeNotAccepted`` names nothing and still counts, or a chat that never accepts would be asked forever."""
 
 
+class StoredRouteUnread(WakeRefused):
+    """The stored chat was not found while state.db's routing index cannot be read: that is no proof it is gone."""
+
+
 WAKE_REFUSAL_PRODUCER = "gateway-busy-queue"
 
 
-def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> Optional[str]:
+def _file_in_agent_inbox(what: str, build_text: Callable[[Any], str]) -> None:
+    """File one agent-inbox item, on its own thread: the callers run on the event loop, and the library is loaded and
+    the inbox read and written with plain file I/O (over 20 s on 2026-12-31, t_ab37987a). *build_text* gets the
+    library. Loads ``scripts/lib/agent_inbox.py`` from the fleet root the way the cron #alerts gate does; no fleet
+    root or any error only logs (fail open)."""
+    def _file() -> None:
+        try:
+            from pathlib import Path
+            from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
+            from hermes_constants import get_hermes_home
+            root = _fleet_root(Path(get_hermes_home()))
+            lib = _load_lib(root) if root is not None else None
+            if lib is None:
+                logger.warning("%s not filed: no agent inbox library", what)
+                return
+            item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", build_text(lib))
+            logger.warning("%s: agent inbox item %s", what, item.get("id"))
+        except Exception as exc:
+            logger.warning("%s not filed in the agent inbox: %r", what, exc)
+
+    spawn_context_thread(_file, name="wake-agent-inbox").start()
+
+
+def record_wake_refusal(session_key: str, depth: int, cap: int, event: Any) -> None:
     """File ONE agent-inbox item for a session whose busy queue is at its cap and refuses wakes
     (t_4a891379). The caller latches it per episode; its sender still gets ``WakeNotAccepted``.
-    The fault key makes it one item per session. Loads ``scripts/lib/agent_inbox.py`` from the fleet
-    root the way the cron #alerts gate does; no fleet root or any error only logs (fail open)."""
-    try:
-        from pathlib import Path
-        from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
-        from hermes_constants import get_hermes_home
-        root = _fleet_root(Path(get_hermes_home()))
-        lib = _load_lib(root) if root is not None else None
-        if lib is None:
-            logger.warning("wake refusal for %s not filed: no agent inbox library", session_key)
-            return None
-        meta = getattr(event, "metadata", None) or {}
-        what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
-                                         meta.get("wake_sub"), meta.get("wake_name"), meta.get("card_id")) if v)
-        text = (f"gateway: session {session_key} cannot take wakes: busy queue at cap ({depth}/{cap})\n"
-                f"Refused a wake ({what}) with WakeNotAccepted; its sender retries, and every further wake "
-                "is refused until the session's running turn drains the queue. The session is the fault, "
-                "not the sender.\n"
-                f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:busy-queue-wake-refused")
-        item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", text)
-        logger.warning("wake refused at cap for %s: agent inbox item %s", session_key, item.get("id"))
-        return item.get("id")
-    except Exception as exc:
-        logger.warning("wake refusal for %s not filed in the agent inbox: %r", session_key, exc)
-        return None
+    The fault key makes it one item per session."""
+    meta = getattr(event, "metadata", None) or {}
+    what = " ".join(str(v) for v in (getattr(event, "wake_kind", None) or "internal",
+                                     meta.get("wake_sub"), meta.get("wake_name"), meta.get("card_id")) if v)
+    _file_in_agent_inbox(f"wake refused at cap for {session_key}", lambda lib: (
+        f"gateway: session {session_key} cannot take wakes: busy queue at cap ({depth}/{cap})\n"
+        f"Refused a wake ({what}) with WakeNotAccepted; its sender retries, and every further wake "
+        "is refused until the session's running turn drains the queue. The session is the fault, "
+        "not the sender.\n"
+        f"-# fault={lib.stamp_key(session_key)}\n-# family=gateway:busy-queue-wake-refused"))
 
 
-def record_deadman_suppression(session_key: str, card: str) -> Optional[str]:
+def record_deadman_suppression(session_key: str, card: str) -> None:
     """File ONE agent-inbox item when a review-deadman tier-2 page is suppressed because the card's
     wake is still waiting, unread, in the session's queue (t_fae510f4): the card has waited past
     tier 2 and the session has taken no turn for it. The caller latches it per episode (the queued
-    slot); the fault key makes it one item per session and card. Fails open like
-    :func:`record_wake_refusal`."""
-    try:
-        from pathlib import Path
-        from cron.fork_ext.alerts_audience_gate import _fleet_root, _load_lib
-        from hermes_constants import get_hermes_home
-        root = _fleet_root(Path(get_hermes_home()))
-        lib = _load_lib(root) if root is not None else None
-        if lib is None:
-            logger.warning("deadman suppression for %s in %s not filed: no agent inbox library", card, session_key)
-            return None
-        text = (f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
-                "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
-                "The page was not queued again (it would only repeat that wake); the session is the fault: "
-                "its running turn has not drained the queue.\n"
-                f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued")
-        item = lib.Inbox(lib.inbox_dir(root)).record(WAKE_REFUSAL_PRODUCER, "warn", text)
-        logger.warning("deadman tier 2 for %s suppressed in %s: agent inbox item %s", card, session_key, item.get("id"))
-        return item.get("id")
-    except Exception as exc:
-        logger.warning("deadman suppression for %s in %s not filed in the agent inbox: %r", card, session_key, exc)
-        return None
+    slot); the fault key makes it one item per session and card."""
+    _file_in_agent_inbox(f"deadman tier 2 for {card} suppressed in {session_key}", lambda lib: (
+        f"gateway: review deadman tier 2 for {card} suppressed in session {session_key}\n"
+        "The card's wake has waited in this session's busy queue past tier 2 with no turn taken for it. "
+        "The page was not queued again (it would only repeat that wake); the session is the fault: "
+        "its running turn has not drained the queue.\n"
+        f"-# fault={lib.stamp_key(session_key + '|' + card)}\n-# family=gateway:deadman-suppressed-queued"))
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:

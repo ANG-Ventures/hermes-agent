@@ -60,7 +60,7 @@ _ASIDE_BUDGET_S = 0.5
 #: Its id after ``SET_ASIDE_PREFIX`` starts with this when the words of the rows are to leave the search indexes too.
 _CLEARED = "cleared:"
 #: After the count in a mark: the files these messages name are noted already (``retire_archives``), or stay.
-_FILES_SETTLED = " files settled"
+FILES_SETTLED = " files settled"
 #: Ids one write of ``while_gone`` checks and removes the files of.
 _GONE_BATCH = 100
 #: ``state_meta`` key prefix, one row per deleting write whose work outside the store nobody has reported done.
@@ -76,7 +76,7 @@ def leave_rows_behind(conn, session_ids: Iterable[str], *, copied: bool = False)
     for session_id in ids:
         conn.execute("INSERT OR REPLACE INTO state_meta(key,value) SELECT ?, n || ? FROM "
                      "(SELECT COUNT(*) AS n FROM messages WHERE session_id=?) WHERE n > 0",
-                     (DELETED_ROWS_PREFIX + session_id, _FILES_SETTLED if copied else "", session_id))
+                     (DELETED_ROWS_PREFIX + session_id, FILES_SETTLED if copied else "", session_id))
     references = [(table, column, rule) for table, column, rule in conn.execute(
         "SELECT m.name, f.\"from\", f.on_delete FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f "
         "WHERE m.type='table' AND f.\"table\"='sessions'").fetchall() if table != "messages"]
@@ -101,7 +101,7 @@ def set_rows_aside(conn, session_id: str, *, from_id: int = 0, active_only: bool
                          (aside, session_id, from_id)).rowcount
     if not moved:
         return False
-    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{_FILES_SETTLED if copied else f' {session_id}'}"))
+    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?)", (DELETED_ROWS_PREFIX + aside, f"{moved}{FILES_SETTLED if copied else f' {session_id}'}"))
     if active_only:  # what the trigger messages_display_identity_delete does for the copies that stay
         conn.execute(
             "UPDATE messages SET display_order = (SELECT MIN(peer.id) FROM messages AS peer WHERE peer.session_id = ?1 "
@@ -194,12 +194,12 @@ def retire_archives(holder, session_ids: Sequence[SessionId]) -> bool:
             marks = conn.execute("SELECT key, value FROM state_meta WHERE key IN (SELECT value FROM json_each(?))", (batch,)).fetchall()
             left = left or bool(marks)
             found = [(key, value, archives_named(conn, "session_id=?", key[len(DELETED_ROWS_PREFIX):]))
-                     for key, value in marks if not str(value).endswith(_FILES_SETTLED)]
+                     for key, value in marks if not str(value).endswith(FILES_SETTLED)]
 
         def _do(conn) -> None:
             for key, value, names in found:
                 if conn.execute("UPDATE state_meta SET value = value || ? WHERE key=? AND value=? AND NOT EXISTS "
-                                f"({copy_claims_sql('state_meta')})", (_FILES_SETTLED, key, value)).rowcount:
+                                f"({copy_claims_sql('state_meta')})", (FILES_SETTLED, key, value)).rowcount:
                     note_archives(conn, names)
         if found:
             holder._execute_write(_do)
@@ -242,7 +242,7 @@ def _step(conn, limit_s: float, run: _Pass) -> bool:
         run.at = session_id
         conn.execute("DELETE FROM state_meta WHERE key=?", (COPY_CLAIM_PREFIX + session_id,))  # its writer stops there
         mark = conn.execute("SELECT value FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone()[0]
-        files_stay = str(mark).endswith(_FILES_SETTLED)
+        files_stay = str(mark).endswith(FILES_SETTLED)
         while (row := conn.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id LIMIT 1",
                                    (session_id,)).fetchone()) is not None:
             if not files_stay:

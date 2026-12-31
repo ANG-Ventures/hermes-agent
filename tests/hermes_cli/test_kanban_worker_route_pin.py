@@ -152,8 +152,26 @@ def test_unpinned_worker_auth_fallback_is_recorded(board, monkeypatch):
     sub = _events(tid, "worker_route_substituted")
     assert [r for r, _ in sub] == [run_id]
     assert sub[0][1]["stage"] == "auth"
+    assert sub[0][1]["cause"] == "rate_limit"
     assert sub[0][1]["from_provider"] == "openai-codex"
     assert sub[0][1]["to_provider"] == "claude-bpr"
+
+
+def test_auth_fallback_records_the_model_id_that_is_sent(board, monkeypatch):
+    """The rung names a retired id; startup replaces it before the first call (t_ac8c514d)."""
+    tid, _ = board
+    _resolver(monkeypatch, fail={"openai-codex"}, calls=[])
+    cli = _CLI(None)
+    cli.requested_provider = "openai-codex"
+
+    def normalize(_provider):
+        cli.model = "claude-opus-5-6"
+        return True
+    cli._normalize_model_for_provider = normalize
+
+    assert cli._ensure_runtime_credentials() is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["from_model"], payload["to_model"]) == ("gpt-6-sol-900k", "claude-opus-5-6")
 
 
 def test_non_worker_keeps_silent_fallback(board, monkeypatch):

@@ -347,9 +347,11 @@ def test_ending_a_finished_run_keeps_the_claim_of_a_card_that_still_runs(db):
         tid = kb.create_task(conn, title="c", assignee="w")
         old = _add_run(conn, tid)
         conn.execute("UPDATE task_runs SET status = 'blocked' WHERE id = ?", (old,))
-        conn.execute("UPDATE tasks SET status = 'running', current_run_id = NULL, claim_lock = 'h:1', claim_expires = 100, "
-                     "worker_pid = 7, worker_started_at = 'f', last_heartbeat_at = 50 WHERE id = ?", (tid,))
-        assert _objects(conn) == OBJECTS
+        conn.execute("DROP INDEX idx_runs_one_open")  # legacy pair: the finished run still lacks an end time
+        live = _add_run(conn, tid)
+        conn.execute("UPDATE tasks SET status = 'running', current_run_id = ? WHERE id = ?", (live, tid))
+        conn.execute("UPDATE task_runs SET claim_lock = 'h:1', claim_expires = 100, worker_pid = 7, "
+                     "worker_started_at = 'f', last_heartbeat_at = 50 WHERE id = ?", (live,))
     kb.init_db()
     with kb.connect_closing() as conn:
         (run,) = _open_runs(conn, tid)

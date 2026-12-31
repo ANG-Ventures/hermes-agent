@@ -80,7 +80,7 @@ def _runtime_agent(provider, chain):
     return agent
 
 
-def _failover(agent, reason):
+def _failover(agent, reason, **kw):
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -94,7 +94,7 @@ def _failover(agent, reason):
             patch("hermes_cli.config.load_config",
                   return_value={"model": {"default": "gpt-6-sol-900k",
                                           "provider": "openai-codex"}}):
-        return try_activate_fallback(agent, reason)
+        return try_activate_fallback(agent, reason, **kw)
 
 
 def test_card_pinned_worker_refuses_midturn_failover_and_requeues(board):
@@ -248,6 +248,61 @@ def test_pool_pin_fails_over_to_sibling_pool_same_model(board):
     assert sub[0][1]["from_model"] == "claude-opus-5-5"
     assert sub[0][1]["to_provider"] == "claude-apr"
     assert sub[0][1]["to_model"] == "claude-opus-5-5"
+
+
+def test_the_event_keeps_the_cause_the_banner_shows(board):
+    """A Codex safety block arrives as HTTP 500: routed as a server error, shown as a refusal."""
+    from agent.error_classifier import FailoverReason
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    assert _failover(agent, FailoverReason.server_error,
+                     display_reason=FailoverReason.content_policy_blocked) is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["reason"], payload["cause"]) == ("server_error", "content_policy_blocked")
+
+
+def test_the_event_names_the_error_behind_a_timer_cut(board):
+    """A 429, a long wait, then our own timer: the banner says rate limit, and so does the event."""
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_failover_cause import _sleep_then_cut
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    _sleep_then_cut(agent)
+    assert _failover(agent, FailoverReason.pool_stalled, display_reason=FailoverReason.pool_stalled) is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["reason"], payload["cause"]) == ("pool_stalled", "rate_limit")
+
+
+def test_the_event_says_the_connection_was_never_made(board):
+    """The chat line says "could not connect"; the card's handback line must not say "connection dropped"."""
+    import httpx
+
+    from agent import fallback_events
+    from agent.error_classifier import FailoverReason
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    fallback_events.stash_api_error(agent, httpx.ConnectError("All connection attempts failed"), None)
+    assert _failover(agent, FailoverReason.timeout) is True
+    [(_, payload)] = _events(tid, "worker_route_substituted")
+    assert (payload["reason"], payload["cause"]) == ("timeout", "connect_failed")
+
+
+def test_a_delegated_childs_failover_is_not_the_workers(board):
+    from agent.delegation_context import delegated_child_context
+    from agent.error_classifier import FailoverReason
+
+    tid, _ = board
+    _pin_card(tid, None, None)
+    agent = _pool_agent("claude-bpr", [{"provider": "claude-apr", "model": "claude-opus-5-5"}])
+    with delegated_child_context("child"):
+        assert _failover(agent, FailoverReason.rate_limit) is True
+    assert _events(tid, "worker_route_substituted") == []
 
 
 def test_pool_pin_refuses_sibling_pool_with_a_different_model(board):

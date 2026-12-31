@@ -353,10 +353,11 @@ def test_claimed_review_card_is_never_flagged(
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="under review", assignee="daedalus")
         conn.execute(
-            "UPDATE tasks SET status='review', assignee='reviewer', "
-            "claim_lock='host:123' WHERE id=?",
+            "UPDATE tasks SET status='review', assignee='reviewer' WHERE id=?",
             (tid,),
         )
+        # After the status: a status change clears the claim of a card that is not running.
+        conn.execute("UPDATE tasks SET claim_lock='host:123' WHERE id=?", (tid,))
         conn.commit()
         assert kb.review_awaiting_human(conn) == []
 

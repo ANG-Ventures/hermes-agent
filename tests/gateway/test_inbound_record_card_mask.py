@@ -31,7 +31,8 @@ from tests.gateway.test_steer_inbound_record import (
     _agent, _busy, _correction_row, _gate_reads, _redirect, _runner, _steer, _steer_row)
 
 SAID = f"place it on {VISA}"
-MASKED = f"place it on XXXXXXXXXXXX{VISA[-4:]}"
+HIDDEN = f"XXXXXXXXXXXX{VISA[-4:]}"
+MASKED = f"place it on {HIDDEN}"
 KNOB = "mask_card_numbers_user_messages"
 
 
@@ -285,8 +286,13 @@ async def test_every_copy_of_the_words_in_a_spooled_event_is_masked_alike(monkey
     ev._parts = ((("1", "Ace"),), "stop, CVC: 817"), ((("1", "Ace"),), SAID)
     with _cfg(**{KNOB: True}):
         record, turn = await _spool(runner, ev, None)
-    stored = json.dumps(record)
-    assert not [secret for secret in (VISA, MC, "817") if secret in stored]
+    event = record["event"]
+    his = [record["text"], event["metadata"][inbound_record.KEY],
+           *(event[name] for name in ("reply_to_text", "channel_context", "_goal_prompt", "_parts", "_said"))]
+    his[1] = {name: his[1].get(name) for name in ("text", "transcript")}   # a time or an id may hold these three digits
+    his.append([part[2] for part in event["_written"]])
+    assert not [secret for secret in (VISA, MC) if secret in json.dumps(record)]
+    assert "CVC: XXX" in json.dumps(his) and "817" not in json.dumps(his)
     assert turn.text == f"stop, CVC: XXX\n\n{MASKED}"
     assert written.fitted(turn) == ("human", None)
     assert inbound_record.sender_words(turn) == ("stop, CVC: XXX", MASKED)
@@ -308,15 +314,15 @@ async def test_what_he_said_is_masked_also_when_the_queued_text_is_already(monke
 
 @pytest.mark.asyncio
 async def test_a_said_number_that_cannot_be_masked_counts_as_a_message_nobody_can_read(monkeypatch, tmp_path):
-    """Its number is glued to a letter in his own words, not in the turn text. Dropped words could be a refusal."""
+    """A mention splits its number in his own words, not in the turn text. Dropped words could be a refusal."""
     runner = _runner()
     monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
-    _, ev = _event(text=f"{VISA}x")
-    ev.text = f"{VISA} (https://e.example/) x"
+    _, ev = _event(text=f"{HALVES[0]} @b2 {HALVES[1]}")
+    ev.text = " ".join(HALVES)
     ev._written = ()
     with _cfg(**{KNOB: True}):
         record, turn = await _spool(runner, ev, None)
-    assert VISA not in json.dumps(record)
+    assert not [half for half in HALVES if half in json.dumps(record)]
     assert inbound_record.sender_words(turn) == (inbound_record.WITHDRAWN,)
 
 
@@ -338,7 +344,7 @@ async def test_a_number_split_by_the_stripped_mention_is_in_no_copy(monkeypatch,
 @pytest.mark.parametrize("typed, seen, said", [
     ("CVC: 817 (card) for SKU817A", f"CVC: 817 (card (https://e.example/{VISA})) for SKU817A",
      "CVC: XXX (card) for SKU817A"),
-    (f"{VISA}x", f"{VISA} (https://e.example/) x", inbound_record.WITHDRAWN),
+    (f"{VISA}x", f"{VISA} (https://e.example/) x", f"{HIDDEN}x"),
     (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]}", f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}",
      inbound_record.WITHDRAWN)], ids=["cvc", "glued", "mention"])
 @pytest.mark.parametrize("verb", ["queue", "edit"])
@@ -451,14 +457,12 @@ async def test_the_row_of_a_failed_turn_holds_no_number(monkeypatch, tmp_path, m
 # -- a number the raw text hides (glued to a letter) that the turn text shows ------------------------------------
 
 @pytest.mark.parametrize("said, turn", [
-    (f"{VISA}x and {MC}", f"{VISA} (https://e.example/) x and {MC}"),
-    (f"{VISA}x and {VISA}", f"{VISA} (https://e.example/) x and {VISA}"),
     (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}",
      f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}"),
     (f"pay {VISA[:4]}\\u2010@b2 {VISA[4:8]}\\u2010{VISA[8:12]}\\u2010{VISA[12:]}",
      f"pay {VISA[:4]}\\u2010 {VISA[4:8]}\\u2010{VISA[8:12]}\\u2010{VISA[12:]}"),
     (f"{VISA} and {VISA[:8]}X{VISA[8:]}", f"{VISA} and {VISA[:8]}X{VISA[8:]}")],
-    ids=["hidden link", "same number twice", "stripped mention", "escaped dashes and a mention", "X between the digits"])
+    ids=["stripped mention", "escaped dashes and a mention", "X between the digits"])
 def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
     _, ev = _event(text=said)
     ev.text = turn
@@ -469,13 +473,14 @@ def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
 
 
 @pytest.mark.parametrize("said, turn, around, kept", [
+    (f"stop, {VISA}x and {MC}", f"stop, {VISA} (https://e.example/) x and {MC}", {}, f"stop, {HIDDEN}x and XXXXXXXXXXXX{MC[-4:]}"),
     ("stop, CVC: 817 (card)", f"stop, CVC: 817 (card (https://e.example/{VISA}))", {}, "stop, CVC: XXX (card)"),
     ("stop, CVC: @b2 817", f"stop, CVC: 817 (https://e.example/{VISA})", {}, "stop, CVC: @b2 XXX"),
     ("stop, exp 09/29", "stop, exp 09/29", {"reply_to_text": f"use {VISA}"}, "stop, exp XX/XX"),
     ("stop, CVC: 817", "stop, CVC: 817", {"channel_context": f"[Kim] use {VISA}"}, "stop, CVC: XXX"),
     ("| of | CVC |\n|---|---|\n| card | 817 |", f"| of | CVC |\n|---|---|\n| card (https://e.example/{VISA}) | 817 |", {},
      "| of | CVC |\n|---|---|\n| card | XXX |")],
-    ids=["hidden link", "stripped mention", "quoted message", "channel context", "table"])
+    ids=["against a letter", "hidden link", "stripped mention", "quoted message", "channel context", "table"])
 def test_a_cvc_the_turn_text_masks_is_masked_in_the_record(said, turn, around, kept):
     """The number that marks it is not in the record itself."""
     _, ev = _event(text=said)

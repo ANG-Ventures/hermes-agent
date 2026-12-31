@@ -65,6 +65,9 @@ const DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS = 30_000
 // agent-turn ceiling (agent.gateway_timeout = 1800s) so the ack timeout only
 // ever fires when the turn itself would have been abandoned server-side.
 export const PROMPT_SUBMIT_REQUEST_TIMEOUT_MS = 1_800_000
+// A branch answers once the whole transcript is copied, in short writes that let other chats write in
+// between: a 4,000-message chat took 36 s on a loaded host. Same budget as the CLI's BRANCH_RPC_TIMEOUT.
+export const BRANCH_REQUEST_TIMEOUT_MS = 660_000
 
 export { GATEWAY_NOT_CONNECTED_MESSAGE }
 

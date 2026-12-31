@@ -538,7 +538,7 @@ class GatewayControlServer:
         return encoded + b"\n"
 
     def _session_ticket(self, request: dict, peer_subject: Optional[str]) -> dict:
-        from gateway.runtime_bootstrap import DASHBOARD_LOGIN
+        from gateway.runtime_bootstrap import DASHBOARD_LOGIN, TICKET_VIAS
         if not peer_subject or self.ticket_store is None:
             raise PermissionError("authenticated runtime bootstrap unavailable")
         if set(request) - {"protocol", "verb", "id", "params"} or request.get("protocol") != 1:
@@ -547,7 +547,7 @@ class GatewayControlServer:
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
                 or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait", "via"}
                 or params.get("restart_wait", "refuse") != "refuse"
-                or params.get("via", DASHBOARD_LOGIN) != DASHBOARD_LOGIN):
+                or params.get("via", DASHBOARD_LOGIN) not in TICKET_VIAS):
             raise PermissionError("invalid bootstrap parameters")
         if params["instance_id"] != self.ticket_store.instance_id:
             raise PermissionError("stale runtime instance")

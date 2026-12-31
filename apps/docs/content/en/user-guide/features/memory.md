@@ -440,6 +440,11 @@ The review keeps the session's own provider, endpoint and credentials, so the mo
 accepts. A matching entry wins over `provider`/`model`; a session that matches no key is reviewed as before. As with any
 different-model review, the fork replays the digest described above, not the full transcript.
 
+One exception: a one-seat Claude lane whose seat is reserved for Fable refuses every other model. When
+`model_by_main` names another model for a session on such a seat, the review runs on the lane `model.aliases` names for
+that model (`opus: claude-alr/opus`). With no such lane it is skipped, with one `Background review skipped` line in the
+log; a `/refine` also reports that in the chat.
+
 ### Same-model review reasoning
 
 A review using the same model as the parent **always inherits the parent's reasoning effort**. Setting `auxiliary.background_review.reasoning_effort` does not override it, whether the route is `auto` or explicitly selects the parent provider/model.

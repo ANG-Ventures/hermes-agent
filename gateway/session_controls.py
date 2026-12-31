@@ -286,6 +286,7 @@ class AuthorityConnection:
         from gateway.session_local_migration import bind_native_transport
         bind_native_transport(authority, self.actor, identity)
         self.native_owner = identity.get('native_bootstrap') is True
+        self.backend_forward = identity.get('backend_forward') is True  # the ticket's ``via``: no relayed client has it
         self.subscriptions = {}
         self._canonical_attachments = False
         # session_id -> [{'path', 'mime'}, ...] staged via image.attach_bytes for non-canonical plain prompt.submit.
@@ -765,7 +766,8 @@ class AuthorityConnection:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
-        snapshot = await self.resume(ref, {})
+        # A finite run (``hermes -z``, ``chat -q``, a tool's own session) draws no banner.
+        snapshot = await self.resume(ref, {}, inventory=params.get('source') not in ('oneshot', 'tool'))
         # One opportunity per gateway. Give immediate submissions priority over speculative imports.
         runner = self.authority.runner
         if (self.native_owner and not hidden and not title and params.get('source') in ('cli', 'tui')
@@ -889,7 +891,7 @@ class AuthorityConnection:
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
                 'scope': 'live'}
 
-    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool):
+    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool, inventory: bool = True):
         if live.source is None:  # a history mount runs nothing
             return {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
         if live.source.platform != Platform.LOCAL:
@@ -908,10 +910,10 @@ class AuthorityConnection:
         if opening is not None:
             opening.fire(policy, live.route)
         from gateway.session_local_inventory import snapshot_info
-        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True)
+        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True, inventory=inventory)
 
     @answers_client
-    async def resume(self, ref, params):
+    async def resume(self, ref, params, *, inventory=True):
         requested = ref.session_id
         replay_from = self.replay_cursors.get(requested)
         reconnect = requested in self.reconnects
@@ -1000,7 +1002,8 @@ class AuthorityConnection:
             # Only local routes have a frozen local launch policy to project; with it, main's banner and
             # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
             live = self.authority.sessions[snapshot.handle.ref.session_id]
-            info = await self._resume_local_info(snapshot.handle.ref, live, opening, live_reconnect=live_reconnect)
+            info = await self._resume_local_info(snapshot.handle.ref, live, opening, live_reconnect=live_reconnect,
+                                                 inventory=inventory)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
@@ -1191,9 +1194,10 @@ class AuthorityConnection:
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
                                    'display_kind', 'title_preview', 'reply_to',
-                                   'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer',
-                                   'system_context', 'client_turn_id'}
-        if forbidden or (params.get('observe_computer') and not self.native_owner):
+                                   'turn_author', 'api_text', 'goal_resume', 'host_prompt', 'model_override', 'clarify_batch',
+                                   'observe_computer', 'system_context', 'client_turn_id'}
+        if (forbidden or (params.get('observe_computer') and not self.native_owner)
+                or (params.get('host_prompt') is not None and not self.backend_forward)):
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
         if not isinstance(request_id, str) or not request_id:

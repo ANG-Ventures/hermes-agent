@@ -798,6 +798,7 @@ export function TextInput({
   onChange,
   onPaste,
   onSubmit,
+  onUndoReset,
   mask,
   mouseApiRef,
   cursorSnapshotRef,
@@ -865,9 +866,11 @@ export function TextInput({
   const cbChange = useRef(onChange)
   const cbSubmit = useRef(onSubmit)
   const cbPaste = useRef(onPaste)
+  const cbUndoReset = useRef(onUndoReset)
   cbChange.current = onChange
   cbSubmit.current = onSubmit
   cbPaste.current = onPaste
+  cbUndoReset.current = onUndoReset
 
   const raw = self.current ? vRef.current : value
   const display = mask ? raw.replace(/[^\n]/g, mask[0] ?? '*') : raw
@@ -994,6 +997,7 @@ export function TextInput({
     lineWidthRef.current = stringWidth(value.includes('\n') ? value.slice(value.lastIndexOf('\n') + 1) : value)
     undo.current = []
     redo.current = []
+    cbUndoReset.current?.()
   }, [value, submitSeq])
 
   // Declared after the value sync so it runs once the parent's answer to a submit is applied.
@@ -1205,7 +1209,7 @@ export function TextInput({
         flushParentChange()
         self.current = true
         emittedValueRef.current = next
-        cbChange.current(next)
+        cbChange.current(next, ...(track ? [] : [true]))
         // A full Ink repaint just happened. Mark it so any fast-echo backspace
         // later in this IME recompose burst is suppressed (it would write
         // "\b \b" against a baseline Ink just invalidated, stranding the U+202F
@@ -1905,9 +1909,12 @@ interface TextInputProps {
   liveValueRef?: MutableRefObject<string>
   mask?: string
   mouseApiRef?: MutableRefObject<null | TextInputMouseApi>
-  onChange: (v: string) => void
+  /** `undone`: undo or redo put this value back, the user did not type it now. */
+  onChange: (v: string, undone?: boolean) => void
   onPaste?: (e: PasteEvent) => PasteInsert | Promise<PasteResult> | null
   onSubmit?: (v: string) => void
+  /** The parent replaced the text, so nothing from before can be undone any more. */
+  onUndoReset?: () => void
   placeholder?: string
   /** Hex color for placeholder text (theme muted); SGR dim when omitted. */
   placeholderColor?: string

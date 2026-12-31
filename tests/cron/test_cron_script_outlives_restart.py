@@ -303,6 +303,109 @@ def test_settled_outcome_counts_the_run_once(env, rc):
     assert final.get("enabled", True) and final.get("state") != "completed"
 
 
+@pytest.mark.parametrize("counted", [True, False], ids=["counted-by-recovery", "not-counted"])
+def test_settled_finding_is_not_a_failure(env, counted):
+    """t_82557819: a declared findings exit settled after a restart leaves the same record whether or not
+    recovery's reconcile had already counted the run as interrupted."""
+    from cron.executions import recover_interrupted_executions
+    from cron.jobs import get_job, update_job
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job, started, release = _make_job(env, 3)
+    update_job(job["id"], {"findings_rc": 3})
+    _gateway_dies_mid_run(env, job["id"], started)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    assert recover_interrupted_executions() == 1
+    if counted:
+        InProcessCronScheduler._reconcile_jobs_after_recovery()
+        assert get_job(job["id"])["failure_streak"] == 1
+    assert _settle_script_outcomes() == 1
+
+    final = get_job(job["id"])
+    assert final["last_outcome"]["kind"] == "findings", final
+    assert (final["last_status"], final["failure_streak"], final.get("last_failure")) == ("error", 0, None), final
+
+
+@pytest.mark.parametrize("rc", [0, 3], ids=["ok", "finding"])
+@pytest.mark.parametrize("counted", [True, False], ids=["counted-by-recovery", "not-counted"])
+def test_settled_run_that_did_not_fail_keeps_the_older_failure(env, counted, rc):
+    """Prism 0d978ccef5b3: recovery's provisional stamp replaced the last real failure; settling the run as
+    no failure gives that one back."""
+    from cron.executions import recover_interrupted_executions
+    from cron.jobs import get_job, mark_job_run, update_job
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job, started, release = _make_job(env, rc)
+    update_job(job["id"], {"findings_rc": 3})
+    mark_job_run(job["id"], False, "Script exited with code 1")
+    real = get_job(job["id"])["last_failure"]
+    assert real["detail"] == "Script exited with code 1"
+    _gateway_dies_mid_run(env, job["id"], started)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    assert recover_interrupted_executions() == 1
+    if counted:
+        InProcessCronScheduler._reconcile_jobs_after_recovery()
+        assert get_job(job["id"])["last_failure"]["at"] != real["at"]
+    assert _settle_script_outcomes() == 1
+
+    final = get_job(job["id"])
+    assert (final["failure_streak"], final["last_failure"]) == (0, real), final
+
+
+@pytest.mark.parametrize("counted", [True, False], ids=["counted-by-recovery", "not-counted"])
+def test_settled_deferred_run_is_not_a_failure(env, counted):
+    """t_289dff97: rc 76 (the job did not run) settled after a restart leaves the same record whether or not
+    recovery had already counted the run: "deferred", with the streak and the last real failure as they were."""
+    from cron.executions import recover_interrupted_executions
+    from cron.jobs import get_job, mark_job_run
+    from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
+
+    job, started, release = _make_job(env, 76)
+    for _ in range(2):
+        mark_job_run(job["id"], False, "Script exited with code 1")
+    real = get_job(job["id"])["last_failure"]
+    _gateway_dies_mid_run(env, job["id"], started)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    assert recover_interrupted_executions() == 1
+    if counted:
+        InProcessCronScheduler._reconcile_jobs_after_recovery()
+        assert get_job(job["id"])["failure_streak"] == 3
+    assert _settle_script_outcomes() == 1
+
+    final = get_job(job["id"])
+    assert final["last_outcome"]["kind"] == "deferred", final
+    assert (final["last_status"], final["failure_streak"], final["error_repeat_streak"], final["last_failure"]) == (
+        "deferred", 2, 0, real), final
+
+
+@pytest.mark.parametrize("reason", [
+    "Gateway shutdown (final) killed the job's tool subprocess before the run finished.",
+    "Interrupted by shutdown before terminal completion."], ids=["gateway-shutdown", "interrupted"])
+def test_run_the_shutdown_counted_keeps_the_older_failure(env, reason):
+    """t_289dff97 (Prism aae8631b5e3a): the shutdown mark is an "error", not "unknown", and is corrected by the
+    same settle; the real failure before it must come back too."""
+    from cron.executions import recover_interrupted_executions
+    from cron.jobs import get_job, mark_job_run
+    from cron.scheduler_provider import _settle_script_outcomes
+
+    job, started, release = _make_job(env, 0)
+    mark_job_run(job["id"], False, "Script exited with code 1")
+    real = get_job(job["id"])["last_failure"]
+    _gateway_dies_mid_run(env, job["id"], started)
+    mark_job_run(job["id"], False, reason)  # what mark_running_jobs_interrupted writes before the process ends
+    assert get_job(job["id"])["last_failure"]["detail"] == reason
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    assert recover_interrupted_executions() == 1
+    assert _settle_script_outcomes() == 1
+
+    final = get_job(job["id"])
+    assert (final["last_status"], final["failure_streak"], final["last_failure"]) == ("ok", 0, real), final
+
+
 def test_record_outlives_the_runner_until_the_run_is_recorded(env):
     """Prism 111cd4f574ad: the runner returning is not the run being recorded. The record stays
     until finish_execution writes the attempt's terminal row."""

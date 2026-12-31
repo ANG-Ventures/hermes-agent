@@ -64,7 +64,7 @@ def _operator_review_claim(conn, title="approved, landing", reviewer="human"):
     host = kb._claimer_id().rpartition(":")[0]
     assert kb.claim_review_task(conn, tid, claimer=f"{host}:{_dead_pid()}", operator_claim=True)
     with kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) - 5, tid))
+        conn.execute("UPDATE task_runs SET claim_expires = ? WHERE task_id = ? AND ended_at IS NULL", (int(time.time()) - 5, tid))
     return tid
 
 
@@ -129,7 +129,7 @@ def test_review_claim_lapse_does_not_count_or_give_up(home):
             host = kb._claimer_id().rpartition(":")[0]
             assert kb.claim_review_task(conn, tid, claimer=f"{host}:{_dead_pid()}", operator_claim=True)
             with kb.write_txn(conn):
-                conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) - 5, tid))
+                conn.execute("UPDATE task_runs SET claim_expires = ? WHERE task_id = ? AND ended_at IS NULL", (int(time.time()) - 5, tid))
         assert "gave_up" not in _kinds(conn, tid)
 
 
@@ -147,7 +147,7 @@ def test_dispatcher_reviewer_run_lapse_still_counts(home, monkeypatch):
         host = kb._claimer_id().rpartition(":")[0]
         assert kb.claim_review_task(conn, tid, claimer=f"{host}:{_dead_pid()}")
         with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) - 5, tid))
+            conn.execute("UPDATE task_runs SET claim_expires = ? WHERE task_id = ? AND ended_at IS NULL", (int(time.time()) - 5, tid))
             conn.execute("UPDATE task_runs SET started_at = started_at - 100 WHERE task_id = ? AND id = "
                          "(SELECT current_run_id FROM tasks WHERE id = ?)", (tid, tid))
         assert kb.release_stale_claims(conn, failure_limit=1) == 1
@@ -167,7 +167,7 @@ def test_implementation_claim_lapse_still_counts(home, monkeypatch):
         kbd._set_worker_pid(conn, tid, 999_998)
         monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
         with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) - 5, tid))
+            conn.execute("UPDATE task_runs SET claim_expires = ? WHERE task_id = ? AND ended_at IS NULL", (int(time.time()) - 5, tid))
         assert kb.release_stale_claims(conn, failure_limit=1) == 1
         assert "gave_up" in _kinds(conn, tid)
         assert kb.get_task(conn, tid).status == "blocked"
@@ -287,7 +287,7 @@ def test_unextended_pidless_review_claim_still_counts(home):
     with kb.connect() as conn:
         tid = _operator_review_claim(conn)
         with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) + 600, tid))
+            conn.execute("UPDATE task_runs SET claim_expires = ? WHERE task_id = ? AND ended_at IS NULL", (int(time.time()) + 600, tid))
         assert kbd.count_running_tasks(conn) == 1
 
 

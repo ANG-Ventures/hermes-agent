@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -18,6 +19,8 @@ from tests.gateway.test_owner_reach import IDS, OWNER, Fleet
 from tests.waiting import async_wait_until
 
 NOT_ANSWERED = (6, "RESULT: NOT-ANSWERED")
+ANSWERED = (0, "HE SAID: The new one.\nHE SAID: B.\nRESULT: ANSWERED Echo call DL1f ended_by=bot hangup_by=bot; his words "
+               "are above\n")
 
 
 class InboxFleet(Fleet):
@@ -26,6 +29,7 @@ class InboxFleet(Fleet):
     def __init__(self, root):
         super().__init__(root)
         self.asks, self.reads, self.broken = {}, [], False
+        self.woken, self.wake_fails = [], ()  # (ask id, sid, text) of each wake; the asks whose wake fails
         self.brief = None  # what ``blocking-brief`` prints, when not each open blocking ask in full
         self.reply = {"text": (0, "approve: text delivered"), "call": NOT_ANSWERED}
 
@@ -52,11 +56,17 @@ class InboxFleet(Fleet):
                 self.door_row(kind, text, send_id=send)
             return self.reply[kind]
 
-        reach._approve, reach._door = approve, door
+        async def wake_agent(ask, sid, body):
+            self.woken.append((ask["id"], sid, body))
+            if ask["id"] in self.wake_fails:
+                raise RuntimeError("wake-agent: exit 2")
+
+        reach._approve, reach._door, reach._wake_agent = approve, door, wake_agent
         return reach
 
     def file(self, ask_id, problem="Which disk?", *, blocking=True):
         self.asks[ask_id] = {"id": ask_id, "state": "open", "problem": problem, "blocking": blocking,
+                             "class": "decision", "options": [{"key": "A", "text": "The old one"}, {"key": "B", "text": "New"}],
                              "at": self.clock(), "surfaces": {"forum": {"url": "https://discord.com/channels/9/7"}}}
 
 
@@ -358,6 +368,84 @@ async def test_a_brief_that_counts_the_asks_is_read_out_as_it_is(fleet):
         fleet.file(ask_id)
     await fleet.run(3 * 3600)
     assert _calls(fleet) == [words]
+
+
+@pytest.mark.asyncio
+async def test_an_answered_call_wakes_the_session_of_each_ask_it_named_once(fleet):
+    fleet.reply["call"] = ANSWERED
+    fleet.brief = lambda: "3 questions stop work. The two oldest: A47: Which disk? A48: Which plan?"
+    await _listening(fleet)
+    for ask_id in ("A47", "A48", "A49"):
+        fleet.file(ask_id)
+    fleet.asks["A48"]["class"] = "spend"
+    await fleet.run(3 * 3600)
+    assert len(_calls(fleet)) == 1
+    assert [(ask_id, sid) for ask_id, sid, _ in fleet.woken] == [("A47", "DL1f"), ("A48", "DL1f")]
+    decision, approval = (body for *_, body in fleet.woken)
+    assert "approve.py close --id A47 --via call --source-msg DL1f --reading <A|B>\n" in decision
+    assert "--via call" not in approval and "never approves" in approval
+    assert all("HE SAID: The new one.\nHE SAID: B." in body for body in (decision, approval))
+    assert {ask["state"] for ask in fleet.asks.values()} == {"open"}  # the gateway closed nothing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    NOT_ANSWERED,  # also a voicemail
+    (5, "HE SAID: Who is this?\nRESULT: UNCLEAR Echo call DL1f ended_by=callee hangup_by=callee: he spoke"),
+    (7, "HE SAID: Later.\nRESULT: DEFERRED Echo call DL1f ended_by=bot: he was reached"),
+    (0, "RESULT: ANNOUNCED one-way call in Echo's voice status=completed"),
+    (2, "RESULT: REFUSED")])
+async def test_a_call_he_did_not_answer_wakes_nobody(fleet, reply):
+    fleet.reply["call"] = reply
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) and fleet.woken == []
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_fails_stops_neither_the_next_wake_nor_the_timer(fleet):
+    fleet.reply["call"], fleet.wake_fails = ANSWERED, ("A47",)
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    fleet.file("A48", "Which plan?")
+    await fleet.run(3600)
+    assert [ask_id for ask_id, *_ in fleet.woken] == ["A47", "A48"]
+    assert [(r["event"], r["id"]) for r in fleet.ledger() if r["event"].startswith("call_wake")] == [
+        ("call_wake_failed", "inbox-A47"), ("call_wake", "inbox-A48")]
+    assert not reach.questions
+    fleet.file("A50", "Which room?")
+    await fleet.run(3600)
+    assert _calls(fleet)[1:] == ["A50: Which room?"]
+
+
+@pytest.mark.asyncio
+async def test_switched_off_an_answered_call_wakes_nobody(fleet):
+    (fleet.root / "config.yaml").write_text("gateway:\n  owner_inbox: {call_wake: false}\n")
+    fleet.reply["call"] = ANSWERED
+    await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(3 * 3600)
+    assert _calls(fleet) and fleet.woken == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rc", [0, 2])
+async def test_the_wake_is_queued_by_the_wake_agent_script(tmp_path, rc):
+    script, seen = tmp_path / "scripts/wake-agent", tmp_path / "seen"
+    script.parent.mkdir()
+    script.write_text("import json, pathlib, sys\nargs = sys.argv[1:]\n"
+                      "args[args.index('--body-file') + 1] = pathlib.Path(args[args.index('--body-file') + 1]).read_text()\n"
+                      f"pathlib.Path({str(seen)!r}).write_text(json.dumps(args))\nsys.exit({rc})\n")
+    reach = owner_reach.OwnerReach(tmp_path, tmp_path, {}, inbox=True)
+    ask = {"id": "A47", "profile": "aegis", "origin": {"platform": "discord", "chat_id": "7", "message_id": "8"}}
+    with pytest.raises(RuntimeError, match="exit 2") if rc else contextlib.nullcontext():
+        await reach._wake_agent(ask, "DL1f", "his words")
+    title = "A47: the owner answered the phone call, read it"
+    assert json.loads(seen.read_text()) == [
+        "--origin", "discord:7", "--title", title, "--summary", title, "--body-file", "his words",
+        "--idempotency-key", "owner-inbox-A47-call-DL1f", "--wake-name", "owner-inbox", "--human-owner",
+        "--home", str(tmp_path), "--transport", "socket", "--profile", "aegis"]
 
 
 @pytest.mark.asyncio

@@ -72,6 +72,8 @@ def set_room_context(
     reads those values inside the settings write: a concurrent routing change cannot be written back stale.
     A retried save (same ``event_id``) fills them from its own first write instead, so it returns that event
     even after another client changed the routing meanwhile."""
+    from gateway.inbound_record import row_content
+    purpose, notes = row_content(purpose), row_content(notes)
     state = _local_authority(store, placement, room_id)
     seated = {str(member.get("member_id")) for member in state.get("members") or ()}
     return dict(store.hosted_rooms.save_room_settings(

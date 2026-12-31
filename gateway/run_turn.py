@@ -259,8 +259,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         logger.info(  # health: allow HX017 -- fork: the fleet's no-reply watch and latency tools parse this line (t_37b02caa)
             "inbound message: platform=%s user=%s chat=%s msg=%r reply_to_id=%s reply_to_text=%r",
             _platform_name, source.user_name or source.user_id or "unknown", source.chat_id or "unknown",
-            (event.text or "")[:80].replace("\n", " "), getattr(event, "reply_to_message_id", None),
-            (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " "))
+            inbound_record.log_preview(event.text, self, source), getattr(event, "reply_to_message_id", None),
+            inbound_record.log_preview(getattr(event, "reply_to_text", None), self, source))
 
         from gateway.run_turn_setup_guard import run_preagent_setup
         setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
@@ -299,9 +299,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
-                    "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event, self),
-                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
-                    **wake_display_metadata(event), **inbound_record.display_metadata(event, self)},
+                    "gateway_input_owner": prepared.persistence_owner, **await inbound_record.turn_display(event, message_text, self, persisted_user_metadata_for_event),
+                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event), **wake_display_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
             )
@@ -812,15 +811,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # note rides there) so the remote reads the same transcript the local path would.
         api_messages: list[dict[str, Any]] = [{"role": "system", "content": context_prompt}] if context_prompt else []
         _api_text = self._proxy_history_text
-        api_messages += [
-            {"role": msg.get("role"), "content": _api_text(msg)}
-            for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)
-        ]
+        sent = [msg for msg in history if msg.get("role") in {"user", "assistant"} and _api_text(msg)]
+        api_messages = await inbound_record.sent_history(   # beside the text each was made from
+            [*api_messages, *({"role": msg.get("role"), "content": _api_text(msg)} for msg in sent)], self, source,
+            [*("" for _ in api_messages), *(msg.get("content") for msg in sent), message])
+        message = await inbound_record.off_loop_if_long(message, self, source, inbound_record.row_content, message, self, source)  # two stores: the remote's, and the row below; before the notes are taken, which a cancel here would lose
         # The gateway's one-shot must-deliver notes (the /branch thread correction, voice-channel
         # state, onboarding) are consumed by the local TurnRunner only; a proxied turn forwards them
         # on the user message the same way (Prism f813c37414ba), persisting the sent bytes as the
         # row's ``api_content`` sidecar so later replays keep the correction.
-        _turn_notes = "\n\n".join(self._consume_pending_turn_sidecar_notes(session_key)) if session_key else ""
+        _turn_notes = inbound_record.row_content("\n\n".join(self._consume_pending_turn_sidecar_notes(session_key)) if session_key else "", self, source)  # a thread's name is a person's too
         wire_message: Any = message
         if _turn_notes and isinstance(message, str):
             wire_message = f"{message}\n\n{_turn_notes}"
@@ -2299,9 +2299,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
                     sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
-                        **display_metadata_for_event(pending_event),
+                        **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
-                        **wake_display_metadata(pending_event), **inbound_record.display_metadata(pending_event),
+                        **wake_display_metadata(pending_event),
                         **(_leftover_steer_meta(result, pending) if pending_event is None else {})} or None,
                 )
         except asyncio.CancelledError:

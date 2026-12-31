@@ -195,7 +195,7 @@ def _codex_request(_tmp, monkeypatch):
     return made[0]._decide_exec_approval({"command": "ls"}) == made[0]._decide_apply_patch_approval({}) == "accept"
 
 
-def _slash_confirm(_tmp, _mp):
+def _slash_confirm(_tmp, mp):
     from approval.slash_confirm import mcp_reload_refusal
     from hermes_cli.cli_modal_mixin import _gated_confirm
     from hermes_cli.config import load_config
@@ -217,9 +217,34 @@ def _slash_confirm(_tmp, _mp):
         asyncio.run(GatewaySlashCommandsMixin._handle_reload_mcp_command(runner, event)),
     ]
     assert replies == ["ran", "ran"], f"/new, /reload mcp in chat: {replies}"
+    assert _model_batch(runner, mp) == [frozenset({("k",)})], "/model-batch lists the chat, then moves it unasked"
     cli = [_gated_confirm(SimpleNamespace(), "/x", key, title="", detail="", choices=[], unchanged="")
            for key in ("destructive_slash_confirm", "mcp_reload_confirm")]
     return cli == ["once", "once"] and mcp_reload_refusal(None) is None
+
+
+def _model_batch(runner, mp):
+    """``/model-batch`` with one chat to move: the moves of each batch that ran (the listing is a dry run)."""
+    from gateway.model_batch import surfaces
+    row, ran = SimpleNamespace(session_key="k", move=("k",)), []
+
+    async def answers(value):
+        return value
+
+    async def perform(_runner, request, _actor, approved=None):
+        if not request.dry_run:
+            ran.append(approved)
+        return {"batch": "b1", "rows": []}
+
+    for name, fake in {"_chat_actor": lambda _e: answers(None), "perform": perform, "_told_in": lambda *_a: answers("list"),
+                       "_changing": lambda *_a: [row], "_posted": lambda *_a: answers(True),
+                       "_report": lambda *_a: None}.items():
+        mp.setattr(surfaces, name, fake)
+    runner._track_background_task = lambda _task: None
+    event = SimpleNamespace(source=SimpleNamespace(platform="discord"), sender_id=lambda: "1",
+                            get_command_args=lambda: "--all-active --model m --provider p --reason r")
+    asyncio.run(surfaces.slash_command(runner, event))
+    return ran
 
 
 def _card_fill(_tmp, _mp):
@@ -471,6 +496,7 @@ CALL_SITES = {
     ("approval/prompt.py", "request_elicitation_consent"): "mcp_event",
     ("approval/tool_policy.py", "_ask"): "ask_rule",
     ("approval/write_approval.py", "_prompt_inline_memory_approval"): "memory_write",
+    ("gateway/model_batch/surfaces.py", "slash_command"): "slash_confirm",
     ("gateway/run_busy.py", "GatewayBusySessionMixin._maybe_confirm_destructive_slash"): "slash_confirm",
     ("gateway/session_local_editor.py", "editor_scope"): "editor_edit",
     ("gateway/session_local_editor.py", "request_editor_edit"): "editor_edit",

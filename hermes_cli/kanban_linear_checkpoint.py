@@ -706,6 +706,21 @@ def archive_local(conn, incarnation):
         conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{incarnation}")
 
 
+_SPENT = re.compile(rf"(?:{PROOF}|{REMOVALS})_[0-9a-f]{{32}}|kanban_linear_out_unenrolled_[0-9a-f]{{32}}_excluded")
+
+
+def drop_spent(conn):
+    """Drop what no code reads of the earlier enrollments once this one is active: their exact proofs, of which
+    :func:`prepare` took the removals it could prove in the transaction that activated this one, and their exclusions,
+    which each enrollment works out anew. Caller holds the write lock. Returns the names."""
+    if not _present(conn):   # an unenrolled board: the next activation reads the newest ones
+        return []
+    spent = sorted(name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if _SPENT.fullmatch(name))
+    for name in spent:
+        conn.execute(f'DROP TABLE "{name}"')
+    return spent
+
+
 def invalidate(conn):
     """Mark an active witness pending before a provider write that no local SQL statement covers (t_d94d416c:
     the attribution upgrade). Caller holds the board sync lock; same lock order as every writer. Returns the time of

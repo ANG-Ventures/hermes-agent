@@ -91,7 +91,7 @@ def _unplanned_route(conn, row, cfg, held: dict, pause_cache: dict) -> "tuple[st
             route, rule = ("wait", kpr.pin_unknown_host(ignored)), "pin_unknown_host"
         if pin is not None and pin not in (kwp.PIN_ANY, kwp.PIN_STUDIO):
             route, rule = ("wait", "pool_unavailable"), f"no pool plan ({why})"
-    if route is None and tid in kb._kwh.carried_ids(conn, [tid]) \
+    if route is None \
             and (row["workspace_kind"] or "scratch") == "scratch" \
             and kb._kwh.carried_host(conn, tid, row["workspace_path"]):
         route, rule = ("wait", "pool_unavailable"), f"carried workspace, no pool plan ({why})"

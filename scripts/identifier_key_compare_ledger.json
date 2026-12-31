@@ -731,6 +731,16 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
    "where": "hermes_cli/kanban_open_pr.py:1144 find_done_with_open_pr"
+  },
+  "hermes_cli/kanban_workspaces.py::_last_run_on::sql::LOWER(host) =::return conn.execute(\"SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ? AND id <= ?\",": {
+   "verdict": "kept",
+   "why": "pool host ids are case-insensitive names, as in _told: a byte compare would miss the run that worked in a removed directory, and the backfill would bring the directory back.",
+   "where": "hermes_cli/kanban_workspaces.py:263 _last_run_on"
+  },
+  "hermes_cli/kanban_workspaces.py::_told::sql::LOWER(host) =::if conn.execute(\"SELECT 1 FROM (SELECT started_at, (SELECT MIN(e.id) FROM task_events e WHERE e.run_id = r.id \"": {
+   "verdict": "kept",
+   "why": "pool host ids are case-insensitive names: the carry reader and place() store them in lower case, task_runs.host keeps the spelling of the run; a byte compare would miss a run and let a carry overwrite its files.",
+   "where": "hermes_cli/kanban_workspaces.py:359 _told"
   }
  }
 }

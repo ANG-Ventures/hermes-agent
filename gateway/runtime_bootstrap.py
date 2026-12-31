@@ -20,9 +20,12 @@ _PURPOSE_CAPABILITIES = {
 }
 # A grant's profile reach: its own home, or (interactive only) every served sibling.
 _SCOPES = frozenset({'profile', 'host'})
-# The one ``via`` a mint may name: the dashboard relaying a chat for a client signed in to it. The
-# grant carries it to the socket that redeems the ticket; nothing that socket sends can set it.
+# The ``via`` a mint may name: the dashboard relaying a chat for a client signed in to it, or a TUI
+# backend forwarding a text one of its commands wrote (``tui_gateway/owner_forward.py``). The grant
+# carries it to the socket that redeems the ticket; nothing that socket sends can set it.
 DASHBOARD_LOGIN = 'dashboard-login'
+BACKEND_FORWARD = 'backend-forward'
+TICKET_VIAS = (DASHBOARD_LOGIN, BACKEND_FORWARD)
 
 
 class TicketStore:
@@ -42,11 +45,10 @@ class TicketStore:
         serves (the Desktop's one shared socket); the default binds exactly ``profile_id``.
         ``refuse_restart_wait``: the socket redeeming it is refused while a restart's after-turn
         wait is open, however long after the mint that wait began (a machine poller, never a human).
-        ``via``: ``DASHBOARD_LOGIN`` when the dashboard mints an interactive ticket for a signed-in
-        client's relayed chat; the grant then carries it."""
+        ``via``: one of ``TICKET_VIAS`` on an interactive ticket; the grant then carries it."""
         if (profile_id not in self.profile_ids or purpose not in _PURPOSE_CAPABILITIES or not subject
                 or scope not in _SCOPES or (scope == 'host' and purpose != 'interactive')
-                or (via is not None and (via != DASHBOARD_LOGIN or purpose != 'interactive'))):
+                or (via is not None and (via not in TICKET_VIAS or purpose != 'interactive'))):
             raise PermissionError('bootstrap binding rejected')
         with self._lock:
             now = time.monotonic()

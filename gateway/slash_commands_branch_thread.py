@@ -50,13 +50,14 @@ def parse_branch_flags(raw: str) -> tuple[bool, bool, str]:
 
 
 def parse_branch_args(raw: str) -> tuple[bool, str]:
-    """``(stay_here, title)`` from the text after ``/branch``.
+    """``(stay_here, title)`` from the text after ``/branch``, its title as the store may keep it.
 
     Only leading flags are stripped; everything else is the optional title. The CLI strips the
     flags through the same parser so ``/branch --here`` never becomes a session titled ``--here``.
     """
+    from agent.redact_cards import mask_title
     stay_here, _fresh, title = parse_branch_flags(raw)
-    return stay_here, title
+    return stay_here, mask_title(title)
 
 
 BRANCH_NOTICE_PREFIX = "[Branched session]"

@@ -242,6 +242,7 @@ def test_t9d_request_during_existing_drain_stays_submitted_for_next_boot(
 async def test_t9k_real_startup_sequence_reconciles_before_same_boot_schedule(
     tmp_path: Path, monkeypatch
 ) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setenv("HERMES_RESUME_INTERRUPTED_TURNS", "auto")
     runner, _adapter = make_restart_runner()

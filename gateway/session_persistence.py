@@ -364,19 +364,19 @@ class ConversationWriter:
         if fresh:
             self._find_rows()
         now = conversations.renamed_keys(self._recorded, first, routes, self._asked)
-        # The gateway that made the rename saved the chat's route under its new key: that one says what the chat runs.
-        theirs = self._saved_routes() if now else {}
-        stale = {new: theirs[new] for new in now.values() if new not in routes and new in theirs}
+        # Another gateway renamed these: their rows are written, and released, as state.db has the chat (_record).
+        was = {new: old for old, new in now.items() if old == new or new not in routes}
+        self._found.update(now.values())
         if now:
             routes, self._written = conversations.rekeyed(routes, now), conversations.rekeyed(self._written, now)
             saved = {now.get(key, key) for key in saved}
         told = [(item, conversations.told_now(item, now)) for item in waiting]
         skip = self._backfill_skips(routes, [item for _, item in told], saved)
-        self._write_list(told, routes, skip, theirs)
+        self._write_list(told, routes, skip)
         due = [(key, route) for key, route in routes.items()
                if key in saved and key not in skip and route is not None and self._written.get(key) != route.row()]
         for key, route in sorted(due, key=lambda item: item[1].used_at, reverse=True):  # as in _list_sessions
-            self._attempt(self._record, key, route, routes, stale.get(key))
+            self._attempt(self._record, key, route, routes, was.get(key))
         self._file = conversations.same_file(path)
         gone = self._written.keys() - routes.keys()
         if found := gone & self._found:  # what another process, or a save still running, has in state.db is not gone
@@ -411,8 +411,7 @@ class ConversationWriter:
     def _in_another_scope(self, key: str) -> bool:
         """Whether a gateway with another sessions directory has this route in the same state.db."""
         persistence = self._store._routing_persistence
-        entry = persistence and persistence.routing.routing_entry_for_session(self._written[key][0])
-        return bool(entry) and entry.get("session_key") == key
+        return persistence is not None and conversations.has_route(persistence, key, self._written[key][0])
 
     def _backfill_skips(self, routes, waiting, saved) -> set[str]:
         home = getattr(self._store, "_routing_home", None)
@@ -427,8 +426,8 @@ class ConversationWriter:
         return self._preflight.skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
 
     def _write_list(self, waiting: list[tuple[Transition, Transition]], routes: dict[str, Optional[Route]],
-                    skip: set[str], theirs: dict[str, str]) -> None:
-        """Each of *waiting* is the item on the list, and how it reads now. *theirs*: see :meth:`_sync`."""
+                    skip: set[str]) -> None:
+        """Each of *waiting* is the item on the list, and how it reads now."""
         for listed, item in waiting:
             with self._cv:
                 if listed not in self._waiting:
@@ -437,11 +436,11 @@ class ConversationWriter:
             if isinstance(item, Moved):
                 if item.new_key in skip:
                     continue  # it waits: no later pass can tell from the routes which rows are one conversation
-                self._attempt(self._fold, item, routes, theirs.get(item.new_key) if stale else None)
+                self._attempt(self._fold, item, routes, listed.new_key if stale else None)
             elif isinstance(item, Renamed):
                 self._attempt(self._rename, item.rename, True)
             elif isinstance(item, Installed) and item.key not in skip and self._written.get(item.key) != item.route.row():
-                self._attempt(self._record, item.key, item.route, routes, theirs.get(item.key) if stale else None)
+                self._attempt(self._record, item.key, item.route, routes, listed.key if stale else None)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
                 self._waiting.remove(listed)
 
@@ -468,7 +467,7 @@ class ConversationWriter:
         conversation has it either."""
         conversations.release(key, profile=self._profile_of(key), session_id=self._written[key][0])
 
-    def _fold(self, move: Moved, routes: dict[str, Optional[Route]], saved: Optional[str]) -> None:
+    def _fold(self, move: Moved, routes: dict[str, Optional[Route]], was: Optional[str]) -> None:
         new_key = move.new_key
         self._written.pop(new_key, None)
         profile = self._profile_of(new_key)
@@ -483,7 +482,7 @@ class ConversationWriter:
             conversations.rekey(survivor, new_key)
         for _, route in reversed(move.old):  # the newest last: that is the one the chat runs now
             if route is not None:
-                self._record(new_key, route, routes, saved)
+                self._record(new_key, route, routes, was)
 
     def _rename(self, rename: conversations.Rename, own: bool = False,
                 first: Mapping[str, tuple[str, float]] = MappingProxyType({})) -> None:
@@ -511,22 +510,24 @@ class ConversationWriter:
                 self._attempt(self._rename, rename, False, first)
         self._renames_read = read
 
-    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]], saved: Optional[str] = None) -> None:
-        """*saved* is the route that another gateway's rename left under *key*: the chat runs that one's session, and
-        has run the one of *route*."""
-        profile = self._profile_of(key)
-        if saved is None or not conversations.also_ran(key, route.session_id, profile=profile):
-            session = route.session_id if saved is None else json.loads(saved)["session_id"]
+    def _record(self, key: str, route: Route, routes: dict[str, Optional[Route]], was: Optional[str] = None) -> None:
+        """*was* is the key this route has here, when another gateway has renamed it to *key* since: the chat has run
+        its session, and what it runs now is what state.db says, whoever ended before it wrote that down."""
+        profile, store = self._profile_of(key), self._store
+        also_ran = functools.partial(
+            conversations.also_ran, key, route.session_id, profile=profile,
+            current=lambda: conversations.saved_session(store._routing_persistence, store._routing_scope(), key, was or key))
+        if was is None or not also_ran():
             upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
-                                       session_id=session, transport_profile=route.transport_profile)
+                                       session_id=route.session_id, transport_profile=route.transport_profile)
             try:
                 upsert()
             except conversations.ConversationConflict as exc:
                 self._settle_conflict(key, exc, upsert, routes)
-            if saved is not None:
-                conversations.also_ran(key, route.session_id, profile=profile)
+            if was is not None:
+                also_ran()
             self._found.discard(key)
-        if saved is None or (live := routes.get(key)) and live.row() == route.row():
+        if was is None or (live := routes.get(key)) and live.row() == route.row():
             self._written[key] = route.row()
 
     def _settle_conflict(self, key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
@@ -999,8 +1000,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         ``_load_lock`` and has marked the reconciliation pass in progress."""
         try:
             durable = store.routing.load_routing_entries(routing_scope=self._routing_scope())
-        except Exception as exc:
-            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc, exc_info=True)
+        except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
+            self._state.say_unread(exc)
             return
         parsed: list[tuple[str, Any, str]] = []
         parsed_entries = []
@@ -1555,8 +1556,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             return False
         try:
             durable = store.routing.load_routing_entries(routing_scope=self._routing_scope())
-        except Exception as exc:
-            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc, exc_info=True)
+        except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
+            self._state.say_unread(exc)
             return False
         parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):

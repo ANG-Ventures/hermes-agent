@@ -405,7 +405,7 @@ def _linear_card_state(conn: sqlite3.Connection, task_id: str) -> Optional[dict]
 
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
                current_run_started_at: Optional[int] = None) -> dict[str, Any]:
-    d = asdict(task)
+    d = dict(vars(task))  # not asdict: its deep copy of 900 cards costs more than their JSON
     # Derived age metrics so the UI can colour stale cards without client deltas.
     try:
         d["age"] = kanban_db.task_age(task)
@@ -472,19 +472,16 @@ def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[d
 
 # --- GET /board -------------------------------------------------------------
 
-#: Unbounded text a board card does not draw. GET /tasks/:id carries all of it.
-_DETAIL_ONLY_FIELDS = ("body", "result", "last_failure_error")
-
-
 def get_board(
     tenant: Optional[str] = None, include_archived: bool = False, board: Optional[str] = None,
     workflow_template_id: Optional[str] = None,
     current_step_key: Optional[str] = None, session: Optional[str] = None, assignee: Optional[str] = None,
     q: Optional[str] = None, home: Optional[str] = None, done_limit: int = kbr.DONE_LIMIT) -> dict[str, Any]:
     """The board grouped by status column: open columns complete, ``done`` the newest ``done_limit`` cards plus
-    the column's ``total``. Cards leave out what only the drawer shows (:data:`_DETAIL_ONLY_FIELDS`, diagnostics)."""
+    the column's ``total``. Cards leave out what only the drawer shows (``kbr.DETAIL_ONLY_FIELDS``, diagnostics)."""
     q = (q or "").strip()
     with _board_conn(board) as (board, conn):
+        conn.text_factory = kbr.fast_text
         viewer_home = _viewer_home_ids(session)
         viewer_filter = kanban_db.home_filter(viewer_home, callers=[session.strip()] if session else [])
         worker_created = _worker_created_ids(conn)
@@ -496,9 +493,10 @@ def get_board(
         card_ids = [t.id for t in tasks]
         # Link / comment / progress rollups are each one aggregate query rather than N per-task lookups.
         link_counts: dict[str, dict[str, int]] = {}
-        for row in conn.execute("SELECT parent_id, child_id FROM task_links").fetchall():
-            link_counts.setdefault(row["parent_id"], {"parents": 0, "children": 0})["children"] += 1
-            link_counts.setdefault(row["child_id"], {"parents": 0, "children": 0})["parents"] += 1
+        for side, own in (("children", "parent_id"), ("parents", "child_id")):
+            for row in conn.execute(f"SELECT {own} AS id, COUNT(*) AS n FROM task_links "
+                                    f"WHERE {own} IN ({kbr._placeholders(card_ids)}) GROUP BY {own}", card_ids):
+                link_counts.setdefault(row["id"], {"parents": 0, "children": 0})[side] = row["n"]
         comment_counts: dict[str, int] = {
             r["task_id"]: r["n"] for r in conn.execute(
                 f"SELECT task_id, COUNT(*) AS n FROM task_comments WHERE task_id IN ({kbr._placeholders(card_ids)}) GROUP BY task_id",
@@ -532,7 +530,7 @@ def get_board(
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
                            current_run_started_at=run_start_map.get(t.id))
-            for field in _DETAIL_ONLY_FIELDS:
+            for field in kbr.DETAIL_ONLY_FIELDS:
                 d.pop(field, None)
             origin = recorded.get(t.id, origins.get(t.session_id))
             d["home_channel"] = channel_names.get(origin, origin[1]) if origin else None

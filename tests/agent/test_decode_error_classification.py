@@ -20,7 +20,7 @@ The fix classifies body-decode failures as their own reason:
 ``retryable=False`` (retrying reproduces it exactly), ``should_fallback=True``
 (advance the chain on the FIRST hit), ``should_rotate_credential=False`` (the
 key is fine; the bytes are not), and a distinct user-facing label so the
-announce reads "corrupt response" rather than the misleading "connection issue".
+announce reads "the provider sent an unreadable reply" rather than the misleading "connection issue".
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class TestDecodeErrorClassification:
     def test_label_is_honest_and_specific(self):
         """'connection issue' actively misled during the incident."""
         label = _fallback_reason_label(FailoverReason.decode_error)
-        assert label == "corrupt response"
+        assert label == "the provider sent an unreadable reply"
         assert label != "connection issue"
 
 

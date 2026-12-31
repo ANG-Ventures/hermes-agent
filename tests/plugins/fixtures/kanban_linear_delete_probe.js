@@ -49,6 +49,7 @@ function page(onDelete, answers) {
     selectedIds: new Set(["t_a", "t_b"]), setSelectedIds: () => {}, setError: (m) => errors.push(m),
     loadBoard: () => { reloads++; },
     kanbanDialogs: { request: (d) => { dialogs.push(d); return Promise.resolve({ confirmed: answers.shift() }); } },
+    confirmFor: (_ids, d) => env.kanbanDialogs.request(d),  // its check of the cards: kanban_saved_copy_probe.js
     SDK: { fetchJSON: (url, init) => {
       calls.push([init.method, url, init.body ? JSON.parse(init.body) : null]);
       if (init.method === "DELETE") { const e = onDelete(); return e ? Promise.reject(e) : Promise.resolve({}); }

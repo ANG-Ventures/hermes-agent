@@ -62,14 +62,14 @@ export function dismissPaintedPromptSuggestion(): void {
 
 /**
  * A key over a painted ghost (only ever on an empty, idle composer). Tab / Right arrow make it the
- * draft, never a send, and report true. Esc hides it and reports false, so Esc still does its own
- * job: Esc Esc keeps opening backtrack.
+ * draft, never a send, and report true; the model wrote it, so it is never read for shell. Esc hides
+ * it and reports false, so Esc still does its own job: Esc Esc keeps opening backtrack.
  */
 export function handlePromptSuggestionKey(
   key: Key,
   suggestion: null | string | undefined,
   menuOpen: boolean,
-  setInput: (text: string) => void,
+  setUntypedInput: (text: string) => void,
   liveDraft = ''
 ): boolean {
   if (!suggestion || liveDraft.length > 0) {
@@ -89,7 +89,7 @@ export function handlePromptSuggestionKey(
     return false
   }
 
-  setInput(suggestion)
+  setUntypedInput(suggestion)
 
   return true
 }

@@ -200,6 +200,22 @@ def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
             " SELECT id FROM kept)", (keep_per_job,)).rowcount
 
 
+def closed_count(conn: sqlite3.Connection) -> int:
+    return conn.execute(f"SELECT count(*) FROM occurrences WHERE NOT ({_IS_OPEN})").fetchone()[0]
+
+
+def holds_slots(conn: sqlite3.Connection) -> bool:
+    """``hand_back`` has something to do."""
+    return conn.execute(f"SELECT 1 FROM occurrences WHERE {_IS_OPEN} UNION ALL"
+                        " SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone() is not None
+
+
+def hand_back(conn: sqlite3.Connection) -> None:
+    """jobs.json holds the slots from here on: only the closed rows stay. A scan makes the open ones again."""
+    conn.execute(f"DELETE FROM occurrences WHERE {_IS_OPEN}")
+    conn.execute("DELETE FROM mirror_state WHERE k GLOB 'occ:*'")
+
+
 def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
     """Count every committed comparison, not just the first warning per process."""
     conn.execute("INSERT INTO occurrence_stats VALUES(1, 1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
@@ -310,6 +326,21 @@ def _blocked(job, rows, latest):
     return bool(at and (not latest or latest < at) and not rows)
 
 
+def unclaimed_dispatch(job, rows, now):
+    """Only a still-waiting row can come back. The stamp supplies dispatcher liveness
+    and wall-zone spelling, not authority to recreate a closed occurrence."""
+    from cron.occurrences import unclaimed_pending_slot
+
+    if not job.get('pending_slot'):
+        return None
+    slot = unclaimed_pending_slot(job, now)
+    at = scheduled_instant(slot)
+    if at and any(r.due_at == at and (r.state == 'due' or r.state == 'held' and
+                  (r.not_before or r.due_at) <= now.astimezone(UTC).isoformat()) for r in rows):
+        return slot
+    return None
+
+
 def _project(job, rows):
     """Project the waiting slots, preserving the wall-zone spelling of an equal instant.
     A tick's pending slot precedes the already advanced next slot. Keep the pending
@@ -342,6 +373,8 @@ def _project(job, rows):
         from cron.jobs import NEXT_RUN_EXPR_KEY
         job[NEXT_RUN_EXPR_KEY] = row.schedule_key
     if row.hold_reason == 'quota':
+        if row.cause == 'retry':
+            job['quota_hold_cron_expr'] = row.schedule_key
         job['quota_hold_until'] = job['next_run_at']  # this instant, and spelled alike: readers compare the text
 
 
@@ -453,6 +486,11 @@ def reconcile(conn, local, *, enabled, named=None):
         if not rows or not enabled:
             _advance_closed(conn, copy, jid, latest, enabled)
             rows = open_for(conn, jid)
+        if enabled:
+            # The schedule fingerprint belongs to the occurrence. Fold it back
+            # only when handing authority to the field reader.
+            copy.pop('next_run_expr', None)
+            copy.pop('quota_hold_cron_expr', None)
         if copy != job:
             changed[jid] = rs.split_job(copy)[1]
         if enabled:

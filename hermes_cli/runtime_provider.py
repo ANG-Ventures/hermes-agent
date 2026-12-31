@@ -12,6 +12,7 @@ import functools
 import json
 import logging
 import re
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
     AUTH_TYPE_OAUTH, CredentialPool, PooledCredential, _is_manual_source, credential_pool_matches_provider,
     custom_provider_pool_key_candidates, load_pool,
 )
+from agent.command_token_source import materialize_probe_api_key
 from agent.secret_scope import get_secret_str
 from hermes_cli.runtime_readiness import runtime_has_credentials
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
@@ -35,7 +37,7 @@ from hermes_cli.auth import (  # resolve_external_process_provider_credentials i
     resolve_external_process_provider_credentials,
     has_usable_secret, is_actual_local_base_url, looks_like_openrouter_key, normalize_actual_base_url,
 )
-from hermes_cli.auth_declared_providers import provider_env_base_url
+from hermes_cli.auth_declared_providers import POOLED_KEY_STAYS_ON_ROW, provider_env_base_url, resolve_provider_base_url
 from hermes_cli import config as _config_mod
 from hermes_cli import models as _models  # attribute access keeps ``hermes_cli.models.<name>`` patches effective
 from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
@@ -519,19 +521,19 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     if not token:
         # A benched key is not a missing credential; telling the user to re-authenticate
         # would send them chasing a cooldown that lifts on its own.
-        from agent.auxiliary_unavailable import pool_cooldown_message
-        if cooldown := pool_cooldown_message("anthropic", rate_limited_only=True):
-            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+        from agent.auxiliary_unavailable import pool_cooldown
+        if cooldown := pool_cooldown("anthropic", rate_limited_only=True):
+            raise AuthError(cooldown[0], provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=cooldown[1])
         if model and (unscoped := resolve_anthropic_token()):
-            raise AuthError(_anthropic_model_refusal(unscoped, model), provider="anthropic",
-                            code=MODEL_RATE_LIMITED_CODE)
+            refusal, wait = _anthropic_model_refusal(unscoped, model)
+            raise AuthError(refusal, provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=wait)
         # Every stored login cooling for this model: the model-less lookup above is refused by the same
         # windows, so it cannot tell a cooldown from an empty store (#128510).
         if model and (reset := _anthropic_model_reset(model)):
             from agent.auxiliary_unavailable import format_local_reset
             raise AuthError(f"Every Anthropic credential is rate-limited for {model} until {format_local_reset(reset)}; "
                             "other Claude models remain available (see `hermes auth list`).",
-                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=reset - time.time())
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG, provider="anthropic")
     return token
 
@@ -553,7 +555,8 @@ def _anthropic_model_reset(model: str) -> Optional[float]:
     return min(w for w in waits if w) if waits and all(waits) else None
 
 
-def _anthropic_model_refusal(token: str, model: str) -> str:
+def _anthropic_model_refusal(token: str, model: str) -> tuple[str, Optional[float]]:
+    """``(message, seconds until the credential's own cooldown ends or None)``."""
     from agent.auxiliary_unavailable import format_local_reset
     from agent.credential_pool import load_pool
 
@@ -565,9 +568,9 @@ def _anthropic_model_refusal(token: str, model: str) -> str:
     if reset is not None:
         return (f"The Anthropic credential in use is rate-limited for every Claude model (a credential-wide "
                 f"429) until {format_local_reset(reset)}. Wait for the reset, use a different Anthropic "
-                "key or login, or switch provider with `hermes model`.")
+                "key or login, or switch provider with `hermes model`."), reset - time.time()
     return (f"Anthropic credentials are rate-limited for {model}; "
-            "other Claude models remain available (see `hermes auth list`).")
+            "other Claude models remain available (see `hermes auth list`)."), None
 
 
 def _host_derived_api_key(base_url: str) -> str:
@@ -635,7 +638,6 @@ def _finalize_base_url(provider: str, api_mode: str, base_url: str) -> str:
     if _models.opencode_provider_family(provider) is not None:
         base_url = _models.normalize_opencode_base_url(provider, api_mode, base_url)
     if provider == "lmstudio":
-        from hermes_cli.auth_declared_providers import resolve_provider_base_url
         base_url = resolve_provider_base_url("lmstudio", "", base_url, base_url, bundled_only=True)
     if provider == "actual":
         base_url = normalize_actual_base_url(base_url)
@@ -753,6 +755,13 @@ _POOL_ENTRY_SIMPLE_MODES: dict[str, tuple] = {
 
 def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url) -> tuple:
     """(api_mode, base_url) for a pool entry of ``provider``."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if (isinstance(entry, PooledCredential) and pconfig and pconfig.auth_type == "api_key"
+            and provider not in POOLED_KEY_STAYS_ON_ROW
+            and (entry.base_url or "").rstrip("/") in ("", default := (pconfig.inference_base_url or "").rstrip("/"))):
+        # Also a relay with its own key, which the row's effective URL leaves out: the caller swaps that key in.
+        configured = _config_base_url_for_provider(model_cfg, provider)
+        base_url = configured if configured != default and configured else base_url
     if provider == "actual" and str(getattr(entry, "source", "")).startswith("env:"):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url
     if provider in _POOL_ENTRY_SIMPLE_MODES:
@@ -793,7 +802,6 @@ def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_u
         return api_mode, (re.sub(r"/v1/?$", "", base_url) if api_mode == "anthropic_messages" else base_url)
     # Missing and registry-default endpoints may use this provider's configured URL.
     # An explicit per-credential endpoint remains authoritative.
-    pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and (not base_url or base_url.rstrip("/") == pconfig.inference_base_url.rstrip("/")):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url or pconfig.inference_base_url
     return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True), base_url
@@ -1244,6 +1252,61 @@ def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], t
     return _runtime("anthropic", "anthropic_messages", base_url, token, source="env", requested_provider=requested_provider)
 
 
+def _unpooled_key_base_url(provider: str, model_cfg: dict[str, Any], creds: dict[str, Any]) -> str:
+    """Endpoint of an API-key provider's key that no pool row holds: ``model.base_url`` when the configured provider
+    matches (e.g. api.minimaxi.com China endpoint), else the credentials' own. For Kimi the registry default that
+    ``/model`` saves is no choice: ``KIMI_BASE_URL`` or the key's prefix decides."""
+    configured = _config_base_url_for_provider(model_cfg, provider)
+    default = (PROVIDER_REGISTRY[provider].inference_base_url or "").rstrip("/")
+    if configured == default and provider in ("kimi-coding", "kimi-coding-cn"):
+        configured = ""
+    return _actual_url(provider, configured or creds.get("base_url", "").rstrip("/"))
+
+
+def _turn_pool_row(provider: str, key: str = "") -> tuple[Any, str]:
+    """``(row, key)`` a turn on ``provider`` picks from the pool, read-only; when every row is resting, the row that
+    holds ``key``, so a key bound to a URL is never listed elsewhere. ``(None, key)`` without either."""
+    pool = _optional_runtime_pool(provider)
+    if picked := choose_pool_key(pool, provider, mode="choose"):
+        return picked.entry, picked.api_key
+    rows = pool.entries() if pool is not None and key else ()
+    return next((r for r in rows if key in (r.access_token, r.runtime_api_key)), None), key
+
+
+def _pool_row_url(provider: str, row: Any, model_cfg: dict[str, Any]) -> str:
+    return _pool_entry_mode_and_url(provider, row, model_cfg, _effective_model(model_cfg, None),
+                                    _pool_entry_base_url(row).rstrip("/"))[1]
+
+
+def listing_credentials(provider: str, model_cfg: dict[str, Any]) -> tuple[str, str]:
+    """``(key, endpoint)`` for a model list of an API-key ``provider``: the pair a turn sends. The provider's URL is
+    resolved only for a key outside the pool, because Z.AI's is found by probing its hosts with the key."""
+    if (pconfig := PROVIDER_REGISTRY.get(provider)) is None:  # a ``providers.<id>`` entry: its own key and URL
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
+        return str(creds.get("api_key") or "").strip(), str(creds.get("base_url") or "").strip()
+    row, key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
+    if row is None:
+        creds = auth_mod.resolve_api_key_provider_credentials(provider)
+        key, url = str(creds.get("api_key") or "").strip(), _unpooled_key_base_url(provider, model_cfg, creds)
+    else:
+        url = _pool_row_url(provider, row, model_cfg)
+    declared, entry_key = _owned_url_credential(url, model_cfg, provider)
+    return (materialize_probe_api_key(entry_key) if declared else key), url
+
+
+def config_url_takes_key(provider: str, model_cfg: dict[str, Any], base_url: str) -> bool:
+    """Whether a turn on ``provider`` calls ``base_url``, the config's ``model.base_url``, so its model list may too.
+    A turn ignores that URL under an alias (``provider: glm``) and for a pool key bound to another endpoint. Reads
+    the key without its URL: a cache check runs this, and resolving Z.AI's URL would probe."""
+    pconfig = PROVIDER_REGISTRY.get(provider)
+    if pconfig is None or pconfig.auth_type != "api_key" or provider == "anthropic":
+        return True  # other sign-ins have their own endpoint rules
+    if not _config_base_url_for_provider(model_cfg, provider):
+        return False
+    row, _key = _turn_pool_row(provider, auth_mod._resolve_api_key_provider_secret(provider, pconfig)[0])
+    return row is None or _pool_row_url(provider, row, model_cfg).rstrip("/") == _actual_url(provider, base_url).rstrip("/")
+
+
 def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model) -> dict[str, Any]:
     """Registry ``api_key`` providers (z.ai/GLM, Kimi, MiniMax, …) from env/config."""
     creds = resolve_api_key_provider_credentials(provider)
@@ -1253,8 +1316,7 @@ def _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, 
         cfg_url = _config_base_url_for_provider(model_cfg, provider)
         if is_actual_local_base_url(normalize_actual_base_url(cfg_url or creds.get("base_url", "").rstrip("/"))):
             creds = {**creds, "api_key": ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, "source": creds.get("source") or "local-offline"}
-    # Honour model.base_url when the configured provider matches (e.g. api.minimaxi.com China endpoint).
-    base_url = _actual_url(provider, _config_base_url_for_provider(model_cfg, provider) or creds.get("base_url", "").rstrip("/"))
+    base_url = _unpooled_key_base_url(provider, model_cfg, creds)
     declared, entry_key = _owned_url_credential(base_url, model_cfg, provider)
     if declared:  # the URL's owner supplies the key; the built-in's env key is another account's
         creds = {**creds, "api_key": entry_key, "source": "config:providers"}
@@ -1511,7 +1573,7 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
 
 def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_base_url) -> None:
     """No rung resolved the named provider. Only a separately specified endpoint can still serve it."""
-    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown_message
+    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_readiness import missing_credentials_suffix
 
@@ -1519,8 +1581,8 @@ def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_bas
     # /model persists the provider's own endpoint; that alone is not a custom route.
     if url and (str(explicit_api_key or "").strip() or url != normalize_route_base_url(pconfig.inference_base_url)):
         return
-    if cooldown := pool_cooldown_message(provider, rate_limited_only=True):
-        raise AuthError(cooldown, provider=provider, code=MODEL_RATE_LIMITED_CODE)
+    if cooldown := pool_cooldown(provider, rate_limited_only=True):
+        raise AuthError(cooldown[0], provider=provider, code=MODEL_RATE_LIMITED_CODE, retry_after=cooldown[1])
     message = pool_billing_message(provider) or (
         f"No usable credentials for provider '{provider}'. Run `hermes auth add {provider}` to sign in."
         f"{missing_credentials_suffix(provider)}")
@@ -1605,7 +1667,9 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
         # chain, leave the caller's endpoint-specific missing-key diagnostic intact.
         if not runtime_has_credentials(primary) and get_fallback_chain(config):
             provider = str(primary.get("provider") or requested or "auto")
-            raise AuthError(f"No usable credentials for provider '{provider}'.", provider=provider, code="missing_credentials")
+            # "auto" swallows a detected login's failure to try the env keys; that failure is the reason, not a missing key.
+            raise primary.get("auth_error") or AuthError(
+                f"No usable credentials for provider '{provider}'.", provider=provider, code="missing_credentials")
         return primary, None
     except AuthError as primary_exc:
         for entry in get_fallback_chain(config):
@@ -1633,7 +1697,8 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                            primary_failure_wording(primary_exc)[0], primary_exc, provider, model)
             # Carry the primary's failed login forward: if the backup then fails, the turn's copy must
             # lead with the re-login, not only the backup's error.
-            from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
+            from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY, primary_auth_failure_from_exc, resolution_away
+            runtime[AWAY_KEY] = resolution_away(primary_exc)
             if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested, target_model),
                                                         runtime["provider"]):
                 runtime[RUNTIME_KEY] = failure

@@ -27,6 +27,7 @@ from gateway.inbound_reply_context import with_reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from gateway.platforms.helpers import note_inbound_settled
 from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import (
     carry_silently, chat_cleared, drain_notice, park_during_start, question_stays_open, queues_in_drain, replay_busy_mode, replied)
@@ -342,11 +343,9 @@ class GatewayInboundMixin(
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
             return ""
-        logger.info(
-            "Gateway turn paused by global emergency stop (platform=%s chat=%s)",
-            getattr(getattr(source, "platform", None), "value", "unknown"),
-            getattr(source, "chat_id", None) or "unknown",
-        )
+        note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        logger.info("Gateway turn paused by global emergency stop (platform=%s chat=%s)",
+                    getattr(getattr(source, "platform", None), "value", "unknown"), getattr(source, "chat_id", None) or "unknown")
         return _paused_notice
 
     @staticmethod
@@ -395,7 +394,7 @@ class GatewayInboundMixin(
                     _recognized_cmd = _cmd_def.name if _cmd_def else retired_command(cmd)  # retired: not an answer
             response_text = "" if _recognized_cmd else (event.text or "").strip()
         if response_text:
-            err = self._hm_write_update_response(response_text)
+            err = self._hm_write_update_response(inbound_record.row_content(response_text, self, event.source))
             if err is not None:
                 logger.warning("Failed to write update response: %s", err)
                 return t("gateway.update.reply_failed", error=err)
@@ -1448,9 +1447,7 @@ class GatewayInboundMixin(
             logger.debug("Skill command check failed (non-fatal): %s", e)
         return None
 
-    async def _hm_pending_reply_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str
-    ) -> Optional[str]:
+    async def _hm_pending_reply_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
         Only events that may control the gateway (``allow_gateway_control``) can answer them, never
         an admitted turn: it was offered here before its commit, or a slash command queued it."""
@@ -1462,11 +1459,12 @@ class GatewayInboundMixin(
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+        if _reply is not None:
+            note_inbound_settled(self._delivery_adapter_for(source), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return _reply
 
-    async def _hm_pre_turn_intercepts(
-        self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
-    ) -> tuple[bool, Optional[str]]:
+    async def _hm_pre_turn_intercepts(self, event: MessageEvent, source: SessionSource, _quick_key: str,
+                                      is_internal: bool) -> tuple[bool, Optional[str]]:
         """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
         intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
         a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
@@ -2130,7 +2128,7 @@ class GatewayInboundMixin(
             return None
         if not keyed:
             return None  # no key for an in-place upgrade: the note is appended once STT ends
-        await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+        await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
         logger.info("stt after /stop: chat=%s note persisted to session %s (no reply); transcript follows",
                     _STT_LOG_CHAT.get(), session_id)
         return await self.async_session_store.transcript_route(session_id)
@@ -2184,11 +2182,11 @@ class GatewayInboundMixin(
         if not session_id:
             return
         if not keyed:
-            await self.async_session_store.append_to_transcript(session_id, self._post_stop_voice_row(event, text))
+            await self.async_session_store.append_to_transcript(session_id, await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_row))
             logger.info("stt after /stop: chat=%s note persisted to session %s (no reply)",
                         _STT_LOG_CHAT.get(), session_id)
             return
-        content, _ = self._post_stop_voice_content(event, text)
+        content, _ = await inbound_record.off_loop_for(event, text, self, self._post_stop_voice_content)
         if await self.async_session_store.upgrade_post_stop_voice_note(session_id, str(event.message_id), content):
             logger.info("stt after /stop: chat=%s note in session %s upgraded to transcript", _STT_LOG_CHAT.get(), session_id)
         else:
