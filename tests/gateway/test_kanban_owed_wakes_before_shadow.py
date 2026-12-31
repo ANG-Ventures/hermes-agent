@@ -2,16 +2,19 @@
 a way back to off."""
 import asyncio
 import json
+import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from gateway import kanban_wake_defer as defer, kanban_watchers_notifier as notifier
+from gateway import kanban_home_link as khl, kanban_wake_defer as defer, kanban_watchers_notifier as notifier
 from gateway.config import GatewayConfig
 from gateway.kanban_home_link import home_link
 from gateway.session import SessionStore
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, chat, gateway, mismatches, tick, turns
+from tests.gateway.test_kanban_wake_defer import _human_review_task
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import conversations, kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 from hermes_cli import kanban_wakes, record_switch
@@ -333,6 +336,62 @@ def test_new_wake_outlives_an_unread_routing_index(rig, unread_routes, monkeypat
     unread_routes()
     tick(rig, monkeypatch, runner)
     assert turns(rig) == ["chat-1"] and rig.states() == [("delivered",)]
+
+
+@pytest.fixture(params=["deferred", "owed"])
+def three_wakes(rig, request):
+    """One wake each for three chats: parked by the load gate, or left on the board by a gateway that died."""
+    for n in (2, 3):
+        _entry, cid = chat(rig, f"chat-{n}")
+        rig.sql(f"UPDATE kanban_notify_subs SET chat_id='chat-{n}', conversation_id='{cid}', user_id=NULL "
+                f"WHERE task_id='{_human_review_task()}'")
+    if request.param == "deferred":
+        rig.tick(paused=True)
+    else:
+        notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
+        rig.sql("UPDATE kanban_notify_subs SET open_claim=NULL")
+    assert rig.states() == [(request.param,)] * 3
+
+
+def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes, unread_routes, monkeypatch, caplog):
+    clock, pages = [1000.0], []
+    monkeypatch.setattr(khl, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("hermes_cli.kanban._notify_script_path", lambda: "notify.py")
+    monkeypatch.setattr(khl, "subprocess", SimpleNamespace(
+        DEVNULL=None, SubprocessError=OSError,
+        run=lambda cmd, **kw: pages.append(cmd[cmd.index("--send") + 1]) or SimpleNamespace(returncode=0)))
+    runner = gateway(rig)
+    runner.session_store = rig.store
+
+    def at(seconds):
+        clock[0] = 1000.0 + seconds
+        tick(rig, monkeypatch, runner)
+        for thread in threading.enumerate():
+            if thread.name == "kanban-held-wakes-page":
+                thread.join()
+
+    def said():
+        return [r for r in caplog.records if "wake" in r.getMessage() and r.levelname in ("WARNING", "ERROR")]
+
+    for seconds in (0, 5, 299):
+        at(seconds)
+    line, = said()
+    assert "3 wake(s) held" in line.getMessage() and str(rig.home / "state.db") in line.getMessage()
+    assert not pages and not turns(rig)
+    for seconds in (301, 306, 599):
+        at(seconds)
+    page, = pages
+    assert "3 wake(s) held" in page and str(rig.home / "state.db") in page
+    assert len(said()) == 2
+    # The store tries the index for every wake of every tick: its start has the traceback, then one line.
+    faults = [bool(r.exc_info) for r in caplog.records if r.name == "gateway.session"]
+    assert faults == [True, False] and not [r for r in caplog.records if r.exc_info and r.name != "gateway.session"]
+    unread_routes()
+    at(604)
+    assert turns(rig) == ["chat-1", "chat-2", "chat-3"] and rig.states() == [("delivered",)] * 3
+    assert "read again after 604s" in said()[-1].getMessage()
+    at(1000)
+    assert len(pages) == 1 and len(said()) == 3
 
 
 def test_joined_wake_waits_for_the_conversation_store(rig, monkeypatch):

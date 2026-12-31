@@ -10,12 +10,14 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, UTC
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_persistence import RESUME_RESET, _apply_to_held_row, _held_row_entry
 from gateway.session_routing_state import SessionStoreHost
 from persistence.conversation.sessions import parse_model_config
 from session_rules.session_ids import new_session_id
+from hermes_constants import get_hermes_home
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -152,6 +154,10 @@ class SessionLifecycleMixin(SessionStoreHost):
         """state.db's routing index was not read yet, so a key that is missing here may still be a chat."""
         with self._lock:
             return self._state.awaits_db_reconcile and not self._routing_file_is_only_copy
+
+    def routing_index_path(self) -> Path:
+        """The state.db that has the routing index, for a message about it."""
+        return Path(getattr(self, "_routing_home", None) or get_hermes_home()) / "state.db"
 
     def _is_session_ended_in_db(self, session_id: str, session_key: Optional[str] = None) -> bool:
         """True iff state.db says the session is gone: ended (non-null end_reason), hard-deleted

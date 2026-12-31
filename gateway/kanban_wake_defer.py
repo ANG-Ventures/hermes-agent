@@ -38,6 +38,7 @@ Log lines (grep ``kanban wake deferred``):
 * ``kanban wake deferred-fire for <task> on <platform>/<chat> after <N>m: ceiling <S>s reached (still: <reason>)``
 * ``kanban wake deferred dropped for <task> on <platform>/<chat>: <why>``
 * ``kanban wake deferred-fire failed for <task> …; kept for retry``
+* ``kanban wake: <N> wake(s) held, the routing index in <state.db> cannot be read …`` (once, then every 5 min)
 """
 from __future__ import annotations
 
@@ -54,6 +55,8 @@ from typing import Any, Callable, Iterable, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
 from gateway.inbound_record import off_loop
+from gateway.kanban_home_link import held_wakes
+from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
 from hermes_cli.kanban_wakes import legacy_key
@@ -670,7 +673,6 @@ async def _wake_route(runner, plat, adapter, row, sub, profile, on):
     raises, and so does one whose chat could not be looked up: a store that cannot be read says nothing about it."""
     import asyncio
     from gateway.routing_identity import StoredRouteGone
-    from gateway.wake import StoredRouteUnread
     from hermes_cli import conversations
 
     async def build(sub, key):
@@ -740,6 +742,14 @@ async def _send_failed(runner, state, key, row, exc) -> bool:
     return True
 
 
+def _report_kept(runner, row, exc) -> None:
+    if isinstance(exc, StoredRouteUnread):
+        held_wakes(runner).hold()       # said once for all of them
+        return
+    logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
+                   row["task_id"], row["platform"], row["chat_id"], exc, exc_info=exc)
+
+
 def _ended_in_rows(state, key, row, on) -> bool:
     """None of the payload's rows could be taken. True: in *on* that ends the wake."""
     if row.get("has_legacy_wake") or not on:
@@ -762,6 +772,18 @@ def _report_lost(key, on, filed, held) -> None:
 
 async def tick(runner: Any, *, now: Optional[float] = None,
                downgrade: Optional[Callable[[dict], Optional[str]]] = None) -> int:
+    """:func:`_fire_due`. It is the last step of a notifier tick, so it also reports the wakes this tick held because
+    the routing index cannot be read, the notifier's own included."""
+    try:
+        return await _fire_due(runner, now, downgrade)
+    finally:
+        held = held_wakes(runner)
+        if held.silence is not None:
+            store = runner.session_store
+            held.ticked(store.routing_index_path(), await off_loop(runner, store.routes_unread))
+
+
+async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Callable[[dict], Optional[str]]]) -> int:
     """Re-evaluate every pending row. Returns the number of wakes fired.
 
     ``downgrade(row)`` answers the gate for the row's profile (``None`` = clear);
@@ -844,13 +866,12 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         text = f"{row.get('text') or ''}\n{deferred_line(row.get('first_seen') or now, str(row.get('reason') or '?'), now)}"
         try:
             await _send_wake(runner, adapter, plat, row, sub, sub_profile, text, on)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- _report_kept logs it; the wake is kept
             if recorded and held:
                 dirty = True
                 if not await _send_failed(runner, state, key, row, exc):
                     continue
-            logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
-                           task_id, platform_str, chat_id, exc, exc_info=True)
+            _report_kept(runner, row, exc)
             continue
         await finish_pending(row, "delivered")
         fired += 1

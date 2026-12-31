@@ -3374,7 +3374,7 @@ class GatewayKanbanWatchersMixin:
                             except (_alh.HomeLeased, WakeRefused) as _refused:
                                 # Nothing was sent and the chat is alive (another delivery owns its home, its
                                 # queue refused the wake): the next tick asks again, no strike on the subscription.
-                                await _settle.refund_wake(d, _refused)
+                                await _settle.refund_wake(self, d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:
