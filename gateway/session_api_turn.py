@@ -174,8 +174,11 @@ def admit_api_steps(adapter, **kwargs):
         if configured != route:
             raise AuthorityRefusal('permission_denied')
         settings['route'] = {k: v for k, v in route.items() if k != 'api_key'}
-    payload = json.loads(canonical_json({'text': kwargs['user_message'], 'api_turn_v1': {
-        'history': None if kwargs.get('history_from_session') else kwargs['conversation_history'], 'settings': settings}}))
+    from gateway import inbound_record
+    text, history = kwargs['user_message'], None if kwargs.get('history_from_session') else kwargs['conversation_history']
+    if inbound_record.masking_on():
+        text, history = yield partial(inbound_record.client_words, text, history)
+    payload = json.loads(canonical_json({'text': text, 'api_turn_v1': {'history': history, 'settings': settings}}))
     run_owner_scope = kwargs.get('run_owner_scope')
     if run_owner_scope is not None:
         if not _valid_owner_scope(run_owner_scope):

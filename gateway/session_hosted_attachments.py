@@ -77,6 +77,8 @@ def read_download(service, room_id, params):
 
 def append_user_event(service, *, room_id, event_id, payload, gateway_id, epoch):
     from gateway import hosted_rooms
+    from gateway.inbound_record import row_content
+    payload = {**payload, 'text': row_content(payload['text'])}
     manifest = payload.get('attachments', [])
     transitioned = []
     with _room_attachments(service) as store:

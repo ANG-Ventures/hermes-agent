@@ -364,6 +364,7 @@ def holds_masked_card(text: str) -> bool:
 
 
 _QUOTING = re.compile(r'[\\"]')
+_LINE_ENDS = re.compile(r"[ \t]*[\r\n]\s*")
 
 
 def same_but_masked(one: str, other: str) -> bool:
@@ -371,7 +372,9 @@ def same_but_masked(one: str, other: str) -> bool:
     bare = [_QUOTING.sub("", t) for t in (one, other)]   # the mask quotes a bare JSON number it hides
     if len(bare[0]) != len(bare[1]) or any(a != b and "X" not in (a, b) for a, b in zip(*bare)):
         return False
-    hidden = [mask_alike(t, "", numbers=shown_numbers(t), all_values=True, json_quoting=True) for t in (one, other)]
+    # A number over a line break is no number to the mask, unless the words around the text showed it whole.
+    hidden = [mask_alike(t, "", numbers=shown_numbers(t).union(*(card_numbers(_LINE_ENDS.sub(gap, t)) for gap in ("", " "))),
+                         all_values=True, json_quoting=True) for t in (one, other)]
     return hidden[0] == hidden[1]
 
 

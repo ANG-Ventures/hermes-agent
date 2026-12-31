@@ -655,8 +655,9 @@ def _json_safe(value: Any) -> bool:
 
 def _serialise_value(value: Any) -> Optional[dict]:
     """Convert a pending message value to a JSON-serialisable dict."""
+    from gateway.inbound_record import row_content
     if hasattr(value, "text"):  # MessageEvent-like object
-        result: dict[str, Any] = {"text": getattr(value, "text", "")}
+        result: dict[str, Any] = {"text": row_content(getattr(value, "text", ""))}
         for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
                      "raw_event"):
             val = getattr(value, attr, None)
@@ -664,7 +665,7 @@ def _serialise_value(value: Any) -> Optional[dict]:
                 result[attr] = val if _json_safe(val) else str(val)
         return result
     if isinstance(value, str):  # runner-level _pending_messages
-        return {"text": value}
+        return {"text": row_content(value)}
     if isinstance(value, dict) and _json_safe(value):
         return value
     return {"text": str(value)}
@@ -902,6 +903,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             blocked_sessions[spooled_sid] = 1
             raise
         return True
+    from gateway.inbound_record import row_content
     session_key, data = payload.get("session_key", ""), payload.get("data", {})
     text = data.get("text", "")
     if not text or not session_key:
@@ -924,7 +926,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "The message text is preserved in %s", session_key, path)
         return False
     # No turn runs for it: a chat on a pool computer, which never sees this row, is owed a line of it.
-    host_pin.append_outside_a_turn(target, session_id, NewMessage(role="user", content=text,
+    host_pin.append_outside_a_turn(target, session_id, NewMessage(role="user", content=row_content(text),
                                                                   timestamp=payload.get("ts", int(time.time()))))
     return True
 

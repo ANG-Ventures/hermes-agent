@@ -23,9 +23,12 @@ record that held a card number is masked, ``redacted`` and ``edited`` (``_stored
 from __future__ import annotations
 
 import asyncio
+import filecmp
 import logging
 import os
 import re
+import shutil
+import uuid
 from contextlib import nullcontext
 from contextvars import copy_context
 from copy import copy
@@ -190,6 +193,23 @@ def masking_on(runner: Any = None, source: Any = None) -> bool:
         return True
 
 
+#: Fewer digits (or X's of a masked number) than a card number has: no mask changes such words.
+_MAY_HOLD_CARD = re.compile(r"[\dX](?:[^\dX]*[\dX]){14}")
+_LONG = 4_000   # limit-reason: masking this many characters takes up to 20 ms (1,000,000 of them took 5 s, t_b2d9e239)
+
+
+async def off_loop_if_long(words: Any, runner: Any, source: Any, work: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """``work(...)``, which masks *words*: in a thread when they are long and *source*'s profile masks them."""
+    if len(_turn_words(words)) > _LONG and masking_on(runner, source):
+        return await asyncio.to_thread(work, *args, **kwargs)
+    return work(*args, **kwargs)
+
+
+async def off_loop_for(event: Any, text: Any, runner: Any, work: Callable[..., _T]) -> _T:
+    """``work(event, text)``, which masks *event*'s words and *text*, as ``off_loop_if_long``."""
+    return await off_loop_if_long([text, event.text], runner, event.source, work, event, text)
+
+
 def _stored(rec: dict, text: Any, runner: Any = None, source: Any = None, around: tuple = (),
             numbers: frozenset = frozenset(), masked_before: bool = False) -> dict:
     """A copy of *rec* as a row may hold it: a Matrix record always masked (t_d3f783da), any one when its profile masks
@@ -197,8 +217,11 @@ def _stored(rec: dict, text: Any, runner: Any = None, source: Any = None, around
     ``masked_before``: as in ``_hides``."""
     if rec.get("platform") == "matrix":
         rec = seal_normalized(rec, text)
-    masked = _masked(rec, _turn_words(*around, rec.get("transcript"), text), set(numbers), masked_before)
-    return dict(rec if masked is rec or not masking_on(runner, source) else masked)
+    turn_text = _turn_words(*around, rec.get("transcript"), text)
+    words = _turn_words(turn_text, *(rec.get(k) for k in _SAID))
+    if not (numbers or masked_before or _MAY_HOLD_CARD.search(words)) or not masking_on(runner, source):
+        return dict(rec)
+    return dict(_masked(rec, turn_text, set(numbers), masked_before))
 
 
 def _masked_said(said: Any, turn_text: str, numbers: set[str], masked_before: bool) -> tuple:
@@ -258,6 +281,10 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     _each(beside, names.append)
     turn_text = _turn_words(*said, *around, text)   # his words may hold a number the queued text lost to the mask
     copies = _turn_words(*said, prompt, steers, *(rec.get(k) for k in _SAID), *names, *kept)
+    # A cached file is named as its sender named it.
+    files = [os.path.basename(path) for path in held.get("media_urls") or () if isinstance(path, str)]
+    names += files
+    copies = _turn_words(copies, *files)
     # The merge joins his messages with a line break, so the text does not show a number split over two of them.
     numbers = card_numbers(_turn_words(turn_text, copies, written.join_parts(writers))) | _numbers_across(said)
     masked_before = holds_masked_card(turn_text)
@@ -278,8 +305,13 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     out.update({name: _each(beside[name], hide) for name in ("media_filenames", _KEPT_NAMES) if name in beside})
     if kept:
         out["metadata"] = {**out["metadata"], wake_digest.KEPT_READS_KEY: wake_digest.masked_reads(meta, text, masked, hide)}
+    if files:
+        out["media_urls"] = [_renamed(path, hide) for path in held["media_urls"]]
     if held.get("_said"):
-        out["_said"] = _masked_said(held["_said"], turn_text, numbers, masked_before)
+        now = {os.path.basename(old): os.path.basename(new)   # a clip is found by the name of its file
+               for old, new in zip(held.get("media_urls") or (), out.get("media_urls") or ()) if isinstance(old, str)}
+        said = [Said(one[0], tuple(now.get(clip) or hide(clip) for clip in one[1]), one[2]) for one in held["_said"]]
+        out["_said"] = _masked_said(said, turn_text, numbers, masked_before)
     if prompt:   # it stays the start of the text, so an ended goal can still cut it
         starts = text.startswith(prompt) and len(masked) == len(text)
         out["_goal_prompt"] = masked[:len(prompt)] if starts else hide(prompt, json_quoting=True)
@@ -289,6 +321,21 @@ def spooled(runner: Any, fields: Any, source: Any, text: str) -> tuple:
     if writers:
         out["_written"] = written.masked(writers, text, masked)
     return masked, None if fields is None else out
+
+
+def _renamed(path: Any, hide: Callable[[str], str]) -> Any:
+    """*path* of a cached file, or of a second one beside it when its name holds a number: the replay opens it there. The
+    first stays, this process may still run the message. Raises nothing: a message is worth more than its file."""
+    if not isinstance(path, str) or "://" in path or (name := hide(os.path.basename(path))) == os.path.basename(path):
+        return path
+    kept = os.path.join(os.path.dirname(path), name)
+    try:
+        if os.path.exists(kept) and not filecmp.cmp(path, kept, shallow=False):   # another card with the same last four
+            kept = os.path.join(os.path.dirname(path), f"{uuid.uuid4().hex[:8]}_{name}")
+        shutil.copy2(path, kept)
+    except OSError as exc:   # gone already: the replay has no file under either name. No traceback: it quotes the path
+        logger.warning("a file of a spooled message was not kept under a masked name: %s", type(exc).__name__)
+    return kept
 
 
 # Not an event field: the file names in ``media_urls``, which the admission's retained copies would keep.
@@ -334,6 +381,8 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
     masked before (at the admission)."""
     from agent.redact_cards import card_numbers, holds_masked_card, mask_alike, mask_card_numbers_in_content
     words = _turn_words(turn, beside, content)
+    if not _MAY_HOLD_CARD.search(words) or not masking_on(runner, source):
+        return content
     numbers = card_numbers(words)
     for parts in (turn, content):
         if isinstance(parts, list):
@@ -345,7 +394,34 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
         mask_card_numbers_in_content(masked, lambda text: texts.append(text) or text)
         pieces = iter(_hidden_across(texts, numbers))
         masked = mask_card_numbers_in_content(masked, lambda _text: next(pieces))
-    return masked if masked != content and masking_on(runner, source) else content
+    return masked if masked != content else content
+
+
+def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
+    """A client's prompt (``SessionAuthority._submit``) as its admission may hold it: the text, the text sent to the
+    model instead, what he said aloud before it, the title preview and the quote, each masked beside the others."""
+    from gateway.session_display import admit_display, display_words, row_display
+    shown, cli = payload.get("display_v1") or {}, payload.get("cli_turn_v1") or {}
+    text, sent, surface = payload["text"], cli.get("api_text") or "", payload.get("surface_v1") or {}
+    around = {name: surface[name] for name in ("voice_context", "system_context") if surface.get(name)}
+    hide = partial(row_content, runner=runner, source=source)
+    turn, beside = _turn_words(*around.values(), sent, text), display_words(shown)   # a CVC is known by the number near it
+    out = {**payload, "text": hide(text, turn=turn, beside=beside)}
+    if sent:
+        out["cli_turn_v1"] = {**cli, "api_text": hide(sent, turn=turn, beside=beside)}
+    if around:
+        out["surface_v1"] = {**surface, **{name: hide(words, turn=turn, beside=beside) for name, words in around.items()}}
+    kept = row_display(shown, hide, turn)
+    if any(kept[name] != shown[name] for name in kept):   # quoting a JSON value makes it longer: cut to the limits again
+        out.update(admit_display({"display_kind": shown.get("kind"), **kept}))
+    return out
+
+
+def client_words(text: Any, history: Any) -> tuple:
+    """``(text, history)`` of an API request as its admission may hold them."""
+    rows = history and [{**row, "content": row_content(row["content"])} if isinstance(row, dict) and row.get("role") == "user"
+                        and "content" in row else row for row in history]
+    return row_content(text), rows
 
 
 def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:
@@ -801,6 +877,13 @@ def display_metadata(event: Any, runner: Any = None) -> dict:
     Any turn on a stored restart follow-up names it too (``drain_notice.followup_metadata``)."""
     from gateway.drain_notice import followup_metadata
     return {**followup_metadata(event), **_record_metadata(event, runner)}
+
+
+async def turn_display(event: Any, turn: Any, runner: Any, shown: Callable[..., dict]) -> dict:
+    """*shown*'s metadata (``response_filters``) and the record for the row of *event*'s turn, which runs with *turn*; a
+    long message's off the event loop."""
+    return await off_loop_if_long([turn, getattr(event, "text", None)], runner, getattr(event, "source", None),
+                                  lambda: {**shown(event, runner, turn), **display_metadata(event, runner)})
 
 
 def _record_metadata(event: Any, runner: Any) -> dict:

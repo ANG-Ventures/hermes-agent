@@ -20,7 +20,7 @@ from approval import preapproved
 from agent.prepared_compaction import hand_over
 from agent.session_activity import compaction_persists_session_activity
 from agent.turn_context import extract_api_content_sidecar
-from gateway import written
+from gateway import inbound_record, written
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
@@ -425,7 +425,7 @@ class GatewaySessionCommandsMixin:
         from persistence.conversation.sessions import sanitize_title
         note = ""
         try:
-            sanitized = sanitize_title(title_arg)
+            sanitized = sanitize_title(inbound_record.row_content(title_arg))
         except ValueError as e:
             sanitized = None
             note = t("gateway.reset.title_rejected", error=str(e))
@@ -1242,7 +1242,7 @@ class GatewaySessionCommandsMixin:
                     source=source.platform.value if source.platform else "unknown",
                     user_id=source.user_id, chat_id=source.chat_id, chat_type=source.chat_type,
                     thread_id=source.thread_id))
-        title_arg = event.get_command_args().strip()
+        title_arg = inbound_record.row_content(event.get_command_args().strip(), self, source)
         if not title_arg:
             title = await store.aio.sessions.get_title(session_id)
             if title:
@@ -1487,6 +1487,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.branch.no_conversation")
         new_session_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
         stay_here, fresh, branch_title = parse_branch_flags(event.get_command_args())
+        branch_title = inbound_record.row_content(branch_title, self, source)
         if not branch_title:
             current_title = await store.aio.sessions.get_title(current_entry.session_id)
             branch_title = await store.aio.sessions.next_title_in_lineage(current_title or "branch")

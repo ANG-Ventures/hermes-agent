@@ -641,11 +641,27 @@ def _agent_staged_path(path: Path) -> bool:
         return False
 
 
+def _behind_card_mask(path: Path) -> Path:
+    """The file *path* names once the card mask hid a number in the message (a queued one is stored masked, t_b2d9e239):
+    the one entry of its folder whose name differs only in what the mask hides. *path* when there is none, or two."""
+    from agent.redact_cards import card_knob, same_but_masked
+    folder, name = path.parent, path.name
+    if "XXXX" not in name or not card_knob("mask_card_numbers_user_messages"):
+        return path
+    try:
+        found = [entry for entry in os.listdir(folder) if same_but_masked(entry, name)]
+    except OSError:
+        return path
+    return folder / found[0] if len(found) == 1 else path
+
+
 def _resolve_path(cwd: Path, target: str, *, allowed_root: Path | None = None) -> Path:
     from agent.file_safety import is_nt_namespace_path
     if is_nt_namespace_path(target):  # raw-string check: resolving such a path is the NTLM-leak trigger
         raise ValueError("path uses a Windows NT/device namespace prefix and cannot be attached")
     resolved = (cwd / Path(os.path.expanduser(target))).resolve()  # `/` keeps an absolute target as-is
+    if not resolved.exists():
+        resolved = _behind_card_mask(resolved).resolve()
     if (
         allowed_root is not None
         and not is_within(resolved, allowed_root)
