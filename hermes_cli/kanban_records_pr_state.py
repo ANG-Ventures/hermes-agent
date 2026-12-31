@@ -32,6 +32,7 @@ class Hold:
     lift_reason: Optional[str]
     held_head: Optional[str]
     board: str
+    operator_heads: Optional[str] = None  # a board no writer has opened since the upgrade lacks the column
 
 
 @dataclass(frozen=True)
@@ -89,11 +90,13 @@ def active_holds(repo, number, head, *, carried_from=None, approval_kind):
                      WHERE repo=? AND number=? AND role='implements' AND ended_at IS NULL)) ORDER BY h.id''',
                                  (*key, slug == kb.DEFAULT_BOARD, *key))
                 for row in rows:
-                    h = Hold(**dict(row), board=slug)
+                    h = rec.typed(Hold, row.keys(), row, board=slug)
                     if h.blocks == 'derived' and approval_kind not in ('derived', 'pipeline', 'owner', 'verifier'):
                         continue
                     heads = (head, carried_from) if h.held_head else (head,)
                     if h.held_head and not any(_matches(h.held_head, x) for x in heads):
+                        continue
+                    if any(_matches(r, x) for r in (h.operator_heads or '').split() for x in heads):
                         continue
                     if h.lifted_at is not None and (h.lifted_head is None or any(_matches(h.lifted_head, x) for x in heads)):
                         # A grant release ceases to permit when the grant is revoked or expires.
@@ -113,7 +116,7 @@ def _default_rows(cls, table, tail, args):
         with kb.connect_closing(path, readonly=True) as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise rec.RecordsAbsent(f'{path}: no {table}')
-            return [cls(**dict(row), board=kb.DEFAULT_BOARD) for row in
+            return [rec.typed(cls, row.keys(), row, board=kb.DEFAULT_BOARD) for row in
                     c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
 
 
@@ -136,9 +139,10 @@ _DERIVED = ('main-red-fastlane/', 'pipeline/', 'derived/', 'themis/', 'verifier/
 def _can_release(record):
     """The identity in a stamp can only *reduce* the signer's authority (land_on_approve.operator_hold)."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records_reviews import _machine
 
     who = str(record.get('by') or record.get('reviewer') or '').strip().lower()
-    if who.startswith(_DERIVED) or who.endswith('/owner') or record.get('operator_kind') == 'machine':
+    if who.startswith(_DERIVED) or who.endswith('/owner') or _machine(record):
         return False
     if who in ('aegis/operator', 'agora/operator'):
         try:
@@ -162,13 +166,21 @@ def _missing_owner(tid):
         'No implementing PR for %s; enable records.prs and populate card_prs before resolving card holds or links', tid)
 
 
+def _operator_heads(saved, *releases):
+    """``saved`` plus the head of each ``(head, lifted_by)`` an operator released. A grant's can be revoked."""
+    from hermes_cli import kanban_sign_grants as grants
+
+    heads = (saved or '').split() + [h for h, by in releases if h and not grants.parse_granted_author(by)]
+    return ' '.join(dict.fromkeys(heads)) or None
+
+
 def _holds(c, tid, body, by, proof, grant_id):
     from hermes_cli import kanban_sign_grants as grants
-    from hermes_cli.kanban_records_reviews import _pr, _verdict
+    from hermes_cli.kanban_records_reviews import _machine, _pr, _verdict
 
     now = int(time.time())
     posted, _ = rec.coverage_lines(body)
-    if proof == 'operator' and not any(p.record.get('operator_kind') == 'machine' for p in posted):
+    if proof == 'operator' and not any(_machine(p.record) for p in posted):
         for value in _markers(body, 'merge-hold'):
             c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lift_reason=? WHERE task_id=?
                          AND repo IS NULL AND blocks='derived' AND lifted_at IS NULL''', (now, by, value, tid))
@@ -197,19 +209,25 @@ def _holds(c, tid, body, by, proof, grant_id):
                 if not grant or 'release' not in json.loads(grant['verbs']):
                     continue
             lifted_by = grants.granted_author(by, grant_id) if grant_id else by
-            rows = c.execute('''SELECT id, held_head, lifted_head, lifted_by FROM pr_holds
+            rows = c.execute('''SELECT id, held_head, lifted_head, lifted_by, operator_heads FROM pr_holds
                                 WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
                              (repo, n, tid)).fetchall()
-            for row_id, held, prior, actor in rows:
+            for row_id, held, prior, actor, released in rows:
+                granted = grants.parse_granted_author(actor)
+                # lifted_* holds one release. An operator's must outlive a grant's, whichever came first, also one
+                # written before this column.
+                enduring = _operator_heads(released, (prior, actor), (head, lifted_by))
+                c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?', (enduring, row_id))
+                live = granted and any(
+                    r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid))
                 # A direct release covers every carry from this stamp. Don't
                 # replace it with a narrower lift for a different head.
-                if _matches(prior, held) and not _matches(head, held):
-                    if not grants.parse_granted_author(actor) or any(
-                        r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid)
-                    ):
-                        continue
-                # A revocable repeat must not replace an enduring operator release.
-                if grant_id and _matches(prior, head) and not grants.parse_granted_author(actor):
+                if _matches(prior, held) and not _matches(head, held) and (live or not granted):
+                    continue
+                if live and not grant_id and not _matches(prior, head):
+                    continue   # recorded above; the grant's release of another head stands while it lives
+                # A revocable repeat of an operator's release adds nothing, and would drop another head's live grant.
+                if grant_id and any(_matches(h, head) for h in (enduring or '').split()):
                     continue
                 c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?,
                              lift_reason='approval release' WHERE id=?''', (now, lifted_by, head, row_id))
@@ -233,16 +251,15 @@ def _pr_key(text):
     return _key(m[1], m[2])
 
 
-def _link(c, source, target, by, proof, *, local=False):
+def links_db(c):
+    """The schema of ``c`` that holds every board's links: the default board's file, attached when ``c`` is another."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import _main_db_file
 
-    if source == target:
-        raise ValueError('a PR cannot land after itself')
     # Keep the edge in the comment transaction even on a named board. Never create a missing default DB.
     path = kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD).resolve()
     db = 'main'
-    if not local and _main_db_file(c) != str(path):
+    if _main_db_file(c) != str(path):
         db = 'records_default'
         attached = {name: file for _, name, file in c.execute('PRAGMA database_list')}
         if db not in attached:
@@ -257,12 +274,23 @@ def _link(c, source, target, by, proof, *, local=False):
             c.execute('ATTACH DATABASE ? AS records_default', (str(path),))
         elif attached[db] != str(path):
             raise ValueError('wrong default board attached')
-    return c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
+    return db
+
+
+def _link(c, source, target, by, proof, *, local=False):
+    """The id of the new link, or None when the board has it."""
+    if source == target:
+        raise ValueError('a PR cannot land after itself')
+    db = 'main' if local else links_db(c)
+    done = c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
                          VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
-                     (*source, *target, by, proof, int(time.time()))).rowcount
+                     (*source, *target, by, proof, int(time.time())))
+    return done.lastrowid if done.rowcount else None
 
 
 def _comment_links(c, tid, body, by, proof, *, local=False):
+    """The ids of the links it made."""
+    made = []
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
@@ -283,7 +311,26 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
+            made.append(_link(c, source, target, by, rec._link_proof.get() or proof, local=local))
+    return [link for link in made if link is not None]
+
+
+def implements(c, tid, run):
+    """The run's stored role says so, or for a run without one its claim. Neither (events are pruned) is no proof."""
+    from hermes_cli import kanban_db as kb
+
+    row = c.execute('SELECT * FROM task_runs WHERE task_id=? AND id=?', (tid, run)).fetchone()
+    role = kb._row_get(row, 'role')
+    if role:
+        return role == 'implement'
+    claim = kb._latest_event(c, tid, 'claimed', run) if row else None
+    return claim is not None and kb._json_dict(claim['payload']).get('source_status') != 'review'
+
+
+def _implementing_run(c, tid):
+    """This process is the card's current run, and that run implements."""
+    run = rec.own_run(c, tid)
+    return run is not None and implements(c, tid, run)
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
@@ -308,7 +355,7 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
         from hermes_cli import kanban_db as kb
         if not actor or kb._is_delegated_child():
             return None
-        if actor == 'operator' or (actor == 'worker_run' and rec.own_run(c, tid) is not None):
+        if actor == 'operator' or (actor == 'worker_run' and _implementing_run(c, tid)):
             return actor
         return None
 
@@ -441,9 +488,9 @@ def _lands_after(c, args, who, proof):
         if not card or proof != 'worker_run':
             raise ValueError('expected the implementing run or an operator')
         with kb.connect_closing(board=card.board, readonly=True) as board:
-            if rec.own_run(board, card.task_id) is None:
+            if not _implementing_run(board, card.task_id):
                 raise ValueError('not the implementing run')
-    return _link(c, source, _pr_key(args.target), who, proof)
+    return int(_link(c, source, _pr_key(args.target), who, proof) is not None)
 
 
 def _default_board(args):

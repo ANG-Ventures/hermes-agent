@@ -59,17 +59,50 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
     'Example:\n~~~~yaml\n```\nno_pr: example\n~~~~',
     'Example:\n\n- ```yaml\n  no_pr: example\n  ```',
     'Example:\n\n1. ~~~yaml\n   no_pr: example\n   ~~~',
+    '```yaml\n    ```\nno_pr: example\n```',
+    'Example:\n\n    no_pr: example\n',
+    'Example:\n\n\tno_pr: example\n',
 ])
 def test_example_is_not_a_no_pr_declaration(board, monkeypatch, body):
+    from hermes_cli import kanban_card_state
+
     mode(monkeypatch, 'on')
     tid = kb.create_task(board, title='report', body=body)
     task = kb.get_task(board, tid)
     assert not survivor._no_pr(board, task, None)
+    assert not kanban_card_state._no_pr(board, tid)
     assert survivor._no_pr(board, task, {'no_pr': True})
     attrs.set_attr(board, tid, 'no_pr', 'report', source='operator')
     assert survivor._no_pr(board, task, None)
     tid = kb.create_task(board, title='report', body=body + '\nno_pr: deliver report')
     assert survivor._no_pr(board, kb.get_task(board, tid), None)
+
+
+def test_a_body_row_from_an_example_is_not_a_no_pr_declaration(board, monkeypatch):
+    """Prism 5ae113d5ef03: code that did not know fences left such rows; a row somebody set needs no text."""
+    from hermes_cli import kanban_card_state
+
+    mode(monkeypatch, 'on')
+    body = 'Example:\n```yaml\nno_pr: example\n```'
+    for source, declared in (('body', False), ('operator', True)):
+        tid = kb.create_task(board, title='report', body=body)
+        attrs.set_attr(board, tid, 'no_pr', 'example', source=source)
+        assert survivor._no_pr(board, kb.get_task(board, tid), {}) is declared
+        assert kanban_card_state._no_pr(board, tid) is declared
+
+
+def test_shadow_names_a_card_once(board, monkeypatch, caplog):
+    first, second = (kb.create_task(board, title=t, body='there is no PR yet\nSee src/a.py') for t in 'ab')
+    mode(monkeypatch, 'shadow')
+    for _ in range(3):
+        for tid in (first, second):
+            task = kb.get_task(board, tid)
+            survivor._no_pr(board, task, None)
+            base._task_scope(tid)
+            kb._legacy_handback_scope(task, [])
+    for tid in (first, second):
+        assert [r.getMessage() for r in caplog.records if tid in r.getMessage()] == [
+            f'records.attrs shadow: no_pr differs for {tid}', f'records.attrs shadow: scope_path differs for {tid}']
 
 
 @pytest.mark.parametrize('rollback', [False, True])

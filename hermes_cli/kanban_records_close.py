@@ -7,7 +7,6 @@ import os
 import re
 import sqlite3
 import time
-from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
@@ -21,6 +20,11 @@ _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
 _CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
 JOURNAL_KIND = "close_condition"
 EVENT_KIND = "close_record"
+_KINDS, _STATES = ("merge", "manual", "evidence"), ("open", "met", "waived")
+# What one odd row can raise: a constraint, a value SQLite cannot take, text that is not UTF-8 (a ValueError). Anything
+# else is a fault of the file or the disk.
+_ODD_ROW = (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError, sqlite3.ProgrammingError, OverflowError,
+            ValueError)
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,12 @@ def _set(conn, tid, gate, now, cid=None):
                  (tid, gate.kind, gate.detail, gate.who, gate.proof, now, cid))
 
 
+def _version(conn, tid):
+    """Give the row its next ``seq``: later than its last one, whatever the clock says."""
+    conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
+    return conn.execute("SELECT seq FROM close_conditions WHERE task_id=?", (tid,)).fetchone()[0]
+
+
 def _journal(conn, tid):
     """The row as this transaction leaves it: no event or comment carries all of it, and a restored board needs it.
     ``seq`` is stamped with the journal off, too: replay must know a snapshot row newer than the last line. The line
@@ -152,7 +162,7 @@ def _journal(conn, tid):
     if rec._replay_proof.get() and not conn.execute(
             "SELECT 1 FROM pragma_table_info('close_conditions') WHERE name='seq'").fetchone():
         return
-    conn.execute("UPDATE close_conditions SET seq=max(?, coalesce(seq, 0) + 1) WHERE task_id=?", (time.time_ns(), tid))
+    _version(conn, tid)
     cur = conn.execute("SELECT * FROM close_conditions WHERE task_id=?", (tid,))
     row = dict(zip([c[0] for c in cur.description], cur.fetchone()))
     at_commit = rec._AT_COMMIT.set(True)
@@ -175,18 +185,56 @@ class Replay:
 
     def __init__(self, conn: sqlite3.Connection, entries: Iterable[dict]) -> None:
         self._conn = conn
-        last_id = max((self._named_id(r) for r in entries), default=0)
-        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
-            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
-        self._rows: dict[str, dict] = {}
-        self._dropped = 0
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
                          if "seq" in self._columns else ())
-        self._had_events = Counter((r[0], r[1], str(r[2]), _id(r[3])) for r in conn.execute(
-            "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
-            "FROM task_events WHERE kind=?", (EVENT_KIND,)))
+        self._keeps_lines = bool(conn.execute(
+            "SELECT 1 FROM pragma_table_info('task_events') WHERE name='line_id'").fetchone())
+        closed = conn.execute("SELECT line_id FROM task_events WHERE kind=? OR id=(SELECT max(id) FROM task_events) "
+                              "ORDER BY id", (EVENT_KIND,)).fetchall() if self._keeps_lines else []
+        self._newest = closed[-1][0] if closed else None
+        self._had_events = {r[0] for r in closed}   # the close events, by line
+        self._posted = {(r[0], r[1]) for r in conn.execute(
+            "SELECT task_id, json_extract(payload, '$.comment_id') FROM task_events "
+            "WHERE kind='commented' AND json_valid(payload)")}
+        self._anchored, self._end = False, -1   # is the newest event's line in the file; where the snapshot ends
+        last_id = 0
+        for record in entries:
+            last_id = max(last_id, self._named_id(record))
+            self._look(record)
+        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
+        self._rows: dict[str, dict] = {}
+        self._dropped = 0
+
+    def _look(self, record: dict) -> None:
+        """Find where in the file the snapshot ends."""
+        tid, payload = record.get("task_id"), record.get("payload")
+        newest = self._newest is not None and record.get("line_id") == self._newest
+        self._anchored |= newest
+        if newest or (record.get("kind") == JOURNAL_KIND and isinstance(payload, dict) and isinstance(tid, str)
+                      and tid in self._had and payload.get("seq") == self._had[tid]):
+            self._end = max(self._end, record.get("pos", -1))
+
+    def after_snapshot(self, record: dict, since: float | None = None) -> bool:
+        """Was the line written after the last one the snapshot has? By its place in the file, so a clock that was set
+        back does not hide it. A write that a restore without the journal took away stands before the lines of what the
+        board did next, so it stays away. No answer (False) when the snapshot's newest event has no line: the journal
+        was off, or an older build wrote it, and then only the time is left to go by. A caller that gave a time,
+        ``since``, goes by it alone."""
+        return since is None and self._anchored and record.get("pos", -1) > self._end
+
+    def had_event(self, record: dict, same_second: sqlite3.Cursor) -> bool:
+        """Two closes of a card in one second are two events, so ``line_id`` tells them apart where there is one."""
+        if self._keeps_lines and record.get("kind") == EVENT_KIND and isinstance(record.get("line_id"), str):
+            return record["line_id"] in self._had_events
+        return same_second.fetchone() is not None
+
+    def keep_line(self, record: dict, event_id: int | None) -> None:
+        """Give a restored event its ``line_id``, so the recovered board can be a snapshot too."""
+        if self._keeps_lines and isinstance(record.get("line_id"), str):
+            self._conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (record["line_id"], event_id))
 
     @staticmethod
     def _named_id(record: dict) -> int:
@@ -203,10 +251,17 @@ class Replay:
         cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
+    def has_comment(self, tid: str | None, payload: dict, rows: Iterable) -> bool:
+        """Is the comment on the board? ``rows``: the ids of the comments with its card, author, text and second. One
+        under another id is this comment when the snapshot has the event of this post: an earlier recovery renumbered
+        it. Without that event it is another post, unless this line's id is not free."""
+        cid, equal = _id(payload.get("comment_id")), [r[0] for r in rows]
+        return bool(equal) and (cid in equal or (tid, cid) in self._posted or self.comment_id(payload) is None)
+
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:
             return False
-        if not isinstance(payload.get("seq"), int):
+        if not (isinstance(payload.get("seq"), int) and payload.get("kind") in _KINDS and payload.get("state") in _STATES):
             self._drop(tid, "not a row")
         elif tid:
             self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
@@ -216,14 +271,9 @@ class Replay:
         self._dropped += 1
         logging.getLogger(__name__).warning("journal replay: %s close condition dropped: %r", tid, why)
 
-    def had_event(self, tid: str, payload: dict, second: int) -> bool:
-        """One line for one event of the snapshot: two closes of a card in one second are two events."""
-        key = (tid, second, str(payload.get("action")), _id(payload.get("through_comment")))
-        self._had_events[key] -= 1
-        return self._had_events[key] >= 0
-
     def finish(self) -> tuple[int, int]:
-        """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
+        """``(restored, dropped)``. A snapshot from before the table has no place for the rows. A fault of the file or
+        the disk ends the recovery: it is not the row's."""
         if not self._columns:
             if self._rows:
                 logging.getLogger(__name__).warning(
@@ -238,11 +288,10 @@ class Replay:
                                    f"VALUES({', '.join('?' * len(self._columns))})",
                                    [{**row, "task_id": tid}.get(c) for c in self._columns])
                 restored += 1
-            except (sqlite3.Error, OverflowError, ValueError) as exc:   # ValueError: text that is not UTF-8
+            except _ODD_ROW as exc:
                 self._conn.execute("ROLLBACK TO close_row")
                 self._drop(tid, exc)
-            finally:
-                self._conn.execute("RELEASE close_row")
+            self._conn.execute("RELEASE close_row")
         return restored, self._dropped
 
 
@@ -363,7 +412,7 @@ def _command(args: argparse.Namespace) -> int:
                                 "WHERE task_id=? AND state='open'", (state, value, who, now, proof, tid)).rowcount:
                 raise ValueError(f"{tid}: no open condition")
         through = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
-        kb._append_event(conn, tid, EVENT_KIND, {"action": verb, "through_comment": through})
+        kb._append_event(conn, tid, EVENT_KIND, {"action": verb, "through_comment": through}, seq=_version(conn, tid))
         _journal(conn, tid)
     print(f"{tid}: {state}")
     return 0

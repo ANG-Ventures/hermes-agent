@@ -132,7 +132,7 @@ def filter_obligations(event: Any, *, now: Optional[float] = None) -> bool:
     if "header" not in meta:  # opaque control text: only the ids can be narrowed
         return False
     header = re.sub(r"has \d+ open decision", f"has {len(live)} open decision", meta["header"], count=1)
-    event.text = header + "\n" + "\n".join(r["text"] for r in live)
+    event.text = header + "\n" + "\n".join(r["text"] for r in live) + meta.get("saved_footer", "")
     meta.update(header=header, text=event.text)
     return False
 

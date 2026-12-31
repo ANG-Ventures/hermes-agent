@@ -34,7 +34,7 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
-from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
+from hermes_cli.home_data_layout import IMPORT_STAGING_SUFFIX, PROFILE_HISTORY_STORES, external_lands_on_proxy_token, is_import_staging
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
@@ -525,13 +525,13 @@ def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[s
 
 def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
-    private database copies, every file SQLite keeps beside a live database, and what is no file. Of the last, a
+    private database copies, every file SQLite keeps beside a live database, what a killed import left, and what is no file. Of the last, a
     ``*.db`` that is a link (its file is gone, or it leads to a folder), or that may not be looked at, is a database
     without a copy: named in ``failed_dbs``."""
     if not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/")) or is_database_sidecar(path):
         return True
     if os.path.isfile(path):  # False, on every Python, for one in a folder that may be listed but not entered
-        return False
+        return is_import_staging(path.name)  # a killed import's copy of a board
     if path.suffix == ".db" and (os.path.islink(path) or not os.path.isdir(path)):
         failed_dbs.append(rel)
     return True
@@ -1504,7 +1504,7 @@ def _extract_member_atomically(
     member: str,
     target: Path,
     new_file_mode: Optional[int] = None,
-    *, content: bytes | None = None,
+    *, content: bytes | None = None, staging_suffix: str = ".partial",
 ) -> None:
     """Restore one zip member onto *target* with no truncation window.
 
@@ -1552,7 +1552,7 @@ def _extract_member_atomically(
     owner, mode = _restored_file_metadata(target, new_file_mode, archive_mode)
     # Truncate the stem: mkstemp adds ~16 characters, and a member already near
     # NAME_MAX would otherwise fail here on a write that used to succeed.
-    fd, tmp_name = mkstemp_beside(target, prefix=f".{target.name[:80]}.", suffix=".partial")
+    fd, tmp_name = mkstemp_beside(target, prefix=f".{target.name[:80]}.", suffix=staging_suffix)
     try:
         with os.fdopen(fd, "wb") as dst:
             if mode is not None:
@@ -1703,6 +1703,35 @@ class _NamesSessions(Exception):
     """An archive's ``state.db`` names a session in a file of its own."""
 
 
+def import_staging_leftovers(folder: Path) -> tuple[list[Path], list[Path]]:
+    """What bears the name of a ``hermes import``'s staged database directly in ``folder`` (``home_data_layout``'s
+    one pattern): the plain files, each of which can be a full copy of a database, and whatever else has such a
+    name (a folder, a link), which no import wrote and nothing here removes."""
+    files: list[Path] = []
+    other: list[Path] = []
+    with suppress(OSError):
+        for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+            if is_import_staging(entry.name):
+                (files if entry.is_file(follow_symlinks=False) else other).append(Path(entry.path))
+    return files, other
+
+
+def sweep_import_staging(folder: Path) -> list[Path]:
+    """Remove from ``folder`` the files a killed import left there (``import_staging_leftovers``); what was removed.
+    The caller holds the folder's ``exclusive_maintenance``, as every import does while it stages there: no
+    running import owns a file found now. ``folder`` is reached through no link, or nothing is removed."""
+    removed = []
+    files, other = import_staging_leftovers(folder) if os.path.realpath(folder) == os.path.abspath(folder) else ([], [])
+    for path in files:
+        with suppress(OSError):
+            path.unlink()
+            removed.append(path)
+            logger.info("removed what a killed import left: %s", path)
+    for path in other:
+        logger.warning("%s has the name of an import's staged database but is not a file: left where it is", path)
+    return removed
+
+
 def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_file_mode: Optional[int]) -> bool:
     """Put an archive's ``state.db`` where the home has none, as any member is put, with one read of it before it
     is published. False, with nothing published, when it names a session in a file of its own: that one goes
@@ -1717,7 +1746,7 @@ def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_f
 
     token = _before_member_publish.set(judged)
     try:
-        _extract_member_atomically(zf, member, target, new_file_mode)
+        _extract_member_atomically(zf, member, target, new_file_mode, staging_suffix=IMPORT_STAGING_SUFFIX)
     except _NamesSessions:
         return False
     except CopyNotWhole as exc:
@@ -1793,6 +1822,8 @@ def _import_db_member_exclusive(
     from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
 
     whole = session_files if target.name == "state.db" else None
+    for folder in {Path(os.path.realpath(target.parent)), target.resolve().parent}:  # where a staged copy can lie
+        sweep_import_staging(folder)
     if not target.exists():
         # "Missing" is not "unheld": a gateway or dashboard that had the database open when it
         # was unlinked still writes the deleted inode (the ``(deleted)`` fingerprint of #90950).
@@ -1806,8 +1837,8 @@ def _import_db_member_exclusive(
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
         if target.name != BOARD_NAME and (whole is None or _extracted_naming_none(zf, member, target, new_file_mode)):
-            if whole is None:
-                _extract_member_atomically(zf, member, target, new_file_mode)
+            if whole is None:  # a database: staged under the one name a killed import is known by
+                _extract_member_atomically(zf, member, target, new_file_mode, staging_suffix=IMPORT_STAGING_SUFFIX)
             return None
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as staging:
             staged = Path(staging) / target.name   # judged before anyone can open it
@@ -1825,7 +1856,7 @@ def _import_db_member_exclusive(
     owner = preserve_file_owner(target)
 
     fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=".dbimport"
+        dir=str(target.parent), prefix=f".{target.name[:80]}.", suffix=IMPORT_STAGING_SUFFIX
     )
     held = ExitStack()
     try:

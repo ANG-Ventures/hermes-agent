@@ -1205,8 +1205,8 @@ _BOOT_HEADER_LIMIT = 512
 _BOOT_FILE_LIMIT = 64 * 1024
 # v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
 # duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
-# v6 adds redirect_to (folded stubs). ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
-_SKILLS_SNAPSHOT_VERSION = 6
+# v6 adds redirect_to (folded stubs); v7 adds environments. ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
+_SKILLS_SNAPSHOT_VERSION = 7
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1391,11 +1391,13 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     category = "general" if len(parts) < 2 else "/".join(parts[:-2]) if len(parts) > 2 else parts[0]
     platforms = frontmatter.get("platforms") or []
     platforms = [platforms] if isinstance(platforms, str) else platforms
+    environments = frontmatter.get("environments") or []
     entry = {
         "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
         "rel": skill_file.relative_to(skills_dir).as_posix(),
         "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
+        "environments": [str(e) for e in (environments if isinstance(environments, list) else [environments])],
         "requires_apps": requires_apps_list(frontmatter),
         "redirect_to": str(_hermes_metadata(frontmatter).get("redirect_to") or ""),
     }
@@ -1754,7 +1756,7 @@ def _skill_catalog(skills_dir: Path, extra_roots: list[tuple[int, Path]], manife
     snapshot = _load_skills_snapshot(skills_dir, manifest)
     # Disk snapshot (fast path) vs. full scan: both yield (entry, host gate) pairs so labeling runs identically.
     if snapshot is not None:
-        local = [(entry, {"platforms": entry.get("platforms"), "requires_apps": entry.get("requires_apps")})
+        local = [(entry, {gate: entry.get(gate) for gate in ("platforms", "environments", "requires_apps")})
                  for entry in snapshot.get("skills", []) if isinstance(entry, dict)]
     else:
         local = []

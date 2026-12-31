@@ -24,7 +24,7 @@ from gateway.session_contract import (
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_backfills.legacy_rows import backfill_compression_created_sources, backfill_legacy_session_owners
 from gateway.session_events import READ_THEN_LOCK_READS, Overtaken, SessionEvents
-from gateway import inbound_record, session_input_cancel, session_queue_hold
+from gateway import inbound_record, session_input_cancel, session_queue_hold, written
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
@@ -93,6 +93,8 @@ class LiveSession:
     # ``mutation_lock`` because its transcript write cannot be rolled back): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
     claim_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The latest texts a command handed a client to send, with who wrote each (``written.note_directive``).
+    host_prompts: dict = field(default_factory=dict)
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
@@ -893,9 +895,18 @@ class SessionAuthority:
         # A /retry re-send carries its transcript rewrite: it commits in this admission's own write.
         from gateway import session_retry_admission
         rewrite = session_retry_admission.take(event, authority_persistence(self))
+        from gateway.config import Platform
+        from gateway.run_busy import chat_queue_in_process
+        resume = (not chat_queue_in_process(self.runner, source) and not source.is_bot
+                  and source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK))
+        stops = self.sessions[ref.session_id].hold_stops
 
         def admitted(row):
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
+            # A redelivery never lifts a hold, nor does a commit fenced by an unknown turn.
+            live = self.sessions.get(committed[0].session_id)
+            if row.pop('_resumed_hold', False) and live is not None and live.hold_stops == stops:
+                session_queue_hold.lift(live)
             if rewrite is not None and rewrite.applied:
                 rewrite.on_commit()
             return self._admitted(committed[0], event, row)
@@ -913,19 +924,22 @@ class SessionAuthority:
         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
-            request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
+            request_id=request_id, payload=payload, fence=fence, rewrite=rewrite, resume=resume,
             raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
             refused=refused)
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
-                            raw=None, owner_raw=None, relay_arrival=None):
+                            raw=None, owner_raw=None, relay_arrival=None, resume=False):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
         from gateway.session_results import admission_facts
         fresh = payload.get('native_text_v1', {}).get('media', [])
-        session_id = self._current_owner(session_id)
+        decision = AdmissionHold()
+        owner = self._current_owner(session_id)
+        resume = resume and owner == session_id  # the captured Stop count belongs to this owner only
+        session_id = owner
         store = authority_persistence(self)
         publishing = owner_raw is not None or relay_arrival is not None
         if publishing:
@@ -938,6 +952,7 @@ class SessionAuthority:
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
                                                   facts=admission_facts(store, payload, principal_id=principal_id, request_id=request_id),
+                                                  resumes_hold=resume, hold_result=decision,
                                                   rewrite=rewrite.rewrite if rewrite is not None else None)
             if rewrite is not None:
                 rewrite.applied = created
@@ -950,7 +965,10 @@ class SessionAuthority:
                             self.admission_raw[row.admission_id] = owner_raw
                         if relay_arrival is not None:
                             self._queued_relay_arrivals[row.admission_id] = relay_arrival
-            return admission_row(row)
+            result = admission_row(row)
+            if resume and created and not decision.kept:
+                result['_resumed_hold'] = True
+            return result
         except Exception:
             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
             drop_capture_lease()
@@ -1092,7 +1110,7 @@ class SessionAuthority:
                 'clarify_batch', 'observe_computer', 'client', 'system_context', 'client_turn_id'}
                 or not isinstance(request.payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
-        from gateway.session_ingress_media import admit_attachments
+        from gateway.session_ingress_media import admit_attachments, release_refused_capture
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
@@ -1107,6 +1125,10 @@ class SessionAuthority:
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+        host_prompts = self.sessions[request.ref.session_id].host_prompts
+        if (prompt := written.host_prompt(host_prompts, payload['text'])) is not None:
+            # Committed with this input: the drain may run after a restart, or after the person typed the same text.
+            payload['cli_turn_v1'] = {**payload.get('cli_turn_v1', {}), 'host_prompt': prompt}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
@@ -1133,12 +1155,14 @@ class SessionAuthority:
                     api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold), hold_result=decision)
                 return admission_row(row), created, decision.kept
             except Exception:
-                self._release_refused_capture(request, payload)
+                release_refused_capture(self, request.request_id, payload)
                 raise
 
         async def admitted(result):
             row, created, kept = result
             session_queue_hold.retire(self, request.ref, request.request_id, committed=created)  # an edit's successor
+            if created and prompt is not None:
+                written.take_host_prompt(host_prompts, payload['text'])
             if created and _trace is not None and row is not None:
                 park_turn_trace(row['admission_id'], _trace.mark('admitted'))
             if resumes_hold and created:
@@ -1153,25 +1177,6 @@ class SessionAuthority:
         hop = None if payload.get('attachments_v1', {}).get('media') else store.aio.call
         return await tracked_write(self, admit, then=admitted, ordered=True, runner=hop,
                                    after=partial(self._schedule_admitted, request.ref), refused=refused)
-
-    def _release_refused_capture(self, request, payload):
-        """Retire refused captures without deleting shared bytes or masking the original refusal.
-        Failed collection is retried by delete/prune."""
-        media = payload.get('attachments_v1', {}).get('media', [])
-        if not media:
-            return
-        from gateway.session_ingress_media import drop_capture_lease
-        drop_capture_lease()  # its own lease must not keep the refused bytes from collection
-        from session_retention import collect_retired_media
-        from session_rules.media import admission_media_references
-        try:
-            store = authority_persistence(self)
-            store.admissions.record_retired_media(admission_media_references({'attachments_v1': {'media': media}}))
-            collect_retired_media(store, store.scope.profile_dir)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception(
-                'Releasing refused attachments of request %s failed', request.request_id)
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')

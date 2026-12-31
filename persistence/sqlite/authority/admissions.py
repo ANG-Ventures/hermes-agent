@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
 from persistence.authority.admissions import (
     ANY_HEAD,
@@ -78,6 +78,20 @@ class SQLiteAdmissionRepository:
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 
+    def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
+                   payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
+                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
+        with refused():
+            row, created = store.admit_session_input(
+                self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
+                request_id=request_id, payload=payload, gate=gate, facts=facts, hold_result=hold_result,
+                merge=merge, select=select)
+        return _record(row), created
+
+    def replace_queued_text(self, *, epoch: int, session_id: str, admission_id: str, text: str) -> None:
+        with refused():
+            store.replace_queued_text(self._store.holder(), epoch, session_id, admission_id, text)
+
     # Writes
 
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any],
@@ -85,7 +99,7 @@ class SQLiteAdmissionRepository:
               replaces: QueuedReplacement | None = None, supersedes: str | None = None,
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
-              resumes_hold: bool = False, inherits_hold_from: str | None = None,
+              resumes_hold: bool = False, moves: str | None = None,
               hold_result: AdmissionHold | None = None,
               facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:
         with refused():
@@ -93,7 +107,7 @@ class SQLiteAdmissionRepository:
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result,
+                resumes_hold=resumes_hold, moves=moves, hold_result=hold_result,
                 facts=facts)
         return _record(row), created
 

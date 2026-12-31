@@ -495,30 +495,45 @@ def slot_store_note(requested: Optional[str], stored: Optional[str],
             f" ({keep} keeps the literal id)") if slot else None
 
 
+#: Every word a row's ``tier`` may be. Only ``flagship`` bans; ``standard`` is how a row says it is not one.
+MODEL_TIERS = frozenset({"flagship", "standard"})
+
 #: ``home root -> {row key: tier}``, the last tiers read well. Unlike ``_view_memo`` a missing or misshapen file
 #: leaves it: a bad registry must not lift a ban (t_e2ff2e1c).
 _tier_memo: dict[str, dict[str, str]] = {}
+#: (row key, word) pairs already logged, so an unknown tier word logs one line per process, not one per read.
+_tier_logged: set[tuple[str, str]] = set()
+
+
+def _known_tier(key: str, row: Any) -> Optional[str]:
+    """The row's ``tier`` when it is one of ``MODEL_TIERS``, else None; an unknown word is logged once."""
+    word = row.get("tier") if isinstance(row, dict) else None
+    word = word.strip().lower() if isinstance(word, str) else ""
+    if word in MODEL_TIERS:
+        return word
+    if word and (key, word) not in _tier_logged:
+        _tier_logged.add((key, word))
+        logger.warning("model registry: ignoring the unknown tier %r of %s (known: %s)",
+                       word, key, ", ".join(sorted(MODEL_TIERS)))
+    return None
 
 
 def _remember_tiers(table: Any) -> None:
-    """Record the tier of each row in ``_tier_memo``. A row whose tier cannot be read keeps its last one; a
-    ``table`` with no rows changes nothing."""
+    """Record the known tiers of ``table`` in ``_tier_memo``. A model keeps its last one until a row for it says
+    another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). Another spelling of the
+    key (:func:`_answers_for`) says it too, but only with a tier that is new in this read."""
     from hermes_constants import get_default_hermes_root
 
-    if not isinstance(table, dict) or not table:
+    if not isinstance(table, dict):
         return
     root = str(get_default_hermes_root())
-    last, tiers = _tier_memo.get(root, {}), {}
-    for key, row in table.items():
-        key = key.strip().lower()
-        if isinstance(row, dict) and "tier" not in row:
-            continue
-        tier = row["tier"] if isinstance(row, dict) else None
-        if isinstance(tier, str) and tier.strip():
-            tiers[key] = tier.strip().lower()
-        elif key in last:
-            tiers[key] = last[key]
-    _tier_memo[root] = tiers
+    rows = {key.strip().lower(): row for key, row in table.items()}
+    read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
+    last = _tier_memo.get(root, {})
+    new = [key for key, tier in read.items() if last.get(key) != tier]
+    kept = {key: tier for key, tier in last.items()
+            if key not in read and not any(_answers_for(other, key) for other in new)}
+    _tier_memo[root] = kept | read
 
 
 def _parse_meta_view(data: Any) -> dict[str, dict]:
@@ -659,14 +674,23 @@ def registry_family(model: Optional[str]) -> Optional[str]:
     return family.strip().lower() if isinstance(family, str) and family.strip() else None
 
 
+@functools.lru_cache(maxsize=8)
+def _every_route(_plugins: Any, _tables: Any) -> frozenset[str]:
+    """Each known provider once. The arguments are what the answer is made from (see ``_tier_answers``)."""
+    from hermes_cli import models
+
+    return frozenset(models.normalize_provider(p) for p in models._KNOWN_PROVIDER_NAMES)
+
+
 def _provider_spellings(model: str, provider: Optional[str]) -> list[str]:
     """``model`` as ``provider`` sends it; without a provider, as each known provider would. ``glm-5.3`` is
     ``z-ai/glm-5.3`` on nvidia: the agent rewrites the id after the ban was checked."""
-    from hermes_cli import models
+    from hermes_cli import provider_seam
     from hermes_cli.model_normalize import normalize_model_for_provider
+    from providers import bound_registry_key
 
     named = (provider or "").strip().lower()
-    routes = {named} if named and named != "auto" else {models.normalize_provider(p) for p in models._KNOWN_PROVIDER_NAMES}
+    routes = {named} if named and named != "auto" else _every_route(bound_registry_key(), provider_seam.current())
     return sorted({normalize_model_for_provider(model, route).lower() for route in routes})
 
 
@@ -690,35 +714,67 @@ def _tier_names(model: str, provider: Optional[str]) -> list[str]:
     return names
 
 
+def _is_provider_name(name: str) -> bool:
+    from hermes_cli.model_normalize import _VENDOR_PREFIXES
+    from hermes_cli.models import _KNOWN_PROVIDER_NAMES
+
+    return name in _KNOWN_PROVIDER_NAMES or name in _VENDOR_PREFIXES.values()
+
+
+def _undotted(name: str) -> str:
+    from agent.model_identity import _CLAUDE_DOTTED_RE
+
+    return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
+
+
+def _answers_for(new: str, old: str) -> bool:
+    """Row key ``new`` names the model of row key ``old``: a shared bare name, and the same vendor, none in ``new``,
+    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``."""
+    (vendor, bares), (old_vendor, old_bares) = _row_model(new), _row_model(old)
+    shared = bares & old_bares
+    if not shared or vendor in ("", old_vendor):
+        return bool(shared)
+    return not old_vendor and any(
+        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None))
+
+
+def _row_model(key: str) -> tuple[str, frozenset[str]]:
+    """``(vendor/, the bare names of the model)`` of a row key: ``anthropic:claude-nova-9.1-20261227:free`` is
+    ``claude-nova-9-1`` and its dated id. A ``:`` splits off a provider when a slash or a second ``:`` follows
+    it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A provider
+    before a vendor is a lane too: ``openrouter/anthropic/x`` is ``anthropic/x``, but ``openrouter/auto`` keeps its
+    vendor. A ``-900k`` key names only that alias. A provider's name is never a model."""
+    from agent.model_identity import _spellings
+    from agent.model_metadata import _codex_variant_base
+    from hermes_cli.models import parse_model_input
+
+    if key.startswith("custom:"):
+        key = parse_model_input(key, "")[1]
+    vendor, slash, base = key.rpartition("/")
+    vendor = vendor.rpartition(":")[2]
+    while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
+        vendor = vendor.partition("/")[2]
+    while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
+        base = base.partition(":")[2]
+    base = base.partition(":")[0]
+    names = [base] if _codex_variant_base(base) else _spellings(base)
+    return vendor + slash, frozenset(_undotted(n) for n in names if n and not _is_provider_name(n))
+
+
 #: ``bound home -> (state, {(model, provider): tier})``: :func:`registry_tier` runs for every candidate card of a
 #: dispatcher tick, and spelling one name for every provider takes milliseconds. ``state`` is what the answers were
 #: made from: the tiers read, the home's provider plugins and the provider tables. A change in any of them starts an
-#: empty dict. Config decides only where a ``custom:<name>:`` prefix ends, so just those keys carry its version.
+#: empty dict.
 _tier_answers: dict[str, tuple[tuple, dict[tuple, Optional[str]]]] = {}
 _TIER_ANSWERS_MAX = 1024
+#: The remembered answer of a name with a ``:`` whose right side has a tier: where its prefix ends is asked per call.
+_ASK_PREFIX = "?"
 
 
-def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optional[str]:
-    """The ``tier`` of the row of ``model``, a slot already resolved (:func:`slot_resolve`), else None.
-    Remembered in ``_tier_answers``; the rules are in :func:`_read_tier`."""
+def _remembered_tier(rows: dict[str, str], key: tuple, read: Callable[[], Optional[str]]) -> Optional[str]:
     from hermes_cli import provider_seam
-    from hermes_constants import get_default_hermes_root
     from providers import bound_registry_key
 
-    root = get_default_hermes_root()
-    _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
-    rows = _tier_memo.get(str(root))
-    if not rows or not isinstance(model, str) or not model.strip():
-        return None
-    name = model.strip().lower()
-    key: tuple = (name, provider)
-    if ":" in name:
-        prefix = name.partition(":")[0].strip()
-        provider_seam.refresh("typed", prefix or None)  # a plugin may publish this provider now, as when it is typed
-        if prefix == "custom":
-            from hermes_cli.config import _load_config_cache_sig, get_config_path
-
-            key += (_load_config_cache_sig(get_config_path())[1],)
     home, plugins = bound_registry_key()
     state = (rows, plugins, provider_seam.current())
     seen = _tier_answers.get(home)
@@ -729,32 +785,70 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
         return answers[key]
     if len(answers) >= _TIER_ANSWERS_MAX:
         answers.clear()
-    answers[key] = tier = _read_tier(rows, name, provider)
+    answers[key] = tier = read()
     return tier
 
 
+def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optional[str]:
+    """The ``tier`` of the row of ``model``, a slot already resolved (:func:`slot_resolve`), else None.
+    Remembered in ``_tier_answers``; the rules are in :func:`_read_tier`."""
+    from hermes_constants import get_default_hermes_root
+
+    from hermes_cli.config import _load_config_cache_sig, get_config_path
+
+    root = get_default_hermes_root()
+    _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
+    rows = _tier_memo.get(str(root), {})
+    if not rows or not isinstance(model, str) or not model.strip():
+        return None
+    name = model.strip().lower()
+
+    def endpoints(asked: bool) -> Any:
+        """What says which ``custom:<name>:`` exist, for the memory's key; None when no such prefix is read."""
+        return _load_config_cache_sig(get_config_path())[1] if asked else None
+
+    def read() -> Optional[str]:
+        return _read_tier(rows, name, provider)
+
+    def read_or_ask() -> Optional[str]:
+        tails = (name[i + 1:] for i, char in enumerate(name) if char == ":")
+        return _ASK_PREFIX if any(_read_tier(rows, tail, provider) for tail in tails) else read()
+
+    config = endpoints(any(key.startswith("custom:") for key in rows))
+    tier = _remembered_tier(rows, (name, provider, config), read_or_ask)
+    if tier != _ASK_PREFIX:
+        return tier
+    # A plugin may publish this provider now, as when it is typed.
+    from hermes_cli import provider_seam
+
+    prefix = name.partition(":")[0].strip()
+    provider_seam.refresh("typed", prefix or None)
+    # ``prefix`` keeps this key apart from the one that remembers _ASK_PREFIX.
+    return _remembered_tier(rows, (name, provider, config or endpoints(prefix == "custom"), prefix), read)
+
+
 def _read_tier(rows: dict[str, str], model: str, provider: Optional[str]) -> Optional[str]:
-    """The row's ``tier`` (lower-cased; ``flagship`` is the only one rendered), else None.
+    """The row's ``tier`` (one of ``MODEL_TIERS``), else None.
 
     Unlike the facts above, a BUILT-IN id's row counts: no built-in table holds a tier, so skipping the
     row would lift the ban on the day the id gets a built-in price. A ``lane/`` or ``provider:`` prefix may
     be there or not; the declared spellings of an id (dotted, dated, ``-900k``) and the id ``provider``
-    turns it into (any provider when None) read its row. A ``:tag`` is a price plan of the
-    same model, so it counts neither in ``model`` nor in a row key; when rows disagree, ``flagship`` wins.
+    turns it into (any provider when None) read its row, and a row key may be such a spelling too
+    (:func:`_row_model`). A ``:tag`` is a price plan of the same model, so it counts neither in ``model``
+    nor in a row key; when rows disagree, ``flagship`` wins.
     A view gone bad keeps the last tiers this process read (``_tier_memo``)."""
-    from agent.model_identity import _CLAUDE_DOTTED_RE
-
-    def undotted(name: str) -> str:  # a row key may be the dotted spelling too
-        return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
-
-    names = set(map(undotted, _tier_names(model, provider)))
-    found = [tier for key, tier in rows.items()
-             if not names.isdisjoint((undotted(key), undotted(re.sub(r":[^/]*$", "", key))))]
+    names = set(map(_undotted, _tier_names(model, provider)))
+    found = []
+    for key, tier in rows.items():
+        vendor, bares = _row_model(key)
+        if not names.isdisjoint(vendor + bare for bare in bares) or (bares and _undotted(key) in names):
+            found.append(tier)
     return "flagship" if "flagship" in found else next(iter(found), None)
 
 
 __all__ = [
     "CATALOG_TTL_SECONDS",
+    "MODEL_TIERS",
     "PRICING_KEYS",
     "model_meta_view",
     "registry_context_length",

@@ -134,6 +134,7 @@ def _finalize(agent, *, api_call_count):
 def _kanban_task_env(monkeypatch):
     """Both cases run with a parent kanban task in the environment."""
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_parent123")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "7")
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
 
 

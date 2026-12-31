@@ -861,7 +861,7 @@ def _strip_context_summary_handoff_message(message):
         return message.copy()
     if not facts.human:
         return None
-    view = {**message, "content": facts.content}
+    view = origin.record_rest({**message, "content": facts.content}, facts)
     view.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
     drop_stale_api_content(view)
     return view
@@ -2049,10 +2049,6 @@ STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 
 
 HISTORY_CHANGED = "session history changed before the rewind could be persisted"
-
-
-def user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    return [i for i, m in enumerate(messages) if user_originated_turn_view(m) is not None]
 
 
 def comparison_content(message: dict[str, Any]) -> Any:

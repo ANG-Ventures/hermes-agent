@@ -1,4 +1,5 @@
-"""Which background processes belong to a session, for ``process.list`` / ``process.kill`` (``methods_tools``).
+"""Which background processes belong to a session, for ``process.list`` / ``process.kill``, and the text a finished
+one printed (``methods_tools``).
 
 Bodies are rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
 """
@@ -6,6 +7,11 @@ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and referen
 from __future__ import annotations
 
 from .method_ctx import bind_module
+
+
+def _joined_output(r) -> str:
+    """stdout + stderr of a CompletedProcess, non-empty parts only, newline-joined and stripped."""
+    return "\n".join(p for p in (r.stdout or "", r.stderr or "") if p).strip()
 
 
 def _session_process_keys(session: dict) -> frozenset:

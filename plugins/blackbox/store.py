@@ -188,7 +188,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             inherit_route TEXT,
             inherit_route_requested TEXT,
             fork_parent_json TEXT,
-            cost_receipts_json TEXT
+            cost_receipts_json TEXT,
+            session_id TEXT  -- see _session_of_turn
         );
 
         CREATE TABLE IF NOT EXISTS turn_tool_calls (
@@ -289,6 +290,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             -- children, never both. NULL on every ordinary row.
             parent_call_id INT,
             sub_harness TEXT,
+            session_id TEXT,  -- see _session_of_turn; NULL on a composite's children
             PRIMARY KEY(turn_id, seq)
         );
 
@@ -419,6 +421,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         # Route attribution (t_d59c7936): derived from provider+model at insert
         # by agent.usage_pricing.attribute_route; NULL on rows predating it.
         ("lane_family", "TEXT"), ("vendor", "TEXT"), ("served_provider", "TEXT"),
+        ("session_id", "TEXT"),
     ):
         if col not in _existing:
             try:
@@ -464,7 +467,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                       ("usage_invariant_violation", "TEXT"), ("corrected_prompt_tokens", "INT"),
                       ("upstream_requests", "INT"), ("usage_deferred", "INT"),
                       ("served_by_receipt", "TEXT"),
-                      ("cpa_trace_id", "TEXT"), ("cpa_request_id", "TEXT")):
+                      ("cpa_trace_id", "TEXT"), ("cpa_request_id", "TEXT"), ("session_id", "TEXT")):
         if col not in _api_existing:
             try:
                 conn.execute(f"ALTER TABLE turn_api_calls ADD COLUMN {col} {kind}")
@@ -475,6 +478,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # creating these in executescript above would abort before migration.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_blackbox_api_calls_ts ON turn_api_calls(ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_blackbox_api_calls_sub ON turn_api_calls(sub_key)")
+    for _table in ("turns", "turn_api_calls"):  # partial: most ids name their session, so few rows carry one
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_blackbox_{_table}_session ON {_table}(session_id) "
+                     "WHERE session_id IS NOT NULL")
     for _col in ("last_cache_read", "last_cache_write", "last_uncached"):
         if _col not in _existing:
             try:
@@ -952,6 +958,7 @@ _INSERT_TURN_COLUMNS = (
     "inherit_route_requested",
     "fork_parent_json",
     "cost_receipts_json",
+    "session_id",
 )
 
 _INSERT_TURN_SQL = (
@@ -968,6 +975,17 @@ _INSERT_TURN_PROVISIONAL_SQL = (
     _INSERT_TURN_SQL.split("ON CONFLICT(turn_id)")[0]
     + "ON CONFLICT(turn_id) DO NOTHING"
 )
+
+
+def _session_of_turn(conn: sqlite3.Connection, turn_id: str, session_id: str | None) -> str | None:
+    """``session_id`` of a ``turns`` or ``turn_api_calls`` row: the session the turn started in, for an id that does not
+    name it (a claimed ``trn_...``). NULL for ``<session>:<task>:<nonce>``, which readers match by its prefix.
+    A compaction can rotate the session during the turn, so the turn's first call decides."""
+    if ":" in turn_id:
+        return None
+    first = conn.execute("SELECT session_id FROM turn_api_calls WHERE turn_id = ? AND session_id IS NOT NULL "
+                         "ORDER BY seq LIMIT 1", (turn_id,)).fetchone()
+    return first[0] if first else session_id or None
 
 
 def _refresh_served_subs(conn: sqlite3.Connection, turn_id: str) -> None:
@@ -1180,6 +1198,7 @@ def insert_turn(
                     if record.inherit_route_requested is not None else None,
                     json.dumps(record.fork_parent, sort_keys=True) if isinstance(record.fork_parent, dict) else None,
                     json.dumps(record.cost_receipts, sort_keys=True) if record.cost_receipts else None,
+                    _session_of_turn(conn, record.turn_id, record.session_id),
                 ),
             )
             if provisional and cur.rowcount == 0:
@@ -1379,9 +1398,9 @@ def insert_api_call(
                 route_id_origin, vendor, served_provider,
                 usage_invariant_violation, corrected_prompt_tokens,
                 upstream_requests, usage_deferred, served_by_receipt,
-                cpa_trace_id, cpa_request_id
+                cpa_trace_id, cpa_request_id, session_id
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (turn_id, seq, ts, provider, sub_key, model,
              _measured(usage, "input_tokens"), _measured(usage, "output_tokens"),
@@ -1393,7 +1412,7 @@ def insert_api_call(
              route_id_origin(route_id), *_route_columns(provider, model)[1:],
              usage_invariant_violation, _int_or_none(corrected_prompt_tokens),
              _int_or_none(upstream_requests), 1 if usage_deferred else None,
-             served_by_receipt, cpa_trace_id, cpa_request_id),
+             served_by_receipt, cpa_trace_id, cpa_request_id, _session_of_turn(conn, str(turn_id), session_id)),
         )
         _refresh_cache_monitoring(conn, turn_id)
         if conn.execute("SELECT 1 FROM turns WHERE turn_id = ?", (turn_id,)).fetchone():

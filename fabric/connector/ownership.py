@@ -105,6 +105,7 @@ TOO_LARGE_LINE = "That message is too large to hand on (over 1 MiB with its cont
                  "Please send it in parts, or as a file."
 DROPPED_LINE = "Too many messages were waiting here, and an earlier one of this chat was dropped unread. " \
                "Please send it again."
+SET_DOWN_LINE = "A message of yours here could not be run, and will not be tried again. Please send it again."
 #: Actions that change nothing on the platform and so need no frame header.
 READ_ONLY_OPS = frozenset({"get_chat_info"})
 #: Actions that post a new message: a repeat of one is dropped by its key.
@@ -457,6 +458,7 @@ class ChatOwnership:
                 self._again_later(entry, link)
                 raise
             self.buffer.ack(entry.buffer_id)
+            await self._say(entry.event, SET_DOWN_LINE)
             return
         self._again_later(entry, link)
 

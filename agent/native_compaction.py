@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from agent.codex_headers import is_official_codex_base_url
 from agent.delegation_context import is_delegated_child_context
+from agent.message_metadata import request_author
 from session_rules.checkpoints import has_compaction_checkpoint, is_compaction_item as _is_compaction_item, is_usable_checkpoint
 from session_rules.turns import is_compaction_summary_message, flatten_message_text
 from utils import is_truthy_value
@@ -303,7 +304,7 @@ def prune_pre_checkpoint_items(
     items: list[dict[str, Any]],
     retained_user_token_budget: int = RETAINED_USER_MESSAGE_TOKEN_BUDGET,
     retained_summary_token_budget: int = RETAINED_SUMMARY_TOKEN_BUDGET,
-    enable_summary_retention: bool = True, item_sources: Optional[list[Any]] = None,
+    enable_summary_retention: bool = True, item_sources: Optional[list[Any]] = None, typed_text_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Restructure Responses input around the newest compaction checkpoint.
 
@@ -325,6 +326,8 @@ def prune_pre_checkpoint_items(
       ``function_call_output``; assistant carrier shadowed by a stale replay), so a source
       that is itself a canonical summary carrier is read from the SOURCE and retained as a
       synthesized ``role="assistant"`` message.
+    - ``typed_text_only``: the route refuses a message whose content is a plain string (ChatGPT Codex), so a message
+      built here has typed parts, as the converter's own do.
     - ``enable_summary_retention`` is a test override, not a config surface.
 
     The server drops every input item that precedes a replayed ``compaction`` item (live-verified Aug 2026),
@@ -358,6 +361,11 @@ def prune_pre_checkpoint_items(
     summary_remaining = max(0, int(retained_summary_token_budget))
     seen_summary_texts: set = set()
 
+    def _message(role: str, content: Any) -> dict[str, Any]:
+        if typed_text_only and isinstance(content, str):
+            content = [{"type": "output_text" if role == "assistant" else "input_text", "text": content}]
+        return {"type": "message", "role": role, "content": content}
+
     def _retain_summary(text: Optional[str], retained_item: dict[str, Any]) -> None:
         """Retain a summary whole when it fits the budget and is not a duplicate (never sliced)."""
         nonlocal summary_remaining
@@ -378,24 +386,27 @@ def prune_pre_checkpoint_items(
         # sees past a lossy conversion (a typed `function_call_output` wrapper, or a stale exact-replay
         # message) that erased the summary from `item` itself (#90976).
         author = source if isinstance(source, dict) and source.get("role") == "user" else item
+        author = request_author(author) or author  # a request copy: its stored fields were dropped
         facts = origin.reader(author)
         if facts:
             keep = facts.choose(author, "native", item.get("role") == "user", facts.human)
             if facts.mode == "on" and item is not brief:
                 if enable_summary_retention and facts.summary is not None:
                     summary = flatten_message_text(facts.summary)
-                    _retain_summary(summary, {"type": "message", "role": "user", "content": summary})
+                    _retain_summary(summary, _message("user", summary))
                 if not keep:
                     continue
-                if facts.content != author.get("content"):
-                    item = {**item, "content": facts.content}  # sidecar-exempt: native Responses item
+                if facts.content != author.get("content") or item.get("type", "message") != "message":
+                    # The ask alone, as a message: a carrier may have been converted to a tool output.
+                    from agent.codex_responses_adapter import _chat_content_to_responses_parts
+                    ask = facts.content
+                    item = _message("user", _chat_content_to_responses_parts(ask, role="user") if isinstance(ask, list) else ask)
         by_words = not facts or facts.mode != "on"
         if by_words and enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
             text = flatten_message_text(source.get("content"))
             _src_role = source.get("role")
             _retain_summary(text if text.strip() else None,
-                            {"type": "message", "role": _src_role if _src_role in ("user", "assistant") else "assistant",
-                             "content": text})
+                            _message(_src_role if _src_role in ("user", "assistant") else "assistant", text))
             continue
         # Typed non-message items never carry role=user or a summary flag.
         if "type" in item and item.get("type") != "message":

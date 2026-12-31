@@ -258,6 +258,9 @@ class ComputeHost:
                 session["turn_system_context"] = server._turn_system_context(
                     frame.get("system_context")
                 )
+                if isinstance(noted := frame.get("host_prompt"), dict):  # a command in the parent wrote this text
+                    from gateway.written import note_host_prompt
+                    note_host_prompt(session.setdefault("_host_prompts", {}), text, noted.get("origin"))
                 server._start_inflight_turn(session, inflight)
                 turn_started_at = time.time()
             self._reply("turn.started", sid, request_id, started_ns=now_ns())

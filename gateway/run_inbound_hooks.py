@@ -20,7 +20,7 @@ import sys
 from typing import Optional, Tuple
 
 from agent.i18n import t
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice
 from gateway.platforms.event import MessageEvent
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
@@ -170,9 +170,9 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
-                        event.text = _new_text
+                        event.text, event._written = _new_text, ()
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(event, text=_new_text, _written=())
                         carry_callback(event, rewritten)
                         rewritten._deferred_released = getattr(event, "_deferred_released", False)  # a taken setting stays taken
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
@@ -316,6 +316,8 @@ class GatewayInboundHooksMixin:
                 or self._queue_during_drain_enabled(self._effective_busy_input_mode(source))
             ):
                 await self._preserve_followup_across_restart(route, event, None)
+                return True, None, command
+            if await carry_silently(self, event, route):
                 return True, None, command
             notice = drain_notice(self, event, "drain_rejected_new_work")
             if notice is None:
