@@ -47,14 +47,20 @@ def test_dispatch_gap(home, clock, monkeypatch):
     clean(home)
 
 
+@pytest.mark.parametrize('quota', [False, True])
 @pytest.mark.parametrize('started', [False, True])
 @pytest.mark.parametrize('offset', [0, -8])
-def test_boot_after_claim(home, clock, monkeypatch, started, offset):
+def test_boot_after_claim(home, clock, monkeypatch, started, offset, quota):
     _switch(home, 'on')
     clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
+    if quota:
+        assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=25 * 3600)
+        clock['now'] += timedelta(days=2)
+        assert jobs.get_job(jid)['quota_hold_until'] == clock['now'].isoformat()
+        assert _dispatch() == [jid]
     attempt = executions.create_execution(jid, source='builtin', scheduled_instant=clock['now'].isoformat())
     from cron import scheduler
 

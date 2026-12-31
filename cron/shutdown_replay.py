@@ -277,6 +277,12 @@ def release_orphaned_claims() -> List[str]:
             job.pop("pending_slot", None)
             released.append(job_id)
             if unstarted:
+                # Do not re-park a coalesced slot when saving the release:
+                # recovery reconciles unknown attempts unless this row is due.
+                from cron import quota_hold
+                if (J._occ_instant(job.get('quota_hold_until')) == J._occ_instant(unstarted)
+                        and not quota_hold.hold_active(job, J._hermes_now())):
+                    quota_hold.clear_state(job)
                 job["next_run_at"] = unstarted
                 logger.warning("cron.shutdown_replay.unstarted job=%s restored slot=%s", job_id, unstarted)
                 continue
