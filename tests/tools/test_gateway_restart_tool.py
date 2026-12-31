@@ -223,17 +223,17 @@ def test_a_word_recorded_in_another_installation_is_not_spent(tmp_path, monkeypa
     assert gate_file.consumed() == [] and chat.requests() == []
 
 
-@pytest.mark.parametrize("own_gate", [True, False])
-def test_a_nested_installation_spends_only_its_own_word(tmp_path, monkeypatch, own_gate):
+@pytest.mark.parametrize("name,own_gate", [("aegis", True), ("aegis", False), ("default", True)])
+def test_a_nested_installation_spends_only_its_own_word(tmp_path, monkeypatch, name, own_gate):
     """A drill installation below the default root runs a gateway of the same name as the outer one."""
     from hermes_constants import get_default_hermes_root
 
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
     chat = _Chat(tmp_path, monkeypatch, answer="deny")
-    outer = _Gate(chat, scope=["aegis"])
+    outer = _Gate(chat, scope=[name])
     nested = get_default_hermes_root() / "drill"
-    home = nested / "profiles" / "aegis"
+    home = nested if name == "default" else nested / "profiles" / name
     home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
     assert get_default_hermes_root() != nested  # the premise: the default root swallows a home below it
@@ -244,9 +244,9 @@ def test_a_nested_installation_spends_only_its_own_word(tmp_path, monkeypatch, o
     assert outer.consumed() == [] and chat.requests() == [] and len(chat.prompts) == 1
 
     if own_gate:
-        inner = outer.place(nested, scope=["aegis"])
+        inner = outer.place(nested, scope=[name])
         assert chat.call()["status"] == "filed" and len(chat.prompts) == 1
-        assert json.loads(inner.read_text(encoding="utf-8"))["consumed"] == ["aegis"] and outer.consumed() == []
+        assert json.loads(inner.read_text(encoding="utf-8"))["consumed"] == [name] and outer.consumed() == []
 
 
 @pytest.mark.parametrize("scope", ["aegis", "default"])
