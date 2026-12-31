@@ -48,7 +48,7 @@ _BOARD_NAMES = frozenset(NAMES)
 
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
-_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers from no config file, or one that could not be read
+_UNREAD: Mapping[str, Mode] = dict(_OFF)   # the same answers when no switch could be read: no config file, a broken one, or a bad ``records``
 # One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
 # of a caller's time, and under 1 % where the file system takes 1 ms for one.
 RECHECK_S = 0.1
@@ -88,7 +88,7 @@ def _parse(section: Any) -> Mapping[str, Mode]:
         return _OFF
     if not isinstance(section, dict):
         _log.warning("records is not a mapping; every record switch reads off")
-        return _OFF
+        return _UNREAD
     out = dict(_OFF)
     for name, value in section.items():
         if value is False:   # a bare off
@@ -150,9 +150,11 @@ def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
     return _read(path, _board_owner_config, fresh=fresh)[name]
 
 
-def unread() -> bool:
-    """True when the board switches read off only because the board owner's config is missing or unreadable."""
-    return _read(_board_config(), _board_owner_config) is _UNREAD
+def mode_if_read(name: str) -> Mode | None:
+    """:func:`mode` of a board record, or None where that is off only because no switch could be read. One read answers
+    both: a second one could find the config back."""
+    found = _read(_board_config(), _board_owner_config)
+    return None if found is _UNREAD else found[name]
 
 
 def profile_mode(name: str, home: Path) -> Mode:
