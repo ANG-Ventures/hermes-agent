@@ -36,7 +36,8 @@ def slots(home):  # noqa: F811
 
 def _config(home, **duet_credit):
     (home / "config.yaml").write_text(json.dumps(
-        {"kanban": {"pool_health_urls": _urls(), "duet_credit": {"enabled": True, **duet_credit}}}))
+        {"kanban": {"pool_health_urls": _urls(), "flagship_profile_allowances": {"w": "a Fable profile, for a test"},
+                    "duet_credit": {"enabled": True, **duet_credit}}}))
 
 
 def _worker(home, name="w", model="claude-alr/opus", provider="claude-alr", first="opus", **extra):
@@ -62,8 +63,7 @@ ON_ITS_OWN_ROUTE = (None, None)
 
 
 @pytest.mark.parametrize("slot", ["opus", "fable", "sonnet"])
-def test_an_unpinned_card_starts_on_the_twin_and_says_why(home, doors, slot, monkeypatch):
-    monkeypatch.setattr(kb, "_card_flagship_authorized", lambda conn, task_id: True)
+def test_an_unpinned_card_starts_on_the_twin_and_says_why(home, doors, slot):
     _config(home)
     _worker(home, model=f"claude-alr/{slot}", first=slot)
     with kb.connect_closing() as conn:
@@ -190,6 +190,7 @@ def test_half_the_seats_stay_with_the_reviewer():
     assert duet.credit(lane, chat, 100, 0).cap == 5
     assert duet.credit(dict(lane, seatsUsable=26), chat, 100, 0).cap == 13
     assert duet.credit(dict(lane, seatsUsable=40), chat, 100, 0).cap == 14
+    assert duet.credit(dict(lane, lapsing={"h24": 60.0}), chat, 50, 0).cap == 1
 
 
 def test_a_card_whose_duet_run_failed_is_retried_on_its_own_route(home, doors):
@@ -214,3 +215,16 @@ def test_a_host_that_cannot_run_the_duet_loop_keeps_the_card_on_its_route(home, 
         tid = kb.create_task(conn, title="x", assignee="w")
         got = duet.selection(conn, tid, "w", SimpleNamespace(name="gpu-box"), lane=None, cache={}, now=time.time())
         assert (got is not None) is moves
+
+
+@pytest.mark.parametrize("keyless", [True, False])
+def test_a_keyless_door_needs_no_login_sent_to_a_pool_host(home, keyless):
+    """claude-duet's key is a placeholder its plugin sets where it loads: without this no pool host could run its loop."""
+    from providers import register_provider
+    from providers.base import ProviderProfile
+    from hermes_cli.kanban_loop_stub import login_url
+    _worker(home)
+    door = "http://127.0.0.1:18824/v1"
+    register_provider(ProviderProfile(name="keyless-door-test", base_url=door, keyless_door=keyless))
+    task = SimpleNamespace(id="t_1", assignee="w", model_override="opus-t", provider_override="keyless-door-test")
+    assert login_url(task) == (door if keyless else None)

@@ -1693,8 +1693,8 @@ kanban:
     min_lapse_usd: 100    # act while at least this much lapses within 24 h
 ```
 
-One card runs on Duet per `min_lapse_usd` of lapsing credit, and never more than half
-the usable seats. Only a card's first run moves. A card stays on its own model when it
+One card at a time runs on Duet for each $100 of lapsing credit (at least one), and never
+more than half the usable seats. Only a card's first run moves. A card stays on its own model when it
 names a model or provider, has an image attached, says `no-duet` in its body, or is
 assigned to a foreign-lane profile. The move is recorded as a `dispatch_provider_fallback`
 event with `reason: duet_credit`. The rule stops by itself when the lane refuses work or
