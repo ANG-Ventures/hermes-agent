@@ -1282,7 +1282,7 @@ def _begin_cards(conn: sqlite3.Connection, transport: Any, cards: list, todo: di
     """:func:`flush_cards`, first batch: the keys and the tally of each card; the outcome of one already in conflict."""
     pace = NEW_COMMENTS_PER_RUN if getattr(transport, "paced", True) else sys.maxsize
     pending_ack = getattr(transport, "pending_issue_ack", None)
-    if pending_ack and getattr(transport, "large", False):
+    if pending_ack:
         cards.sort(key=lambda key: not pending_ack(key))
     out = {}
     for card in cards:

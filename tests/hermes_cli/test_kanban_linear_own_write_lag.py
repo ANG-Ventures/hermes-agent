@@ -497,6 +497,23 @@ def test_a_confirmed_comment_stays_in_our_record_while_we_wait(small, newer):
     assert bound <= entries()[0] and len(entries()[0]) == 1 + newer and b.issue[0] == b.local[0]
 
 
+def test_a_link_of_another_card_waits_for_our_record_too(small):
+    """It lives in our record on the child's issue, which would be written on top of the old one."""
+    b, record = small, _record(small)
+    parent = _id(b.run("create", "parent card", "--assignee", "lane-a", "--json"))
+    assert b.sync()["exit"] == 0
+    with _old_record(b, record, after=2):
+        _verb(b, "edit", b.card, "--title", AGENT)
+        assert (b.state, b.held) == (lo.PENDING, [])
+        n = len(_writes(b))
+        assert b.run("link", parent, b.card)["exit"] == 0
+        b.sync()
+        assert len(_writes(b)) == n
+    step = b.sync()
+    (record,) = (a["metadata"] for a in b.fake.issues[b.iid]["attachments"].values())
+    assert step["exit"] == 0 and list(record["links"]) == [f"{parent}>{b.card}"] and record["card"]["title"] == AGENT, step
+
+
 def test_a_persons_move_back_is_not_written_over_while_our_record_is_behind(small):
     """Prism ac351b413e2f: the next run reads the issue moved back to Scheduled, with the record from before our Done."""
     b, record = small, _record(small)
