@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent.redact_cards import card_numbers
 from gateway import drain_notice, inbound_record
 from gateway.fork_ext import restart_followups
 from gateway.platforms.event import MessageEvent
@@ -264,8 +265,9 @@ async def test_a_message_kept_in_silence_is_masked_too(monkeypatch, tmp_path):
     (f"{VISA}x and {MC}", f"{VISA} (https://e.example/) x and {MC}"),
     (f"{VISA}x and {VISA}", f"{VISA} (https://e.example/) x and {VISA}"),
     (f"{VISA[:4]} @b2 {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}",
-     f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}")],
-    ids=["hidden link", "same number twice", "stripped mention"])
+     f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]} and {MC}"),
+    (f"{VISA} and {VISA[:8]}X{VISA[8:]}", f"{VISA} and {VISA[:8]}X{VISA[8:]}")],
+    ids=["hidden link", "same number twice", "stripped mention", "X between the digits"])
 def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
     _, ev = _event(text=said)
     ev.text = turn
@@ -273,6 +275,26 @@ def test_masking_one_number_does_not_leave_another_in_the_record(said, turn):
         rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
     assert "text" not in rec and rec["redacted"] is True and rec["edited"] is True
     assert rec["from_id"] == ev.metadata[inbound_record.KEY]["from_id"]
+
+
+def test_a_number_the_record_never_held_does_not_drop_his_words():
+    """The turn text writes out a hidden link's URL; the record holds only what he sees."""
+    _, ev = _event(text="place it")
+    ev.text = f"place it (https://e.example/{VISA})"
+    with _cfg(**{KNOB: True}):
+        meta = inbound_record.display_metadata(ev)
+    assert meta[inbound_record.KEY]["text"] == "place it"
+    assert _gate_reads({"display_metadata": meta}) == "place it"
+
+
+def test_two_numbers_that_share_a_group_keep_the_words_once_both_are_masked():
+    shared = "4532 0151 1121 4000 0000 0000 0366"   # the first one's last group opens the second
+    _, ev = _event(text=f"stop {shared} now")
+    assert len(card_numbers(shared)) == 2
+    with _cfg(**{KNOB: True}):
+        rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
+    assert rec["text"].startswith("stop XXXX") and rec["text"].endswith(" now")
+    assert not card_numbers(rec["text"]) and rec["edited"] is True
 
 
 def test_a_masked_record_keeps_its_words_when_it_is_stored_again():

@@ -61,6 +61,7 @@ _SEP = r"%s{0,3}(?:[-\u2010-\u2015]|\\u201[0-5])%s{0,3}|%s{1,3}" % (_SP, _SP, _S
 _RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SEP)
 _GROUP = re.compile(r"\\u201[0-5]|\d+")
 _TAIL_SEP = re.compile(f"(?:{_SEP})?")
+_MENTION = re.compile(r"@\w+")
 
 TESSERACT = ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract")
 OCR_TIMEOUT_S = 5.0
@@ -156,13 +157,14 @@ def card_numbers(text: str) -> set[str]:
 
 
 def holds_only_masked(text: str, numbers: set[str]) -> bool:
-    """Whether *text* shows each of *numbers* masked, and none of them in full, whatever stands between the digits."""
-    shown = _ascii_digits("".join(c for c in text if c == "X" or c.isdecimal()))
-    return all("X" * (len(n) - 4) + n[-4:] in shown and n not in shown for n in numbers)
+    """Whether *text* shows none of *numbers* in full, whatever non-digits stand between the digits. A mention may stand
+    there too (``@bot2``: the turn text drops the bot's). A number *text* never held is not shown."""
+    shown = [_ascii_digits(t) for t in (text, _MENTION.sub("", text))]
+    return not any(number in digits for number in numbers for digits in shown)
 
 
 def _ascii_digits(text: str) -> str:
-    return "".join(str(int(c)) if c.isdecimal() else c for c in text)
+    return "".join(str(int(c)) for c in text if c.isdecimal())
 
 
 def count_card_numbers(text: str) -> int:
