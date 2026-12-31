@@ -153,12 +153,23 @@ def base_text(event: Any) -> str:
     return _FOLD_NOTE.sub("", text) if meta.get("wake_folded") else text
 
 
-def child_reads(event: Any, waiting: Any = None) -> list:
-    """Every child's read *event* carries: those its slot kept, then its own text if it is one. *waiting*: the reads
-    of the digest line it arrives at. They came after those a restart brought back with it (Prism abfe63e01daa)."""
-    meta = getattr(event, "metadata", None) or {}
-    own = [base_text(event)] if is_child_read(meta) else []
-    return join_reads(meta.get(KEPT_READS_KEY), [*as_reads(waiting), *own])
+def _own_read(event: Any) -> list:
+    return [base_text(event)] if is_child_read(getattr(event, "metadata", None) or {}) else []
+
+
+def child_reads(event: Any) -> list:
+    """Every child's read *event* carries: those its slot kept, then its own text if it is one."""
+    return join_reads((getattr(event, "metadata", None) or {}).get(KEPT_READS_KEY), _own_read(event))
+
+
+def line_reads(waiting: Any, event: Any, *, released: bool) -> list:
+    """The reads of a card's digest line, *waiting* there, with those of *event*. An event that arrives brings kept
+    reads only from before a restart, so they are older than the line's (Prism abfe63e01daa); its own text is the
+    newest. *released*: it waited behind the line, and all it carries is newer."""
+    if released:
+        return join_reads(waiting, child_reads(event))
+    kept = (getattr(event, "metadata", None) or {}).get(KEPT_READS_KEY)
+    return join_reads(kept, [*as_reads(waiting), *_own_read(event)])
 
 
 def reads_block(card: Any, reads: Any) -> str:

@@ -134,8 +134,7 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
             # Of this card: a saved digest can hold other bindings' cards. Newer text never unpins the line.
             line["pinned"] = line.get("pinned", False) or _is_pinned(event)
             line["text"] = wake_digest.line_text(event)
-        line["full"] = (wake_digest.join_reads(line.get("full"), wake_digest.child_reads(event)) if released
-                        else wake_digest.child_reads(event, line.get("full")))
+        line["full"] = wake_digest.line_reads(line.get("full"), event, released=released)
     else:
         state["other"].append(getattr(event, "text", None) or "")
     digest.text = _render_wake_digest(state)
@@ -1558,8 +1557,7 @@ class GatewayBusySessionMixin:
                 self._note_deadman_suppressed(session_key, old, event, card, kinds)
                 return True
             kinds += meta.get(WAKE_FOLDED_KINDS) or []   # its own, if a restart queued a folded wake again
-            # Read before this fold is stamped: only a wake that came folded has a folded line (Prism 8ac0f149226e).
-            event._wake_base_text = base = wake_digest.base_text(event)
+            event._wake_base_text = base = wake_digest.base_text(event)   # before the fold is stamped: Prism 8ac0f149226e
             event.metadata = {**meta, WAKE_FOLDED_KINDS: kinds, "wake_folded": len(kinds)}
             if both:   # Prism 63b1808fb7c3: a FAILSAFE replacing a queued tier-1 page is still escalated
                 if old_meta.get("deadman_suppressed"):
