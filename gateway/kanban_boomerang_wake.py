@@ -2585,7 +2585,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
+        ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
                                         turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
@@ -3591,7 +3591,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     again on the parent's route; ``route["fell_back"]`` carries the line. A /stop is the operator's
     and is not rerun. t_406e8f48: with ``wake_child.fallback`` set it first runs on each chain entry in
     order (``route`` then holds the entry that ran), and never on a flagship parent."""
-    from gateway.kanban_wake_child_route import CURRENT_ROUTE, attempt_name, next_route, route_name
+    from gateway.kanban_wake_child_route import CURRENT_ROUTE, attempt_name, next_route, planned, route_name
 
     route = CURRENT_ROUTE.get()
     if not route:
@@ -3626,7 +3626,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
         if gate is not None and not (gate(line, MODE_FRESH) if step or barred else gate(line)):
             return ("interrupted" if status == "interrupted" or gate.stopping() else status), final
         route["fell_back"] = line
-        logger.warning("kanban boomerang-wake: %s", line)
+        logger.warning("kanban boomerang-wake: %s", planned(line))
         if barred:
             return status, final
         if step is None:
@@ -4047,7 +4047,7 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     if out or bad:
         notes[:0] = _wcr.apply_chain(out, bad, lane, parent=parent, live_routing=routing)
     for line in notes:
-        logger.warning("kanban boomerang-wake: %s %s", entry.get("task_id"), line)
+        logger.warning("kanban boomerang-wake: %s %s", entry.get("task_id"), _wcr.planned(line))
     if notes:
         out["unusable"] = "; ".join(notes)
     return out or None
@@ -4106,7 +4106,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
     route, extra, busy_s = None, {}, None
-    from gateway.kanban_wake_child_route import same_effort, start_refusal
+    from gateway.kanban_wake_child_route import no_helper_note, same_effort, start_refusal
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4191,6 +4191,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             reason = _refused_reason(live, await asyncio.to_thread(_card_status, live))
         elif status == _NO_FORK:
             reason = f"no fork ({_first_line(final, 80)}); the original wake went to the parent"
+            if live.get("wake_model_fallback"):   # t_5f9a53d4: it says "ran on parent", and nothing ran there
+                note = no_helper_note(live["wake_model_fallback"], bool(live.get("wake_model_fallback_ran")),
+                                      bool(live.get("interrupt_reason")))
+                logger.warning("kanban boomerang-wake: %s %s", live["task_id"], note)
+                live = {**live, "wake_model_fallback": note}
         elif status == HOOK_REFUSED:
             reason = f"hook refused the wake child: {_first_line(final, 200)}"
             await _fail(runner, live, reason, state, outcome=HOOK_REFUSED, no_fork=True,
@@ -4732,7 +4737,7 @@ async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: 
         # pending in the handback queue until their receipt (t_525de3f0).
         did, row = handback_row(entry, {"action": "resurface"}, turn_text=finding_text(entry, {"summary": summary}, "child surfaced"))
         row.update(parts=[PART_TURN], warn_on_failure=True,
-                   line=f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason}); "
+                   line=f"{wake_queue.LOST_PREFIX}{entry['task_id']} (reason: {reason}); "
                         f"child surfaced: {str(summary)[:300]}")
         await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="surfaced",
                                 reason=reason, resurfaced=True, resurface_delivered=False,

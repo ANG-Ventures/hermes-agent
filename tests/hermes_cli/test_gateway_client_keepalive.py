@@ -165,3 +165,17 @@ async def test_a_local_owner_too_busy_to_answer_the_upgrade_for_12_seconds_is_wa
         port = next(iter(server.sockets)).getsockname()[1]
         async with gateway_client.connect_gateway(local_endpoint(f"http://127.0.0.1:{port}")) as client:
             assert client.websocket.state is State.OPEN
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_no_answer_is_not_called_a_failed_connection(ticket):
+    async def silent(ws):
+        await ws.recv()  # takes the request, never answers
+        await ws.wait_closed()
+
+    async with serve(silent, "127.0.0.1", 0, subprotocols=[gateway_client.GATEWAY_WS_PROTOCOL]) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(gateway_client.GatewayClientError) as raised:
+            async with gateway_client.connect_gateway(local_endpoint(f"http://127.0.0.1:{port}")) as client:
+                await client.rpc("session.create", _timeout=0.05)
+    assert str(raised.value) == gateway_client.NO_ANSWER

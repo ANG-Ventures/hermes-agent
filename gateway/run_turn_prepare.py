@@ -79,13 +79,13 @@ def _resolve_policy_route(runner, policy, *, fallback=True) -> tuple[str, dict, 
     runtime, fallback_entry = route_runtime(policy, frozen, model, route_launch_key(authority, policy, frozen),
                                             fallback=fallback)
     if fallback_entry is not None:
-        from hermes_cli.fallback_config import FALLBACK_REASON_KEY, pre_agent_fallback_notice
-        from agent.primary_auth_fallback import RUNTIME_KEY, set_pending_primary_auth_failure
+        from hermes_cli.fallback_config import pre_agent_fallback_notice
+        from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY, set_pending_primary_auth_failure
         set_pending_primary_auth_failure(runtime.get(RUNTIME_KEY))
         notice = pre_agent_fallback_notice(
             provider or '', model or '',
             runtime.get('provider') or fallback_entry.get('provider') or 'unknown',
-            fallback_entry.get('model') or 'default', reason=runtime[FALLBACK_REASON_KEY])
+            fallback_entry.get('model') or 'default', runtime[AWAY_KEY])
         return fallback_entry['model'], _runtime_agent_kwargs(runtime), notice, {"provider": provider, "model": model}
     kwargs = _runtime_agent_kwargs(runtime)
     return _default_model_if_unset(model, kwargs), kwargs, None, None
@@ -259,6 +259,16 @@ def _resolve_session_override_runtime(override: dict, *, managed_oauth: bool) ->
         # runtime would re-overlay the switch-time key and its obsolete pool.
         override.update(api_key=runtime["api_key"], credential_pool=runtime.get("credential_pool"))
     return runtime
+
+
+def _override_fallback_notice(notice, override: dict, away: dict, runtime_kwargs: dict, model) -> str:
+    """The notice of a turn that left the session's /model route. When the default route fell back too, its own
+    line stands, but the reason carried on is why the chat's route was left."""
+    from agent.primary_auth_fallback import PreAgentFallbackNotice
+    from hermes_cli.fallback_config import pre_agent_fallback_notice
+    if notice:
+        return PreAgentFallbackNotice(notice, away)
+    return pre_agent_fallback_notice(override["provider"], override.get("model"), runtime_kwargs.get("provider"), model, away)
 
 
 def _log_missing_session_override(runner, skey, model) -> None:
@@ -494,8 +504,7 @@ class GatewayTurnPrepareMixin:
         else:
             _log_missing_session_override(self, skey, model)
 
-        runtime_kwargs, unavailable_override, primary_route, ch = None, None, None, None
-        override_reason = ""
+        runtime_kwargs, unavailable_override, override_away, primary_route, ch = None, None, None, None, None
         if override and override.get("provider"):
             try:
                 runtime_kwargs = _resolve_session_override_runtime(override, managed_oauth=managed_oauth)
@@ -514,9 +523,8 @@ class GatewayTurnPrepareMixin:
                 # so; the persisted override is kept, so the next turn retries it.
                 logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc,
                                exc_info=True)
-                from hermes_cli.fallback_config import pre_agent_fallback_reason
-                override_reason = pre_agent_fallback_reason(exc)
-                unavailable_override, override = override, None
+                from agent.primary_auth_fallback import resolution_away
+                unavailable_override, override, override_away = override, None, resolution_away(exc)
             else:
                 if managed_oauth:
                     # A validated session route outranks the channel entirely. Only auth rotates;
@@ -545,11 +553,8 @@ class GatewayTurnPrepareMixin:
         if runtime_model:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
             model = runtime_model
-        if unavailable_override and not notice:
-            from hermes_cli.fallback_config import pre_agent_fallback_notice
-            notice = pre_agent_fallback_notice(
-                unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model,
-                reason=override_reason)
+        if unavailable_override:
+            notice = _override_fallback_notice(notice, unavailable_override, override_away, runtime_kwargs, model)
         model, runtime_kwargs, replaced = _apply_channel_route(self, source, ch, model, runtime_kwargs, fell_back)
         if override and skey and not (fell_back and not replaced):
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs, override)

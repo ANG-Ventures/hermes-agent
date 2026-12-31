@@ -557,8 +557,8 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
             if not fb_provider or not fb_model:
                 continue
             try:
-                from hermes_cli.fallback_config import (
-                    effective_runtime_provider, fallback_entry_runtime_kwargs, pre_agent_fallback_reason)
+                from agent.primary_auth_fallback import resolution_away
+                from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
                 runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
                 # Named custom entries resolve to the bare "custom" billing class; keep the configured
                 # identity so the session/UI shows the provider name, matching the manual-switch path (#98739).
@@ -567,7 +567,7 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                 logging.getLogger(__name__).warning(
                     "Primary %s (%s), falling back to %s model %s",
                     primary_failure_wording(primary_exc)[0], primary_exc, fb_provider, fb_model)
-                return _RuntimeFallbackResolution(runtime, fb_model, True, pre_agent_fallback_reason(primary_exc))
+                return _RuntimeFallbackResolution(runtime, fb_model, True, resolution_away(primary_exc))
             except Exception:
                 continue
         raise
@@ -627,7 +627,7 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         primary_provider = requested_provider or (cfg_model.get("provider") if isinstance(cfg_model, dict) else None)
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model,
-            reason=resolution.reason)
+            resolution.away)
         return resolution.selected_model, resolution.runtime
     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
     alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES

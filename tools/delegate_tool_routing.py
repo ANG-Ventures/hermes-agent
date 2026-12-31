@@ -108,8 +108,10 @@ def start_fallback_reason(child):
 def persist_task_route(child, creds, routing_cfg, *, source):
     """``(parent_route, credential_ref)`` of one task: its route, and where a unit finds the key for it."""
     route = persist_route(child)
-    if reason := start_fallback_reason(child):
-        route["fallback_reason"] = reason  # the route is the backup's: only this says it is one
+    # Only the switch made before the build is in this route. One the constructor made is not: the unit builds the
+    # child's own route again, and its constructor says so if it has to leave it too.
+    if reason := getattr(child, "_spawn_fallback_reason", None):
+        route["fallback_reason"] = reason
     if source != "live-parent":
         if routing_cfg.get("base_url"):
             return route, {"source": "delegation_config"}

@@ -257,7 +257,8 @@ def test_a_child_built_on_a_backup_reports_why_its_own_provider_was_left(labelle
 
 @pytest.mark.parametrize("at_dispatch, in_unit, reported", [
     ({"_spawn_fallback_reason": "its login expired or was revoked"}, None, "its login expired or was revoked"),
-    ({"_init_fallback_reason": "its client could not start"}, None, "its client could not start"),
+    # Its constructor left the recorded route at dispatch: the unit builds that route again, and it may start now.
+    ({"_init_fallback_reason": "its client could not start"}, None, ""),
     ({}, "login failed", ""),  # the unit runs the recorded route, whatever its own second lookup met
 ])
 def test_a_background_unit_keeps_the_reason_recorded_at_dispatch(at_dispatch, in_unit, reported):

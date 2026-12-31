@@ -259,6 +259,50 @@ def test_unread_relay_table_and_a_lifted_reservation_keep_the_seat(monkeypatch, 
     assert wcr.resolve_route("opus", _SEAT, source="global")["provider"] == _SEAT
 
 
+def _write_model_config(**model):
+    import yaml
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"model": model}))
+
+
+@pytest.mark.parametrize("alias", ["opus", {"model": "opus"}])
+@pytest.mark.parametrize("default_list", [_OPUS_LIST, ()])
+def test_alias_with_no_provider_names_no_lane(monkeypatch, alias, default_list):
+    """Prism f75a7bc17581: the loader fills a providerless alias in with ``model.provider``. The operator
+    named no lane for the slot, so the wake is not sent to the profile's default one."""
+    _write_model_config(provider="claude-alr", aliases={"opus": alias})
+    _lists(monkeypatch, claude_duet=_DUET_LIST, claude_alr=default_list)
+    with pytest.raises(wcr.Unusable, match="unknown: claude-opus-5-5 on claude-duet"):
+        wcr.resolve_route("opus", "claude-duet", source="global")
+    # the same words with the lane written out do name it
+    _write_model_config(provider="cpa", aliases={"opus": "claude-alr/opus"})
+    assert wcr.resolve_route("opus", "claude-duet", source="global")["provider"] == "claude-alr"
+
+
+@pytest.mark.parametrize("alias, lane", [("opus", None), ({"model": "opus"}, None), ("auto/opus", None),
+                                         ("claude-alr/opus", "claude-alr")])
+def test_cold_wake_does_not_inherit_the_default_provider_either(monkeypatch, alias, lane):
+    """The cold swap reads the same alias row (``_configured_slot_runtime``)."""
+    _write_model_config(provider="cpa", aliases={"opus": alias})
+    _lists(monkeypatch, claude_duet=_DUET_LIST)
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda p, **_k: {"provider": p})
+    if lane:
+        assert wcr.cold_route("fable", {"provider": "claude-duet"}, None)[1] == {"provider": lane}
+    else:
+        with pytest.raises(wcr.NoColdLane, match="names no lane for opus"):
+            wcr.cold_route("fable", {"provider": "claude-duet"}, None)
+
+
+@pytest.mark.parametrize("auto", ["auto", " Auto "])
+def test_wake_child_provider_auto_is_not_a_named_lane(monkeypatch, auto):
+    """Prism cfdbf7db2a60: only a lane the operator named is used while its model list cannot be read."""
+    _write_aliases(opus="claude-alr/opus")
+    _lists(monkeypatch)
+    with pytest.raises(wcr.Unusable, match="unverifiable: claude-opus-5-5 on auto"):
+        wcr.resolve_route("opus", "claude-duet", source="global", delegation_cfg=_cfg(provider=auto))
+
+
 def test_provider_slash_model():
     route = wcr.resolve_route("claude-dtlr/claude-opus-5-5", "claude-elr")
     assert (route["model"], route["provider"]) == ("claude-opus-5-5", "claude-dtlr")
@@ -813,6 +857,64 @@ def test_filter_in_the_gateway_memory_copy_is_enough(env):
     _, turns = _run_entry_with(env, "wake-model: opus", _parent_only(calls), routing={"sort": "price"})
     assert len(calls) == 1 and "provider" not in calls[0]
     _surfaced(turns, f"wake-model opus not usable ({_FILTERED})")
+
+
+# t_5f9a53d4: the parent's fork is refused (22 claims on 2026-12-31, claude-duet): no helper ran, and every line says so
+
+
+def _refuses_the_fork(calls):
+    from tools.delegate_tool_fork import refuse_live_parent_fork
+
+    def fake(**kw):
+        calls.append(kw)
+        if kw.get("inherit_mode") != "fork":
+            return json.dumps({"error": "lane down"})
+        try:
+            refuse_live_parent_fork(kw["parent_agent"], "same_lane")
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
+    return fake
+
+
+@pytest.mark.parametrize("body, tried, note", [
+    ("wake-model: opsu", ["fork"],
+     "wake-model opsu not usable (the card line takes a model-routing slot name only); "
+     "no helper ran, the home chat took the wake"),
+    ("wake-effort: hgih", ["fork"], "; no helper ran, the home chat took the wake"),
+    ("wake-model: opsu\nwake-effort: hgih", ["fork"], "; no helper ran, the home chat took the wake"),
+    ("wake-model: opus", [None, "fork"],   # the override's helper did run, and failed
+     "wake-model opus failed (lane down); no helper ran on parent claude-elr/claude-fable-5-2, "
+     "the home chat took the wake"),
+])
+def test_refused_fork_line_says_no_helper_ran(env, caplog, body, tried, note):
+    calls = []
+    with caplog.at_level(logging.WARNING, logger=ah.logger.name):
+        entry, turns = _run_entry_with(env, body, _refuses_the_fork(calls))
+    assert [c.get("inherit_mode") for c in calls] == tried
+    logged = [r.getMessage() for r in caplog.records if r.name == ah.logger.name]
+    _surfaced(turns, note)
+    assert any(entry["task_id"] in line and line.endswith(note) for line in logged), logged
+    for line in (turns[0], *logged):
+        assert "ran on parent" not in line.replace("no helper ran on parent", "") and "ran at the" not in line, line
+        assert line.count("no helper ran") <= 1, line
+
+
+def test_refused_rerun_does_not_hide_the_interrupted_helper(env):
+    """Prism ee7004fc3c16: the parent's helper ran and was interrupted; only its one rerun was refused."""
+    calls = []
+    refuse = _refuses_the_fork([])
+
+    def fake(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return json.dumps({"results": [{"status": "interrupted", "interrupt_message": "watchdog"}]})
+        return refuse(**kw)
+
+    _, turns = _run_entry_with(env, "wake-model: opsu", fake)
+    assert len(calls) == 2
+    _surfaced(turns, "ran on parent claude-elr/claude-fable-5-2; that helper was interrupted and not run again, "
+                     "the home chat took the wake")
+    assert "no helper ran" not in turns[0]
 
 
 def test_unreadable_routing_config_makes_the_model_override_unusable(env):

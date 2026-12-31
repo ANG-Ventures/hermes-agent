@@ -6,11 +6,12 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from agent.primary_auth_fallback import AWAY_KEY
 from agent.tool_guardrails import LoopCapConfig
 from tools.delegate_tool_routing import shown_endpoint
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
 from hermes_cli.config import load_config_readonly, resolve_turn_limit
-from hermes_cli.fallback_config import FALLBACK_REASON_KEY, is_auto_chain, remodel_chain_for_child, scoped_fallback_chain
+from hermes_cli.fallback_config import is_auto_chain, remodel_chain_for_child, scoped_fallback_chain
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
@@ -616,7 +617,7 @@ def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_
                                  and _name_owns_endpoint(configured_provider, named))
 
     if backup:
-        named["fallback_reason"] = runtime[FALLBACK_REASON_KEY]  # the child is built on the backup: its result says why
+        named["fallback_reason"] = runtime[AWAY_KEY]["why"]  # the child is built on the backup: its result says why
     if explicit_base_url and not backup:
         _apply_primary_endpoint(named, v)
     return named

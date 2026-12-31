@@ -10,7 +10,8 @@ from pathlib import Path
 import sys
 import uuid
 
-from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, GatewayUnavailableError, connect_gateway
+from hermes_cli.gateway_client import (FINITE_CREATE_RPC_TIMEOUT, RESUME_KEY_MISMATCH, GatewayClientError,
+                                       GatewayUnavailableError, connect_gateway)
 from hermes_cli.gateway_connection import RESUME_REFUSALS
 
 logger = logging.getLogger(__name__)
@@ -256,7 +257,8 @@ async def run_gateway_chat(args, emitter=None):
             missing = sorted(set(policy) - set(parameters))
             if missing:
                 raise GatewayClientError("Gateway does not support creation options: " + ", ".join(missing))
-            snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex, source=source, **policy)
+            snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex, source=source, **policy,
+                                        **({"_timeout": FINITE_CREATE_RPC_TIMEOUT} if oneshot else {}))
             if (warning := (snapshot.get("info") or {}).get("config_warning")) and not isinstance(oneshot_prompt, str):
                 print(f"Warning: {warning}", file=sys.stderr)
         if not isinstance(oneshot_prompt, str):  # main's -z writes nothing to stderr on success

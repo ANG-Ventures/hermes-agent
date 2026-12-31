@@ -141,6 +141,10 @@ class TelegramTopicRoutingMixin:
             return "that Telegram topic is not served (allowed_topics / ignored_threads)"
         return "that Telegram chat is not in allowed_chats" if self._outside_allowed_chats(str(source.chat_id)) else None
 
+    async def direct_chat_id(self, user_id: str) -> str:
+        """The bot's direct chat with ``user_id``: Telegram gives it the user's own id."""
+        return user_id
+
     def _log_topic_gate_drop(self, message: Any, thread_id: Any, gate: str, allowed: list) -> None:
         """One INFO line per (chat, topic) the first time ``allowed_topics`` drops it: the drop is
         otherwise silent, and a topic the operator meant to allow looks like a dead gateway (#52635).

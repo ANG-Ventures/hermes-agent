@@ -80,8 +80,12 @@ class TestFallbackEntryRuntimeKwargs:
 @pytest.mark.parametrize("error, why", [
     (AuthError("k-secret expired", code="refresh_failed", relogin_required=True), "its login expired or was revoked"),
     (AuthError("k-secret", code="codex_auth_missing", relogin_required=True), "no API key or login is set up"),
+    # The state a revoked login is left in once its dead tokens are wiped: every turn after the failed refresh.
+    (AuthError("k-secret", code="xai_auth_missing_access_token", relogin_required=True), "its login expired or was revoked"),
+    (AuthError("k-secret", code="nous_auth_missing_refresh_token", relogin_required=True), "its login expired or was revoked"),
+    (AuthError("k-secret", code="not_logged_in", relogin_required=True), "it is not signed in"),
     (AuthError("k-secret", code="missing_credentials"), "no API key or login is set up"),
-    (AuthError("k-secret", code=CODEX_RATE_LIMITED_CODE), "usage limit reached"),
+    (AuthError("k-secret", code=CODEX_RATE_LIMITED_CODE), "rate or usage limit reached"),
     (AuthError("k-secret", code="insufficient_credits"), "out of credits or no active subscription"),
     (AuthError("k-secret"), "login failed"),
     (ValueError("k-secret"), "it could not be set up"),
@@ -96,11 +100,11 @@ def test_the_switch_reason_is_plain_and_never_quotes_the_error(error, why):
 def test_an_auto_picked_login_that_expired_is_not_reported_as_no_login(monkeypatch):
     """``auto`` swallows a detected login's failure and returns a keyless runtime carrying it."""
     from hermes_cli import runtime_provider as rp
-    from hermes_cli.fallback_config import FALLBACK_REASON_KEY
+    from agent.primary_auth_fallback import AWAY_KEY
 
     expired = AuthError("k-secret expired", provider="openai-codex", code="refresh_failed", relogin_required=True)
     monkeypatch.setattr(rp, "resolve_runtime_provider", lambda requested=None, **_kw: (
         {"provider": "backup", "api_key": "backup-key-1", "base_url": "https://example.invalid/v1"} if requested == "backup"
         else {"provider": "openrouter", "api_key": "", "base_url": "https://openrouter.ai/api/v1", "auth_error": expired}))
     runtime, entry = rp.resolve_runtime_with_fallback({"fallback_providers": [{"provider": "backup", "model": "m"}]})
-    assert entry["model"] == "m" and runtime[FALLBACK_REASON_KEY] == "its login expired or was revoked"
+    assert entry["model"] == "m" and runtime[AWAY_KEY]["why"] == "its login expired or was revoked"

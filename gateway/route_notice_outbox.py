@@ -8,7 +8,7 @@ queued here per chat and flushed on the next turn in that chat, which is the
 first moment the platform is known to be reachable again (an inbound message
 just arrived).
 
-* Dedupe by notice text per chat: the same transition renders the same line,
+* Dedupe by notice text per session in a chat: the same transition renders the same line,
   matching the per-transition announce dedupe upstream.
 * Bounded: at most ``MAX_PER_CHAT`` notices per chat, oldest dropped.
 * Persisted to ``<HERMES_HOME>/gateway_route_notice_outbox.json`` so a
@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,10 @@ def _json_safe(metadata: Any) -> Optional[Dict[str, Any]]:
         return json.loads(json.dumps(metadata))
     except (TypeError, ValueError):
         return None
+
+
+def _same_notice(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    return a.get("message") == b.get("message") and (a.get("owner") or "") == (b.get("owner") or "")
 
 
 def delayed_text(message: str, dropped_at: float) -> str:
@@ -98,32 +102,45 @@ class RouteNoticeOutbox:
             logger.warning("route notice outbox write failed (best-effort)", exc_info=True)
 
     def enqueue(self, key: str, message: str, metadata: Optional[Dict[str, Any]] = None,
-                *, event_type: str = "info", now: Optional[float] = None) -> bool:
-        """Queue one undelivered notice. Returns False for a duplicate."""
+                *, event_type: str = "info", now: Optional[float] = None, owner: str = "") -> bool:
+        """Queue one undelivered notice of the session ``owner``. Returns False for a duplicate."""
         if not key or not message:
             return False
         now = time.time() if now is None else now
         with self._lock:
             data = self._load()
             items = data.setdefault(key, [])
-            if any(e.get("message") == message for e in items):
+            if any(_same_notice(e, {"message": message, "owner": owner}) for e in items):
                 return False
-            items.append({"message": str(message), "event_type": str(event_type),
+            items.append({"message": str(message), "event_type": str(event_type), "owner": owner,
                           "metadata": _json_safe(metadata), "dropped_at": now})
             del items[:-MAX_PER_CHAT]
             self._save()
         logger.info("route notice queued for redelivery: chat=%s pending=%d", key, len(items))
         return True
 
-    def take(self, key: str, now: Optional[float] = None) -> List[Dict[str, Any]]:
-        """Pop every pending notice for ``key`` (expired ones are dropped)."""
+    def take(self, key: str, now: Optional[float] = None,
+             due: Callable[[Dict[str, Any]], bool] = lambda entry: True) -> List[Dict[str, Any]]:
+        """Pop the pending notices for ``key`` that are ``due`` (expired ones are dropped)."""
         now = time.time() if now is None else now
         with self._lock:
             data = self._load()
-            items = data.pop(key, None) or []
+            pending = data.get(key) or []
+            items = [e for e in pending if due(e)]
             if items:
+                data[key] = [e for e in pending if e not in items]
                 self._save()
         return [e for e in items if now - float(e.get("dropped_at") or 0) <= MAX_AGE_S]
+
+    def discard(self, key: str, owner: str, stale: Callable[[str], bool]) -> List[str]:
+        """Drop the session ``owner``'s pending notices in ``key`` that ``stale`` picks; returns their texts."""
+        with self._lock:
+            items = self._load().get(key) or []
+            dropped = [e for e in items if e.get("owner") == owner and stale(str(e.get("message") or ""))]
+            if dropped:
+                items[:] = [e for e in items if e not in dropped]
+                self._save()
+        return [str(e.get("message") or "") for e in dropped]
 
     def pending(self, key: str) -> List[Dict[str, Any]]:
         with self._lock:
@@ -133,7 +150,7 @@ class RouteNoticeOutbox:
         """Put back an entry whose redelivery failed (keeps its drop time)."""
         with self._lock:
             items = self._load().setdefault(key, [])
-            if not any(e.get("message") == entry.get("message") for e in items):
+            if not any(_same_notice(e, entry) for e in items):
                 items.insert(0, entry)
                 del items[:-MAX_PER_CHAT]
             self._save()

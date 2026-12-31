@@ -18,6 +18,9 @@ GATEWAY_WS_TICKET_PREFIX = "hermes-gateway-ticket."
 # Per-request answer budget. Owner verbs are admissions/reads that answer promptly; the one that
 # legitimately runs long passes its own budget (``rpc(..., _timeout=...)``).
 DEFAULT_RPC_TIMEOUT = 30
+# A finite run has nobody to try again, and the owner's loop has stood still for up to 35 s (2026-12-31). One long
+# wait, not a retry: the socket answers in order, so a second request would only queue behind the first.
+FINITE_CREATE_RPC_TIMEOUT = 90
 # A typed ``--api-key`` on a resume that the owner does not bind (``rebind_launch_key``): every CLI says this.
 RESUME_KEY_MISMATCH = ("--api-key on resume must be the key this session was launched with "
                        "(a session launched without --api-key keeps its profile credentials). "
@@ -442,6 +445,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         url, protocols = gateway_ws_target(endpoint, ticket)
     # Explicit URLs can be tunnel entrances even when their address is loopback.
     keepalive = {} if remote else gateway_owner_keepalive(url)
+    connected = False
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
@@ -452,8 +456,11 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:
+                connected = True
                 yield client
     except GatewayClientError:
         raise
     except (OSError, TimeoutError) as exc:
+        if connected and isinstance(exc, TimeoutError):  # the caller's request got no answer; the socket was up
+            raise GatewayClientError(NO_ANSWER) from exc
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc

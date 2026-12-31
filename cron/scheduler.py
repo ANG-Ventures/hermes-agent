@@ -2975,13 +2975,14 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                     job_id, runtime.get("provider"), fb_model)
                 # Delivered with the job output (#74349): a cron agent has no status rail, so the
                 # switch would otherwise stay in the scheduler log only. run_job pops it.
-                from hermes_cli.fallback_config import pre_agent_fallback_notice, pre_agent_fallback_reason
+                from hermes_cli.fallback_config import pre_agent_fallback_notice
+                from agent.primary_auth_fallback import resolution_away
                 runtime["_fallback_notice"] = pre_agent_fallback_notice(
                     own_provider := requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
                     model, runtime.get("provider"), fb_model,
-                    reason=(fable_refusal.REASON if is_refused
-                            else "could not be reached" if is_transient_net and not is_auth
-                            else pre_agent_fallback_reason(resolve_exc)))
+                    {"why": fable_refusal.REASON} if is_refused
+                    else {"why": "could not be reached"} if is_transient_net and not is_auth
+                    else resolution_away(resolve_exc))
                 runtime["_left_before_agent"] = {
                     "old_provider": own_provider, "old_model": model,
                     "reason_label": fable_refusal.REASON if is_refused else "login failed" if is_auth else "connection issue"}

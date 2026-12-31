@@ -12,6 +12,7 @@ import functools
 import json
 import logging
 import re
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -519,19 +520,19 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     if not token:
         # A benched key is not a missing credential; telling the user to re-authenticate
         # would send them chasing a cooldown that lifts on its own.
-        from agent.auxiliary_unavailable import pool_cooldown_message
-        if cooldown := pool_cooldown_message("anthropic", rate_limited_only=True):
-            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+        from agent.auxiliary_unavailable import pool_cooldown
+        if cooldown := pool_cooldown("anthropic", rate_limited_only=True):
+            raise AuthError(cooldown[0], provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=cooldown[1])
         if model and (unscoped := resolve_anthropic_token()):
-            raise AuthError(_anthropic_model_refusal(unscoped, model), provider="anthropic",
-                            code=MODEL_RATE_LIMITED_CODE)
+            refusal, wait = _anthropic_model_refusal(unscoped, model)
+            raise AuthError(refusal, provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=wait)
         # Every stored login cooling for this model: the model-less lookup above is refused by the same
         # windows, so it cannot tell a cooldown from an empty store (#128510).
         if model and (reset := _anthropic_model_reset(model)):
             from agent.auxiliary_unavailable import format_local_reset
             raise AuthError(f"Every Anthropic credential is rate-limited for {model} until {format_local_reset(reset)}; "
                             "other Claude models remain available (see `hermes auth list`).",
-                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE, retry_after=reset - time.time())
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG, provider="anthropic")
     return token
 
@@ -553,7 +554,8 @@ def _anthropic_model_reset(model: str) -> Optional[float]:
     return min(w for w in waits if w) if waits and all(waits) else None
 
 
-def _anthropic_model_refusal(token: str, model: str) -> str:
+def _anthropic_model_refusal(token: str, model: str) -> tuple[str, Optional[float]]:
+    """``(message, seconds until the credential's own cooldown ends or None)``."""
     from agent.auxiliary_unavailable import format_local_reset
     from agent.credential_pool import load_pool
 
@@ -565,9 +567,9 @@ def _anthropic_model_refusal(token: str, model: str) -> str:
     if reset is not None:
         return (f"The Anthropic credential in use is rate-limited for every Claude model (a credential-wide "
                 f"429) until {format_local_reset(reset)}. Wait for the reset, use a different Anthropic "
-                "key or login, or switch provider with `hermes model`.")
+                "key or login, or switch provider with `hermes model`."), reset - time.time()
     return (f"Anthropic credentials are rate-limited for {model}; "
-            "other Claude models remain available (see `hermes auth list`).")
+            "other Claude models remain available (see `hermes auth list`)."), None
 
 
 def _host_derived_api_key(base_url: str) -> str:
@@ -1511,7 +1513,7 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
 
 def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_base_url) -> None:
     """No rung resolved the named provider. Only a separately specified endpoint can still serve it."""
-    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown_message
+    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_readiness import missing_credentials_suffix
 
@@ -1519,8 +1521,8 @@ def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_bas
     # /model persists the provider's own endpoint; that alone is not a custom route.
     if url and (str(explicit_api_key or "").strip() or url != normalize_route_base_url(pconfig.inference_base_url)):
         return
-    if cooldown := pool_cooldown_message(provider, rate_limited_only=True):
-        raise AuthError(cooldown, provider=provider, code=MODEL_RATE_LIMITED_CODE)
+    if cooldown := pool_cooldown(provider, rate_limited_only=True):
+        raise AuthError(cooldown[0], provider=provider, code=MODEL_RATE_LIMITED_CODE, retry_after=cooldown[1])
     message = pool_billing_message(provider) or (
         f"No usable credentials for provider '{provider}'. Run `hermes auth add {provider}` to sign in."
         f"{missing_credentials_suffix(provider)}")
@@ -1597,9 +1599,7 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
     ``model`` is the model the caller must send.
     """
     from hermes_cli.auth import AuthError, primary_failure_wording
-    from hermes_cli.fallback_config import (
-        FALLBACK_REASON_KEY, effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain,
-        pre_agent_fallback_reason)
+    from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
     try:
         primary = resolve_runtime_provider(requested=requested, target_model=target_model,
                                            explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key)
@@ -1637,10 +1637,10 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                            primary_failure_wording(primary_exc)[0], primary_exc, provider, model)
             # Carry the primary's failed login forward: if the backup then fails, the turn's copy must
             # lead with the re-login, not only the backup's error.
-            from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
+            from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY, primary_auth_failure_from_exc, resolution_away
+            runtime[AWAY_KEY] = resolution_away(primary_exc)
             if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested, target_model),
                                                         runtime["provider"]):
                 runtime[RUNTIME_KEY] = failure
-            runtime[FALLBACK_REASON_KEY] = pre_agent_fallback_reason(primary_exc)
             return runtime, entry
         raise primary_exc

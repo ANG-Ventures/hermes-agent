@@ -142,7 +142,7 @@ def walk_init_fallback_chain(agent, fallback_model, *, reason: str,
         # Shown at turn start ("⚠️ Provider fallback: X unavailable (why); using Y"): the user must see which provider
         # answers. The gateway and TUI replace it with their own when they switched before building the agent.
         agent._pending_fallback_notice = pre_agent_fallback_notice(
-            primary_provider, primary_model, fb_provider, fb["model"], reason=reason)
+            primary_provider, primary_model, fb_provider, fb["model"], {"why": reason})
         agent._init_fallback_reason = reason  # a subagent's result names it (start_fallback_reason)
         if fb_provider.strip().lower() == "moa":
             # The chokepoint handed back the preset's aggregator client, which only proves the

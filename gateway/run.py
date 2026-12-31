@@ -51,7 +51,7 @@ from hermes_cli.config_backend import config_exists
 from gateway.run_common import _csv_or_list_to_set
 from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
-from hermes_cli.fallback_config import FALLBACK_REASON_KEY, pre_agent_fallback_notice
+from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import _UnboundedThreadExecutor, drain_workers
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
@@ -2344,7 +2344,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
 
     if fallback_entry is not None:
         # The entry's model is what this agent sends (#112600); the caller pops the notice (#74349).
-        from agent.primary_auth_fallback import RUNTIME_KEY  # and the primary's failed login (#147212)
+        from agent.primary_auth_fallback import AWAY_KEY, RUNTIME_KEY  # and the primary's failed login (#147212)
         # The rung's own tier (``service_tier: priority`` on the entry) rides construction, gated for
         # the rung's route; normal or omitted sends none. The session's tier is the primary's and
         # never applies here (t_73729dda): the turn path drops it for a pre-agent rung.
@@ -2355,7 +2355,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default", reason=runtime[FALLBACK_REASON_KEY])}
+                    fallback_entry.get("model") or "default", runtime[AWAY_KEY])}
 
     capabilities = runtime.get("capabilities")
     capabilities = (
@@ -9105,7 +9105,7 @@ class GatewayRunner(
         store = getattr(self, "_auto_resume_attempt_store", None)
         if store is None:
             from gateway.auto_resume import AutoResumeAttemptStore
-            store = AutoResumeAttemptStore(_state_home() / "state" / "auto_resume_attempts.json")
+            store = AutoResumeAttemptStore(get_process_hermes_home() / "state" / "auto_resume_attempts.json")  # the home its boot reads
             self._auto_resume_attempt_store = store
         return store
 
