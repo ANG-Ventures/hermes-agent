@@ -2598,7 +2598,7 @@ def test_g_watchdog_recovers_before_a_stalled_trip_notice(root, monkeypatch, pro
     assert exits[0] == 70
 
 
-@pytest.mark.parametrize("stalled", ["history", "every write", "log", "log, procs lock held"])
+@pytest.mark.parametrize("stalled", ["history", "every write", "log", "log, procs lock held", "every write, log"])
 def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs, stalled):
     """Prism fd3f4dc0caf3, 60da984600b9: a disk that stalls a trip's own writes, or the log's, must not cost the
     tree kill, nor a stalled history or log line the re-queue."""
@@ -2619,16 +2619,16 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
     with sched._running_lock:
         sched._running_job_ids.add(key)
     release, done = threading.Event(), threading.Event()
-    if stalled.startswith("log"):
+    if "log" in stalled:
         handler = logging.Handler()
         handler.emit = lambda _record: release.wait(10)
         for log in (script_runner.logger, sched.logger):
             monkeypatch.setattr(log, "handlers", [handler])
             monkeypatch.setattr(log, "level", logging.INFO)
             log.manager._clear_cache()
-    else:
+    if not stalled.startswith("log"):
         monkeypatch.setattr(rr, "record_trip", lambda _entry: release.wait(10))
-    if stalled == "every write":
+    if "every write" in stalled:
         monkeypatch.setattr(utils, "atomic_write_text", lambda *_a, **_k: release.wait(10))
     at_exit = []
 
@@ -2658,7 +2658,7 @@ def test_g_watchdog_recovers_past_a_stalled_state_write(root, monkeypatch, procs
             sched._running_job_ids.discard(key)
     code, killed, rows = at_exit[0]
     assert (code, killed) == (70, True)
-    assert [row[1] for row in rows] == ([] if stalled == "every write" else [j["id"]])
+    assert [row[1] for row in rows] == ([] if "every write" in stalled else [j["id"]])
 
 
 def test_trip_line_is_on_disk_when_the_hard_deadline_exits(root, monkeypatch):
