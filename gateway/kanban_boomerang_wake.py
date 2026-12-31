@@ -2585,7 +2585,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
+        ok = await wake_queue.send_part(runner, state, entry, part, fail, handled=handled, arrived=PART_TURN in done,
                                         turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
         if fail.get("not_allowed"):   # the card's home is a worker's now
             await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
@@ -4732,7 +4732,7 @@ async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: 
         # pending in the handback queue until their receipt (t_525de3f0).
         did, row = handback_row(entry, {"action": "resurface"}, turn_text=finding_text(entry, {"summary": summary}, "child surfaced"))
         row.update(parts=[PART_TURN], warn_on_failure=True,
-                   line=f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason}); "
+                   line=f"{wake_queue.LOST_PREFIX}{entry['task_id']} (reason: {reason}); "
                         f"child surfaced: {str(summary)[:300]}")
         await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="surfaced",
                                 reason=reason, resurfaced=True, resurface_delivered=False,

@@ -378,7 +378,9 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
             store = authority_persistence(authority)
 
             def admit():
-                payload, principal = {'text': event.text, 'native_text_v1': envelope}, 'msgraph:' + route
+                from gateway.inbound_record import row_content
+                text = row_content(event.text, authority.runner, event.source)
+                payload, principal = {'text': text, 'native_text_v1': envelope}, 'msgraph:' + route
                 row, _created = store.admissions.admit(
                     epoch=authority.epoch, principal_id=principal, session_id=ref.session_id,
                     request_id=event.message_id, payload=payload, gate=authority.gate_refusal(),

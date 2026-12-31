@@ -80,6 +80,7 @@ _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was s
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
 WAKE_CAP_S = 120.0  # ``wake-agent`` only queues a job, which then retries for 20 minutes
+_HE_SAID = "HE SAID: "
 _ANSWERED = re.compile(r"RESULT: ANSWERED Echo call (\w+)")
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
 
@@ -503,7 +504,7 @@ class OwnerReach:
         stop the next."""
         if not await asyncio.to_thread(call_wake_enabled, self.root):
             return
-        said = "\n".join(line for line in out.splitlines() if line.startswith("HE SAID: "))
+        said = await asyncio.to_thread(_call_words_masked, out, [q.ask.get("profile") for q in asks])
         words_file = await asyncio.to_thread(self._keep_words, sid, said)
         for q in asks:
             try:
@@ -912,6 +913,18 @@ def call_wake_enabled(root: Path) -> bool:
     from utils import is_truthy_value
     inbox = (read_host_root_config(root).get("gateway") or {}).get("owner_inbox") or {}
     return is_truthy_value(inbox.get("call_wake"), default=True)
+
+
+def _call_words_masked(out: str, profiles: list) -> str:
+    """The lines of his words in *out*, masked as this gateway's profile or any of the asking *profiles* masks them: all
+    share one file. As parts of one text, since a number read aloud may stop in one line and go on in the next."""
+    from gateway.inbound_record import row_content
+    from gateway.shutdown_flush import owner_named
+    parts: Any = [{"type": "text", "text": line.removeprefix(_HE_SAID)} for line in out.splitlines() if line.startswith(_HE_SAID)]
+    parts = row_content(parts)
+    for name in dict.fromkeys(profiles):
+        parts = row_content(parts, owner_named(name))
+    return "\n".join(_HE_SAID + part["text"] for part in parts)
 
 
 def _call_wake_text(ask: dict, sid: str, said: str, words_file: Path) -> str:

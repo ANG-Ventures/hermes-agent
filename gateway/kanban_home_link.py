@@ -11,6 +11,9 @@ names it, and that board's silence is reported the same way, per board. So is th
 this gateway (``gateway.kanban_owner_wake.home_scan``): it is another call, and the notifier's answers say nothing
 about it. A board that is moving is not silent: only a move that lasts longer than :data:`MOVING_PAGE_S` is paged,
 and every silence counted before it ends with it.
+
+A gateway's own routing index can be silent too: a wake whose chat cannot be looked up while state.db's index cannot be
+read is held, for as long as that lasts. :class:`HeldWakes` says so, on the same clock and with the same page.
 """
 from __future__ import annotations
 
@@ -66,7 +69,17 @@ class HomeLink:
         self.boards: dict[str, _Silence] = {}       # the boards the home leaves out of its answers
         self.scans: dict[str, _Silence] = {}        # the boards its owner-wake scan leaves out; "": all of them
         self.move: Optional[_Silence] = None
+        self.wake_mode: Optional[str] = None        # ``records.owed_wakes``, as a home last answered
+        self._mode_from: Optional[tuple] = None     # the home and epoch that answered it
         self.held = ""      # the owner wakes this gateway holds for the board, as its last owner-wake tick counted
+
+    def said_mode(self, pointer: Any, mode: str) -> None:
+        self.wake_mode, self._mode_from = mode, (pointer.home, pointer.epoch)
+
+    def mode_at(self, pointer: Any) -> Optional[str]:
+        """``records.owed_wakes`` of the home *pointer* names. None: that home has not answered since the board
+        came to it, and what another home said does not count."""
+        return self.wake_mode if self._mode_from == (pointer.home, pointer.epoch) else None
 
     def missed(self, pointer: Any, exc: Exception) -> None:
         """A tick the home did not answer."""
@@ -135,6 +148,59 @@ class HomeLink:
                         False, self.held)
 
 
+class HeldWakes:
+    """The wakes held because the routing index cannot be read: one episode, however many wakes and ticks."""
+
+    def __init__(self) -> None:
+        self.silence: Optional[_Silence] = None
+        self.held = 0           # in this tick
+        self.said_at = 0.0
+
+    def hold(self) -> None:
+        self.held += 1
+        if self.silence is None:
+            self.silence = _Silence()
+
+    def ticked(self, index: Any, unread: bool) -> None:
+        """The end of a tick of an open episode. *index*: the store that has the routing index."""
+        held, self.held = self.held, 0
+        silence, now = self.silence, time.monotonic()
+        if silence is None:
+            return
+        if not unread:
+            self.silence = None
+            if silence.ticks:
+                logger.warning("kanban wake: the routing index in %s is read again after %ds; the held wakes are sent",
+                               index, now - silence.since)
+            return
+        if not held:            # each of them waits for another reason now, or has ended
+            return
+        if not silence.ticks or now - self.said_at >= SILENT_PAGE_S:
+            self.said_at = now
+            logger.warning("kanban wake: %d wake(s) held, the routing index in %s cannot be read; they are sent when "
+                           "it can", held, index)
+        silence.ticks += 1
+        if silence.page_due(SILENT_PAGE_S):
+            from agent.memory_provider import spawn_context_thread
+            spawn_context_thread(_send_page, args=(_held_message(held, index, int(now - silence.since)),
+                                                   "unread routing index"), name="kanban-held-wakes-page").start()
+
+
+def held_wakes(runner: Any) -> HeldWakes:
+    held = getattr(runner, "_kanban_held_wakes", None)
+    if held is None:
+        held = runner._kanban_held_wakes = HeldWakes()
+    return held
+
+
+def _held_message(held: int, index: Any, seconds: int) -> str:
+    return (f"🛑 **Kanban notifier** · {held} wake(s) held for {seconds // 60} min: the routing index in `{index}` "
+            "cannot be read\n"
+            "Without it this gateway cannot tell which chat a wake belongs to, so it sends none of them to an older "
+            "address. They are kept, also over a restart, and sent when the index can be read. Check that the file "
+            "opens and is not damaged; the gateway's log names the fault.")
+
+
 def _named(key: str) -> str:
     """A ``left_out`` key in a log line: ``board sick``, or ``board sick: card t_1``."""
     return f"board {key or '(all)'}"
@@ -182,13 +248,16 @@ def _message(home: str, seconds: int, fault: str, board: str = "", moving: bool 
 
 def _page(home: str, seconds: int, fault: str, board: str = "", moving: bool = False, scan: bool = False,
           held: str = "") -> None:
-    """One page through the fleet notify boundary. Without notify.py the error line is all there is."""
+    _send_page(_message(home, seconds, fault, board, moving, scan, held), "silent board home")
+
+
+def _send_page(message: str, what: str) -> None:
+    """One page through the fleet notify boundary. Without notify.py the log line is all there is."""
     from hermes_cli.kanban import _notify_script_path
     script = _notify_script_path()
     if script is None:
-        logger.error("kanban notifier: notify.py unavailable; the silent board home was not paged")
+        logger.error("kanban notifier: notify.py unavailable; the %s was not paged", what)
         return
-    message = _message(home, seconds, fault, board, moving, scan, held)
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord", "--profile", "default",
@@ -196,6 +265,6 @@ def _page(home: str, seconds: int, fault: str, board: str = "", moving: bool = F
             check=False, env=dict(os.environ, NOTIFY_PRODUCER=_PRODUCER), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         if proc.returncode:
-            logger.error("kanban notifier: the silent board home page was not delivered (rc=%d)", proc.returncode)
+            logger.error("kanban notifier: the %s page was not delivered (rc=%d)", what, proc.returncode)
     except (OSError, subprocess.SubprocessError):
-        logger.exception("kanban notifier: the silent board home page failed")
+        logger.exception("kanban notifier: the %s page failed", what)

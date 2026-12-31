@@ -9506,5 +9506,30 @@
       "gateway",
       "cron"
     ]
+  },
+  {
+    "feature": "Batch model switch for live chats: hermes sessions set-model and /model-batch, with compaction, revert and --until",
+    "tests": [
+      "tests/gateway/model_batch/test_batch.py",
+      "tests/gateway/model_batch/test_cli.py"
+    ],
+    "paths": [
+      "gateway/model_batch/*.py",
+      "gateway/slash_commands_model*.py",
+      "gateway/slash_commands_session*.py",
+      "gateway/run_watchers*.py",
+      "gateway/run_startup*.py",
+      "gateway/run_bootstrap*.py",
+      "hermes_cli/sessions_set_model.py",
+      "hermes_cli/commands*.py"
+    ],
+    "why": "The owner moves a batch of chats onto a lane or seat whose allowance is about to lapse and back. It hangs on small hooks in upstream files (the quiet mode of _run_agent_route_commands, _source_as_user, the watcher list, the control-socket verb, the CommandDef); a merge that drops one leaves the command listed but dead. Card t_3a66d7d5.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
   }
 ]

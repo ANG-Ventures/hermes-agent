@@ -752,9 +752,7 @@ def carry_path_shared(conn, task_id: str, workspace_path: Optional[str]) -> bool
     if conn.execute("SELECT 1 FROM tasks WHERE id<>? AND workspace_path=? LIMIT 1",
                     (task_id, workspace_path)).fetchone():
         return True
-    path = workspace_path
-    return _kws.read(conn, task_id, "carry_path_shared", old=lambda: _kws.carried_by_another_event(conn, task_id, path),
-                     new=lambda: _kws.carried_by_another(conn, task_id, path), unreadable=True)
+    return _kws.carry_shared(conn, task_id, workspace_path)
 
 
 class CarryScanBudget:

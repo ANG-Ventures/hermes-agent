@@ -11,7 +11,6 @@ from typing import Optional
 
 from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded
-from cron.lifecycle_substitutions import quotable_hit
 from hermes_constants import get_default_hermes_root
 
 _BOOTSTRAP_FORM = (
@@ -129,6 +128,7 @@ def _gateway_job_reason(arguments: list[str]) -> Optional[str]:
         _read_plist_label_payload,
         scan_gateway_lifecycle_detail,
     )
+    from cron.lifecycle_substitutions import quotable_hit
 
     for plist in arguments:
         path = _expand_candidate_path(plist) if plist.lower().endswith(".plist") else None

@@ -132,6 +132,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
     can run as (``admit_route_wake``'s rule), nothing was written and the caller keeps the adapter queue."""
     from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
     from gateway import session_queue_hold
+    from gateway.inbound_record import submitted
     from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_contract import SessionRef
@@ -189,7 +190,7 @@ async def admit_busy_wake(authority, key, event, adapter) -> bool:
 
             row, _ = authority.persistence.admissions.admit_wake(
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
-                request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
+                request_id=identity, payload=submitted(payload, runner, event.source), facts=facts, gate=authority.gate_refusal,
                 hold_result=decision, select=None if digest else select,
                 merge=lambda incoming, old: _merge_wake(
                     event, incoming, old, digest=digest, repeats=repeats))

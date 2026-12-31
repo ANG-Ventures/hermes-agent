@@ -5749,8 +5749,30 @@ def _recorded_answer(conn, task_id, block):
     # A3 stamps the event id at write time, including for same-second re-blocks.
     if block is None:
         return False
-    row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
-    return row is not None and row.value == "answered"
+    # The writer's proof is its process's, which a person typing in a chat borrows; the comment's stamp is not.
+    stamped = actor_mode() == "on"
+    for row in _trusted_decisions(conn, task_id, "ruling", str(block)):
+        try:
+            if not stamped or _ruling_is_proven(conn, row.comment_id):
+                return row.value == "answered"
+        except (sqlite3.Error, _actors.RegistryError) as exc:
+            _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+    return False
+
+
+def _ruling_is_proven(conn, comment_id):
+    r = conn.execute("SELECT id, author, actor_id, actor_kind, actor_proof, via_child FROM task_comments WHERE id = ?",
+                     (comment_id,)).fetchone()
+    if r is None:
+        return False
+    if r["actor_proof"] is None:
+        # Written before comments were stamped, when the label was the rule (kanban_worker_policy._may_dispatch).
+        return _krs.label_was_the_rule(conn, r["id"])
+    # A missing registry may describe a claim via FALLBACK, but cannot
+    # authorize it. Check the stamp still agrees with the author.
+    actor = actor_registry().by_label.get((r["author"] or "").strip().lower())
+    return bool(actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"]))
 
 
 _RULING_DIFFERED: set[tuple] = set()   # (card, block event) whose two answers this process has logged
@@ -5790,10 +5812,9 @@ def _answered_after(conn, task_id, event_id):
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     unread = None
     for r in conn.execute(
-        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5805,21 +5826,11 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         if not typed:
             return True
-        if r["actor_proof"] is None:
-            # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
-            if _krs.is_default_board(conn):
-                return True
-            continue
-        # A missing registry may describe a claim via FALLBACK, but cannot
-        # authorize it. Check the stamp still agrees with the author.
         try:
-            actor = actor_registry().by_label.get(author.lower())
+            if _ruling_is_proven(conn, r["id"]):
+                return True
         except _actors.RegistryError as exc:
-            unread = exc  # an older answer, from before the switch, may still count
-            continue
-        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
-                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
-            return True
+            unread = exc  # an older answer, from before the stamps, may still count
     if unread:
         raise unread
     return False
@@ -9594,8 +9605,7 @@ def add_comment(
 
         await_cron_comment_receipt()
     if _proven is None and not unproven_author:
-        _proven = {"ahead": _actors.look_ahead(conn, task_id, author, run_id=run_id, session_ref=session_ref,
-                                               journaled=_journal_wants_proof(author))}
+        _proven = {"ahead": _actors.look_ahead(conn, task_id, author, run_id=run_id, session_ref=session_ref)}
     return _add_comment_txn(
         conn, task_id, author, body, run_id, session_ref, now, claimed_author,
         if_latest_release, unproven_author=unproven_author, proven=_proven,
@@ -9660,32 +9670,17 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
-def _journal_wants_proof(author: str) -> bool:
-    from gateway.session_context import is_cron_session
+def _journal_actor(conn, cid, author):
+    """Keep only verified operator proof, from the comment's own stamp."""
     from hermes_cli import kanban_identity as ident, kanban_journal
 
-    # The proof costs about 1 ms and only the journal's line keeps it.
-    return not kanban_journal.disabled() and ident.is_operator_label(author) and not (
-        os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session())
-
-
-def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None, ahead=None):
-    """Keep only verified operator proof, even before actor stamping is enabled."""
-    if not _journal_wants_proof(author):
+    if kanban_journal.disabled():
         return {}
-    if _actors.record_switch.mode("actors") != "off":
-        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
-    else:
-        if _actors._typed_in_chat():
-            return {}
-        actor = _actors.resolve(author)
-        if send_back:
-            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
-            if explicit:
-                return {}
-        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
-            run_id = None
-        proof = _actors._proof(author, actor, run_id, None, None, ahead)
+    from gateway.session_context import is_cron_session
+
+    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+        return {}
+    proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
     return {"actor_proof": proof} if proof in ("token", "gateway") else {}
 
 
@@ -9808,7 +9803,7 @@ def _add_comment_txn(
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
                 **({} if unproven_author or grant_id or receipt else
-                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, **proven)),
+                   _journal_actor(conn, cur.lastrowid, signer)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -13785,6 +13780,7 @@ def complete_task(
             have = {str(pr).lower() for pr in routed_abandon["prs"]}
             routed_abandon = dict(routed_abandon, prs=list(routed_abandon["prs"])
                                   + [pr for pr in routed_own if pr.lower() not in have])
+    from hermes_cli import kanban_ran_on as _kro   # before the write lock
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=content_survivors,
                                     routed=routed_own, abandoned=bind_abandoned, query_fn=_closed_query)
     if acceptance is False:
@@ -13874,12 +13870,10 @@ def complete_task(
             )
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
+        run_summary, ran_on = _kro.add_to_handback(
+            conn, _current_run_id(conn, task_id), summary if summary is not None else result)
         run_id = _end_run(
-            conn, task_id,
-            outcome=run_outcome, status="done",
-            summary=summary if summary is not None else result,
-            metadata=metadata,
-        )
+            conn, task_id, outcome=run_outcome, status="done", summary=run_summary, metadata=metadata)
         # If complete_task was called on a never-claimed task (ready or
         # blocked → done with no run in flight), synthesize a
         # zero-duration run so the handoff fields are persisted in
@@ -13912,7 +13906,7 @@ def complete_task(
         ev_summary = _ev_lines[0][:400] if _ev_lines else ""
         completed_payload: dict = {
             "result_len": len(result) if result else 0,
-            "summary": ev_summary or None,
+            "summary": ev_summary or None, **ran_on,
         }
         if survivor:
             completed_payload["survivor"] = survivor
@@ -16613,7 +16607,7 @@ def _request_review_txn(
     inside the txn; the caller discards staged copies on rollback). ``negative_result`` ({policy, match})
     is recorded in the same txn so a failed audit write rolls the transition back instead of orphaning it."""
     # _end_run needs these: loaded here, so that their import does not run under the board's write lock.
-    from hermes_cli import kanban_headroom, kanban_worker_hosts  # noqa: F401
+    from hermes_cli import kanban_headroom, kanban_ran_on, kanban_worker_hosts  # noqa: F401
     with _krec.journal_at_commit(conn), write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             return _ret(False, "parent dependencies are not satisfied")
@@ -16720,14 +16714,13 @@ def _request_review_txn(
             staged_copies.extend(_stage_completion_artifacts(
                 conn, task_id, metadata, now, uploaded_by="kanban_request_review",
             ))
+        run_summary, ran_on = kanban_ran_on.add_to_handback(conn, _current_run_id(conn, task_id), summary)
         run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="review_requested", status="review",
-            summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-            profile=implementer,
-        )
+            conn, task_id, outcome="review_requested", status="review", summary=run_summary,
+            metadata=metadata, synthesize=bool(summary or metadata), profile=implementer)
         _krp.record_handback(conn, task_id, metadata, run_id=run_id)
         payload: dict = {
-            "summary": _first_line(summary, 400) or None,
+            "summary": _first_line(summary, 400) or None, **ran_on,
             "implementer": implementer,
             "reviewer": reviewer,
             **(
@@ -17230,7 +17223,7 @@ def request_changes(
     # The coverage comment and the human-lane mirror are one person's words about one run: one decision for both.
     proven = dict(send_back=True, held_run=expected_run_id, session_ref=session_ref,
                   ahead=None if coverage_body is None and human_mirror is None else _actors.look_ahead(
-                      conn, task_id, comment_author, journaled=_journal_wants_proof(comment_author)))
+                      conn, task_id, comment_author))
     opened: list[int] = []
     posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
 
@@ -17330,7 +17323,7 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author, int(current_run_id), **proven)
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, comment_author)
             posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
@@ -18161,8 +18154,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    ahead = comment and _actors.look_ahead(conn, task_id, comment[0], run_id=comment[2], session_ref=comment[3],
-                                           journaled=_journal_wants_proof(comment[0]))
+    ahead = comment and _actors.look_ahead(conn, task_id, comment[0], run_id=comment[2], session_ref=comment[3])
     with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
         if scheduled_due is not None:
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",

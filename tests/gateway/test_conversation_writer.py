@@ -879,6 +879,7 @@ def test_a_repeat_finds_the_rename_that_it_repeats(home):
         assert _migrate_profile_identity(old, new, live_mux=False)
     _settled(_loaded(_open(home))).close_all_db_handles()
     later = _keyed("C2", "s2", "red")
+    red = _profile(home, "red")
     assert _migrate_profile_identity("red", "blue", live_mux=False, retry=True)
     store = _open(home)
     store.get_or_create_session(_discord("C9"))
@@ -890,7 +891,7 @@ def test_a_repeat_finds_the_rename_that_it_repeats(home):
     made = conversations.new_rename("red", "blue")
     blue = home / "profiles" / "blue"
     shutil.rmtree(blue)
-    _profile(home, "red").rename(blue)
+    red.rename(blue)
     conversations.record_rename(made, blue)
     store.reset_session("agent:main:discord:group:C9:U1")
     _settled(store)

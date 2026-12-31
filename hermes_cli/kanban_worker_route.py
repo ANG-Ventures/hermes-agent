@@ -95,12 +95,14 @@ def record_worker_route_substitution(
     to_provider: Optional[str],
     to_model: Optional[str],
     reason: Optional[str] = None,
+    cause: Optional[str] = None,
 ) -> bool:
     """Record that this worker swapped provider after the dispatcher spawned it.
 
     ``stage`` is ``auth`` (credential resolution at startup) or ``runtime``
     (failover mid-turn). ``to_provider`` is the pool that actually serves the
     run, so ``rate_limit_circuits`` charges a rate-limited close to it.
+    ``cause`` is the ``FailoverReason`` value when ``reason`` is free text.
     """
     if not execution.current().task_id:
         return False
@@ -113,6 +115,8 @@ def record_worker_route_substitution(
     }
     if reason:
         payload["reason"] = str(reason)[:300]
+    if cause:
+        payload["cause"] = cause
     logger.warning(
         "PHASE=kanban_worker_route_substituted task=%s stage=%s %s/%s -> %s/%s reason=%s",
         execution.current().task_id, stage, from_provider, from_model,
