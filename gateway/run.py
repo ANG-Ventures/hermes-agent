@@ -51,7 +51,7 @@ from hermes_cli.config_backend import config_exists
 from gateway.run_common import _csv_or_list_to_set
 from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
-from hermes_cli.fallback_config import pre_agent_fallback_notice
+from hermes_cli.fallback_config import FALLBACK_REASON_KEY, pre_agent_fallback_notice
 from gateway.turn_executor import _UnboundedThreadExecutor, drain_workers
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
@@ -2355,7 +2355,7 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, channel: O
                 "_fallback_notice": pre_agent_fallback_notice(
                     _primary_provider, _primary_model,
                     runtime.get("provider") or fallback_entry.get("provider") or "unknown",
-                    fallback_entry.get("model") or "default")}
+                    fallback_entry.get("model") or "default", reason=runtime[FALLBACK_REASON_KEY])}
 
     capabilities = runtime.get("capabilities")
     capabilities = (

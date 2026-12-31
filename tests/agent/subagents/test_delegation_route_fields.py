@@ -203,3 +203,26 @@ def test_an_inherited_fast_tier_is_reported_as_what_ran():
     entry = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
                                 _SchemaOutcome(None, None, [], 0))
     assert entry["route"]["service_tier"] == "fast"
+
+
+@pytest.mark.parametrize("event, start_reason, why", [
+    ({"head_label": "provider overloaded", "reason_label": "provider overloaded"}, None, "provider overloaded"),
+    (None, "no working API key or login", "no working API key or login"),
+])
+def test_a_child_on_fallback_reports_its_reason_on_every_route(event, start_reason, why):
+    """The default backend's child too, and the background completion the parent reads says it."""
+    from agent.completion_notices.rendering import _format_async_delegation
+    from agent.delegation_registry import get_active_provider
+    from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
+
+    _, _, (labelled,) = _spawn([{**LOCAL, "label": "local"}])
+    _, _, (plain,) = _spawn([None], cfg=LOCAL, provider=get_active_provider({}))
+    for child in (labelled, plain):
+        child.provider, child.model, child._fallback_activated = "openrouter", "backup-model", True
+        child._last_fallback_event, child._init_fallback_reason = event, start_reason
+        entry = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
+                                    _SchemaOutcome(None, None, [], 0))
+        route = entry["route"]
+        assert (route["model"], route["fallback_activated"], route["fallback_reason"]) == ("backup-model", True, why)
+        notice = _format_async_delegation({"delegation_id": "d1", "is_batch": True, "goals": ["g"], "results": [entry]})
+        assert f"Answered by a fallback model, openrouter/backup-model: {why}." in notice

@@ -175,16 +175,51 @@ def effective_runtime_provider(
     return resolved
 
 
+#: Private runtime-dict key: why ``resolve_runtime_with_fallback`` left the primary, in plain words.
+FALLBACK_REASON_KEY = "_fallback_reason"
+
+_NO_LOGIN_CODES = frozenset({
+    "missing_credentials", "missing_api_key", "not_logged_in", "no_aws_credentials", "no_access_token",
+    "no_refresh_token", "oauth_refresh_no_token"})
+
+
+def pre_agent_fallback_reason(error: BaseException | None) -> str:
+    """Why the primary could not be used, in plain words, from the error its resolution raised (callers
+    wrap the ``AuthError``, so the cause chain is read). Never quotes the error: it can carry a credential."""
+    from hermes_cli.auth import _ENTITLEMENT_ERROR_CODES, AuthError, is_rate_limited_auth_error
+
+    seen: set[int] = set()
+    while error is not None and not isinstance(error, AuthError) and id(error) not in seen:
+        seen.add(id(error))
+        error = error.__cause__
+    if not isinstance(error, AuthError):
+        return "it could not be set up"
+    code = str(error.code or "")
+    if is_rate_limited_auth_error(error):
+        return "usage limit reached"
+    if code in _ENTITLEMENT_ERROR_CODES:
+        return "out of credits or no active subscription"
+    if code == "missing_external_process_cli":
+        return "its command-line tool is not installed"
+    if code == "temporarily_unavailable" or error.retryable is True:
+        return "its sign-in service is not answering"
+    if code in _NO_LOGIN_CODES or "_auth_missing" in code:
+        return "no API key or login is set up"
+    if error.relogin_required:
+        return "its login expired or was revoked"
+    return "login failed"
+
+
 def pre_agent_fallback_notice(
-    primary_provider: Any, primary_model: Any, fallback_provider: Any, fallback_model: Any
+    primary_provider: Any, primary_model: Any, fallback_provider: Any, fallback_model: Any, *, reason: str
 ) -> str:
     """User-visible one-shot line for a provider switch made during credential resolution, before
     any AIAgent exists (#74349). Shared by the messaging gateway, the TUI/Desktop gateway and cron
-    so the three pre-agent fallback paths cannot drift in wording."""
+    so the three pre-agent fallback paths cannot drift in wording. ``reason`` says why in plain words
+    (``pre_agent_fallback_reason``)."""
     primary_desc = "/".join(str(p).strip() for p in (primary_provider, primary_model) if p) or "primary"
     fallback_desc = "/".join(str(p).strip() for p in (fallback_provider, fallback_model) if p) or "fallback"
-    return f"⚠️ Provider fallback: {primary_desc} unavailable; using {fallback_desc} for this response."
-
+    return f"⚠️ Provider fallback: {primary_desc} unavailable ({reason}); using {fallback_desc} for this response."
 
 
 def _is_blank(entry: Any) -> bool:

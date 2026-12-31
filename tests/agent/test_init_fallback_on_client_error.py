@@ -115,7 +115,7 @@ def test_a_primary_whose_client_cannot_be_built_answers_from_the_fallback(
     assert result["final_response"] == _ANSWER
     assert _Fallback.turns == [(path, "fallback-model")]
     # The user sees which provider answered, before it does.
-    assert any("directsdk-test/primary-model unavailable; using custom/fallback-model" in str(n) for n in notes), notes
+    assert any("directsdk-test/primary-model unavailable (its client could not start); using custom/fallback-model" in str(n) for n in notes), notes
 
 
 def test_a_rung_that_resolves_but_cannot_build_is_skipped_for_the_next(

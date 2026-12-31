@@ -1597,7 +1597,9 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
     ``model`` is the model the caller must send.
     """
     from hermes_cli.auth import AuthError, primary_failure_wording
-    from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
+    from hermes_cli.fallback_config import (
+        FALLBACK_REASON_KEY, effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain,
+        pre_agent_fallback_reason)
     try:
         primary = resolve_runtime_provider(requested=requested, target_model=target_model,
                                            explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key)
@@ -1637,5 +1639,6 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
             if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested, target_model),
                                                         runtime["provider"]):
                 runtime[RUNTIME_KEY] = failure
+            runtime[FALLBACK_REASON_KEY] = pre_agent_fallback_reason(primary_exc)
             return runtime, entry
         raise primary_exc

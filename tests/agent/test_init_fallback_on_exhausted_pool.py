@@ -50,6 +50,7 @@ def test_init_tries_fallback_when_primary_returns_none():
         assert agent.provider == "tencent-token-plan"
         assert agent.model == "kimi2.5"
         assert agent._fallback_activated is True
+        assert "alibaba-coding-plan/qwen3.6-plus unavailable (no working API key or login)" in agent._pending_fallback_notice
 
 
 def test_init_raises_when_no_fallback_configured():

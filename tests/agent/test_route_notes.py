@@ -809,3 +809,36 @@ def test_the_context_reading_after_a_fallback_turn_is_the_providers_not_an_estim
     assert ladder.ok()[0][2], "the fallback turn sent no route note"
     reading = anchored_reading(history, agent._usage_anchor)
     assert reading is not None and reading[1] == "provider_usage" and reading[0] >= 50_000
+
+
+@pytest.mark.parametrize("before, note", [
+    (_rid(OPUS, "high"), "[Route note: effort high → none (voice note).]"),
+    # /model and /reasoning since the last turn: the model still learns what it runs on, and why the effort is off.
+    (_rid(SONNET, "medium"), "[Route note: model sonnet-5 → {opus}; effort medium → none (voice note).]"),
+    (_rid(OPUS, "none"), "[Route note: the user selected effort high; this turn still runs on effort none (voice note).]"),
+])
+def test_a_voice_turns_note_names_the_voice_note_never_unavailable(before, note):
+    agent = _make_agent()
+    high = {"enabled": True, "effort": "high"}
+    agent.reasoning_config = dict(high)
+    agent._primary_runtime["reasoning_config"] = dict(high)
+    agent._last_fallback_event = {"reason": "rate_limit"}  # an earlier turn's failover explains nothing here
+    _bind(agent, Sink(), Known(before, before).to_dict())
+    ladder = Ladder(agent)
+    agent._voice_turn_pending = True
+    history = _run(agent, ladder)
+    assert ladder.ok()[0][2] == [note.format(opus=ri.model_label(OPUS))]
+    _run(agent, ladder, text="typed", history=history)
+    assert ladder.ok()[1][2] == ["[Route note: effort none → high (restored).]"]
+
+
+def test_a_failover_during_a_voice_turn_keeps_its_own_reason():
+    agent = _make_agent()
+    agent._primary_runtime["reasoning_config"] = agent.reasoning_config = {"enabled": True, "effort": "high"}
+    _bind(agent, Sink(), Known(_rid(OPUS, "high"), _rid(OPUS, "high")).to_dict())
+    ladder = Ladder(agent)
+    ladder.script = {OPUS: [503]}
+    agent._voice_turn_pending = True
+    _run(agent, ladder)
+    (note,) = ladder.ok()[0][2]
+    assert "fell back to sonnet-5 (provider overloaded)" in note

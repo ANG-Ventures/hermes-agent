@@ -1,7 +1,11 @@
 """Tests for hermes_cli/fallback_config.py — fallback entry API-key resolution."""
 
+import pytest
+
 from agent.secret_scope import reset_secret_scope, set_secret_scope
-from hermes_cli.fallback_config import effective_runtime_provider, resolve_entry_api_key
+from hermes_cli.auth import AuthError
+from hermes_cli.auth_constants import CODEX_RATE_LIMITED_CODE
+from hermes_cli.fallback_config import effective_runtime_provider, pre_agent_fallback_reason, resolve_entry_api_key
 
 
 class TestResolveEntryApiKey:
@@ -71,3 +75,19 @@ class TestFallbackEntryRuntimeKwargs:
         from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
         assert fallback_entry_runtime_kwargs({"provider": "nous", "model": "m"}) == {
             "requested": "nous", "target_model": "m"}
+
+
+@pytest.mark.parametrize("error, why", [
+    (AuthError("k-secret expired", code="refresh_failed", relogin_required=True), "its login expired or was revoked"),
+    (AuthError("k-secret", code="codex_auth_missing", relogin_required=True), "no API key or login is set up"),
+    (AuthError("k-secret", code="missing_credentials"), "no API key or login is set up"),
+    (AuthError("k-secret", code=CODEX_RATE_LIMITED_CODE), "usage limit reached"),
+    (AuthError("k-secret", code="insufficient_credits"), "out of credits or no active subscription"),
+    (AuthError("k-secret"), "login failed"),
+    (ValueError("k-secret"), "it could not be set up"),
+])
+def test_the_switch_reason_is_plain_and_never_quotes_the_error(error, why):
+    """The gateway and the session override hand over a wrapped error; the reason is the cause's."""
+    wrapped = RuntimeError("k-secret wrapped")
+    wrapped.__cause__ = error
+    assert pre_agent_fallback_reason(error) == pre_agent_fallback_reason(wrapped) == why

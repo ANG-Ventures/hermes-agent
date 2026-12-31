@@ -79,13 +79,13 @@ def _resolve_policy_route(runner, policy, *, fallback=True) -> tuple[str, dict, 
     runtime, fallback_entry = route_runtime(policy, frozen, model, route_launch_key(authority, policy, frozen),
                                             fallback=fallback)
     if fallback_entry is not None:
-        from hermes_cli.fallback_config import pre_agent_fallback_notice
+        from hermes_cli.fallback_config import FALLBACK_REASON_KEY, pre_agent_fallback_notice
         from agent.primary_auth_fallback import RUNTIME_KEY, set_pending_primary_auth_failure
         set_pending_primary_auth_failure(runtime.get(RUNTIME_KEY))
         notice = pre_agent_fallback_notice(
             provider or '', model or '',
             runtime.get('provider') or fallback_entry.get('provider') or 'unknown',
-            fallback_entry.get('model') or 'default')
+            fallback_entry.get('model') or 'default', reason=runtime[FALLBACK_REASON_KEY])
         return fallback_entry['model'], _runtime_agent_kwargs(runtime), notice, {"provider": provider, "model": model}
     kwargs = _runtime_agent_kwargs(runtime)
     return _default_model_if_unset(model, kwargs), kwargs, None, None
@@ -495,6 +495,7 @@ class GatewayTurnPrepareMixin:
             _log_missing_session_override(self, skey, model)
 
         runtime_kwargs, unavailable_override, primary_route, ch = None, None, None, None
+        override_reason = ""
         if override and override.get("provider"):
             try:
                 runtime_kwargs = _resolve_session_override_runtime(override, managed_oauth=managed_oauth)
@@ -513,6 +514,8 @@ class GatewayTurnPrepareMixin:
                 # so; the persisted override is kept, so the next turn retries it.
                 logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc,
                                exc_info=True)
+                from hermes_cli.fallback_config import pre_agent_fallback_reason
+                override_reason = pre_agent_fallback_reason(exc)
                 unavailable_override, override = override, None
             else:
                 if managed_oauth:
@@ -545,7 +548,8 @@ class GatewayTurnPrepareMixin:
         if unavailable_override and not notice:
             from hermes_cli.fallback_config import pre_agent_fallback_notice
             notice = pre_agent_fallback_notice(
-                unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
+                unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model,
+                reason=override_reason)
         model, runtime_kwargs, replaced = _apply_channel_route(self, source, ch, model, runtime_kwargs, fell_back)
         if override and skey and not (fell_back and not replaced):
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs, override)
