@@ -1297,14 +1297,15 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "reconcile":
             # JSON was fsynced before the defer CAS. Complete that exact transition
             # after a crash; a newer generation belongs to a different delivery.
-            owned = False
-            for wid, gen, _ in refs:
+            # The answer is the references this payload still holds: only those may be settled with it.
+            owned = []
+            for ref in refs:
+                wid, gen, _ = ref
                 row = conn.execute("SELECT state, gen FROM owed_wakes WHERE task_id=? AND id=?",
                                    (task_id, wid)).fetchone()
-                if row and tuple(row) == ("claimed", gen - 1):
-                    owned |= wakes.defer(conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")
-                elif row and tuple(row) == ("deferred", gen):
-                    owned = True
+                if row and (tuple(row) == ("deferred", gen) or tuple(row) == ("claimed", gen - 1) and wakes.defer(
+                        conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")):
+                    owned.append(ref)
             return owned
         for wid, gen, _ in refs:
             if action == "deferred":

@@ -388,6 +388,7 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_records_prs as prs
     from hermes_cli.kanban_open_pr import extract_pr_refs, implementing_refs, read_prs, recorded_pr_refs, split_fleet
+    from hermes_cli.kanban_superseded_open import superseded_prs
 
     def latest(active=None):
         for run in reversed(kb.list_runs(conn, task_id)):
@@ -400,7 +401,15 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
 
     def routed():
         # Repeated handbacks reuse the link. Runs rank eligible rows, never add one.
-        active = split_fleet(reversed(implementing_refs(task_id, conn=conn, open_only=True)))[0]
+        # A verified park also routes its successor, which another card may implement.
+        # Only the PR's own end takes it out: one that went to another card, or was parked back onto, is still open.
+        ended = {(r.repo, r.number) for r in prs.prs_for_card(task_id, open_only=False, conn=conn)
+                 if r.role == prs.IMPLEMENTS and r.end_reason in ("merged", "abandoned")}
+        parked: dict = {}
+        superseded_prs(conn, task_id, successors=parked)
+        successors = [ref for ref in extract_pr_refs(*reversed(parked)) if (ref.repo, ref.number) not in ended]
+        active = list(dict.fromkeys(split_fleet(
+            [*successors, *reversed(implementing_refs(task_id, conn=conn, open_only=True))])[0]))
         if len(active) < 2:
             return active
         return latest({(ref.repo, ref.number): ref for ref in active}) or active

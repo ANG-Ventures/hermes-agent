@@ -14,7 +14,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, cast
 
-from gateway import inbound_record
+from gateway import inbound_record, written
 from gateway.session import SessionSource
 
 logger = logging.getLogger(__name__)
@@ -117,6 +117,9 @@ class MessageEvent:
     source: SessionSource = _UNSET_SOURCE
     raw_message: Any = None
     message_id: Optional[str] = None
+    # What the platform names this delivery by, from an adapter that sets no ``message_id``. Only to know the same one
+    # again (``gateway.typed_restart_approval``): never a message to reply or react to.
+    delivery_id: Optional[str] = field(default=None, kw_only=True)
     # Delivery-ledger identity for the final send, when it differs from ``message_id``. A queued
     # (/queue) chain answers the LAST message of the chain, so its final send has to be ledgered
     # under that message's id. Keyed on the opening event's id instead, two chained turns carrying
@@ -278,6 +281,8 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # Who wrote which part of ``text`` (``gateway/written.py``). An init field for the same reason.
+    _written: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
     _senders: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
@@ -371,9 +376,11 @@ class MessageEvent:
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
         """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
         function that reads it. A failure here records nothing (no consent) and never costs the message."""
-        self._said = None
+        self._said = self._written = None
         try:
-            self._said = inbound_record.said(typed() if callable(typed) else typed, own_media, forwarded=forwarded)
+            typed = typed() if callable(typed) else typed
+            self._said = inbound_record.said(typed, own_media, forwarded=forwarded)
+            self._written = written.recorded(self.text, None if forwarded else typed, self.source)
         except Exception as exc:  # health: allow BLE001 -- any recording failure must let the message through; no traceback, it can quote the text
             logger.warning("sender's words not recorded for message %s: %s", self.message_id, type(exc).__name__)
 

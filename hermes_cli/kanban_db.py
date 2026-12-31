@@ -2703,8 +2703,7 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL,
     actor_profile    TEXT,
     actor_session_id TEXT,
-    boottime   REAL,
-    boot_id    TEXT
+    boottime   REAL, boot_id TEXT, line_id TEXT
 );
 
 -- Historical attempt record. Each time the dispatcher claims a task, a
@@ -5786,8 +5785,8 @@ def _answered_after(conn, task_id, event_id):
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    registry = _actors.load(kanban_home() / "config" / "actors.json") if typed else None
     columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
+    unread = None
     for r in conn.execute(
         f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
@@ -5801,14 +5800,23 @@ def _has_ruling(conn, task_id, n, *, typed):
             continue
         if not typed:
             return True
+        if r["actor_proof"] is None:
+            # Written before the switch, when the label was the rule (kanban_worker_policy._may_dispatch).
+            if _krs.is_default_board(conn):
+                return True
+            continue
         # A missing registry may describe a claim via FALLBACK, but cannot
         # authorize it. Check the stamp still agrees with the author.
-        if registry is None:
-            return False
-        actor = registry.by_label.get(author.lower())
+        try:
+            actor = _actors.load(kanban_home() / "config" / "actors.json").by_label.get(author.lower())
+        except _actors.RegistryError as exc:
+            unread = exc  # an older answer, from before the switch, may still count
+            continue
         if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
                 and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
+    if unread:
+        raise unread
     return False
 
 
@@ -9639,8 +9647,10 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
 
 def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
     """Keep only verified operator proof, even before actor stamping is enabled."""
-    from hermes_cli import kanban_identity as ident
+    from hermes_cli import kanban_identity as ident, kanban_journal
 
+    if kanban_journal.disabled():   # the proof costs about 1 ms and only the journal's line keeps it
+        return {}
     from gateway.session_context import is_cron_session
 
     if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
@@ -10179,10 +10189,10 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None, _status_after: Optional[str] = None,
+    run_id: Optional[int] = None, _status_after: Optional[str] = None, seq: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
-    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in."""
+    ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in. ``seq``: the line's."""
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):
@@ -10215,6 +10225,7 @@ def _append_event(
         if cid:
             payload = {**(payload or {}), "actor_conversation_id": cid}
     boot = _boot_evidence() if kind in _BOOT_EVIDENCE_KINDS else None
+    line_id = "ln_" + secrets.token_hex(8)   # also with the journal off: replay must see that this event has no line
     if kind == "review_requested":
         review_exit_id = conn.execute(
             "SELECT COALESCE(max(id), 0) FROM task_status_audit "
@@ -10239,19 +10250,19 @@ def _append_event(
             payload = {**json.loads(provisional[1]), **(payload or {})}
             payload.pop("source", None)
             conn.execute(
-                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
-                (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
+                "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=?,line_id=? WHERE id=?",
+                (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
             return
     now = time.time()
     event = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
-        "actor_profile, actor_session_id, boottime, boot_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "actor_profile, actor_session_id, boottime, boot_id, line_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
-         boot[0] if boot else None, boot[1] if boot else None),
+         boot[0] if boot else None, boot[1] if boot else None, line_id),
     )
     _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
@@ -10260,7 +10271,7 @@ def _append_event(
     # the ~119 call sites. Outside the kanban home on purpose: the 2026-09-21
     # deleter took the whole kanban directory, so a journal inside it would
     # have died with the data it protects. Best-effort: a journal failure must never fail the board write.
-    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now)
+    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now, seq=seq, line_id=line_id)
 
 
 def _append_deferred_event_once(
@@ -10562,7 +10573,9 @@ def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
     """Newest ``task_events`` row of ``kind`` (optionally scoped to one run)."""
-    sql = "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?"
+    # +kind: SQLite would take the index on kind and read every such event of the board (20 ms, mostly under the write
+    # lock; 400 ms with cold pages) instead of the card's own events (0.03 ms).
+    sql = "SELECT payload FROM task_events WHERE task_id = ? AND +kind = ?"
     params: tuple[Any, ...] = (task_id, kind)
     if run_id is not None:
         sql += " AND run_id = ?"
@@ -12067,7 +12080,7 @@ def release_stale_claims(
             _record_task_failure(
                 conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False,
+                release_claim=False, end_run=False, closed_run_id=run_id,
                 event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
             )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
@@ -12584,8 +12597,8 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
     ``last_assignment_in_review``: False when the newest ``assigned`` event of the cycle was made while the card
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
     ``(None, True)`` when the card was never reviewed."""
-    rr = conn.execute(
-        "SELECT max(id) FROM task_events WHERE task_id = ? AND kind = 'review_requested'", (task_id,),
+    rr = conn.execute(   # +kind: the index on kind reads every such event of the board, 0.2 s with cold pages
+        "SELECT max(id) FROM task_events WHERE task_id = ? AND +kind = 'review_requested'", (task_id,),
     ).fetchone()[0]
     if rr is None:
         return None, True
@@ -12891,7 +12904,7 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
 def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
     legacy = card_declared_scope(task.body)[0]
     if recorded is not None and recorded != legacy:
-        _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
+        _attrs.differs("scope_path", task.id)
     return legacy
 
 
@@ -12973,7 +12986,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     from hermes_cli import kanban_open_pr as op
 
     def rows():
+        from hermes_cli import kanban_superseded_open as successors
+
         refs = op.implementing_refs(task_id, conn=conn)
+        # A verified park routes its successor even when another card implements it: the card waits for that PR, so
+        # neither the contract nor an unrelated survivor passes it.
+        parked: dict = {}
+        closed = successors.superseded_prs(conn, task_id, successors=parked)
         if routed_only:
             # Ownership alone does not prove a route. Keep the contract bound
             # to PRs which actually triggered review, not a merged sibling.
@@ -12983,24 +13002,13 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
                 urls = md.get("auto_routed_open_prs")
                 if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
                     routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
-            # A verified park routes its successor even when another card
-            # implements it. This constrains the bind, not survivor ownership.
-            from hermes_cli import kanban_superseded_open as successors
-            parked = {}
-            closed = successors.superseded_prs(conn, task_id, successors=parked)
             routed.difference_update(closed)
             owned = (str(ref) for ref in refs if str(ref).lower() in routed)
             return list(dict.fromkeys([*owned, *parked]))
-        return [str(ref) for ref in refs]
+        return list(dict.fromkeys([*(str(ref) for ref in refs), *parked]))
 
-    mode = op.record_switch.mode("prs")
-    if mode == "on":
-        return rows()
-    legacy = _legacy_routed_prs(conn, task_id, routed_only)
-    if mode == "shadow":
-        old = {str(ref).lower() for ref in op.extract_pr_refs(*legacy)}
-        op.compare_prs(task_id, "contract" if routed_only else "survivor", sorted(old), sorted(rows()))
-    return legacy
+    return op.read_prs(task_id, "contract" if routed_only else "survivor",
+                       lambda: _legacy_routed_prs(conn, task_id, routed_only), rows)
 
 
 def _legacy_routed_prs(conn, task_id, routed_only):
@@ -23492,7 +23500,6 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
 
 _SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
-_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
 
 
@@ -23506,22 +23513,7 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
     behaviour). An empty list means unrestricted.
     """
     text = body or ""
-    # Fenced code blocks are examples, never the card's own declaration. A
-    # fence closes only on the SAME marker char, at least as long, with no
-    # info string (CommonMark); toggling on any fence-looking line let a
-    # ``` inside a ~~~ example expose its ``scope: any`` (Prism cc6692a839eb).
-    lines: list[str] = []
-    fence: Optional[str] = None
-    for ln in text.splitlines():
-        m = _FENCE_RE.match(ln)
-        if fence is None:
-            if m:
-                fence = m.group(1)
-            else:
-                lines.append(ln)
-        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
-                and not ln.strip()[len(m.group(1)):].strip():
-            fence = None
+    lines = _attrs.outside_fences(text)
     if any(_SCOPE_ANY_RE.match(ln) for ln in lines):
         return [], "any"
     start = next((i for i, ln in enumerate(lines) if _SCOPE_HEADING_RE.match(ln)), None)

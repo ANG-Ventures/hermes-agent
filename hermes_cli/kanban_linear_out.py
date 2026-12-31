@@ -131,8 +131,8 @@ _SCHEMA = (
     STORED_SCHEMA,
     RELEASE_SCHEMA,
     SECRET_SCHEMA,
-    # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
-    # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
+    # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows go on a
+    # reopen or a new prerequisite. A card created later is included, until ``cap.linear_leave_out`` adds it.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
     # t_4ddd96ba: per card, a person's status move in Linear (kanban_linear_moves): the history entry last answered and
     # the state it moved to; ``write_back``: the state the next send may overwrite, once; ``waiting``, ``runs``: a state

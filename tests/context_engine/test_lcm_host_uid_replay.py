@@ -173,6 +173,20 @@ def test_uid_is_refused_for_a_session_with_rows_without_ids(rig, caplog):
     assert len([m for m in caplog.messages if "is refused for session=child" in m]) == 1
 
 
+def test_a_hidden_row_with_an_id_does_not_make_up_for_a_row_without_one(rig, caplog):
+    """The store does not count a superseded row, so its id must not make the session read as fully bound."""
+    first, *known = turns(4)
+    kept = {}
+    for mode in ("content", "uid"):
+        r = rig(mode, mode).start().send([row(None, first["content"]), *known])
+        put(r, "UPDATE messages SET superseded_by = '3' WHERE host_uid = 'u1'")
+        r.send([row("u90", first["content"]), *known, row("u4", "text 4")])
+        kept[mode] = r.rows()
+    assert kept["uid"] == kept["content"]
+    assert [u for u, _ in kept["uid"]] == [None, "u1", "u2", "u3", "u4"]
+    assert len([m for m in caplog.messages if "replay_identity=uid is refused for session=s" in m]) == 1
+
+
 NOT_IDS = ["42", "4.5", "true", '"s"', "null", '{"s": 1}', "[1, 2]", '["s", null]', '[["s"]]', '[{"s": []}]', '[""]', "{bad",
            "[" * 100_000, json.dumps(["x"] * 9)]
 
@@ -262,46 +276,68 @@ def test_no_error_in_shadow_changes_what_is_stored(rig, monkeypatch, caplog, tod
     assert not [m for m in caplog.messages if "ingest failed" in m]
 
 
-@pytest.mark.parametrize("part", range(3))  # so that none comes near the per-test time limit
-def test_a_failure_at_any_call_inside_shadow_changes_nothing(tmp_path, monkeypatch, todays_rows, part):
+def call_site(frame, event, arg):
+    """The file, line and name of a call made from the engine's own files, C calls included."""
+    name, caller = (frame.f_code.co_name, frame.f_back) if event == "call" else (getattr(arg, "__name__", ""), frame)
+    if event not in ("call", "c_call") or name in ("__exit__", "release", "setprofile"):  # not failure points
+        return None
+    package = str(Path(reconcile.__file__).parent)
+    return (caller.f_code.co_filename, caller.f_lineno, name) if caller.f_code.co_filename.startswith(package) else None
+
+
+def profiled_history(home, hook):
+    """``history`` in ``shadow``, with *hook* told of every call the comparison makes."""
+    def watched(real):
+        def call(*args):
+            old = sys.getprofile()
+            sys.setprofile(hook)
+            try:
+                return real(*args)
+            finally:
+                sys.setprofile(old)
+        return call
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(LCMEngine, "_log_id_differences", watched(LCMEngine._log_id_differences))
+        patched.setattr(reconcile.host_uid, "extend_chain", watched(reconcile.host_uid.extend_chain))
+        return history(Rig(home, "shadow"))
+
+
+@pytest.fixture(scope="module")
+def shadow_sites(tmp_path_factory, todays_rows):
+    """Every call site inside the comparison, in the order of its first call."""
+    sites = {}
+    assert profiled_history(tmp_path_factory.mktemp("record"),
+                            lambda *event: (at := call_site(*event)) and sites.setdefault(at)) == todays_rows
+    return list(sites)
+
+
+SWEEP_PARTS = 16  # one part of 3 took up to 77 s on a loaded host; the per-test limit is 60 s
+
+
+def sweep_part(sites, part):
+    return list(enumerate(sites))[part::SWEEP_PARTS]
+
+
+def test_the_sweep_parts_cover_every_call_inside_shadow(shadow_sites):
+    assert len(shadow_sites) > 60 and {"commit", "get_batch", "read_metadata_json"} <= {name for _, _, name in shadow_sites}
+    swept = [target for part in range(SWEEP_PARTS) for _, target in sweep_part(shadow_sites, part)]
+    assert sorted(swept) == sorted(shadow_sites)
+
+
+@pytest.mark.parametrize("part", range(SWEEP_PARTS))
+def test_a_failure_at_any_call_inside_shadow_changes_nothing(tmp_path, todays_rows, shadow_sites, part):
     """The sweep finds the calls itself, C calls included: a new call in the comparison is covered without a new case.
     Each call made from the engine's own files fails once."""
-    package = str(Path(reconcile.__file__).parent)
-
-    def site(frame, event, arg):
-        name, caller = (frame.f_code.co_name, frame.f_back) if event == "call" else (getattr(arg, "__name__", ""), frame)
-        if event not in ("call", "c_call") or name in ("__exit__", "release", "setprofile"):  # not failure points
-            return None
-        return (caller.f_code.co_filename, caller.f_lineno, name) if caller.f_code.co_filename.startswith(package) else None
-
-    def run(name, hook):
-        def watched(real):
-            def call(*args):
-                old = sys.getprofile()
-                sys.setprofile(hook)
-                try:
-                    return real(*args)
-                finally:
-                    sys.setprofile(old)
-            return call
-
-        with monkeypatch.context() as patched:
-            patched.setattr(LCMEngine, "_log_id_differences", watched(LCMEngine._log_id_differences))
-            patched.setattr(reconcile.host_uid, "extend_chain", watched(reconcile.host_uid.extend_chain))
-            return history(Rig(tmp_path / name, "shadow"))
-
-    sites = {}
-    assert run("record", lambda *event: (at := site(*event)) and sites.setdefault(at)) == todays_rows
-    assert len(sites) > 60 and {"commit", "get_batch", "read_metadata_json"} <= {name for _, _, name in sites}
-    for number, target in list(enumerate(sites))[part::3]:
+    for number, target in sweep_part(shadow_sites, part):
         error, hit = ERRORS[number // 3 % len(ERRORS)], []
 
         def inject(*event):
-            if not hit and site(*event) == target:
+            if not hit and call_site(*event) == target:
                 hit.append(1)
                 raise error("injected")
 
-        assert run(str(number), inject) == todays_rows, (target, error)
+        assert profiled_history(tmp_path / str(number), inject) == todays_rows, (target, error)
         assert hit, target
 
 

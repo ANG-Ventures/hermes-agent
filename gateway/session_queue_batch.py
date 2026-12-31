@@ -43,7 +43,7 @@ def _native_key(live, row):
     from types import SimpleNamespace
     from gateway.platforms.base import _reply_anchor_for_event
     anchor = _reply_anchor_for_event(SimpleNamespace(source=live.source, **native['event']))
-    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event')}
+    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written')}
     event = {k: v for k, v in native['event'].items() if k not in ('message_id', 'platform_update_id')}
     return row['principal_id'], anchor, context, event
 
@@ -114,6 +114,10 @@ async def ready_batch(authority, ref, live, pending):
     return batch if len(batch) > 1 else []
 
 
+def batch_label(payload):
+    return '[Internal notification, not user input]' if automation_descriptor(payload) else '[User message]'
+
+
 def _join(rows, *, api=False):
     mixed = len({bool(automation_descriptor(r['payload'])) for r in rows}) > 1
     parts = []
@@ -121,8 +125,7 @@ def _join(rows, *, api=False):
         payload = row['payload']
         text = payload.get('cli_turn_v1', {}).get('api_text', payload['text']) if api else payload['text']
         if mixed:
-            label = 'Internal notification, not user input' if automation_descriptor(payload) else 'User message'
-            text = f'[{label}]\n{text}'
+            text = f'{batch_label(payload)}\n{text}'
         parts.append(text)
     return '\n\n'.join(parts)
 
@@ -164,7 +167,7 @@ def compile_claim(claim, batch):
         if any(d.get('resumes_parent') and not d.get('wakes_parent') for d in descriptors):
             merged.pop('wakes_parent', None)
     return dict(claim, payload=payload, batch_ids=tuple(r['admission_id'] for r in batch[1:]),
-                goal_reply=tuple((r['seq'], r['payload']['text']) for r in prompts),
+                goal_reply=tuple((r['seq'], r['payload']['text']) for r in prompts), origin_rows=batch,
                 submission_ids=[r['request_id'] for r in prompts if is_viewer_input(r)])
 
 
@@ -199,7 +202,7 @@ def _refresh_resumes(authority, store, ref, rows):
             resolved = refresh_resume(mgr, original, token, media=bool(payload.get('attachments_v1')))
             if resolved is None:
                 return row['admission_id']
-            payload['text'] = resolved
+            payload['text'] = row['resumed_goal'] = resolved
             if (api := cli.get('api_text')) and api.startswith(original):
                 cli['api_text'] = resolved + api[len(original):]
     return compile_claim(rows[0], rows if len(rows) > 1 else [])
@@ -241,9 +244,10 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         if row:
             authority.claimed[claimed.admission_id] = claimed
         if row and resumes and not batch:
-            row['payload'] = prepared['payload']
+            row.update(payload=prepared['payload'], resumed_goal=prepared.get('resumed_goal'))
         if row and batch:
             row.update(payload=prepared['payload'], batch_ids=followers, goal_reply=prepared['goal_reply'],
+                       origin_rows=prepared['origin_rows'],
                        batch_rows=[admission_row(member) for member in claimed.batch],
                        submission_ids=prepared['submission_ids'])
         return authority._stamp_claim(ref, live, row)

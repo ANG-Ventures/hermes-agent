@@ -212,6 +212,8 @@ def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys
     assert said.endswith("boards=2 open=4 declared_without_row=2 prose_only=1\n"
                          "REFUSED: records.attrs may not go to 'on' yet\n")
     cfg.write_text("records: {attrs: shadow}\n")
+    (kanban_home / "fleet").mkdir()
+    (kanban_home / "fleet" / "fleet-roles.json").write_text('{"hosts": {"ci-a": {"roles": {"kanban-worker": {}}}}}')
     assert backfill.main(["--db", str(path), "--apply"]) == 0
     capsys.readouterr()
     assert verb(capsys, "records", "scope-check") == (

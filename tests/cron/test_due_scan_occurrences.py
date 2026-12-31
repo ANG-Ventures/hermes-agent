@@ -25,7 +25,7 @@ def store(tmp_path, monkeypatch):
     return directory, jid, now
 
 
-@pytest.mark.parametrize("path", ["retire", "profile-export", "capture", "scrub", "kill"])
+@pytest.mark.parametrize("path", ["retire", "profile-export", "scrub", "kill"])
 @pytest.mark.parametrize("mode", ["shadow", "shadow-off", "on", "on-pending-off", "on-off"])
 def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
     directory, jid, _ = store
@@ -41,19 +41,15 @@ def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
     expected = runtime_state.merged_jobs(definitions, strict=True)
     refused = mode in ("on", "on-pending-off")
     reason = "open occurrences under row authority.*off.*scan once on each owning host.*export"
-    dest = directory.parent / "archive" / "cron"
     caplog.clear()
     errors = {
         "profile-export": runtime_state.OpenOccurrencesNotPortable,
-        "capture": store_pair.PairRefused,
         "scrub": store_pair.PairRefused,
         "retire": jobs.OpenOccurrencesRefused,
     }
     with pytest.raises(errors[path], match=reason) if refused and path in errors else nullcontext():
         if path == "profile-export":
             assert runtime_state.fold_staged_copy(directory)
-        elif path == "capture":
-            store_pair.capture(directory.parent, dest, fold=True)
         elif path == "scrub":
             store_pair.scrub(directory.parent)
         elif path == "kill":
@@ -72,9 +68,8 @@ def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
         with runtime_state.transaction(directory) as conn:
             assert len(occurrence_store.open_for(conn, jid)) == 1
     else:
-        target = dest if path == "capture" else directory
-        assert not runtime_state.db_path(target).exists()
-        assert json.loads((target / "jobs.json").read_text())["jobs"] == expected
+        assert not runtime_state.db_path(directory).exists()
+        assert json.loads((directory / "jobs.json").read_text())["jobs"] == expected
 
 
 def test_shadow_gap_repaired_before_first_on_scan(store, monkeypatch):

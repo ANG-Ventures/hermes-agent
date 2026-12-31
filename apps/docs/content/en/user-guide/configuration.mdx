@@ -245,7 +245,7 @@ Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A chan
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 
-Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
+Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. Run the backfill in the home that owns the board: it refuses a home whose fleet files name no host. Then make sure every gateway and CLI that writes the board is up to date, because an older one leaves cards without rows, and run the backfill with `--check` right before the switch: it must print `different=0`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
 
 `records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
 
@@ -255,7 +255,9 @@ For `records.conversations`, `shadow` and `on` do the same: a row that fails is 
 
 `records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`, which refuses while `records.conversations` is `off`. Run it again after any time in `off`.
 
-`records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
+`records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart. Before you leave `"off"`, restart every gateway that uses the board, then run `python -m hermes_cli.kanban_wakes`: it names each gateway of this Hermes root on this computer that still runs older code, which could send a wake twice, and exits 1. Run it on each computer that has a gateway, and there once for each Hermes root (`HERMES_HOME`) whose gateway uses the board. Before each change to `"on"`, also wait until `gateway/kanban_pending_wakes.json` in the home of every profile with a gateway is absent or says `{"pending": {}}`: a wake that waits there after its helper failed to start would not be sent. You can go back to `"off"` or `"shadow"` at any time, and to `"on"` again: the rows then follow what the state files say.
+
+Before `records.owed_wakes` leaves `"off"`, update every gateway that uses the board. When the board is on another computer, a gateway on older code still gets its lines and wakes, but without rows; the board's computer logs `sends no wake plan` once for each such profile and lists it in `kanban/notify-callers-without-wake-plan/` under the board owner's home.
 
 `records.board_refs` controls the worker check against the board ID supplied by the dispatcher. In the board owner’s `config.yaml`, use `"shadow"` to log a mismatch or `"on"` to refuse the connection: the worker then ends before its first model call, and `kanban.failure_limit` such runs in a row block the card with the refusal as its error. The dispatcher records the refusal and releases the card once the card's own board file is back at that path; until then the card stays claimed in the file that was moved away. The default is `"off"`. If either ID is absent, the worker can still connect.
 
@@ -1505,8 +1507,9 @@ secondary agent's value is ignored.
 
 A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
 secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
-the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
-at the next use. Nothing is shared between agents.
+the managed `.env`, `secrets.inherit_env`, the platform plugins, a secret source or, for the agent the gateway was
+started as, the environment it was started with. An edited or removed key counts at the next use. Nothing is shared
+between agents.
 
 ```yaml
 gateway:

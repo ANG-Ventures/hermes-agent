@@ -13,8 +13,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -40,7 +39,7 @@ from agent.review_signals import prior_counted_turns, tick_memory_nudge
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
 from agent.fork_ext.bridge_envelope import attach_identity
 from agent.message_metadata import (
-    PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, recorded_route_note_prefix,
+    PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, attach_author, begin_turn_token, recorded_route_note_prefix,
     stamp_message_timestamp, TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS,
     stamped_reasoning_tokens, data_use_requirement, MERGED_TURN_PREFIX,
 )
@@ -978,20 +977,6 @@ def _rewrite_relabelled_staged_row(agent: Any, staged: dict[str, Any], content: 
             staged[PENDING_USER_CONTENT_REWRITE] = (session_id, _durable_content(content))
 
 
-# A cached agent can serve unrelated turns. Bind the producer only around its call,
-# and only for that agent (a nested child has its own producer).
-_input_origin: ContextVar = ContextVar("input_origin", default=None)
-
-
-@contextmanager
-def input_origin(agent, origin):
-    token = _input_origin.set((agent, origin))
-    try:
-        yield
-    finally:
-        _input_origin.reset(token)
-
-
 def _stage_turn_user_message(
     agent: Any, user_message: Any, persist_user_message: Any,
     persist_user_timestamp: Optional[float], persist_user_platform_id: Optional[str],
@@ -1036,19 +1021,13 @@ def _stage_turn_user_message(
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)
     stamp_review_prompt(agent, user_msg)  # before the turn-start flush stores the row
-    bound = _input_origin.get()
-    if bound and bound[0] is agent:
-        origin = bound[1]
-    else:
-        origin = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(_str_attr(agent, "platform"))
-    if origin and user_msg is not pending_cli_message:
-        from session_rules.origin import stamp
-        stamp(user_msg, origin)
     # Synthesized turns stamp their transcript type so the crash persist writes a typed row (never sent to the model).
     if persist_user_display_kind:
         user_msg["display_kind"] = persist_user_display_kind
     if persist_user_display_metadata:
         user_msg["display_metadata"] = persist_user_display_metadata
+    from agent.session_persistence import stage_input_origin
+    stage_input_origin(agent, user_msg, adopted=user_msg is pending_cli_message)
     # The platform message id survives the turn-start flush; restart drain-window
     # recovery dedups via ``has_platform_message_id`` against this row.
     if persist_user_platform_id is not None:
@@ -1841,19 +1820,19 @@ def build_turn_context(
     if isinstance(title_user_message, str):
         title_user_message = mask_user_message_content(title_user_message)
 
-    # Turn identity is bound BEFORE the primary restore: its recovery /
-    # restore_refused ledger rows belong to THIS turn (C7 k73).
+    # Bound BEFORE the primary restore: its recovery / restore_refused ledger rows belong to THIS turn (C7 k73).
     effective_task_id, turn_id = _bind_turn_identity(
         agent, task_id, stream_callback, persist_user_message,
         persist_user_timestamp, persist_user_platform_id,
     )
     agent._restore_primary_runtime()
+    from agent.fallback_wiring import leave_refused_primary
+    leave_refused_primary(agent)
     from agent.fallback_notice import fallback_notice_hidden, surface_hidden_fallback
     surface_hidden_fallback(agent)
     if getattr(agent, "_pending_fallback_notice", None) and not fallback_notice_hidden(agent):
-        # A switch decided before this turn (primary credentials failed at build) is announced before the
-        # turn starts, like an in-turn switch is announced when it happens: never after the answer. A
-        # background wake turn leaves it pending for the next turn the user is watching.
+        # A switch decided before this turn (primary credentials failed at build) is announced before the turn
+        # starts, never after the answer. A background wake turn leaves it for the next turn the user watches.
         agent._emit_pending_fallback_notice()
     # A slot-configured seat follows a re-rendered model-slots.json from this turn on.
     from agent.model_slots import refresh_slot_for_turn
@@ -2304,8 +2283,10 @@ def build_api_messages(
         # Strip length-continuation marks; some transports keep underscore keys.
         api_msg.pop("_length_continuation_fragment", None)
         api_msg.pop("_length_continuation_nudge", None)
-        if idx > root and msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
-            api_msg["_turn_continuation"] = True
+        if msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
+            attach_author(api_msg, msg)
+            if idx > root:
+                api_msg["_turn_continuation"] = True
         # Strict providers reject the Codex Responses fields; new dicts keep the internal list for Codex.
         project_tool_calls(agent, api_msg)
         api_messages.append(api_msg)

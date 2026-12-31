@@ -794,6 +794,54 @@ def _submit_row_owner_key(staged: dict, session: dict) -> str:
     return recorded or _submit_row_target_key(session)
 
 
+def _note_host_prompt(session: dict | None, text: Any, origin: str | None = None) -> None:
+    """A command here handed the client *text* to send as its next prompt (``gateway.written``)."""
+    from gateway.written import note_host_prompt
+    if session is not None:
+        note_host_prompt(session.setdefault("_host_prompts", {}), text, origin)
+
+
+def _note_retried_prompt(session: dict, row: dict, text: str) -> None:
+    """/retry hands the client the stored *row*'s request: it stays its writer's."""
+    from gateway.written import of_row
+    sent = of_row(row, text)
+    _note_host_prompt(session, text, sent[0].origin if len(sent) == 1 else None)
+
+
+def _note_directive(session: dict | None, name: str, result: Any, arg: Any) -> None:
+    """``_note_host_prompt`` for the *result* of the command *name*; /retry noted the retried row's own writer."""
+    from gateway.written import note_directive
+    if session is not None and name != "retry":
+        note_directive(session.setdefault("_host_prompts", {}), result, arg)
+
+
+def _replayed_text(session: dict, typed: str) -> str:
+    """A rewind replays what the transcript shows: re-expand a skill invocation or `/work fix it` sends nine literal
+    chars."""
+    text = _expand_skill_invocation_for_replay(typed, str(session.get("session_key") or ""))  # ty: ignore[unresolved-reference]  # server globals
+    if text != typed:
+        _note_host_prompt(session, text)
+    return text
+
+
+def _host_prompt_field(session: dict, text: Any, queued: bool = False) -> dict:
+    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command. A
+    drained queue's frame always says who wrote it (``_enqueue_prompt``), None when that is not one writer."""
+    if queued:
+        return {"host_prompt": {"origin": session.get("_queued_origin")}}
+    from gateway.written import host_prompt
+    return {"host_prompt": noted} if (noted := host_prompt(session.get("_host_prompts"), text)) else {}
+
+
+def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str | None:
+    """Who wrote a prompt a client submitted: a person, unless a command here handed the client that text, the client
+    sent it off screen (a widget's intent), or it is a hosted room's task."""
+    if session.get("_hosted_room_task"):
+        return "client"
+    from gateway.written import client_origin
+    return None if display_kind else client_origin(session.get("_host_prompts"), text)
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
                            display_metadata: dict | None = None) -> dict | None:
@@ -825,7 +873,8 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
     if accept_metadata or session.get("_notif_turn_claim") is None:
-        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
+        if origin := _submitted_origin(session, raw_text, display_kind):
+            staged["origin"] = origin
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:
@@ -938,8 +987,10 @@ def _workdir_owner_db(session: dict, fail_log: str):
 @contextlib.contextmanager
 def _session_db(session: dict):
     """Yield the store that owns this session's row (profile-aware): a remote/profile session persists into its own
-    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable."""
-    with _workdir_owner_db(session, "failed to open profile db for session") as db:
+    profile's ``state.db`` (fresh handle, closed on exit); else the shared ``_get_db()`` handle (left open). None if unavailable.
+    Its readers follow that profile's ``records.message_origin``."""
+    from session_rules.origin import reader_batch
+    with _workdir_owner_db(session, "failed to open profile db for session") as db, reader_batch(session.get("profile_home")):
         yield None if db is _WORKDIR_DB_OPEN_FAILED else db
 
 
@@ -948,13 +999,12 @@ def _rewind_active_session_history(
     """Rewind one canonical user turn while retaining carrier scaffolding. Caller holds ``history_lock``. Persistent
     sessions go through the store's ``rewind_user_turn`` (the durable transcript is the authority; memory is installed
     only after the commit); a session without a key rewinds the warm history alone."""
-    from session_rules.turns import (
-        history_before_user_originated_turn, retryable_user_text, user_originated_turn_view,
-    )
+    from session_rules.origin import user_indices as live_user_indices
+    from session_rules.turns import history_before_user_originated_turn, retryable_user_text
 
     _require_transcript_owner(session)  # another surface may own the chat now: its transcript is not ours to cut
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    user_indices = [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    user_indices = live_user_indices(history)
     if user_ordinal < 0 or user_ordinal >= len(user_indices):
         raise ValueError("target user message is no longer in session history")
     session_key = str(session.get("session_key") or "").strip()

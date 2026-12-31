@@ -249,8 +249,11 @@ def test_a_file_changed_by_another_process_is_looked_up_in_the_folders(skills, f
     assert _view("skill-1")["success"] and len(folder_reads) <= 2, folder_reads
 
 
-def test_an_edit_by_this_process_shows_at_once_and_a_running_pass_does_not_undo_it(skills, monkeypatch):
+@pytest.mark.parametrize("woken_by_a_write", [False, True])
+def test_an_edit_by_this_process_shows_at_once_and_a_running_pass_does_not_undo_it(skills, monkeypatch, woken_by_a_write):
     _warm()
+    if woken_by_a_write:  # the pass has then seen a newer write than the table it dropped
+        skills_refresh.expire()
     real = skill_name_index._read_root.__wrapped__
 
     def slow(folder):
