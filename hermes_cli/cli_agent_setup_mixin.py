@@ -323,6 +323,13 @@ def _launch_endpoint(cli) -> str | None:
     return typed_key_host(cli.requested_provider, cli._explicit_api_key, cli._explicit_base_url, cli.model)
 
 
+def _record_auth_substitution(cli) -> None:
+    """Put this startup's auth fallback on the worker's card, with the model id as normalized for its provider."""
+    from hermes_cli.kanban_worker_route import record_worker_route_substitution
+    if cli._auth_substitution:
+        record_worker_route_substitution(stage="auth", to_model=cli.model, **cli._auth_substitution)
+
+
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
@@ -495,7 +502,7 @@ class CLIAgentSetupMixin:
         # Normalize model for the resolved provider (e.g. swap non-Codex models on openai-codex).
         # Fixes #651.
         model_changed = self._normalize_model_for_provider(resolved_provider)
-        self._record_auth_substitution()
+        _record_auth_substitution(self)
 
         # Startup resolved reasoning_config for the launch model; whichever path above moved
         # self.model (auth fallback, custom-entry model, provider default, normalization) leaves a
@@ -512,12 +519,6 @@ class CLIAgentSetupMixin:
             _retire_agent(self)
             self._active_agent_route_signature = None
         return True
-
-    def _record_auth_substitution(self) -> None:
-        """Put this startup's auth fallback on the worker's card, with the model id as normalized for its provider."""
-        from hermes_cli.kanban_worker_route import record_worker_route_substitution
-        if self._auth_substitution:
-            record_worker_route_substitution(stage="auth", to_model=self.model, **self._auth_substitution)
 
     def _resolve_fallback_runtime(self, primary_exc, pin_model=None):
         """Primary provider resolution failed: on an AuthError try each fallback entry in
