@@ -697,6 +697,35 @@ def test_a_masked_caption_of_any_shape_still_marks_a_cvc(typed):
         assert VISA not in _digits(caption) and inbound_record.row_content("CVC: 817", turn=caption) == "CVC: XXX"
 
 
+def test_the_cvc_of_one_card_hides_no_digits_the_other_is_known_by():
+    """Prism 2299dfd40ddf: a cell beside the CVV of the first card is the first group of the second, split one."""
+    amex = "3412567890" + "12347"
+    split = f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])}"
+    with _setting(True):
+        kept = inbound_record.row_content(f"Card: {amex}\na\nb\nc\n| CVV | 123 | {split} |\nCVC: 817", numbers={VISA})
+    assert kept == f"Card: {'X' * 11}2347\na\nb\nc\n| CVV | XXX | XXXX @accounts XXXX XXXX {LAST} |\nCVC: XXX"
+
+
+def test_the_cvc_of_one_card_hides_no_digits_of_another_split_over_two_texts():
+    """Prism 56953dd4eae1: two text parts, two messages of a queued turn, a record's text and transcript."""
+    first = f"Card: {'3412567890' + '12347'}\na\nb\nc\n| CVV | 123 | {_FOUR[0]} @accounts"
+    rest, hidden = f"{' '.join(_FOUR[1:])} |\nCVC: 817", f"XXXX XXXX {LAST} |"
+    numbers, whole = {VISA}, f"{first}\n\n{rest}"
+    with _setting(True):
+        parts = inbound_record.row_content([{"type": "text", "text": one} for one in (first, rest)], numbers=numbers)
+        said = inbound_record._masked_said([inbound_record.Said(first), inbound_record.Said(rest)], whole, numbers, True)
+        rec = inbound_record._masked({"text": first, "transcript": rest}, whole, numbers, True)
+    for kept in (parts[1]["text"], said[1].typed, rec["transcript"]):
+        assert kept == f"{hidden}\nCVC: XXX"
+
+
+def test_an_order_number_that_ends_a_known_card_is_hidden():
+    """Prism d6ba70073d79, answered: with the CVC before it, it spells the whole card, so it stays hidden."""
+    with _setting(True):
+        kept = inbound_record.row_content(f"Card: {'3412567890' + '12347'}\nCVC: {_FOUR[0]}\nOrder: {VISA[4:]}\nVisa: {VISA}")
+    assert kept == f"Card: {'X' * 11}2347\nCVC: XXXX\nOrder: XXXXXXXX{LAST}\nVisa: {HIDDEN}"
+
+
 def test_a_number_of_15_digits_before_a_line_of_one_digit():
     """Prism b5c813a9474c."""
     amex = "3412567890" + "12347"
@@ -736,14 +765,57 @@ def test_a_card_emoji_in_its_line_is_a_word(before, masked):
     assert (VISA not in _digits(kept)) is masked
 
 
-def test_a_link_with_a_plain_name_is_the_file_it_leads_to(tmp_path):
-    """Prism 70a0f7ae2ac9, answered: the mask changed nothing in ``latest.txt``, so it can mean no other file."""
+@pytest.mark.parametrize("masking, same", [(True, False), (True, True), (False, False)])
+def test_a_link_with_a_plain_name_is_judged_by_the_file_it_leads_to(tmp_path, masking, same):
+    """Prism 70a0f7ae2ac9."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / f"{HIDDEN}.txt").write_text("original" if same else "different")
+    (tmp_path / "latest.txt").symlink_to(tmp_path / f"{HIDDEN}.txt")
+    refused = masking and not same
+    with _setting(masking), pytest.raises(ValueError, match="rename one of them") if refused else nullcontext():
+        found = context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path)
+        assert not refused and found.name == f"{HIDDEN}.txt"
+
+
+def test_a_link_through_a_folder_that_is_gone_is_judged_by_the_file_it_leads_to(tmp_path):
+    """Prism cd3f9ed9dd04, round 2: ``resolve`` reads past the missing folder, the operating system does not."""
     from agent import context_references
     (tmp_path / f"{VISA}.txt").write_text("original")
     (tmp_path / f"{HIDDEN}.txt").write_text("different")
-    (tmp_path / "latest.txt").symlink_to(tmp_path / f"{HIDDEN}.txt")
+    (tmp_path / "latest.txt").symlink_to(f"staging/../{HIDDEN}.txt")
+    with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+        context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path)
+
+
+def test_a_link_with_a_plain_name_is_judged_by_every_name_on_its_way(tmp_path):
+    """Prism cd3f9ed9dd04."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("original")
+    (tmp_path / "report.txt").write_text("different")
+    (tmp_path / f"{HIDDEN}.txt").symlink_to("report.txt")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
+    for name in ("latest.txt", f"{HIDDEN}.txt"):
+        with _setting(True), pytest.raises(ValueError, match="rename one of them"):
+            context_references._resolve_path(tmp_path, name, allowed_root=tmp_path)
+
+
+def test_a_link_with_a_plain_name_whose_file_is_gone_leads_to_no_other(tmp_path):
+    """Prism fd42a2ad21b3."""
+    from agent import context_references
+    (tmp_path / f"{VISA}.txt").write_text("unrelated")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
     with _setting(True):
-        assert context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).read_text() == "different"
+        assert not context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).exists()
+
+
+def test_with_the_mask_off_no_other_name_is_looked_for(tmp_path):
+    """Prism ffedc81e92fb."""
+    from agent import context_references
+    (tmp_path / f"{HIDDEN}.txt").write_text("mine")
+    (tmp_path / "latest.txt").symlink_to(f"{HIDDEN}.txt")
+    with _setting(False), patch("agent.redact_cards.all_behind_card_mask", side_effect=AssertionError):
+        assert context_references._resolve_path(tmp_path, "latest.txt", allowed_root=tmp_path).read_text() == "mine"
 
 
 @pytest.mark.asyncio

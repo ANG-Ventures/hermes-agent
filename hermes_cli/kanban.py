@@ -6013,9 +6013,8 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
     receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
     idempotent). Prints codes and counts, never a label."""
     import sqlite3
-    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
-    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
-    from hermes_cli import kanban_linear_say as say
+    from hermes_cli import kanban_comment_archive as ca, kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_say as say, kanban_linear_transport as klt, linear_client as lc
 
     counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
     confirmed = {}
@@ -6031,8 +6030,9 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
+                ca.require_attributed(conn)
                 polled = checkpoint.invalidate(conn)
-            except (checkpoint.CheckpointError, OSError) as exc:
+            except (checkpoint.CheckpointError, OSError, ca.CommentsNotMoved) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
         for card, keys in tr.attribution_cards():
@@ -6150,7 +6150,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except QuotaPaced as exc:
         paced, polled, rep = exc, None, li.PollReport()
-    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
         held, polled = held + 1, None
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
@@ -6283,7 +6283,7 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
             archived = klr.unenrol(conn, named=args.name or (), poll=poll)
         except klr.SyncError as exc:
             return _err(f"kanban: {exc}", 2)
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError, li.CommentsNotMoved) as exc:
             print(f"poll: failed: {type(exc).__name__}: {exc}; nothing unenrolled")
             return 3
     for name in archived:
