@@ -167,7 +167,7 @@ async def offer(adapter: Any, event: Any) -> bool:
     event._gateway_accepted = False
     if await kanban_wake_window.take(adapter, event):
         return True
-    runner = getattr(adapter, "gateway_runner", None)
+    runner: Any = getattr(adapter, "gateway_runner", None)
     overtaken = False
 
     def _admit(_session_key: str) -> bool:  # the adapter asks right before it claims or queues the event
