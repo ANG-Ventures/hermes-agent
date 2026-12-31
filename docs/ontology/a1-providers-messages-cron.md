@@ -364,7 +364,7 @@ def to_row(outcome) -> dict                       # {"v":1,"kind","rc","cut_by",
 def from_row(row, error_text) -> RunOutcome | None    # row wins; else the one legacy parse; None = not a script outcome
 ```
 
-- **Stored** on the execution row (`outcome_kind`, `exit_code`, `cut_by`) and on the job as the run field `last_outcome`.
+- **Stored** on the execution row (`outcome_kind`, `exit_code`, `cut_by`) and on the job as the run field `last_outcome`. That row also has `at`, the `last_run_at` of its run: a gateway on older code records a run and leaves the row, so a row whose `at` differs from `last_run_at` is about an earlier run (`run_outcome.job_row`).
 - **Order matters across repos.** A run field unknown to hermes-home makes the scheduler rewrite `jobs.json` on each run (the reason for t_60de80eb). So E1 lands first.
 - The error text stays exactly as it is, because pages and incident signatures depend on it.
 - `findings` follows today's rule: a declared code, never 0, 1, 2 or 76, never with a traceback.
