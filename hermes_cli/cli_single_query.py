@@ -249,7 +249,9 @@ def _refuse_wrong_board() -> None:
     from hermes_cli.kanban_board_ref import start_refusal
     from hermes_cli.quiet_single_query import exit_single_query
     if owned_kanban_task() and (refusal := start_refusal()):
+        from hermes_cli.kanban_worker_exit import write_exit_status
         print(refusal, file=sys.stderr, flush=True)
+        write_exit_status(1)        # this is before the turn's ``finally``, which writes it for every later exit
         exit_single_query(1)
 
 

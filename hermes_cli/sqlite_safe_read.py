@@ -43,6 +43,7 @@ _RELEASE_FUNCTION = f"_hermes_release_{secrets.token_hex(8)}"
 # timeout): a long copy must not hold up the worker's exit. Every other reader waits the copy out: a cold 1 GB copy
 # takes longer than this, and a gateway wake that waits is better than one whose read failed.
 TURN_END_WAIT_SECONDS = 5.0
+_OFFLINE_POLL_SECONDS = 0.05
 
 
 class UntrackableConnectionError(RuntimeError):
@@ -376,26 +377,42 @@ def _refuse_if_live(path: Path | str, what: str) -> None:
             "handles (stop the gateway/dashboard) and retry.")
 
 
-def _wait_while_offline(key: str, until: float | None = None) -> None:
-    """Block while another thread holds *key* in :func:`database_offline` (caller holds
-    ``_live_lock``; the wait releases it, so other databases keep opening and closing). Past the
-    monotonic time ``until`` it raises instead."""
-    while _offline_paths.get(key, threading.get_ident()) != threading.get_ident():
-        left = None if until is None else until - time.monotonic()
-        if left is not None and left <= 0:
-            raise sqlite3.OperationalError(f"database is locked: {key} is out of service in this process")
-        _offline_released.wait(left)
+def _offline_elsewhere(key: str) -> bool:
+    """Whether another thread holds *key* in :func:`database_offline` (caller holds ``_live_lock``)."""
+    return _offline_paths.get(key, threading.get_ident()) != threading.get_ident()
+
+
+def _wait_while_offline(key: str) -> None:
+    """Block while :func:`_offline_elsewhere` (caller holds ``_live_lock``; the wait releases it, so other
+    databases keep opening and closing)."""
+    while _offline_elsewhere(key):
+        _offline_released.wait()
+
+
+def _acquire_slot_within(key: str, wait: float) -> None:
+    """Take ``_live_lock`` with *key* in service, or raise after ``wait`` seconds. It polls: a timed
+    ``Condition.wait`` takes the lock back without a limit, behind whoever does raw I/O under it by then."""
+    until = time.monotonic() + wait
+    while _live_lock.acquire(timeout=max(0.0, until - time.monotonic())):
+        if not _offline_elsewhere(key):
+            return
+        _live_lock.release()
+        if time.monotonic() >= until:
+            break
+        time.sleep(_OFFLINE_POLL_SECONDS)
+    raise sqlite3.OperationalError(f"database is locked: raw database I/O in this process outlasted {wait:g} s")
 
 
 @contextlib.contextmanager
 def _open_slot(key: str, wait: float | None):
     """``_live_lock`` for one tracked open of *key*, once no other thread holds that database offline.
     ``wait`` bounds both, the lock and the offline mark."""
-    until = None if wait is None else time.monotonic() + wait
-    if not _live_lock.acquire(timeout=-1 if wait is None else wait):
-        raise sqlite3.OperationalError(f"database is locked: raw database I/O in this process outlasted {wait:g} s")
+    if wait is None:
+        _live_lock.acquire()
+    else:
+        _acquire_slot_within(key, wait)
     try:
-        _wait_while_offline(key, until)
+        _wait_while_offline(key)
         yield
     finally:
         _live_lock.release()
