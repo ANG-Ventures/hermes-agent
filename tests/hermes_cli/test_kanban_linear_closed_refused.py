@@ -170,13 +170,17 @@ def test_a_comment_that_linear_rejected_keeps_the_card_pending(request):
     assert [c["body"] for c in fake.comments.values()] == ["a comment to send"]
 
 
+@pytest.mark.parametrize("newer", [False, True])   # newer than the refused body: the flush stops before it is ever tried
 @pytest.mark.usefixtures("board")
-def test_a_comment_the_send_filter_withholds_does_not_keep_the_card_pending():
+def test_a_comment_the_send_filter_withholds_does_not_keep_the_card_pending(newer):
     card = _card("sent", "plain")
     _sync(0)
-    _comment(card, BODY)
+    if not newer:
+        _comment(card, BODY)
     _edit(card, body=BODY)
     _set_status(card, "archived")
+    if newer:
+        _comment(card, BODY)
     for _ in range(2):
         out = _sync(0)
         assert _line(card, "its issue in Linear stays as last sent") in out and f"pending {card}" not in out
