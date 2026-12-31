@@ -4298,6 +4298,11 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     await _fail(runner, live, failure_reason(result), state, text, tried=result.get("action"))
 
 
+async def _state_off_loop() -> BoomerangWakeState:
+    """Building the state takes ``_LOCK``, which a slow board read can hold for minutes: never on the event loop."""
+    return await asyncio.to_thread(BoomerangWakeState)
+
+
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
                    disposition: Any, wake_text: str, home_sid: Optional[str], route: dict, path: str,
                    state: Optional[BoomerangWakeState] = None, key: Optional[str] = None,
@@ -4311,7 +4316,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
     ``queued_at`` its place in the wake queue."""
     if disposition.verdict != "auto":   # explicit equality ONLY (pass-3 RC-B)
         raise ValueError(f"not an auto disposition: {disposition.verdict!r}")
-    state = state or BoomerangWakeState()
+    state = state or await _state_off_loop()
     task_id = _field(task, "id")
     redispatch = key is not None
     key = key or claim_key(board, task_id, event_id)
@@ -4608,7 +4613,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     re-surface + ⚠️; a live child past ``max_minutes`` → cancel first (bounded, off the
     loop), late handoff dropped, then re-surface. At most once per entry. Returns the number
     of entries handled this pass."""
-    state = state or BoomerangWakeState()
+    state = state or await _state_off_loop()
     if not _row_mode(state) and not state.path.exists():
         return 0
     try:   # the one retry loop for undelivered handbacks (paced: t_827d5940 backoff)

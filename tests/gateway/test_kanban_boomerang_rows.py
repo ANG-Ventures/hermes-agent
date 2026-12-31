@@ -3,14 +3,17 @@
 import asyncio
 import json
 import sqlite3
+import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from gateway import kanban_boomerang_wake as bw, session_ask
+from gateway import kanban_boomerang_wake as bw, kanban_wake_rows, session_ask
 from gateway.kanban_watchers_notifier import claimant_id
-from hermes_cli import kanban_wakes as wakes
+from hermes_cli import kanban_coordinator as co, kanban_wakes as wakes
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
+from tests.hermes_cli import kanban_records_board as rec
 
 
 def entry(rig, eid=1, state='running'):
@@ -487,3 +490,48 @@ def test_a_lost_line_names_a_later_open_wake(request):
     assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == '; a later wake for this card has started'
     state.update_claim(later['key'], state='terminal', outcome='dropped')
     assert bw.wake_queue._later_wake(state, {'claim_key': mine['key']}) == ''
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_the_board_calls_of_one_hold_share_one_deadline(rig, monkeypatch, mode):
+    """t_5d874120: a home that answers each call slowly held the state lock for 600 s times the number of calls."""
+    e = entry(rig)
+    rec.switch(rig.home, owed_wakes='off')
+    assert bw.BoomerangWakeState().claim(e['key'], e)
+    rec.switch(rig.home, owed_wakes=mode)
+    clock, cost, limits = [1000.0], [250.0], []
+
+    def home(_pointer, _verb, payload, *, capture, timeout):
+        limits.append(timeout)
+        clock[0] += min(cost[0], timeout)
+        if cost[0] > timeout:
+            raise subprocess.TimeoutExpired('ssh', timeout)
+        with monkeypatch.context() as m:
+            m.setattr(co, 'away', lambda: None)
+            answer = wakes.gateway_op(**json.loads(json.dumps(payload['kwargs'])))
+        return subprocess.CompletedProcess([], 0, json.dumps(answer), '')
+
+    fake = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(co, 'time', fake)
+    monkeypatch.setattr(kanban_wake_rows, 'time', fake)
+    monkeypatch.setattr(co, 'away', lambda: co.Pointer(state=co.AWAY, home='b-host', ssh='b'))
+    monkeypatch.setattr(co, '_send', home)
+    state = bw.BoomerangWakeState()
+    if mode == 'on':
+        with pytest.raises(co.KanbanBoardAway):
+            state.update_claim(e['key'], reason='slow')
+    else:   # the files are the queue: the write lands, only its comparison is cut
+        assert state.update_claim(e['key'], reason='slow')['reason'] == 'slow'
+    assert limits == [600.0, 350.0, 100.0]
+    assert clock[0] == 1000.0 + co.CALL_S
+
+    cost[0], limits[:] = 1.0, []
+    assert state.update_claim(e['key'], reason='fast')['reason'] == 'fast'
+    assert limits[0] == co.CALL_S   # the next hold has its own
+
+
+def test_no_call_is_sent_once_the_time_is_used_up(monkeypatch):
+    monkeypatch.setattr(co, '_send', lambda *_a, **_k: pytest.fail('sent'))
+    away = co.Pointer(state=co.AWAY, home='b-host', ssh='b')
+    with co.answer_by(time.monotonic() - 1), pytest.raises(co.KanbanBoardAway, match='was not sent'):
+        co.at_home('gateway-wakes', away, action='boom_read')
