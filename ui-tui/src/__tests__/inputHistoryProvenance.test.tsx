@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -123,7 +123,7 @@ function mount({ canonical = false, line = false, rpc = () => undefined, suggest
     ) : <Text>composer</Text>
   }
 
-  const instance = renderSync(<Harness />, { patchConsole: false, stdin: stdin as any, stdout: stdout as any })
+  const instance = renderSync(<Harness />, { exitOnCtrlC: false, patchConsole: false, stdin: stdin as any, stdout: stdout as any })
   unmount = () => instance.unmount()
 
   const sent = (method: string) => request.mock.calls.filter(([name]) => name === method).map(([, params]) => params)
@@ -606,7 +606,7 @@ it('an image attached to a recalled entry goes with it, and the draft keeps its 
   expect(h.detached()).toEqual(['/tmp/2.png'])
 })
 
-it('a chip on a `\\`+Enter line stays live while history is browsed, and an edited entry drops the image set aside', async () => {
+it('a chip on a `\\`+Enter line stays live, as ↑ does not browse then, and an edited entry drops the image set aside', async () => {
   const h = mount(attachPng)
 
   await h.type('older')
@@ -616,6 +616,7 @@ it('a chip on a `\\`+Enter line stays live while history is browsed, and an edit
   await h.type(`${h.shown}\\`)
   await h.enter()
   await h.key(UP)
+  expect(h.shown).toBe('')
   expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
   h.composer.actions.clearIn()
   await settle()
@@ -697,6 +698,73 @@ it('an image attached to both the draft and the recalled entry stays attached fo
   await settle()
   await h.key(DOWN)
 
+  expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
+  expect(h.detached()).toEqual([])
+})
+
+it('undo in a selected typed row makes the row data when it brings an opened paste back', async () => {
+  const h = mount({ line: true })
+
+  await h.paste(PASTE)
+  h.composer.actions.enqueue(PASTE, h.shown, undefined, undefined, typedInput([...h.composer.refs.tokensRef.current]))
+  h.composer.actions.clearIn()
+  h.composer.actions.setQueueEdit(0)
+  h.composer.actions.setInput(h.composer.actions.queueDraft(0))
+  await settle()
+  h.composer.actions.togglePaste(1)
+  await settle()
+
+  while (h.shown) {
+    await h.key(CLEAR_LINE)
+    await h.key('\x7f')
+  }
+
+  expect(h.composer.refs.queueEditRef.current).toBe(0)
+
+  while (h.shown !== PASTE) {
+    const before = h.shown
+    await h.key(UNDO)
+    expect(h.shown).not.toBe(before)
+  }
+
+  await h.key('\r')
+  expect(h.commands()).toEqual([])
+  expect(h.prompts()).toEqual([PASTE])
+})
+
+it('Ctrl+C on a recalled entry detaches the image of the draft it set aside', async () => {
+  const h = mount(attachPng)
+
+  await h.type('older')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  await h.key(UP)
+  expect(h.shown).toBe('older')
+  await h.key('\x03')
+
+  expect(h.shown).toBe('')
+  expect(h.detached()).toEqual(['/tmp/a.png'])
+})
+
+it('a recalled entry that could not be saved is not sent, and ↓ still brings the draft back with its image', async () => {
+  const h = mount(attachPng)
+
+  await h.type('older')
+  await h.enter()
+  await h.composer.actions.attachImagePath('/tmp/a.png')
+  await settle()
+  const draft = h.shown
+  await h.key(UP)
+  rmSync(join(home, 'tui-pending-inputs'), { force: true, recursive: true })
+  writeFileSync(join(home, 'tui-pending-inputs'), '')
+  await h.enter()
+  expect(h.sys).toHaveBeenCalledWith(expect.stringContaining('draft kept'))
+  expect(h.prompts()).toEqual(['older'])
+  expect(h.shown).toBe('older')
+
+  await h.key(DOWN)
+  expect(h.shown).toBe(draft)
   expect(h.composer.refs.tokensRef.current).toMatchObject([{ path: '/tmp/a.png' }])
   expect(h.detached()).toEqual([])
 })

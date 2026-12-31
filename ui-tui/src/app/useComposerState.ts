@@ -15,7 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PasteEvent } from '../components/textInput.js'
 import { droppedTokens, expandTokens, imageAttachments, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
 import { historyEntry, recalledEntry } from '../domain/historyEntry.js'
-import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, shiftSpan, tokenChips } from '../domain/pasteExpand.js'
+import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, shiftSpan } from '../domain/pasteExpand.js'
 import { useCompletion } from '../hooks/useCompletion.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
 import { typedChips, typedInput, useQueue } from '../hooks/useQueue.js'
@@ -295,23 +295,6 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setHistoryIdx(null)
   }, [setHistoryIdx])
 
-  const clearIn = useCallback(() => {
-    // Replacing the line's text from here ends its undo history; an empty line keeps it.
-    if (inputRef.current) {
-      erasedUntyped.current = false
-    }
-
-    rowDraft.current = null
-    draftLife.current++
-    draftEpoch.current++
-    setPasteSpan(null)
-    setInput('')
-    setInputBuf([])
-    setComposerTokens([])
-    selectRow(null)
-    leaveHistory()
-  }, [leaveHistory, setComposerTokens, setInput, setInputBuf, setPasteSpan, selectRow])
-
   /**
    * Fold the expanded paste back into a chip; its payload is the text as
    * edited. A span that can't fold (another chip landed inside it) leaves its
@@ -404,6 +387,24 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     }
   }, [dropTokens, leaveHistory])
 
+  const clearIn = useCallback(() => {
+    // Replacing the line's text from here ends its undo history; an empty line keeps it.
+    if (inputRef.current) {
+      erasedUntyped.current = false
+    }
+
+    // Before the chips go: an image the cleared draft was sent with stays attached.
+    dropSetAside()
+    rowDraft.current = null
+    draftLife.current++
+    draftEpoch.current++
+    setPasteSpan(null)
+    setInput('')
+    setInputBuf([])
+    setComposerTokens([])
+    selectRow(null)
+  }, [dropSetAside, setComposerTokens, setInput, setInputBuf, setPasteSpan, selectRow])
+
   /**
    * Deleting an `[[ Image N ]]` token IS how you unattach the image — there is
    * no separate control. Reconcile on every edit so the gateway's
@@ -422,7 +423,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       }
 
       if (undone && value && erasedUntyped.current) {
-        rowDraft.current ??= dataDraft()
+        rowDraft.current = { ...(rowDraft.current ?? dataDraft()), data: true }
       }
 
       // An edited entry is the draft now.
@@ -502,28 +503,22 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       const folded = collapsePaste(draft)
       const typed = !isRowData(draft)
       remember(historyEntry(folded, tokensRef.current, typed))
-      // Before the send: the gateway gives a prompt every image still attached.
-      dropSetAside()
     },
-    [collapsePaste, dropSetAside, isRowData, remember]
+    [collapsePaste, isRowData, remember]
   )
 
-  /** Show history entry `index`, or with null the draft that was there before; each brings its own chips and mark. */
+  /**
+   * Show history entry `index`, or with null the draft that was there before; each brings its own chips and mark.
+   * The draft is one line: ↑ and ↓ do not browse while `\`+Enter lines are buffered.
+   */
   const recallHistory = useCallback(
     (index: null | number) => {
-      // The tokens of the line being edited; a chip on a buffered `\`+Enter line stays, as its line does.
-      const lineTokens = () => {
-        const buffered = tokenChips(inputBufRef.current.join('\n'), tokensRef.current).map(chip => chip.token)
-
-        return tokensRef.current.filter(token => !buffered.includes(token))
-      }
-
       if (index === null) {
         if (browse.current) {
           const { draft } = browse.current
           setPasteSpan(null)
           rowDraft.current = draft.row
-          dropTokens(lineTokens())
+          dropTokens(tokensRef.current)
           leaveHistory()
           setComposerTokens(prev => [...prev, ...draft.tokens])
           setInput(draft.text)
@@ -543,13 +538,13 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       const draft = browse.current?.draft ?? {
         text: collapsePaste(),
         row: rowDraft.current?.left ? null : rowDraft.current,
-        tokens: lineTokens()
+        tokens: tokensRef.current
       }
 
       if (browse.current) {
-        dropTokens(lineTokens())
+        dropTokens(tokensRef.current)
       } else {
-        setComposerTokens(prev => prev.filter(token => !draft.tokens.includes(token)))
+        setComposerTokens([])
       }
 
       const { chips, display } = recalledEntry(entry, tokensRef.current)
