@@ -405,6 +405,17 @@ def _fsync_dir(directory: Path) -> None:
         os.close(descriptor)
 
 
+def trash_name(trash: Path, name: str, suffix: str = "") -> Path:
+    """A name in ``trash`` for the file called ``name`` that nothing there has: the time in nanoseconds, counted on
+    while a clock that repeats gives one that is taken (a rename onto it would write over that file, which may hold
+    the only copy of its turns). The caller holds what keeps another process from setting a file aside meanwhile
+    (the home file's write lock, or the home's maintenance reservation)."""
+    stamp = time.time_ns()
+    while look(target := trash / f"{name}.{stamp}{suffix}") is not None:
+        stamp += 1
+    return target
+
+
 def to_trash(path: Path, *, suffix: str = "") -> Path:
     """Rename a file, with its WAL and shared memory, into ``sessions/.trash/``. The registry row was changed first,
     but for the file a release keeps (``session_move.release``).
@@ -414,7 +425,7 @@ def to_trash(path: Path, *, suffix: str = "") -> Path:
     trash = path.parent.parent / ".trash"
     if not made(trash):
         raise SessionFileRefused("unprepared", f"{trash} is not there, so {path} was not moved: run `hermes sessions prepare`")
-    target = trash / f"{path.name}.{time.time_ns()}{suffix}"
+    target = trash_name(trash, path.name, suffix)
     for side in ("", "-wal", "-shm"):
         with suppress(FileNotFoundError):
             os.rename(f"{path}{side}", f"{target}{side}")
