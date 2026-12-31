@@ -26,7 +26,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, MutableMapping, Optional
+from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional
 
 from session_rules import turns
 from session_rules.turns import ORIGIN
@@ -44,10 +44,18 @@ ORIGINS = (
     "review",        # background review prompt
 )
 HUMAN = frozenset({"human", "steer"})
+# A session's own request, whoever wrote it: an API client's turn, a child run's instruction, a cron job's prompt. The
+# stamp does not say whether such a row opens a task (a client also sends handoffs back, a cron report is ``cron`` too),
+# so every reader answers for it as for a row without a stamp.
+REQUESTS = frozenset({"client", "branch_task", "cron"})
+_A_PERSONS = HUMAN | {"client"}
+_MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
 # ``display_metadata`` key of a row the host joined from several: ``[[origin or None, uid or None, length], ...]`` in text
-# order, the texts joined by a blank line (the layout of ``turns.MERGED_TURN_SPANS``, plus the origin).
+# order, the texts joined by a blank line (the layout of ``turns.MERGED_TURN_SPANS``, plus the origin). A part joined to
+# the one before it by another number of line feeds (0 or 1) has that number as its fourth entry.
 ORIGIN_SPANS = "origin_spans"
+JOIN = 2
 
 # Exact texts and openings of harness rows stored without an origin. The first match wins, so a narrower opening
 # precedes a wider one. These are the entries of the wording lists in ``session_rules.turns``,
@@ -121,27 +129,178 @@ def legacy_origin(msg: Any) -> Optional[str]:
     return next((origin for opening, origin in _LEGACY_OPENINGS if text.startswith(opening)), None)
 
 
+class Part(NamedTuple):
+    """One part of a joined text. ``gap``: the line feeds between it and the part before it."""
+
+    origin: Optional[str]
+    uid: Optional[str]
+    text: str
+    gap: int = JOIN
+
+
+def join_parts(parts: Iterable[Part]) -> str:
+    """The text *parts* tile."""
+    return "".join(("\n" * part.gap if i else "") + part.text for i, part in enumerate(parts))
+
+
+def span_list(parts: Iterable[Part]) -> list[list]:
+    """The ``ORIGIN_SPANS`` value of *parts*."""
+    return [[part.origin, part.uid, len(part.text), *([part.gap] if i and part.gap != JOIN else ())]
+            for i, part in enumerate(parts)]
+
+
+def fit_parts(content: Any, parts: Iterable[Part]) -> Optional[list[Part]]:
+    """*parts* as they stand in *content*, in order and with one or two line feeds (or their own gap) between them. What
+    the host wrote around them is a part of unknown origin. A part is found by its whole text (a join may have stripped
+    it), never by what it looks like; ``None`` when they are not all there or the first could start in two places."""
+    wanted = [part for part in parts if part.text.strip()]
+    if not isinstance(content, str) or not wanted:
+        return None
+    first = wanted[0].text.strip()
+    starts = [0] if content.startswith((first, wanted[0].text)) else []
+    if content.count(first) == 1:
+        starts.append(content.index(first))
+    for start in starts:
+        # Where the parts so far can end -> how they fit there, best form first. A part's own trailing line feed can be
+        # the one that joins the next part, so the first form that matches is not always the one that fits.
+        ends: dict[int, tuple[Part, ...]] = {start: ()}
+        for part in wanted:
+            reached: dict[int, tuple[Part, ...]] = {}
+            for end, fit in ends.items():
+                for form in dict.fromkeys((part.text, part.text.strip())):
+                    for gap in dict.fromkeys((part.gap, 1, JOIN)) if fit else (0,):
+                        if content.startswith("\n" * gap + form, end):
+                            reached.setdefault(end + gap + len(form), (*fit, part._replace(text=form, gap=gap if fit else JOIN)))
+            ends = reached
+        if not ends or (start == 0 and len(content) not in ends and content.count(first) != 1):
+            continue
+        end = len(content) if len(content) in ends else next(iter(ends))
+        out = list(ends[end])
+        if start:
+            out = [Part(None, None, content[:start]), out[0]._replace(gap=0), *out[1:]]
+        return [*out, Part(None, None, content[end:], 0)] if end < len(content) else out
+    return None
+
+
 def spans_of(msg: Any) -> Optional[list[tuple[Optional[str], Optional[str], int]]]:
     """``(origin, uid, length)`` of each part of a joined row, in text order, or ``None`` when the row records no
     layout or one that does not tile its text."""
+    parts = parts_of(msg)
+    return None if parts is None else [(part.origin, part.uid, len(part.text)) for part in parts]
+
+
+def parts_of(msg: Any) -> Optional[list[Part]]:
+    """The parts ``spans_of`` measures."""
     metadata = msg.get("display_metadata") if isinstance(msg, Mapping) else None
     spans = metadata.get(ORIGIN_SPANS) if isinstance(metadata, Mapping) else None
     content = msg.get("content") if isinstance(msg, Mapping) else None
     if not (isinstance(content, str) and isinstance(spans, list) and spans):
         return None
-    out: list[tuple[Optional[str], Optional[str], int]] = []
+    out: list[Part] = []
     end = 0
     for span in spans:
-        if not (isinstance(span, (list, tuple)) and len(span) == 3 and (span[1] is None or isinstance(span[1], str))
+        if not (isinstance(span, (list, tuple)) and len(span) in (3, 4) and (span[1] is None or isinstance(span[1], str))
                 and type(span[2]) is int and span[2] >= 0):
             return None
+        gap = span[3] if len(span) == 4 and out else JOIN
+        if type(gap) is not int or not 0 <= gap <= JOIN:
+            return None
         if out:
-            if content[end:end + 2] != "\n\n":
+            if content[end:end + gap] != "\n" * gap:
                 return None
-            end += 2
+            end += gap
+        out.append(Part(known_origin(span[0]), span[1], content[end:end + span[2]], gap))
         end += span[2]
-        out.append((known_origin(span[0]), span[1], span[2]))
     return out if end == len(content) else None
+
+
+def _picked(parts: list[Part], keep: Callable[[Part], bool]) -> tuple[Part, ...]:
+    """The parts of a text that *keep* takes: neighbours keep the line feeds between them, others get a blank line
+    (text the host wrote around a part brings its own line feeds, which are not added to it)."""
+    out, last = [], None
+    for i, part in enumerate(parts):
+        if keep(part):
+            out.append(part if last == i - 1 else part._replace(
+                gap=JOIN, text=part.text.lstrip("\n") if part.gap == 0 else part.text))
+            last = i
+    return tuple(out)
+
+
+def request_parts(parts: list[Part]) -> tuple[Part, ...]:
+    """The request in a joined text: what may be a person's, and the session's own unless a person's is known. Text of
+    unknown origin can be what the host wrote around that request, so it never replaces it."""
+    known = any(part.origin in _A_PERSONS for part in parts)
+    return _picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS or (not known and part.origin in REQUESTS))
+
+
+def _carrier_parts(row: Any) -> Optional[list[Part]]:
+    """The parts of a legacy summary row that also holds a live request, split where ``turns._split_turn`` splits it.
+    Text behind the summary's end marker is of unknown origin: a request sends context there."""
+    text = row.get("content")
+    if not isinstance(text, str) or not turns._legacy_summary(row) or turns._split_turn(row)[1] is None:
+        return None
+    marker = turns._SUMMARY_END_MARKER
+    before, delimiter, rest = text.partition(turns._MERGED_SUMMARY_DELIMITER)
+    pieces: list[tuple[Optional[str], str]] = []
+    if delimiter:  # the request, then the summary
+        header = turns._MERGED_PRIOR_CONTEXT_HEADER
+        if before.lstrip().startswith(header):
+            cut = before.index(header) + len(header)
+            pieces.append(("context_note", before[:cut]))
+            before = before[cut:]
+        pieces += [(None, before), ("context_note", delimiter)]
+        text = rest
+    summary, end, behind = text.partition(marker)
+    pieces += [("summary", summary + end), (None, behind)]
+    out: list[Part] = []
+    feeds = 0  # at the end of the piece before
+    for origin, piece in pieces:
+        body = piece.strip("\n")
+        if body:
+            gap = feeds + len(piece) - len(piece.lstrip("\n"))
+            extra = max(gap - JOIN, 0) if out else gap
+            out.append(Part(origin, None, "\n" * extra + body, gap - extra if out else JOIN))
+            feeds = 0
+        feeds += len(piece) - len(piece.rstrip("\n")) if body else len(piece)
+    if feeds:
+        out[-1] = out[-1]._replace(text=out[-1].text + "\n" * feeds)
+    return out
+
+
+def author_parts(row: Any) -> Optional[list[Part]]:
+    """Who wrote *row*, as parts of a text it is folded into; ``None`` when that cannot be told."""
+    content = row.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    if parts := parts_of(row):
+        return parts
+    if parts := _carrier_parts(row):
+        return parts
+    if (ORIGIN_SPANS in (row.get("display_metadata") or {}) or turns.MERGED_TURN_PREFIX in row
+            or turns.uid_list(row.get(turns.ABSORBED_MESSAGE_UIDS))):
+        return None
+    if turns._legacy_summary(row):
+        return [Part("summary", None, content)]
+    return [Part(known_origin(row.get(ORIGIN)), None, content)]
+
+
+def wire_parts(row: Any, wire: Any) -> Optional[list[Part]]:
+    """``author_parts`` of the text a request sends for *row*, which may add context to the stored text; ``None`` when
+    they cannot be placed in it. A session's own request (``REQUESTS``) has no origin here: beside a person's row in one
+    request it stays a request, as it does alone. What is around the parts belongs to the request, if there is one."""
+    parts = author_parts(row)
+    if not parts or not isinstance(wire, str) or not wire:
+        return None
+    asks = any(part.origin in _MAY_BE_A_PERSONS | REQUESTS for part in parts)
+    if not any(part.origin in _A_PERSONS for part in parts):
+        parts = [part._replace(origin=None) if part.origin in REQUESTS else part for part in parts]
+    if len(parts) == 1:
+        return [parts[0]._replace(text=wire)]
+    if join_parts(parts) == wire:
+        return parts
+    if found := fit_parts(wire, parts):
+        return found if asks else [part._replace(origin=part.origin or "context_note") for part in found]
+    return None if asks else [Part(parts[0].origin, None, wire)]
 
 
 def is_human(msg: Any) -> bool:
@@ -158,7 +317,10 @@ def is_human(msg: Any) -> bool:
 # Application entry points supply a resolver, never a mode captured from the first profile.
 _mode: Callable[..., str] | None = None
 _batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
+_batch_facts: ContextVar[dict | None] = ContextVar("message_origin_facts", default=None)
+# Mismatches already logged. A long-lived process in ``shadow`` adds one per differing row, so it stops at the cap.
 _seen: set[tuple] = set()
+SEEN_MAX = 20_000
 _lock = threading.Lock()
 
 
@@ -169,14 +331,16 @@ def bind_reader(mode: Callable[..., str]) -> None:
 
 @contextmanager
 def reader_batch(home=None):
-    """Read the switch once for one synchronous pass over many rows: a lookup per row costs more than the row's own
-    work. *home* is the profile whose rows these are; ``None`` keeps the enclosing pass's, else the active one. Also a
-    decorator."""
+    """Read the switch once for one synchronous pass over many rows, and each row's stamp once in it: a lookup per row
+    costs more than the row's own work. *home* is the profile whose rows these are; ``None`` keeps the enclosing pass's,
+    else the active one. Also a decorator."""
     mode = _batch_mode.get() if home is None else None
     token = _batch_mode.set(mode or (_mode("message_origin", home) if _mode else "off"))
+    facts = _batch_facts.set({})
     try:
         yield
     finally:
+        _batch_facts.reset(facts)
         _batch_mode.reset(token)
 
 
@@ -187,6 +351,7 @@ class Authorship:
     content: Any
     summary: Any
     kinds: frozenset
+    parts: tuple[Part, ...] = ()  # of a row with a layout: the ones ``content`` joins
 
     def choose(self, msg, reader, old, new):
         if self.mode == "on":
@@ -195,8 +360,11 @@ class Authorship:
             uid = msg.get("message_uid") or msg.get("id") or msg.get("_row_id") or id(msg)
             key = (reader, str(msg.get("session_id", "")), str(uid))
             with _lock:
-                if key not in _seen:
+                if key not in _seen and len(_seen) < SEEN_MAX:
                     _seen.add(key)
+                    if len(_seen) == SEEN_MAX:
+                        logging.getLogger(__name__).warning(
+                            "record_mismatch name=message_origin: %d logged, no more until a restart", SEEN_MAX)
                     logging.getLogger(__name__).warning(
                         "record_mismatch name=message_origin reader=%s session=%s id=%s old=%s new=%s",
                         *key, old, new)
@@ -210,36 +378,43 @@ def reader(msg: Any) -> Authorship | None:
     mode = _batch_mode.get()
     if mode == "off":
         return None
+    cache = _batch_facts.get()
+    if cache is None:
+        return _read(msg, mode)
+    # The row is kept with its answer, so its id stays its own; a caller that rewrote it in place is read again.
+    state = (msg, msg.get("content"), msg.get(ORIGIN), msg.get("display_metadata"), msg.get("display_kind"))
+    held = cache.get(id(msg))
+    if held is None or any(a is not b for a, b in zip(held[0], state)):
+        held = cache[id(msg)] = (state, _read(msg, mode))
+    return held[1]
+
+
+def _read(msg: dict, mode: str | None) -> Authorship | None:
     metadata = msg.get("display_metadata")
     layout = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata
     stored = known_origin(msg.get(ORIGIN))
     content = msg.get("content")
     joined = (layout or turns.MERGED_TURN_PREFIX in msg or turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS))
-              or (stored in (None, "summary") and isinstance(content, str)
+              or (stored in (None, "summary", "human") and isinstance(content, str)
                   and (turns._SUMMARY_END_MARKER in content or turns._MERGED_SUMMARY_DELIMITER in content)
                   and turns._legacy_summary(msg)))
     if not joined and stored is None:
         return None
     if mode is None:
-        mode = _mode("message_origin")
+        mode = _mode("message_origin") if _mode else "off"
     if mode not in ("on", "shadow"):
         return None
-    if spans := spans_of(msg):
-        live, summary, start = [], [], 0
-        for kind, _, length in spans:
-            part = content[start:start + length]
-            if kind is None or kind in HUMAN:
-                live.append(part)
-            elif kind == "summary":
-                summary.append(part)
-            start += length + 2
-        return Authorship(mode, is_human(msg), "\n\n".join(live), "\n\n".join(summary) if summary else None,
-                          frozenset(kind for kind, _, _ in spans))
+    if parts := parts_of(msg):
+        live = request_parts(parts)
+        summary = _picked(parts, lambda part: part.origin == "summary")
+        return Authorship(mode, bool(live), join_parts(live), join_parts(summary) if summary else None,
+                          frozenset(part.origin for part in parts), live)
     if joined:
         # A stale stamp can describe only the first part. Recover a framed request by wording.
         handoff, live = turns._split_turn(msg)
         if live is None:
-            if stored == "summary" and not layout and handoff is not None:
+            # An ask the split leaves out (a refused one) is still in the row: only a bare handoff is no request.
+            if stored == "summary" and not layout and handoff is not None and turns._legacy_strip(msg) is None:
                 return Authorship(mode, False, content, content, frozenset({"summary"}))
             return None
         if handoff is None:
@@ -248,8 +423,28 @@ def reader(msg: Any) -> Authorship | None:
                 return None
             return Authorship(mode, True, rest, None, frozenset({None}))
         return Authorship(mode, True, live["content"], handoff["content"], frozenset({"summary", None}))
+    # ``human`` was the default for every gateway event nobody flagged until t_724da288: a row stored then may hold a
+    # harness text, so its wording decides.
+    if stored in REQUESTS or (stored == "human" and legacy_origin(msg) is not None):
+        return None
     kind = origin_of(msg)
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
+
+
+def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
+    """*view* is a row that lost its summary: say who wrote what is left, and drop the layout of the whole."""
+    origins = {part.origin for part in facts.parts}
+    metadata = {k: v for k, v in (view.get("display_metadata") or {}).items() if k != ORIGIN_SPANS}
+    view.pop(ORIGIN, None)
+    if len(origins) == 1 and None not in origins:
+        view[ORIGIN] = origins.pop()
+    elif len(origins) > 1 and join_parts(facts.parts) == view.get("content"):
+        metadata[ORIGIN_SPANS] = span_list(facts.parts)
+    if metadata:
+        view["display_metadata"] = metadata
+    else:
+        view.pop("display_metadata", None)
+    return view
 
 
 def human_answer(msg, name, old):

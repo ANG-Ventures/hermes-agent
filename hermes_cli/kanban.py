@@ -3493,7 +3493,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
             return _err(f"cannot claim {args.task_id}: status={existing.status} lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
-    print(f"Claimed {task.id}\nWorkspace: {workspace}")
+    print(f"Claimed {task.id}\nWorkspace: {workspace}\nRun: {task.current_run_id}")
     return 0
 
 
@@ -4410,7 +4410,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 and wake_at is not None
             )
             from hermes_cli.kanban_lifecycle_guards import has_event_gate
-            if wake_at is None and not (current and has_event_gate(current.body)):
+            if wake_at is None and not (current and has_event_gate(current.body, conn, tid)):
                 failed.append(tid)
                 print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
                 continue
@@ -4484,7 +4484,7 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
             if reason:
                 _run_id, _sess_ref = safe_comment_provenance(tid)
                 comment = (author, f"UNBLOCK: {reason}", _run_id, _sess_ref)
-            expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "start_beside")}
+            expect = {k: getattr(args, k, None) for k in ("expect_block_event", "expect_last_comment", "expect_waits", "start_beside")}
             if not kb.SqliteRecordStore(conn).unblock_task(tid, comment=comment, **expect):
                 failed.append(tid)
                 why = ("blocking state changed since the caller read it, or its block does not ask about that run"

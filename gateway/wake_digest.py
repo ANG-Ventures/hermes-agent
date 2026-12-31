@@ -77,6 +77,13 @@ def line_text(event: Any) -> str:
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
 
 
+def join_reads(kept: str, read: str) -> str:
+    """The children's reads a waiting wake carries, with *read*: each once, none dropped."""
+    if not read or read in kept:
+        return kept
+    return f"{kept}\n\n{read}" if kept else read
+
+
 def merge_card_line(cards: dict, card: str, line: dict) -> None:
     """Fold another digest's *line* for *card* into *cards*. ``full`` is a child's read, the only full copy: the
     merge never drops or replaces one (Prism 4fbb1ac36284)."""

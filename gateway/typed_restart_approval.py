@@ -9,12 +9,14 @@ A slash command has no message. On the gateway's own Discord connection its even
 it cannot come twice: Discord sends an interaction once per gateway session, discord.py resumes a session after the last
 event it received and only inside one process, and the adapter's history sweeps take typed messages only. A Discord
 holder does give an unacknowledged command again, so it names each by its interaction id, which is recorded here.
-Slack's slash commands and the messages of Signal and SimpleX have no id here either, and are not recorded.
+Slack's slash commands and the messages of Signal and SimpleX have no message id either; their adapters name each by
+its ``delivery_id``.
 """
 
 import asyncio
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -43,7 +45,8 @@ def _read(path: Path) -> dict[str, dict[str, Any]]:
     except FileNotFoundError:
         return {}
     if not isinstance(used, dict) or not all(
-            isinstance(use, dict) and type(use.get("at")) in (int, float) for use in used.values()):
+            isinstance(use, dict) and type(use.get("at")) in (int, float) and 0 <= use["at"] <= sys.float_info.max
+            for use in used.values()):
         raise ValueError(f"{path} is JSON, but not a record of uses")
     return used
 
@@ -68,12 +71,12 @@ def named_restart(session_key: str, args: Sequence[str]) -> Optional[str]:
     return next((rid for rid in _restart_ids(session_key) if rid in args), None)
 
 
-def _message_key(event: Any) -> str:
+def _message_key(event: Any, message: str) -> str:
     """The message as the platform numbers it, per receiving bot and chat. Never the session: a redelivered message
     can be routed to another one (a topic-mode DM goes to the newest topic)."""
     source, identity = event.source, identity_of(event.source)
     bot = identity.transport_profile if identity is not None else source.profile
-    return json.dumps([source.platform.value, bot, source.chat_id, event.message_id])
+    return json.dumps([source.platform.value, bot, source.chat_id, message])
 
 
 async def refusal(runner: Any, event: Any, session_key: str, request_ids: list[str], args: list[str]) -> Optional[str]:
@@ -83,17 +86,18 @@ async def refusal(runner: Any, event: Any, session_key: str, request_ids: list[s
     restart = [rid for rid in _restart_ids(session_key) if rid in request_ids]
     if restart and any(arg != "all" and arg not in APPROVE_CHOICE_BY_ARG and arg not in restart for arg in args):
         return t("gateway.approve.restart_other_target")
-    if not event.message_id:
+    message = event.message_id or event.delivery_id
+    if not message:
         return None  # not recorded: see the module docstring
     answered = {"session": session_key, "requests": request_ids,
                 "generation": runner._current_session_run_generation(session_key)}
     path = _hermes_home / "gateway" / "used_approvals.json"
     try:
-        earlier = await asyncio.to_thread(_first_use, path, _message_key(event), answered)
+        earlier = await asyncio.to_thread(_first_use, path, _message_key(event, message), answered)
     except (OSError, ValueError):
         logger.warning("Could not record the use of an /approve message in %s", path, exc_info=True)
         return t("gateway.approve.restart_unrecorded") if restart else None
     if earlier is None or not restart:
         return None
-    logger.warning("PHASE=gateway_restart_replay_refused message=%s first=%s now=%s", event.message_id, earlier, answered)
+    logger.warning("PHASE=gateway_restart_replay_refused message=%s first=%s now=%s", message, earlier, answered)
     return t("gateway.approve.restart_already_used")

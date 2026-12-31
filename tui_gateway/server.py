@@ -2923,7 +2923,7 @@ def _compute_host_turn_frame(
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
         **({"display_kind": display_kind} if display_kind else {}), "history": history,
-        **({"display_metadata": display_metadata} if display_metadata else {}),
+        **({"display_metadata": display_metadata} if display_metadata else {}), **_host_prompt_field(session, text, queued=queued_prompt_generation is not None),  # ty: ignore[unresolved-reference]  # server globals
         "history_version": history_version, "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.
@@ -3083,7 +3083,9 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     if (text_only and not turn_author and not goal_resume and not _has_reply_target(display_metadata)
             and text.strip() == _ac_inflight_original(session) != ""):
         return None
-    queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
+    # Who wrote it, read now: the submit uses up what a command noted about the text. A notice or a bot is no person.
+    origin = None if automatic or turn_author else _submitted_origin(session, text, None)  # ty: ignore[unresolved-reference]  # server globals
+    queued = {"text": text, "transport": transport, **({"_origin": origin} if origin else {}), **({"image_paths": image_paths} if image_paths else {}),
               **({"_automatic": True} if automatic else {}),
               **({"goal_resume": goal_resume} if goal_resume else {}),
               **({"turn_author": turn_author} if turn_author else {}),
@@ -3092,7 +3094,7 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and not display_metadata
             and not goal_resume and not existing.get("goal_resume")
-            and bool(existing.get("_automatic")) == automatic
+            and bool(existing.get("_automatic")) == automatic and existing.get("_origin") == origin
             and not existing.get("_queued_display_metadata")
             and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
@@ -3163,6 +3165,9 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     kinds = {e.get("_queued_display_kind") for e in batch}
     display_kind = kinds.pop() if len(kinds) == 1 else None
     kwargs: dict = {"queued_prompt_generation": queue_generation}
+    origins = {e.get("_origin") for e in batch}
+    origin = origins.pop() if len(origins) == 1 and notes is None else None
+    session["_queued_origin"] = origin
     # Mixed batches keep every item in the model input, but only user text can answer a paused goal.
     kwargs["goal_reply"] = tuple(part for e in batch for part in e.get("_goal_replies", ()))
     if image_paths := [p for e in batch for p in (e.get("image_paths") or [])]:
@@ -3178,7 +3183,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     # its own row write between the re-append and the deactivation.
     with session["history_lock"]:
         dispatch_row = _replace_batch_user_rows(session, batch, text, display_kind,
-                                                kwargs.get("display_metadata"))
+                                                kwargs.get("display_metadata"), origin)
         still_queued = (([session["queued_prompt"]] if session.get("queued_prompt") else [])
                         + list(session.get("queued_prompts") or []))
         for envelope in still_queued:

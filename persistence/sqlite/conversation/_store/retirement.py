@@ -193,12 +193,14 @@ def _mark_due(conn, key):
 def clear_messages(holder, session_id):
     """Delete every row of a session and zero its message and tool-call counters; no write guard applies. The words
     leave the search indexes as after a delete: a later one finds no row left to ask that for."""
+    from persistence.sqlite.conversation._store.deleted_rows import drop_rows_set_aside, set_rows_aside
     def _do(conn):
-        if conn.execute('DELETE FROM messages WHERE session_id = ?', (session_id,)).rowcount:
-            mark_index_scrub_due(conn)
+        aside = set_rows_aside(conn, session_id, cleared=True)
         conn.execute(_RESET_COUNTERS_SQL, (session_id,))
         _recompute_effective_last_active_for_session(conn, session_id)
-    holder._execute_write(_do)
+        return aside
+    if holder._execute_write(_do, foreign_keys=False):
+        drop_rows_set_aside(holder)
 
 
 def _in_files(conn, session_ids):

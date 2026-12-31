@@ -226,11 +226,16 @@ def test_concurrent_same_key_returns_one_published_session(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         owner = pool.submit(store.get_or_create_session, source)
         assert owner_started.wait(timeout=10)
+        key = store._generate_session_key(source)
+        flight, joined = store._inflight_sessions[key].event, threading.Event()
+        wait = flight.wait
+        flight.wait = lambda *args: (joined.set(), wait(*args))[1]
         follower = pool.submit(store.get_or_create_session, source)
+        overlapped = joined.wait(timeout=10)
         release_owner.set()
         entries = [owner.result(timeout=10), follower.result(timeout=10)]
 
-    key = store._generate_session_key(source)
+    assert overlapped, "the second call did not join the first one's flight"
     assert entries[0] is entries[1]
     assert entries[0].session_id == store._entries[key].session_id
     created_ids = {call.args[0].session_id for call in db.sessions.create.call_args_list}

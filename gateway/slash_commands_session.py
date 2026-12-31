@@ -20,6 +20,7 @@ from approval import preapproved
 from agent.prepared_compaction import hand_over
 from agent.session_activity import compaction_persists_session_activity
 from agent.turn_context import extract_api_content_sidecar
+from gateway import written
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
@@ -664,7 +665,8 @@ class GatewaySessionCommandsMixin:
 
         if owned:
             return (await self._retry_in_admission(
-                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None)) or ""
+                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None,
+                history[last_user_idx])) or ""
         if handoff is not None:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
@@ -690,7 +692,8 @@ class GatewaySessionCommandsMixin:
         from gateway.session_ingress_context import carry_callback
         turn = MessageEvent(
             text=last_user_msg, message_type=MessageType.TEXT, source=source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt)
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt,
+            _written=written.of_row(history[last_user_idx], last_user_msg))
         carry_callback(event, turn)
         return await self._handle_message(turn)
 
@@ -711,7 +714,7 @@ class GatewaySessionCommandsMixin:
         return authority if owner is not None and store is not None and store.scope == owner.scope else None
 
     async def _retry_in_admission(self, event, session_entry, authority, pinned, truncated, resend_text,
-                                  composite: bool) -> Optional[str]:
+                                  composite: bool, retried: Optional[dict] = None) -> Optional[str]:
         """Plan the rewrite, bind it to the re-send and let ``admit_native`` commit both in one write
         (``gateway.session_retry_admission``). A refusal leaves the transcript as it was; a
         transcript changed since the read refuses both."""
@@ -752,7 +755,8 @@ class GatewaySessionCommandsMixin:
         rewrite = retry_admission.RetryRewrite(store=store, rewrite=planned, source=event.source, on_commit=committed)
         turn = MessageEvent(
             text=resend_text, message_type=MessageType.TEXT, source=event.source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt)
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt,
+            _written=written.of_row(retried or {}, resend_text))
         carry_callback(event, turn)
         token = retry_admission.bind(rewrite)
         try:

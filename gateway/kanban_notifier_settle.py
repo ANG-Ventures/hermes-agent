@@ -15,10 +15,11 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
-from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, rewind_together, unwritten_settles
+from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, finish_wakes, rewind_together, unwritten_settles
+from gateway.wake import WakeRefused
 
 #: A put-back waits this long at most for others to share its write, plus the one delivery that runs then. Until it is
 #: written, a gateway that is killed leaves the claim open, as a try its batch has used up. So only a batch on its first
@@ -103,6 +104,40 @@ async def put_back(runner: Any, d: dict) -> None:
     claim = OpenClaim.parse(d["sub"].get("open_claim"))
     if claim and claim.tries > 1:
         await write_put_backs(runner)
+
+
+async def refund_wake(d: dict, refused: Exception) -> None:
+    """The chat is alive and did not take the wake: give its recorded claims back, no attempt counted."""
+    logger.info("kanban notifier: wake for %s not taken, kept: %s", d["sub"]["task_id"], refused)
+    held = d.get("held")
+    if held:
+        from hermes_cli import kanban_wakes
+        await asyncio.to_thread(kanban_wakes.gateway_op, "release", d.get("board"),
+                                refs=list(held.values()), unattempted=True)
+        held.clear()
+
+
+async def wake_beside_line(runner: Any, d: dict, push: Callable[[], Awaitable[None]], recorded: bool) -> bool:
+    """The wake of a batch whose line is posted, and stays so. False: the batch is put back for the wake alone (the
+    lines posted are in ``Unfinished``)."""
+    try:
+        await push()
+    except WakeRefused as refused:
+        await refund_wake(d, refused)
+        if not recorded:   # no record owes the wake: only the batch can bring it back
+            await put_back(runner, d)
+            return False
+        d["waiting"] = True
+    # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
+    except Exception as exc:  # health: allow BLE001 -- must not wedge the tick
+        if recorded:
+            # The passive delivery succeeded. Retry just the debt;
+            # do not rewind its line or count against the subscription.
+            await finish_wakes(d, "dead", {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES})
+            d["waiting"] = bool(d["held"]) or d.get("waiting")
+        await finish_wakes(d, "retry")
+        logger.warning("kanban notifier: wakeup injection failed for %s: %s", d["sub"]["task_id"], exc, exc_info=True)
+    return True
 
 
 async def write_put_backs(runner: Any) -> None:

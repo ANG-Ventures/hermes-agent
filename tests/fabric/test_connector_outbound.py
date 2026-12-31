@@ -35,6 +35,7 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay import register_relay_adapter
 from gateway.relay.auth import make_upgrade_token
+from gateway.relay.media import filename_from_header
 from gateway.relay.obligation_replay import wire_relay_obligation_replay
 from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 from gateway.session import SessionSource
@@ -342,6 +343,26 @@ async def test_an_upload_needs_the_hosts_secret_and_a_size_the_contract_allows(s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Résumé.mp4", "履歴書.mp4"])
+async def test_an_uploaded_file_keeps_its_name_in_any_script(name, held, host, tmp_path):
+    await _file(host, "send_video", name, folder=tmp_path)
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[(name, name.encode())]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["é" * 130 + ".pdf", "履" * 200 + ".pdf", "a." + "履" * 200],
+                         ids=["accented", "non-latin", "long-extension"])
+async def test_a_name_too_long_for_the_disk_is_still_shown_whole(name, held, host, tmp_path):
+    await _file(host, "send_document", "x.bin", folder=tmp_path, file_name=name)
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[(name, b"x.bin")]]
+
+
+def test_a_name_cut_for_the_disk_keeps_its_extension():
+    kept = filename_from_header("履" * 200 + ".pdf")
+    assert kept == "履" * 83 + ".pdf" and len(kept.encode()) <= 255
+
+
+@pytest.mark.asyncio
 async def test_a_sent_file_is_not_kept(server, host, tmp_path):
     await _file(host, "send_document", "a.pdf", folder=tmp_path)
     assert list(server.out._uploads.iterdir()) == []
@@ -592,6 +613,59 @@ async def test_follow_up_answers_the_sessions_command_privately(held, host):
     assert held._client.shown() == []
     refused = await host.send_follow_up("agent:main:discord:thread:99:99", "discord.interaction_token", "x")
     assert not refused.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_user", [True, False], ids=["same user", "another user of the thread"])
+async def test_a_follow_up_after_an_expired_command_goes_to_its_user_or_nowhere(held, host, same_user):
+    """The expired command's token never worked. The one before it still does, but shows the answer to its own user."""
+    events = []
+    host.handle_message = AsyncMock(side_effect=events.append)
+    usable, expired = slash(held._client.channels[13]), slash(held._client.channels[13])
+    expired.id = 5556
+    if not same_user:
+        expired.user = SimpleNamespace(**{**vars(usable.user), "id": usable.user.id + 1})
+    expired.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+    first = asyncio.create_task(held._run_simple_slash(usable, "/usage"))
+    await async_wait_until(lambda: len(events) == 1, what="the first command at the gateway")
+    await held._run_simple_slash(expired, "/usage")
+    await async_wait_until(lambda: len(events) == 2, what="the expired command at the gateway")
+    assert host._event_session_key(events[0]) == host._event_session_key(events[1])
+    sent = await host.send_follow_up(host._event_session_key(events[1]), "discord.interaction_token", "42 %")
+    assert sent.success is same_user, sent.error
+    if not same_user:  # the first user's reply is still open, for their own answer
+        await host.send("13", "41 %", reply_to="5555")
+    await first
+    usable.edit_original_response.assert_awaited_once_with(content="42 %" if same_user else "41 %")
+    usable.followup.send.assert_not_awaited()
+    expired.followup.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bob_expired", [False, True], ids=["usable", "expired"])
+async def test_a_follow_up_never_skips_another_users_newer_command(held, host, bob_expired):
+    """The frame names the shared session only: with Alice's last command expired, the answer may be Bob's."""
+    events = []
+    host.handle_message = AsyncMock(side_effect=events.append)
+    alice, bob, expired = (slash(held._client.channels[13]) for _ in range(3))
+    bob.id, expired.id = 5556, 5557
+    bob.user = SimpleNamespace(**{**vars(alice.user), "id": alice.user.id + 1})
+    for command in (bob, expired) if bob_expired else (expired,):
+        command.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+    runs = []
+    for count, command in enumerate((alice, bob, expired), 1):
+        runs.append(asyncio.create_task(held._run_simple_slash(command, "/usage")))
+        await async_wait_until(lambda: len(events) == count, what="a command at the gateway")
+    assert len({host._event_session_key(event) for event in events}) == 1
+    sent = await host.send_follow_up(host._event_session_key(events[1]), "discord.interaction_token", "Bob's")
+    assert not sent.success
+    await host.send("13", "for Alice", reply_to="5555")
+    if not bob_expired:
+        await host.send("13", "for Bob", reply_to="5556")
+    await asyncio.gather(*runs)
+    alice.edit_original_response.assert_awaited_once_with(content="for Alice")
+    if not bob_expired:
+        bob.edit_original_response.assert_awaited_once_with(content="for Bob")
 
 
 # ---- a link or a Discord connection that is down --------------------------------------------------------------------

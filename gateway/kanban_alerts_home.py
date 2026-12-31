@@ -109,6 +109,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     ``carried_ids`` (red handback / ready children / block events) are marked carried for the
     home's own chat, so the owner-wake does not wake the same session again for them."""
     from gateway import kanban_owner_wake as _ow
+    from gateway.wake import WakeRefused
 
     import asyncio
     from hermes_cli import kanban_wakes, record_switch
@@ -126,7 +127,14 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
                 return
     card = {"board": board, "task_id": task_id, "title": title,
             "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
-    if not await _ow.deliver_turn(runner, entry, text, [card]):
+    try:
+        taken = await _ow.deliver_turn(runner, entry, text, [card])
+    except WakeRefused:
+        if held:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "release", board, refs=list(held.values()),
+                                    unattempted=True)
+        raise
+    if not taken:
         if held:
             await asyncio.to_thread(kanban_wakes.gateway_op, "release", board, refs=list(held.values()))
         raise RuntimeError(f"#alerts home session {getattr(entry, 'session_key', '?')} did not take the wake")

@@ -24,8 +24,7 @@ from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.telegram.inbound import ID_MARK
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import clean_attachment_filename
-from gateway.relay.media import MEDIA_MAX_BYTES
+from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +132,7 @@ class TelegramOutbound:
             if len(data) > MEDIA_MAX_BYTES:
                 return web.json_response({"error": "file too large"}, status=413)
         path = await asyncio.to_thread(
-            self._store, clean_attachment_filename(request.headers.get("X-Media-Filename")) or "file", bytes(data))
+            self._store, filename_from_header(request.headers.get("X-Media-Filename")) or "file", bytes(data))
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:

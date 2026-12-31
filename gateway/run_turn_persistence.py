@@ -659,7 +659,7 @@ class GatewayTurnPersistenceMixin:
         return session_entry
 
     @staticmethod
-    def _hmwa_user_transcript_entry(event, prepared, ts):
+    def _hmwa_user_transcript_entry(event, prepared, ts, runner=None):
         """Transcript row for the inbound user turn (clean text + event time when captured)."""
         # Transient failure (429/timeout/5xx): persist only the user message so the next message can load a
         # transcript that reflects what was said. Skip the assistant error text since it's a
@@ -677,14 +677,19 @@ class GatewayTurnPersistenceMixin:
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
         from gateway.response_filters import persisted_user_metadata_for_event
-        from gateway.session_results import event_origin
-        if origin := event_origin(event):
-            _user_entry["origin"] = origin
         _event_meta = persisted_user_metadata_for_event(event)
         if prepared.persistence_owner or _event_meta:
             _user_entry["display_metadata"] = {
                 **({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
-                **inbound_record.display_metadata(event), **_event_meta}
+                **inbound_record.display_metadata(event, runner), **_event_meta}
+        from agent.session_persistence import record_origin_parts
+        from gateway import written
+        from session_rules.origin import fit_parts, stamp
+        origin, parts = written.fitted(event)
+        if origin:
+            stamp(_user_entry, origin)
+        elif parts and (parts := fit_parts(_user_entry["content"], parts)):
+            record_origin_parts(_user_entry, parts)
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
         if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):
@@ -726,7 +731,7 @@ class GatewayTurnPersistenceMixin:
         # serves direct callers — reading it here let a mid-turn recovery mask a no-handle turn whose
         # agent flush silently no-ops, dropping the turn from state.db entirely (#140823).
         agent_persisted = agent_result.get("agent_persisted", self._session_db is not None)
-        _user_row = self._hmwa_user_transcript_entry(event, prepared, ts)
+        _user_row = self._hmwa_user_transcript_entry(event, prepared, ts, self)
         # A turn on a pool computer wrote its message when it was sent (fabric_turn), into the session it was sent
         # for: an auto-reset before this step made ``sid`` another one.
         _row_written, _placed_sid = bool(agent_result.get("user_row_written")), agent_result.get("input_session_id") or sid
@@ -1129,7 +1134,7 @@ class GatewayTurnPersistenceMixin:
                       else (prepared.persistence_session_id, prepared.persistence_owner)))
                 if not _owned:
                     await self.async_session_store.append_to_transcript(
-                        session_entry.session_id, self._hmwa_user_transcript_entry(event, prepared, time.time()),
+                        session_entry.session_id, self._hmwa_user_transcript_entry(event, prepared, time.time(), self),
                     )
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
@@ -1186,7 +1191,7 @@ class GatewayTurnPersistenceMixin:
             if prepared.message_text is not None and session_entry is not None:
                 if not await store.has_input_owner(prepared.persistence_session_id, prepared.persistence_owner):
                     await store.append_to_transcript(
-                        session_entry.session_id, self._hmwa_user_transcript_entry(event, prepared, time.time()))
+                        session_entry.session_id, self._hmwa_user_transcript_entry(event, prepared, time.time(), self))
                 # This input's own row on the live continuation, never the newest user turn: that can
                 # be an earlier exchange, a mid-turn correction, or sit on a parent compression closed.
                 located = await store.live_input_row(prepared.persistence_session_id, prepared.persistence_owner)

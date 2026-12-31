@@ -717,28 +717,75 @@ def _tried_compression_this_turn(st: _Recovery) -> bool:
     return st.compression_attempts >= 1 or st.agent._context_refusal_route is not None
 
 
-def _leave_refusing_route(st: _Recovery, _retry: TurnRetryState, request_tokens: int) -> Optional[OverflowVerdict]:
-    """The route refused a request far below its window and compression did not help (t_8a1c8709):
-    move the turn to the next fallback, and remember a refusing PINNED route for this conversation so
-    its later turns start on the fallback. ``None`` when no fallback can take it."""
+def refusal_keeps_session(agent: Any) -> bool:
+    """The turn left a route that refused it as too large, or started on the fallback chosen when that
+    happened earlier: what does not fit goes to the next fallback, never to a session reset."""
+    return agent._pinned_route_refused or agent._context_refusal_route is not None
+
+
+def leave_refusing_route(agent: Any, request_tokens: int) -> bool:
+    """The route cannot take this request and compression did not help (t_8a1c8709): move the turn to the
+    next fallback, and remember a refusing PINNED route for this conversation so its later turns start on
+    the fallback. False when no fallback can take it."""
     from agent.fallback_wiring import context_rejection_fallback_enabled
 
-    agent = st.agent
     if not agent._fallback_chain or not context_rejection_fallback_enabled():
-        return None
+        return False
     route, pinned = (agent.provider, agent.model), not agent._fallback_activated
     # The walk skips a lane already known to refuse this size.
     agent._context_rejected_tokens = max(agent._context_rejected_tokens, request_tokens)
     if not agent._try_activate_fallback(reason=FailoverReason.context_overflow):
-        return None
+        return False
     if pinned:
         from agent.context_ceilings import remember_refusal
         from agent.fallback_sticky_store import lineage_root_for_agent
 
         remember_refusal(lineage_root_for_agent(agent), *route)
     agent._context_refusal_route = agent._context_refusal_route or route
-    logger.warning("%s%s/%s rejected ~%s tokens as too long and compression did not help; moving to %s/%s",
+    logger.warning("%s%s/%s cannot take ~%s tokens (too long) and compression did not help; moving to %s/%s",
                    agent.log_prefix, *route, f"{request_tokens:,}", agent.provider, agent.model)
+    return True
+
+
+def kept_unsent_result(agent: Any, messages: list[dict[str, Any]], api_call_count: int) -> dict[str, Any]:
+    """The turn's result when the request was stopped before any call, no fallback is left and
+    ``refusal_keeps_session``: worded and stamped like ``_unexplained_rejection_kept``."""
+    text = site_copy("context_overflow", model=agent.model)
+    logger.error("%sNo fallback can take this conversation; keeping the session", agent.log_prefix)
+    return stamp_failure({
+        "final_response": text, "messages": messages, "completed": False, "api_calls": api_call_count,
+        "error": text, "partial": True, "failed": True, "context_overflow": False,
+    }, FailoverReason.server_error.value, True)
+
+
+def preflight_timeout_result(agent: Any, exc: Exception, conversation_history: Any) -> dict[str, Any]:
+    """Typed recovery result when turn-start preflight compression timed out (#98424): no
+    provider call was sent, and surfaces would otherwise hide the actionable guidance."""
+    from agent.agent_runtime_helpers import note_turn_persisted
+    from agent.conversation_loop import _partial_turn_result
+
+    logger.warning(
+        "Turn-start preflight compression timed out — ending turn with typed recovery result: %s", exc,
+    )
+    # Clear the tripwire slot note_turn_start registered (the early return skips the persist
+    # funnel). The user row is deliberately NOT persisted (#7100).
+    note_turn_persisted(agent)
+    if refusal_keeps_session(agent):
+        return kept_unsent_result(agent, list(conversation_history or []), 0)
+    # Not _COMPRESSION_TIMEOUT_FINAL_RESPONSE — that describes a different state
+    # (compression ran, could not reduce); the exception text carries the guidance.
+    return _partial_turn_result(
+        str(exc), list(conversation_history or []), 0,
+        failed=True, compression_exhausted=True, turn_exit_reason="context_compression_timeout",
+        failure_reason="context_overflow", failure_retryable=False,
+    )
+
+
+def _leave_refusing_route(st: _Recovery, _retry: TurnRetryState, request_tokens: int) -> Optional[OverflowVerdict]:
+    """``leave_refusing_route`` for a request the provider rejected; ``None`` when no fallback can take it."""
+    agent = st.agent
+    if not leave_refusing_route(agent, request_tokens):
+        return None
     from agent.conversation_loop import _arm_fallback_restart
 
     st.active_system_prompt = _arm_fallback_restart(agent, st.api_messages, st.active_system_prompt, _retry)
@@ -843,9 +890,8 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
             reason=FailoverReason.server_error.value, retryable=True, context_overflow=False,
         )
 
-    # A fallback that took the turn over from a refusing route may really be too small: it compresses like
-    # any overflow, but what does not fit it goes to the next fallback, never to a session reset.
-    keep_session = keep_session or agent._context_refusal_route is not None
+    # A fallback that took over from a refusing route may really be too small: it compresses like any overflow.
+    keep_session = keep_session or refusal_keeps_session(agent)
 
     def _leave_or_keep() -> OverflowVerdict:
         return (_leave_refusing_route(st, _retry, request_tokens)

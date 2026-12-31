@@ -122,10 +122,10 @@ def test_tool_wait_alone_on_a_scheduled_card(board, at):
 @pytest.mark.parametrize("where", ["body", "reason"])
 def test_deferred_keeps_the_text_predicate_an_early_exit(board, cli, at, where):
     _, c = board
-    tid = kb.create_task(c, title="both", body="unblock_when: ruling:q" if where == "body" else None)
-    cli("block", tid, "unblock_when: ruling:q" if where == "reason" else "later", "--kind", "deferred",
+    tid = kb.create_task(c, title="both", body="unblock_when: event:q" if where == "body" else None)
+    cli("block", tid, "unblock_when: event:q" if where == "reason" else "later", "--kind", "deferred",
         "--until", str(at), "--wait", PR)
-    assert rows(c, tid) == {("pr_merged", "o/r#1", "declared"), ("ruling", "q", "event")}
+    assert rows(c, tid) == {("pr_merged", "o/r#1", "declared"), ("event", "q", "event")}
     waits.reconcile(c, [tid])
     assert kb.wake_due_scheduled(c, now=at) == []
     wait, = [w for w in waits.open_waits(c, tid) if w.kind == "pr_merged"]

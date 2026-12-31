@@ -34,4 +34,9 @@ describe('editing the text of a local queued item', () => {
       text: 'look at this closely'
     })
   })
+  it('plain text typed over a sent slash command is raw composer input again', () => {
+    const queue = [{ display: '/review foo', preparedText: 'BODY', submissionId: 'sub-1', text: 'BODY' }]
+
+    expect(takeQueueItem(queue, 0, 'today is {!date}')).toEqual({ display: 'today is {!date}', text: 'today is {!date}' })
+  })
 })

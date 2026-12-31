@@ -5,6 +5,7 @@ Every case runs both registered backends, seeds through public protocol operatio
 
 from __future__ import annotations
 
+import dataclasses
 import time
 import subprocess
 import sys
@@ -64,8 +65,23 @@ def test_survivor_ids_are_the_rows_left_active_in_replacement_order(backend, sco
         # The live prefix the replacement repeats (the SUMMARY row) keeps its stored id; every divergent row is fresh.
         assert carried == {result.survivor_ids[0]}
     else:
-        # The other modes insert every row fresh, so holders of old ids must rebind.
+        # The replacement gives SUMMARY another timestamp, so the other modes insert every row fresh: holders of old ids must rebind.
         assert not carried
+
+
+@pytest.mark.parametrize("change", [{"api_content": "newer"}, {"reasoning_content": "newer"}, {"display_kind": "hidden"},
+                                    {"reasoning": None}])
+def test_a_replacement_that_changes_only_a_side_field_writes_it(backend, scope_a, change):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(session_id=SID, source="cli"))
+    rows = [_msg("ask", 1), dataclasses.replace(_msg("reply", 2, "assistant"), reasoning="why"), _msg("ask 2", 3)]
+    store.messages.append_batch(SID, rows)
+    before = store.messages.read_transcript(SID)
+    store.messages.replace_transcript(SID, [rows[0], dataclasses.replace(rows[1], **change), rows[2]], ReplaceMode.PRESERVE_EXISTING_ARCHIVE)
+    after = store.messages.read_transcript(SID)
+    name, value = next(iter(change.items()))
+    assert getattr(after[1], name) == value and [r.content for r in after] == ["ask", "reply", "ask 2"]
+    assert after[0].id == before[0].id and after[1].id != before[1].id
 
 
 def test_archive_dropped_keeps_the_compaction_archive_and_the_dropped_turns(backend, scope_a):

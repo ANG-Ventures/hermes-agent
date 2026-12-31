@@ -34,7 +34,7 @@ from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
-    _kanban_dispatch_allowed,
+    _board_arrived, _home_unfed, _kanban_dispatch_allowed, _tick_step_failed,
     _release_singleton_lock,
     _resolve_auto_decompose_settings,
     _to_thread_process_service,
@@ -63,6 +63,7 @@ from gateway.routing_identity import (
     effective_routing_lane,
     routing_key_carries_identity,
 )
+from gateway.wake import WakeRefused
 
 
 class _WakeRoutingIdentity(NamedTuple):
@@ -492,7 +493,7 @@ def _dispatch_starvation_reasons(res) -> str:
             else:
                 reasons.setdefault(route["task_id"], "no_gate_reported")
     reasons.update(getattr(res, "claim_refusals", {}))
-    board_gate = (getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
+    board_gate = (_home_unfed() or getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
                   or ("budget_paused" if getattr(res, "budget_paused", False) else None)
                   or ("dispatch_lock_busy" if getattr(res, "skipped_locked", False) else None)
                   or ("memory_critical" if getattr(res, "memory_pressure", None) == "critical" else None))
@@ -3377,10 +3378,10 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
-                            except _alh.HomeLeased:
-                                from hermes_cli import kanban_wakes
-                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
-                                                        refs=list(d["held"].values()), unattempted=True)
+                            except (_alh.HomeLeased, WakeRefused) as _refused:
+                                # Nothing was sent and the chat is alive (another delivery owns its home, its
+                                # queue refused the wake): the next tick asks again, no strike on the subscription.
+                                await _settle.refund_wake(d, _refused)
                                 await _settle.put_back(self, d)
                                 continue
                             except Exception as _wk_err:
@@ -3393,21 +3394,8 @@ class GatewayKanbanWatchersMixin:
                             # delivery; the wake injection stays best-effort.
                             # Before the batch is settled: a gateway killed in
                             # between delivers it again, wake included.
-                            try:
-                                await _push_wake()
-                            # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
-                            except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
-                                if recorded:
-                                    # The passive delivery succeeded. Retry just the debt;
-                                    # do not rewind its line or count against the subscription.
-                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
-                                    await finish_wakes(d, "dead", dead)
-                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
-                                await finish_wakes(d, "retry")
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
+                            if not await _settle.wake_beside_line(self, d, _push_wake, recorded):
+                                continue
                         # Delivery complete: the batch is settled and not
                         # delivered again.
                         await finish_wakes(d, "delivered" if _wake_kinds else "dropped")
@@ -3442,7 +3430,7 @@ class GatewayKanbanWatchersMixin:
 
                 await _owner_wake.tick(self)
             except Exception as exc:
-                logger.warning("kanban owner-wake tick failed: %s", exc)
+                _tick_step_failed(logger, "kanban owner-wake tick failed: %s", exc)
             # t_b7b31563: fire deferred human-owner wakes once the gate clears
             # or their ceiling passes.
             try:
@@ -4644,6 +4632,6 @@ class GatewayKanbanWatchersMixin:
             # Sleep in 1s slices so shutdown is snappy — otherwise a stop()
             # waits up to `interval` seconds for the current sleep to finish.
             slept = 0.0
-            while slept < interval and self._running:
+            while slept < interval and self._running and not _board_arrived():
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0

@@ -794,16 +794,65 @@ def _submit_row_owner_key(staged: dict, session: dict) -> str:
     return recorded or _submit_row_target_key(session)
 
 
+def _note_host_prompt(session: dict | None, text: Any, origin: str | None = None) -> None:
+    """A command here handed the client *text* to send as its next prompt (``gateway.written``)."""
+    from gateway.written import note_host_prompt
+    if session is not None:
+        note_host_prompt(session.setdefault("_host_prompts", {}), text, origin)
+
+
+def _note_retried_prompt(session: dict, row: dict, text: str) -> None:
+    """/retry hands the client the stored *row*'s request: it stays its writer's."""
+    from gateway.written import of_row
+    sent = of_row(row, text)
+    _note_host_prompt(session, text, sent[0].origin if len(sent) == 1 else None)
+
+
+def _note_directive(session: dict | None, name: str, result: Any, arg: Any) -> None:
+    """``_note_host_prompt`` for the *result* of the command *name*; /retry noted the retried row's own writer."""
+    from gateway.written import note_directive
+    if session is not None and name != "retry":
+        note_directive(session.setdefault("_host_prompts", {}), result, arg)
+
+
+def _replayed_text(session: dict, typed: str) -> str:
+    """A rewind replays what the transcript shows: re-expand a skill invocation or `/work fix it` sends nine literal
+    chars."""
+    text = _expand_skill_invocation_for_replay(typed, str(session.get("session_key") or ""))  # ty: ignore[unresolved-reference]  # server globals
+    if text != typed:
+        _note_host_prompt(session, text)
+    return text
+
+
+def _host_prompt_field(session: dict, text: Any, queued: bool = False) -> dict:
+    """What a compute host's turn frame says of a *text* a command here wrote: only this process saw the command. A
+    drained queue's frame always says who wrote it (``_enqueue_prompt``), None when that is not one writer."""
+    if queued:
+        return {"host_prompt": {"origin": session.get("_queued_origin")}}
+    from gateway.written import host_prompt
+    return {"host_prompt": noted} if (noted := host_prompt(session.get("_host_prompts"), text)) else {}
+
+
+def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str | None:
+    """Who wrote a prompt a client submitted: a person, unless a command here handed the client that text, the client
+    sent it off screen (a widget's intent), or it is a hosted room's task."""
+    if session.get("_hosted_room_task"):
+        return "client"
+    from gateway.written import client_origin
+    return None if display_kind else client_origin(session.get("_host_prompts"), text)
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
-                           display_metadata: dict | None = None) -> dict | None:
+                           display_metadata: dict | None = None, writer: tuple | None = None) -> dict | None:
     """Write the submitted user turn to the transcript and RETURN the durable dict (stamped
     ``_DB_PERSISTED_MARKER``/``_row_id``) WITHOUT slotting it on the session. The write half of
     :func:`_persist_submit_user_row`, shared by the busy-queue accept (which attaches the dict to
     the queue envelope, never the shared session slot a possibly-still-staged in-flight turn owns).
     ``accept_metadata`` merges into ``display_metadata`` (the busy-queue accept's never-drained
     marker, retired by ``reopen_session`` — #125577); ``display_metadata`` is the turn's committed
-    presentation (title preview, ``reply_to``). Returns None when nothing was written (no key /
+    presentation (title preview, ``reply_to``). ``writer``: ``(origin,)`` when the caller knows who wrote it
+    (a queued envelope). Returns None when nothing was written (no key /
     non-text / store unavailable / failed write)."""
     # ``session_key`` is only an "is this a real session" probe — the row is written to ``target`` below,
     # which a rotation can already have moved off ``session_key`` (#123545). One guard, one value: the
@@ -824,8 +873,10 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     staged[_SUBMIT_ROW_RAW_KEY] = raw_text
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
-    if accept_metadata or session.get("_notif_turn_claim") is None:
-        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
+    if writer is None and (accept_metadata or session.get("_notif_turn_claim") is None):
+        writer = (_submitted_origin(session, raw_text, display_kind),)
+    if writer and writer[0]:
+        staged["origin"] = writer[0]
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:
@@ -851,7 +902,7 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
 
 def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
                              accept_metadata: dict | None = None,
-                             display_metadata: dict | None = None) -> None:
+                             display_metadata: dict | None = None, writer: tuple | None = None) -> None:
     """Write the submitted user turn at send time, before the agent build and turn: the agent's own
     crash persist only runs once the build finished, so quitting a frozen app during a slow first build
     left a session row with no message (#111868). The dict is staged on the session already stamped
@@ -860,7 +911,7 @@ def _persist_submit_user_row(session: dict, text: Any, display_kind: str | None,
     the turn's crash persist then writes the row as before. ``accept_metadata`` marks a row that
     belongs to a still-QUEUED envelope (#125577); a dispatching turn's row is never marked."""
     session.pop("_submit_user_row", None)  # a failed/unsupported write must not acknowledge an older send
-    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata)) is not None:
+    if (staged := _write_submit_user_row(session, text, display_kind, accept_metadata, display_metadata, writer)) is not None:
         session["_submit_user_row"] = staged
 
 

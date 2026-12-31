@@ -1,10 +1,12 @@
 """Resolved board handles and the identity carried across a worker launch."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -127,9 +129,31 @@ def check_pin(conn: sqlite3.Connection, path: Path) -> None:
 def _compare(actual: str | None, expected: str, path: Path, mode: record_switch.Mode) -> None:
     if actual and actual != expected:
         message = f'kanban: worker expected board {expected}, pinned file {path} holds {actual}'
-        if mode == 'on':
-            raise BoardPinMismatch(message)
-        _log.warning('%s (shadow)', message)
+        if mode != 'on':
+            _log.warning('%s (shadow)', message)
+            _say_in_shadow(message)
+            return
+        if _reads_as_provider_error(message):
+            message = f'kanban: worker expected board {expected}, pinned file holds {actual} ' \
+                      '(its path is left out: it holds the words of a provider error)'
+        raise BoardPinMismatch(message)
+
+
+def _say_in_shadow(message: str) -> None:
+    """One line in the run log, counted by scripts/kanban_board_pin_count.py. Printed as well as logged: a chat worker's
+    log records go to its agent.log. The time is in the line: a run log has none of its own."""
+    at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    with contextlib.suppress(OSError, ValueError):      # a closed stderr must not fail the board open it reports on
+        print(f'{message} (records.board_refs shadow, {at})', file=sys.stderr, flush=True)
+
+
+def _reads_as_provider_error(message: str) -> bool:
+    """Whether the crash sweep would book a run that ends on this line as a provider's wall or rejection, because of a
+    word in the board's path (a board named ``rate-limit``): no strike and a cooldown, instead of a crash."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_worker_exit import provider_rejected_status
+
+    return bool(kb._stderr_cooldown_class(message) or provider_rejected_status(message))
 
 
 def start_refusal() -> str | None:
@@ -154,6 +178,5 @@ def start_refusal() -> str | None:
     except (OSError, sqlite3.Error, kb.KanbanDbNotABoardError):
         return None
     if mode == 'shadow':
-        print(f'kanban: board pin checked at start, expected {expected}, file holds {actual} (records.board_refs shadow)',
-              file=sys.stderr, flush=True)
+        _say_in_shadow(f'kanban: board pin checked at start, expected {expected}, file holds {actual}')
     return None

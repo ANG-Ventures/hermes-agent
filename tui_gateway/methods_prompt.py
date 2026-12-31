@@ -870,10 +870,10 @@ def _claim_submit_turn(
     internal_hosted_submit, turn_system_context=""):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
-    original = text
+    original, writer = text, None
     if token := params.get("goal_resume"):
         media = bool(session.get("attached_images") or session.get("attached_media"))
-        text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
+        text, writer = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
@@ -881,6 +881,10 @@ def _claim_submit_turn(
         turn_system_context)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
         return _slot_refusal(rid, sid, session, original, params, err, internal_hosted_submit), {}, None
+    if writer and err is None:  # the host rebuilt it: this input's note names the text that runs
+        from gateway.written import take_host_prompt
+        take_host_prompt(session.get("_host_prompts"), original)
+        _note_host_prompt(session, text, writer[0])  # ty: ignore[unresolved-reference]  # server globals
     return err, fields, text
 
 
@@ -951,10 +955,9 @@ def _(rid, params: dict) -> dict:
     # share of replies.
     turn_system_context = _turn_system_context(params.get("system_context"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
+    from gateway.written import take_host_prompt
     if has_truncation and isinstance(text, str):
-        # A rewind replays what the transcript shows: re-expand a skill invocation or
-        # `/work fix it` sends nine literal chars.
-        text = _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        text = _replayed_text(session, text)  # ty: ignore[unresolved-reference]  # server globals
     turn_isolation = _session_uses_compute_host(session, _load_dashboard_process_isolation_config())
     if internal_hosted_submit and turn_isolation:
         return _err(rid, 4121, "hosted room turns do not support isolated compute workers yet")
@@ -994,6 +997,7 @@ def _(rid, params: dict) -> dict:
             # turn's session["turn_system_context"]); same-context text submits merge, others stay separate.
             system_context=turn_system_context)
         if busy_response is not None:
+            take_host_prompt(session.get("_host_prompts"), text)
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
@@ -1027,6 +1031,7 @@ def _(rid, params: dict) -> dict:
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
+            take_host_prompt(session.get("_host_prompts"), text)
             return isolated_response
         # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
         # submit sends a request that is indistinguishable, field by field, from a real rewind — same

@@ -30,9 +30,9 @@ from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
-from gateway.platforms.event import MessageType, clean_attachment_filename
+from gateway.platforms.event import MessageType
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
-from gateway.relay.media import MEDIA_MAX_BYTES
+from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 from gateway.slash_access import _coerce_id_list
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,7 @@ class _Command:
 
     session_key: str
     interaction: Any
+    expired: bool = False  # its token was never usable
     answer: asyncio.Future[Optional[str]] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
     def settle(self, text: Optional[str]) -> bool:
@@ -231,7 +232,7 @@ class DiscordOutbound:
             if not (deferred or expired):
                 return await sink(inbound)
             interaction = event.raw_message
-            command = _Command(inbound.session_key, interaction)
+            command = _Command(inbound.session_key, interaction, expired=not deferred)
             if not deferred:
                 command.settle(None)
             inbound.wire["message_id"] = str(interaction.id)  # the host names it in what it sends for this command
@@ -247,7 +248,13 @@ class DiscordOutbound:
         return take
 
     async def _follow_up(self, action: Frame) -> dict[str, Any]:
-        command = next((c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]), None)
+        # The session's newest command whose token works. A thread's session is shared, the answer is private to whoever
+        # gave the command, and the frame does not say whose it is: any expired command after it must be the same user's.
+        given = [c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]]
+        command = next((c for c in given if not c.expired), None)
+        if command is not None and any(c.interaction.user.id != command.interaction.user.id
+                                       for c in given[:given.index(command)]):
+            command = None
         if command is None or action["kind"] != "discord.interaction_token":
             return _failed("no such capability for this session")
         if command.settle(action["content"]):
@@ -275,7 +282,7 @@ class DiscordOutbound:
             if len(data) > MEDIA_MAX_BYTES:
                 return web.json_response({"error": "file too large"}, status=413)
         path = await asyncio.to_thread(
-            self._store, clean_attachment_filename(request.headers.get("X-Media-Filename")) or "file", bytes(data))
+            self._store, filename_from_header(request.headers.get("X-Media-Filename")) or "file", bytes(data))
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:

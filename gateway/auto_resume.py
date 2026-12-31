@@ -655,7 +655,7 @@ def _tool_name(call: Any) -> tuple[str | None, str | None]:
 
 
 def assess_interrupted_turn(
-    messages: Iterable[dict[str, Any]],
+    messages: Iterable[dict[str, Any]], *, before_first_call: bool = False,
 ) -> InterruptedTurnAssessment:
     """Classify a persisted interrupted-turn tail conservatively.
 
@@ -664,8 +664,14 @@ def assess_interrupted_turn(
     ambiguous and therefore prompt-only.
     """
 
-    rows = _turn_segment(messages)
+    # The durable claim's watermark already bounds the turn. A later observed
+    # user row must not hide an unanswered tool call inside that interval.
+    rows = list(messages) if before_first_call else _turn_segment(messages)
     turn_rowid = _stable_turn_rowid(rows)
+    if turn_rowid is None and before_first_call and all(
+            row.get('role') in ('user', 'system', 'session_meta') and not row.get('tool_calls') for row in rows):
+        # A durable claim supplies the checkpoint even before the first model response.
+        return InterruptedTurnAssessment(turn_rowid=None, auto_eligible=True)
     if turn_rowid is None:
         return InterruptedTurnAssessment(
             turn_rowid=None,

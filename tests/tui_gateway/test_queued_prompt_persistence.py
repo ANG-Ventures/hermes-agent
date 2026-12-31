@@ -405,3 +405,70 @@ def test_merge_after_in_place_compaction_updates_the_live_queued_row(monkeypatch
     finally:
         server._sessions.pop(sid, None)
         db.close()
+
+
+@pytest.mark.parametrize("sent, noted, origin", [
+    (["go"], "continuation", "continuation"), (["go"], None, "human"), (["ship it", "and test"], None, "human"),
+    (["ship it", "go"], "continuation", None)])
+def test_a_drained_prompt_keeps_the_writer_it_was_accepted_with(monkeypatch, tmp_path, sent, noted, origin):
+    """The accept-time row, its replacement and the turn's own fallback name who wrote the text, or nobody."""
+    from gateway.written import note_host_prompt
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid, key = _desktop_session(monkeypatch, db)
+    session = server._sessions[sid]
+    try:
+        if noted:
+            note_host_prompt(session.setdefault("_host_prompts", {}), "go", noted)
+        _busy(session)
+        for text in sent:
+            reply = server.handle_request({"id": "s", "method": "prompt.submit", "params": {
+                "session_id": sid, "text": text, "queued": True}})
+            assert reply["result"]["status"] == "queued"
+        accepted = conversation(db, key, ConversationRequest(include_row_ids=True))
+        assert [(r["content"], r.get("origin")) for r in accepted] == (
+            [("ship it", "human"), ("go", noted)] if origin is None else [("\n\n".join(sent), origin)])
+        with session["history_lock"]:
+            session["running"] = False
+            server._clear_inflight_turn(session)
+        fallback = []
+
+        def run(rid, s, sess, text, **kw):
+            fallback.append(sess["_queued_origin"])
+            _run_turn(sess, db, key, text, "done")
+        monkeypatch.setattr(server, "_run_prompt_submit", run)
+        assert server._drain_queued_prompt("d", sid, session) is True
+        user, _reply = _active_rows(db, key)
+        assert (user["content"], user.get("origin"), fallback) == ("\n\n".join(sent), origin, [origin])
+    finally:
+        server._sessions.pop(sid, None)
+        db.close()
+
+
+@pytest.mark.parametrize("sent, paused, stored, origin", [
+    ("{goal}", False, "{goal}", "continuation"), ("fix the parser", False, "fix the parser", "human"),
+    ("@file:a\n\n{goal}", True, "@file:a", "human")])
+def test_a_resume_token_vouches_only_for_the_goal_text(monkeypatch, tmp_path, sent, paused, stored, origin):
+    from hermes_cli.goal_command import resume_token
+    from hermes_cli.goals import GoalManager
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid, key = _desktop_session(monkeypatch, db)
+    monkeypatch.setattr(server, "_start_agent_build", lambda *_a: None)
+    monkeypatch.setattr(server, "_run_after_agent_ready", lambda *_a: None)
+    try:
+        manager = GoalManager(key)
+        manager.set("ship it")
+        goal = manager.next_continuation_prompt()
+        token = resume_token(manager.state, goal)
+        if paused:
+            manager.pause()
+        reply = server.handle_request({"id": "s", "method": "prompt.submit", "params": {
+            "session_id": sid, "text": sent.format(goal=goal), "goal_resume": token}})
+        assert reply["result"]["status"] == "streaming"
+        [user] = conversation(db, key)
+        assert (user["content"], user["origin"]) == (stored.format(goal=goal), origin)
+    finally:
+        server._sessions.pop(sid, None)
+        db.close()

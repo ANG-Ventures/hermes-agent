@@ -28,6 +28,7 @@ from pm.plugin_inputs import Candidates, Members, PluginInput, Selection, Staged
 from pm.registry import get_package, walk
 from pm.store import (Store, current_target, digest_matches, entry_component, fetch_entry_name,
                       matching_tree_digest, merge_tree, tree_digest)
+from pm.store_door import SET_ASIDE_PREFIX
 
 LOG = logging.getLogger(__name__)
 
@@ -310,9 +311,6 @@ def _remove_entry(store: Store, entry_name: str, *, attempts: int = 5) -> None:
             time.sleep(0.2 * (attempt + 1))
 
 
-_SET_ASIDE_PREFIX = ".reclaim-"
-
-
 def _discard_entry(store: Store, entry_name: str) -> None:
     """Drop a tree a finished publish or restore left behind as garbage.
 
@@ -320,8 +318,8 @@ def _discard_entry(store: Store, entry_name: str) -> None:
     far past the retry window, and failing here reports a completed install
     as broken (#124807). Windows still allows renaming a tree with mapped
     images, so it moves to a `.reclaim-*` name: its slot is free for the next
-    publish, no restore ever picks it up, and the next install or
-    `hermes pm gc` deletes it once the hold is gone.
+    publish, no restore ever picks it up, and the next install deletes it
+    once the hold is gone (gc leaves it: PM recorded no digest for it).
     """
     import uuid
 
@@ -331,18 +329,18 @@ def _discard_entry(store: Store, entry_name: str) -> None:
     except OSError as e:
         error = e
     try:
-        store.entry(entry_name).rename(store.entry(f"{_SET_ASIDE_PREFIX}{uuid.uuid4().hex}"))
+        store.entry(entry_name).rename(store.entry(f"{SET_ASIDE_PREFIX}{uuid.uuid4().hex}"))
     except OSError:
         LOG.warning("could not remove or set aside %s: %s", entry_name, error)
         return
-    LOG.warning("%s is still in use (%s); set aside for the next install or `hermes pm gc`",
+    LOG.warning("%s is still in use (%s); set aside for the next install",
                 entry_name, error)
 
 
 def _reclaim_set_aside(store: Store) -> int:
     """Delete set-aside trees whose hold is gone; the caller holds the store lock."""
     removed = 0
-    for item in sorted(store.root.glob(f"{_SET_ASIDE_PREFIX}*")):
+    for item in sorted(store.root.glob(f"{SET_ASIDE_PREFIX}*")):
         try:
             _remove_entry(store, item.name, attempts=1)
         except OSError:
