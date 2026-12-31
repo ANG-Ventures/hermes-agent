@@ -71,8 +71,10 @@ async def test_message_during_classic_wake_runs_after_it_not_inside_it(monkeypat
     release.set()
     await fallback
     if stop:
-        await async_wait_until(lambda: rows() == [('B', 'terminal', 'cancelled')], what='B to be cancelled')
-        assert ('B', True) not in started and ('B', False) not in started
-        return
+        assert rows() == [('B', 'queued', None)]
+        assert authority.persistence.admissions.queue_hold(session_id=sid) == {'B'}
+        assert started == [(wake, False)]
+        await adapter.handle_message(MessageEvent(text='/queue run', source=source, message_id='run'))
     await async_wait_until(lambda: ('B', True) in started, timeout=15, what='B to run as its own admitted turn')
     await async_wait_until(lambda: rows() == [('B', 'terminal', 'completed')], what='B to settle')
+    assert started == [(wake, False), ('B', True)]
