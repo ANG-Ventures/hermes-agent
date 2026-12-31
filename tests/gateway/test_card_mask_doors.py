@@ -419,7 +419,7 @@ async def test_a_cancel_while_a_proxied_message_is_masked_keeps_the_notes_owed(m
     monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
     runner, taken = proxy._make_runner(), []
     monkeypatch.setattr(runner, "_consume_pending_turn_sidecar_notes", lambda key: taken.append(key) or ["note"])
-    monkeypatch.setattr(inbound_record, "off_loop_if_long", AsyncMock(side_effect=asyncio.CancelledError))
+    monkeypatch.setattr(inbound_record, "sent_history", AsyncMock(side_effect=asyncio.CancelledError))
     with patch("gateway.run._load_gateway_config", return_value={}), _setting(True), pytest.raises(asyncio.CancelledError):
         await runner._run_agent_via_proxy(message=CARD, context_prompt="", history=[], source=proxy._make_source(),
                                           session_id="s", session_key="k")
@@ -586,7 +586,8 @@ def test_a_tool_result_keeps_the_id_of_its_call():
 async def test_a_cvc_whose_number_only_the_stored_copy_shows_is_not_sent():
     """Prism aa76001ac6fc."""
     with _setting(True):
-        [row] = await inbound_record.sent_history([{"role": "user", "content": "CVC: 817"}], None, None, [f"CVC: 817\n{VISA}"])
+        _, [row] = await inbound_record.sent_history(
+            "", [{"role": "user", "content": "CVC: 817"}], None, None, [f"CVC: 817\n{VISA}"])
     assert row["content"] == "CVC: XXX"
 
 
@@ -623,6 +624,81 @@ async def test_a_renamed_session_is_masked_as_the_store_keeps_its_title(monkeypa
     with _setting(masking), pytest.raises(RuntimeError, match="seen"):
         await session_mutations._mutate_session(None, None, SimpleNamespace(session_id="s"), params)
     assert (VISA in _digits(sanitize_title(seen[0]))) is not masking and (masking or seen == [title])
+
+
+def test_a_sidecar_of_only_a_cvc_is_masked_beside_its_row():
+    """Prism 0c2c8349b3c4."""
+    with _setting(True):
+        _, [row] = inbound_record.client_words("", [
+            {"role": "user", "content": f"Use {VISA}, CVC: 817", "api_content": "CVC: 817"}])
+    assert row["api_content"] == "CVC: XXX" and "817" not in row["content"]
+
+
+@pytest.mark.parametrize("gap", [" " * 4, "\t \t \t ", " \n      \n "], ids=ascii)
+def test_a_preview_is_masked_as_it_is_shown(gap):
+    """Prism 6d0fccb71547: the queue's preview puts one blank where many were."""
+    from gateway import queue_mgmt
+    with _setting(True):
+        assert VISA not in _digits(queue_mgmt.preview(SimpleNamespace(text=gap.join(_FOUR), media_urls=[])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+async def test_an_api_session_is_created_under_a_masked_title(api, owner, masking):
+    """Prism 46ec17b3ae6c."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    app = web.Application()
+    app.router.add_post("/api/sessions", api._handle_create_session)
+    async with TestClient(TestServer(app)) as client:
+        with _setting(masking):
+            answer = await client.post("/api/sessions", json={
+                "id": "invoice-test", "title": f"Invoice {VISA}", "system_prompt": f"receipt{VISA}"})
+            body = await answer.text()
+    assert answer.status == 201, body
+    assert (VISA in body) is not masking
+    assert (VISA in owner.persistence.sessions.get_title("invoice-test")) is not masking
+    assert (VISA in owner.persistence.sessions.get("invoice-test").system_prompt) is not masking
+
+
+@pytest.mark.parametrize("typed", [*SHAPES.values()], ids=[*SHAPES])
+def test_a_masked_caption_of_any_shape_still_marks_a_cvc(typed):
+    """Prism 1eec105c76ad: the caption is masked at the admission, the voice note is written out later."""
+    with _setting(True):
+        caption = inbound_record.row_content(f"Card: {typed}")
+        assert VISA not in _digits(caption) and inbound_record.row_content("CVC: 817", turn=caption) == "CVC: XXX"
+
+
+def test_a_number_of_15_digits_before_a_line_of_one_digit():
+    """Prism b5c813a9474c."""
+    amex = "3412567890" + "12347"
+    with _setting(True):
+        for words in (f"Card: {amex}\n1", [{"type": "text", "text": f"Card: {amex}"}, {"type": "text", "text": "1"}]):
+            assert amex not in _digits(inbound_record.row_content(words))
+
+
+@pytest.mark.parametrize("masking", [True, False])
+def test_a_branch_title_is_masked_as_the_store_keeps_it(masking):
+    """Prism 56d4883f29d5."""
+    from persistence.conversation.sessions import sanitize_title
+    title = f"Invoice {VISA[:8]}\u200e{VISA[8:]}"
+    with _setting(masking):
+        kept = inbound_record.branch_title(title)
+        assert inbound_record.branch_title("x" * 300) == "x" * 300   # the store refuses it
+    assert (VISA in _digits(sanitize_title(kept))) is not masking and (masking or kept == title)
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_message_hides_the_number_its_history_shows(monkeypatch):
+    """Prism c1b02da8a95a, second round."""
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+    session = proxy._FakeSession(proxy._FakeSSEResponse(sse_chunks=["data: [DONE]\n\n"]))
+    with patch("gateway.run._load_gateway_config", return_value={}), proxy._patch_aiohttp(session), _setting(True):
+        result = await proxy._make_runner()._run_agent_via_proxy(
+            message=f"{_FOUR[0]} @accounts {' '.join(_FOUR[1:])}", context_prompt="",
+            history=[{"role": "user", "content": CARD}], source=proxy._make_source(), session_id="s")
+    for kept in (session.captured_json["messages"], result["messages"]):
+        assert VISA not in _digits([m["content"] for m in kept])
 
 
 @pytest.mark.parametrize("launch, work", [(False, True), (True, False)])

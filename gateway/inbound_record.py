@@ -411,7 +411,8 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
 
 def log_preview(words: Any, runner: Any = None, source: Any = None) -> str:
     """The start of a person's *words* for a log line, on one line. Masked before it is cut: a cut number is none."""
-    return (row_content((words or "")[:_LONG], runner, source))[:80].replace("\n", " ")
+    shown = row_content((words or "")[:_LONG], runner, source).replace("\n", " ")
+    return row_content(shown, runner, source)[:80]
 
 
 def titled(title: Any, runner: Any = None, source: Any = None) -> Any:
@@ -419,6 +420,14 @@ def titled(title: Any, runner: Any = None, source: Any = None) -> Any:
     before and after: the store joins what stood on several lines."""
     from persistence.conversation.sessions import sanitize_title
     return row_content(sanitize_title(row_content(title, runner, source)), runner, source)
+
+
+def branch_title(title: str, runner: Any = None, source: Any = None) -> str:
+    """The *title* typed for a branch: ``titled`` when it is masked, and as typed when the store will refuse it."""
+    if masking_on(runner, source):
+        with suppress(ValueError):
+            return titled(title, runner, source) or ""
+    return title
 
 
 def submitted(payload: dict, runner: Any = None, source: Any = None) -> dict:
@@ -463,6 +472,7 @@ def client_words(text: Any, history: Any, runner: Any = None, source: Any = None
     def masked(row: Any, copy: Any) -> Any:
         if not isinstance(row, dict):
             return row
+        copy = said_words(copy, *(row.get(name) for name in _MESSAGE_WORDS[:2]))   # a CVC is known by the number near it
         return {**row, **{name: hide(row[name], turn=copy) if name != "tool_calls" else _each(row[name], hide)
                           for name in _MESSAGE_WORDS if row.get(name)}}
     return hide(text), history and [masked(row, copy) for row, copy in zip(history, chain(beside, repeat("")))]
@@ -474,11 +484,11 @@ def client_request(text: Any, history: Any, instructions: Any) -> tuple:
     return text, history and rows[1:], rows[0]["content"]
 
 
-async def sent_history(rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> list:
-    """*rows* as a remote server may get them: those stored before the setting was on still hold a number."""
+async def sent_history(text: Any, rows: list, runner: Any, source: Any, beside: Iterable[Any] = ()) -> tuple:
+    """``(text, rows)`` as a remote server may get them: rows stored before the setting was on still hold a number."""
     if not masking_on(runner, source):
-        return rows
-    return (await asyncio.to_thread(client_words, "", rows, runner, source, beside))[1]
+        return text, rows
+    return await asyncio.to_thread(client_words, text, rows, runner, source, beside)
 
 
 def event_words(words: Any, event: Any, runner: Any = None, turn: Any = "") -> Any:
