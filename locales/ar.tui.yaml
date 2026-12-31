@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[متوقف: فُقد عند إعادة التشغيل
 canonical.queue.statusInputNotSaved: "لم يُحفَظ الإدخال"
 canonical.queue.unconfirmedPrefix: "[غير مؤكَّد · Alt+K إعادة المحاولة] "
 canonical.queue.unknownExecution: "تنفيذ غير معروف — Ctrl+X للتجاهل قبل إعادة المحاولة"
+canonical.queue.untypedNotRun: "أُرسل كنص ولم يُنفَّذ: يحتوي على نص لم يُكتب هنا — أفرغ حقل الإدخال واكتب الأمر لتنفيذه"
 canonical.submit.admissionNotConfirmed: "لم يُؤكَّد القبول — تم الاحتفاظ بالإدخال؛ استخدم Alt+K لإعادة المحاولة بنفس الهوية"
 canonical.submit.busyTextOnly: "التصحيحات أثناء الانشغال تقبل النص فقط — تم الاحتفاظ بإدخال الصورة؛ أرسله عبر /queue"
 canonical.submit.correction: "تصحيح {0}"

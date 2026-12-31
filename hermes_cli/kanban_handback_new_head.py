@@ -292,31 +292,16 @@ def _worker_comments(conn: sqlite3.Connection, task_id: str, send_back: dict) ->
     return [c.body for c in kb.list_comments_after(conn, task_id, after_id=bound) if c.run_id in workers]
 
 
-def _on_this_pr(ref, head: str, idents: set) -> bool:
-    """True when one of ``idents`` is a Prism finding raised on ``ref``'s PR at ``head`` or an earlier commit of it."""
-    from gateway.kanban_prism_answers import finding_heads
-
-    commits = None
-    for raised in finding_heads(ref.repo, ref.number, idents):
-        if head in raised:
-            return True
-        if commits is None:
-            rows = _gh_json(["--paginate", f"repos/{ref.repo}/pulls/{ref.number}/commits?per_page=100"])
-            commits = {c.get("sha") for c in rows} if isinstance(rows, list) else set()
-        if raised & commits:
-            return True
-    return False
-
-
 def answered(conn: sqlite3.Connection, task_id: str, send_back: dict, refs: Iterable, heads: dict) -> bool:
     """True when the worker's comments answer ``send_back``: any comment if it was sent with ``--answer-ok``, else
     a ``prism-verdict:`` line for every P0/P1 open at each PR's head (t_992cdb65: a false P1 has no commit to push).
 
     The round applies the card's own comments, so it can come back with no key open; the verdict must then still name
-    a finding of one of these PRs (Prism c2b1c05f7d53). The checks go cheapest first (Prism fe7684ade21f).
+    a finding of one of these PRs (Prism c2b1c05f7d53). The head it was raised at does not matter: a rebase discards
+    that head and the finding stays open (t_6654f479). The checks go cheapest first (Prism fe7684ade21f).
     An unreadable finding or Prism round answers nothing, so the bounce stands.
     """
-    from gateway.kanban_prism_answers import all_answered, answered_idents
+    from gateway.kanban_prism_answers import all_answered, answered_idents, names_finding
 
     texts = _worker_comments(conn, task_id, send_back)
     if not texts or send_back.get("answer_ok") is True:
@@ -325,7 +310,7 @@ def answered(conn: sqlite3.Connection, task_id: str, send_back: dict, refs: Iter
     if not idents:
         return False
     at = [(r, heads[f"{r.repo}#{r.number}"]) for r in refs]
-    return (any(_on_this_pr(r, head, idents) for r, head in at)
+    return (any(names_finding(r.repo, r.number, idents) for r in refs)
             and all(all_answered(r.repo, r.number, head, task_id, texts) is True for r, head in at))
 
 

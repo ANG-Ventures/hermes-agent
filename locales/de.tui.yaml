@@ -133,6 +133,7 @@ canonical.queue.lostRow: "[pausiert: beim Neustart verloren · ↑ wählen, Ctrl
 canonical.queue.statusInputNotSaved: "Eingabe nicht gespeichert"
 canonical.queue.unconfirmedPrefix: "[unbestätigt · Alt+K wiederholen] "
 canonical.queue.unknownExecution: "unbekannte Ausführung — Ctrl+X zum Verwerfen vor erneutem Versuch"
+canonical.queue.untypedNotRun: "als Text gesendet, nicht ausgeführt: enthält Text, der nicht hier getippt wurde — Eingabe leeren und den Befehl tippen, um ihn auszuführen"
 canonical.submit.admissionNotConfirmed: "Annahme nicht bestätigt — Eingabe beibehalten; Alt+K wiederholt mit derselben Identität"
 canonical.submit.busyTextOnly: "Korrekturen während der Arbeit nur als Text — Bildeingabe beibehalten; mit /queue einreichen"
 canonical.submit.correction: "Korrektur {0}"

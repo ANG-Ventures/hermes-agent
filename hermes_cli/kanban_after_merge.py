@@ -165,7 +165,11 @@ def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> Optional[list]:
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_open_pr as _open_pr
 
-    refs = kb._card_recorded_pr_refs(conn, parent_id)
+    runs = kb.list_runs(conn, parent_id)
+    refs = kb._card_recorded_pr_refs(conn, parent_id, runs=runs)
+    # A PR-contract hand-back may name its PR in ``published_pr`` alone; no other record reads that key (t_8630d95f).
+    published = [run.metadata.get("published_pr") for run in runs if isinstance(run.metadata, dict)]
+    refs.extend(_sopen._legacy_successors(conn, parent_id, [pr for pr in published if isinstance(pr, str)]))
     if kb._landing_on(conn):
         try:
             rows = landing.implementing(conn, parent_id)

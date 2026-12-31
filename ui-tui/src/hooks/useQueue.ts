@@ -69,12 +69,14 @@ export function prependQueueItem(queue: QueueItem[], item: QueueItem): void {
   queue.unshift(item)
 }
 
-/** `tokens`: the composer's chips, the row's own included (they are loaded with it). A row that is data stays data. */
+/** `tokens`: the composer's chips, the row's own included (they are loaded with it). A row that is data stays
+ * data, and with `data` a typed one becomes it: text the user did not type was put into the draft. */
 export function takeQueueItem(
   queue: QueueItem[],
   index: number,
   editedDisplay?: string,
-  tokens: ComposerToken[] = []
+  tokens: ComposerToken[] = [],
+  data = false
 ): QueueItem | undefined {
   if (index < 0 || index >= queue.length) {
     return undefined
@@ -104,6 +106,7 @@ export function takeQueueItem(
   // user queued it with: attachments, destination and the busy-control intent.
   const {
     attachments: _a,
+    chips: _c,
     failed: _f,
     goalResume: _g,
     inFlight: _i,
@@ -111,13 +114,14 @@ export function takeQueueItem(
     preparedText: _p,
     settle: _s,
     submissionId: _id,
+    typed: _t,
     ...kept
   } = item
 
   return {
     ...kept,
     ...(attachments.length ? { attachments } : {}),
-    ...(own ? typedInput(chips) : {}),
+    ...(own && !data ? typedInput(chips) : {}),
     display: editedDisplay,
     text: expandTokens(chips)(editedDisplay)
   }
@@ -576,7 +580,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
   )
 
   const takeQ = useCallback(
-    (i: number, editedDisplay?: string, tokens: ComposerToken[] = []) => {
+    (i: number, editedDisplay?: string, tokens: ComposerToken[] = [], data = false) => {
       const queue = getQueue()
       const server = serverRowAt(i)
 
@@ -615,7 +619,7 @@ export function useQueue(gw?: { request: (method: string, params: Record<string,
       }
 
       const previous = queue.items[i]
-      const item = takeQueueItem(queue.items, i, editedDisplay, tokens)
+      const item = takeQueueItem(queue.items, i, editedDisplay, tokens, data)
 
       if (!item) {
         return undefined

@@ -95,6 +95,8 @@ HEAD = f"🔄 Model fallback (pinned seat unavailable): {PIN}/claude-haiku-5-5 �
     ("ineligible", "pinned seat not eligible"),
     ("reserved_by:t_0123abcd", "pinned seat reserved"),
     ("unknown_sub", "pinned seat not in the pool"),
+    ("throttle", "pinned seat held back by its new-account limits"),
+    ("fable_reserved", "pinned seat is keeping the rest of its week for Fable"),
 ])
 def test_pinned_refusal_banner_names_the_reason(why, tail):
     line = banner(pin_error(pin_body(why)))
@@ -167,20 +169,74 @@ def test_pinned_refusal_classifies_pin_refused_fall_back_now(headers):
     assert r.should_rotate_credential is False
 
 
-def test_replying_on_line_reads_the_pinned_head():
-    from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
+def replying_on(why, *, waited_s=0.0, pin_provider=PIN, own=None, **row_fields) -> str:
+    """The ⚠️ line the gateway posts at turn end, from the relay's refusal."""
+    import hermes_time
+    from agent.chat_completion_helpers import (
+        _emit_fallback_announce, chat_pin_own_fallback, format_chat_pin_notice)
 
-    err = pin_error(pin_body("drain"))
-    row = failover_row(err, FailoverReason.pin_refused)
-    ag = SimpleNamespace(_primary_runtime={"provider": PIN, "model": "claude-haiku-5-5"},
-                         _last_fallback_event={"head_label": fp.head_label_override(row)})
-    pin = {"provider": PIN, "model": "claude-haiku-5-5"}
-    own, label = chat_pin_own_fallback(ag, pin)
-    assert own is True
-    line = format_chat_pin_notice("claude-fable-5-2", DEST, pin, own_fallback=own,
-                                  fallback_label=label)
+    row = failover_row(pin_error(pin_body(why)), FailoverReason.pin_refused)
+    row.update(row_fields)
+    ag, _ = _agent()
+    ag._primary_runtime = {"provider": pin_provider, "model": "claude-haiku-5-5"}
+    pin = dict(ag._primary_runtime)
+    now = hermes_time.deadline_clock()
+    with patch("hermes_time.deadline_clock", side_effect=lambda: now):
+        _emit_fallback_announce(ag, "claude-haiku-5-5", "claude-fable-5-2", DEST, old_provider=PIN,
+                                announce_enabled=False, record_event=True,
+                                reason=FailoverReason.pin_refused, ledger_row=row)
+        now += waited_s
+        is_own, label = chat_pin_own_fallback(ag, pin)
+        return str(format_chat_pin_notice(
+            "claude-fable-5-2", DEST, pin, own_fallback=is_own if own is None else own,
+            fallback_label=label, fallback_event=ag._last_fallback_event))
+
+
+REPLYING = f"⚠️ replying on {DEST}/claude-fable-5-2 — "
+BACK = f"; back to {PIN}/claude-haiku-5-5 "
+
+
+@pytest.mark.parametrize("why,words", [
+    *((_why, f"pinned seat {phrase}") for _why, phrase in fp.PIN_REFUSAL_PHRASES.items()),
+    ("throttle", "pinned seat held back by its new-account limits"),
+    ("reserved_by:t_0123abcd", "pinned seat reserved"),
+    ("fable_drained", "pinned seat unavailable: fable drained"),
+    ("seat-12 offline", "pinned seat unavailable"),  # not a plain token: no tail
+])
+def test_replying_on_line_says_why_the_pin_was_refused(why, words):
+    assert replying_on(why) == REPLYING + words + BACK + "when it is available"
+
+
+@pytest.mark.parametrize("fields,waited_s,when", [
+    ({"same_err_backoff_s": 1200.0, "cooldown_s": 261.0}, 0, "in about 20 min"),
+    ({"same_err_backoff_s": 1200.0, "cooldown_s": 261.0}, 300, "in about 15 min"),
+    # The sticky cooldown outlasts the bench: the later one gates the return.
+    ({"same_err_backoff_s": 1200.0, "cooldown_s": 6405.0}, 0, "in about 107 min"),
+    ({"same_err_backoff_s": 14400.0}, 0, "in about 4 h"),
+    ({"same_err_backoff_s": 1200.0}, 1300, "when it is available"),  # bench over by turn end
+    ({"cooldown_s": 261.0}, 0, "when it is available"),  # no bench
+])
+def test_replying_on_line_says_when_a_benched_pin_is_retried(fields, waited_s, when):
+    line = replying_on("throttle", waited_s=waited_s, **fields)
+    assert line == REPLYING + "pinned seat held back by its new-account limits" + BACK + when
+
+
+def test_a_seat_kept_for_fable_states_no_time():
+    line = replying_on("fable_reserved", same_err_backoff_s=1200.0)
+    assert line == REPLYING + "pinned seat is keeping the rest of its week for Fable" + BACK + "when it is available"
+
+
+def test_another_seats_refusal_is_not_told_as_the_pins():
+    # The last hop refused PIN, but this chat is pinned elsewhere (the pin failed on an earlier hop).
+    line = replying_on("drain", pin_provider="claude-alx-3")
     assert line == (f"⚠️ replying on {DEST}/claude-fable-5-2 (fallback: pinned seat unavailable)"
-                    f" — pinned route {PIN}/claude-haiku-5-5")
+                    " — pinned route claude-alx-3/claude-haiku-5-5")
+
+
+def test_cross_session_line_does_not_carry_the_refusal():
+    assert replying_on("throttle", own=False, same_err_backoff_s=1200.0) == (
+        f"⚠️ replying on {DEST}/claude-fable-5-2 — this chat is pinned to {PIN}/claude-haiku-5-5; "
+        "emitting session uses a different route")
 
 
 # ── no retry: the refused pin is not re-sent before the fallback ─────────

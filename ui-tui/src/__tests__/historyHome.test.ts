@@ -10,7 +10,7 @@ it('a test that submits input writes a temporary history file, never the real on
 
   // checked before the append, so a run without vitest.setup.ts fails here and writes nothing
   expect(home.startsWith(join(tmpdir(), 'hermes-tui-test-home-'))).toBe(true)
-  append('/image /valid.png')
+  append({ text: '/image /valid.png' })
   expect(existsSync(join(home, '.hermes_history'))).toBe(true)
   expect(readFileSync(join(home, '.hermes_history'), 'utf8')).toContain('+/image /valid.png')
 })

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
-from agent.notice_text import NoticeKind, notice_kind
+from agent.notice_text import NoticeKind, notice_kind, route_status_kind
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway import early_tool_line
 from gateway.config import Platform
@@ -1658,8 +1658,8 @@ class GatewayTurnProgressMixin:
         def present():
             if local_viewer_turn(self):
                 from agent.conversation_compression import compaction_status_kind
-                self._publish_execution("status.update", {"kind": compaction_status_kind(event_type, message),
-                                                          "text": prepared})
+                status_kind = compaction_status_kind(route_status_kind(event_type, message), message)
+                self._publish_execution("status.update", {"kind": status_kind, "text": prepared})
                 if is_route_change:
                     outcome[0] = True
                 return

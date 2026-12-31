@@ -19,6 +19,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from agent.redact import redact_terminal_output
 from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded, time_limit
 from approval.detection.scan_limits import refuse_without_room
@@ -671,6 +672,12 @@ def gateway_lifecycle_block(
         scan_gateway_lifecycle_detail,
     )
 
+    def refuse(text: str) -> str:
+        """*text* can quote a script or a plist, so it is masked like the terminal output that would print that file.
+
+        Without *command*: the masking would tokenize it, and it can be over the scan budget."""
+        return _blocked_json(redact_terminal_output(text), "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER)
+
     def finds(check: Callable[[str], bool]) -> bool:
         """A check that only picks the wording: False when it cannot say within the limits."""
         try:
@@ -684,9 +691,7 @@ def gateway_lifecycle_block(
     # oversized roots never reach shlex here.
     local_backend = env_type == "local"
     if finds(contains_launchctl_submit_command):
-        return _blocked_json(
-            launchctl_refusal(command, local_backend=local_backend), "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
-        )
+        return refuse(launchctl_refusal(command, local_backend=local_backend))
     # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
     # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
     guard_cwd = cwd
@@ -705,12 +710,11 @@ def gateway_lifecycle_block(
         # Not a lifecycle command: a script the command EXECUTES could not be scanned (budget,
         # size, device, live SQLite, cloud placeholder). Say so, or the model rewords and retries
         # the same command in a loop (#113944).
-        return _blocked_json(
+        return refuse(
             f"Blocked: the lifecycle guard could not scan this command or referenced script: {refusal}. "
             "Nothing in the command is known to contain a gateway lifecycle command, but a "
             "script the command executes must be scannable (a regular text file under 1 MiB, at most "
-            "16384 lines, no line over 65,536 characters) before it can run inside the gateway process.",
-            "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
+            "16384 lines, no line over 65,536 characters) before it can run inside the gateway process."
         )
     if unsafe:
         # Name the ownership-scoped route for image-name kills: the intent is almost always "stop
@@ -722,14 +726,13 @@ def gateway_lifecycle_block(
         where = f" Tripped by {hit}." if hit else ""
         if hit and LAUNCHCTL_CALL_HIT in hit:
             where += " " + launchctl_in_script_hint(hit, local_backend=local_backend)
-        return _blocked_json(
+        return refuse(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "
             "kill this command before it could complete (SIGTERM propagates "
             "to child processes). To restart it, call gateway_restart(reason=...): it asks the "
             "user, and the restart runs after this turn ends. No call stops or uninstalls it: "
-            f"ask the user.{where}",
-            "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
+            f"ask the user.{where}"
         )
     return None
 

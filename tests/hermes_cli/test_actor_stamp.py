@@ -179,13 +179,16 @@ def test_old_replay_run(home, board):
     assert rows(c)[0][3] == 'none'
 
 
-def test_stamp_samples_token_once(board, monkeypatch):
+@pytest.mark.parametrize('states,proof', [(['ok', 'absent'], 'none'), (['absent', 'ok'], 'token')])
+def test_token_is_read_when_the_comment_is_written(board, monkeypatch, states, proof):
+    """Rotated between the look and the write, it proves nothing, not the gateway either."""
     c, tid = board
-    states = iter(['ok', 'absent'])
-    monkeypatch.setattr(kb, '_operator_token_state', lambda: next(states))
+    reads = iter(states)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: next(reads))
     kb.add_comment(c, tid, 'default', 'note')
-    assert rows(c)[0][3] == 'token'
-    assert next(states) == 'absent'
+    assert rows(c)[0][3] == proof
+    assert not list(reads)
 
 
 @pytest.mark.parametrize('copy', ['import', 'replay'])
@@ -251,6 +254,23 @@ def test_operator_send_back(board, monkeypatch, claimed, token, proof):
     ok, why = kb.request_changes(c, tid, reason='fix', claimer=author, coverage=json.dumps(reviews.LENSES), **how)
     assert ok, why
     assert last(c)[:2] == (author, proof) and last(c)[2]
+
+
+@pytest.mark.parametrize('token,proof', [('ok', 'token'), ('absent', 'none')])
+def test_cli_send_back_mirror(board, monkeypatch, token, proof):
+    """The human-lane mirror comment is stamped as the coverage comment beside it, and keeps its run link."""
+    import shlex
+    from hermes_cli import kanban
+    c, _ = board
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
+    tid, run = claimed_review(c, monkeypatch, operator_claim=True)
+    c.execute("UPDATE tasks SET session_id='review-session' WHERE id=?", (tid,))
+    out = kanban.run_slash(f'request-changes {tid} fix --coverage {shlex.quote(json.dumps(reviews.LENSES))}')
+    assert 'cannot' not in out, out
+    stored = c.execute('SELECT body, actor_proof, run_id FROM task_comments ORDER BY id').fetchall()
+    assert [r[1:] for r in map(tuple, stored)] == [(proof, run)] * 2, out
+    assert stored[1][0].startswith('changes requested (human review lane)')
 
 
 def test_dispatched_send_back_is_the_run(board):
@@ -335,6 +355,9 @@ def operator_process(board, monkeypatch):
     return board
 
 
+NOT_A_RULING = 'does not count as a ruling'
+
+
 @pytest.mark.parametrize('token', ['absent', 'ok'])
 @pytest.mark.parametrize('admin', [True, False])
 def test_chat_slash_command(operator_process, monkeypatch, admin, token):
@@ -342,7 +365,7 @@ def test_chat_slash_command(operator_process, monkeypatch, admin, token):
     c, tid = operator_process
     monkeypatch.setattr(kb, '_operator_token_state', lambda: token)
     out = kanban.run_slash(f'comment {tid} "from a chat"', session_id='chat', chat_admin=admin)
-    assert 'Comment added' in out
+    assert 'Comment added' in out and NOT_A_RULING in out
     assert last(c)[:2] == ('default', 'none')
 
 
@@ -352,17 +375,18 @@ def test_slash_command_by_surface(operator_process, monkeypatch, surface):
     from hermes_cli.kanban_slash_surface import forwarded_slash
     c, tid = operator_process
     monkeypatch.setattr(kb, '_process_is_gateway', lambda: False)
-    assert 'Comment added' in forwarded_slash(f'comment {tid} note', surface=surface)
+    out = forwarded_slash(f'comment {tid} note', surface=surface)
+    assert 'Comment added' in out and (NOT_A_RULING in out) == bool(surface)
     assert last(c)[:2] == ('default', 'none' if surface else 'gateway')
 
 
-def test_cli_child_of_the_browser(operator_process, monkeypatch):
+def test_cli_child_of_the_browser(operator_process, monkeypatch, capsys):
     from hermes_cli import kanban, kanban_actors as actors
     c, tid = operator_process
     assert actors.WEB_CHAT_ENV == kanban.WEB_CHAT_ENV
     monkeypatch.setenv(kanban.WEB_CHAT_ENV, '1')
     assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
-    assert last(c)[:2] == ('default', 'none')
+    assert last(c)[:2] == ('default', 'none') and NOT_A_RULING in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('platform', ['discord', 'api_server', 'webhook'])
@@ -403,9 +427,88 @@ def test_orphan_menu(operator_process, monkeypatch):
     assert last(c)[:2] == ('kanban-orphan-menu', 'none')
 
 
-# --- what is kept between comments ---------------------------------------------------------------
+# --- when the process is looked at ---------------------------------------------------------------
 
-def test_ancestry_is_looked_up_once(board, monkeypatch):
+@pytest.fixture
+def looks(board, monkeypatch):
+    """[(question, whether the board's write lock was held)]"""
+    c, seen = board[0], []
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: seen.append(('worker', c.in_transaction)))
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway',
+                        lambda name: seen.append(('gateway', c.in_transaction)) or True)
+    return seen
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on', 'off'])      # off: the journal's line keeps an operator's proof
+def test_first_comment_looks_before_the_write_lock(home, board, looks, mode):
+    c, tid = board
+    rec.switch(home, actors=mode)
+    kb.add_comment(c, tid, 'default', 'note')
+    assert looks == [('worker', False), ('gateway', False)]
+    assert last(c)[1] == (None if mode == 'off' else 'gateway')
+
+
+@pytest.mark.parametrize('surface', ['tool', 'cli'])
+def test_label_check_and_proof_share_one_look(tmp_path, monkeypatch, surface):
+    from tools import kanban_tools
+    from hermes_cli import kanban
+    rec.switch(rec.isolate(tmp_path, monkeypatch), actors='shadow')
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    kb.init_db()
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='comment test')
+        seen = []
+        monkeypatch.setattr(ident, '_ancestry', lambda: seen.append('worker') or [])
+        monkeypatch.setattr(ident, '_operator_gateway_pids', lambda name: seen.append('gateway') or frozenset())
+        if surface == 'tool':
+            assert json.loads(kanban_tools._handle_comment({'task_id': tid, 'body': 'note'}))['ok']
+        else:
+            assert kanban._cmd_comment(SimpleNamespace(task_id=tid, text=['note'], max_len=None, author=None)) == 0
+        assert last(c)[:2] == ('unverified:default', 'none')
+    assert seen == ['worker', 'gateway']
+
+
+@pytest.mark.parametrize('verb', ['unblock', 'triage', 'send back'])
+def test_a_verb_that_comments_looks_before_the_write_lock(board, looks, verb):
+    c, _ = board
+    if verb == 'unblock':
+        tid = kb.create_task(c, title='q', initial_status='blocked')
+        looks.clear()
+        assert kb.unblock_task(c, tid, comment=('default', 'go on', None, None))
+    elif verb == 'triage':
+        tid = kb.create_task(c, title='q', triage=True)
+        looks.clear()
+        assert kb.triage_resolve_task(c, tid, to='todo', reason='go on', actor='default')[0]
+    else:
+        tid = reviews._in_review(c)
+        looks.clear()
+        ok, why = kb.request_changes(c, tid, reason='fix', claimer='default', coverage=json.dumps(reviews.LENSES),
+                                     session_ref=kb.derive_session_ref('s'), human_mirror=('fix', None))
+        assert ok, why
+        assert [r[3] for r in rows(c)] == ['gateway'] * 2
+    assert looks == [('worker', False), ('gateway', False)]
+    assert last(c)[1] == 'gateway'
+
+
+def test_no_answer_is_kept_for_the_next_comment(board, monkeypatch):
+    c, tid = board
+    worker, gateway = [None], [True]
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: worker[0])
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: gateway[0])
+
+    def proof():
+        kb.add_comment(c, tid, 'default', 'note')
+        return last(c)[1]
+
+    assert proof() == 'gateway'
+    gateway[0] = False          # the gateway's record is gone
+    assert proof() == 'none'
+    worker[0] = 'daedalus'      # the dispatcher recorded this process's pid
+    assert proof() == 'run'
+
+
+def test_ancestry_is_looked_up_once_under_the_callers_lock(board, monkeypatch):
     from hermes_cli import kanban_actors as actors
     c, tid = board
     looks, clock, worker, gateway = [], [1000.0], [None], [False]
@@ -414,7 +517,8 @@ def test_ancestry_is_looked_up_once(board, monkeypatch):
     monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: looks.append('gateway') or gateway[0])
 
     def proof():
-        kb.add_comment(c, tid, 'default', 'note')
+        with kb.write_txn(c):
+            kb.add_comment(c, tid, 'default', 'note')
         return last(c)[1]
 
     assert proof() == 'none'

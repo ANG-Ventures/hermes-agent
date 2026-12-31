@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { PasteEvent } from '../components/textInput.js'
 import { droppedTokens, expandTokens, imageAttachments, imageToken, mediaToken, nextImageIndex } from '../domain/attachments.js'
+import { historyEntry, recalledEntry } from '../domain/historyEntry.js'
 import { collapsePasteSpan, expandPasteChip, insideSpan, type PasteSpan, shiftSpan } from '../domain/pasteExpand.js'
 import { useCompletion } from '../hooks/useCompletion.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
@@ -130,15 +131,28 @@ export function looksLikeDroppedPath(text: string): boolean {
   return false
 }
 
-/** What the composer holds of a queued row, from the moment the row is loaded until the draft is sent or emptied. */
+/**
+ * What the composer holds of a text put into it (a queued row, a history entry, an earlier prompt), from the
+ * moment it is loaded until the draft is sent or emptied.
+ */
 interface RowDraft {
   chips: readonly ComposerToken[]
-  /** The user did not type the row, so nothing here is read for shell. */
+  /** The user did not type the text, so nothing here is read for shell. */
   data: boolean
   /** The row left with its text: only an input line still showing that text is the row's. */
   left?: boolean
   /** As loaded; undefined for a draft that was already edited. */
   text?: string
+}
+
+/** Text the user did not type, that belongs to no queued row. */
+const dataDraft = (): RowDraft => ({ chips: [], data: true })
+
+/** Input history while it is browsed: the entry shown, and the draft that comes back below the newest one. */
+interface HistoryBrowse {
+  chips: readonly ComposerToken[]
+  draft: { row: null | RowDraft; text: string }
+  shown: string
 }
 
 /** The draft an in-flight paste or attach was started on. */
@@ -264,10 +278,16 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     takeQ
   } = useQueue(gw)
 
-  const { historyRef, historyIdx, setHistoryIdx, historyDraftRef, pushHistory } = useInputHistory()
+  const { historyRef, historyIdx, setHistoryIdx, remember } = useInputHistory()
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
 
   const rowDraft = useRef<null | RowDraft>(null)
+  const browse = useRef<HistoryBrowse | null>(null)
+
+  const leaveHistory = useCallback(() => {
+    browse.current = null
+    setHistoryIdx(null)
+  }, [setHistoryIdx])
 
   const clearIn = useCallback(() => {
     rowDraft.current = null
@@ -278,9 +298,8 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     setInputBuf([])
     setComposerTokens([])
     selectRow(null)
-    setHistoryIdx(null)
-    historyDraftRef.current = ''
-  }, [historyDraftRef, setComposerTokens, setHistoryIdx, setInput, setInputBuf, setPasteSpan, selectRow])
+    leaveHistory()
+  }, [leaveHistory, setComposerTokens, setInput, setInputBuf, setPasteSpan, selectRow])
 
   /**
    * Fold the expanded paste back into a chip; its payload is the text as
@@ -351,6 +370,11 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         rowDraft.current = null
       }
 
+      // An edited entry is the draft now.
+      if (browse.current && value !== browse.current.shown) {
+        leaveHistory()
+      }
+
       const gone = droppedTokens(tokensRef.current, [...inputBufRef.current, value].join('\n')).filter(
         token => !(own && unlanded.current.has(token))
       )
@@ -372,7 +396,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       gone.forEach(token => unlanded.current.delete(token))
       setComposerTokens(prev => prev.filter(token => !gone.includes(token)))
     },
-    [gw, queueEditRef, queueRef, setComposerTokens]
+    [gw, leaveHistory, queueEditRef, queueRef, setComposerTokens]
   )
 
   /**
@@ -397,12 +421,8 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       draftEpoch.current++
       setInput('')
       setComposerTokens([])
-
-      if (historyDraftRef.current === text) {
-        historyDraftRef.current = ''
-      }
     }
-  }, [historyDraftRef, setComposerTokens, setInput])
+  }, [setComposerTokens, setInput])
 
   const isRowData = useCallback((text: string) => {
     const draft = rowDraft.current
@@ -435,6 +455,60 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       setComposerTokens(prev => [...prev, ...(chips ?? [])])
     },
     [leaveRow, queueDraft, queueRef, selectRow, setComposerTokens, syncTokens]
+  )
+
+  /** Keep `draft`, the composer's text, for ↑ with what of it was typed. */
+  const pushHistory = useCallback(
+    (draft: string) => {
+      const typed = !isRowData(draft)
+      // A paste opened with Ctrl+P is still a paste.
+      const folded = collapsePaste(draft)
+      remember(historyEntry(folded, tokensRef.current, typed))
+    },
+    [collapsePaste, isRowData, remember]
+  )
+
+  /** Show history entry `index`, or with null the draft that was there before; each brings its own chips and mark. */
+  const recallHistory = useCallback(
+    (index: null | number) => {
+      if (index === null) {
+        if (browse.current) {
+          const { chips, draft } = browse.current
+          setPasteSpan(null)
+          rowDraft.current = draft.row
+          setComposerTokens(prev => prev.filter(token => !chips.includes(token)))
+          leaveHistory()
+          setInput(draft.text)
+        }
+
+        return
+      }
+
+      const entry = historyRef.current[index]
+
+      if (!entry) {
+        return
+      }
+
+      setQueueEdit(null)
+
+      const draft = browse.current?.draft ?? {
+        text: collapsePaste(),
+        row: rowDraft.current?.left ? null : rowDraft.current
+      }
+
+      // The draft's own chips stay behind the entry's, for when it comes back.
+      const own = tokensRef.current.filter(token => !browse.current?.chips.includes(token))
+      const { chips, display } = recalledEntry(entry, own)
+
+      setPasteSpan(null)
+      browse.current = { chips: chips ?? [], draft, shown: display }
+      rowDraft.current = chips ? null : dataDraft()
+      setComposerTokens([...own, ...(chips ?? [])])
+      setHistoryIdx(index)
+      setInput(display)
+    },
+    [collapsePaste, historyRef, leaveHistory, setComposerTokens, setHistoryIdx, setInput, setPasteSpan, setQueueEdit]
   )
 
   const discardToken = useCallback(
@@ -1121,7 +1195,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       setComposerTokens(prev => [...kept, ...prev])
 
       if (data) {
-        rowDraft.current = { chips: [], data }
+        rowDraft.current = dataDraft()
       }
 
       if (buffered) {
@@ -1202,10 +1276,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       restoreDraft,
       pushHistory,
       queueDraft,
+      recallHistory,
       removeQueue: removeQ,
       setCompIdx,
       setComposerTokens,
-      setHistoryIdx,
       setInput,
       setInputBuf,
       setQueueEdit,
@@ -1231,10 +1305,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       restoreDraft,
       pushHistory,
       queueDraft,
+      recallHistory,
       removeQ,
       setCompIdx,
       setComposerTokens,
-      setHistoryIdx,
       setInput,
       setQueueEdit,
       takeQ,
@@ -1249,14 +1323,13 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     () => ({
       inputGeneration,
       deferRestoreSubmit,
-      historyDraftRef,
       historyRef,
       queueEditRef,
       queueRef,
       submitRef,
       tokensRef
     }),
-    [historyDraftRef, historyRef, queueEditRef, queueRef, submitRef]
+    [historyRef, queueEditRef, queueRef, submitRef]
   )
 
   const state = useMemo(

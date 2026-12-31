@@ -326,10 +326,11 @@ LATER_LINE_EDITS = (
     ("hermes_cli/kanban.py",
      '''        refusal, studio_pin = _ksbp.edit_preflight(
             body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
-            lambda: placement_attrs_for_edit(conn, args.task_id),
+            lambda: placement_edit_view(conn, args.task_id),
         )
-        if refusal:
-            return _err(f"kanban edit: {refusal}", 2)
+        why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
+        if refusal or why:
+            return _err(f"kanban edit: {refusal or why}", 2)
 ''',
      '''        if studio_pin:
             # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).

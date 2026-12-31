@@ -288,7 +288,7 @@ def _run_worker_turns(agent, frame, history):
         from gateway.reply_delivery import managed_reply_kwargs
         from gateway.session_display import worker_display_kwargs
         from gateway.session_results import run_claimed_turn
-        display = {**worker_display_kwargs(), **managed_reply_kwargs(frame)}
+        display = {**worker_display_kwargs(frame['text']), **managed_reply_kwargs(frame)}
         author = frame.get('turn_author')
         # HADESK-838: frame the quote for the model only; the managed worker's row keeps frame['text'].
         model_text = with_reply_context(
