@@ -841,14 +841,16 @@ hermes sessions set-model --revert
 ```
 
 In a chat, `/model-batch` takes the same flags. It posts the list and asks first; a yes moves only the chats in that
-list. Only the gateway's owner can use it. In a chat that others can read, it lists only that chat
+list. Only the gateway's owner can use it, and only the owner who asked can answer. Telegram topics of one group share
+one model choice: the list says how many other sessions follow. In a chat that others can read, it lists only that chat
 and the counts; the full list goes to your direct messages. If that cannot be delivered, nothing is changed.
 
 - **Which chats:** session ids, `--all-active` (active in the last 24 hours), or `--where` with `platform`,
   `profile`, `provider`, `model` (what the chat runs now), `title` (text in it) and `active` (hours, or `30m`, `2d`).
   `provider` and `model` also match the
   fallback a chat runs on for now. A comma means any of the values; several keys must all match. CLI, TUI and Desktop windows are not included.
-- **Where to:** `--model`, `--provider` or both. With only `--provider` each chat keeps its model. `--effort` also sets
+- **Where to:** `--provider`, `--model` or both. With only `--provider` each chat keeps its model; `--model` alone must be an
+  alias that names a lane. `--effort` also sets
   the reasoning effort. A model the lane does not list is refused with the list. A provider that is one seat needs
   `--pin-sub REASON`, a flagship model `--allow-flagship REASON`, and a model with a cost or data-use warning `--yes`.
   With only `--provider`, a chat whose own model the lane does not list, or is a flagship without that flag, is
@@ -859,6 +861,7 @@ and the counts; the full list goes to your direct messages. If that cannot be de
   meantime is left alone. `--until` does it at a time (`+6h`, epoch seconds or ISO-8601), also after a restart;
   if that fails five times over 20 minutes, the chat is told. The command ends with an error code when a chat could not
   be moved or put back; run `--revert` again to retry.
+  A chat whose model you changed and then set back to the batch's own model counts as unchanged.
 - **Skipped, with the reason:** another person's chat, a channel with a pinned model, a chat whose profile excludes the
   provider (`model_catalog.excluded_providers`) or cannot run the model, a chat that already runs there, and a chat on
   an unsupported adapter (only Discord and Telegram chats can be moved). Yours are

@@ -45,6 +45,7 @@ class Row:
     state: State = "planned"
     note: str = ""
     mid_turn: bool = False
+    others: int = 0  # sessions not in this batch that share the chat's one model choice, so they move with it
     #: The chat's saved choice before the switch: None = it had none and followed the configuration.
     prior: Optional[dict[str, Any]] = None
     prior_effort: str = ""  # the /reasoning argument that restores the effort; "" = this batch sets none

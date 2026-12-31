@@ -30,7 +30,7 @@ _USAGE = ("Usage: `/model-batch --where platform=discord provider=claude-alr --m
 # -- the table ------------------------------------------------------------------------------------
 
 _SHOWN = ("session_key", "session_id", "title", "platform", "profile", "from_model", "from_provider", "to_model",
-          "to_provider", "state", "note", "mid_turn", "compressed", "tokens_before", "tokens_after")
+          "to_provider", "state", "note", "mid_turn", "others", "compressed", "tokens_before", "tokens_after")
 
 
 def view(batch: Batch, rows: list[Row], *, dry_run: bool = False, warnings: Optional[list[str]] = None) -> dict[str, Any]:
@@ -72,6 +72,8 @@ def _row_line(row: Row) -> str:
     if row.compressed:
         size = f" {row.tokens_before:,} -> {row.tokens_after:,} tokens" if row.tokens_before and row.tokens_after else ""
         result += f"; compressed {row.compressed}{size}"
+    if row.others:
+        result += f"; {row.others} more sessions of that chat follow it"
     if row.note:
         result += f": {row.note}"
     moves = f"{route_line(row.from_model, row.from_provider)} -> {route_line(row.to_model, row.to_provider)}"
@@ -159,8 +161,8 @@ async def slash_command(runner: Any, event: Any) -> Optional[str]:
     count = "this chat" if len(asked) == 1 else f"these {len(asked)} chats"
     verb = f"Put {count} back?" if request.revert else f"Move {count}?"
     return await runner._request_slash_confirm(
-        event=event, command="model-batch", title=verb, handler=on_choice,
-        message=f"**{verb}** They are listed above. Text fallback: `{prefix}approve` or `{prefix}cancel`.")
+        event=event, command="model-batch", title=verb, handler=on_choice, requester_only=True,
+        message=f"**{verb}** See the list above. Text fallback: `{prefix}approve` or `{prefix}cancel`.")
 
 
 async def _posted(runner: Any, event: Any, text: str) -> bool:

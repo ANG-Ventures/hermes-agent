@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -108,8 +109,13 @@ class Selection:
         """``(model, provider)`` with aliases resolved, past the same checks a card's set-model passes. Blocking."""
         from hermes_cli.model_policy import canonical_model_pair, firepower_guard_error, pinned_sub_provider_error
         from hermes_cli.model_registry import UnknownModel, require
+        from hermes_cli.model_switch import _load_direct_aliases
 
         request = self._request
+        alias = _load_direct_aliases()[0].get(request.model.strip().lower())
+        if alias is not None and alias.base_url and not request.provider:
+            raise BatchRefused(f"{request.model} names an endpoint of its own, which a batch does not carry over; "
+                               "add --provider, or use /model in each chat")
         model, provider = canonical_model_pair(request.model, request.provider or None)
         model, provider = model or "", provider or ""
         if not provider:
@@ -250,11 +256,15 @@ class Selection:
     def _skip_shared_choices(self, rows: list[Row]) -> None:
         """A chat's participants can have a session each and share ONE model choice: move it once."""
         movers: dict[Any, Row] = {}
+        store, listed = self._runner.session_store, {row.session_key for row in rows}
+        unlisted = Counter(store._chat_pin_key(entry.session_key, entry) for entry in store.snapshot_entries()
+                           if entry.session_key not in listed)
         for row in rows:
-            choice = self._runner.session_store._chat_pin_key(row.session_key)
+            choice = store._chat_pin_key(row.session_key)
             if row.state == "skipped" or choice is None:
                 continue
             if first := movers.get(choice):
                 self._skipped(row, f"it shares the model choice of {first.session_id}")
             else:
                 movers[choice] = row
+                row.others = unlisted[choice]

@@ -3463,11 +3463,11 @@ class GatewayBusySessionMixin:
         return result
 
     async def _request_slash_confirm(
-        self, *, event: MessageEvent, command: str, title: str, message: str, handler
+        self, *, event: MessageEvent, command: str, title: str, message: str, handler, requester_only: bool = False
     ) -> Optional[str]:
         """Ask the user to confirm a slash command; ``handler(choice)`` runs on "once"/"always"/
         "cancel" and its return is sent as a message. Returns None if buttons rendered, else the
-        text-fallback message (which IS the ack)."""
+        text-fallback message (which IS the ack). ``requester_only``: nobody else may answer."""
         from approval import slash_confirm as _slash_confirm_mod
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -3483,7 +3483,7 @@ class GatewayBusySessionMixin:
         from approval.context import prompt_authority
         actor = event if event.user_id is not None else source  # as session_context binds it
         _slash_confirm_mod.register(session_key, confirm_id, command, handler, authority=prompt_authority(
-            str(event.sender_id() or ""), str(actor.user_name or ""), str(getattr(source, "chat_type", None) or "")))
+            str(event.sender_id() or ""), str(actor.user_name or ""), str(getattr(source, "chat_type", None) or "")) | {"requester_only": requester_only})
 
         adapter = self._delivery_adapter_for(source)
         metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))

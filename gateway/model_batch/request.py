@@ -58,7 +58,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Select live chats: platform, profile, provider, model (what the chat runs now), title "
                              "(text in it), active (hours, default 24). Comma = any of; several keys = all of")
     parser.add_argument("--all-active", action="store_true", help="Select every chat active in the last 24 hours")
-    parser.add_argument("--model", default="", help="Model or alias. Omit to keep each chat's model and move only its lane")
+    parser.add_argument("--model", default="", help="Model, with --provider unless it is an alias that names a lane. Omit to move only the lane")
     parser.add_argument("--provider", default="", help="Lane, or one pinned seat (claude-apx-N, needs --pin-sub)")
     parser.add_argument("--effort", default="", metavar="LEVEL", help="Also set the reasoning effort")
     parser.add_argument("--compress", action="store_true", help="Compact each chat before its switch")

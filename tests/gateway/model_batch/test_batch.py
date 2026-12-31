@@ -382,6 +382,51 @@ async def test_where_others_read_other_chats_are_listed_only_in_the_owners_direc
 
 
 @pytest.mark.asyncio
+async def test_only_the_owner_who_asked_may_answer(rig, monkeypatch):
+    from approval import slash_confirm
+    from gateway.approval_actor import slash_confirm_refusal
+
+    a = await rig.chat(_src(A))
+    monkeypatch.setattr("gateway.owner_reach.configured_owner_ids", lambda: {"telegram": frozenset({OWNER})})
+    await rig.runner._handle_model_batch_command(
+        _event(f"/model-batch {a} --model gpt-5.5 --provider openrouter --reason x", _src(A)))
+    key = rig.runner._session_key_for_source(_src(A))
+    confirm_id = slash_confirm.get_pending(key)["confirm_id"]
+    try:
+        for extra in ({}, {"group_allow_admin_from": ["u2"]}, {"group_allow_admin_from": [OWNER, "u2"]}):
+            assert slash_confirm_refusal(key, confirm_id, "u2", extra=extra)
+            assert slash_confirm_refusal(key, confirm_id, OWNER, extra=extra) is None
+    finally:
+        slash_confirm.clear(key)
+
+
+@pytest.mark.asyncio
+async def test_the_list_counts_unlisted_topics_that_share_the_model_choice(rig):
+    ten, twenty = await rig.chat(_src(A, thread_id="10")), await rig.chat(_src(A, thread_id="20"))
+    batch = await rig.run(ten, *TO, "--dry-run")
+    assert batch.rows[0].others == 1 and "1 more sessions of that chat follow it" in table(view(batch, batch.rows))
+    assert [row.others for row in (await rig.run(ten, twenty, *TO, "--dry-run")).rows] == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_the_owner_can_no_longer_act_in_is_left_alone(rig, monkeypatch):
+    a = await rig.chat(_src(A))
+    batch, _ = await rig.engine.switch(parse_tokens([a, *TO]), ACTOR)
+    monkeypatch.setattr(rig.runner, "_source_as_user", lambda *_a: None)  # before its task runs
+    await rig.settled(batch)
+    assert _states(batch) == {a: "failed"} and rig.pinned(a) is None
+
+
+@pytest.mark.asyncio
+async def test_an_alias_with_its_own_endpoint_is_refused(rig):
+    a = await rig.chat(_src(A))
+    rig.cfg_path.write_text(rig.cfg_path.read_text() + (
+        "\nmodel_aliases:\n  theta: {model: theta-1, provider: custom, base_url: 'http://127.0.0.1:9/v1'}\n"))
+    with pytest.raises(BatchRefused, match="endpoint of its own"):
+        await rig.run(a, "--model", "theta", "--reason", "x")
+
+
+@pytest.mark.asyncio
 async def test_a_chat_on_an_adapter_that_cannot_admit_it_is_skipped_as_unsupported(rig, monkeypatch):
     a = await rig.chat(_src(A))
     monkeypatch.delattr(type(rig.adapter), "chat_refusal", raising=False)

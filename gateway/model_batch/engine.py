@@ -179,7 +179,11 @@ class ModelBatches:
             if entry is None:
                 await self._settle(batch, row, "failed", "the chat's session is gone")
                 return
-            source = self._source(entry, row)
+            source = self._runner._source_as_user(entry, row.acting_user)
+            if source is None:
+                await self._settle(batch, row, "switched" if row.state == "reverting" else "failed",
+                                   "the chat is no longer the owner's")
+                return
             if self._runner._delivery_adapter_for(source) is None:
                 row.note = "waiting for its platform to connect"
                 return
@@ -191,10 +195,6 @@ class ModelBatches:
             await self._fail(batch, row, exc)
         finally:
             self._busy_rows.discard(mark)
-
-    def _source(self, entry: Any, row: Row) -> Any:
-        """The source the row was admitted with: the chat, acting as the user the batch acts for there."""
-        return self._runner._source_as_user(entry, row.acting_user) or self._runner._restored_source(entry)
 
     async def _arm(self, batch: Batch, row: Row, source: Any) -> None:
         mark, turn = (batch.id, row.session_key), turn_mark(self._runner, source)
