@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat
 from agent.i18n import t
 from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
@@ -441,7 +442,8 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
     concrete model, resolve that runtime and set ``routed=True``. A ``model_by_main`` entry that
-    matches the session's main model wins over that pair and changes only the model."""
+    matches the session's main model wins over that pair and changes only the model. A configured
+    route onto a seat reserved for Fable moves to its model's alias lane, or raises ReviewSeatReserved."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -457,7 +459,12 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     task_provider, task_model, task_base_url, task_api_key = (
         str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
     )
-    if by_main := _review_model_by_main(agent, task):
+    by_main, moved = _review_model_by_main(agent, task), None
+    if by_main or (task_provider and task_model):
+        moved = lane_off_reserved_seat(*((agent.provider, by_main) if by_main else (task_provider, task_model)))
+    if moved:
+        (task_provider, task_model), task_base_url, task_api_key = moved, None, None
+    elif by_main:
         return parent if by_main == agent.model else _same_provider_runtime(agent, parent, by_main)
     if not (task_provider and task_provider != "auto" and task_model) or (
         task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
@@ -476,6 +483,8 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
             "args": list(rp.get("args") or []), "routed": True,
         }
     except Exception as e:
+        if moved:  # the main model would be the costly one the config moved the review off
+            raise ReviewSeatReserved(f"the seat is reserved for Fable and {task_provider} is not usable: {e}") from e
         _warn_review_routing_fallback(agent, task_provider, task_model, e)
         return parent
 
@@ -1838,15 +1847,16 @@ def _run_review_in_thread(
     # A client that can't carry Hermes tool calls back would spawn a fork that cannot write
     # anything. Checked BEFORE the thread-scoped silence so the warning is not swallowed; cheap
     # check first so the normal path never resolves the runtime twice.
-    if not _parent_can_emit_tool_calls(agent) and not _resolve_review_runtime(agent, task_cfg).get("routed"):
-        logger.warning(
-            "Background review skipped: provider %r cannot emit Hermes tool calls, "
-            "so the review fork could not write memories or skills. Set "
-            "auxiliary.background_review.{provider,model} to route the review to a normal model.",
-            getattr(agent, "provider", "?"),
-        )
-        _set_thread_approval_callback(None)
-        return
+    with suppress(ReviewSeatReserved):  # reported below, where the fork build raises it again
+        if not _parent_can_emit_tool_calls(agent) and not _resolve_review_runtime(agent, task_cfg).get("routed"):
+            logger.warning(
+                "Background review skipped: provider %r cannot emit Hermes tool calls, "
+                "so the review fork could not write memories or skills. Set "
+                "auxiliary.background_review.{provider,model} to route the review to a normal model.",
+                getattr(agent, "provider", "?"),
+            )
+            _set_thread_approval_callback(None)
+            return
     st = _ReviewForkState()
     # The gateway's stop may close the parent's handle while the review runs: the fork records its usage through its
     # own reference on the same store, released when the fork finishes.
@@ -1894,6 +1904,10 @@ def _run_review_in_thread(
         _log_review_completion(st.review_usage, _classify_review_result(actions))
         if actions:
             _publish_review_summary(agent, actions)
+    except ReviewSeatReserved as e:
+        logger.warning("Background review skipped: %s", e)
+        if explicit:  # /refine already told the user it started
+            agent._emit_auxiliary_failure(t("display.review.aux_failure_label"), e)
     except Exception as e:
         logger.warning("Background memory/skill review failed: %s", e)
         if st.review_usage:
