@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Iterable
 
+from gateway.kanban_wake_freshness import _FOLD_NOTE
+
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
 DIGEST_LINE_KEY = "wake_digest_line"
 #: Event metadata, set by the producer (``kanban_boomerang_wake.resurface``): this wake's text is a boomerang child's
@@ -97,9 +99,9 @@ def as_reads(stored: Any) -> list:
 
 def join_reads(kept: Any, more: Any, *, head: str = "", head_is_read: bool = False) -> list:
     """The children's reads a waiting wake carries, with *more*: each whole and once, the newest ``MAX_READS``, after
-    the number of those dropped, if any. *head*: the text shown above them, one of the eight if it is a read."""
+    the number of those dropped, if any. A read that came again counts as new (Prism 5d3b7d45f25e). *head*: the text shown above them, one of the eight if it is a read."""
     both = [*as_reads(kept), *as_reads(more)]
-    reads = list(dict.fromkeys(read for read in both if isinstance(read, str) and read != head))
+    reads = list(dict.fromkeys(read for read in reversed(both) if isinstance(read, str) and read != head))[::-1]
     over = max(0, len(reads) - (MAX_READS - head_is_read))
     dropped = over + sum(n for n in both if isinstance(n, int))
     return [dropped, *reads[over:]] if dropped else reads
@@ -118,20 +120,20 @@ def child_read_meta(items: Iterable[dict]) -> dict:
 
 
 def is_child_read(meta: dict) -> bool:
-    """The producer's marker; for an owner wake queued before it existed (a restart brings it back), its sub-kind."""
-    unmarked = meta.get("wake_sub") == "boomerang" and bool(meta.get("kanban_owner_wake"))
-    return bool(meta.get(CHILD_READ_KEY, unmarked))
+    """The producer's marker; without one (a control-socket wake, or one queued before it existed), the sub-kind."""
+    return bool(meta.get(CHILD_READ_KEY, meta.get("wake_sub") == "boomerang"))
 
 
 def base_text(event: Any) -> str:
-    """The text of *event* without the reads its slot kept. A folded wake that a restart queued again has only the
-    whole text, which ends with them."""
+    """The text of *event* without the folded-notices line and the reads its slot added. A folded wake that a restart
+    queued again has only the whole text, which ends with them."""
     base = getattr(event, "_wake_base_text", None)
     if base is not None:
         return base
     meta = getattr(event, "metadata", None) or {}
     block = reads_block(meta.get("card_id"), meta.get(KEPT_READS_KEY))
-    return (event.text or "").removesuffix(f"\n\n{block}") if block else event.text or ""
+    text = (event.text or "").removesuffix(f"\n\n{block}") if block else event.text or ""
+    return _FOLD_NOTE.sub("", text) if meta.get("wake_folded") else text
 
 
 def child_reads(event: Any) -> list:

@@ -14,6 +14,7 @@ import pytest
 from gateway import queue_mgmt as qm
 from gateway.platforms.event import MessageEvent
 from gateway.wake_kind import KANBAN, wake_meta
+from hermes_cli import kanban_db as kb
 from tests.gateway.test_kanban_boomerang_wake_citation_retry import _raw_event
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
     _claimed_entry, _review_card, _run, _verdict, env)
@@ -213,3 +214,55 @@ def test_a_full_slot_queued_again_after_a_restart_stays_at_eight(env):  # health
     (slot,) = _queue_and_release(read, [_nth(read, 10), spooled, page])
     assert _shown(slot) == list(range(3, 11)) and slot.count("dropped") == 1
     assert "2 earlier reports of this card were dropped" in slot
+
+
+@pytest.mark.parametrize("ahead", [[], [FILLER]], ids=["slot", "digest"])
+def test_a_read_that_came_again_counts_as_new(env, ahead):  # health: allow F811 -- a pytest fixture
+    """Prism 5d3b7d45f25e: the limit drops the read that is oldest by its LAST arrival."""
+    tid, read = _read(env)
+    order = [*range(1, 9), 1, 9]
+    last = _queue_and_release(read, [*ahead, *(_nth(read, n) for n in order), tid])[-1]
+    assert _shown(last) == [3, 4, 5, 6, 7, 8, 1, 9]
+
+
+def test_a_read_that_came_again_after_a_restart_is_shown_once(env):  # health: allow F811 -- a pytest fixture
+    """Prism 834aafa0f49a: the text a restart brings back also holds the folded-notices line."""
+    tid, read = _read(env)
+    folded = _nth(read, 8)
+    _queue_and_release(read, [*(_nth(read, n) for n in range(1, 8)), folded])
+    def spooled():
+        return MessageEvent(text=folded.text, internal=True, wake_kind=KANBAN, metadata=dict(folded.metadata))
+    (slot,) = _queue_and_release(read, [spooled(), _nth(read, 8), tid])
+    assert _shown(slot) == list(range(1, 9)) and "dropped" not in slot
+    assert slot.count("earlier notices for this card") == 1 and "[9 earlier notices" in slot
+    (slot,) = _queue_and_release(read, [_nth(read, 8), spooled(), tid])   # the other way round
+    assert _shown(slot) == list(range(1, 9)) and "[9 earlier notices" in slot
+
+
+def test_a_notice_whose_card_closed_still_brings_the_read_it_carries(env):  # health: allow F811 -- a pytest fixture
+    """Prism 22dc02194825: the release check drops a stale notice, never one that carries a read."""
+    from gateway import kanban_wake_freshness as fresh
+    tid, read = _read(env)
+    text = read.text
+
+    def notice():
+        said = f"[kanban] {tid} blocked"
+        return _notice(tid, said, kanban_wake_cards=[fresh.card_entry(None, tid, ["blocked"], 1, said)])
+    carrying, plain = notice(), notice()
+    _queue_and_release(read, ["READ", carrying])
+    _queue_and_release(read, [tid, plain])
+    with kb.connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+    assert fresh.filter_event(plain) is True
+    assert fresh.filter_event(carrying) is False and text in carrying.text
+
+
+def test_a_control_wake_that_names_itself_a_boomerang_is_kept_whole(env):  # health: allow F811 -- a pytest fixture
+    """Prism 6497b094383b at 239e38b782cd: the control socket passes ``wake_sub`` on, and no marker."""
+    from gateway.wake_kind import control_wake_identity
+    tid, read = _read(env)
+    text = "Handback\nOnly copy of the finding"
+    kind, meta = control_wake_identity({"wake_kind": "kanban", "wake_sub": "boomerang", "card_id": tid}, text)
+    for ahead in ([], [FILLER]):
+        event = MessageEvent(text=text, internal=True, wake_kind=kind, metadata=dict(meta))
+        assert text in _queue_and_release(read, [*ahead, event, _notice(tid)])[-1]

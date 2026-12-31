@@ -1557,6 +1557,7 @@ class GatewayBusySessionMixin:
                 # Prism 63b1808fb7c3: a tier-1 page never overwrites an unread FAILSAFE either.
                 self._note_deadman_suppressed(session_key, old, event, card, kinds)
                 return True
+            kinds += meta.get(WAKE_FOLDED_KINDS) or []   # its own, if a restart queued a folded wake again
             event.metadata = {**meta, WAKE_FOLDED_KINDS: kinds, "wake_folded": len(kinds)}
             if both:   # Prism 63b1808fb7c3: a FAILSAFE replacing a queued tier-1 page is still escalated
                 if old_meta.get("deadman_suppressed"):
