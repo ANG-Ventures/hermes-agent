@@ -177,6 +177,8 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             for card, line in e._wake_digest["cards"].items():
                 wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
             digest._wake_digest["other"].extend(e._wake_digest["other"])
+            if e._wake_digest.get("waited"):   # its lines are whole texts: a later wake must not replace one
+                digest._wake_digest["waited"] = True
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
             _add_to_wake_digest(digest, e, released=True)

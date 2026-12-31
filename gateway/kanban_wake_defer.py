@@ -151,10 +151,9 @@ class PendingWakes:
         self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
         # gateway/kanban_wake_window.py: the wakes that wait there (in this file too), when each chat last got one,
-        # when to ask a chat again that refused, the sends under way and the task that watches.
+        # the sends under way and the task that watches.
         self.window: list[dict] = []
         self.window_sent: dict[str, float] = {}
-        self.window_retry: dict[str, float] = {}
         self.window_sends: dict[str, Any] = {}
         self.window_watch: Any = None
         self.write_lock = threading.Lock()
