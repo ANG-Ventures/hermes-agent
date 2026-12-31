@@ -1017,3 +1017,102 @@ def test_the_list_of_homes_of_an_older_release_gets_the_ids(chats, tmp_path, mon
     _again(other, path)
     with closing(sqlite3.connect(path)) as conn:
         assert [(home, len(home_id)) for home, home_id in conn.execute("SELECT home, home_id FROM lcm_homes")] == [(str(other), 36)]
+
+
+def test_a_profile_set_to_the_file_between_two_deletes_of_one_process_keeps_its_chat(chats):
+    profile = chats.home / "profiles" / "second"
+    profile.parent.mkdir()
+    _with_chat(profile, "a")
+    chats.say("a", "the walrus")
+    chats.say("first", "x")
+    chats.delete("first")
+    (profile / ".env").write_text(f"LCM_DATABASE_PATH={chats.home / 'lcm.db'}\n")
+    chats.delete("a")
+    assert chats.rows("first") == 0 and chats.rows("a") == 1 and f"is also used by {profile}" in chats.text_left()
+
+
+def test_a_profile_whose_env_names_another_file_still_uses_the_one_its_link_leads_to(chats, tmp_path):
+    """A gateway of another profile does not read that ``.env`` setting: there the profile's file is ``<home>/lcm.db``."""
+    profile = chats.home / "profiles" / "second"
+    profile.parent.mkdir()
+    _with_chat(profile, "a")
+    (profile / "lcm.db").symlink_to(chats.home / "lcm.db")
+    (profile / ".env").write_text(f"LCM_DATABASE_PATH={tmp_path / 'else.db'}\n")
+    chats.say("a", "the walrus")
+    chats.delete("a")
+    assert chats.rows("a") == 1 and f"is also used by {profile}" in chats.text_left()
+
+
+def test_the_id_a_home_got_after_the_move_counts_not_the_missing_one_from_before(chats, tmp_path, monkeypatch):
+    old, new, other = tmp_path / "z.db", tmp_path / "a.db", tmp_path / "other"
+    _with_chat(other, "a")
+    _external(old, other, chats.home)
+    with closing(sqlite3.connect(old)) as conn:
+        conn.execute("UPDATE lcm_homes SET home_id = ''")
+        conn.commit()
+    old.rename(new)
+    _external(new, other)
+    other.rename(tmp_path / "unmounted")
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(new))
+    before = _messages(new)
+    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
+    chats.delete("a")
+    assert _messages(new) == before and "cannot be found" in chats.text_left()
+
+
+@pytest.mark.parametrize("started", [True, False])
+@pytest.mark.parametrize("first_home", ["is there", "is the one renamed", "was deleted as a profile"])
+def test_a_missing_home_is_the_renamed_one_only_when_no_other_home_has_its_id(chats, tmp_path, monkeypatch, first_home, started):
+    """Two homes on the list, one a copy of the other; then this home comes, with the same id, and one cannot be found."""
+    path, first, copy = tmp_path / "file.db", tmp_path / "first", tmp_path / "copy"
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(path))
+    chats.say("a", "x")
+    for home in (first, copy):
+        _with_chat(home, "a" if home == copy else "b")
+        with open_persistence(profile_scope(home=home)) as store:
+            store.state_meta.set("store_instance_id", chats.store.state_meta.get("store_instance_id"))
+    _external(path, first, copy)
+    copy.rename(tmp_path / "unmounted")
+    if first_home != "is there":
+        first.rename(tmp_path / "gone")
+    if "deleted" in first_home:
+        mark_named_profile_deleted(first)
+    if started:
+        _again(chats.home, path)
+    before = _messages(path)
+    chats.delete("a")
+    if "deleted" in first_home:
+        assert _messages(path) == 0 and chats.text_left() is None
+    else:
+        assert _messages(path) == before and "cannot be found" in chats.text_left()
+
+
+def test_a_copy_of_a_file_that_was_moved_before_is_the_copys_own(chats, tmp_path, monkeypatch):
+    old, new, copy, other = (tmp_path / name for name in ("old.db", "new.db", "copy.db", "other"))
+    _with_chat(other, "a")
+    _external(old, other)
+    old.rename(new)
+    _external(new, other)
+    copy.write_bytes(new.read_bytes())
+    _external(copy, chats.home)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(copy))
+    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
+    chats.delete("a")
+    assert _messages(copy) == 0 and chats.text_left() is None
+
+
+def test_the_id_from_before_the_move_stays_when_the_row_of_the_new_path_has_none(chats, tmp_path, monkeypatch):
+    old, new, other = tmp_path / "old.db", tmp_path / "new.db", tmp_path / "other"
+    _with_chat(other, "a")
+    _external(old, other)
+    old.rename(new)
+    with closing(sqlite3.connect(new)) as conn:  # the release before opened it there
+        conn.execute("INSERT INTO lcm_homes(home, store_path) VALUES(?, ?)", (str(other), str(new)))
+        conn.commit()
+    other.rename(tmp_path / "unmounted")
+    _external(new, chats.home)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(new))
+    before = _messages(new)
+    chats.store.sessions.create(NewSession(session_id="a", source="cli"))
+    chats.delete("a")
+    assert _messages(new) == before and "cannot be found" in chats.text_left()

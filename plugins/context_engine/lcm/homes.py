@@ -13,6 +13,8 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+from hermes_constants import get_default_hermes_root, named_profile_is_deleted
+
 logger = logging.getLogger(__name__)
 
 #: ``state_meta`` key of that id. The host gives it to a new store; one from before that gets it here.
@@ -32,20 +34,18 @@ def named_store(home: Path) -> str | None:
 
 
 def profile_homes() -> list[Path]:
-    from hermes_constants import get_default_hermes_root
     root = get_default_hermes_root()
     return [root, *(one for one in root.glob("profiles/*") if one.is_dir())]
 
 
 def _named_by_settings(path: str) -> list[str]:
-    """The profiles whose settings, or a link at the usual place, lead to this file, whether or not they ever ran."""
+    """The profiles whose settings, or a link at the usual place, lead to this file, whether or not they ever ran. Both
+    count: a process of another profile uses the usual place, whatever the settings say (``database_path_for``)."""
     found = []
     for home in profile_homes():
         try:
-            if os.path.samefile(named_store(home) or home / "lcm.db", path):
+            if any(os.path.exists(at) and os.path.samefile(at, path) for at in (home / "lcm.db", named_store(home)) if at):
                 found.append(os.path.realpath(home))
-        except FileNotFoundError:
-            continue
         except Exception as exc:  # health: allow BLE001 -- another profile's broken settings do not stop this one's engine
             logger.info("LCM could not tell which file %s uses: %s", home, exc)
     return found
@@ -94,6 +94,13 @@ def _alone_at(rows: list[tuple[str, str, str]]) -> dict[str, str]:
     return {at: homes[0] for at, homes in homes_at.items() if len(homes) == 1}
 
 
+def _called_before(rows: list[tuple[str, str, str]], home_id: str) -> str | None:
+    """The old name of the home that now comes with this id. None when another home on the list has the id too: one is a
+    copy of the other, and nobody can say which of them was renamed."""
+    known = {home for home, _, listed in rows if listed == home_id not in ("", _SEEN) and not named_profile_is_deleted(home)}
+    return next(iter(known)) if len(known) == 1 and not os.path.isdir(*known) else None
+
+
 def note(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> None:
     """Put the home, and every profile whose settings name the file, on its list. "" stands for no home of its own."""
     path, own = os.path.realpath(db_path), os.path.realpath(hermes_home) if hermes_home else ""
@@ -110,23 +117,23 @@ def note(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> Non
            if home not in noted or home_id not in ("", noted[home]) and (home_id != _SEEN or not noted[home])}
     if new:
         before = {home for home, _, _ in rows}
-        for home, at, home_id in rows:  # what a renamed home was called; a copied one is a second home, and both are there
-            if home_id not in ("", _SEEN) and not os.path.isdir(home) \
-                    and any(home_id == new_id for new_home, new_id in new.items() if new_home not in before):
-                conn.execute("DELETE FROM lcm_homes WHERE home = ? AND store_path = ?", (home, at))
+        for old_name in {_called_before(rows, home_id) for home, home_id in new.items() if home not in before} - {None}:
+            conn.execute("DELETE FROM lcm_homes WHERE home = ?", (old_name,))
+        conn.executemany("INSERT INTO lcm_homes(home, store_path, home_id) VALUES(?, ?, ?) "
+                         "ON CONFLICT(home, store_path) DO UPDATE SET home_id = excluded.home_id",
+                         [(home, path, home_id) for home, home_id in new.items()])
         for at, home in _alone_at(_rows(conn)).items():
             if at == path:
                 continue
             if _is_this_file(at, path):  # said here too, because that home can start a new file at the old path
-                conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path, home_id) "
-                             "SELECT home, ?, home_id FROM lcm_homes WHERE home = ? AND store_path = ?", (path, home, at))
-            else:  # this file is the copy, and that home goes on with its own
-                conn.execute("DELETE FROM lcm_homes WHERE home = ? AND store_path = ?", (home, at))
-        conn.executemany("INSERT INTO lcm_homes(home, store_path, home_id) VALUES(?, ?, ?) "
-                         "ON CONFLICT(home, store_path) DO UPDATE SET home_id = excluded.home_id",
-                         [(home, path, home_id) for home, home_id in new.items()])
+                conn.execute("INSERT INTO lcm_homes(home, store_path, home_id) "
+                             "SELECT home, ?, home_id FROM lcm_homes WHERE home = ? AND store_path = ? "
+                             "ON CONFLICT(home, store_path) DO UPDATE SET home_id = max(home_id, excluded.home_id) "
+                             f"WHERE home_id <= '{_SEEN}'", (path, home, at))  # '' < _SEEN < an id
+            # Else this file is the copy, and that home goes on with its own. After a move the old path says nothing more.
+            conn.execute("DELETE FROM lcm_homes WHERE home = ? AND store_path = ?", (home, at))
         conn.commit()
-    if ids.get(own) not in ("", _SEEN):
+    if own and ids[own] not in ("", _SEEN):  # a delete looks each time: a profile can be set to the file since the last
         _NOTED.add(looked)
 
 
@@ -137,10 +144,9 @@ def others(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> l
     path, own = os.path.realpath(db_path), os.path.realpath(hermes_home)
     rows = _rows(conn)
     copied = {at for at in _alone_at(rows) if at != path and not _is_this_file(at, path)}
-    ids = {home: home_id for home, at, home_id in rows if at not in copied and home != own}
-    if missing := {home for home in ids if not os.path.isdir(home)}:
-        renamed_to = "" if own in {home for home, _, _ in rows} else _home_id(own, own=True)
-        for home in missing:
-            if not ids[home] or ids[home] == renamed_to != _SEEN:
-                del ids[home]
-    return sorted(ids)
+    used = [row for row in rows if row[1] not in copied and row[0] != own]
+    had_a_store = {home for home, _, home_id in used if home_id}
+    found = {home for home, _, _ in used if home in had_a_store or os.path.isdir(home)}
+    if any(not os.path.isdir(home) for home in found) and own not in {home for home, _, _ in rows}:
+        found.discard(_called_before(rows, _home_id(own, own=True)))
+    return sorted(found)
