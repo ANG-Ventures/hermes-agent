@@ -751,11 +751,13 @@ def _send_back_pr(conn: sqlite3.Connection, task_id: str, record: dict, reason: 
 
 def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
     """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, for its event. The head and the base its
-    review record says were read stand; one GitHub read fills in what it leaves out, a base only for the head it belongs
-    to. With no PR to name, the routed head alone. ``{}`` on any fault: a send-back never fails for it."""
+    review record says were read stand, also when GitHub does not answer; one read fills in what it leaves out, a base
+    only for the head it belongs to (GitHub sets a PR's base sha at a push, not when the base branch moves). With no PR
+    to name, the routed head alone. A send-back never fails for it."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_handback_head as hh
 
+    known: dict = {}
     try:
         reader = hh._default_reader()
         record = json.loads(coverage_text) if coverage_text else {}
@@ -765,6 +767,11 @@ def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str,
         seen = _sha(record.get("head_sha"))
         ref = _send_back_pr(conn, task_id, record, reason) if reader is not None else None
         if ref is not None and reader is not None:
+            pr, base = f"{ref.repo}#{ref.number}", _sha(record.get("base_sha")) if seen else None
+            if seen:
+                known = {"pr": pr, "head_sha": seen, **({"base_sha": base} if base else {})}
+            if base:
+                return known
             if reader is hh.read_pr:   # it also pages through the commits, and leaves the base out
                 raw, error = hh._gh([f"repos/{ref.repo}/pulls/{ref.number}"])
                 pull = {} if error else json.loads(raw)
@@ -772,14 +779,13 @@ def send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str,
             else:
                 tips = reader(ref.repo, ref.number) or {}
             if not tips.get("head"):
-                return {}
+                return known
             head = seen or tips["head"]
-            base = (_sha(record.get("base_sha")) if seen else None) or (
-                tips.get("base") if head == tips["head"].lower() or not seen else None)
-            return {"pr": f"{ref.repo}#{ref.number}", "head_sha": head, **({"base_sha": base} if base else {})}
+            base = tips.get("base") if head.lower() == tips["head"].lower() else None
+            return {"pr": pr, "head_sha": head, **({"base_sha": base} if base else {})}
     except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
         kb._log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
-        return {}
+        return known
     head = kb._send_back_routed_head(conn, task_id)
     # Another head than the record's: a later push, or another PR of the card. A reader then takes the record's.
     return {"head_sha": head} if head and seen in (None, head.lower()) else {}
@@ -865,9 +871,10 @@ def read_comment(author: str, body: str, *, run_id: Optional[int], grant_id: Opt
 
 
 def sent_back(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], *, run_id: int, held_run: Optional[int],
-              session_ref: Optional[str]) -> Optional[Said]:
+              session_ref: Optional[str], machine: bool = False) -> Optional[Said]:
     """``comment`` (:func:`read_comment` with no run) as the record a send-back posts on the run it closes. That link is
-    no proof of its author: the rules are those of the comment's own stamp (:func:`kanban_actors.stamp_comment`)."""
+    no proof of its author: the rules are those of the comment's own stamp (:func:`kanban_actors.stamp_comment`).
+    ``machine``: automation sent the card back, so what it posts is no operator's word either."""
     def read() -> Optional[Said]:
         from hermes_cli import kanban_actors as actors
 
@@ -880,7 +887,7 @@ def sent_back(conn: sqlite3.Connection, task_id: str, comment: Optional[Said], *
         elif run is not None:
             proof = "worker_run"
         else:
-            proof = comment.proof
+            proof = "machine" if machine and comment.proof in _OPERATOR_PROOFS else comment.proof
         return replace(comment, run_id=run_id, proof=proof, holds=comment.holds and proof in _OPERATOR_PROOFS)
     return rec.prepare("reviews", read)
 

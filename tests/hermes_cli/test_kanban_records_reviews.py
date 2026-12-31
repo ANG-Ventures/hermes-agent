@@ -1281,9 +1281,47 @@ def test_a_send_back_whose_diff_is_not_known_names_none(conn, github, monkeypatc
     if fault != "several PRs":
         monkeypatch.setattr(hh, "_gh", lambda args: ("", "gh rc=1") if fault == "gh down" else ("[1]", ""))
     tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER] if fault == "several PRs" else [OWN]})
-    _send_back(conn, tid)
+    _send_back(conn, tid, {"head_sha": HEAD if fault == "several PRs" else "n/a: not read"})
     said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
     assert not {"pr", "base_sha"} & set(said) and said.get("head_sha") == (HEAD if fault == "several PRs" else None)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("base", ["c" * 40, None])
+@pytest.mark.parametrize("fault", ["gh down", "not a PR", "raises"])
+def test_a_send_back_keeps_the_diff_its_record_names_when_github_does_not_answer(home, conn, github, monkeypatch, mode,
+                                                                                base, fault):
+    from hermes_cli import kanban_handback_head as hh
+
+    def gh(args):
+        if fault == "raises":
+            raise OSError("no gh")
+        return ("", "gh rc=1") if fault == "gh down" else ("[1]", "")
+    rec.switch(home, reviews=mode)
+    monkeypatch.setattr(hh, "_gh", gh)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    _send_back(conn, tid, {"pr": OTHER, **({"base_sha": base} if base else {})})
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (OTHER, HEAD, base)
+
+
+def test_a_send_back_whose_record_names_the_whole_diff_does_not_ask_github(conn, github):
+    tid = _in_review(conn, metadata={"pr_urls": [OWN]})
+    github.clear()
+    _send_back(conn, tid, {"pr": OWN, "base_sha": "c" * 40})
+    assert github == []
+
+
+@pytest.mark.parametrize("kind, want", [("human", ("operator", "operator")), ("machine", ("review", "machine"))])
+@pytest.mark.parametrize("record", [{"verdict": "CHANGES_REQUESTED"}, {"items": ["CHANGES REQUESTED: one finding"]}])
+def test_a_machine_s_send_back_with_a_record_is_no_operator_s_hold(conn, monkeypatch, operator, kind, want, record):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    tid = _in_review(conn)
+    ok, why = kb.request_changes(conn, tid, reason="CI red", claimer="apollo", operator="apollo: CI red",
+                                 operator_kind=kind, session_ref="0123456789ab", coverage=json.dumps({**LENSES, **record}))
+    assert ok, why
+    rows = _verdicts(conn, "kind", "proof")
+    assert len(rows) > 1 and set(rows) == {want}
 
 
 def _stalled(conn, tid, monkeypatch):

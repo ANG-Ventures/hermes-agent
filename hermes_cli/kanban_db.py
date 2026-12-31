@@ -17321,7 +17321,7 @@ def request_changes(
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _krv.record_comment(conn, task_id, _krv.sent_back(conn, task_id, said, run_id=int(
-                current_run_id), held_run=expected_run_id, session_ref=session_ref), comment_cur.lastrowid)
+                current_run_id), held_run=expected_run_id, session_ref=session_ref, machine=kind == "machine"), comment_cur.lastrowid)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
