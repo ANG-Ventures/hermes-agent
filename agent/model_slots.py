@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from agent.notice_text import NoticeKind, NoticeText
 from hermes_cli.model_registry import _split_prefixed, slot_resolve
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,33 @@ def refresh_slot_for_turn(agent: Any) -> bool:
     slot = getattr(agent, "_model_slot", None)
     if not slot or getattr(agent, "_fallback_activated", False):
         return False
+    old_id = agent.model
+    moved = _follow_slot(agent, slot)
+    _announce_slot_move(agent, slot, old_id)
+    return moved
+
+
+def _announce_slot_move(agent: Any, slot: str, old_id: str) -> None:
+    """One chat line the first time this session's slot runs another model than on its previous turn.
+
+    The previous model is the persisted route baseline (``Known``), so a move that landed while the
+    agent was rebuilt (cache eviction, gateway restart) is told too; without a baseline for this slot
+    it is the id the live agent just left."""
+    known = getattr(agent, "_route_known", None)
+    previous = known.intended.model if known is not None and known.model_slot == slot else old_id
+    move = (_split_prefixed(previous or "")[1], _split_prefixed(agent.model or "")[1])
+    if move[0] == move[1]:
+        agent._slot_move_announced = None
+        return
+    if getattr(agent, "_slot_move_announced", None) == move:
+        return  # told already; the turn that told it failed before the baseline advanced
+    agent._slot_move_announced = move
+    agent._emit_status(NoticeText(
+        f"🔄 Model update: {previous} → {agent.model}. This chat is set to \"{slot}\", and \"{slot}\" now "
+        f"means {agent.model}. It stays on this model.", NoticeKind.ROUTE_CHANGE))
+
+
+def _follow_slot(agent: Any, slot: str) -> bool:
     new_id, new_slot = slot_resolve(slot)
     # Bare-id compare: init may have normalized the lane prefix off agent.model.
     if not new_slot or not new_id or _split_prefixed(new_id)[1] == _split_prefixed(agent.model or "")[1]:

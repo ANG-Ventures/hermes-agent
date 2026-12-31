@@ -187,8 +187,8 @@ def _branch_live(rid, params: dict, session: dict, *, omit_messages: bool = Fals
             history = history[:count]
         new_key, new_sid, source = _new_session_key(), uuid.uuid4().hex[:8], _session_source(session)
         try:
-            title = params.get("name", "") or _branch_title(db, old_key)
             home = session.get("profile_home")
+            title = _typed_title(params.get("name", ""), home) or _branch_title(db, old_key)  # ty: ignore[unresolved-reference]
             _persist_branch(db, new_key, old_key, title, history, source=source,
                             cwd=None if _is_remote_launch_cwd(session) else _session_cwd(session),
                             profile_name=profile_name_for_home(home) or _current_profile_name(),

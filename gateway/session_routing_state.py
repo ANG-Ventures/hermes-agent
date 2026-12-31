@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field, fields
@@ -21,8 +22,11 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
+logger = logging.getLogger("gateway.session")
+
 # Spacing between retries of a whole-index save that reached sessions.json but not state.db.
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
+ROUTING_UNREAD_SAY_S = 300.0
 
 
 class RoutingLock(Protocol):
@@ -64,6 +68,7 @@ class RoutingIndexState:
     fast_persisted_entries: dict[str, tuple[int, str]] = field(default_factory=dict)
     routing_db_sync_pending: bool = False
     routing_db_retry_at: float = 0.0
+    unread_said_until: float = float("-inf")  # ``load_lock``
 
     @property
     def awaits_db_reconcile(self) -> bool:
@@ -109,6 +114,14 @@ class RoutingIndexState:
         self.routing_db_sync_pending = failed
         if failed:
             self.routing_db_retry_at = time.monotonic() + ROUTING_DB_RETRY_INTERVAL_S
+
+    def say_unread(self, exc: Exception) -> None:
+        """The index could not be read again. Every look-up tries, so this is said once, then every 5 minutes. The
+        traceback is with the first load's line."""
+        now = time.monotonic()
+        if now >= self.unread_said_until:
+            self.unread_said_until = now + ROUTING_UNREAD_SAY_S
+            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc)
 
     def db_retry_due(self) -> bool:
         return self.routing_db_sync_pending and time.monotonic() >= self.routing_db_retry_at

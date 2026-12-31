@@ -264,6 +264,8 @@ def _model_text(label, fields):
 
 def _tools_text(info):
     """The session's tools by toolset (``session.info`` ``tools``: toolset -> tool names)."""
+    if 'tools' not in info:  # the owner answered before its inventory was built
+        return 'The tool list is not ready yet; try again in a moment.'
     groups = info.get('tools') or {}
     names = sorted({name for tools in groups.values() for name in tools})
     if not names:

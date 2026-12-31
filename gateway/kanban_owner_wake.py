@@ -233,13 +233,13 @@ def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, ta
             row = {}
         kind, proof = row.get("actor_kind"), row.get("actor_proof")
         if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
-            typed = kind == "automation" or proof == "cron" or (proof == "run" and row.get("run_id") is not None)
+            typed = (proof == "cron" or (kind == "automation" and not row.get("via_child"))   # its child is not it
+                     or (proof == "run" and row.get("run_id") is not None))
             # An unproven operator claim cannot clear the legacy machine filter.
             if typed or (kind not in ("unknown", "worker") and proof not in ("none", "run")):
                 if mode == "on":
                     return typed
-                legacy = _legacy_machine_comment(author, actor_sid)
-                if legacy != typed:
+                if (legacy := _legacy_machine_comment(author, actor_sid)) != typed:
                     logger.warning("record_mismatch name=actors key=%s comment=%s legacy=%s typed=%s",
                                    task_id, comment_id, legacy, typed)
                 return legacy

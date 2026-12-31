@@ -110,9 +110,16 @@ def row_display(committed, hide, text=''):
     """What the user row keeps of a committed ``display_v1``; *hide* masks its words as the row's own are
     (``inbound_record.row_content``). *text*: the admitted prompt, where *hide* does not know it."""
     preview, reply = committed.get('title_preview') or '', committed.get('reply_to') or {}
-    hide = partial(hide, turn=f"{text}\n\n{display_words(committed)}")
+    from agent.redact_cards import said_words
+    hide = partial(hide, turn=said_words(text, display_words(committed)))
     return {**({'title_preview': hide(preview)} if preview else {}),
             **({'reply_to': {**reply, 'excerpt': hide(reply['excerpt'])}} if reply else {})}
+
+
+def client_display(metadata, text):
+    """The ``display_metadata`` of a client's *text* (its title preview and quote) as every row and frame may hold it."""
+    from gateway.inbound_record import row_content
+    return row_display(metadata, row_content, text) if metadata else metadata
 
 
 def worker_display_kwargs(text):

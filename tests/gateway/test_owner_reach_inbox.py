@@ -381,10 +381,8 @@ async def test_an_answered_call_wakes_the_session_of_each_ask_it_named_once(flee
     await fleet.run(3 * 3600)
     assert len(_calls(fleet)) == 1
     assert [(ask_id, sid) for ask_id, sid, _ in fleet.woken] == [("A47", "DL1f"), ("A48", "DL1f")]
-    words = fleet.root / "state/owner-reach/calls/DL1f.txt"
-    assert words.read_text() == "HE SAID: The new one.\nHE SAID: B.\n" and words.stat().st_mode & 0o077 == 0
     decision, approval = (body for *_, body in fleet.woken)
-    assert f"approve.py close --id A47 --via call --source-msg DL1f --words-file {words} --reading <A|B>\n" in decision
+    assert "approve.py close --id A47 --via call --source-msg DL1f --reading <A|B>\n" in decision
     assert "--via call" not in approval and "never approves" in approval
     assert all("HE SAID: The new one.\nHE SAID: B." in body for body in (decision, approval))
     assert {ask["state"] for ask in fleet.asks.values()} == {"open"}  # the gateway closed nothing
@@ -428,7 +426,7 @@ async def test_switched_off_an_answered_call_wakes_nobody(fleet):
     await _listening(fleet)
     fleet.file("A47")
     await fleet.run(3 * 3600)
-    assert _calls(fleet) and fleet.woken == [] and not (fleet.root / "state/owner-reach/calls").exists()
+    assert _calls(fleet) and fleet.woken == []
 
 
 @pytest.mark.asyncio

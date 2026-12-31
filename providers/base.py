@@ -271,6 +271,10 @@ class ProviderProfile:
     # Opt-in; it only lifts the aux-backend rule, ``supports_vision`` must still resolve True.
     native_images_over_aux_vision: bool = field(default=False, kw_only=True)
 
+    # True when the endpoint is a door every worker host runs itself and it reads no key: the plugin sets a placeholder in
+    # each process that loads it, so a kanban loop on a pool host needs no login sent (hermes_cli/kanban_loop_stub.py).
+    keyless_door: bool = field(default=False, kw_only=True)
+
     # Request SHAPES this lane cannot serve at all, independent of the model
     # (``"tools"``: a non-empty tools[]; ``"images"``: a native image part). A
     # relay face that answers such a request 400 declares it here (the claude-bpx

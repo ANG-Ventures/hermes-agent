@@ -9,15 +9,23 @@ import contextlib
 from .method_ctx import bind_module
 
 
+def _typed_title(title, profile_home=None):
+    """A title a person typed, as the store of the profile at *profile_home* may keep it (``redact_cards.mask_title``)."""
+    from agent.redact_cards import mask_title
+    if not title or not profile_home:
+        return mask_title(title)
+    with _session_profile_runtime_scope({"profile_home": str(profile_home)}, hydrate_secrets=False):  # ty: ignore[unresolved-reference]
+        return mask_title(title)
+
+
 def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list, *, source, cwd, profile_name,
                     model: str, copy_fields=(), compensate: bool = False, title_source: str = "user",
                     user_id: str | None = None) -> None:
-    """Branch child row + parent transcript (bounded-chunk transactions) + title. ``_branched_from`` keeps the
+    """Branch child row with the parent transcript, then its title. ``_branched_from`` keeps the
     row visible in list_sessions_rich() (the live parent never matches the legacy end_reason='branched'
     heuristic); NULL ``profile_name`` rows drop out of profile-keyed sidebar matching / deep links. ``compensate``
-    deletes a committed row whose transcript/title failed (a durable-but-empty row would defeat the INSERT OR
-    IGNORE first-prompt seed) — except on disk-full, where the delete cannot land. ``user_id`` is the creating
-    login: the child is a Desktop session too, and the row only records identity at insert."""
+    deletes a committed child whose title failed (the first-prompt seed writes it again) — except on
+    disk-full, where the delete cannot land. ``user_id`` is the creating login: the child is a Desktop session too, and the row only records identity at insert."""
     from agent.message_metadata import message_identity
     from agent.transcript_repair import sync_flushed_message_markers
     from persistence.conversation.sessions import NewSession, TitleSource
@@ -31,28 +39,25 @@ def _persist_branch(db, new_key: str, parent_key: str, title: str, history: list
                 parent_prompt = parent.system_prompt
         except Exception:
             logger.debug("branch: parent system prompt read failed for %s", parent_key, exc_info=True)
-        persistence.sessions.create(NewSession(
+        from session_rules.recovery import without_projected_orphans
+        durable = without_projected_orphans(history)
+        rows = [{"role": msg.get("role", "user"), "content": msg.get("content"),
+                 **({"timestamp": msg["timestamp"]} if msg.get("timestamp") is not None else {}),
+                 **{field: msg.get(field) for field in copy_fields}, **message_identity(msg)} for msg in durable]
+        # Row and transcript at once, in short writes: other chats write in between, and a branch killed on the way (or
+        # a copy that fails) is no session.
+        copied = persistence.sessions.create_with_transcript(NewSession(
             session_id=new_key, source=source, model=model, model_config={"_branched_from": parent_key},
             parent_session_id=parent_key, cwd=cwd, profile_name=profile_name, user_id=user_id,
-            system_prompt=parent_prompt or None))
+            system_prompt=parent_prompt or None), [_new_message(row) for row in rows])  # ty: ignore[unresolved-reference]
         try:
-            # Compensation guard (#93959 review): if the transcript copy or title write fails AFTER the row
-            # committed, the durable-but-empty row would defeat the lazy first-prompt fallback
-            # (_ensure_session_db_row is INSERT OR IGNORE — the row exists, so the seed never lands and the
-            # renderer fail-latches on a "transcript-less" session again). Roll back just this child so the seed
-            # path can retry cleanly on first submit.
-            # Copy the whole parent history in bounded-chunk transactions — a branch seed can be hundreds of
-            # rows, and per-row transactions were the write-amplification pattern removed in #23254.
-            from session_rules.recovery import without_projected_orphans
-            durable = without_projected_orphans(history)
-            rows = [{"role": msg.get("role", "user"), "content": msg.get("content"),
-                     **({"timestamp": msg["timestamp"]} if msg.get("timestamp") is not None else {}),
-                     **{field: msg.get(field) for field in copy_fields}, **message_identity(msg)} for msg in durable]
-            batch = persistence.messages.append_batch(new_key, [_new_message(row) for row in rows], chunk_rows=500)
-            last_row_id = max((int(o.id) for o in batch.outcomes if o.id is not None), default=0)
+            # Compensation guard (#93959 review): if the title write fails AFTER the child committed, the caller
+            # reports a failed seed and the first submit writes it again under the same id. Roll back just this
+            # child so that retry is clean.
+            last_row_id = max((int(o.id) for o in copied.outcomes), default=0)
             if patch_cfg := getattr(persistence.sessions, "patch_model_config", None):
                 patch_cfg(new_key, {"_fork_after_row_id": last_row_id})
-            for row, outcome in zip(rows, batch.outcomes):  # the row state the write gave each copied row
+            for row, outcome in zip(rows, copied.outcomes):  # the row state the write gave each copied row
                 row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
             if title_source == "user":
                 persistence.sessions.set_title(new_key, title)
@@ -107,6 +112,7 @@ def _seed_row(record: dict) -> None:
     ``_persist_branch`` applies to branch children) rather than left to be duplicated."""
     key = record.get("session_key")
     try:
+        _persist_seeded_session(record)  # ty: ignore[unresolved-reference]
         if _ensure_session_db_row(record) is False:
             return
         _persist_branch_seed(record)
@@ -116,6 +122,7 @@ def _seed_row(record: dict) -> None:
         with contextlib.suppress(Exception), _session_db(record) as db, _persistence_for(db) as persistence:
             if persistence is not None:
                 _discard_unadmitted(persistence, key)
+                record.pop("_branch_seed_stored", None)  # its rows went too: the first prompt starts over
         return
     try:
         if title := record.get("pending_title"):

@@ -132,7 +132,7 @@ def _gate_scope() -> str:
     return profile_layout_name(get_process_hermes_home()) or "default"
 
 
-def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str, Any], str]:
+def _gate_check(*args: str, caller: str = _GATE_CALLER, timeout: float = _GATE_TIMEOUT_S) -> tuple[bool, dict[str, Any], str]:
     """One ``check`` of the host's restart gate for this gateway: ``(approved, its JSON answer, why not)``.
 
     The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it). It runs with
@@ -152,7 +152,7 @@ def _gate_check(*args: str, caller: str = _GATE_CALLER) -> tuple[bool, dict[str,
             [sys.executable, str(script), "check", "--json", "--scope", _gate_scope(), "--caller", caller,
              "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=_GATE_TIMEOUT_S)
+            timeout=timeout)
         answer = json.loads(done.stdout)
         if not isinstance(answer, dict):
             raise ValueError("not a JSON object")
@@ -174,6 +174,22 @@ def _recorded_word() -> _Word | None:
     return _Word(Path(records[0]["file"]).name, key)
 
 
+def _spent_for(answer: dict[str, Any], request_id: str) -> bool:
+    """Whether the gate's *answer* holds a spend for this gateway by this one request: a spend names its caller."""
+    return any(((row.get("consumed") or {}).get(_gate_scope()) or {}).get("caller") == f"{_GATE_CALLER}:{request_id}"
+               for row in answer.get("records") or [])
+
+
+def was_spent(record: str, request_id: str, *, timeout: float) -> bool:
+    """Whether the gate says *record* was spent for the request *request_id*. Raises when it gives no usable answer.
+
+    For a boot that finds the request still held. It names the record, because a newer one would hide a spent one."""
+    _unspent, answer, why = _gate_check("--peek", "--expect-id", record, timeout=timeout)
+    if not answer and why:
+        raise RuntimeError(why)
+    return _spent_for(answer, request_id)
+
+
 def _spend(word: _Word, request_id: str) -> str | None:
     """Spend *word* for the request *request_id*: None when it is spent, else why not, for the agent.
 
@@ -189,8 +205,7 @@ def _spend(word: _Word, request_id: str) -> str | None:
     unspent, answer, _why = _gate_check("--peek", *this_word)
     if unspent:
         return f"The owner's word is recorded ({record}) and still unspent, but {why}. Nothing was filed. Call this again."
-    if any(((row.get("consumed") or {}).get(_gate_scope()) or {}).get("caller") == caller
-           for row in answer.get("records") or []):
+    if _spent_for(answer, request_id):
         return None
     return (f"The owner's word ({record}) may have been spent, and nothing was filed: {why}, and it does not say now "
             "whether the word is spent. No restart will happen. Tell the owner so; a new restart may need a new word.")
@@ -224,7 +239,8 @@ def gateway_restart_tool(reason: str) -> str:
         if word := _recorded_word():
             # Stored first, spent second: his word is used once, so no write that can fail may follow the spend.
             try:
-                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester())
+                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester(),
+                                                  approval_record=word.file)
             except OSError as exc:
                 return tool_error(f"The restart request could not be stored ({type(exc).__name__}). Nothing was filed, "
                                   f"and the owner's word ({word.file}) is still unspent.")

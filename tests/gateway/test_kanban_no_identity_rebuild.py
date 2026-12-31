@@ -78,6 +78,22 @@ def test_control_uses_only_stored_chat(request, monkeypatch):
     assert board.states() == [("delivered",)] and len(board.adapter.handled) == 2
 
 
+def test_control_holds_stored_chat_when_routes_unread(request, monkeypatch):
+    import asyncio
+
+    board = request.getfixturevalue("rig")
+    runner = board.runner()
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
+    with monkeypatch.context() as m:
+        m.setattr(board.store, "lookup_by_session_key", lambda key: None)
+        m.setattr(board.store, "routes_unread", lambda: True)
+        result = asyncio.run(runner._deliver_control_wake(params))
+        assert not result["delivered"] and result["error"].startswith("StoredRouteUnread:")
+        assert not board.adapter.handled
+    assert asyncio.run(runner._deliver_control_wake(params))["delivered"]
+    assert len(board.adapter.handled) == 1
+
+
 def test_pending_import_counts_once(request, caplog):
     import logging
     from gateway import kanban_wake_defer as defer

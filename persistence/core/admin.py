@@ -579,7 +579,7 @@ class ProfileRepairAdmin(Protocol):
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str,
                              replace: bool = False) -> Literal["present", "imported", "replaced"]:
-        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``."""
+        """Import a moved session; ``present`` when it is already here, or with ``replace`` its row, messages and usage become the payload's (``replaced``); ``ValueError`` for ``replace`` with a payload that carries no ``messages``. A long session goes in in short writes that nobody sees until the last one; ``Conflict`` when the session here was written to or deleted before that one, and nothing was replaced."""
         ...
 
     def wait_for_writers(self, patience_s: float) -> None:

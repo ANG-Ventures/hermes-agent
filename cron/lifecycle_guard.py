@@ -3421,7 +3421,7 @@ def _iter_referenced_shell_scripts(
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
-    """Yield code passed through ``sh|bash|... -c`` for recursive scanning."""
+    """Yield code passed through ``sh|bash|... -c`` or ``eval`` for recursive scanning."""
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
@@ -3435,13 +3435,27 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
         index = _peel_transparent_prefixes(segment, index)
         if index >= len(segment):
             continue
+        arguments = segment[index + 1 :]
+        if segment[index] == "eval":
+            yield " ".join(arguments)
         if _executable_name(segment[index]) not in _SHELL_EXECUTABLES:
             continue
-        arguments = segment[index + 1 :]
         for arg_index, argument in enumerate(arguments[:-1]):
             if argument in {"-c", "--command"}:
                 yield arguments[arg_index + 1]
                 break
+
+
+def _iter_payloads(command: str, shell_command: str, cwd: Optional[str]) -> Iterator[tuple[str, Optional[str]]]:
+    """``(text, cwd)`` of the shell text *command* runs through a shell's ``-c`` or ``eval``, or starts as a process from
+    a python heredoc body. The body runs in one of the directories the shell's ``cd``s move through."""
+    from cron.lifecycle_read_only_bodies import python_process_commands
+
+    for payload in _iter_shell_command_payloads(shell_command):
+        yield payload, cwd
+    for payload in python_process_commands(command):
+        for body_cwd in _shell_cwds(shell_command, cwd):
+            yield payload, body_cwd
 
 
 def _resolve_script_directory(script_path: str) -> Optional[str]:
@@ -3618,7 +3632,7 @@ def _walk_candidates(
                     kept.add(path)
                     candidates.append((path, executed, by_shell, soft))
     if shell_command != command:
-        # Fork: a path `_mask_read_only_python_paths` removed is a file the body provably only
+        # Fork: a path `mask_read_only_python_paths` removed is a file the body provably only
         # READS as data (#1017/#1348) — its contents are never executed, so it is not even a
         # mention. Everything else named in the raw command stays a mention candidate.
         masked_away: set = set()
@@ -3790,7 +3804,7 @@ def _sanitize_remote_script_text(
     return text, False
 
 
-# Whole-body allowlist for ``_mask_read_only_python_paths``. A deny-list of
+# Whole-body allowlist for ``lifecycle_read_only_bodies.mask_read_only_python_paths``. A deny-list of
 # rebinding shapes cannot close "a spelling is not an identity": a trusted
 # object can be mutated IN PLACE through a Load-context call that binds
 # nothing. So the mask is granted only when every node of the body is
@@ -4004,8 +4018,8 @@ def _python_body_is_mask_safe(tree: ast.AST) -> bool:
             ):
                 return False
             continue
-        if func.attr not in _MASK_SAFE_METHODS:
-            return False
+        if func.attr not in _MASK_SAFE_METHODS or (func.attr == "replace" and len(node.args) < 2):
+            return False  # `s.replace(old, new)` is text; with one argument it is `Path.replace`, which moves a file
         root = receiver
         while isinstance(root, (ast.Attribute, ast.Subscript)):
             root = root.value
@@ -4104,62 +4118,6 @@ def _mask_python_data_strings(body: str) -> str:
     for start, end in sorted(spans, reverse=True):
         raw = raw[:start] + b'"data"' + raw[end:]
     return raw.decode("utf-8")
-
-
-def _mask_read_only_python_paths(body: str) -> str:
-    """Exclude literal paths read as diagnostic data, never executable input.
-
-    Unknown Python expressions retain the conservative referenced-script scan.
-    A path handed to os.system/subprocess remains visible to that scan.
-    """
-    if not body.isascii():  # AST columns are UTF-8 byte offsets; fail closed.
-        return body
-    try:
-        tree = parse_python(body)
-    except SyntaxError:
-        return body
-    # Whole-body allowlist, not a deny-list of rebinding shapes: see
-    # _python_body_is_mask_safe for why in-place mutation defeats deny-lists.
-    if not _python_body_is_mask_safe(tree):
-        return body
-    has_path = any(
-        isinstance(node, ast.ImportFrom) and node.module == "pathlib"
-        and any(alias.name == "Path" and alias.asname is None for alias in node.names)
-        for node in ast.walk(tree)
-    )
-    lines = body.splitlines(keepends=True)
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line))
-    # Inside a mask-safe body every value is built-in data (see the allowlist
-    # note above): no callable can be reached or rebound, `subprocess.run` only
-    # takes a constant argv, and callback keywords are constants. So a file
-    # opened by a literal path can only ever be READ -- sliced, searched,
-    # printed -- never executed. Mask EVERY literal `open(...)` / `Path(...)`
-    # operand, not only the `reversed(open(..).read().splitlines())` loop and
-    # `print(Path(..).read_text())` shapes the first version recognised: on
-    # 2026-10-12 `spec = open(p).read(); print(spec[i:j])` (printing a slice
-    # of a vault spec that names a gateway unit) was blocked because its path
-    # kept the referenced-script scan, which then judged the DOCUMENT as a
-    # script (card t_4fded0bd).
-    spans = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in {"open", "Path"} and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and node.end_lineno is not None and node.end_col_offset is not None):
-            continue
-        if node.func.id == "Path" and not has_path:
-            continue
-        if (node.func.id == "open" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value in _MASK_OPEN_WRITE_MODES):
-            continue  # a WRITTEN path stays a mention candidate for the shell walk
-        spans.append((offsets[node.lineno - 1] + node.col_offset,
-                      offsets[node.end_lineno - 1] + node.end_col_offset))
-    for start, end in sorted(spans, reverse=True):
-        body = body[:start] + "read_only_path" + body[end:]
-    return body
 
 
 def _dotted_name(node: ast.AST) -> Optional[str]:
@@ -4344,9 +4302,10 @@ def _contains_unsafe_gateway_action(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     source: Optional[Path] = None, read_as_data: bool = False,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
-    gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False,
+    gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False, output_runs: bool = False,
 ) -> bool:
-    """``source`` is the referenced file *command* was read from (None for command text);
+    """``output_runs``: what *command* prints may be run by the text that called it.
+    ``source`` is the referenced file *command* was read from (None for command text);
     ``read_as_data`` says only a python heredoc body named it (the refusal's way through).
     ``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -4366,10 +4325,11 @@ def _contains_unsafe_gateway_action(
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
     written = _collect_heredoc_written_scripts(command, cwd, written)
 
-    from approval.detection.shell_heredoc import (
-        inert_python_heredoc_bodies,
-        strip_inert_heredoc_bodies,
-    )
+    from approval.detection.shell_heredoc import inert_python_heredoc_bodies, strip_inert_heredoc_bodies
+    from cron.lifecycle_read_only_bodies import (
+        output_may_run, without_paths_only_read, without_read_only_python_bodies)
+
+    output_runs = output_runs or output_may_run(command)
 
     def recurse(
         text: str, cwd: Optional[str], executed: bool, charge: bool = True, soft_refs: bool = False,
@@ -4380,6 +4340,7 @@ def _contains_unsafe_gateway_action(
             read_remote_script=read_remote_script, executed=executed, source=source,
             read_as_data=read_as_data, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
+            output_runs=output_runs,
         )
         budget.hit = budget.hit if source else quotable_hit(budget.hit, command)
         return unsafe
@@ -4417,11 +4378,13 @@ def _contains_unsafe_gateway_action(
     # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
     # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
     # oversized data file mentioned there otherwise fails closed as a "script".
-    shell_command = strip_inert_heredoc_bodies(command, python_semicolon_chain=True)
-    masked_bodies = [_mask_read_only_python_paths(body) for body in python_bodies]
+    walked = without_read_only_python_bodies(command) if depth == 0 else command
+    python_bodies = inert_python_heredoc_bodies(walked, semicolon_chain=True)
+    shell_command = strip_inert_heredoc_bodies(walked, python_semicolon_chain=True)
+    masked_bodies = without_paths_only_read(command, python_bodies, output_runs)
 
-    for payload in _iter_shell_command_payloads(shell_command):
-        if recurse(payload, cwd, executed):
+    for payload, payload_cwd in _iter_payloads(command, shell_command, cwd):
+        if recurse(payload, payload_cwd, executed):
             return True
 
     # Files the shell itself names; feeds only the refusal wording (read-as-data vs executed), so
@@ -4436,7 +4399,7 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
-        command, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
+        walked, shell_command, python_bodies, masked_bodies, cwd, executed and not soft_refs, soft_refs,
     ):
         resolved = _resolve_lenient(script_path)
         named_as_data = script_path not in shell_named  # refusal wording only

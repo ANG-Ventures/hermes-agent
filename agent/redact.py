@@ -339,54 +339,25 @@ _CFG_SECRET_WORD_RE = re.compile(_SECRET_CFG_NAMES, re.IGNORECASE)
 _ENV_LOOKUP_VALUE_RE = re.compile(
     r"^(?:os\.(?:getenv|environ)|process\.env|\$ENV\{)"
 )
-# Namespaced (dotted) key: the secret word may sit anywhere in a dotted path.
+# Namespaced (dotted) key: the secret word may sit anywhere in a dotted path, with a dot before it
+# (``a.token``) or after it (``token.a``). The language is
 #
-# PERFORMANCE (catastrophic backtracking, fixed): the original form of this
-# pattern was
+#     K+ . D* NAME D*  |  D* NAME D* . D+      then ``=VALUE``   (K = [A-Za-z0-9_-], D = K plus ``.``)
 #
-#     ((?:[A-Za-z0-9_\-]+\.)+[A-Za-z0-9_.\-]*NAME[A-Za-z0-9_.\-]*|...)=VALUE
-#
-# and took ~150 s on an 80 KB input made of one long dotted run. Two compounding
-# problems, both fixed below without changing what the pattern matches:
-#
-#   1. NESTED QUANTIFIER. ``(?:[A-Za-z0-9_\-]+\.)+`` is the classic (X+)+ shape:
-#      a run like ``aaa.bbb.ccc`` can be split into segments exponentially many
-#      ways, and every split is retried when the trailing NAME fails. Because the
-#      group is immediately followed by ``[A-Za-z0-9_.\-]*`` (a class that already
-#      contains ``.``), the repetition buys nothing — ``X+\.`` followed by the dot-
-#      inclusive class accepts exactly the same language. Collapsing it to a single
-#      ``[A-Za-z0-9_\-]+\.`` removes the exponential blowup entirely.
-#
-#   2. QUADRATIC RESTARTS. Even collapsed, ``re`` retries the whole (now merely
-#      expensive) match at every offset of a long dotted token, so an N-character
-#      run costs O(N^2). The two fixed-width lookbehinds anchor the key to a real
-#      boundary: a match may not begin immediately after a key character, nor
-#      immediately after ``<key-char>.`` (i.e. mid-dotted-path). Any start offset
-#      those reject could only ever have produced a match that a shorter, earlier
-#      start already produced — leftmost-match semantics make it redundant — so
-#      the accepted match set is unchanged while the scan becomes linear.
-#
-# Semantics are byte-for-byte preserved: differential fuzzing of old-vs-new over
-# 400k randomized config-like strings plus all 335,922 strings of length <= 7 over
-# the meaningful alphabet found ZERO differences in match spans or capture groups.
-# 80 KB input: ~151 s -> ~0.007 s.
-#
-# FORK-PARITY NOTE (2026-08-07 parity merge): upstream independently fixed the
-# same ReDoS with POSSESSIVE quantifiers (``[A-Za-z0-9_\-]++`` etc., py3.11+).
-# Measured head-to-head on this box (py3.11.15, adversarial dotted run that fails
-# at the end) the fork form is a better COMPLEXITY CLASS, not just a better
-# constant: fork is linear (2x per input doubling), upstream's possessive form is
-# quadratic (4x per doubling) because possessive quantifiers block backtracking but
-# do nothing about the per-offset RESTART cost the lookbehinds above eliminate.
-#   n=  500/1000/2000/4000 chars -> fork 0.00006/0.00012/0.00024/0.00047 s
-#                                -> upstream 0.01121/0.04455/0.17458/0.69633 s
-# (~1480x at 4 KB). Keeping the fork pattern; do NOT 'simplify' to the possessive
-# form on a future sync without re-running that scaling curve.
+# but written like that it is cubic on a run of repeated secret words: each NAME is retried against each
+# later dot, from each dot (8 KB of ``token.`` took 33 s). Linear because every step has ONE candidate:
+#   1. A key starts only at the start of a D run. A start further in could only match where this one does.
+#   2. ``(?=D++=)`` first proves that the run reaches ``=``, so nothing after it is retried for ``=``.
+#   3. The first NAME (after the first dot, or anywhere) decides; the atomic groups never try another.
+# ``api key`` is the one NAME with a space, so the run stops there and the second line spells it out.
+# ``\.*+``: a key may follow stray dots (``..a.token=``). They join the key group and are written back.
+# Do NOT 'simplify' to upstream's possessive form of the language above: it is quadratic.
+_K, _D = r"[A-Za-z0-9_\-]", r"[A-Za-z0-9_.\-]"
 _CFG_DOTTED_RE = re.compile(
-    rf"(?<![A-Za-z0-9_\-])(?<![A-Za-z0-9_\-]\.)"
-    rf"([A-Za-z0-9_\-]+\.[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*"
-    rf"|[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*\.[A-Za-z0-9_.\-]+)"
-    rf"={_CFG_VALUE}",
+    rf"(?<!{_D})("
+    rf"(?={_D}++=)(?>\.*+{_K}++\.(?>{_D}*?{_SECRET_CFG_NAMES}){_D}*+|(?>{_D}*?{_SECRET_CFG_NAMES}){_D}*?\.{_D}++)"
+    rf"|(?>\.*+{_K}++\.{_D}*+(?<=api) key{_D}*+|{_D}*+(?<=api) key{_D}*?\.{_D}++)"
+    rf")={_CFG_VALUE}",
     re.IGNORECASE,
 )
 # Line-anchored bare key: ``password=…`` / ``export api_key=…`` at start of line.
@@ -394,8 +365,12 @@ _CFG_DOTTED_RE = re.compile(
 # ``read_file`` emits ``5|      ADS_API_TOKEN: …``, ``grep -n`` emits ``6:      ADS_API_TOKEN: …``
 # and ``cat -n`` emits ``     7\tADS_API_TOKEN: …``. Anchored at ``^`` without it, none of those
 # matched, so the rendered read of a secret-bearing file leaked what the raw text masked.
+# The key is ``K* NAME K*``, linear for the reasons given at _CFG_DOTTED_RE: the run must reach ``=`` before
+# a NAME is looked for, and the first NAME decides. ``api.key`` / ``api key`` alone end the run, so they
+# are spelled out.
 _CFG_ANCHORED_RE = re.compile(
-    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?[A-Za-z0-9_\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_\-]*)={_CFG_VALUE}",
+    rf"(^[ \t]*{_LINE_NUMBER_GUTTER}(?:export[ \t]+)?"
+    rf"(?:(?={_K}++=)(?>{_K}*?{_SECRET_CFG_NAMES}){_K}*+|{_K}*+(?<=api)[ .]key{_K}*+))={_CFG_VALUE}",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -1778,15 +1753,10 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False, secret_fil
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
         # The uppercase regex above never matches URL params; the lowercase one would (issue #77484).
         text = outside_url_lines(text, secret_file, lambda t: _ENV_ASSIGN_LOWER_RE.sub(_redact_env, t))
-        # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
-        # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
         # intentionally passed through (see note near the bottom of this function); _DB_CONNSTR_RE still
         # guards connection-string passwords. Extra gate: every _CFG_*_RE match requires a secret keyword in
-        # the key, so a text without any secret keyword cannot match — skipping is exact. This matters
-        # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
-        # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
-        # on secret-free text.
+        # the key, so a text without any secret keyword cannot match — skipping is exact.
         if _CFG_SECRET_WORD_RE.search(text):
             text = outside_url_lines(text, secret_file, lambda t: redact_spaced_cfg_assignments(
                 _CFG_ANCHORED_RE.sub(_redact_env, _CFG_DOTTED_RE.sub(_redact_env, t)), mask))

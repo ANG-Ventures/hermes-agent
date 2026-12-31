@@ -28,6 +28,7 @@ from agent.subagents.registry import (
 from agent.subagents.results import (
     _extract_output_tail, _looks_like_error_output, _stringify_tool_content, _summarize_tool_arguments,
 )
+from tools.delegate_tool_routing import start_fallback_reason
 from tools.terminal_tool import set_approval_callback
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -119,10 +120,14 @@ def _tier_in_effect(child: Any) -> Any:
 def _route_report(child: Any) -> Optional[dict[str, Any]]:
     """What a backend-routed child actually ran on: its backend and label plus the provider, model, reasoning effort
     (None = the provider's default) and speed tier read off the child when its result is assembled, so a fallback
-    provider that took over shows (``fallback_activated``). None for the default backend's unlabelled route."""
+    provider that took over shows (``fallback_activated``, with ``fallback_reason``). None for the default backend's
+    unlabelled route, unless a fallback took over: the parent must learn that another model answered."""
     route = getattr(child, "_delegate_route", None)
+    on_fallback = getattr(child, "_fallback_activated", False) is True or bool(start_fallback_reason(child))
     if not isinstance(route, dict):
-        return None
+        if not on_fallback:
+            return None
+        route = {}
     from agent.fast_mode import service_tier_word
     reasoning = getattr(child, "reasoning_config", None)
     effort = None
@@ -131,7 +136,20 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
     return {**route, "provider": _str_or_none(getattr(child, "provider", None)),
             "model": _str_or_none(getattr(child, "model", None)), "reasoning_effort": _str_or_none(effort),
             "service_tier": service_tier_word(_tier_in_effect(child)),
-            **({"fallback_activated": True} if getattr(child, "_fallback_activated", False) is True else {})}
+            **({"fallback_activated": True, "fallback_reason": _fallback_reason(child)} if on_fallback else {})}
+
+
+def _fallback_reason(child: Any) -> str:
+    """Why the child left its own route: why it could not start on it, else the first switch of its walk (a later
+    switch's reason is about a fallback, not the child's own model)."""
+    if reason := start_fallback_reason(child):
+        return reason
+    event = getattr(child, "_last_fallback_event", None)
+    event = event if isinstance(event, dict) else {}
+    first = event.get("first_hop") or event
+    if any(first.get(key) != event.get(key) for key in ("old_provider", "old_model")):
+        event = first
+    return event.get("pin_rider") or event.get("head_label") or event.get("reason_label") or "reason not recorded"
 
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""

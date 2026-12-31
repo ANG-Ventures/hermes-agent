@@ -223,11 +223,13 @@ One hole remains: a task variable with no owner stamp counts as authority. See d
 
 **A reader follows its path.** A card made with `--workspace-of` is bound to the host that holds the path it copied. When the owner drops that directory or gives it to a `--continues` child, and then runs elsewhere, the reader stays. The rule is the same in `off`, `shadow` and `on`.
 
+**Custody of a carried directory** lasts as long as the directory, also when its card is closed. It ends when Kanban removes the directory on its host (event `workspace_removed`; a carry or run there after that event starts it again), and goes to the other card when a `--continues` card takes the directory over. A `record_fallback name=workspaces` line in the gateway log means that only an event told of a carry: run the backfill.
+
 **Turning `workspaces` on:**
 
 1. Back the boards up with their own command, `bash ~/.hermes/scripts/kanban-boards-backup.sh`. It retries under a busy writer, checks the copy, and prints nothing when it worked. Do not run a bare `sqlite3` `VACUUM INTO` or `.backup` on a live board file.
 2. In the root `config.yaml`, set `workspaces: 'shadow'` under `records:` (quoted).
-3. `python -m hermes_cli.kanban_workspaces backfill` (a dry run), then the same with `--apply`. It also records a drop that was made in `off`.
+3. `python -m hermes_cli.kanban_workspaces backfill` (a dry run), then the same with `--apply`. It also records a drop that was made in `off`, and a carry by a card that has closed since. It lists a carry it cannot settle as `undecided` and writes nothing for it. Do this for each board that has carries (`--board`).
 4. `python -m hermes_cli.kanban_workspaces compare` exits 0, and `grep 'record_mismatch name=workspaces' ~/.hermes/logs/gateway.log` finds nothing.
 5. Run step 3 again, then set `'on'`. After any time in `off`, start again at step 2.
 

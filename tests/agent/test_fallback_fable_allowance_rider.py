@@ -46,7 +46,7 @@ def test_header_parses():
 
 def test_fable_tail_exact_string():
     assert fp.format_cause_rider(_row(), tz=UTC) == (
-        "Fable weekly allowance (7d_oi) exhausted on 24/25 seats; "
+        "Fable weekly allowance exhausted on 24/25 seats; "
         "earliest reset Mon 03:00, 18:40:00")
 
 
@@ -60,7 +60,7 @@ def test_fable_tail_names_no_lane_or_seat():
 def test_fable_tail_without_reset():
     row = _row(fable_allowance={"exhausted": 3, "of": 25, "earliest_reset": None})
     assert fp.format_cause_rider(row, tz=UTC) == (
-        "Fable weekly allowance (7d_oi) exhausted on 3/25 seats, 18:40:00")
+        "Fable weekly allowance exhausted on 3/25 seats, 18:40:00")
 
 
 def test_non_fable_rate_limit_tail_unchanged():
@@ -98,6 +98,6 @@ def test_live_failover_banner_carries_the_tail(_home, monkeypatch):
     fbe.stash_api_error(a, err, 503)
     assert try_activate_fallback(a, reason=FailoverReason.rate_limit) is True
     text = _rows(_home)[0]["notice_text"]
-    assert " — Fable weekly allowance (7d_oi) exhausted on 24/25 seats; earliest reset " in text, text
+    assert " — Fable weekly allowance exhausted on 24/25 seats; earliest reset " in text, text
     for banned in ("sub unknown", "pool had no other seat"):
         assert banned not in text, (banned, text)
