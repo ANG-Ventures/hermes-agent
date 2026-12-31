@@ -343,7 +343,8 @@ def test_deployment_stays_open_until_the_last_sibling_clears(board):
 def test_dispatch_json_carries_an_overdue_card(board, capsys):
     c, _ = board
     now = int(time.time())
-    held, stranded = (kb.create_task(c, title=title) for title in ('held', 'stranded'))
+    held = kb.create_task(c, title='held')
+    stranded = kb.create_task(c, title='stranded', body='unblock_when: event:some-day')
     assert kb.schedule_task(c, held, wake_at=now + 60, wait=['pr_merged:o/r#1'])
     assert kb.schedule_task(c, stranded, reason='some day')
     c.execute('UPDATE tasks SET next_eligible_at=? WHERE id=?', (now - 90000, held))

@@ -17,6 +17,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli.kanban_db_schedule import unwoken_scheduled_json
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
 
 
@@ -408,14 +409,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 for (child, parent) in res.stranded_by_triage
             ],
             "woken_scheduled": list(res.woken_scheduled or []),
-            "unwoken_scheduled": [
-                {"task_id": tid, "parked_seconds": age}
-                for (tid, age) in (e for e in res.unwoken_scheduled or [] if len(e) == 2)
-            ],
-            "overdue_scheduled": [
-                {"task_id": tid, "overdue_seconds": age, "waits": held}
-                for (tid, age, held) in (e for e in res.unwoken_scheduled or [] if len(e) == 3)
-            ],
+            **unwoken_scheduled_json(res.unwoken_scheduled),
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped

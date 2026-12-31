@@ -233,6 +233,15 @@ def find_unwoken_scheduled(
     return out
 
 
+def unwoken_scheduled_json(entries) -> dict:
+    """The same entries for ``kanban dispatch --json``: the stranded cards keep their shape, the overdue have a key."""
+    return {
+        "unwoken_scheduled": [{"task_id": e[0], "parked_seconds": e[1]} for e in entries or () if len(e) == 2],
+        "overdue_scheduled": [
+            {"task_id": e[0], "overdue_seconds": e[1], "waits": e[2]} for e in entries or () if len(e) == 3],
+    }
+
+
 def format_unwoken_scheduled(entries) -> str:
     """Operator-facing lines for :func:`find_unwoken_scheduled` output; ``""`` when there is nothing.
     Shared by the CLI dispatch report and the gateway dispatcher warning."""
