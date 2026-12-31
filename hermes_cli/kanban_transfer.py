@@ -92,7 +92,11 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         UPDATE tasks
-           SET current_run_id       = NULL,
+           SET claim_lock           = NULL,
+               claim_expires        = NULL,
+               worker_pid           = NULL,
+               current_run_id       = NULL,
+               last_heartbeat_at    = NULL,
                session_id           = 'unhomed',  -- kanban_db.UNHOMED_SESSION: never NULL
                project_id           = NULL,
                consecutive_failures = 0,
@@ -327,8 +331,6 @@ def _copy_archive_rows(conn: sqlite3.Connection) -> None:
         if table.startswith("sqlite_") or table in _NEVER_IMPORTED_TABLES:
             continue
         shipped = {r["name"] for r in conn.execute(f"PRAGMA archive.table_info({table})")}
-        if table == "tasks":
-            shipped.difference_update(krs.CLAIM_COLUMNS)
         cols = ", ".join(r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})") if r["name"] in shipped)
         if cols:
             conn.execute(f"INSERT OR REPLACE INTO main.{table} ({cols}) SELECT {cols} FROM archive.{table}")
