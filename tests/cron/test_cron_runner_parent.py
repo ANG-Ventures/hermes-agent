@@ -1,0 +1,103 @@
+"""The next script runner starts when a drain begins, not when it ends (t_3d891c85)."""
+
+from __future__ import annotations
+
+import signal
+import subprocess
+import sys
+
+import pytest
+
+from cron import lanes
+from tests.cron.test_cron_script_runner import (  # noqa: F401 - fixtures
+    HARNESS, REPO_ROOT, _child_env, _clear_scheduler_shutdown, _hb, _job, _rows, _script, _wait_for,
+    procs, root)
+from hermes_cli import cron_runner_parent
+from hermes_cli.cron_runner_parent import RunnerParent
+
+pytestmark = pytest.mark.platforms("posix")
+
+_PARENT = """
+import signal, sys, os
+from hermes_cli.cron_runner_parent import RunnerParent
+parent = RunnerParent([sys.executable, sys.argv[1]], os.environ)
+signal.signal(signal.SIGTERM, parent.request_stop)
+sys.exit(parent.run())
+"""
+
+
+@pytest.mark.slow_test(180, reason="real runner subprocesses")
+@pytest.mark.parametrize("end", [signal.SIGTERM, signal.SIGKILL])
+def test_the_next_runner_owns_the_lane_while_the_old_one_finishes_its_script(root, tmp_path, procs, end):  # noqa: F811
+    release, skew, log = tmp_path / "release", tmp_path / "skew", tmp_path / "runner.log"
+    _script(root, "long.sh", f"while [ ! -e {release} ]; do sleep 0.1; done")
+    _script(root, "quick.sh", "true")
+    long_job = _job(root, "long", "long.sh")
+    with open(log, "a", encoding="utf-8") as fh:
+        parent = subprocess.Popen(
+            [sys.executable, "-c", _PARENT, str(HARNESS)], cwd=REPO_ROOT, stdin=subprocess.DEVNULL,
+            stdout=fh, stderr=fh, start_new_session=True,
+            env=_child_env(root, RUNNER_HARNESS_CYCLE_S=1, RUNNER_HARNESS_SKEW=skew))
+    procs.append(parent)
+
+    def running():
+        return [r for r in _rows(root) if r["job_id"] == long_job["id"] and r["status"] == "running"]
+
+    old = _wait_for(running, 90, what="the long script")[0]["pid"]
+    skew.touch()
+    _wait_for(lambda: lanes.read_runner_heartbeat(root, old), 30, what="the old runner's drain")
+    skew.unlink()  # the next runner boots on the code on disk
+    quick = _job(root, "quick", "quick.sh")
+    ran = _wait_for(lambda: [r for r in _rows(root) if r["job_id"] == quick["id"]
+                             and r["status"] == "completed"], 60, what="a start during the drain")
+    new = ran[0]["pid"]
+    assert new != old and running()
+    # Over several drain cycles of the old runner the gateway keeps off the lane.
+    beat = lanes.read_runner_heartbeat(root, old)["at"]
+    for _ in range(3):
+        _wait_for(lambda: lanes.read_runner_heartbeat(root, old)["at"] > beat, 20, what="a drain cycle")
+        beat = lanes.read_runner_heartbeat(root, old)["at"]
+        assert _hb(root)["pid"] == new and lanes.runner_progressing(root)
+    # The old runner's long run keeps its exemption from the wedged-claim reap.
+    assert lanes.lane_peer(old, lanes.read_runner_heartbeat(root, old)["pid_start"], root)
+
+    release.touch()
+    _wait_for(lambda: lanes.read_runner_heartbeat(root, old) is None, 60, what="the old runner's exit")
+    assert [r["status"] for r in _rows(root) if r["job_id"] == long_job["id"] and r["pid"] == old] == ["completed"]
+    assert parent.poll() is None and lanes.runner_progressing(root)
+
+    pid_start = _hb(root)["pid_start"]
+    parent.send_signal(end)
+    assert parent.wait(40) == (0 if end == signal.SIGTERM else -signal.SIGKILL)
+    _wait_for(lambda: not lanes.runner_pid_alive(new, pid_start), 40, what="the runner's exit")
+    assert "reason=unrecorded" not in log.read_text(encoding="utf-8")
+
+
+def _fake(tmp_path, *bodies):
+    """A runner command whose nth start runs ``bodies[n]`` with ``link`` bound."""
+    starts = tmp_path / "starts"
+    code = ("import sys, time; from pathlib import Path\n"
+            "from hermes_cli.cron_runner_parent import take_link\n"
+            f"link = take_link(); starts = Path({str(starts)!r})\n"
+            "n = len(starts.read_text()) if starts.exists() else 0\n"
+            "starts.write_text('x' * (n + 1))\n"
+            f"exec({list(bodies)!r}[n])\n")
+    return [sys.executable, "-c", code], starts
+
+
+def test_a_runner_that_ends_alone_ends_the_parent_with_its_code(tmp_path):
+    """launchd and its crash-loop watch keep seeing the runner's own exit code."""
+    command, starts = _fake(tmp_path, "sys.exit(70)")
+    assert RunnerParent(command, _child_env(tmp_path)).run() == 70
+    assert starts.read_text() == "x"
+
+
+def test_a_next_runner_that_crashes_is_started_again_and_the_drain_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(cron_runner_parent, "RESPAWN_S", 0.1)
+    done = tmp_path / "third"
+    drain = (f"link.draining()\nwhile not Path({str(done)!r}).exists(): time.sleep(0.05)\n"
+             f"Path({str(tmp_path / 'drained')!r}).touch()")
+    command, starts = _fake(tmp_path, drain, "sys.exit(1)",
+                            f"Path({str(done)!r}).touch()\ntime.sleep(1)\nsys.exit(78)")
+    assert RunnerParent(command, _child_env(tmp_path)).run() == 78
+    assert starts.read_text() == "xxx" and (tmp_path / "drained").exists()
