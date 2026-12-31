@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -105,7 +106,7 @@ def replay_as(proof: str, *, copy: bool):
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
           when: Optional[Callable[[], object]] = None, journals: bool = False) -> None:
     """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
-    failure fails the board write.
+    failure fails the board write. With no transaction open, in one of its own.
 
     ``shadow``: after the caller's commit, in a transaction of its own. A full file, a damaged page or an I/O error
     makes SQLite drop the whole transaction, and no savepoint survives that, so a shadow row never shares one with the
@@ -121,16 +122,19 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
     mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return
+    from hermes_cli.kanban_db_connect import _main_db_file, on_commit, write_txn
+
     if mode == "on":
-        fn()
+        with contextlib.nullcontext() if in_statement or conn.in_transaction else write_txn(conn, journals=journals):
+            fn()
         return
-    from hermes_cli.kanban_db_connect import _main_db_file, on_commit
 
     def shadow() -> None:
-        path = _main_db_file(conn)
-        if path in _DAMAGED:
-            return
+        path = None
         try:
+            path = _main_db_file(conn)
+            if path in _DAMAGED:
+                return
             if when is not None and not when():
                 return
             if in_statement and not deferred:
@@ -160,6 +164,22 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
             raise
         failed(name, exc)
         return None
+
+
+def guarded(name: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    """For a function a board verb calls inside its transaction to record something. In ``shadow`` nothing it does can
+    fail the verb, also not a line outside :func:`prepare` and :func:`write`: the record is lost and logged."""
+    def wrap(record: Callable[..., None]) -> Callable[..., None]:
+        @functools.wraps(record)
+        def call(*args: Any, **kwargs: Any) -> None:
+            try:
+                record(*args, **kwargs)
+            except Exception as exc:
+                if _replay_proof.get() or record_switch.mode(name) != "shadow":
+                    raise
+                failed(name, exc)
+        return call
+    return wrap
 
 
 # The kanban journal is a file: a rollback does not take its lines back. In ``on`` a refused record rolls back a whole
@@ -193,7 +213,7 @@ def journal_at_commit(conn: sqlite3.Connection) -> Iterator[None]:
 
         for task_id in dict.fromkeys(moved):
             try:
-                record_exit(conn, task_id)
+                record_exit(conn, task_id, in_statement=False)
             except Exception as exc:  # health: allow BLE001 -- the board write is committed: too late to fail it; logged
                 failed("reviews", exc)
 

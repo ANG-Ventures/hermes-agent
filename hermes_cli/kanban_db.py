@@ -9707,7 +9707,7 @@ def _add_comment_txn(
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     signer = author.strip()
-    said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    said = _krv.read_comment(signer, body.strip(), run_id=run_id, grant_id=grant_id)   # the text that is stored
     rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     if unproven_author and rulings is not None:
         from dataclasses import replace
@@ -17116,6 +17116,57 @@ def _send_back_routed_head(conn: sqlite3.Connection, task_id: str) -> Optional[s
     return head or None
 
 
+def _send_back_pr(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str):
+    """The PR a send-back is about, or None when nobody said which: the one its review record names, else the card's own
+    one its reason names, else the only one of the newest hand-back."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
+
+    def fleet(*texts):
+        return {_krp._key(ref.repo, ref.number): ref for ref in split_fleet(extract_pr_refs(*texts))[0]}
+
+    if coverage_text:
+        record = json.loads(coverage_text)
+    else:
+        run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        record = _krv._run_record(conn, task_id, run[0])[0] if run and run[0] else {}
+    if record.get("pr"):
+        named = extract_pr_refs(str(record["pr"]))
+        return next(iter(fleet(str(record["pr"])).values()), None) if len(named) == 1 else None
+    own = fleet(*_card_recorded_pr_refs(conn, task_id))
+    said = [ref for ref in own.values() if re.search(rf"(?:#|/pull/){ref.number}\b", reason)]
+    if said:
+        return said[0] if len(said) == 1 else None
+    for run in reversed(list_runs(conn, task_id)):
+        handed = [own[key] for key in fleet(*recorded_pr_refs(run.metadata)) if key in own]
+        if handed:
+            return handed[0] if len(handed) == 1 else None
+    return None
+
+
+def _send_back_target(conn: sqlite3.Connection, task_id: str, coverage_text: str, reason: str) -> dict:
+    """``pr``, ``head_sha`` and ``base_sha`` of the diff a send-back judged, from one GitHub read, for its event. With no
+    PR to name, the routed head alone. ``{}`` on any fault: a send-back never fails for it."""
+    from hermes_cli import kanban_handback_head as hh
+
+    try:
+        reader = hh._default_reader()
+        ref = _send_back_pr(conn, task_id, coverage_text, reason) if reader is not None else None
+        if ref is not None:
+            if reader is hh.read_pr:   # it also pages through the commits, and leaves the base out
+                raw, error = hh._gh([f"repos/{ref.repo}/pulls/{ref.number}"])
+                pull = {} if error else json.loads(raw)
+                tips = {side: pull[side]["sha"] for side in ("head", "base")} if pull else {}
+            else:
+                tips = reader(ref.repo, ref.number) or {}
+            found = {f"{side}_sha": tips[side] for side in ("head", "base") if tips.get(side)}
+            return {"pr": f"{ref.repo}#{ref.number}", **found} if found else {}
+    except Exception as exc:  # health: allow BLE001 -- fail-open: the reader side holds a headless send-back; logged
+        _log.warning("send-back of %s: its PR could not be read (%s: %s)", task_id, type(exc).__name__, exc)
+        return {}
+    head = _send_back_routed_head(conn, task_id)
+    return {"head_sha": head} if head else {}
+
+
 @_home_session_guarded("request-changes")
 def request_changes(
     conn: sqlite3.Connection,
@@ -17219,11 +17270,11 @@ def request_changes(
         close_on_error = _close_on_refusal(comment_author, coverage_body)
         if close_on_error:
             return False, close_on_error
-    # The routed PR's head goes on the event whatever the coverage holds (t_a54ae900;
-    # read by hermes-home changes_hold._request_head). Read before the txn (gh REST);
+    # The PR, its head and its base go on the event whatever the coverage holds (t_a54ae900; read by hermes-home
+    # changes_hold._request_head and operator_read_ledger.recorded). Read before the txn (gh REST);
     # an unreadable head writes nothing and refuses nothing. A nested send-back is
     # inside the caller's write txn, so it skips the network read.
-    routed_head = None if nested else _send_back_routed_head(conn, task_id)
+    judged = {} if nested else _send_back_target(conn, task_id, coverage_text, reason)
 
     # The coverage comment and the human-lane mirror are one person's words about one run: one decision for both.
     proven = dict(send_back=True, held_run=expected_run_id, session_ref=session_ref,
@@ -17323,6 +17374,9 @@ def request_changes(
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
+            # A comment of a run is the run's: its proof needs no search, so it may be read under the lock.
+            _krv.record_comment(conn, task_id, _krv.read_comment(
+                comment_author, coverage_body, run_id=int(current_run_id)), comment_cur.lastrowid)
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -17372,7 +17426,7 @@ def request_changes(
                 **({"operator": operator_reason,
                     "operator_kind": kind or OPERATOR_KIND_HUMAN} if operator_reason else {}),
                 **({"merge_main": True} if merge_main else {}), **({"answer_ok": True} if answer_ok else {}),
-                **({"head_sha": routed_head} if routed_head else {}),
+                **judged,
             },
             run_id=run_id,
         )
@@ -17597,6 +17651,7 @@ def request_sendback(
                  "resume_status": retry_status},
                 run_id=row["current_run_id"],
             )
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, always=True)
             return True, "in_flight"
         if status in ("ready", "todo"):
             # A card demoted from review (reopened parent) still names the
@@ -17639,7 +17694,8 @@ def request_sendback(
                  "resume_status": status, **extra},
             )
             # A block may have withdrawn the review before the unblock landed behind a parent.
-            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo")
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo",
+                            always=True)
             return True, "requeued"
         if status == "review":
             implementer = _krv.sendback_target(conn, task_id, row["assignee"])
@@ -18560,7 +18616,7 @@ def triage_resolve_task(
         if close_on_error:
             return False, close_on_error
         _run_id, _sess_ref = _inline_comment_provenance(task_id)
-        said = _krv.read_comment(actor, reason, run_id=_run_id)
+        said = _krv.read_comment(actor, f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id)
         gate = _krc.for_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
         ahead = _actors.look_ahead(conn, task_id, actor, run_id=_run_id)
 

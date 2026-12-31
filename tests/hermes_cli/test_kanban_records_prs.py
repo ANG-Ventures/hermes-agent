@@ -129,6 +129,47 @@ def test_a_failing_writer_keeps_the_board_write_in_shadow_and_fails_it_in_on(hom
     assert kb.get_task(conn, b).status == "running" and _rows(conn) == []
 
 
+def _late(monkeypatch, act):
+    """``act`` runs after the commit of the next board write and before its shadow rows."""
+    real = kr._own_transaction
+
+    def late(*args):
+        monkeypatch.setattr(kr, "_own_transaction", real)
+        act()
+        real(*args)
+    monkeypatch.setattr(kr, "_own_transaction", late)
+
+
+def test_a_shadow_row_that_fails_leaves_the_committed_board_write_and_one_warning(conn, monkeypatch, caplog):
+    """The table refuses the row, after the caller's commit: another connection already sees the hand-back."""
+    tid, seen = _card(conn), []
+    conn.execute("CREATE TRIGGER no BEFORE INSERT ON card_prs BEGIN SELECT RAISE(ABORT, 'no'); END")
+
+    def look():
+        with kb.connect_closing() as other:
+            seen.append((kb.get_task(other, tid).status, conn.in_transaction))
+    _late(monkeypatch, look)
+    _handback(conn, tid)
+    assert seen == [("done", False)] and kb.get_task(conn, tid).status == "done" and _rows(conn) == []
+    assert caplog.text.count("prs failed in shadow") == 1
+
+
+def test_a_shadow_row_tells_the_handback_it_was_made_for(conn, monkeypatch):
+    """Another process hands the card back again, with another PR, before the first row is written."""
+    tid = _card(conn)
+
+    def other_process():
+        with kb.connect_closing() as other:
+            other.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (json.dumps({"pr_url": MENTION}), tid))
+            assert kb.claim_review_task(other, tid)
+            _handback(other, tid, "request_review", pr=MENTION)
+    run = kb.get_task(conn, tid).current_run_id
+    _late(monkeypatch, other_process)
+    _handback(conn, tid, "request_review")
+    assert sorted(r[2:4] for r in _rows(conn)) == [(11, "implements"), (12, "implements")]
+    assert conn.execute("SELECT run_id FROM card_prs WHERE number = 11").fetchone()[0] == run
+
+
 def _send_back(conn, tid, **extra):
     record = {"lenses": dict.fromkeys(("contract", "execution", "mutation"), "done"), "findings": 1,
               "items": ["one finding"], "review_minutes": 1, "batch_id": "n/a: one reader", "head_sha": "a" * 40, **extra}
