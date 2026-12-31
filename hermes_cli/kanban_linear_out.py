@@ -277,13 +277,13 @@ def left_behind_text(conn: sqlite3.Connection) -> str:
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
                   attribution: bool = False, split: bool = False, continues: bool = False) -> Optional[str]:
-    """Refuse a fresh enrollment over its profile's active-first count limits. A card with more comments than Linear
-    takes is no reason: no profile could hold it, so what is past the cap stays local (:func:`comments_past_cap`).
-    The tentative exclusion rows used to count the cohort are rolled back."""
+    """Refuse a fresh enrollment over its profile's active-first count limits; what is written to count is rolled back. A card
+    with more comments than Linear takes is no reason: what is past the cap stays local (:func:`comments_past_cap`)."""
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(next(s for s in _SCHEMA if "kanban_linear_out_excluded" in s))
+        for sql in (s for s in _SCHEMA if "kanban_linear_out_excluded" in s or "kanban_linear_out_confirmed" in s):
+            conn.execute(sql)
         keep_sent = continues and bool(_unenrolled_boards(conn))
         cap.seed_linear_exclusions(conn, keep_sent=keep_sent, whole=compact and attribution)   # moved ones: for the labels
         cards, most = cap.linear_enrollment_size(conn)

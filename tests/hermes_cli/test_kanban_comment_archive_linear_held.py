@@ -32,8 +32,10 @@ def _synced():
     return step
 
 
-def _make(tmp_path, monkeypatch, extra=AS_OF + CONTINUES):
+def _make(tmp_path, monkeypatch, extra=AS_OF + CONTINUES, profile="split"):
     fake = _board(tmp_path, monkeypatch, [1, 3, 2], extra=extra)
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text().replace("enrollment_profile: split", f"enrollment_profile: {profile}"))
     _synced()
     _close(HELD, ALSO)
     _synced()
@@ -271,3 +273,29 @@ def test_a_second_enrolment_is_refused_only_for_what_the_archive_lacks(fake):
     assert step["exit"] == 2 and "): 5 comment(s) " in step["stderr"] and "cannot be read" in step["stderr"], step
     _archive().write_bytes(keep)
     _synced()
+
+
+def test_a_compact_board_with_author_labels_is_enrolled_again(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Its size check counts the labels of the moved comments, before the tables of the new enrolment are there."""
+    fake = _make(tmp_path, monkeypatch, AS_OF + CONTINUES, profile="compact")
+    before = _comments()
+    assert _run()["cards"] == 2 and _unenrol() == []
+    _synced()
+    assert _comments() == before and len(fake.comments) == 6
+
+
+def test_an_archive_row_of_another_card_is_not_written_back(fake):
+    """The wrong archive beside the board: it has the id under a card that is here, the board knows whose it was."""
+    with _open(write=True) as conn:
+        cid = conn.execute("SELECT MIN(id) FROM task_comments WHERE task_id = ?", (HELD,)).fetchone()[0]
+        conn.execute("DELETE FROM task_comments WHERE id = ?", (cid,))   # while enrolled: capture keeps whose it was
+    _synced()
+    _unenrol()
+    row = {"id": cid, "task_id": OPEN, "author": "x", "body": "of another board", "created_at": 1}
+    with ca._archive(_archive(), write=True) as arch:
+        ca._store(arch, list(row), [row], 1)
+    with _open(write=True) as conn:
+        conn.execute("DELETE FROM tasks WHERE id = ?", (HELD,))
+    step = cli("linear-sync")
+    assert step["exit"] == 2 and f"{ca.ENROL_MISSING}:{HELD}/{cid}" in step["stderr"], step
+    assert not _rows(f"SELECT 1 FROM task_comments WHERE id = {cid}")

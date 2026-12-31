@@ -487,6 +487,7 @@ def _enrol_plan(conn: sqlite3.Connection, board: Optional[str]) -> tuple[list[st
         bad, held, why = set(marks), {}, f"{ARCHIVE_NAME} cannot be read ({exc})"
     mark_of = {cid: card for card, (ids, _) in marks.items() for cid in ids}
     others = [held[cid] for cid in sorted(gone - mark_of.keys()) if cid in held and held[cid]["task_id"] in here
+              and card_of.get(cid, held[cid]["task_id"]) == held[cid]["task_id"]   # else it is the archive of another board
               and not any(isinstance(v, bytes) for v in held[cid].values())]   # the retention job's own move names no card
     lost = gone - {cid for cid, card in mark_of.items() if card not in bad} - {r["id"] for r in others}
     return sorted(marks.keys() - bad), others, {cid: mark_of.get(cid) or card_of.get(cid) or (
