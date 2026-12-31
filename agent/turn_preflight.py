@@ -76,18 +76,42 @@ def run_preflight_compression(
     from agent.conversation_loop import (
         _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _HANDOFF_SKIP_FINAL_RESPONSE,
         _compression_deferred_result, _maybe_grow_local_window, _provider_overflow_exhausted_result,
-        _should_skip_model_call_for_reference_handoff,
+        _should_skip_model_call_for_reference_handoff, _sync_failover_system_message,
     )
+    from agent.turn_overflow import kept_unsent_result, leave_refusing_route, refusal_keeps_session
 
     def _done(action: str, result: Optional[dict[str, Any]] = None) -> PreflightGateVerdict:
         v.action, v.result = action, result
         return v
 
-    def _exhausted_result() -> dict[str, Any]:
-        return _provider_overflow_exhausted_result(
+    def _leave_or_keep() -> Optional[PreflightGateVerdict]:
+        """On a turn that already left a refusing route: the next fallback, else the turn ends with the
+        session kept. ``None`` on any other turn."""
+        if not refusal_keeps_session(agent):
+            return None
+        v.api_call_count = _refund_api_call(agent, v.api_call_count)
+        if leave_refusing_route(agent, request_pressure_tokens):
+            v.active_system_prompt = _sync_failover_system_message(agent, None, v.active_system_prompt)
+            v.pending_moa_prepared_request, v._provider_overflow_recovery_pending = None, False
+            return _done("continue")
+        agent._persist_session(v.messages, v.conversation_history)
+        return _done("return", kept_unsent_result(agent, v.messages, v.api_call_count))
+
+    def _timed_out_stop() -> PreflightGateVerdict:
+        # Progress-aware timeout: never reached the provider — refund the
+        # call/budget and stop; an overflow retry would only re-compress.
+        v.api_call_count = _refund_api_call(agent, v.api_call_count)
+        v.final_response = _COMPRESSION_TIMEOUT_FINAL_RESPONSE
+        v.failed = True
+        v._compression_timeout_exhausted = True
+        v._turn_exit_reason = "context_compression_timeout"
+        return _done("break")
+
+    def _exhausted() -> PreflightGateVerdict:
+        return _leave_or_keep() or _done("return", _provider_overflow_exhausted_result(
             agent, v.messages, v.conversation_history, v.api_call_count, request_pressure_tokens,
             max_compression_attempts,
-        )
+        ))
 
     _eligible = (
         agent.compression_enabled
@@ -209,14 +233,7 @@ def run_preflight_compression(
                 and timed_out_request_fits_window(agent, request_pressure_tokens)
             )
             if _timed_out and not _send_uncompressed:
-                # Progress-aware timeout: never reached the provider — refund the
-                # call/budget and stop; an overflow retry would only re-compress.
-                v.api_call_count = _refund_api_call(agent, v.api_call_count)
-                v.final_response = _COMPRESSION_TIMEOUT_FINAL_RESPONSE
-                v.failed = True
-                v._compression_timeout_exhausted = True
-                v._turn_exit_reason = "context_compression_timeout"
-                return _done("break")
+                return _leave_or_keep() or _timed_out_stop()
             if _send_uncompressed or (v.messages is _pre_api_input and (
                 compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
             )):
@@ -263,7 +280,7 @@ def run_preflight_compression(
     elif provider_overflow_preflight and v.compression_attempts >= max_compression_attempts:
         # All recovery passes consumed and still over threshold: fail closed —
         # llama.cpp may silently truncate an oversized retry.
-        return _done("return", _exhausted_result())
+        return _exhausted()
     elif _eligible and not defer_preflight(request_pressure_tokens) and _compression_cooldown:
         # Summary-LLM cooldown blocks compression: deduped warning only when over
         # threshold (should_compress_info reason is None below it).
@@ -285,7 +302,7 @@ def run_preflight_compression(
     if provider_overflow_preflight:
         # Any other gate blocking the forced preflight (e.g. uncompressible one-
         # message request) must fail closed: the request is proven not to fit.
-        return _done("return", _exhausted_result())
+        return _exhausted()
     return _done("fallthrough")
 
 

@@ -489,6 +489,24 @@ def _preflight_compression(
         out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
 
 
+def _fail_closed_or_move(agent: Any, out: CompactionOutcome, request_tokens: int, *checks: Any) -> None:
+    """Run the fail-closed ``checks``. On a turn that already left a refusing route, a check that stops the
+    request moves it to the next fallback and asks again there; it raises once no fallback is left."""
+    from agent.conversation_loop import _sync_failover_system_message
+    from agent.turn_context import PreflightCompressionTimedOut
+    from agent.turn_overflow import leave_refusing_route, refusal_keeps_session
+
+    while True:
+        try:
+            for check in checks:
+                check(agent, request_tokens)
+            return
+        except PreflightCompressionTimedOut:
+            if not refusal_keeps_session(agent) or not leave_refusing_route(agent, request_tokens):
+                raise
+            out.active_system_prompt = _sync_failover_system_message(agent, None, out.active_system_prompt)
+
+
 def _run_preflight_passes(
     agent: Any, out: CompactionOutcome, _compressor: Any, _preflight_tokens: int,
     system_message: Optional[str], effective_task_id: str,
@@ -557,8 +575,8 @@ def _run_preflight_passes(
         if not _tc.compression_made_progress(
             _orig_len, len(out.messages), _orig_tokens, _preflight_tokens
         ):
-            _tc._fail_closed_after_preflight_timeout(agent, _preflight_tokens)
-            _tc._fail_closed_on_insufficient_progress(agent, _preflight_tokens)
+            _fail_closed_or_move(agent, out, _preflight_tokens, _tc._fail_closed_after_preflight_timeout,
+                                 _tc._fail_closed_on_insufficient_progress)
             out.blocked = True
             break  # Cannot compress further: neither rows nor tokens moved
         out.conversation_history = conversation_history_after_compression(
@@ -583,7 +601,7 @@ def _run_preflight_passes(
                 f"{_orig_tokens:,}", f"{_preflight_tokens:,}",
             )
             # Sub-5% progress on a request still above the window: no further pass will get under it.
-            _tc._fail_closed_on_insufficient_progress(agent, _preflight_tokens)
+            _fail_closed_or_move(agent, out, _preflight_tokens, _tc._fail_closed_on_insufficient_progress)
             break
 
 
