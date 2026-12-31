@@ -54,8 +54,8 @@ async def _boot(home, phase):
             sid = turn.session_id
             if phase == 'unasked':
                 os.kill(os.getpid(), signal.SIGKILL)
-            if phase in ('compacted', 'rotated'):
-                _compact(runner, db, sid, rotate=phase == 'rotated')
+            if phase in ('compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted'):
+                _compact(runner, db, sid, rotate=phase == 'rotated', absorb=phase == 'edit_absorbed_compacted')
                 os.kill(os.getpid(), signal.SIGKILL)
             # A continued question is stored as the empty row the turn runner writes for it.
             user = db.messages.append(sid, NewMessage(role='user', content='' if stored_question.get() else event.text,
@@ -129,8 +129,11 @@ async def _boot(home, phase):
             with native_callback(runner, event, home):
                 receipt = await owner.admit_native(event)
         if 'compacted' in phase or phase == 'rotated':
+            # A Telegram edit is a new turn under the id of the message it edits, which an earlier turn stored.
+            edits = 'question' if phase.startswith('edit_') else None
             for role, content in (('user', 'old question'), ('assistant', 'old answer')):
-                db.messages.append(receipt.ref.session_id, NewMessage(role=role, content=content))
+                db.messages.append(receipt.ref.session_id, NewMessage(
+                    role=role, content=content, platform_message_id=edits if role == 'user' else None))
         owner._schedule = schedule
         schedule(receipt.ref)
     await asyncio.gather(*(s.task for s in owner.sessions.values() if s.task))
@@ -144,9 +147,10 @@ def _compact(runner, db, sid, rotate=False, absorb=False):
     from persistence.conversation.messages import NewMessage
     rows = [NewMessage(role='user', content='summary', compressed_summary=True),
             *map(NewMessage.from_live, runner.session_store.load_transcript(sid))]
-    if absorb:  # the summary holds the question it was merged with, under that message's id
-        rows = [NewMessage(role='user', content='question', compressed_summary=True, platform_message_id='question'),
-                *rows[1:-1]]
+    if absorb:  # the summary holds the message it was merged with, under that message's id, and names its uid
+        held = next(row for row in rows if row.platform_message_id == 'question')
+        rows = [NewMessage(role='user', content=held.content, compressed_summary=True, platform_message_id='question',
+                           absorbed_message_uids=(held.message_uid,)), *(row for row in rows[1:] if row is not held)]
     if rotate:
         rows.append(NewMessage(role='user', content='[Your active task list]', origin='context_note'))
         db.lineage.publish_compression_child(sid, CompressionChild(session_id=sid + '-2', source='telegram'), rows,
@@ -282,7 +286,8 @@ def test_recovery_refused_at_the_claim_tells_the_chat_once(tmp_path):
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize('phase', ['cut', 'unasked', 'compacted', 'rotated', 'asked_compacted', 'absorbed_compacted'])
+@pytest.mark.parametrize('phase', ['cut', 'unasked', 'compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted',
+                                   'asked_compacted', 'absorbed_compacted'])
 def test_resumed_turn_model_input(tmp_path, phase):
     """A question the transcript holds is continued, not asked again; one it never stored is asked, also when
     a compaction before it wrote the earlier turns again as new rows (their answer is not this turn's)."""
@@ -290,7 +295,7 @@ def test_resumed_turn_model_input(tmp_path, phase):
     events = _recovered(tmp_path, phase, 'model')
     sent = json.loads(next(line for line in events if line.startswith('model ')).removeprefix('model '))
     assert _runs(events) == ['question', 'question', 'next'] and 'old answer' not in events
-    if phase in ('unasked', 'compacted', 'rotated'):
+    if phase in ('unasked', 'compacted', 'rotated', 'edit_compacted', 'edit_absorbed_compacted'):
         assert sent['message'] == 'question' and 'question' not in sent['history']
     else:
         assert 'question' in sent['history'] and sent['stored'] == ''

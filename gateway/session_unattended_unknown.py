@@ -259,7 +259,10 @@ def _asked(message) -> bool:
 def _turn_rows(store, target, mark, group):
     """What the cut turn itself wrote. A compaction after the claim writes the messages it keeps again above *mark*,
     under new row ids but their own uid: they are earlier turns', not this question or its answer. The summary and the
-    notes it adds are nobody's, unless they absorbed this question."""
+    notes it adds are nobody's, unless they absorbed this question. A message id alone does not name the question: a
+    Telegram edit runs under the id of the message it edits, so the row must also hold a uid from after *mark*."""
+    import json
+
     from persistence.conversation.messages import TranscriptRead, TranscriptView
     from session_rules.origin import origin_of
     rows = [row.as_wire_row() for row in store.messages.read_transcript(
@@ -270,7 +273,8 @@ def _turn_rows(store, target, mark, group):
     earlier = {row.message_uid for sid in store.lineage.lineage(target)
                for row in store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ALL))
                if row.id <= mark} - {None}
-    return [m for m in rows if m['platform_message_id'] in asked or not (
+    return [m for m in rows if (m['platform_message_id'] in asked and not earlier.issuperset(
+        json.loads(m['absorbed_message_uids'] or '[]') or [m['message_uid']])) or not (
         m.get('_compressed_summary') or m['message_uid'] in earlier
         or m['role'] == 'user' and origin_of(m) in ('summary', 'context_note', 'continuation'))]
 
