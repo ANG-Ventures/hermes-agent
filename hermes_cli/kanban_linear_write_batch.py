@@ -75,11 +75,21 @@ class WriteBatch:
 
     def _record_digest(self: Any, meta: dict) -> str:
         """What our record says of the card, without its comments and links."""
-        return self._exact(json.dumps([meta.get("card") or {}, meta.get("native_kept")], sort_keys=True))
+        card = {"body" if k == "src" else k: v for k, v in (meta.get("card") or {}).items()}   # as sent: ``lt._WIRE_BODY``
+        return self._exact(json.dumps([card, meta.get("native_kept")], sort_keys=True))
 
     def _put_card(self: Any, iid: str, card: str, meta: dict) -> None:
         self.record_sent[iid] = self._record_digest(meta)
         self._put_meta(iid, card, meta)
+        if self._collect is None:   # else :meth:`_write_batch` sends it
+            self._record_taken(iid, meta)
+
+    def _record_taken(self: Any, iid: str, meta: dict) -> None:
+        """t_2390def5: Linear accepted the record ``meta``. When it is the one just sent for the card, the card waits for it
+        from now on, so also when no read-back tells (:meth:`awaited`). A comment of a later batch writes it again: no wait."""
+        if not self.large and not self.person_edits and self.record_sent.get(iid) == self._record_digest(meta):
+            with lo._txn(self.conn):
+                li.await_record(self.conn, iid, self.record_sent[iid])
 
     def _record_behind(self: Any, iid: str, meta: dict) -> bool:
         """The issue waits for a record of ours, and ``meta`` is another one: it says nothing of whose the state is."""
@@ -199,6 +209,8 @@ class WriteBatch:
                     self._keep_stored(*queued[n], reply := (data or {}).get(alias))
                     if queued[n][0] == "IssueUpdate" and "priority" in queued[n][1]["input"] and (reply or {}).get("success") is True:
                         self.priority_taken.add(owners[n])
+                    if queued[n][0] == "AttachmentCreate" and (reply or {}).get("success") is True:
+                        self._record_taken(queued[n][1]["input"]["issueId"], queued[n][1]["input"]["metadata"])
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
                     if queued[n][0] == "CommentUpdate" and alias in self.refused:

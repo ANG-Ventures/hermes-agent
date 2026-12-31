@@ -600,3 +600,65 @@ def test_a_later_send_gets_a_wait_of_its_own(small):
     with _old_record(b, _record(b)):
         step = _verb(b, "complete", b.card, "--summary", "synthetic")
         assert _state(b) == ("done", "state-done", lo.PENDING, []), step
+
+
+def _unread(b, *argv):
+    """The verb's send is accepted, the issue and our record, and every read-back of it fails."""
+    answer, n = b.fake._answer, len(_writes(b))
+
+    def no_read(url, body, headers, timeout):
+        if len(_writes(b)) > n and json.loads(body)["operationName"] in READS:
+            raise TimeoutError("synthetic lost read")
+        return answer(url, body, headers, timeout)
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_answer", no_read)
+        step = _verb(b, *argv)
+    assert (b.state, b.held) == (lo.PENDING, []), step
+
+
+def test_a_move_back_is_not_written_over_after_a_failed_read_back(small):
+    """Prism 367b36ba5326: no read-back told that our record is behind, and the next run reads the person's move beside the
+    record from before our Done. Past ``li.BEHIND_WITHIN`` the card is held."""
+    b, clock, record = small, [lq.now()], _record(small)
+    b.monkeypatch.setattr(lq, "now", lambda: clock[0])
+    _unread(b, "complete", b.card, "--summary", "synthetic")
+    assert _state(b)[:2] == ("done", "state-done") and _record(b) != record
+    b.fake.person_edit(b.iid, state="state-scheduled")
+    with _old_record(b, record):
+        for wait in (1, 298):
+            clock[0] += wait
+            _sends_nothing(b)
+        clock[0] += 1
+        n = len(_writes(b))
+        step = b.sync()
+        assert b.state == lo.CONFLICT and len(b.held) == 1 and len(_writes(b)) == n, step
+    assert b.fake.issues[b.iid]["state"] == "state-scheduled"
+
+
+def test_a_failed_read_back_alone_costs_one_run(small):
+    """Our record shows in the next run: it ends the wait, and a later comment's write of that record starts none."""
+    b = small
+    _unread(b, "complete", b.card, "--summary", "synthetic")
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("done", "state-done", lo.CONFIRMED, []), step
+    _verb(b, "comment", b.card, "synthetic note")
+    assert b.state == lo.CONFIRMED and b.rows("SELECT field FROM linear_in_watermarks WHERE field = 'unrecorded'") == []
+
+
+def test_a_move_seen_beside_the_old_record_waits_for_ours(small):
+    """The read-back shows the person's move and not yet our record: asked about once it shows, never written over."""
+    b, record, write = small, _record(small), small.fake._write_batch
+
+    def then_person(query, v):
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        reply = write(query, v)
+        b.fake.person_edit(b.iid, state="state-blocked")
+        return reply
+    with _old_record(b, record):
+        b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
+        _verb(b, "complete", b.card, "--summary", "synthetic")
+        assert (b.state, b.held) == (lo.PENDING, [])
+        _sends_nothing(b)
+    n = len(_writes(b))
+    step = b.sync()
+    assert b.held == ["status_request local=done linear=Blocked"] and len(_writes(b)) == n, step
