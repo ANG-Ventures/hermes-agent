@@ -22,7 +22,8 @@ Known limits, accepted rather than handled:
 Soundness. A snapshot is counted toward retention only when it is a recovery point (:func:`is_sound`). One that is
 not (a database copy failed or was left out for its size, or it holds a file a restore refuses) is kept for
 salvage, the newest ``SALVAGE_KEEP`` of them, and never takes the slot of a sound one: the last sound snapshot is
-not deleted while only unsound ones are newer. During an update a manifest from before the record is judged then.
+not deleted while only unsound ones are newer. A sound one that was asked to leave a file out
+(``hermes backup --quick --leave-out``) is counted apart as well: it is no recovery point for that file. During an update a manifest from before the record is judged then.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.backup_leave_out import left_out_on_request
 from hermes_cli.backup_restore import snapshot_faults
 
 logger = logging.getLogger(__name__)
@@ -131,13 +133,22 @@ def is_sound(snap: Path, judge: Callable[[Path, dict], list[str]] | None = None)
         return False
 
 
+def _slot(snap: Path, judge: Callable[[Path, dict], list[str]] | None) -> str:
+    """Which count of :func:`beyond_slots` ``snap`` is in."""
+    if not is_sound(snap, judge):
+        return "salvage"
+    meta = json.loads((snap / "manifest.json").read_text(encoding="utf-8-sig"))
+    return "part" if left_out_on_request(meta) else "whole"
+
+
 def beyond_slots(snaps: Iterable[Path], keep: int, judge: Callable[[Path, dict], list[str]] | None = None) -> Iterator[Path]:
     """Those of ``snaps`` (newest first) to delete: the sound ones (:func:`is_sound`) after the newest ``keep``,
     and those that are not after the newest ``SALVAGE_KEEP``. The two are counted apart, so a snapshot no restore
-    takes never has the slot of one a restore does, however many newer ones there are."""
-    left = {True: keep, False: SALVAGE_KEEP}
+    takes never has the slot of one a restore does, however many newer ones there are. Nor does one that was asked
+    to leave a file out have the slot of a whole one: ``keep`` of those are kept beside them."""
+    left = {"whole": keep, "part": keep, "salvage": SALVAGE_KEEP}
     for snap in snaps:
-        kind = is_sound(snap, judge)
+        kind = _slot(snap, judge)
         if left[kind] > 0:
             left[kind] -= 1
         else:

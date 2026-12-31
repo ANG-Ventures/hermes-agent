@@ -96,12 +96,15 @@ def test_a_turn_that_took_a_persons_message_in_is_a_persons(tmp_path):
 
 def test_the_agent_runs_once_under_the_claims_id_and_a_reserved_id_never_stops_the_turn():
     from agent.turn_facade import DuplicateTurnIdError
+    from persistence.core.errors import TransientStoreError
     ran = []
 
     class Agent:
         def run_conversation(self, message, *, turn_id=None):
             if turn_id == 'trn_taken':
                 raise DuplicateTurnIdError('turn_id already used')
+            if turn_id == 'trn_busy':  # the reservation reads the turn leases from the store
+                raise TransientStoreError('the store stayed busy', reason='busy')
             ran.append(turn_id)
 
     class Started(Agent):
@@ -119,10 +122,11 @@ def test_the_agent_runs_once_under_the_claims_id_and_a_reserved_id_never_stops_t
             claimed_turn.reset(token)
     under('trn_a', Agent(), times=2)
     under('trn_taken', Agent())
-    assert ran == ['trn_a', None, None]
+    under('trn_busy', Agent())
+    assert ran == ['trn_a', None, None, None]
     with pytest.raises(OSError):
         under('trn_b', Started())
-    assert ran[3:] == ['trn_b'], 'a turn that already started ran twice'
+    assert ran[4:] == ['trn_b'], 'a turn that already started ran twice'
 
 
 @pytest.mark.asyncio
@@ -263,7 +267,7 @@ def _live_home(tmp_path, switch, **gateway):
                       **({'send_turn_id': True} if name == 'opted' else {})}
                for name, path in (('opted', calls), ('plain', tmp_path / 'plain.jsonl'))}
     (home / 'config.yaml').write_text(json.dumps({
-        'gateway': {'multiplex_profiles': False, **gateway}, 'records': {'turn_facts': switch},
+        'blackbox': {'enabled': True}, 'gateway': {'multiplex_profiles': False, **gateway}, 'records': {'turn_facts': switch},
         'model': {'provider': 'custom', 'default': 'local', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}},
         'platform_toolsets': {'cli': ['opted', 'plain']}, 'mcp_servers': servers}))
@@ -338,15 +342,18 @@ def test_worker_and_cron_turns_run_under_the_id_of_their_record(tmp_path, monkey
             await _settled(home, 'worker')
             assert 'result' in await rpc(ws, 'cron.submit', job_id=job_id, request_id='e1', extra_prompt=None)
             await _settled(home, f'cron:{job_id}:e1')
+            return sid
     with _live_home(tmp_path, 'on', managed_workers=True) as (root, home, env, url, _peer, calls):
         monkeypatch.setenv('HERMES_HOME', str(home))
         job = create_job('CRON_TURN', '0 0 1 1 *', enabled_toolsets=['opted', 'plain'])
         with daemon(root, home, env, barrier=False) as (_proc, desc):
-            asyncio.run(drive(desc, job['id']))
+            sid = asyncio.run(drive(desc, job['id']))
     recorded = {row['cause']: row['turn_id'] for row in _rows(home, 'turn_facts')}
     sent = {name: meta['hermes/turn_id'] for text, meta in _calls(calls).items()
             for name in ('WORKER_TURN', 'CRON_TURN') if name in text}
     assert sent == {'WORKER_TURN': recorded['person'], 'CRON_TURN': recorded['cron']}
+    with closing(sqlite3.connect(home / 'blackbox' / 'turns.db')) as db:  # what finds a killed turn's cost
+        assert set(db.execute('SELECT session_id FROM turn_api_calls WHERE turn_id=?', (recorded['person'],))) == {(sid,)}
 
 
 def test_a_cards_worker_runs_its_first_turn_under_the_id_the_claim_recorded(tmp_path, monkeypatch):
@@ -395,9 +402,12 @@ async def test_a_reset_settles_only_what_the_move_cancelled(tmp_path, monkeypatc
     with db:
         settle(start('done'))
         running, rehome = start('running'), admissions.rehome_queued
+        db.admissions.admit(epoch=authority.epoch, principal_id='messaging:human', session_id='s2', request_id='next',
+                            payload={'text': 'next'})
 
         def rehome_as_it_ends(**kwargs):
             settle(running)
+            settle(db.admissions.claim(epoch=authority.epoch, session_id='s2'))  # queued when the move began
             return rehome(**kwargs)
         monkeypatch.setattr(admissions, 'rehome_queued', rehome_as_it_ends)
         db.admissions.admit(epoch=authority.epoch, principal_id='messaging:human', session_id='s', request_id='moved',
@@ -432,3 +442,39 @@ async def test_a_full_queue_of_wakes_moves_whole_beside_a_new_one(tmp_path, monk
         assert db.admissions.list(session_id='s') == []
         with pytest.raises(PersistenceError, match='queue_full'):
             wake('s2', 'one more')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('switch', ['off', 'on'])
+@pytest.mark.parametrize('refusal', ['drain', 'store', 'busy'])
+async def test_a_wake_whose_move_meets_a_refusal_is_not_lost(tmp_path, monkeypatch, switch, refusal):
+    """A restart that begins during ``/new`` does not strand the queued wakes on the closed conversation, where no drain
+    runs them; a move the store refuses or fails leaves its wake queued and does not stop the next one."""
+    from gateway.session_automation import move_route_wakes
+    from persistence.core.errors import AuthorityRefusal, TransientStoreError
+    db, authority = _authority(tmp_path, monkeypatch)
+    seed_session(authority.persistence, 's2', 'test')
+    _switch(tmp_path, switch)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    wakes = [json.dumps(['loop-tick', name]) for name in ('one', 'two')]
+    admissions, waiter = authority.persistence.admissions, asyncio.get_running_loop().create_future()
+    with db:
+        rows = [db.admissions.admit(epoch=authority.epoch, principal_id='automation:route', session_id='s', request_id=wake,
+                                    payload={'text': wake, 'native_text_v1': {'automation': {'owner': 's'}, 'provenance': []}})[0]
+                for wake in wakes]
+        authority.waiters[rows[1].admission_id] = waiter
+        if refusal == 'drain':
+            authority.runner._draining = True
+        else:
+            admit = admissions.admit
+
+            def refuse_the_first(**kwargs):
+                if kwargs['request_id'] == wakes[0]:
+                    raise (AuthorityRefusal('admission_conflict') if refusal == 'store'
+                           else TransientStoreError('the store stayed busy', reason='busy'))
+                return admit(**kwargs)
+            monkeypatch.setattr(admissions, 'admit', refuse_the_first)
+        await move_route_wakes(_route_runner(authority), 'route', 's')
+        left, moved = ([row.request_id for row in db.admissions.list(session_id=sid)] for sid in ('s', 's2'))
+    assert (left, moved) == (([], wakes) if refusal == 'drain' else (wakes[:1], wakes[1:]))
+    assert waiter.done(), 'whoever waits on the old row still waits'

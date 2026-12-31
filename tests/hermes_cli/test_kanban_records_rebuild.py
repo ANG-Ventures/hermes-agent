@@ -523,6 +523,88 @@ def test_since_refuses(board, args):
         rebuild(*args)
 
 
+def test_rebuild_keeps_an_operator_release_beside_a_grant_release(board):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+
+    c, tid = board
+    (kb.kanban_home() / 'config.yaml').write_text("kanban: {sign_grants: 'on'}\n")
+    post(c, tid, stamp(hold=True))
+    gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+    grants._child_comment(tid, stamp(release=True), gid)
+    assert rebuild('--apply') == 0
+    assert not held()
+    post(c, tid, stamp(B, release=True))
+    assert rebuild('--apply') == 0
+    assert grants.ksg.revoke(c, gid) == 1
+    assert held(A) and not held(B, carried=A)
+
+
+@pytest.mark.parametrize('column', [True, False])
+def test_rebuild_keeps_a_release_the_comments_do_not_show(board, column):
+    """ae852edd3d62: the replayed heads replaced the saved ones. Without the column, only lifted_* has the release."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+
+    c, tid = board
+    (kb.kanban_home() / 'config.yaml').write_text("kanban: {sign_grants: 'on'}\n")
+    post(c, tid, stamp(hold=True))
+    gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+    grants._child_comment(tid, stamp(release=True), gid)
+    assert rebuild('--apply') == 0
+    if column:
+        c.execute('UPDATE pr_holds SET operator_heads=?', (B,))
+    else:
+        c.execute("UPDATE pr_holds SET lifted_by='apollo',lifted_head=?,operator_heads=NULL", (B,))
+    assert rebuild('--apply') == 0
+    assert not held()
+    assert grants.ksg.revoke(c, gid) == 1
+    assert held(A) and not held(B, carried=A)
+
+
+@pytest.mark.parametrize('role, claim, linked', [
+    ('review', None, False), ('implement', None, True), (None, None, False), (None, {'lock': 'x'}, True), (None, {'source_status': 'review'}, False)])
+def test_rebuild_links_need_proof_that_the_run_implemented(board, role, claim, linked):
+    """ae2886634d3f: event GC removes the claim of an old closed card and leaves its comments and runs.
+    A builder's claim names no source_status (kanban_db._claim_and_open_run); every review claim does."""
+    c, tid = board
+    run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at,role) VALUES(?,'done',5,6,?)",
+                    (tid, role)).lastrowid
+    if claim:
+        c.execute("INSERT INTO task_events(task_id,run_id,kind,payload,created_at) VALUES(?,?,'claimed',?,5)",
+                  (tid, run, json.dumps(claim)))
+    c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)',
+              (tid, 'lands-after: ANG-Ventures/hermes-agent#21', 'worker', run))
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'ang-ventures/hermes-agent',11,"
+              "'implements','opened',5)", (tid,))
+    assert rebuild('--apply') == 0
+    assert bool(c.execute('SELECT 1 FROM pr_links').fetchall()) is linked
+
+
+def _old_copy(c, path):
+    with closing(sqlite3.connect(path)) as dest:
+        c.backup(dest)
+        dest.execute('ALTER TABLE pr_holds DROP COLUMN operator_heads')
+        dest.commit()
+    return path
+
+
+def test_snapshot_without_the_new_column_is_rebuilt_and_replayed(board, tmp_path, monkeypatch):
+    """c4c715594197: neither path opens the copy with the board migration."""
+    c, tid = board
+    snapshot, target = _old_copy(c, tmp_path / 'snapshot'), tmp_path / 'target'
+    entry = dict(ts=42, task_id=tid, kind='comment_body',
+                 payload=dict(author='apollo', actor_proof='gateway', body='merge-hold: wait'))
+    monkeypatch.setattr(kanban_journal, 'read_entries', lambda board: [entry])
+    assert kanban_journal_replay.replay_into(None, snapshot, target, since=0).comment_record_failures == 0
+    post(c, tid, 'merge-hold: wait')
+    copy = _old_copy(c, tmp_path / 'copy.db')
+    assert rebuild('--into', str(copy), '--apply') == 0
+    for path in (target, copy):
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute('SELECT reason FROM pr_holds').fetchall() == [('wait',)]
+    with closing(sqlite3.connect(snapshot)) as db:
+        assert 'operator_heads' not in [r[1] for r in db.execute('PRAGMA table_info(pr_holds)')]
+
+
 # --- before records.prs leaves off ---------------------------------------------------------------------
 
 OLD = PR[:-2] + '12'

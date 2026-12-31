@@ -211,6 +211,22 @@ def test_session_turns_come_from_the_owning_profile_by_turn_id_prefix(root):
     assert sess["session_turns"]["row"][:2] == [1, 2.0] and sess["session_turns"]["unreadable"] is None
 
 
+def test_session_turns_include_those_under_a_claimed_id(root, monkeypatch):
+    """A claimed id (``trn_`` + hex) names no session: the row does, with the one the turn started in."""
+    from agent.usage_pricing import CanonicalUsage
+    from plugins.blackbox import store
+    from plugins.blackbox.record import TurnRecord
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "athena"))
+    (root / "profiles" / "athena").mkdir(parents=True)
+    store.insert_api_call("trn_01", 1, ts=5, provider="anthropic", model="m", usage=CanonicalUsage(), sub_key=None,
+                          attribution="wire", session_id=SID)
+    for turn_id, session in (("trn_01", "rotated"), ("trn_02", SID), ("trn_03", "other"), (f"{SID}:t:1", "rotated"),
+                             ("other:t:1", SID)):
+        assert store.insert_turn(TurnRecord(turn_id=turn_id, session_id=session, ts_start=5, cost_usd=1.0, cost_status="estimated"))
+    found = sc.session_turn_cost(root, {"id": SID, "profile": "athena"})
+    assert found["unreadable"] is None and found["row"][:2] == [3, 3.0]
+
+
 def test_cli_verb_writes_both_outputs_and_check_exit(root, tmp_path, capsys):
     _fixture(root)
     from hermes_cli import kanban as kc

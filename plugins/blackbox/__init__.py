@@ -767,6 +767,7 @@ def _build_record(
 
     return TurnRecord(
         turn_id=str(kwargs.get("turn_id") or _turn_id()),
+        session_id=session_id or None,
         parent_turn_id=usage.get("parent_turn_id"),
         is_subagent=is_subagent,
         depth=depth,
