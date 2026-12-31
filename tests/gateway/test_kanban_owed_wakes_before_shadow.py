@@ -12,7 +12,7 @@ from gateway import kanban_home_link as khl, kanban_owner_wake as owner, kanban_
 from gateway import kanban_watchers_notifier as notifier
 from gateway.config import GatewayConfig, Platform
 from gateway.kanban_home_link import home_link
-from gateway.session import SessionStore
+from gateway.session import SessionSource, SessionStore
 from tests.gateway import test_kanban_notifier_conversation as conversation_board
 from tests.gateway.test_kanban_owed_wakes_switch import MODES, Away, block, chat, gateway, mismatches, tick, turns
 from tests.gateway.test_kanban_wake_defer import _human_review_task
@@ -407,8 +407,9 @@ def test_wakes_held_for_an_unread_routing_index_are_paged_once(rig, three_wakes,
     assert len(pages) == 1 and len(said()) == 3
 
 
-@pytest.mark.parametrize("restarted", [False, True])
-def test_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode, monkeypatch, caplog, restarted):
+@pytest.mark.parametrize("restarted, damaged", [(False, "file"), (True, "file"), (False, "rows")])
+def test_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode, monkeypatch, caplog, restarted,
+                                                                    damaged):
     pages, said, store = episode.pages, episode.said, str(rig.home / "chats.db")
     _entry, cid = chat(rig, "chat-2")
     rig.sql(f"UPDATE kanban_notify_subs SET chat_id='chat-2', conversation_id='{cid}', user_id=NULL "
@@ -419,7 +420,8 @@ def test_wakes_held_for_an_unread_conversation_store_are_paged_once(rig, episode
         defer.prepare(runner)       # the store is lost while the gateway runs
     with monkeypatch.context() as outage:
         def unavailable(cid):
-            raise conversations.ConversationStoreUnavailable("chats.db cannot be read")
+            if cid or damaged == "file":
+                raise conversations.ConversationStoreUnavailable("chats.db cannot be read")
         outage.setattr(conversations, "get", unavailable)
         outage.setattr(rig.store, "lookup_by_session_key", lambda key: None)
         for seconds in (0, 5, 299):
@@ -556,20 +558,28 @@ def switched(monkeypatch, home, own):
     return away
 
 
+# A subscription whose chat was not recorded is woken without a record of the wake, also in *on*.
+RECORDED_SUB = pytest.mark.parametrize("recorded_sub", [True, False])
+
+
 @SWITCHES
-def test_away_owner_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own):
+@RECORDED_SUB
+def test_away_owner_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own, recorded_sub):
     block(rig)
     rig.sql("UPDATE kanban_notify_subs SET user_id='member', chat_type='group', delivery_metadata=NULL")
+    if not recorded_sub:
+        rig.sql("UPDATE kanban_notify_subs SET conversation_id=NULL")
     switched(monkeypatch, home, own)
     runner = gateway(rig)
     for _ in range(2):
         tick(rig, monkeypatch, runner)
     assert turns(rig) == ["chat-1"]
-    assert rig.states() == ([("delivered",)] if home == "on" else [])
+    assert rig.states() == ([("delivered",)] if home == "on" and recorded_sub else [])
 
 
 @SWITCHES
-def test_away_alerts_home_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own):
+@RECORDED_SUB
+def test_away_alerts_home_is_woken_once_by_the_switch_of_the_boards_home(rig, monkeypatch, home, own, recorded_sub):
     from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
 
     entry, cid = chat(rig, ALERTS, HUMAN, Platform.DISCORD)
@@ -577,6 +587,8 @@ def test_away_alerts_home_is_woken_once_by_the_switch_of_the_boards_home(rig, mo
     # Off goes by the session; only the recorded home still finds the chat of a session that is gone.
     sid = "operator:old" if home == "on" else entry.session_key
     rig.sql(f"UPDATE tasks SET session_id='{sid}', home_conversation_id='{cid}'")
+    if not recorded_sub:
+        rig.sql("UPDATE kanban_notify_subs SET conversation_id=NULL")
     switched(monkeypatch, home, own)
     runner = gateway(rig)
     runner.adapters[Platform.DISCORD] = rig.adapter
@@ -587,6 +599,23 @@ def test_away_alerts_home_is_woken_once_by_the_switch_of_the_boards_home(rig, mo
     assert rig.sql(f"SELECT state FROM owed_wakes WHERE recipient='{cid}'") == ([("delivered",)] if home == "on" else [])
     tick(rig, monkeypatch, runner)
     assert turns(rig) == [ALERTS]
+
+
+@MODES
+def test_alerts_home_that_is_not_listed_is_woken_once(rig, monkeypatch, mode):
+    """A live #alerts session from before the conversation store: no wake can be recorded for it."""
+    from tests.gateway.test_kanban_notify_alerts_home_wake import ALERTS, HUMAN
+
+    entry = rig.store.get_or_create_session(SessionSource(Platform.DISCORD, ALERTS, chat_type="group", user_id=HUMAN))
+    block(rig)
+    rig.sql(f"UPDATE tasks SET session_id='{entry.session_key}', home_conversation_id=NULL")
+    rec.switch(rig.home, owed_wakes=mode)
+    runner = gateway(rig)
+    runner.adapters[Platform.DISCORD] = rig.adapter
+    for _ in range(2):
+        tick(rig, monkeypatch, runner)
+    assert turns(rig) == [ALERTS]
+    assert not rig.sql("SELECT 1 FROM owed_wakes WHERE state NOT IN ('delivered', 'handled')")
 
 
 def test_away_owner_waits_until_the_switch_is_known(rig, monkeypatch):

@@ -1967,7 +1967,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # sent as a notify marks nothing, so the owner-wake still fires for it.
         before = items
         items = [i for i in items
-                 if not (mode != "on" and i["kind"] in CARRIED_KINDS
+                 if not (i["kind"] in CARRIED_KINDS
                          and is_carried(runner, card["board"], card["task_id"], i["event_id"],
                                         entry.origin, owner_profile))]
         _log_needs_input_cut(key, before, items, "the notifier's delivered wake carried it")

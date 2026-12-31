@@ -788,7 +788,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         for _ in _state(runner).unlisted:
             held.hold()
         if held.silence is not None:
-            held.ticked(*await asyncio.to_thread(_chats_unread))
+            path, unread = await asyncio.to_thread(_chats_unread)
+            held.ticked(path, unread or bool(held.held))    # damage can cost one chat's row and not the probe
 
 
 async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Callable[[dict], Optional[str]]]) -> int:
