@@ -381,12 +381,28 @@ def body_before(conn, task_id) -> Optional[str]:
     return (task.body if task else None) or ""
 
 
+def _marked(conn, task_id) -> dict:
+    """``{placement pair: (ids of its rows marked BY_HAND, whether a person took the pair out)}``. Taken out: the newest
+    row of the text's own line has the mark, whatever became of a flag beside it; or no row is left, and the newest has
+    it. A host is one pair under all its names, however each row stored it."""
+    rows = conn.execute("SELECT id, name, value, source, set_by, removed_at FROM task_attrs WHERE task_id=? "
+                        "AND name IN (?,?,?) ORDER BY id", (task_id, *PLACEMENT)).fetchall()
+    if not any(mark == BY_HAND for *_, mark, _ in rows):
+        return {}   # nearly every card: no need to read the registry
+    pairs, registry = {}, pin_registry()[1:]
+    for rid, name, value, source, mark, removed_at in rows:
+        pair = name, _host_id(value, registry) if name == "host" else value
+        pairs.setdefault(pair, []).append((rid, source == "body", mark == BY_HAND, removed_at is None))
+    return {pair: ([rid for rid, _, by_hand, _ in found if by_hand],
+                   [by_hand for _, line, by_hand, _ in found if line][-1:] == [True]
+                   or found[-1][2] and not any(live for *_, live in found))
+            for pair, found in pairs.items()}
+
+
 def removed_by_hand(conn, task_id) -> set:
-    """The placement pairs whose newest row a person took out. A pair no row ever recorded is not among them, nor one
-    an edit closed: with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
-    return {(name, value) for name, value, mark, _ in conn.execute(
-        "SELECT name, value, set_by, MAX(id) FROM task_attrs WHERE task_id=? AND name IN (?,?,?) GROUP BY name, value",
-        (task_id, *PLACEMENT)) if mark == BY_HAND}
+    """The placement pairs a person took out. A pair no row ever recorded is not among them, nor one an edit closed:
+    with records.attrs off for a while the text may have it again (Prism 46327d2057dd, 5f8299595c1a)."""
+    return {pair for pair, (_, taken_out) in _marked(conn, task_id).items() if taken_out}
 
 
 def before_edit(conn, task_id, body, studio):
@@ -418,18 +434,27 @@ def generated(conn, task_id, pairs) -> bool:
     return all(r.source == "reroute" for r in read_attrs(conn, task_id) if (r.name, r.value) in pairs)
 
 
+def pinned_by_hand(rows) -> bool:
+    """Whether a person set the pin that counts. Such a pin was never taken without a reason, so no undo leaves it bare."""
+    return [r.source in ("flag", "operator") for r in rows if r.name == "host" and r.source != "body"][-1:] == [True]
+
+
 def _generated(row):
     return row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
 
 
-def _resolved(rows):
-    """Each row with its ``(name, value)``, a host by the name the router resolves: a pin by alias is the same pin."""
+def _host_id(value, registry):
+    """The name the router resolves a host to: a pin by alias is the same pin."""
     from hermes_cli import kanban_worker_pool as pool
 
+    return pool._resolve_pin_words((value,), *registry)[0] or value
+
+
+def _resolved(rows):
+    """Each row with its ``(name, value)``, a host by :func:`_host_id`."""
     registry = pin_registry()[1:] if any(r.name == "host" and r.source != "body" for r in rows) else ((), {})
     for row in rows:
-        host = pool._resolve_pin_words((row.value,), *registry)[0] if row.name == "host" else None
-        yield row, (row.name, host or row.value)
+        yield row, (row.name, _host_id(row.value, registry) if row.name == "host" else row.value)
 
 
 def _retired(rows, before, after, body):
@@ -473,10 +498,10 @@ def _apply_edit(conn, task_id, old, body, studio):
             for r in read_attrs(conn, task_id, "requires")
     ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
-    for pair in before - after:   # the line is gone, and with it what a person said about it
-        conn.execute("UPDATE task_attrs SET set_by=NULL WHERE task_id=? AND name=? AND value=? AND set_by=?",
-                     (task_id, *pair, BY_HAND))
-    return before & after & removed_by_hand(conn, task_id)
+    marked = _marked(conn, task_id)
+    for pair in (before - after) & marked.keys():   # the line is gone, and with it what a person said about it
+        conn.executemany("UPDATE task_attrs SET set_by=NULL WHERE id=?", [(rid,) for rid in marked[pair][0]])
+    return {pair for pair in before & after & marked.keys() if marked[pair][1]}
 
 
 def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,

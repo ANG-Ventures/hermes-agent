@@ -188,13 +188,12 @@ def _describe(ident: RouteIdentity, other: RouteIdentity) -> str:
 
 def _voice_body(known: Known, now: Now, serving: RouteIdentity, changes: List[str]) -> Optional[str]:
     """A spoken turn off the intended route: what changed, and that the voice note is why. Never
-    "unavailable": the intended model and effort are fine and serve the next typed turn."""
-    if changes:
-        return f"{'; '.join(changes)} ({VOICE_NOTE})"
+    "unavailable": the intended model and effort are fine and serve the next typed turn. A model or
+    effort the user picked since the last turn is told as his pick, not as the voice note's doing."""
     if now.intended != known.intended:
-        return (f"the user selected {_describe(now.intended, serving)}; this turn still runs on "
+        return (f"the user selected {_describe(now.intended, known.intended)}; this turn runs on "
                 f"{_describe(serving, now.intended)} ({VOICE_NOTE})")
-    return None
+    return f"{'; '.join(changes)} ({VOICE_NOTE})" if changes else None
 
 
 def render_note(known: Optional[Known], now: Now, reason: str = "unavailable") -> Optional[str]:
@@ -271,10 +270,12 @@ def _intended_slot(agent: Any) -> Optional[str]:
 
 
 def _current_reason(agent: Any, known: Optional[Known], now: Now) -> str:
-    if getattr(agent, "_voice_route_state", None):
+    voice = getattr(agent, "_voice_route_state", None)
+    if voice:
         # A real failover during (or before) the voice turn keeps its own reason, unless all that moved
-        # since the model was last told is the effort the voice route lowered.
-        effort_only = known is not None and now.intended == known.intended and now.serving.model == known.serving.model
+        # since the model was last told is the effort the voice route lowered (a rung can set its own).
+        effort_only = (known is not None and now.intended == known.intended and now.serving.model == known.serving.model
+                       and now.serving.effort == _effort(voice.get("voice_reasoning")))
         if effort_only or getattr(agent, "_provider_fallback_active", False) is not True:
             return VOICE_NOTE
     ev = getattr(agent, "_last_fallback_event", None)

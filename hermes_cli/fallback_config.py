@@ -188,9 +188,7 @@ def pre_agent_fallback_reason(error: BaseException | None) -> str:
     wrap the ``AuthError``, so the cause chain is read). Never quotes the error: it can carry a credential."""
     from hermes_cli.auth import _ENTITLEMENT_ERROR_CODES, AuthError, is_rate_limited_auth_error
 
-    seen: set[int] = set()
-    while error is not None and not isinstance(error, AuthError) and id(error) not in seen:
-        seen.add(id(error))
+    while error is not None and not isinstance(error, AuthError):
         error = error.__cause__
     if not isinstance(error, AuthError):
         return "it could not be set up"

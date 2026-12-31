@@ -122,7 +122,8 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
     provider that took over shows (``fallback_activated``, with ``fallback_reason``). None for the default backend's
     unlabelled route, unless a fallback took over: the parent must learn that another model answered."""
     route = getattr(child, "_delegate_route", None)
-    on_fallback = getattr(child, "_fallback_activated", False) is True
+    on_fallback = (getattr(child, "_fallback_activated", False) is True
+                   or bool(_str_or_none(getattr(child, "_spawn_fallback_reason", None))))
     if not isinstance(route, dict):
         if not on_fallback:
             return None
@@ -139,11 +140,17 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
 
 
 def _fallback_reason(child: Any) -> str:
-    """Why the child left its own route: its last switch's reason, else why it could not start on it."""
+    """Why the child left its own route: why it could not start on it, else the first switch of its walk (a later
+    switch's reason is about a fallback, not the child's own model)."""
+    for name in ("_spawn_fallback_reason", "_init_fallback_reason"):
+        if reason := _str_or_none(getattr(child, name, None)):
+            return reason
     event = getattr(child, "_last_fallback_event", None)
     event = event if isinstance(event, dict) else {}
-    return (event.get("pin_rider") or event.get("head_label") or event.get("reason_label")
-            or _str_or_none(getattr(child, "_init_fallback_reason", None)) or "reason not recorded")
+    first = event.get("first_hop") or event
+    if any(first.get(key) != event.get(key) for key in ("old_provider", "old_model")):
+        event = first
+    return event.get("pin_rider") or event.get("head_label") or event.get("reason_label") or "reason not recorded"
 
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""

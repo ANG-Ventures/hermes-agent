@@ -1,11 +1,11 @@
 """Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, the quote
-it leaves open, and the masked view of it that a refusal quotes."""
+it leaves open, and whether a refusal may quote it."""
 
 import functools
 import logging
 from typing import Callable, Optional
 
-from agent.redact import redact_terminal_output
+from agent.redact import redact_sensitive_text, redact_terminal_output
 
 logger = logging.getLogger(__name__)
 
@@ -13,38 +13,31 @@ logger = logging.getLogger(__name__)
 _NOT_QUOTED = "a lifecycle command, not quoted because its text may hold a secret"
 
 
-def quotes_masked_text(describe: Callable[..., Optional[str]]) -> Callable[..., Optional[str]]:
-    """*describe* names what in a text is refused. The text decides; the words quote its masked form.
-
-    The quotes or the ``@`` that mark a secret are lost once a part is cut out, so masking that part is too late."""
+def quotes_only_secret_free(describe: Callable[..., Optional[str]]) -> Callable[..., Optional[str]]:
+    """*describe* names what in a text is refused; ``quotable_hit`` decides whether its words may quote that text."""
 
     @functools.wraps(describe)
-    def describe_masked(text: str, *args: bool) -> Optional[str]:
-        hit = describe(text, *args)
-        if hit is None:
-            return None
-        masked = _masked(text)
-        if masked == text:
-            return hit
-        try:
-            return (masked and describe(masked, *args)) or _NOT_QUOTED
-        except Exception:  # health: allow BLE001 -- wording only: raising here would drop a verdict already reached
-            logger.warning("lifecycle guard could not describe the masked text", exc_info=True)
-            return _NOT_QUOTED
+    def describe_quotable(text: str, *args: bool) -> Optional[str]:
+        return quotable_hit(describe(text, *args), text)
 
-    return describe_masked
+    return describe_quotable
 
 
-def quotable_hit(hit: Optional[str], part: str, source: str) -> Optional[str]:
-    """*hit* names a refused call in *part*, which was read out of *source*. Shell quoting removed on the way can have
-    marked a secret, so a *part* that *source* does not hold word for word is not quoted when *source* holds one."""
-    return hit if hit is None or part in source or _masked(source) == source else _NOT_QUOTED
+def quotable_hit(hit: Optional[str], source: str) -> Optional[str]:
+    """*hit* names a refused call and quotes it from *source*, the WHOLE enclosing text. It is kept only when masking
+    *source* changes nothing: what marks a secret (quotes, an ``@``, a ``host=`` on the line) can sit outside the call.
+
+    The cost, accepted: a source that holds any secret anywhere, or only an assignment that looks like one
+    (``API_TOKEN=$X``), gets the unquoted wording, even when the refused line itself is harmless. The verdict never
+    depends on this."""
+    return hit if hit is None or _masked(source) == source else _NOT_QUOTED
 
 
 def _masked(text: str) -> Optional[str]:
-    """*text* as terminal output would show it; None when masking it fails."""
+    """*text* as terminal output would show it, with every assignment masked too, as when the file read is an ``.env``
+    or a shell rc: the guard does not say which file *text* came from. None when masking it fails."""
     try:
-        return redact_terminal_output(text)
+        return redact_sensitive_text(redact_terminal_output(text), secret_file=True)
     except Exception:  # health: allow BLE001 -- wording only: raising here would drop a verdict already reached
         logger.warning("lifecycle guard could not mask the text it refused", exc_info=True)
         return None

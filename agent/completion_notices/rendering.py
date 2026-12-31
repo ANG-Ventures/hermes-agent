@@ -380,12 +380,12 @@ def _clip(text: str) -> str:
 
 
 def _fallback_lines(r: dict) -> list:
-    """Which model answered instead of the child's own, and why (``child_run._route_report``)."""
+    """Which model the child ran on instead of its own, and why (``child_run._route_report``)."""
     route = r.get("route")
     if not isinstance(route, dict) or not route.get("fallback_activated"):
         return []
     ran_on = "/".join(str(route[key]) for key in ("provider", "model") if route.get(key))
-    return [f"Answered by a fallback model, {ran_on or 'unknown'}: {route.get('fallback_reason') or 'reason not recorded'}."]
+    return [f"Ran on a fallback model, {ran_on or 'unknown'}: {route.get('fallback_reason') or 'reason not recorded'}."]
 
 
 def _schema_lines(r: dict) -> list:

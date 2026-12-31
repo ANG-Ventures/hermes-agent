@@ -813,9 +813,9 @@ def test_the_context_reading_after_a_fallback_turn_is_the_providers_not_an_estim
 
 @pytest.mark.parametrize("before, note", [
     (_rid(OPUS, "high"), "[Route note: effort high → none (voice note).]"),
-    # /model and /reasoning since the last turn: the model still learns what it runs on, and why the effort is off.
-    (_rid(SONNET, "medium"), "[Route note: model sonnet-5 → {opus}; effort medium → none (voice note).]"),
-    (_rid(OPUS, "none"), "[Route note: the user selected effort high; this turn still runs on effort none (voice note).]"),
+    # /model and /reasoning since the last turn are the user's pick; only the effort drop is the voice note's.
+    (_rid(SONNET, "medium"), "[Route note: the user selected {opus} effort high; this turn runs on effort none (voice note).]"),
+    (_rid(OPUS, "none"), "[Route note: the user selected effort high; this turn runs on effort none (voice note).]"),
 ])
 def test_a_voice_turns_note_names_the_voice_note_never_unavailable(before, note):
     agent = _make_agent()
@@ -830,6 +830,17 @@ def test_a_voice_turns_note_names_the_voice_note_never_unavailable(before, note)
     assert ladder.ok()[0][2] == [note.format(opus=ri.model_label(OPUS))]
     _run(agent, ladder, text="typed", history=history)
     assert ladder.ok()[1][2] == ["[Route note: effort none → high (restored).]"]
+
+
+def test_a_rungs_own_effort_is_not_the_voice_notes():
+    """Another provider's rung with the same model can set its own effort: that change is the failover's."""
+    agent = _make_agent()
+    agent._voice_route_state = {"voice_reasoning": {"enabled": False}}
+    agent._provider_fallback_active, agent._last_fallback_event = True, {"reason": "overloaded"}
+    known = Known(_rid(OPUS, "high"), _rid(OPUS, "high"))
+    for effort, reason in (("none", ri.VOICE_NOTE), ("medium", "provider overloaded")):
+        now = ri.Now(_rid(OPUS, "high"), _rid(OPUS, effort))
+        assert ri._current_reason(agent, known, now) == reason
 
 
 def test_a_failover_during_a_voice_turn_keeps_its_own_reason():

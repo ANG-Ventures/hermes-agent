@@ -472,3 +472,69 @@ def test_mark_gives_up_on_a_busy_thread_lock(tmp_path, monkeypatch):
     finally:
         gate._thread_lock.release()
         t.join(5)
+
+
+# --- the whole walk, not its last hop (t_e2018056) ----------------------------
+# 2026-12-21: a Haiku job went claude-alr -> claude-dtlr -> claude-btpr -> gpt-6.1-terra 13 times and
+# the notice said it left claude-btpr, "the pinned primary". Hops go through the real recorder.
+
+ALR, DTLR, BTPR = (("claude-alr", "claude-haiku-5-5"), ("claude-dtlr", "claude-haiku-5-5"),
+                   ("claude-btpr", "claude-haiku-5-5"))
+TERRA = ("openai-codex", "gpt-6.1-terra")
+HAIKU_JOB = {"id": "hk", "name": "haiku-job", "deliver": "discord:LOGS", "provider": ALR[0], "model": ALR[1],
+             "fallback": [{"provider": p, "model": m} for p, m in (DTLR, BTPR, TERRA)]}
+
+
+def _walked(*hops):
+    """An agent after real failovers; each hop is (from, to, reason)."""
+    import types
+    from agent.chat_completion_helpers import _emit_fallback_announce
+
+    agent = types.SimpleNamespace(provider=hops[0][0][0], model=hops[0][0][1])
+    for (old_provider, old_model), (new_provider, new_model), reason in hops:
+        _emit_fallback_announce(agent, old_model, new_model, new_provider, old_provider=old_provider,
+                                reason=reason, announce_enabled=False)
+        agent.provider, agent.model = new_provider, new_model
+    return agent
+
+
+THREE_HOPS = ((ALR, DTLR, "overloaded"), (DTLR, BTPR, "rate_limit"), (BTPR, TERRA, "timeout"))
+
+
+def test_three_hop_chain_names_the_first_route_and_its_reason(monkeypatch):
+    calls = _capture_deliver(monkeypatch)
+    for _ in range(2):  # still one notice a day
+        sched._emit_cron_fallback_alert(HAIKU_JOB, _walked(*THREE_HOPS))
+    assert len(calls) == 1
+    content = calls[0]["content"]
+    assert "`claude-alr/claude-haiku-5-5` → `openai-codex/gpt-6.1-terra` (reason: **provider overloaded**)" in content
+    assert "claude-btpr" not in content and "connection dropped" not in content
+    assert calls[0]["job"]["deliver"] == sched._DEFAULT_FALLBACK_LOG_DELIVER
+
+
+def test_single_hop_notice_is_unchanged(monkeypatch):
+    calls = _capture_deliver(monkeypatch)
+    sched._emit_cron_fallback_alert(HAIKU_JOB, _walked((ALR, TERRA, "overloaded")))
+    assert calls[0]["content"] == (
+        "↩️ Cron fallback used — `haiku-job` ran on its configured fallback model.\n"
+        "`claude-alr/claude-haiku-5-5` → `openai-codex/gpt-6.1-terra` (reason: **provider overloaded**)\n"
+        "The pinned primary failed for the reason above, so the run completed on its declared fallback. "
+        "This is the safety net working as designed — no action needed.")
+
+
+def test_a_new_walk_after_the_primary_came_back_starts_over():
+    from cron.fork_ext import fallback_route
+    agent = _walked((ALR, DTLR, "overloaded"), (ALR, BTPR, "timeout"), (BTPR, TERRA, "rate_limit"))
+    assert fallback_route.read(agent)[:2] == ("claude-alr/claude-haiku-5-5", "openai-codex/gpt-6.1-terra")
+    assert fallback_route.read(agent).reason == "connection dropped"
+
+
+def test_output_line_names_the_answering_model_and_is_absent_when_the_own_model_answered():
+    from cron.fork_ext import fallback_route
+    agent = _walked(*THREE_HOPS)
+    assert fallback_route.output_line(agent) == (
+        "⚠️ openai-codex/gpt-6.1-terra answered instead of claude-alr/claude-haiku-5-5. "
+        "Reason: provider overloaded.")
+    agent.provider, agent.model = ALR  # primary restored inside the run
+    assert fallback_route.output_line(agent) is None
+    assert fallback_route.output_line(object()) is None

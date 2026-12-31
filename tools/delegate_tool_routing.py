@@ -100,6 +100,8 @@ def unrouted_refusal(durable_spec):
 def persist_task_route(child, creds, routing_cfg, *, source):
     """``(parent_route, credential_ref)`` of one task: its route, and where a unit finds the key for it."""
     route = persist_route(child)
+    if isinstance(reason := getattr(child, "_spawn_fallback_reason", None), str) and reason:
+        route["fallback_reason"] = reason  # the route is the backup's: only this says it is one
     if source != "live-parent":
         if routing_cfg.get("base_url"):
             return route, {"source": "delegation_config"}
@@ -168,4 +170,5 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
     view.request_overrides = copy.deepcopy(route.get("request_overrides") or {})
     for name, value in (route.get("routing_filters") or {}).items():
         setattr(view, name, copy.deepcopy(value))
+    view._recorded_fallback_reason = str(route.get("fallback_reason") or "")
     return view

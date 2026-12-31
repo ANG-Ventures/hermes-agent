@@ -208,6 +208,10 @@ def test_an_inherited_fast_tier_is_reported_as_what_ran():
 @pytest.mark.parametrize("event, start_reason, why", [
     ({"head_label": "provider overloaded", "reason_label": "provider overloaded"}, None, "provider overloaded"),
     (None, "no working API key or login", "no working API key or login"),
+    # A walk of two hops, and one that began at start-up: the child's own model was left for the first reason.
+    ({"old_provider": "b", "old_model": "m2", "head_label": "connection dropped", "reason_label": "connection dropped",
+      "first_hop": {"old_provider": "a", "old_model": "m1", "reason_label": "rate limit"}}, None, "rate limit"),
+    ({"head_label": "connection dropped"}, "no working API key or login", "no working API key or login"),
 ])
 def test_a_child_on_fallback_reports_its_reason_on_every_route(event, start_reason, why):
     """The default backend's child too, and the background completion the parent reads says it."""
@@ -225,4 +229,49 @@ def test_a_child_on_fallback_reports_its_reason_on_every_route(event, start_reas
         route = entry["route"]
         assert (route["model"], route["fallback_activated"], route["fallback_reason"]) == ("backup-model", True, why)
         notice = _format_async_delegation({"delegation_id": "d1", "is_batch": True, "goals": ["g"], "results": [entry]})
-        assert f"Answered by a fallback model, openrouter/backup-model: {why}." in notice
+        assert f"Ran on a fallback model, openrouter/backup-model: {why}." in notice
+
+
+@pytest.mark.parametrize("labelled", [False, True])
+def test_a_child_built_on_a_backup_reports_why_its_own_provider_was_left(labelled):
+    """The child's own login failed before it was built: no switch ever happens on the child itself."""
+    from agent.delegation_registry import get_active_provider
+    from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
+    from hermes_cli.auth import AuthError
+
+    def resolve(requested=None, **_kw):
+        if requested == "own":
+            raise AuthError("k-secret expired", code="refresh_failed", relogin_required=True)
+        return {"provider": requested, "api_key": "backup-key-1", "base_url": "https://example.invalid/v1", "api_mode": "chat_completions"}
+
+    cfg = {"provider": "own", "model": "own-model", "fallback_providers": [{"provider": "backup", "model": "backup-model"}]}
+    with patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=resolve):
+        _, _, (child,) = (_spawn([{**cfg, "label": "own"}]) if labelled
+                          else _spawn([None], cfg=cfg, provider=get_active_provider({})))
+    child._last_fallback_event = child._init_fallback_reason = None
+    route = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
+                                _SchemaOutcome(None, None, [], 0))["route"]
+    assert (route["provider"], route["model"], route["fallback_activated"]) == ("backup", "backup-model", True)
+    assert route["fallback_reason"] == "its login expired or was revoked"
+
+
+@pytest.mark.parametrize("at_dispatch, in_unit, reported", [
+    ("its login expired or was revoked", None, "its login expired or was revoked"),
+    (None, "login failed", ""),  # the unit runs the recorded route, whatever its own second lookup met
+])
+def test_a_background_unit_keeps_the_reason_recorded_at_dispatch(at_dispatch, in_unit, reported):
+    """A unit in its own process rebuilds the child from the recorded route, which names only the backup."""
+    from types import SimpleNamespace
+
+    from agent.subagents.results import _build_child_preserving_parent_tools
+    from tools.delegate_tool_routing import persist_task_route, recover_route_parent
+
+    built = SimpleNamespace(model="m", provider="backup", api_mode="chat_completions", base_url="https://example.invalid/v1",
+                            _fallback_chain=[], request_overrides={}, _spawn_fallback_reason=at_dispatch)
+    route, ref = persist_task_route(built, {}, {}, source="delegation-default")
+    runtime = {"provider": "backup", "api_key": "k", "base_url": "https://example.invalid/v1"}
+    with patch("gateway.run._resolve_runtime_agent_kwargs_for_provider", return_value=runtime):
+        view = recover_route_parent(SimpleNamespace(base_url="", api_key=None), json.loads(json.dumps(route)), credential_ref=ref)
+    with patch("agent.subagents.spawn._build_child_agent", return_value=SimpleNamespace()):
+        child = _build_child_preserving_parent_tools(parent_agent=view, fallback_reason=in_unit)
+    assert child._spawn_fallback_reason == reported

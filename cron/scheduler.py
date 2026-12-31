@@ -61,7 +61,7 @@ from hermes_time import now as _hermes_now, safe_strftime
 from cron.fork_ext import scheduler_ext
 from cron.fork_ext import logs_digest_gate
 from cron.fork_ext import fable_refusal
-from cron.fork_ext import fallback_alert_target, fallback_notice_gate
+from cron.fork_ext import fallback_alert_target, fallback_notice_gate, fallback_route
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
@@ -2513,16 +2513,10 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
     and swallowed — a missed alert must never fail an otherwise-successful run.
     """
     try:
-        ev = getattr(agent, "_last_fallback_event", None)
-        if not isinstance(ev, dict) or not ev.get("new_model"):
+        route = fallback_route.read(agent)
+        if route is None:
             return  # no fallback fired this run — the normal, quiet case
-
-        old_provider = ev.get("old_provider")
-        old_model = ev.get("old_model") or "?"
-        new_provider = ev.get("new_provider")
-        new_model = ev.get("new_model") or "?"
-        old_label = f"{old_provider}/{old_model}" if old_provider else old_model
-        new_label = f"{new_provider}/{new_model}" if new_provider else new_model
+        old_label, new_label, new_provider, new_model, reason_label = route
 
         job_name = job.get("name", job.get("id", "?"))
         declared = _fallback_was_declared(job, new_provider, new_model)
@@ -2544,7 +2538,6 @@ def _emit_cron_fallback_alert(job: dict, agent, *, adapters=None, loop=None) -> 
         # the notice reports the actual cause (rate limit / provider overloaded /
         # auth failed / …) instead of guessing. Falls back to a neutral phrase
         # only when the runtime recorded no reason.
-        reason_label = (ev.get("reason_label") or "").strip()
         why = f"reason: **{reason_label}**" if reason_label else "reason: unrecorded"
         if declared:
             # The configured safety net caught a capped/unhealthy primary and the
@@ -2984,11 +2977,14 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                 # switch would otherwise stay in the scheduler log only. run_job pops it.
                 from hermes_cli.fallback_config import pre_agent_fallback_notice, pre_agent_fallback_reason
                 runtime["_fallback_notice"] = pre_agent_fallback_notice(
-                    requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
+                    own_provider := requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
                     model, runtime.get("provider"), fb_model,
-                    reason=("scheduled jobs may not run on this model" if is_refused
+                    reason=(fable_refusal.REASON if is_refused
                             else "could not be reached" if is_transient_net and not is_auth
                             else pre_agent_fallback_reason(resolve_exc)))
+                runtime["_left_before_agent"] = {
+                    "old_provider": own_provider, "old_model": model,
+                    "reason_label": fable_refusal.REASON if is_refused else "login failed" if is_auth else "connection issue"}
                 return runtime, fb_model
             except Exception as fb_exc:
                 logger.debug("Job '%s': fallback %s failed: %s", job_id, fb_provider, fb_exc)
@@ -3538,6 +3534,7 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    left_before_agent: Optional[dict] = None
     model_slot: str = ""
 
 
@@ -3567,6 +3564,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     jc.route = fable_refusal.admit(job_id, jc.model, _job_fallback_chain(job, _cfg))
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    setup.left_before_agent = setup.runtime.pop("_left_before_agent", None)
     # The slot rides beside the resolved id for the turn row only; a resolve-time fallback rung
     # replaced the model, so the slot no longer describes it.
     setup.model_slot = getattr(jc, "model_slot", "") if setup.model == jc.model else ""
@@ -3723,6 +3721,7 @@ def run_job(
         _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
+        agent._cron_left_before_agent = setup.left_before_agent
         if jc.route is not None and jc.route.primary_refused is not None:
             # No agent existed when the primary was refused: record the switch for the fallback alert.
             agent._last_fallback_event = {
@@ -3758,11 +3757,12 @@ def run_job(
         if is_max_iteration_handoff(result):
             # Ended on the turn cap: run_one_job records it as failed ("capped: ...") and routes it as a failure.
             job["_capped"] = str(result.get("turn_exit_reason") or "max_iterations_reached")
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        switch_line = fallback_route.output_line(agent) or setup.fallback_notice
+        if (switch_line and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
-            # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
-            # agent-declared failure marker keep their first-line/whole-response contract.
-            final_response = f"{setup.fallback_notice}\n\n{final_response}"
+            # A model switch, before (#74349) or during the run (t_e2018056), rides with the delivered report as
+            # one line; silence and the agent-declared failure marker keep their first-line/whole-response contract.
+            final_response = f"{switch_line}\n\n{final_response}"
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
         # Text-file reads normalize newlines; count the same characters the

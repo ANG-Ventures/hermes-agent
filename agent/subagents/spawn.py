@@ -4284,7 +4284,7 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
         "override_service_tier": creds.get("service_tier"),
         "explicit_tier_overrides": creds.get("explicit_tier_overrides"),
         "override_max_tokens": creds.get("max_output_tokens"),
-        "routing_cfg": routing_cfg,
+        "routing_cfg": routing_cfg, "fallback_reason": creds.get("fallback_reason"),
     }
 
 

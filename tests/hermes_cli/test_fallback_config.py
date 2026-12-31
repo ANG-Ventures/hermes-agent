@@ -91,3 +91,16 @@ def test_the_switch_reason_is_plain_and_never_quotes_the_error(error, why):
     wrapped = RuntimeError("k-secret wrapped")
     wrapped.__cause__ = error
     assert pre_agent_fallback_reason(error) == pre_agent_fallback_reason(wrapped) == why
+
+
+def test_an_auto_picked_login_that_expired_is_not_reported_as_no_login(monkeypatch):
+    """``auto`` swallows a detected login's failure and returns a keyless runtime carrying it."""
+    from hermes_cli import runtime_provider as rp
+    from hermes_cli.fallback_config import FALLBACK_REASON_KEY
+
+    expired = AuthError("k-secret expired", provider="openai-codex", code="refresh_failed", relogin_required=True)
+    monkeypatch.setattr(rp, "resolve_runtime_provider", lambda requested=None, **_kw: (
+        {"provider": "backup", "api_key": "backup-key-1", "base_url": "https://example.invalid/v1"} if requested == "backup"
+        else {"provider": "openrouter", "api_key": "", "base_url": "https://openrouter.ai/api/v1", "auth_error": expired}))
+    runtime, entry = rp.resolve_runtime_with_fallback({"fallback_providers": [{"provider": "backup", "model": "m"}]})
+    assert entry["model"] == "m" and runtime[FALLBACK_REASON_KEY] == "its login expired or was revoked"

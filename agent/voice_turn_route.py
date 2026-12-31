@@ -380,6 +380,7 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
     # Binding another model resolves its profile effort; an unset voice effort must
     # still follow the session's live choice, not a newly resolved config default.
     agent.reasoning_config = _voice_reasoning(agent, effort) if effort is not None else state["reasoning_config"]
+    state["voice_reasoning"] = agent.reasoning_config  # route_identity: tells this drop from a failover rung's own
     return agent._cached_system_prompt or system_prompt
 
 
