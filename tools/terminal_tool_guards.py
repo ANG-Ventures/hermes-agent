@@ -23,6 +23,7 @@ from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded, time_limit
 from approval.detection.scan_limits import refuse_without_room
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from tools.launchctl_refusal import launchctl_in_script_hint, launchctl_refusal
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -623,15 +624,6 @@ def _bounded_local_read(path: Path, max_bytes: int) -> Optional[str]:
     return None if b"\x00" in data else data.decode("utf-8", errors="replace")
 
 
-# Named in every launchctl submit/bootstrap refusal: without a command to run, the model reads
-# "from a separate shell" as "ask the owner to paste it" (t_a9dbb0cd).
-_LAUNCHCTL_SANCTIONED_ROUTE = (
-    "Sanctioned route: put the literal launchctl line in a script and queue it with "
-    "scripts/detached-run.py <name> <script> (runs outside the gateway, reports once). "
-    "Do not ask the user to run it."
-)
-
-
 _OUT_OF_ROOM_BLOCK = _blocked_json(
     "Blocked: the lifecycle guard ran out of memory or stack before it had read this command to the end, so it was not "
     "run. Retry it, or use smaller, simpler commands.", "error", blocked_by="gateway_lifecycle_guard")
@@ -690,16 +682,7 @@ def gateway_lifecycle_block(
     # budget. The full fail-closed guard below still runs when it does not, so
     # oversized roots never reach shlex here.
     if finds(contains_launchctl_submit_command):
-        return _blocked_json(
-            "Blocked: launchctl submit/bootstrap is restricted inside a supervised "
-            "gateway regardless of the job label, to prevent indirect gateway "
-            "restart loops. This guard does not inspect the job's KeepAlive settings "
-            "or determine whether it is independent of Hermes. Perform authorized "
-            "LaunchAgent maintenance from a separate shell outside the gateway, "
-            "not by switching launchctl verbs to bypass this rejection. "
-            + _LAUNCHCTL_SANCTIONED_ROUTE,
-            "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER,
-        )
+        return _blocked_json(launchctl_refusal(command), "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER)
     # ``cwd`` is the call's cwd resolved once by terminal_tool (workdir already applied), the directory the
     # launch uses; never re-apply ``workdir`` or read the shared ``env.cwd`` (t_09df9eb7).
     guard_cwd = cwd
@@ -735,7 +718,7 @@ def gateway_lifecycle_block(
         # diagnosable from the refusal alone (card t_4fded0bd).
         where = f" Tripped by {hit}." if hit else ""
         if hit and "launchctl submit|bootstrap" in hit:
-            where += " " + _LAUNCHCTL_SANCTIONED_ROUTE
+            where += " " + launchctl_in_script_hint()
         return _blocked_json(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "

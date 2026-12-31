@@ -1796,33 +1796,30 @@ def contains_launchctl_submit_command(command: str) -> bool:
     semantics; ``bootstrap`` loads an arbitrary plist), which is never safe to
     do from inside the gateway process.
     """
+    return next(refused_launchctl_arguments(command), None) is not None
+
+
+def refused_launchctl_arguments(command: str) -> Iterator[list[str]]:
+    """The arguments (verb first) of each launchctl call ``contains_launchctl_submit_command`` refuses."""
     for segment in _iter_command_segments(command):
-        index = _command_token_index(segment)
-        if index is None:
+        index = _executed_command_index(segment)
+        if index is None or _executable_name(segment[index]) != "launchctl":
             continue
-        index = _peel_transparent_prefixes(segment, index)
-        if index >= len(segment):
+        arguments = segment[index + 1 :]
+        if not arguments or arguments[0].lower() not in {"submit", "bootstrap"}:
             continue
-        if _executable_name(segment[index]) == "launchctl":
-            arguments = segment[index + 1 :]
-            if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
-                if arguments[0].lower() == "bootstrap" and (
-                    _bootstrap_targets_sibling_plist(arguments[1:])
-                    or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
-                ):
-                    # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a
-                    # DIFFERENT gateway's job. It cannot restart-loop this
-                    # process, and it is exactly how a break-glass profile
-                    # brings a wedged sibling back up. The second predicate
-                    # covers the much more common case: bootstrapping a plist
-                    # that is ALREADY on disk and is not a gateway job at all
-                    # (reloading a fleet daemon after editing it). `submit`
-                    # stays blocked unconditionally (its label is
-                    # attacker-chosen, so the text proves nothing about the
-                    # job it creates).
-                    continue
-                return True
-    return False
+        if arguments[0].lower() == "bootstrap" and (
+            _bootstrap_targets_sibling_plist(arguments[1:])
+            or _bootstrap_targets_readable_non_gateway_plist(arguments[1:])
+        ):
+            # `launchctl bootstrap gui/<uid> <sibling>.plist` loads a DIFFERENT gateway's job. It
+            # cannot restart-loop this process, and it is exactly how a break-glass profile brings a
+            # wedged sibling back up. The second predicate covers the much more common case:
+            # bootstrapping a plist that is ALREADY on disk and is not a gateway job at all
+            # (reloading a fleet daemon after editing it). `submit` stays blocked unconditionally
+            # (its label is attacker-chosen, so the text proves nothing about the job it creates).
+            continue
+        yield arguments
 
 
 def _bootstrap_targets_sibling_plist(arguments: list[str]) -> bool:
