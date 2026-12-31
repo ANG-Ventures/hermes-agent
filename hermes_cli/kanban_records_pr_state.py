@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import time
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -570,29 +569,40 @@ def _said(row):
     return session, until, _sha(head) if head else head
 
 
+def _agree(had, said):
+    """No value that both know differs."""
+    return not any(None not in pair and pair[0] != pair[1] for pair in zip(had, said))
+
+
 _LIFT = ('lifted_at', 'lifted_head', 'lifted_by', 'lift_reason')
 
 
-def _replayed(c, hold, proof, alone):
+def _replayed(c, hold, proof, named):
     """The rows a replayed hold changed (0 or 1), or None when no row is that hold. A value the row does not know is no
     mismatch, but it is no match either: such a row is this hold when both are open or have the same lift, or when
-    neither can be another one (`alone`: no other hold of the batch has the same fields). Only an operator's import may
+    each hold of the batch that can be meant (`named`: what the setters of those with the same fields said) has a row,
+    and this is the only one or no row would take the lift. Only an operator's import may
     fill in what a row does not know, since a session or an event decides who lifts the hold, or bring it a lift it
     missed: a later one, or one for every head. A row lifted for every head stays so."""
     fields, said, lift = hold
     found = []
     for row_id, at, head, *had in c.execute(f'''SELECT id, lifted_at, lifted_head, {', '.join(_SAID)} FROM pr_holds
             WHERE repo=? AND number=? AND task_id IS NULL AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ? ORDER BY id''', fields):
-        if not any(None not in pair and pair[0] != pair[1] for pair in zip(had, said)):
+        if _agree(had, said):
             sure = None not in said and tuple(had) == said
-            found.append((not sure, (at, head) != lift[:2], sum(v is None for v in had), row_id, at, head, had))
+            missed = lift[0] is not None and (at is None or bool(head) and (lift[0] > at or not lift[1]))
+            found.append((not sure, (at, head) != lift[:2], sum(v is None for v in had), row_id, missed, had))
     if not found:
         return None
-    unsure, other_state, _, row_id, at, head, had = min(found)
-    if unsure and other_state and not (alone and len(found) == 1):
-        return None
+    unsure, other_state, _, row_id, missed, had = min(found)
+    if unsure and other_state:
+        meant = sum(any(_agree(row[-1], other) for row in found) for other in named)
+        if meant > len(found) or len(found) > 1 and any(row[4] for row in found):
+            return None
+        if len(found) > 1:   # whichever row it is, its lift stands
+            return 0
     new = {name: say for name, old, say in zip(_SAID, had, said) if old is None and say is not None}
-    if lift[0] is not None and (at is None or head and (lift[0] > at or not lift[1])):
+    if missed:
         new.update(zip(_LIFT, lift))
     if proof != 'operator' or not new:
         return 0
@@ -649,10 +659,12 @@ def _set_many(c, args, who, proof):
             raise ValueError('expected a PR-only batch row with an integer number')
         key = _pr_key(f"{row.get('repo')}#{row['number']}")
         holds.append(_hold(key, row))
-    named = Counter(fields for fields, *_ in holds)
+    named = {}
+    for fields, said, _ in holds:   # the same hold given twice is one
+        named.setdefault(fields, set()).add(said)
     count = 0
     for hold in holds:
-        changed = _replayed(c, hold, proof, named[hold[0]] == 1)
+        changed = _replayed(c, hold, proof, named[hold[0]])
         count += _set(c, hold, proof) if changed is None else changed   # a replay never reopens a lifted hold
     return count
 

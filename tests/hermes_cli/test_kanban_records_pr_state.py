@@ -671,6 +671,35 @@ def test_a_replay_takes_a_row_that_knows_less_only_when_no_other_hold_can_be_mea
         assert replay(lifted, number=13)[0] == ['a', 'b']
 
 
+_OWN = dict(session='s1', until='', set_head='')
+
+
+@pytest.mark.parametrize('first, again, held_again', [
+    ([{}, {}], [{}, {}], 0),                              # Prism 342942510a86: two ledger rows alike
+    ([dict(session='a'), dict(session='b')], [{}], 0),    # its second shape: either row can be meant, both lifted
+    ([{}], [_OWN, _OWN], 0),                              # Prism 0a06361afd26: one hold, given twice
+    ([{}], [dict(session='a'), dict(session='b')], 2),    # two holds, one row: which one was lifted is not known
+])
+def test_a_lift_of_the_board_outlasts_every_replay(home, first, again, held_again):
+    from hermes_cli import kanban_records_pr_state as state
+    path = home / 'batch.json'
+    base = dict(repo=REPO, number=11, reason='why', set_at=123, set_by='apollo')
+
+    def replay(rows):
+        path.write_text(json.dumps([dict(base, **row) for row in rows]))
+        assert cli('hold', 'set', '--batch', str(path)) == 0
+        with kb.connect_closing() as c:
+            count = c.execute('SELECT count(*) FROM pr_holds').fetchone()[0]
+        return count, [len(state.active_holds(REPO, 11, head, approval_kind='owner')) for head in (A, B)]
+    replay(first)
+    assert cli('hold', 'lift', PR, '--every-head') == 0
+    count, active = replay(again)
+    assert active == [held_again] * 2
+    for _ in range(3):
+        assert cli('hold', 'lift', PR, '--every-head') == 0
+        assert replay(again) == (count, [0, 0])
+
+
 @pytest.mark.parametrize('lifted_before', [False, True])
 def test_lift_for_every_head(home, lifted_before):
     assert cli('hold', 'set', PR, '--reason', 'until x/y#1 merges') == 0
